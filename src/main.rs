@@ -1,89 +1,84 @@
-use std::{
-    net::UdpSocket,
-    sync::{Arc, atomic::AtomicBool},
-    time::Duration,
-};
+use std::time::Duration;
 
 use clap::Parser;
 use cli::CliArgs;
-use solana_gossip::{
-    cluster_info::ClusterInfo, contact_info::ContactInfo, gossip_service::GossipService,
-};
-use solana_net_utils::{SocketAddrSpace, bind_in_range, sockets};
-use solana_signer::Signer;
+
+use crate::gossip::{Spy, print_peers};
 
 pub mod cli;
+pub mod geyser;
 pub mod gossip;
 pub mod snapshot;
+pub mod workers;
 
-// Current solana stable shread version
-pub const SHRED_VERSION: u16 = 50093;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // init env
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = dotenvy::dotenv();
     tracing_subscriber::fmt::init();
 
-    // parse cli
     let CliArgs {
         entrypoints,
         gossip_host,
         identity,
         wait,
+        snapshot_archives_dir,
+        skip_snapshot,
     } = CliArgs::try_parse()?;
 
-    // log entry points
-    tracing::info!(?entrypoints, "Getting ");
+    tracing::info!(?entrypoints, "joining gossip");
+    let spy = Spy::start(identity, &entrypoints, gossip_host)?;
 
-    let (exit, cluster_info) = {
-        let exit = Arc::new(AtomicBool::new(false));
-        let gossip_socket = UdpSocket::bind(gossip_host)?;
+    spy.wait_for_peers(500, wait).await;
+    print_peers(&spy.cluster_info);
 
-        let contact_info = ClusterInfo::gossip_contact_info(
-            identity.pubkey(),
-            gossip_socket.local_addr()?,
-            SHRED_VERSION,
+    if !skip_snapshot {
+        // Snapshot peers take longer to appear in CRDS than ContactInfo.
+        // Retry with backoff up to ~60s; if nothing appears, bail with a hint.
+        let peer = wait_for_snapshot_peer(&spy, Duration::from_secs(60)).await?;
+        tracing::info!(
+            slot = peer.slot,
+            hash = %peer.hash.0,
+            rpc = %peer.rpc_addr,
+            "selected snapshot peer",
         );
-
-        let cluster_info = Arc::new(ClusterInfo::new(
-            contact_info,
-            identity,
-            SocketAddrSpace::Global,
-        ));
-
-        cluster_info.set_entrypoints(
-            entrypoints
-                .iter()
-                .map(ContactInfo::new_gossip_entry_point)
-                .collect::<Vec<_>>(),
-        );
-
-        GossipService::new(
-            &cluster_info,
-            None,
-            Arc::new([gossip_socket]),
-            None,
-            true,
-            None,
-            exit.clone(),
-        );
-
-        (exit, cluster_info)
-    };
-
-    // sleep on the current thread waiting for the gossip exchange
-    // this method is very dumb and naive, I don't own the fools in
-    // agave for their ass code so it is what it is
-    //
-    // Future look into re writing the gossip service to be asynchronous
-    // and benchmark results should be interesting
-    {
-        // make this a little smarter instead of waiting like 
-        // a dumb fuck
-        std::thread::sleep(wait);
+        let archive_path = tokio::task::spawn_blocking({
+            let dir = snapshot_archives_dir.clone();
+            move || snapshot::fetch::fetch_full_snapshot(&peer, &dir)
+        })
+        .await??;
+        tracing::info!(path = %archive_path.display(), "snapshot downloaded");
+        // Next: snapshot::load::load_bank_forks(...) — M1 wip.
     }
 
-    // alright lets see what we got 
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("ctrl-c received, shutting down");
+        }
+        _ = tokio::time::sleep(Duration::from_secs(60 * 60 * 24)) => {
+            tracing::info!("daily watchdog elapsed, shutting down");
+        }
+    }
 
+    spy.shutdown();
     Ok(())
+}
+
+async fn wait_for_snapshot_peer(
+    spy: &Spy,
+    timeout: Duration,
+) -> Result<snapshot::fetch::SnapshotPeer, Box<dyn std::error::Error + Send + Sync>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(peer) = snapshot::fetch::pick_snapshot_peer(&spy.cluster_info)? {
+            return Ok(peer);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "no peer in CRDS advertised a full snapshot within {}s — try a longer --wait",
+                timeout.as_secs()
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
 }

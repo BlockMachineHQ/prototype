@@ -1,8 +1,10 @@
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs}, str::FromStr, sync::{
+    net::SocketAddr,
+    sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-    }, thread, time::Duration
+    },
+    time::{Duration, Instant},
 };
 
 use solana_gossip::{
@@ -11,7 +13,6 @@ use solana_gossip::{
 };
 use solana_keypair::Keypair;
 use solana_net_utils::SocketAddrSpace;
-use solana_pubkey::Pubkey;
 use solana_signer::Signer;
 
 pub struct Spy {
@@ -22,21 +23,27 @@ pub struct Spy {
 }
 
 impl Spy {
-    pub fn start(identity: Keypair, entrypoints: &[SocketAddr], gossip_host: SocketAddr) -> std::io::Result<Self> {
-        tracing::info!(%identity, "spy identity");
+    /// Join gossip on `entrypoints` with `identity` bound to `gossip_host`.
+    /// Discovers the cluster's shred_version from the first reachable entrypoint
+    /// before advertising ourselves — wrong shred_version = nobody talks to us.
+    pub fn start(
+        identity: Arc<Keypair>,
+        entrypoints: &[SocketAddr],
+        gossip_host: SocketAddr,
+    ) -> std::io::Result<Self> {
+        tracing::info!(pubkey = %identity.pubkey(), "spy identity");
 
-        // Mainnet reje%cts nodes whose shred_version doesn't match the cluster.
-        // Fetch it from the first entrypoint via the ip-echo TCP service.
         let shred_version = solana_net_utils::get_cluster_shred_version(&entrypoints[0])
             .map_err(|e| std::io::Error::other(format!("get_cluster_shred_version: {e}")))?;
-
-        // Log the cluster shred version
         tracing::info!(shred_version, "discovered cluster shred_version");
 
-        let exit = Arc::new(AtomicBool::new(false));
+        // make_node consumes Keypair; we own it via Arc — pull it out.
+        let identity = Arc::into_inner(identity)
+            .ok_or_else(|| std::io::Error::other("identity Arc has outstanding references"))?;
 
+        let exit = Arc::new(AtomicBool::new(false));
         let (service, ip_echo, cluster_info) = make_node(
-            keypair,
+            identity,
             entrypoints,
             exit.clone(),
             Some(&gossip_host),
@@ -51,6 +58,33 @@ impl Spy {
             exit,
             _ip_echo: ip_echo,
         })
+    }
+
+    /// Poll CRDS until `target` peers are visible or `timeout` elapses.
+    /// Logs progress every 5s.
+    pub async fn wait_for_peers(&self, target: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut last_log = Instant::now();
+        loop {
+            let n = self.cluster_info.all_peers().len();
+            if n >= target {
+                tracing::info!(peers = n, target, "CRDS populated");
+                return;
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    peers = n,
+                    target,
+                    "wait deadline elapsed before reaching target"
+                );
+                return;
+            }
+            if last_log.elapsed() >= Duration::from_secs(5) {
+                tracing::info!(peers = n, target, "populating CRDS");
+                last_log = Instant::now();
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 
     pub fn shutdown(self) {
@@ -73,16 +107,5 @@ pub fn print_peers(cluster_info: &ClusterInfo) {
             sv = ci.shred_version(),
             wc = ci.wallclock(),
         );
-    }
-}
-
-pub fn sleep_with_progress(dur: Duration) {
-    let step = Duration::from_secs(5);
-    let mut left = dur;
-    while left > Duration::ZERO {
-        let s = step.min(left);
-        thread::sleep(s);
-        left = left.saturating_sub(s);
-        tracing::info!(remaining_secs = left.as_secs(), "populating gossip table");
     }
 }

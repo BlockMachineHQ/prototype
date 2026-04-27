@@ -9,6 +9,9 @@ dotenvy = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+# async runtime — used by main + future grpc layer
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync"] }
+
 # cli
 clap = { version = "4", features = ["derive", "env"] }
 
@@ -27,5 +30,23 @@ solana-bls-signatures = "=3.0.0"
 # solana-signature 3.4 switched to wincode 0.5 — keep on 3.3 to match solana-ledger's derives.
 solana-signature = "=3.3.0"
 thiserror = "2.0.18"
-solana-download-utils = { version = "3.1.12", features = ["agave-unstable-api"] } 
-solana-runtime = "3.1.12"
+# Consolidated on 4.0.0-beta.7 to match the gossip/streamer/net-utils stack
+# already pinned at that version. Dropping the 3.1.12 lineage avoids the
+# dual-version hazard (a Bank from one stack will not coerce to a Bank
+# parameter expected by the other). Wincode 0.4 derive chain is intact at
+# beta.7. See ~/.claude/projects/-Users-aniketprajapati-Projects-BlockMachine-prototype/memory/spike4_dep_tree_finding.md
+solana-download-utils = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-runtime = "=4.0.0-beta.7"
+solana-ledger = "=4.0.0-beta.7"
+solana-accounts-db = "=4.0.0-beta.7"
+solana-entry = "=4.0.0-beta.7"
+# Direct deps for the geyser notifier impl. Versions match what the rest of
+# the stack already resolves to in Cargo.lock — adding as direct deps does
+# not introduce duplicates.
+solana-account = "=3.4.0"
+solana-clock = "=3.0.1"
+solana-transaction = "=3.1.0"
+# agave-snapshots — type definitions (SnapshotArchiveKind, SnapshotHash) used
+# at the snapshot::fetch boundary. solana-download-utils consumes these but
+# doesn't re-export them.
+agave-snapshots = "=4.0.0-beta.7"

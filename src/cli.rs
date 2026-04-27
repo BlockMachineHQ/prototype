@@ -47,6 +47,23 @@ pub struct CliArgs {
         value_parser = parse_secs,
     )]
     pub wait: Duration,
+
+    /// Directory to download snapshot archives into.
+    #[arg(
+        long,
+        env = "SNAPSHOT_ARCHIVES_DIR",
+        default_value = "~/.blockmachine/snapshots",
+        value_parser = parse_path,
+    )]
+    pub snapshot_archives_dir: PathBuf,
+
+    /// Skip the snapshot download. Useful while iterating on gossip-only flows.
+    #[arg(long, env = "SKIP_SNAPSHOT", default_value_t = false)]
+    pub skip_snapshot: bool,
+}
+
+fn parse_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {
+    Ok(expand_tilde(s))
 }
 
 fn parse_addr(s: &str) -> Result<SocketAddr, std::io::Error> {
