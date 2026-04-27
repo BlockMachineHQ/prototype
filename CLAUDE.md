@@ -11,7 +11,7 @@ cargo build
 cargo run -- --identity ~/.config/id.json
 ```
 
-`--identity` defaults to `~/.config/id.json` (a Solana keypair JSON file). Other flags: `--entrypoints`, `--gossip-host`, `--gossip-wait-secs`. See `src/cli.rs`.
+`--identity` defaults to `~/.config/solana/id.json` (a Solana keypair JSON file). Other flags: `--entrypoints`, `--gossip-host`, `--gossip-wait-secs`. See `src/cli.rs`.
 
 ## Wincode 0.4 / 0.5 ABI trap — READ THIS BEFORE BUMPING DEPS
 

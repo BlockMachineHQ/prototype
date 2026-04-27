@@ -31,7 +31,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } = CliArgs::try_parse()?;
 
     tracing::info!(?entrypoints, "joining gossip");
-    let spy = Spy::start(identity, &entrypoints, gossip_host)?;
+    // Spy::start calls solana_net_utils::get_cluster_shred_version, which
+    // spins up its own tokio runtime via block_on — illegal from inside
+    // #[tokio::main]. Hop to a blocking thread.
+    let spy = tokio::task::spawn_blocking({
+        let entrypoints = entrypoints.clone();
+        move || Spy::start(identity, &entrypoints, gossip_host)
+    })
+    .await??;
 
     spy.wait_for_peers(500, wait).await;
     print_peers(&spy.cluster_info);

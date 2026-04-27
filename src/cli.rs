@@ -34,7 +34,7 @@ pub struct CliArgs {
     #[arg(
         long,
         env = "IDENTITY",
-        default_value = "~/.config/id.json",
+        default_value = "~/.config/solana/id.json",
         value_parser = parse_keypair,
     )]
     pub identity: Arc<Keypair>, // Note: Keypair clone is restricted intentially to prevent leaks
