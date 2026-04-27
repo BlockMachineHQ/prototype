@@ -46,6 +46,11 @@ solana-entry = "=4.0.0-beta.7"
 solana-account = "=3.4.0"
 solana-clock = "=3.0.1"
 solana-transaction = "=3.1.0"
+# Receiver half of solana-streamer's EvictingSender is a crossbeam Receiver;
+# the version pin matches what the rest of the stack already resolves to.
+crossbeam-channel = "=0.5.15"
+# solana-perf re-exports PacketBatch / PacketRefMut via solana-streamer; we
+# don't need it as a direct dep — solana_streamer::packet covers everything.
 # agave-snapshots — type definitions (SnapshotArchiveKind, SnapshotHash) used
 # at the snapshot::fetch boundary. solana-download-utils consumes these but
 # doesn't re-export them.

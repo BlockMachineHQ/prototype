@@ -74,6 +74,28 @@ pub struct CliArgs {
     #[arg(long, env = "SKIP_SNAPSHOT", default_value_t = false)]
     pub skip_snapshot: bool,
 
+    /// Inclusive-exclusive UDP port range to bind TVU sockets in (host order).
+    /// Mirrors agave's `--dynamic-port-range` default. Picked once at startup
+    /// and advertised in gossip ContactInfo for the rest of the process.
+    #[arg(
+        long,
+        env = "TVU_PORT_RANGE",
+        default_value = "8000-10000",
+        value_parser = parse_port_range,
+    )]
+    pub tvu_port_range: (u16, u16),
+
+    /// Number of UDP sockets to bind for TVU on the chosen port. Validators
+    /// run several so the kernel can fan packets across CPUs via SO_REUSEPORT.
+    #[arg(long, env = "TVU_SOCKETS", default_value_t = 4)]
+    pub tvu_sockets: usize,
+
+    /// SO_RCVBUF size for TVU sockets. Linux doubles whatever we set; default
+    /// 32 MiB lands at ~64 MiB receive buffer. Bursty turbine deliveries can
+    /// otherwise drop in-kernel before our receiver wakes up.
+    #[arg(long, env = "TVU_RECV_BUFFER_BYTES", default_value_t = 32 * 1024 * 1024)]
+    pub tvu_recv_buffer_bytes: usize,
+
     /// Pubkey(s) to look up via `Bank::get_account` after snapshot load. Repeat
     /// the flag or pass a comma-separated list. Sanity check for M2: results
     /// should match `getAccountInfo --commitment finalized` at the snapshot slot.
@@ -112,6 +134,18 @@ fn parse_addr(s: &str) -> Result<SocketAddr, std::io::Error> {
 
 fn parse_secs(s: &str) -> Result<Duration, std::num::ParseIntError> {
     s.parse::<u64>().map(Duration::from_secs)
+}
+
+fn parse_port_range(s: &str) -> Result<(u16, u16), String> {
+    let (lo, hi) = s
+        .split_once('-')
+        .ok_or_else(|| format!("expected LO-HI, got {s:?}"))?;
+    let lo = lo.parse::<u16>().map_err(|e| format!("low port {lo:?}: {e}"))?;
+    let hi = hi.parse::<u16>().map_err(|e| format!("high port {hi:?}: {e}"))?;
+    if lo >= hi {
+        return Err(format!("port range must have lo < hi, got {lo}-{hi}"));
+    }
+    Ok((lo, hi))
 }
 
 fn parse_pubkey(s: &str) -> Result<Pubkey, String> {

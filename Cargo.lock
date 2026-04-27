@@ -1047,6 +1047,7 @@ version = "0.1.0"
 dependencies = [
  "agave-snapshots",
  "clap 4.6.1",
+ "crossbeam-channel",
  "dotenvy",
  "solana-account",
  "solana-accounts-db",

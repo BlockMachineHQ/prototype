@@ -13,6 +13,7 @@ pub mod cli;
 pub mod geyser;
 pub mod gossip;
 pub mod query;
+pub mod shred;
 pub mod snapshot;
 
 #[tokio::main]
@@ -28,6 +29,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         snapshot_archives_dir,
         ledger_dir,
         skip_snapshot,
+        tvu_port_range,
+        tvu_sockets,
+        tvu_recv_buffer_bytes,
         query_account,
         query_program,
     } = CliArgs::parse();
@@ -44,6 +48,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     spy.wait_for_peers(500, wait).await;
     print_peers(&spy.cluster_info);
+
+    // Bind TVU sockets and advertise BEFORE snapshot fetch — that way leaders
+    // start sending us shreds while the (slow) snapshot download runs, and
+    // by the time the bank is loaded our shred buffers already have data.
+    let shred_exit = Arc::new(AtomicBool::new(false));
+    let shred_stage = shred::spawn(
+        &spy.cluster_info,
+        tvu_port_range,
+        tvu_sockets,
+        Some(tvu_recv_buffer_bytes),
+        shred_exit.clone(),
+    )?;
 
     let bus = UpdateBus::default();
     let notifier = AccountsUpdateNotifierShim::new(bus.clone());
@@ -119,6 +135,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .await?;
         }
 
+        // Once the bank is loaded, teach the shred prefilter the rooted slot.
+        // should_discard_shred uses this to drop ancient repair-loops; without
+        // it we'd accept everything until M5/M7 wires replay.
+        {
+            let bank = bank_forks.read().unwrap().root_bank();
+            shred_stage.filter.set_root(bank.slot());
+            shred_stage.filter.set_max_slot(bank.slot().saturating_add(1024));
+        }
+
         // Hold bank_forks for the lifetime of the process — AccountsDb's
         // background threads expect it. Subsequent milestones will move this
         // into a shared service struct.
@@ -140,6 +165,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
+    shred_exit.store(true, std::sync::atomic::Ordering::Relaxed);
+    shred_stage.join();
     spy.shutdown();
     Ok(())
 }
