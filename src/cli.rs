@@ -1,9 +1,11 @@
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use solana_keypair::Keypair;
+use solana_pubkey::Pubkey;
 
 #[derive(clap::Parser)]
 #[command(version, about, long_about = None)]
@@ -71,6 +73,28 @@ pub struct CliArgs {
     /// Skip the snapshot download. Useful while iterating on gossip-only flows.
     #[arg(long, env = "SKIP_SNAPSHOT", default_value_t = false)]
     pub skip_snapshot: bool,
+
+    /// Pubkey(s) to look up via `Bank::get_account` after snapshot load. Repeat
+    /// the flag or pass a comma-separated list. Sanity check for M2: results
+    /// should match `getAccountInfo --commitment finalized` at the snapshot slot.
+    #[arg(
+        long,
+        env = "QUERY_ACCOUNT",
+        value_delimiter = ',',
+        value_parser = parse_pubkey,
+    )]
+    pub query_account: Vec<Pubkey>,
+
+    /// Program pubkey(s) to enumerate via the ProgramId secondary index after
+    /// snapshot load. Sanity check that `accounts_db_config()` actually built
+    /// the index. Result count should match `getProgramAccounts` at the same slot.
+    #[arg(
+        long,
+        env = "QUERY_PROGRAM",
+        value_delimiter = ',',
+        value_parser = parse_pubkey,
+    )]
+    pub query_program: Vec<Pubkey>,
 }
 
 fn parse_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {
@@ -88,6 +112,10 @@ fn parse_addr(s: &str) -> Result<SocketAddr, std::io::Error> {
 
 fn parse_secs(s: &str) -> Result<Duration, std::num::ParseIntError> {
     s.parse::<u64>().map(Duration::from_secs)
+}
+
+fn parse_pubkey(s: &str) -> Result<Pubkey, String> {
+    Pubkey::from_str(s).map_err(|e| format!("invalid pubkey {s:?}: {e}"))
 }
 
 fn parse_keypair(s: &str) -> Result<Arc<Keypair>, String> {

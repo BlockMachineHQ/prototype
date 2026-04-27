@@ -12,8 +12,8 @@ use crate::snapshot::load::LedgerLayout;
 pub mod cli;
 pub mod geyser;
 pub mod gossip;
+pub mod query;
 pub mod snapshot;
-pub mod workers;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -28,6 +28,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         snapshot_archives_dir,
         ledger_dir,
         skip_snapshot,
+        query_account,
+        query_program,
     } = CliArgs::try_parse()?;
 
     tracing::info!(?entrypoints, "joining gossip");
@@ -86,12 +88,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             full_hash = %hashes.full.0.1.0,
             "bank forks ready",
         );
+
+        if !query_account.is_empty() || !query_program.is_empty() {
+            let bank = bank_forks.read().unwrap().root_bank();
+            tokio::task::spawn_blocking(move || {
+                query::run(&bank, &query_account, &query_program);
+            })
+            .await?;
+        }
+
         // Hold bank_forks for the lifetime of the process — AccountsDb's
         // background threads expect it. Subsequent milestones will move this
         // into a shared service struct.
         let _bank_forks = bank_forks;
         let _ = (bus, load_exit);
     } else {
+        if !query_account.is_empty() || !query_program.is_empty() {
+            tracing::warn!("--query-* ignored because --skip-snapshot is set");
+        }
         let _ = (bus, notifier);
     }
 
