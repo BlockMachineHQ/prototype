@@ -1054,6 +1054,8 @@ dependencies = [
  "solana-clock",
  "solana-download-utils",
  "solana-entry",
+ "solana-genesis-config",
+ "solana-genesis-utils",
  "solana-gossip",
  "solana-hash 4.2.0",
  "solana-keypair",

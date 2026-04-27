@@ -50,3 +50,9 @@ solana-transaction = "=3.1.0"
 # at the snapshot::fetch boundary. solana-download-utils consumes these but
 # doesn't re-export them.
 agave-snapshots = "=4.0.0-beta.7"
+# solana-genesis-config 3.0.0 is what the rest of the 4.0.0-beta.7 stack
+# resolves to (lockfile-pinned). Adding here as a direct dep is safe.
+solana-genesis-config = "=3.0.0"
+# solana-genesis-utils — feature-gated behind agave-unstable-api. Used to
+# fetch+unpack genesis from the same RPC peer that served the snapshot.
+solana-genesis-utils = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }

@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use agave_snapshots::SnapshotArchiveKind;
 use agave_snapshots::snapshot_hash::SnapshotHash;
@@ -53,9 +53,10 @@ pub fn pick_snapshot_peer(cluster_info: &ClusterInfo) -> Result<Option<SnapshotP
     Ok(best)
 }
 
-/// Download the full snapshot advertised by `peer` into `archives_dir`.
-/// Returns the path to the downloaded archive.
-pub fn fetch_full_snapshot(peer: &SnapshotPeer, archives_dir: &Path) -> Result<PathBuf, AnyError> {
+/// Download the full snapshot advertised by `peer` into `archives_dir`. The
+/// archive lands under `archives_dir/remote/`; downstream loaders walk both
+/// `archives_dir` and that subdir, so we don't surface a path.
+pub fn fetch_full_snapshot(peer: &SnapshotPeer, archives_dir: &Path) -> Result<(), AnyError> {
     std::fs::create_dir_all(archives_dir)?;
 
     tracing::info!(
@@ -77,19 +78,5 @@ pub fn fetch_full_snapshot(peer: &SnapshotPeer, archives_dir: &Path) -> Result<P
         true,
         &mut None,
     )
-    .map_err(|e| format!("snapshot download failed: {e}"))?;
-
-    discovered_full_archive(archives_dir, peer.slot)
-}
-
-fn discovered_full_archive(archives_dir: &Path, slot: Slot) -> Result<PathBuf, AnyError> {
-    for entry in std::fs::read_dir(archives_dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(&format!("snapshot-{slot}-")) {
-            return Ok(entry.path());
-        }
-    }
-    Err(format!("downloaded archive for slot {slot} not found in {archives_dir:?}").into())
+    .map_err(|e| format!("snapshot download failed: {e}").into())
 }

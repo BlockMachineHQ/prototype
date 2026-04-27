@@ -57,6 +57,17 @@ pub struct CliArgs {
     )]
     pub snapshot_archives_dir: PathBuf,
 
+    /// Directory for the unpacked ledger: genesis archive, AccountsDb storage,
+    /// and bank-snapshot scratch state. Distinct from the archives dir so we
+    /// can scrub one without nuking the other.
+    #[arg(
+        long,
+        env = "LEDGER_DIR",
+        default_value = "~/.blockmachine/ledger",
+        value_parser = parse_path,
+    )]
+    pub ledger_dir: PathBuf,
+
     /// Skip the snapshot download. Useful while iterating on gossip-only flows.
     #[arg(long, env = "SKIP_SNAPSHOT", default_value_t = false)]
     pub skip_snapshot: bool,
