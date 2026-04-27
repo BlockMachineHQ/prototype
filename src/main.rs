@@ -30,7 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         skip_snapshot,
         query_account,
         query_program,
-    } = CliArgs::try_parse()?;
+    } = CliArgs::parse();
 
     tracing::info!(?entrypoints, "joining gossip");
     // Spy::start calls solana_net_utils::get_cluster_shred_version, which
@@ -51,21 +51,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if !skip_snapshot {
         // Snapshot peers take longer to appear in CRDS than ContactInfo.
         // Retry with backoff up to ~60s; if nothing appears, bail with a hint.
-        let peer = wait_for_snapshot_peer(&spy, Duration::from_secs(60)).await?;
+        let peers = wait_for_snapshot_peers(&spy, Duration::from_secs(60)).await?;
         tracing::info!(
-            slot = peer.slot,
-            hash = %peer.hash.0,
-            rpc = %peer.rpc_addr,
-            "selected snapshot peer",
+            candidates = peers.len(),
+            head_slot = peers[0].slot,
+            head_hash = %peers[0].hash.0,
+            head_rpc = %peers[0].rpc_addr,
+            "selected snapshot peers",
         );
-        let rpc_addr = peer.rpc_addr;
         let archives_dir = snapshot_archives_dir.clone();
-        tokio::task::spawn_blocking({
+        let served_by = tokio::task::spawn_blocking({
             let dir = archives_dir.clone();
-            move || snapshot::fetch::fetch_full_snapshot(&peer, &dir)
+            move || snapshot::fetch::fetch_full_snapshot(peers, &dir)
         })
         .await??;
-        tracing::info!(dir = %archives_dir.display(), "snapshot downloaded");
+        let rpc_addr = served_by.rpc_addr;
+        tracing::info!(
+            peer = %served_by.pubkey,
+            rpc = %rpc_addr,
+            slot = served_by.slot,
+            incremental_tip = ?served_by.incremental.map(|(s, _)| s),
+            dir = %archives_dir.display(),
+            "full snapshot downloaded",
+        );
+
+        let got_incr = tokio::task::spawn_blocking({
+            let dir = archives_dir.clone();
+            let peer = served_by;
+            move || snapshot::fetch::fetch_incremental_snapshot(&peer, &dir).map(|ok| (ok, peer))
+        })
+        .await??;
+        let (incremental_landed, served_by) = got_incr;
+        if incremental_landed {
+            tracing::info!(
+                slot = served_by.incremental.map(|(s, _)| s),
+                "incremental snapshot downloaded",
+            );
+        }
 
         let layout = LedgerLayout::new(&ledger_dir);
         let genesis = tokio::task::spawn_blocking({
@@ -122,14 +144,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-async fn wait_for_snapshot_peer(
+async fn wait_for_snapshot_peers(
     spy: &Spy,
     timeout: Duration,
-) -> Result<snapshot::fetch::SnapshotPeer, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Vec<snapshot::fetch::SnapshotPeer>, Box<dyn std::error::Error + Send + Sync>> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if let Some(peer) = snapshot::fetch::pick_snapshot_peer(&spy.cluster_info)? {
-            return Ok(peer);
+        let peers = snapshot::fetch::pick_snapshot_peers(&spy.cluster_info)?;
+        if !peers.is_empty() {
+            return Ok(peers);
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
