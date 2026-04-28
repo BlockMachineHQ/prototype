@@ -14,7 +14,7 @@ BlockMachine is a self-hosted, Yellowstone-compatible Solana shred → gRPC pipe
 
 We skip the multi-region shred-fanout CapEx that Helius/Triton/Shyft amortize over years of sales by leveraging Jito's existing fanout. Customers pay Jito directly for ingress; they pay us a software license for the replay layer. We don't compete with Jito (they don't ship a Yellowstone-shaped output) and we don't compete head-on with Helius/Triton on multi-region SaaS (we're self-hosted).
 
-This is a **defensible niche, not a category killer**. The biggest existential risk is Jito vertical-integrating into the replay layer themselves; the mitigation is keeping TVU as a first-class source and making the in-process customization angle (custom decoders, transforms, indexers running in our binary) sticky enough that switching means rewriting pipelines, not changing endpoints.
+This is a **defensible niche, not a category killer**. The biggest existential risk is Jito vertical-integrating into the replay layer themselves; the MVP-stage mitigation is keeping TVU as a first-class source so we're not solely Jito-dependent, and watching Jito's product announcements monthly. Stickier moats (in-process customization, etc.) are deferred — out of MVP scope.
 
 ---
 
@@ -38,7 +38,6 @@ A Rust binary that:
 ### Why this wedge exists
 1. **Cost asymmetry.** Running a full agave validator just to extract Geyser data is roughly 60–70% wasted hardware/bandwidth (vote, retransmit, blockstore). Customers know this; the alternative they're forced into is paid SaaS.
 2. **Jito ShredStream removed the multi-validator-fanout moat.** Before ShredStream, you had to run validators or sign partner agreements (Shyft's model) to get fast shred ingress. Now anyone with a Jito account can subscribe. The remaining work — replay + Yellowstone-shaping — is a software problem, not an infrastructure problem.
-3. **In-process customization is non-trivial to retrofit elsewhere.** Once a customer compiles their own decoders/indexers into our binary, switching to a vendor's SaaS means rewriting that pipeline. Yellowstone-over-the-wire forces every consumer to pay serialization cost and filter on the client.
 
 ### What we explicitly DO NOT pitch
 - "Lower latency than Triton/Helius globally." False for most regions and self-defeating: it invites a benchmark fight we lose against well-funded ops teams.
@@ -57,7 +56,7 @@ A Rust binary that:
 
 ### Secondary ICP — protocol/indexer teams scaling out of Yellowstone shared tiers
 - **Signals:** consuming Yellowstone gRPC at high QPS, hitting rate limits or filter complexity walls, has a senior infra engineer.
-- **Why they buy:** custom decoders and transforms can run in-process, eliminating gRPC round-trip cost on every account update. Cost vs. dedicated Yellowstone scales linearly with their growth, not ours.
+- **Why they buy:** dedicated infra cost scales linearly with their throughput rather than vendor-tier step functions; no rate-limit walls; filter complexity isn't capped by what the vendor exposes.
 - **Why we deprioritize:** longer sales cycle (procurement, security review), price-sensitive but not latency-sensitive enough to pay premium.
 
 ### Tertiary ICP — research/data teams who need replay correctness, not real-time
@@ -74,7 +73,7 @@ A Rust binary that:
 
 ### Distribution model
 - **v0 (now → first 3 customers):** signed binary + design-partner contract. Manual onboarding, founder-led support.
-- **v1 (3–10 customers):** open-core repo, paid binary for "production" features (multi-source ingest dedup, custom decoder SDK, ops tooling). Free tier is single-source TVU.
+- **v1 (3–10 customers):** open-core repo, paid binary for "production" features (multi-source ingest dedup, ops tooling). Free tier is single-source TVU.
 - **v2 (10+ customers):** consider a managed offering ONLY if customers ask for it AND the self-hosted product has stable retention. Do not preemptively build SaaS.
 
 ### Pricing model
@@ -89,7 +88,6 @@ A Rust binary that:
 
 ### What's paid
 - Multi-source ingest (TVU + Jito ShredStream + repair) with first-arrival dedup.
-- Custom decoder SDK (in-process trait points for transforms before gRPC emit).
 - Multi-region orchestration tooling.
 - Production ops integrations (Prometheus exporters, alerting, supported metrics).
 - Support contract (founder access, prioritized issues).
@@ -151,7 +149,7 @@ ADR-style. Each entry: **Decision** / **Date** / **Status** / **Reasoning** / **
 - **Implications for `docs/benchmarks.md`:** B4 (account-update accuracy) remains the gating correctness check; comparison is account-by-account vs. RPC `getAccountInfo`, not against a canonical `bank_hash`.
 
 ### Q9 — In-process decoder latency floor
-Added 2026-04-28 alongside D9. **Question:** what's the latency floor of an in-process decoder callback vs. our own gRPC stream, on the same machine, for the same workload? **Trigger for closure:** decoder SDK exists + first synthetic benchmark (single program, 1000 transactions). **Why it matters:** this is the measurement that turns "decoder SDK = sticky moat" (BR1 mitigation) and "HFT-credible latency" (D9 proof point) from marketing claims into evidence.
+Added 2026-04-28 alongside D9. **Question:** what's the latency floor of an in-process decoder callback vs. our own gRPC stream, on the same machine, for the same workload? **Status (2026-04-28):** Deferred. The decoder SDK is out of MVP scope; Q9 only becomes answerable once the SDK exists, which is post-G3 at earliest. Revisit when the SDK is on-deck, not before. **Trigger for closure (when un-deferred):** decoder SDK exists + first synthetic benchmark (single program, 1000 transactions).
 
 ---
 
@@ -161,7 +159,7 @@ Sorted by *expected* impact = likelihood × severity. Update mitigations as evid
 
 | # | Risk | Likelihood | Severity | Mitigation | Last reviewed |
 |---|---|---|---|---|---|
-| BR1 | Jito vertical-integrates into the replay+Yellowstone layer themselves | Medium | Existential | Keep TVU as first-class source so we're not solely Jito-dependent. Make in-process customization (decoder SDK) the sticky feature — switching means rewriting pipelines, not changing endpoints. Watch Jito's product announcements monthly. | 2026-04-28 |
+| BR1 | Jito vertical-integrates into the replay+Yellowstone layer themselves | Medium | Existential | MVP-stage: keep TVU as first-class source so we're not solely Jito-dependent; watch Jito's product announcements monthly. Stickier moats (in-process customization, custom transforms) are deferred — out of MVP scope, revisit post-G3. | 2026-04-28 |
 | BR2 | Helius/Triton/Shyft adopt Jito ShredStream as their own ingress, eliminating any latency-from-source advantage we'd have | Medium-High | Material | Don't sell "fastest"; sell "self-hosted at the cost of your own box." Latency parity is sufficient for our customer. | 2026-04-28 |
 | BR3 | Jito ToS forbids third-party software embedding `shredstream-proxy`-equivalent code with customer auth | Medium | Material | Verify ToS BEFORE writing the M3.5 client. If forbidden, customer runs their own ShredStream proxy and we ingest from its local UDP/gRPC output (compatible architecture, slight latency cost). | 2026-04-28 |
 | BR4 | Replay correctness lags agave's Bank changes (we're not on the validator release train) | Medium | Material | Pin one agave version per release cycle; treat each agave bump as a planned multi-day audit. Spike before bumping. The wincode pin discipline in CLAUDE.md is part of this. | 2026-04-28 |
@@ -185,7 +183,7 @@ Each question has a **trigger** for closure (what answer / evidence shuts it).
 | Q5 | Has anyone shipped Yellowstone-over-ShredStream already? | Search GitHub, RPC-provider blogs, Jito's partner list | — | Open. If a competitor exists, study what they did wrong (or pivot). |
 | Q6 | What is the actual latency delta between Jito ShredStream first-shred and TVU first-shred from a typical customer location? | Spike #2 extension: bind both, measure for 1000 slots | — | Open. If delta <20ms p50, the dual-source story isn't compelling for that customer. |
 | Q7 | What's the smallest viable replay footprint? Can we drop secondary indexes for ICP1 (HFT) and only carry the program IDs they care about? | M11 design + customer interview | — | Open. Could reduce RAM from ~80GB to <10GB for narrow watch sets. |
-| Q8 | Does the in-process decoder SDK pitch survive contact with a real customer? | First design-partner conversation | — | Open. If customers prefer over-the-wire decode at lower price point, the sticky-feature story changes. |
+| Q8 | Does the in-process decoder SDK pitch survive contact with a real customer? | First design-partner conversation | — | Deferred 2026-04-28 — decoder SDK out of MVP scope. Re-open when the SDK is on-deck (post-G3). |
 
 ---
 
