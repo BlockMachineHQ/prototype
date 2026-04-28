@@ -2,7 +2,7 @@
 
 A Rust prototype that turns Solana shreds into a Yellowstone-compatible gRPC stream.
 
-**Architecture as of 2026-04-28 — D9 in `docs/business-plan.md` / MS1–MS8 in `docs/stages.md`:** SVM-direct. We drive `solana-svm` directly against a custom in-memory account store (`src/state/`) — no `solana-runtime::Bank`, no `AccountsDb`. Snapshot is parsed by walking append-vec files via `solana-accounts-db::accounts_file::AccountsFile` (gated on `dev-context-only-utils`); each stored account is upserted into `state::store::AccountStore` (`RwLock<HashMap<Pubkey, AccountEntry>>`). Replay drives `TransactionBatchProcessor` from `src/replay/driver.rs` against a `StoreCallback`; on successful tx commit, account writes go through `bus.send(Update::Account(...))` from the same code path that mutates the store (no `AccountsUpdateNotifierInterface` impl; the legacy `geyser/notifiers.rs` shim is dead code pending removal). MS4 gate is met against an in-memory demo (`--demo-transfer`); the on-snapshot version waits for a Linux box.
+**Architecture as of 2026-04-28 — D9 in `docs/business-plan.md` / MS1–MS8 in `docs/stages.md`:** SVM-direct. We drive `solana-svm` directly against a custom in-memory account store (`src/state/`) — no `solana-runtime::Bank`, no `AccountsDb`. Snapshot is parsed by walking append-vec files via `solana-accounts-db::accounts_file::AccountsFile` (gated on `dev-context-only-utils`); each stored account is upserted into `state::store::AccountStore` (`RwLock<HashMap<Pubkey, AccountEntry>>`). Replay drives `TransactionBatchProcessor` from `src/replay/driver.rs` against a `StoreCallback`; on successful tx commit, account writes go through `bus.send(Update::Account(...))` from the same code path that mutates the store. There is no `AccountsUpdateNotifierInterface` impl — the legacy notifier shim was removed post-MS4. MS4 gate is met against an in-memory demo (`--demo-transfer`); the on-snapshot version waits for a Linux box.
 
 Hackathon deadline: **2026-05-12**. Tracker: `docs/stages.md`. Strategy: `docs/business-plan.md`.
 
@@ -45,17 +45,12 @@ src/
   query.rs                      --query-account / --query-program against AccountStore
   snapshot/
     fetch.rs                    pick_snapshot_peers + fetch_full/incremental_snapshot (HTTP)
-    load.rs                     LEGACY M1b Bank loader + prepare_genesis. Dead in main.rs;
-                                  prepare_genesis still useful for MS4 (genesis sysvars).
-                                  Schedule for cleanup post-MS4.
   shred/
     socket.rs                   bind_tvu (multi UDP), advertise via ClusterInfo::set_tvu_socket
     receiver.rs                 solana_streamer::receiver per socket -> EvictingSender<PacketBatch>
     prefilter.rs                ShredFetchStage::modify_packets port (should_discard_shred)
   geyser/
-    bus.rs                      UpdateBus (tokio::broadcast<Update>) — kept active.
-    notifiers.rs                LEGACY AccountsUpdateNotifierShim. Not wired in main.rs.
-                                  Schedule for removal post-MS4.
+    bus.rs                      UpdateBus (tokio::broadcast<Update>).
   state/                        SVM-direct in-memory state (D9 / MS2+MS3).
     store.rs                    AccountStore (RwLock<HashMap<Pubkey, AccountEntry>>).
     snapshot_loader.rs          extract .tar.zst -> walk accounts/<slot>.<id> -> upsert.

@@ -25,18 +25,14 @@ solana-pubkey = "=4.1.0"
 # Pin solana-hash to 4.2.x — agave-votor-messages 4.0.0-beta.7 derives wincode 0.4 SchemaRead
 # but solana-hash 4.3.0 switched to wincode 0.5, breaking the derive across the gossip dep tree.
 solana-hash = "=4.2.0"
-# agave-bls-cert-verify 4.0.0-beta.7 uses the pre-AggregatePubkey API; later 3.x changed signatures.
-solana-bls-signatures = "=3.0.0"
 # solana-signature 3.4 switched to wincode 0.5 — keep on 3.3 to match solana-ledger's derives.
 solana-signature = "=3.3.0"
 thiserror = "2.0.18"
 # Consolidated on 4.0.0-beta.7 to match the gossip/streamer/net-utils stack
 # already pinned at that version. Dropping the 3.1.12 lineage avoids the
-# dual-version hazard (a Bank from one stack will not coerce to a Bank
-# parameter expected by the other). Wincode 0.4 derive chain is intact at
-# beta.7. See ~/.claude/projects/-Users-aniketprajapati-Projects-BlockMachine-prototype/memory/spike4_dep_tree_finding.md
+# dual-version hazard. Wincode 0.4 derive chain is intact at beta.7.
+# See ~/.claude/projects/-Users-aniketprajapati-Projects-BlockMachine-prototype/memory/spike4_dep_tree_finding.md
 solana-download-utils = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-runtime = "=4.0.0-beta.7"
 solana-ledger = "=4.0.0-beta.7"
 # dev-context-only-utils exposes AppendVec::new_from_file + the append_vec
 # module publicly. Required for the SVM-direct snapshot loader (MS2) to parse
@@ -110,12 +106,6 @@ crossbeam-channel = "=0.5.15"
 # in the SVM-direct loader (the feature is enabled transitively via solana-runtime
 # anyway, but make our direct usage explicit).
 agave-snapshots = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-# solana-genesis-config 3.0.0 is what the rest of the 4.0.0-beta.7 stack
-# resolves to (lockfile-pinned). Adding here as a direct dep is safe.
-solana-genesis-config = "=3.0.0"
-# solana-genesis-utils — feature-gated behind agave-unstable-api. Used to
-# fetch+unpack genesis from the same RPC peer that served the snapshot.
-solana-genesis-utils = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
 # tar + zstd: snapshot archive extraction for the SVM-direct loader (MS2).
 # Both already in tree transitively via agave-snapshots; pinning to those
 # resolved versions avoids introducing duplicates. We bypass agave's
