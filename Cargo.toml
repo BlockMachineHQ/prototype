@@ -47,13 +47,48 @@ solana-entry = "=4.0.0-beta.7"
 # ourselves with a custom in-memory account store rather than going through
 # Bank+AccountsDb. Pinned to match the rest of the agave 4.0.0-beta.7 stack.
 #
+# Every public type in solana-svm is gated behind agave-unstable-api — without
+# the feature the crate's lib.rs is empty (`#![cfg(feature = ...)]`). Same for
+# the surrounding solana-svm-* / solana-program-runtime / solana-builtins /
+# agave-syscalls crates we drive directly from the replay layer (MS4).
+#
 # litesvm 0.11 was evaluated as a time-saver but pulls a full 3.1.14 stack
 # transitively (agave-feature-set, solana-program-runtime, solana-builtins,
 # solana-svm-* family, solana-bpf-loader-program etc. all at 3.1.14). That
 # would reintroduce the dual-stack mess Spike #4 resolved on 2026-04-28. We
 # pay the 5 days of TransactionProcessingCallback + builtin registration
 # boilerplate ourselves to keep the tree on a single 4.0.0-beta.7 stack.
-solana-svm = "=4.0.0-beta.7"
+solana-svm = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-svm-callback = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-svm-feature-set = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-svm-transaction = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-svm-type-overrides = "=4.0.0-beta.7"
+solana-program-runtime = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-compute-budget = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+# Builtins source-of-truth + the program crates each builtin's Entrypoint::vm
+# lives in. Mirrors the BUILTINS list in solana-builtins (System, Vote, three
+# bpf-loaders, ComputeBudget, plus the feature-gated zk_token_proof, loader_v4
+# and zk_elgamal_proof). Stake program is BPF-migrated, not a builtin.
+solana-builtins = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-system-program = "=4.0.0-beta.7"
+solana-vote-program = "=4.0.0-beta.7"
+solana-bpf-loader-program = "=4.0.0-beta.7"
+solana-compute-budget-program = "=4.0.0-beta.7"
+solana-loader-v4-program = "=4.0.0-beta.7"
+solana-zk-token-proof-program = "=4.0.0-beta.7"
+solana-zk-elgamal-proof-program = "=4.0.0-beta.7"
+agave-syscalls = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+# SDK shapes used to build/sanitize the demo system transfer and to drive the
+# replay loop. All versions match what the rest of the 4.0.0-beta.7 stack
+# already resolves to in Cargo.lock.
+solana-sdk-ids = "=3.1.0"
+solana-message = "=3.1.0"
+solana-instruction = "=3.4.0"
+solana-system-interface = "=2.0.0"
+solana-system-transaction = "=3.0.0"
+solana-rent = "=3.1.0"
+solana-epoch-schedule = "=3.1.0"
+solana-fee-structure = "=3.0.0"
 # Direct deps for the geyser notifier impl. Versions match what the rest of
 # the stack already resolves to in Cargo.lock — adding as direct deps does
 # not introduce duplicates.

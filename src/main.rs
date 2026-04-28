@@ -15,6 +15,7 @@ pub mod cli;
 pub mod geyser;
 pub mod gossip;
 pub mod query;
+pub mod replay;
 pub mod shred;
 pub mod snapshot;
 pub mod state;
@@ -37,7 +38,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tvu_recv_buffer_bytes,
         query_account,
         query_program,
+        demo_transfer,
     } = CliArgs::parse();
+
+    if demo_transfer {
+        let outcome = tokio::task::spawn_blocking(replay::demo::run_system_transfer_demo)
+            .await?
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        tracing::info!(
+            fee_payer = %outcome.fee_payer,
+            recipient = %outcome.recipient,
+            fee_payer_before = outcome.fee_payer_lamports_before,
+            fee_payer_after = outcome.fee_payer_lamports_after,
+            recipient_before = outcome.recipient_lamports_before,
+            recipient_after = outcome.recipient_lamports_after,
+            bus_account_updates = outcome.bus_account_updates,
+            "MS4 demo: system transfer executed",
+        );
+        return Ok(());
+    }
 
     tracing::info!(?entrypoints, "joining gossip");
     // Spy::start calls solana_net_utils::get_cluster_shred_version, which

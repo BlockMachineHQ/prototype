@@ -2,7 +2,7 @@
 
 A Rust prototype that turns Solana shreds into a Yellowstone-compatible gRPC stream.
 
-**Architecture as of 2026-04-28 — D9 in `docs/business-plan.md` / MS1–MS8 in `docs/stages.md`:** SVM-direct. We drive `solana-svm` directly against a custom in-memory account store (`src/state/`) — no `solana-runtime::Bank`, no `AccountsDb`. Snapshot is parsed by walking append-vec files via `solana-accounts-db::accounts_file::AccountsFile` (gated on `dev-context-only-utils`); each stored account is upserted into `state::store::AccountStore` (`RwLock<HashMap<Pubkey, AccountEntry>>`). Updates emit through the broadcast bus in `src/geyser/bus.rs` directly from the SVM commit step (no `AccountsUpdateNotifierInterface` impl in the hot path; the legacy `geyser/notifiers.rs` shim is dead code pending removal).
+**Architecture as of 2026-04-28 — D9 in `docs/business-plan.md` / MS1–MS8 in `docs/stages.md`:** SVM-direct. We drive `solana-svm` directly against a custom in-memory account store (`src/state/`) — no `solana-runtime::Bank`, no `AccountsDb`. Snapshot is parsed by walking append-vec files via `solana-accounts-db::accounts_file::AccountsFile` (gated on `dev-context-only-utils`); each stored account is upserted into `state::store::AccountStore` (`RwLock<HashMap<Pubkey, AccountEntry>>`). Replay drives `TransactionBatchProcessor` from `src/replay/driver.rs` against a `StoreCallback`; on successful tx commit, account writes go through `bus.send(Update::Account(...))` from the same code path that mutates the store (no `AccountsUpdateNotifierInterface` impl; the legacy `geyser/notifiers.rs` shim is dead code pending removal). MS4 gate is met against an in-memory demo (`--demo-transfer`); the on-snapshot version waits for a Linux box.
 
 Hackathon deadline: **2026-05-12**. Tracker: `docs/stages.md`. Strategy: `docs/business-plan.md`.
 
@@ -35,7 +35,7 @@ If `solana-signature` resolves to 3.4+, `solana-hash` to 4.3+, or two `wincode` 
 
 Stack-version status: **consolidated on `=4.0.0-beta.7` as of 2026-04-28** (Spike #4 done). Don't reintroduce 3.1.12 crates; the dual-stack mess described in earlier commits is resolved.
 
-## Module map (current as of MS3 / 2026-04-28)
+## Module map (current as of MS4 / 2026-04-28)
 
 ```
 src/
@@ -62,11 +62,21 @@ src/
     sysvars.rs                  Typed sysvar accessors (currently only read_clock).
                                   Add EpochSchedule/Rent/SlotHashes/StakeHistory in MS4
                                   on demand.
+  replay/                       SVM driver (D9 / MS4).
+    callback.rs                 StoreCallback: TransactionProcessingCallback over AccountStore.
+    driver.rs                   ReplayDriver: builds TransactionBatchProcessor, registers
+                                  every BUILTINS entry, exposes execute(txs, blockhash). On
+                                  successful tx commit, writes accounts back to store and
+                                  emits one Update::Account per writable account on the bus.
+                                  SingleForkGraph returns BlockRelation::Unknown — single-fork
+                                  v0; no fork-aware program-cache promotion.
+    demo.rs                     Synthetic system transfer that exercises the full path
+                                  without a snapshot. Reachable via --demo-transfer.
 proto/
   geyser.proto                  Yellowstone protobuf — defines the gRPC surface for MS6.
 ```
 
-Modules to be added in MS4–MS8: `replay/` (SVM driver), `grpc/` (tonic server).
+Modules to be added in MS5–MS8: `grpc/` (tonic server).
 
 ## Reference docs (outside this repo)
 

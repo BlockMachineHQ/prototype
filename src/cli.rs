@@ -117,6 +117,12 @@ pub struct CliArgs {
         value_parser = parse_pubkey,
     )]
     pub query_program: Vec<Pubkey>,
+
+    /// Run the MS4 hand-crafted system-transfer demo against an in-memory
+    /// store (no snapshot, no gossip). Validates the SVM driver wiring end-
+    /// to-end on any machine. Exits after the demo completes.
+    #[arg(long, env = "DEMO_TRANSFER", default_value_t = false)]
+    pub demo_transfer: bool,
 }
 
 fn parse_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {
