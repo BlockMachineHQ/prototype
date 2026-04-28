@@ -39,7 +39,9 @@ Stack-version status: **consolidated on `=4.0.0-beta.7` as of 2026-04-28** (Spik
 
 ```
 src/
-  main.rs                       tokio::main, wires modules
+  main.rs                       sync entry; wires modules. tokio is scoped to
+                                  the future grpc/ subsystem; the pipeline is
+                                  thread-based.
   cli.rs                        CliArgs (clap)
   gossip.rs                     Spy: ClusterInfo + GossipService wrapper, peer-wait loop
   query.rs                      --query-account / --query-program against AccountStore
@@ -54,9 +56,16 @@ src/
   state/                        SVM-direct in-memory state (D9 / MS2+MS3).
     store.rs                    AccountStore (RwLock<HashMap<Pubkey, AccountEntry>>).
     snapshot_loader.rs          extract .tar.zst -> walk accounts/<slot>.<id> -> upsert.
-    sysvars.rs                  Typed sysvar accessors (currently only read_clock).
-                                  Add EpochSchedule/Rent/SlotHashes/StakeHistory in MS4
-                                  on demand.
+    sysvars.rs                  Typed sysvar accessors. Currently read_clock +
+                                  read_epoch_schedule. Add Rent/SlotHashes/
+                                  StakeHistory in MS4–MS5 on demand.
+    leader_schedule.rs          Spike #12 resolution: build a vote-keyed
+                                  LeaderSchedule directly from store contents.
+                                  Walks Stake11... accounts, parses StakeStateV2,
+                                  aggregates effective stake per voter (warmup/
+                                  cooldown approximated — see module docs),
+                                  pairs with Vote111... accounts via
+                                  VoteAccount::try_from. Drives MS5 sigverify.
   replay/                       SVM driver (D9 / MS4).
     callback.rs                 StoreCallback: TransactionProcessingCallback over AccountStore.
     driver.rs                   ReplayDriver: builds TransactionBatchProcessor, registers
@@ -71,7 +80,10 @@ proto/
   geyser.proto                  Yellowstone protobuf — defines the gRPC surface for MS6.
 ```
 
-Modules to be added in MS5–MS8: `grpc/` (tonic server).
+Modules to be added in MS5–MS8: `grpc/` (tonic server). The grpc module owns
+its own multi-thread tokio runtime (built inside `main` and passed in, or
+constructed in `grpc::serve`); nothing else in the binary should pull tokio
+back into the substrate.
 
 ## Reference docs (outside this repo)
 

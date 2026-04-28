@@ -4,6 +4,7 @@
 //! account state. Single-fork only in v0 — see `docs/stages.md` "v0 explicit
 //! stubs."
 
+pub mod leader_schedule;
 pub mod snapshot_loader;
 pub mod store;
 pub mod sysvars;

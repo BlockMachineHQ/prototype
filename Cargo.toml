@@ -9,8 +9,16 @@ dotenvy = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# async runtime — used by main + future grpc layer
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync"] }
+# tokio is scoped: only `sync` is needed today, for the broadcast UpdateBus.
+# `Sender::send` is non-async and works without a runtime, so producers (the
+# replay driver) can publish from plain threads. The future grpc/ subsystem
+# (MS6) will own its own multi-thread runtime and add `rt-multi-thread` back
+# at that point — main is plain `fn main()` and the rest of the binary stays
+# threaded. This dodges the solana-net-utils sync-helpers-panic-in-tokio trap.
+tokio = { version = "1", features = ["sync"] }
+# Sync ctrl-c — main blocks on a recv_timeout off this handler instead of
+# pulling tokio::signal in just for shutdown.
+ctrlc = "3"
 
 # cli
 clap = { version = "4", features = ["derive", "env"] }
@@ -91,6 +99,22 @@ solana-fee-structure = "=3.0.0"
 solana-account = "=3.4.0"
 solana-clock = { version = "=3.0.1", features = ["serde"] }
 solana-transaction = "=3.1.0"
+# Leader-schedule sourcing without Bank (Spike #12 / unblocks MS5 sigverify).
+# Already in tree transitively via solana-ledger; pinning to that version.
+# agave-unstable-api needed because vote_keyed::LeaderSchedule lives behind
+# the same gate as everything else at beta.7.
+solana-leader-schedule = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+# `VoteAccount::try_from(AccountSharedData)` and `VoteAccountsHashMap` —
+# inputs to `LeaderSchedule::new`. Same gate.
+solana-vote = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+# StakeStateV2 + Delegation. We bincode-deserialize stake-account data from
+# the snapshot to recover (voter_pubkey, stake) tuples and aggregate per
+# vote account. `serde` feature enables the serde derive on StakeStateV2.
+# Don't enable `bincode` — that pulls solana-cpi/system-interface bumps we
+# don't need (we deserialize via `bincode::deserialize` directly).
+solana-stake-interface = { version = "=2.0.2", features = ["serde"] }
+# stake::id()/vote::id() — already in tree via solana-sdk-ids; explicit dep
+# already present above.
 # bincode v1 is what Solana sysvars are serialized with on the wire (snapshot
 # accounts, on-chain Sysvar::from_account_info). Already in tree transitively;
 # pinning to that version avoids duplicates.

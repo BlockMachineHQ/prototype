@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use cli::CliArgs;
@@ -20,8 +21,12 @@ pub mod shred;
 pub mod snapshot;
 pub mod state;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+// Plain sync entry. The pipeline (gossip, shred ingest, snapshot fetch+load,
+// replay) is thread-based — agave's own model. tokio shows up as a scoped
+// dependency only: `tokio::sync::broadcast` for the UpdateBus today, and the
+// future grpc/ subsystem (MS6) will spin up its own multi-thread runtime
+// inside that module. The rest of the binary stays runtime-free.
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = dotenvy::dotenv();
     tracing_subscriber::fmt::init();
 
@@ -42,8 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } = CliArgs::parse();
 
     if demo_transfer {
-        let outcome = tokio::task::spawn_blocking(replay::demo::run_system_transfer_demo)
-            .await?
+        let outcome = replay::demo::run_system_transfer_demo()
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
         tracing::info!(
             fee_payer = %outcome.fee_payer,
@@ -59,16 +63,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     tracing::info!(?entrypoints, "joining gossip");
-    // Spy::start calls solana_net_utils::get_cluster_shred_version, which
-    // spins up its own tokio runtime via block_on — illegal from inside
-    // #[tokio::main]. Hop to a blocking thread.
-    let spy = tokio::task::spawn_blocking({
-        let entrypoints = entrypoints.clone();
-        move || Spy::start(identity, &entrypoints, gossip_host)
-    })
-    .await??;
+    let spy = Spy::start(identity, &entrypoints, gossip_host)?;
 
-    spy.wait_for_peers(500, wait).await;
+    spy.wait_for_peers(500, wait);
     print_peers(&spy.cluster_info);
 
     // Bind TVU sockets and advertise BEFORE snapshot fetch — that way leaders
@@ -89,7 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if !skip_snapshot {
         // Snapshot peers take longer to appear in CRDS than ContactInfo.
         // Retry with backoff up to ~60s; if nothing appears, bail with a hint.
-        let peers = wait_for_snapshot_peers(&spy, Duration::from_secs(60)).await?;
+        let peers = wait_for_snapshot_peers(&spy, Duration::from_secs(60))?;
         tracing::info!(
             candidates = peers.len(),
             head_slot = peers[0].slot,
@@ -98,11 +95,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "selected snapshot peers",
         );
         let archives_dir = snapshot_archives_dir.clone();
-        let served_by = tokio::task::spawn_blocking({
-            let dir = archives_dir.clone();
-            move || snapshot::fetch::fetch_full_snapshot(peers, &dir)
-        })
-        .await??;
+        let served_by = snapshot::fetch::fetch_full_snapshot(peers, &archives_dir)?;
         tracing::info!(
             peer = %served_by.pubkey,
             rpc = %served_by.rpc_addr,
@@ -123,13 +116,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .ok_or("no full snapshot archive found after fetch")?;
         let archive_path = archive_info.path().to_path_buf();
         let extract_dir = ledger_dir.join("extracted");
-        let snapshot_meta = tokio::task::spawn_blocking({
-            let store = store.clone();
-            move || {
-                state::snapshot_loader::load_full_snapshot(&archive_path, &extract_dir, &store)
-            }
-        })
-        .await??;
+        let snapshot_meta =
+            state::snapshot_loader::load_full_snapshot(&archive_path, &extract_dir, &store)?;
         tracing::info!(
             bank_slot = snapshot_meta.slot,
             accounts_loaded = snapshot_meta.accounts_loaded,
@@ -140,7 +128,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // after a successful load, either the sysvar account is missing
         // (snapshot corruption) or Clock's wire format drifted from
         // solana-clock 3.0.1 (agave version mismatch).
-        match state::sysvars::read_clock(&store) {
+        let clock = state::sysvars::read_clock(&store);
+        match clock.as_ref() {
             Some(clock) => tracing::info!(
                 clock_slot = clock.slot,
                 clock_epoch = clock.epoch,
@@ -150,13 +139,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             None => tracing::warn!("clock sysvar missing or undecodable"),
         }
 
+        // Spike #12: derive the leader schedule from raw stake+vote accounts
+        // in the store. No Bank, no LeaderScheduleCache. Drives MS5 sigverify.
+        if let Some(clock) = clock {
+            match state::leader_schedule::build_leader_schedule(&store, clock.epoch) {
+                Ok((schedule, stats)) => {
+                    let preview: Vec<String> = schedule
+                        .get_slot_leaders()
+                        .iter()
+                        .take(8)
+                        .map(|l| l.id.to_string())
+                        .collect();
+                    tracing::info!(
+                        epoch = clock.epoch,
+                        slots_per_epoch = stats.slots_per_epoch,
+                        stake_accounts = stats.stake_accounts_walked,
+                        stake_decoded = stats.stake_accounts_decoded,
+                        vote_accounts_in_store = stats.vote_accounts_in_store,
+                        vote_accounts_with_stake = stats.vote_accounts_with_stake,
+                        vote_accounts_rejected = stats.vote_accounts_rejected,
+                        total_effective_stake = %stats.total_effective_stake,
+                        first_leaders = ?preview,
+                        "leader schedule built (Spike #12)",
+                    );
+                }
+                Err(e) => tracing::warn!(error = %e, "leader schedule build failed"),
+            }
+        }
+
         if !query_account.is_empty() || !query_program.is_empty() {
-            let store = store.clone();
-            let snapshot_slot = snapshot_meta.slot;
-            tokio::task::spawn_blocking(move || {
-                query::run(&store, snapshot_slot, &query_account, &query_program);
-            })
-            .await?;
+            query::run(&store, snapshot_meta.slot, &query_account, &query_program);
         }
 
         // Teach the shred prefilter the snapshot slot. `should_discard_shred`
@@ -176,12 +188,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let _ = (bus, store);
     }
 
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("ctrl-c received, shutting down");
+    let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+    ctrlc::set_handler(move || {
+        let _ = shutdown_tx.send(());
+    })
+    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+        format!("install ctrl-c handler: {e}").into()
+    })?;
+    match shutdown_rx.recv_timeout(Duration::from_secs(60 * 60 * 24)) {
+        Ok(()) => tracing::info!("ctrl-c received, shutting down"),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            tracing::info!("daily watchdog elapsed, shutting down")
         }
-        _ = tokio::time::sleep(Duration::from_secs(60 * 60 * 24)) => {
-            tracing::info!("daily watchdog elapsed, shutting down");
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            tracing::warn!("shutdown channel disconnected, shutting down")
         }
     }
 
@@ -191,23 +211,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-async fn wait_for_snapshot_peers(
+fn wait_for_snapshot_peers(
     spy: &Spy,
     timeout: Duration,
 ) -> Result<Vec<snapshot::fetch::SnapshotPeer>, Box<dyn std::error::Error + Send + Sync>> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = Instant::now() + timeout;
     loop {
         let peers = snapshot::fetch::pick_snapshot_peers(&spy.cluster_info)?;
         if !peers.is_empty() {
             return Ok(peers);
         }
-        if tokio::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(format!(
                 "no peer in CRDS advertised a full snapshot within {}s — try a longer --wait",
                 timeout.as_secs()
             )
             .into());
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        std::thread::sleep(Duration::from_secs(2));
     }
 }

@@ -80,7 +80,7 @@ impl Spy {
 
     /// Poll CRDS until `target` peers are visible or `timeout` elapses.
     /// Logs progress every 5s.
-    pub async fn wait_for_peers(&self, target: usize, timeout: Duration) {
+    pub fn wait_for_peers(&self, target: usize, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         let mut last_log = Instant::now();
         loop {
@@ -101,7 +101,7 @@ impl Spy {
                 tracing::info!(peers = n, target, "populating CRDS");
                 last_log = Instant::now();
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            std::thread::sleep(Duration::from_millis(500));
         }
     }
 
