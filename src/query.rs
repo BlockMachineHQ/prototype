@@ -1,19 +1,25 @@
-//! M2 sanity check. Resolve `--query-account` and `--query-program` against
-//! the freshly-loaded `Bank` so we can diff our state against `getAccountInfo`
-//! / `getProgramAccounts` at the same slot, before plumbing TVU/replay.
+//! Sanity check (was M2): resolve `--query-account` and `--query-program`
+//! against the SVM-direct in-memory store. Lets us diff our state vs.
+//! `getAccountInfo` / `getProgramAccounts` at the snapshot slot before
+//! wiring shred replay.
 //!
-//! Read-only — never mutates the bank.
+//! Read-only — never mutates the store.
+//!
+//! `--query-program` does a full-store linear scan (no secondary index). Fine
+//! for sanity checks on mainnet (~500k+ accounts walked in seconds); a real
+//! gPA replacement would need an owner-index.
 
 use solana_account::ReadableAccount;
-use solana_accounts_db::accounts_index::{ScanConfig, ScanOrder};
+use solana_clock::Slot;
 use solana_pubkey::Pubkey;
-use solana_runtime::bank::Bank;
 
-pub fn run(bank: &Bank, accounts: &[Pubkey], programs: &[Pubkey]) {
-    let slot = bank.slot();
+use crate::state::AccountStore;
+
+pub fn run(store: &AccountStore, snapshot_slot: Slot, accounts: &[Pubkey], programs: &[Pubkey]) {
+    let slot = snapshot_slot;
 
     for pk in accounts {
-        match bank.get_account(pk) {
+        match store.get(pk) {
             Some(acc) => tracing::info!(
                 slot,
                 pubkey = %pk,
@@ -32,23 +38,21 @@ pub fn run(bank: &Bank, accounts: &[Pubkey], programs: &[Pubkey]) {
         return;
     }
 
-    // ProgramId index was opted into via accounts_db_config(); without it,
-    // load_by_program falls back to a full scan and warns. ScanOrder::Unsorted
-    // matches RPC's gPA default and is cheaper.
-    let config = ScanConfig::new(ScanOrder::Unsorted);
     for pk in programs {
-        match bank.get_program_accounts(pk, &config) {
-            Ok(accs) => {
-                let total_lamports: u128 = accs.iter().map(|(_, a)| a.lamports() as u128).sum();
-                tracing::info!(
-                    slot,
-                    program = %pk,
-                    count = accs.len(),
-                    total_lamports,
-                    "query-program ok",
-                );
+        let mut count = 0usize;
+        let mut total_lamports = 0u128;
+        store.for_each(|_, acc| {
+            if acc.owner() == pk {
+                count += 1;
+                total_lamports += acc.lamports() as u128;
             }
-            Err(e) => tracing::warn!(slot, program = %pk, error = %e, "query-program failed"),
-        }
+        });
+        tracing::info!(
+            slot,
+            program = %pk,
+            count,
+            total_lamports,
+            "query-program ok",
+        );
     }
 }

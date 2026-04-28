@@ -38,14 +38,32 @@ thiserror = "2.0.18"
 solana-download-utils = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
 solana-runtime = "=4.0.0-beta.7"
 solana-ledger = "=4.0.0-beta.7"
-solana-accounts-db = "=4.0.0-beta.7"
+# dev-context-only-utils exposes AppendVec::new_from_file + the append_vec
+# module publicly. Required for the SVM-direct snapshot loader (MS2) to parse
+# accounts/<slot>.<id>.<size> files standalone without going through AccountsDb.
+solana-accounts-db = { version = "=4.0.0-beta.7", features = ["dev-context-only-utils"] }
 solana-entry = "=4.0.0-beta.7"
+# SVM-direct replay path (D9). solana-svm is the standalone SVM; we drive it
+# ourselves with a custom in-memory account store rather than going through
+# Bank+AccountsDb. Pinned to match the rest of the agave 4.0.0-beta.7 stack.
+#
+# litesvm 0.11 was evaluated as a time-saver but pulls a full 3.1.14 stack
+# transitively (agave-feature-set, solana-program-runtime, solana-builtins,
+# solana-svm-* family, solana-bpf-loader-program etc. all at 3.1.14). That
+# would reintroduce the dual-stack mess Spike #4 resolved on 2026-04-28. We
+# pay the 5 days of TransactionProcessingCallback + builtin registration
+# boilerplate ourselves to keep the tree on a single 4.0.0-beta.7 stack.
+solana-svm = "=4.0.0-beta.7"
 # Direct deps for the geyser notifier impl. Versions match what the rest of
 # the stack already resolves to in Cargo.lock — adding as direct deps does
 # not introduce duplicates.
 solana-account = "=3.4.0"
-solana-clock = "=3.0.1"
+solana-clock = { version = "=3.0.1", features = ["serde"] }
 solana-transaction = "=3.1.0"
+# bincode v1 is what Solana sysvars are serialized with on the wire (snapshot
+# accounts, on-chain Sysvar::from_account_info). Already in tree transitively;
+# pinning to that version avoids duplicates.
+bincode = "=1.3.3"
 # Receiver half of solana-streamer's EvictingSender is a crossbeam Receiver;
 # the version pin matches what the rest of the stack already resolves to.
 crossbeam-channel = "=0.5.15"
@@ -53,11 +71,20 @@ crossbeam-channel = "=0.5.15"
 # don't need it as a direct dep — solana_streamer::packet covers everything.
 # agave-snapshots — type definitions (SnapshotArchiveKind, SnapshotHash) used
 # at the snapshot::fetch boundary. solana-download-utils consumes these but
-# doesn't re-export them.
-agave-snapshots = "=4.0.0-beta.7"
+# doesn't re-export them. agave-unstable-api needed for streaming_unarchive_snapshot
+# in the SVM-direct loader (the feature is enabled transitively via solana-runtime
+# anyway, but make our direct usage explicit).
+agave-snapshots = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
 # solana-genesis-config 3.0.0 is what the rest of the 4.0.0-beta.7 stack
 # resolves to (lockfile-pinned). Adding here as a direct dep is safe.
 solana-genesis-config = "=3.0.0"
 # solana-genesis-utils — feature-gated behind agave-unstable-api. Used to
 # fetch+unpack genesis from the same RPC peer that served the snapshot.
 solana-genesis-utils = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+# tar + zstd: snapshot archive extraction for the SVM-direct loader (MS2).
+# Both already in tree transitively via agave-snapshots; pinning to those
+# resolved versions avoids introducing duplicates. We bypass agave's
+# hardened_unpack for v0 simplicity — production hardening (size limits,
+# path validation) is a v0.2 concern.
+tar = "=0.4.45"
+zstd = "=0.13.3"

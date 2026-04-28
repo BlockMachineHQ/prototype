@@ -7,6 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use std::net::IpAddr;
+
 use solana_gossip::{
     cluster_info::ClusterInfo,
     gossip_service::{GossipService, make_node},
@@ -37,6 +39,22 @@ impl Spy {
             .map_err(|e| std::io::Error::other(format!("get_cluster_shred_version: {e}")))?;
         tracing::info!(shred_version, "discovered cluster shred_version");
 
+        // agave's `ClusterInfo::gossip_contact_info` calls `set_gossip` with the
+        // user-supplied gossip_addr, then silently swallows the error if the IP
+        // is unspecified — `sanitize_socket` rejects `0.0.0.0` / `::`. Result:
+        // gossip works (socket binds to the unspecified interface fine), but
+        // `my_contact_info().gossip()` returns None and anything reading the
+        // advertised IP — TVU bind, RPC peers — explodes downstream. So if the
+        // user passed an unspecified IP, ask the entrypoint's ip-echo what our
+        // public IP is and advertise that instead.
+        let advertise_addr = if gossip_host.ip().is_unspecified() {
+            let public_ip = discover_public_ip(entrypoints, gossip_host.ip())?;
+            tracing::info!(%public_ip, "discovered public IP via ip-echo");
+            SocketAddr::new(public_ip, gossip_host.port())
+        } else {
+            gossip_host
+        };
+
         // make_node consumes Keypair; we own it via Arc — pull it out.
         let identity = Arc::into_inner(identity)
             .ok_or_else(|| std::io::Error::other("identity Arc has outstanding references"))?;
@@ -46,7 +64,7 @@ impl Spy {
             identity,
             entrypoints,
             exit.clone(),
-            Some(&gossip_host),
+            Some(&advertise_addr),
             shred_version,
             true,
             SocketAddrSpace::Global,
@@ -93,6 +111,25 @@ impl Spy {
             tracing::warn!(?e, "gossip service join failed");
         }
     }
+}
+
+/// Walk the entrypoint list asking each one's ip-echo server for our public IP.
+/// Returns the first successful response — agave's validator does the same.
+fn discover_public_ip(entrypoints: &[SocketAddr], bind_ip: IpAddr) -> std::io::Result<IpAddr> {
+    let mut last_err = None;
+    for entrypoint in entrypoints {
+        match solana_net_utils::get_public_ip_addr_with_binding(entrypoint, bind_ip) {
+            Ok(ip) => return Ok(ip),
+            Err(e) => {
+                tracing::warn!(%entrypoint, error = %e, "ip-echo public IP discovery failed");
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "no entrypoint reachable for public IP discovery: {:?}",
+        last_err
+    )))
 }
 
 pub fn print_peers(cluster_info: &ClusterInfo) {

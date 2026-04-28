@@ -1,8 +1,16 @@
 # BlockMachine — Shred → gRPC pipeline
 
-A Rust prototype that turns Solana shreds into a Yellowstone-compatible gRPC stream. Architecturally it's an in-process geyser plugin: implements the same notifier traits agave's geyser uses, wires them into AccountsDb at construction (before snapshot load), forwards each callback into a tokio broadcast bus that gRPC subscribers consume.
+A Rust prototype that turns Solana shreds into a Yellowstone-compatible gRPC stream.
 
-It is **not a validator**: no voting, no turbine retransmit, no RocksDB blockstore, no snapshot production. It downloads a snapshot, listens to shreds via TVU, replays via solana-runtime's `Bank`, and streams updates.
+**Architecture as of 2026-04-28 — D9 in `docs/business-plan.md` / MS1–MS8 in `docs/stages.md`:** SVM-direct. We drive `solana-svm` directly against a custom in-memory account store (`src/state/`) — no `solana-runtime::Bank`, no `AccountsDb`. Snapshot is parsed by walking append-vec files via `solana-accounts-db::accounts_file::AccountsFile` (gated on `dev-context-only-utils`); each stored account is upserted into `state::store::AccountStore` (`RwLock<HashMap<Pubkey, AccountEntry>>`). Updates emit through the broadcast bus in `src/geyser/bus.rs` directly from the SVM commit step (no `AccountsUpdateNotifierInterface` impl in the hot path; the legacy `geyser/notifiers.rs` shim is dead code pending removal).
+
+Hackathon deadline: **2026-05-12**. Tracker: `docs/stages.md`. Strategy: `docs/business-plan.md`.
+
+It is **not a validator**: no voting, no turbine retransmit, no RocksDB blockstore, no snapshot production. It downloads a snapshot, listens to shreds (TVU and/or Jito ShredStream — see `docs/architecture.md` "Shred ingress sources"), replays via `solana-svm`, and streams updates.
+
+**Strategic positioning lives in `docs/business-plan.md`** — read it before making business decisions, pricing claims, ICP-targeting, or anything customer-facing. Engineering decisions that have business implications (positioning, pricing, ICP) reference Decision IDs from that file (D1, D2, ...) and Risks (BR1, BR2, ...). The file has a self-improvement protocol; follow it.
+
+**Benchmark plan and results log: `docs/benchmarks.md`** — the only defensible source for "what does BlockMachine deliver." Vendor self-published numbers do not appear in customer materials.
 
 ## Build & run
 
@@ -25,22 +33,40 @@ cargo tree | grep -E '(bincode|wincode)'
 
 If `solana-signature` resolves to 3.4+, `solana-hash` to 4.3+, or two `wincode` versions appear, revert or add a `[patch.crates-io]` override.
 
-Also: the repo currently has a dual-version Solana stack — `solana-runtime 3.1.12` (direct) coexists with `solana-runtime 4.0.0-beta.7` (transitively via `solana-gossip`). M1 should consolidate on one (likely 4.0.0-beta.7 to match the gossip stack). Don't add `solana-ledger 3.1.12` while `solana-ledger 4.0.0-beta.7` is in the tree — that creates type ambiguity.
+Stack-version status: **consolidated on `=4.0.0-beta.7` as of 2026-04-28** (Spike #4 done). Don't reintroduce 3.1.12 crates; the dual-stack mess described in earlier commits is resolved.
 
-## Module map
+## Module map (current as of MS3 / 2026-04-28)
 
 ```
 src/
-  main.rs          tokio::main, wires modules
-  cli.rs           CliArgs (clap)
-  gossip.rs        Spy: ClusterInfo + GossipService wrapper, peer-wait loop
-  snapshot.rs      placeholder; M1 splits into snapshot/{fetch,load}.rs
-  workers/         legacy stubs; M1+ deletes and replaces with shred/, replay/, geyser/, grpc/
+  main.rs                       tokio::main, wires modules
+  cli.rs                        CliArgs (clap)
+  gossip.rs                     Spy: ClusterInfo + GossipService wrapper, peer-wait loop
+  query.rs                      --query-account / --query-program against AccountStore
+  snapshot/
+    fetch.rs                    pick_snapshot_peers + fetch_full/incremental_snapshot (HTTP)
+    load.rs                     LEGACY M1b Bank loader + prepare_genesis. Dead in main.rs;
+                                  prepare_genesis still useful for MS4 (genesis sysvars).
+                                  Schedule for cleanup post-MS4.
+  shred/
+    socket.rs                   bind_tvu (multi UDP), advertise via ClusterInfo::set_tvu_socket
+    receiver.rs                 solana_streamer::receiver per socket -> EvictingSender<PacketBatch>
+    prefilter.rs                ShredFetchStage::modify_packets port (should_discard_shred)
+  geyser/
+    bus.rs                      UpdateBus (tokio::broadcast<Update>) — kept active.
+    notifiers.rs                LEGACY AccountsUpdateNotifierShim. Not wired in main.rs.
+                                  Schedule for removal post-MS4.
+  state/                        SVM-direct in-memory state (D9 / MS2+MS3).
+    store.rs                    AccountStore (RwLock<HashMap<Pubkey, AccountEntry>>).
+    snapshot_loader.rs          extract .tar.zst -> walk accounts/<slot>.<id> -> upsert.
+    sysvars.rs                  Typed sysvar accessors (currently only read_clock).
+                                  Add EpochSchedule/Rent/SlotHashes/StakeHistory in MS4
+                                  on demand.
 proto/
-  geyser.proto     Yellowstone protobuf — defines the maximum gRPC feature surface
+  geyser.proto                  Yellowstone protobuf — defines the gRPC surface for MS6.
 ```
 
-After M1+ the `src/` layout will look like the diagram in `docs/architecture.md`. Until each stage lands, the modules below are placeholders.
+Modules to be added in MS4–MS8: `replay/` (SVM driver), `grpc/` (tonic server).
 
 ## Reference docs (outside this repo)
 
@@ -53,12 +79,13 @@ Read these BEFORE re-implementing any pipeline stage. The plan deliberately poin
 
 ## Plan
 
-The full staged plan (M0–M12) is at `~/.claude/plans/he-intention-of-this-sparkling-puzzle.md`. Stage status lives in `docs/stages.md`.
+The full staged plan (M0–M12, plus M3.5 source-agnostic shred receiver) is at `~/.claude/plans/he-intention-of-this-sparkling-puzzle.md`. Stage status lives in `docs/stages.md`. Strategy/positioning/decisions in `docs/business-plan.md`. Benchmark methodology and results in `docs/benchmarks.md`.
 
 ## "Verify before changing" rules
 
-- Don't bump `solana-hash`, `solana-signature`, `solana-bls-signatures`, `solana-runtime`, `solana-keypair`, `solana-pubkey`, `solana-gossip`, `solana-streamer`, `solana-net-utils`, `agave-votor-messages`, or `agave-bls-cert-verify` without re-auditing the wincode dep tree.
+- Don't bump `solana-hash`, `solana-signature`, `solana-bls-signatures`, `solana-runtime`, `solana-svm`, `solana-keypair`, `solana-pubkey`, `solana-gossip`, `solana-streamer`, `solana-net-utils`, `agave-votor-messages`, or `agave-bls-cert-verify` without re-auditing the wincode dep tree.
 - Don't add a new `solana-*` / `agave-*` crate at a version that introduces a duplicate of any already-resolved version. Check `cargo tree` first.
+- Don't add `litesvm` — its 0.11 release pulls a full 3.1.14 stack (agave-feature-set, solana-program-runtime, solana-svm-* family, solana-bpf-loader-program, etc.) that reintroduces the dual stack Spike #4 resolved. Drive `solana-svm` directly instead. See D9.
 - Don't write documentation comments that describe what code does — names already do that. Comment WHY only when non-obvious (workarounds, invariants, surprising behavior).
 - Don't add error handling for cases that can't happen. Trust internal code; validate at boundaries (CLI, gRPC, network).
 - Don't introduce abstractions for hypothetical future requirements. Three similar lines beats a premature trait.

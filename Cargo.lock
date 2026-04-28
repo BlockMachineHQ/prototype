@@ -1046,6 +1046,7 @@ name = "blockmachine-service"
 version = "0.1.0"
 dependencies = [
  "agave-snapshots",
+ "bincode",
  "clap 4.6.1",
  "crossbeam-channel",
  "dotenvy",
@@ -1067,11 +1068,14 @@ dependencies = [
  "solana-signature",
  "solana-signer",
  "solana-streamer",
+ "solana-svm",
  "solana-transaction",
+ "tar",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zstd",
 ]
 
 [[package]]
@@ -5437,6 +5441,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "efc0ed36decb689413b9da5d57f2be49eea5bebb3cf7897015167b0c4336e731"
 dependencies = [
  "bincode",
+ "qualifier_attr",
  "serde",
  "serde_bytes",
  "serde_derive",
@@ -5539,6 +5544,7 @@ dependencies = [
  "modular-bitfield",
  "num_cpus",
  "num_enum",
+ "qualifier_attr",
  "rand 0.9.4",
  "rayon",
  "seqlock",
@@ -5552,6 +5558,7 @@ dependencies = [
  "solana-fee-calculator",
  "solana-genesis-config",
  "solana-hash 4.2.0",
+ "solana-keypair",
  "solana-lattice-hash",
  "solana-measure",
  "solana-message",
@@ -5559,9 +5566,12 @@ dependencies = [
  "solana-nohash-hasher",
  "solana-pubkey 4.1.0",
  "solana-rayon-threadlimit",
+ "solana-rent 3.1.0",
  "solana-reward-info",
  "solana-sha256-hasher",
+ "solana-signer",
  "solana-slot-hashes",
+ "solana-stake-interface",
  "solana-svm-transaction",
  "solana-system-interface 3.2.0",
  "solana-sysvar",
@@ -5569,6 +5579,7 @@ dependencies = [
  "solana-transaction",
  "solana-transaction-context",
  "solana-transaction-error",
+ "solana-vote-program",
  "spl-generic-token",
  "static_assertions",
  "tempfile",
@@ -6087,9 +6098,9 @@ dependencies = [
 
 [[package]]
 name = "solana-curve25519"
-version = "3.1.12"
+version = "3.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2eb091ac9c1e4d51c3cd1893444aee607cd1b0173c4ba0b557f8960844f44a1b"
+checksum = "5aff7432cdf2ec6a44ac06b4d64d2ee006f6c0066d6456e032a7fe25be40cd5c"
 dependencies = [
  "bytemuck",
  "bytemuck_derive",
@@ -8653,7 +8664,7 @@ checksum = "879a9ebad0d77383d3ea71e7de50503554961ff0f4ef6cbca39ad126e6f6da3a"
 dependencies = [
  "bytemuck",
  "solana-account-info",
- "solana-curve25519 3.1.12",
+ "solana-curve25519 3.1.14",
  "solana-instruction",
  "solana-instructions-sysvar",
  "solana-msg",

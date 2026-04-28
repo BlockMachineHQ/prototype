@@ -5,9 +5,11 @@ use std::time::Duration;
 use clap::Parser;
 use cli::CliArgs;
 
-use crate::geyser::{AccountsUpdateNotifierShim, UpdateBus};
+use agave_snapshots::snapshot_archive_info::SnapshotArchiveInfoGetter;
+
+use crate::geyser::UpdateBus;
 use crate::gossip::{Spy, print_peers};
-use crate::snapshot::load::LedgerLayout;
+use crate::state::AccountStore;
 
 pub mod cli;
 pub mod geyser;
@@ -15,6 +17,7 @@ pub mod gossip;
 pub mod query;
 pub mod shred;
 pub mod snapshot;
+pub mod state;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -62,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )?;
 
     let bus = UpdateBus::default();
-    let notifier = AccountsUpdateNotifierShim::new(bus.clone());
+    let store = AccountStore::new();
 
     if !skip_snapshot {
         // Snapshot peers take longer to appear in CRDS than ContactInfo.
@@ -81,79 +84,77 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             move || snapshot::fetch::fetch_full_snapshot(peers, &dir)
         })
         .await??;
-        let rpc_addr = served_by.rpc_addr;
         tracing::info!(
             peer = %served_by.pubkey,
-            rpc = %rpc_addr,
+            rpc = %served_by.rpc_addr,
             slot = served_by.slot,
             incremental_tip = ?served_by.incremental.map(|(s, _)| s),
             dir = %archives_dir.display(),
             "full snapshot downloaded",
         );
 
-        let got_incr = tokio::task::spawn_blocking({
-            let dir = archives_dir.clone();
-            let peer = served_by;
-            move || snapshot::fetch::fetch_incremental_snapshot(&peer, &dir).map(|ok| (ok, peer))
-        })
-        .await??;
-        let (incremental_landed, served_by) = got_incr;
-        if incremental_landed {
-            tracing::info!(
-                slot = served_by.incremental.map(|(s, _)| s),
-                "incremental snapshot downloaded",
-            );
-        }
-
-        let layout = LedgerLayout::new(&ledger_dir);
-        let genesis = tokio::task::spawn_blocking({
-            let layout_root = layout.root.clone();
-            move || snapshot::load::prepare_genesis(&rpc_addr, &layout_root)
-        })
-        .await??;
-        tracing::info!(hash = %genesis.hash(), "genesis loaded");
-
-        let load_exit = Arc::new(AtomicBool::new(false));
-        let (bank_forks, hashes) = tokio::task::spawn_blocking({
-            let archives_dir = archives_dir.clone();
-            let notifier = notifier.clone();
-            let load_exit = load_exit.clone();
-            move || snapshot::load::load_bank_forks(&genesis, &archives_dir, &layout, notifier, load_exit)
+        // SVM-direct loader (D9 / MS2): extract the .tar.zst and parse the
+        // append-vec accounts into our in-memory store. Skips Bank/AccountsDb.
+        // We pull the actual archive path from agave-snapshots's path helper
+        // rather than reconstructing the filename — the on-disk format
+        // (.tar.zst vs .tar.bz2, hash encoding) is agave's choice, not ours.
+        let archive_info = agave_snapshots::paths::get_highest_full_snapshot_archive_info(
+            &archives_dir,
+        )
+        .ok_or("no full snapshot archive found after fetch")?;
+        let archive_path = archive_info.path().to_path_buf();
+        let extract_dir = ledger_dir.join("extracted");
+        let snapshot_meta = tokio::task::spawn_blocking({
+            let store = store.clone();
+            move || {
+                state::snapshot_loader::load_full_snapshot(&archive_path, &extract_dir, &store)
+            }
         })
         .await??;
         tracing::info!(
-            full_slot = hashes.full.0.0,
-            full_hash = %hashes.full.0.1.0,
-            "bank forks ready",
+            bank_slot = snapshot_meta.slot,
+            accounts_loaded = snapshot_meta.accounts_loaded,
+            "snapshot loaded into in-memory store",
         );
 
+        // MS3 sanity: prove the bincode roundtrip on Clock. If this is None
+        // after a successful load, either the sysvar account is missing
+        // (snapshot corruption) or Clock's wire format drifted from
+        // solana-clock 3.0.1 (agave version mismatch).
+        match state::sysvars::read_clock(&store) {
+            Some(clock) => tracing::info!(
+                clock_slot = clock.slot,
+                clock_epoch = clock.epoch,
+                unix_ts = clock.unix_timestamp,
+                "clock sysvar read",
+            ),
+            None => tracing::warn!("clock sysvar missing or undecodable"),
+        }
+
         if !query_account.is_empty() || !query_program.is_empty() {
-            let bank = bank_forks.read().unwrap().root_bank();
+            let store = store.clone();
+            let snapshot_slot = snapshot_meta.slot;
             tokio::task::spawn_blocking(move || {
-                query::run(&bank, &query_account, &query_program);
+                query::run(&store, snapshot_slot, &query_account, &query_program);
             })
             .await?;
         }
 
-        // Once the bank is loaded, teach the shred prefilter the rooted slot.
-        // should_discard_shred uses this to drop ancient repair-loops; without
-        // it we'd accept everything until M5/M7 wires replay.
-        {
-            let bank = bank_forks.read().unwrap().root_bank();
-            shred_stage.filter.set_root(bank.slot());
-            shred_stage.filter.set_max_slot(bank.slot().saturating_add(1024));
-        }
+        // Teach the shred prefilter the snapshot slot. `should_discard_shred`
+        // uses this to drop ancient repair-loops; without it we'd accept
+        // everything until MS3+MS4 wire replay.
+        shred_stage.filter.set_root(snapshot_meta.slot);
+        shred_stage
+            .filter
+            .set_max_slot(snapshot_meta.slot.saturating_add(1024));
 
-        // Hold bank_forks for the lifetime of the process — AccountsDb's
-        // background threads expect it. Subsequent milestones will move this
-        // into a shared service struct.
-        let _bank_forks = bank_forks;
-        let _ = (bus, load_exit);
+        let _ = bus;
+        let _ = store;
     } else {
         if !query_account.is_empty() || !query_program.is_empty() {
             tracing::warn!("--query-* ignored because --skip-snapshot is set");
         }
-        let _ = (bus, notifier);
+        let _ = (bus, store);
     }
 
     tokio::select! {

@@ -52,10 +52,13 @@
    └─┬────────────────┘                               │
      │                                                │
      ▼                                                │
-   ┌──────────────────┐                               │
-   │ shred receiver   │ ◄─UDP TVU + TVU-fwd           │
-   │ (OS threads)     │                               │
-   └──────────────────┘                               │
+   ┌────────────────────────────────────────────────┐
+   │ ShredSource fanout (M3 + M3.5)                 │
+   │  ├─ TvuSocketReceiver     ◄─UDP TVU             │
+   │  └─ JitoShredStreamClient ◄─Jito gRPC           │
+   │  both push → shared EvictingSender<PacketBatch> │
+   │  FEC layer dedups (slot, fec_set, shred_idx)    │
+   └────────────────────────────────────────────────┘
                                                       │
    ┌──────────────────┐                               │
    │ vote aggregator  │ ──CONFIRMED/FINALIZED─────────┘
@@ -66,6 +69,20 @@
    │ repair (M12)     │ ──serve_repair UDP (deferred unless TVU delivery <90%)
    └──────────────────┘
 ```
+
+## Shred ingress sources (M3 + M3.5)
+
+The receive layer is a `ShredSource` trait, not a UDP-specific function. This decouples *how* shreds enter the pipeline from the FEC/sigverify/decode stages. Both implementations push `PacketBatch` into the same `EvictingSender<PacketBatch>` of capacity `1024 * 64`.
+
+| Source | When to use | Pros | Cons |
+|---|---|---|---|
+| `TvuSocketReceiver` (M3) | Default, free, no third-party deps | No vendor relationship, no auth, no $; observes turbine fanout exactly like a leaf validator | Single-ingress; without stake, ~70–90% delivery rate; cannot beat multi-validator multiplexing on first-shred latency |
+| `JitoShredStreamClient` (M3.5) | Latency-sensitive customers who already pay Jito | Inherits Jito's multi-leader fanout; first-shred latency typically ahead of TVU-only | Requires customer-supplied Jito auth; pipeline becomes dependent on Jito's product lifecycle (see `business-plan.md` BR1) |
+| Both simultaneously | Production deployments wanting redundancy and latency floor | Multi-source dedup at FEC layer; resilient to either source degrading | Slightly more CPU on dedup; two failure surfaces to monitor |
+
+**Dedup mechanism:** none required at ingress. The FEC layer's `BTreeMap<ErasureSetId, FecSetBuffer>` keys by `(slot, fec_set_index, shred_index)`; a shred arriving twice from two sources is naturally idempotent — second insert is a no-op. `should_discard_shred` runs on every received packet regardless of source.
+
+Business rationale and decision history: `docs/business-plan.md` D1, D2.
 
 ## Why agave's geyser model is synchronous (and we mirror it)
 
