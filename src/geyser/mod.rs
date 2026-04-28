@@ -1,3 +1,3 @@
 pub mod bus;
 
-pub use bus::{AccountUpdate, Update, UpdateBus};
+pub use bus::{AccountUpdate, SlotUpdate, Update, UpdateBus};

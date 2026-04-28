@@ -123,6 +123,23 @@ pub struct CliArgs {
     /// to-end on any machine. Exits after the demo completes.
     #[arg(long, env = "DEMO_TRANSFER", default_value_t = false)]
     pub demo_transfer: bool,
+
+    /// Bind address for the Yellowstone-compatible gRPC server (MS6). v0
+    /// serves plaintext h2 only — TLS is a v0.2 concern. Pair with
+    /// `--no-grpc` to skip starting the server entirely (e.g. shred-only
+    /// smoke tests).
+    #[arg(
+        long,
+        env = "GRPC_BIND",
+        default_value = "127.0.0.1:10000",
+        value_parser = parse_addr,
+    )]
+    pub grpc_bind: SocketAddr,
+
+    /// Disable the gRPC server. Useful for shred-only or snapshot-only smoke
+    /// tests where the server would just bind a port for nothing.
+    #[arg(long, env = "NO_GRPC", default_value_t = false)]
+    pub no_grpc: bool,
 }
 
 fn parse_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {
@@ -137,6 +154,7 @@ fn parse_addr(s: &str) -> Result<SocketAddr, std::io::Error> {
         )
     })
 }
+
 
 fn parse_secs(s: &str) -> Result<Duration, std::num::ParseIntError> {
     s.parse::<u64>().map(Duration::from_secs)

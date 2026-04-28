@@ -30,6 +30,7 @@ use solana_hash::Hash;
 use solana_transaction::sanitized::SanitizedTransaction;
 use solana_transaction::versioned::sanitized::SanitizedVersionedTransaction;
 
+use crate::geyser::{SlotUpdate, Update};
 use crate::replay::ReplayDriver;
 use crate::replay::alt::StoreAddressLoader;
 use crate::shred::DecodedFecSet;
@@ -104,7 +105,16 @@ fn process_set(
     stats: &mut FeedStats,
 ) {
     stats.sets_received = stats.sets_received.saturating_add(1);
-    stats.last_slot = decoded.slot;
+    if decoded.slot != stats.last_slot {
+        // Slot boundary: emit one Slot update so subscribers tracking slot
+        // progression see it. v0 always reports Processed — there's no
+        // commitment ladder yet.
+        driver.bus.send(Update::Slot(SlotUpdate {
+            slot: decoded.slot,
+            parent: None,
+        }));
+        stats.last_slot = decoded.slot;
+    }
 
     // Tag every Update::Account this batch emits with the right slot. The
     // single-fork driver mutates a shared AtomicU64 — concurrent feed threads

@@ -15,6 +15,7 @@ use crate::state::AccountStore;
 pub mod cli;
 pub mod geyser;
 pub mod gossip;
+pub mod grpc;
 pub mod query;
 pub mod replay;
 pub mod shred;
@@ -44,6 +45,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         query_account,
         query_program,
         demo_transfer,
+        grpc_bind,
+        no_grpc,
     } = CliArgs::parse();
 
     if demo_transfer {
@@ -82,6 +85,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let bus = UpdateBus::default();
     let store = AccountStore::new();
+    let mut grpc_driver: Option<Arc<replay::ReplayDriver>> = None;
+    let mut grpc_snapshot_slot: u64 = 0;
 
     if !skip_snapshot {
         // Snapshot peers take longer to appear in CRDS than ContactInfo.
@@ -231,7 +236,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "SVM-feed wired to decoded FEC sets",
         );
 
-        let _ = bus;
+        grpc_driver = Some(driver);
+        grpc_snapshot_slot = snapshot_meta.slot;
         let _ = store;
     } else {
         if !query_account.is_empty() || !query_program.is_empty() {
@@ -241,8 +247,20 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // back up and the upstream stages keep pumping (useful for bare-shred
         // smoke tests against `--skip-snapshot`).
         shred_stage.attach_thread(shred::spawn_drain(decoded_rx));
-        let _ = (bus, store);
+        let _ = store;
     }
+
+    let grpc_handle = if no_grpc {
+        tracing::info!("grpc server disabled (--no-grpc)");
+        None
+    } else {
+        Some(grpc::serve(
+            grpc_bind,
+            bus.clone(),
+            grpc_driver.clone(),
+            grpc_snapshot_slot,
+        )?)
+    };
 
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
     ctrlc::set_handler(move || {
@@ -263,6 +281,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     shred_exit.store(true, std::sync::atomic::Ordering::Relaxed);
     shred_stage.join();
+    if let Some(h) = grpc_handle {
+        h.shutdown();
+    }
     spy.shutdown();
     Ok(())
 }

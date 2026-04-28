@@ -11,6 +11,7 @@ pub const DEFAULT_BUS_CAPACITY: usize = 1024;
 #[derive(Debug, Clone)]
 pub enum Update {
     Account(AccountUpdate),
+    Slot(SlotUpdate),
     EndOfSnapshotRestore,
 }
 
@@ -26,6 +27,17 @@ pub struct AccountUpdate {
     pub write_version: u64,
     pub is_startup: bool,
     pub txn_signature: Option<[u8; 64]>,
+}
+
+/// Slot-boundary marker. v0 only emits one status — Processed — when the
+/// SVM-feed advances to a new slot. The commitment ladder (Confirmed,
+/// Finalized) lands at MS10 alongside the vote aggregator. Parent is left
+/// empty for v0; reconstructing parents would need either a slot-meta shred
+/// (M3 doesn't decode those today) or a separate lookup, neither cheap.
+#[derive(Debug, Clone)]
+pub struct SlotUpdate {
+    pub slot: u64,
+    pub parent: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
