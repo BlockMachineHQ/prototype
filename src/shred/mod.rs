@@ -25,13 +25,19 @@ pub struct ShredStage {
     threads: Vec<JoinHandle<()>>,
 }
 
+/// Spawn the shred substrate. Returns the stage handle and the decoded-FEC-set
+/// receiver — `main` decides what consumes it (a placeholder drain pre-snapshot,
+/// the SVM-feed stage post-snapshot once the [`crate::replay::ReplayDriver`]
+/// exists). Splitting it out avoids holding a Receiver inside ShredStage when
+/// we know `crossbeam_channel::Receiver` is mpmc and wouldn't survive being
+/// cloned across both consumers.
 pub fn spawn(
     cluster_info: &ClusterInfo,
     port_range: PortRange,
     num_sockets: usize,
     recv_buffer_size: Option<usize>,
     exit: Arc<AtomicBool>,
-) -> std::io::Result<ShredStage> {
+) -> std::io::Result<(ShredStage, crossbeam_channel::Receiver<DecodedFecSet>)> {
     let bound = socket::bind_tvu(cluster_info, port_range, num_sockets, recv_buffer_size)?;
     tracing::info!(
         advertised = %bound.advertised,
@@ -51,15 +57,15 @@ pub fn spawn(
     threads.push(pre.thread);
     threads.push(sv.thread);
     threads.push(dec.thread);
-    threads.push(drain_thread(dec.downstream));
 
-    Ok(ShredStage {
+    let stage = ShredStage {
         advertised: bound.advertised,
         filter,
         stats: pre.stats,
         slot_pubkeys,
         threads,
-    })
+    };
+    Ok((stage, dec.downstream))
 }
 
 impl ShredStage {
@@ -72,13 +78,19 @@ impl ShredStage {
             }
         }
     }
+
+    /// Append a thread's join handle to the stage. Used by `main` to fold the
+    /// SVM-feed thread (or, pre-snapshot, the placeholder drain) into the
+    /// stage's join set so a single `ShredStage::join` cleans everything up.
+    pub fn attach_thread(&mut self, handle: JoinHandle<()>) {
+        self.threads.push(handle);
+    }
 }
 
-/// Placeholder consumer until the SVM-feed stage lands. Drains the decode
-/// output so the bounded channel doesn't back up; counts decoded FEC sets
-/// + total entries + total transactions so the MS5 gate ("decoded tx
-/// signatures match RPC for 10 sampled slots") can be eyeballed from logs.
-fn drain_thread(rx: crossbeam_channel::Receiver<DecodedFecSet>) -> JoinHandle<()> {
+/// Placeholder consumer used pre-snapshot. Drains the decode output so the
+/// bounded channel doesn't back up while we wait for the snapshot+driver to
+/// come up; once the SVM-feed takes over, this thread is replaced.
+pub fn spawn_drain(rx: crossbeam_channel::Receiver<DecodedFecSet>) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("solBlockMShredDrn".into())
         .spawn(move || {
@@ -99,7 +111,7 @@ fn drain_thread(rx: crossbeam_channel::Receiver<DecodedFecSet>) -> JoinHandle<()
                         sets,
                         entries,
                         transactions,
-                        "shred drain (post-decode, pre-SVM-feed placeholder)"
+                        "shred drain (pre-snapshot, no driver yet)",
                     );
                     last_log = std::time::Instant::now();
                     sets = 0;

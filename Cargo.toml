@@ -99,6 +99,12 @@ solana-fee-structure = "=3.0.0"
 solana-account = "=3.4.0"
 solana-clock = { version = "=3.0.1", features = ["serde"] }
 solana-transaction = "=3.1.0"
+solana-transaction-error = "=3.2.0"
+# ALT resolution at the SVM-feed boundary (MS5). bincode + bytemuck features
+# gate `AddressLookupTable::deserialize`; both are already enabled
+# transitively by other crates in tree, but pinning here makes the dependency
+# explicit so an upstream feature drop wouldn't break us silently.
+solana-address-lookup-table-interface = { version = "=3.0.1", features = ["bincode", "bytemuck"] }
 # Leader-schedule sourcing without Bank (Spike #12 / unblocks MS5 sigverify).
 # Already in tree transitively via solana-ledger; pinning to that version.
 # agave-unstable-api needed because vote_keyed::LeaderSchedule lives behind

@@ -70,9 +70,13 @@ pub struct ReplayDriver {
     pub processor: TransactionBatchProcessor<SingleForkGraph>,
     pub fork_graph: SvmArc<SvmRwLock<SingleForkGraph>>,
     pub feature_set: SVMFeatureSet,
-    /// Mirror of the slot we passed to `new_uninitialized`. The processor
-    /// keeps `slot` private; we need it for commit-time tagging.
-    slot: Slot,
+    /// Slot tag for commit-time `Update::Account` events. Starts at the
+    /// snapshot slot and is bumped by the SVM-feed stage as it advances
+    /// through replayed FEC sets. The processor's *internal* slot stays at
+    /// construction-time — for v0 single-fork that's a cosmetic detail (no
+    /// fork-aware program-cache promotion) so we don't bother rebuilding the
+    /// processor every slot.
+    slot: AtomicU64,
     write_version_counter: AtomicU64,
 }
 
@@ -133,9 +137,17 @@ impl ReplayDriver {
             processor,
             fork_graph,
             feature_set,
-            slot,
+            slot: AtomicU64::new(slot),
             write_version_counter: AtomicU64::new(write_version_seed),
         }
+    }
+
+    pub fn current_slot(&self) -> Slot {
+        self.slot.load(Ordering::Relaxed)
+    }
+
+    pub fn set_slot(&self, slot: Slot) {
+        self.slot.store(slot, Ordering::Relaxed);
     }
 
     /// Populates the SVM's sysvar cache from the store. Call after the store
@@ -233,7 +245,7 @@ impl ReplayDriver {
     }
 
     fn commit_account(&self, pubkey: Pubkey, account: solana_account::AccountSharedData) {
-        let slot = self.slot;
+        let slot = self.slot.load(Ordering::Relaxed);
         let write_version = self.write_version_counter.fetch_add(1, Ordering::Relaxed);
 
         self.bus.send(Update::Account(AccountUpdate {

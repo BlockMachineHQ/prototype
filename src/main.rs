@@ -72,7 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // start sending us shreds while the (slow) snapshot download runs, and
     // by the time the bank is loaded our shred buffers already have data.
     let shred_exit = Arc::new(AtomicBool::new(false));
-    let shred_stage = shred::spawn(
+    let (mut shred_stage, decoded_rx) = shred::spawn(
         &spy.cluster_info,
         tvu_port_range,
         tvu_sockets,
@@ -129,6 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // (snapshot corruption) or Clock's wire format drifted from
         // solana-clock 3.0.1 (agave version mismatch).
         let clock = state::sysvars::read_clock(&store);
+        let snapshot_epoch = clock.as_ref().map(|c| c.epoch).unwrap_or(0);
         match clock.as_ref() {
             Some(clock) => tracing::info!(
                 clock_slot = clock.slot,
@@ -203,12 +204,43 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .filter
             .set_max_slot(snapshot_meta.slot.saturating_add(1024));
 
+        // SVM-feed (MS5): consumes decoded FEC sets and drives them through the
+        // SVM driver. Constructed AFTER snapshot load so the store + sysvar
+        // cache are populated. Pre-snapshot FEC sets that arrived between
+        // `shred::spawn` and now are still buffered in `decoded_rx` (bounded
+        // 8192) — most are pre-snapshot junk we'd reject anyway via the
+        // prefilter's root, so a quick drain on this side flushes them.
+        let driver = Arc::new(replay::ReplayDriver::new(
+            store.clone(),
+            bus.clone(),
+            snapshot_meta.slot,
+            snapshot_epoch,
+            0,
+        ));
+        driver.refresh_sysvar_cache();
+
+        let feed = replay::feed::spawn(
+            decoded_rx,
+            driver.clone(),
+            store.clone(),
+            shred_exit.clone(),
+        );
+        shred_stage.attach_thread(feed.thread);
+        tracing::info!(
+            snapshot_slot = snapshot_meta.slot,
+            "SVM-feed wired to decoded FEC sets",
+        );
+
         let _ = bus;
         let _ = store;
     } else {
         if !query_account.is_empty() || !query_program.is_empty() {
             tracing::warn!("--query-* ignored because --skip-snapshot is set");
         }
+        // No driver to feed; drain decoded FEC sets so the channel doesn't
+        // back up and the upstream stages keep pumping (useful for bare-shred
+        // smoke tests against `--skip-snapshot`).
+        shred_stage.attach_thread(shred::spawn_drain(decoded_rx));
         let _ = (bus, store);
     }
 
