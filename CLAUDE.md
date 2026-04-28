@@ -2,7 +2,7 @@
 
 A Rust prototype that turns Solana shreds into a Yellowstone-compatible gRPC stream.
 
-**Architecture as of 2026-04-28 — D9 in `docs/business-plan.md` / MS1–MS8 in `docs/stages.md`:** SVM-direct. We drive `solana-svm` directly against a custom in-memory account store (`src/state/`) — no `solana-runtime::Bank`, no `AccountsDb`. Snapshot is parsed by walking append-vec files via `solana-accounts-db::accounts_file::AccountsFile` (gated on `dev-context-only-utils`); each stored account is upserted into `state::store::AccountStore` (`RwLock<HashMap<Pubkey, AccountEntry>>`). Replay drives `TransactionBatchProcessor` from `src/replay/driver.rs` against a `StoreCallback`; on successful tx commit, account writes go through `bus.send(Update::Account(...))` from the same code path that mutates the store. There is no `AccountsUpdateNotifierInterface` impl — the legacy notifier shim was removed post-MS4. MS4 gate is met against an in-memory demo (`--demo-transfer`); the on-snapshot version waits for a Linux box.
+**Architecture as of 2026-04-28 — D9 in `docs/business-plan.md` / MS1–MS8 in `docs/stages.md`:** SVM-direct. We drive `solana-svm` directly against a custom in-memory account store (`src/state/`) — no `solana-runtime::Bank`, no `AccountsDb`. Snapshot is parsed by walking append-vec files via `solana-accounts-db::accounts_file::AccountsFile` (gated on `dev-context-only-utils`); each stored account is upserted into `state::store::AccountStore` (`RwLock<HashMap<Pubkey, AccountEntry>>`). Replay drives `TransactionBatchProcessor` from `src/replay/driver.rs` against a `StoreCallback`; on successful tx commit, account writes go through `bus.send(Update::Account(...))` from the same code path that mutates the store. There is no `AccountsUpdateNotifierInterface` impl — the legacy notifier shim was removed post-MS4. MS4 gate is met against an in-memory demo (`--demo-transfer`); the on-snapshot and MS5 live-mainnet gates wait for a Linux box. **MS5 code is fully landed** (sigverify + FEC decode + SVM-feed stages); next code milestone is MS6 (gRPC server).
 
 Hackathon submission window closes **2026-05-10** (last day); we target **submit by 2026-05-09** with **code freeze 2026-05-07** so 8th–9th are demo + correctness + README only. Tracker: `docs/stages.md`. Strategy: `docs/business-plan.md`.
 
@@ -35,13 +35,14 @@ If `solana-signature` resolves to 3.4+, `solana-hash` to 4.3+, or two `wincode` 
 
 Stack-version status: **consolidated on `=4.0.0-beta.7` as of 2026-04-28** (Spike #4 done). Don't reintroduce 3.1.12 crates; the dual-stack mess described in earlier commits is resolved.
 
-## Module map (current as of MS4 / 2026-04-28)
+## Module map (current as of MS5 code-complete / 2026-04-28)
 
 ```
 src/
-  main.rs                       sync entry; wires modules. tokio is scoped to
-                                  the future grpc/ subsystem; the pipeline is
-                                  thread-based.
+  main.rs                       sync entry; wires gossip → snapshot → store →
+                                  shred substrate → SVM-feed. tokio is scoped
+                                  to the bus + future grpc/ subsystem; the
+                                  pipeline is thread-based.
   cli.rs                        CliArgs (clap)
   gossip.rs                     Spy: ClusterInfo + GossipService wrapper, peer-wait loop
   query.rs                      --query-account / --query-program against AccountStore
@@ -51,6 +52,16 @@ src/
     socket.rs                   bind_tvu (multi UDP), advertise via ClusterInfo::set_tvu_socket
     receiver.rs                 solana_streamer::receiver per socket -> EvictingSender<PacketBatch>
     prefilter.rs                ShredFetchStage::modify_packets port (should_discard_shred)
+    sigverify.rs                MS5 stage: rayon pool of 4, 64k-entry LRU,
+                                  SharedSlotPubkeys handle. Calls
+                                  solana_ledger::sigverify_shreds::verify_shreds
+                                  per batch; failures get Meta::set_discard.
+    decode.rs                   MS5 stage: parses verified packets to Shred,
+                                  buffers per (slot, fec_set_index) up to
+                                  MAX_BUFFERED_SETS=4096, runs shred::recover +
+                                  Shredder::deshred + bincode-decodes Vec<Entry>
+                                  on data-complete; emits DecodedFecSet
+                                  downstream (bounded 8192).
   geyser/
     bus.rs                      UpdateBus (tokio::broadcast<Update>).
   state/                        SVM-direct in-memory state (D9 / MS2+MS3).
@@ -66,7 +77,7 @@ src/
                                   cooldown approximated — see module docs),
                                   pairs with Vote111... accounts via
                                   VoteAccount::try_from. Drives MS5 sigverify.
-  replay/                       SVM driver (D9 / MS4).
+  replay/                       SVM driver (D9 / MS4) + SVM-feed (MS5).
     callback.rs                 StoreCallback: TransactionProcessingCallback over AccountStore.
     driver.rs                   ReplayDriver: builds TransactionBatchProcessor, registers
                                   every BUILTINS entry, exposes execute(txs, blockhash). On
@@ -74,13 +85,23 @@ src/
                                   emits one Update::Account per writable account on the bus.
                                   SingleForkGraph returns BlockRelation::Unknown — single-fork
                                   v0; no fork-aware program-cache promotion.
+    alt.rs                      MS5: StoreAddressLoader implements
+                                  solana_message::AddressLoader against the
+                                  AccountStore. v0 simplifications: doesn't
+                                  honor table deactivation (no SlotHashes
+                                  lookup), doesn't validate ALT account owner.
+    feed.rs                     MS5: solBlockMSvmFeed thread. Consumes
+                                  DecodedFecSet, drops vote txs, sanitizes via
+                                  StoreAddressLoader, calls ReplayDriver::execute
+                                  per FEC set (NOT per slot — within-slot order
+                                  is best-effort).
     demo.rs                     Synthetic system transfer that exercises the full path
                                   without a snapshot. Reachable via --demo-transfer.
 proto/
   geyser.proto                  Yellowstone protobuf — defines the gRPC surface for MS6.
 ```
 
-Modules to be added in MS5–MS8: `grpc/` (tonic server). The grpc module owns
+Modules to be added in MS6–MS8: `grpc/` (tonic server). The grpc module owns
 its own multi-thread tokio runtime (built inside `main` and passed in, or
 constructed in `grpc::serve`); nothing else in the binary should pull tokio
 back into the substrate.

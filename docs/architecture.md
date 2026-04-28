@@ -94,10 +94,12 @@ This keeps the synchronous-backpressure property a notifier impl would give us �
 Post-D9 the substrate is sync; tokio is scoped to the bus + the future MS6 grpc subsystem (which builds its own multi-thread runtime inside `grpc::serve`). Don't reintroduce `#[tokio::main]`.
 
 OS threads (blocking, CPU/syscall heavy):
-- `solBlockMShredRcv0..N` — one per TVU socket, blocking `recv_mmsg` loop.
-- `solBlockMSigverify00..N` — rayon pool for Ed25519 sig verification (MS5).
-- `solBlockMFecDecode00..N` — rayon pool for Reed-Solomon recovery (MS5).
-- `solBlockMReplay` — `replay::driver` execute loop; pinned, NOT spawn_blocking (pool sharing would cause head-of-line blocking).
+- `solBlockMShredRcv{NN}` — one per TVU socket, blocking `recv_mmsg` loop.
+- `solBlockMShredPre` — prefilter (`should_discard_shred`).
+- `solBlockMShredSv` (dispatcher) + `solBlockMShredSv{NN}` (rayon pool of 4) — Ed25519 sig verification (MS5).
+- `solBlockMShredDec` — FEC set buffer + `shred::recover` + `Shredder::deshred` + bincode (MS5).
+- `solBlockMShredDrn` — pre-snapshot drain placeholder (replaced by SVM-feed once snapshot is loaded).
+- `solBlockMSvmFeed` — sanitize + ALT-resolve + `ReplayDriver::execute` per FEC set (MS5).
 
 Tokio tasks (async, light work — owned by `grpc::serve`'s runtime, MS6+):
 - gRPC server + per-subscription fanout.
@@ -112,7 +114,7 @@ The SVM commit step writes to the store and bus on the replay thread; both must 
 |---|---|---|---|---|
 | shred receiver | sigverify | `EvictingSender<PacketBatch>` | 1024 × 64 | drop oldest (matches `SHRED_FETCH_CHANNEL_SIZE`) |
 | sigverify | decoder | `crossbeam::channel` (MS5) | 8192 | drop oldest |
-| decoder | replay::driver | `crossbeam::channel` (MS5) | 256 entry-batches | log + drop slot when full |
+| decoder | replay::feed | `crossbeam::channel<DecodedFecSet>` (MS5) | 8192 | upstream blocks (rare in practice — feed runs ahead of decode); FEC-set granularity, not slot |
 | replay::driver | update bus | `tokio::sync::broadcast<Update>` | 1024 | per-subscriber lag drops (commit step writes inline) |
 | commitment (M10) | update bus | same broadcast | (shared) | (shared) |
 
