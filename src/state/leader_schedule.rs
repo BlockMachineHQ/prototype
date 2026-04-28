@@ -23,8 +23,11 @@
 use std::collections::HashMap;
 
 use solana_account::{AccountSharedData, ReadableAccount};
-use solana_clock::{Epoch, NUM_CONSECUTIVE_LEADER_SLOTS};
+use solana_clock::{Epoch, NUM_CONSECUTIVE_LEADER_SLOTS, Slot};
+use solana_epoch_schedule::EpochSchedule;
 use solana_leader_schedule::LeaderSchedule;
+use solana_ledger::sigverify_shreds::SlotPubkeys;
+use solana_nohash_hasher::BuildNoHashHasher;
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::{stake, vote};
 use solana_stake_interface::state::{Delegation, StakeStateV2};
@@ -132,6 +135,46 @@ pub fn build_leader_schedule(
     Ok((schedule, stats))
 }
 
+/// Translate a [`LeaderSchedule`] into the [`SlotPubkeys`] map shape that
+/// [`solana_ledger::sigverify_shreds::verify_shreds`] consumes — keyed by
+/// absolute [`Slot`], valued by the leader's **identity** pubkey
+/// (`SlotLeader::id`, which is `VoteState::node_pubkey`). Sigverify checks
+/// shred signatures against the identity keypair, NOT the vote pubkey.
+///
+/// `epoch` must be the epoch the schedule was built for; mixing epochs here
+/// would silently produce wrong leaders. The slot range is half-open
+/// `[start_slot, end_slot)` and is clamped to the schedule's epoch — slots
+/// outside it are dropped (the caller must rebuild the schedule on epoch
+/// boundary). Returning what we can rather than erroring lets the sigverify
+/// stage degrade gracefully across the boundary instead of dropping a
+/// whole batch.
+pub fn slot_pubkeys_for_range(
+    schedule: &LeaderSchedule,
+    epoch_schedule: &EpochSchedule,
+    epoch: Epoch,
+    start_slot: Slot,
+    end_slot: Slot,
+) -> SlotPubkeys {
+    let epoch_start = epoch_schedule.get_first_slot_in_epoch(epoch);
+    let epoch_end = epoch_start.saturating_add(epoch_schedule.get_slots_in_epoch(epoch));
+
+    let lo = start_slot.max(epoch_start);
+    let hi = end_slot.min(epoch_end);
+
+    let leaders = schedule.get_slot_leaders();
+    let mut map: SlotPubkeys = SlotPubkeys::with_capacity_and_hasher(
+        hi.saturating_sub(lo) as usize,
+        BuildNoHashHasher::default(),
+    );
+    for slot in lo..hi {
+        let idx = (slot - epoch_start) as usize;
+        if let Some(leader) = leaders.get(idx) {
+            map.insert(slot, leader.id);
+        }
+    }
+    map
+}
+
 fn effective_stake_approx(d: &Delegation, epoch: Epoch) -> u64 {
     // Bootstrap stake is fully effective from genesis — special-cased the
     // same way it is in `Delegation::stake_and_activating`.
@@ -190,6 +233,81 @@ mod tests {
     fn approx_zero_stake() {
         let d = delegation(10, 20, 0);
         assert_eq!(effective_stake_approx(&d, 15), 0);
+    }
+
+    fn synthetic_schedule(epoch_len: u64, leader_ids: &[Pubkey]) -> LeaderSchedule {
+        let leaders: Vec<solana_leader_schedule::SlotLeader> = (0..epoch_len)
+            .map(|i| solana_leader_schedule::SlotLeader {
+                id: leader_ids[(i as usize) % leader_ids.len()],
+                vote_address: Pubkey::new_unique(),
+            })
+            .collect();
+        LeaderSchedule::new_from_schedule(leaders)
+    }
+
+    #[test]
+    fn slot_pubkeys_translates_within_epoch() {
+        let epoch_schedule = EpochSchedule::custom(32, 32, false);
+        let leader_a = Pubkey::new_unique();
+        let leader_b = Pubkey::new_unique();
+        let schedule = synthetic_schedule(32, &[leader_a, leader_b]);
+
+        let map = slot_pubkeys_for_range(&schedule, &epoch_schedule, 1, 32, 36);
+
+        let epoch1_start = epoch_schedule.get_first_slot_in_epoch(1);
+        assert_eq!(epoch1_start, 32);
+        assert_eq!(map.get(&32).copied(), Some(leader_a));
+        assert_eq!(map.get(&33).copied(), Some(leader_b));
+        assert_eq!(map.get(&34).copied(), Some(leader_a));
+        assert_eq!(map.get(&35).copied(), Some(leader_b));
+        assert_eq!(map.len(), 4);
+    }
+
+    #[test]
+    fn slot_pubkeys_clamps_below_epoch_start() {
+        let epoch_schedule = EpochSchedule::custom(32, 32, false);
+        let leader = Pubkey::new_unique();
+        let schedule = synthetic_schedule(32, &[leader]);
+
+        // Window starts in the previous epoch — must clamp, not panic, not
+        // emit wrong slots.
+        let map = slot_pubkeys_for_range(&schedule, &epoch_schedule, 1, 30, 34);
+
+        assert!(!map.contains_key(&30));
+        assert!(!map.contains_key(&31));
+        assert_eq!(map.get(&32).copied(), Some(leader));
+        assert_eq!(map.get(&33).copied(), Some(leader));
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn slot_pubkeys_clamps_above_epoch_end() {
+        let epoch_schedule = EpochSchedule::custom(32, 32, false);
+        let leader = Pubkey::new_unique();
+        let schedule = synthetic_schedule(32, &[leader]);
+
+        // Window extends into the next epoch — must clamp at the boundary.
+        let map = slot_pubkeys_for_range(&schedule, &epoch_schedule, 1, 60, 70);
+
+        // Epoch 1 ends at slot 64 (exclusive).
+        assert_eq!(map.get(&60).copied(), Some(leader));
+        assert_eq!(map.get(&63).copied(), Some(leader));
+        assert!(!map.contains_key(&64));
+        assert!(!map.contains_key(&69));
+        assert_eq!(map.len(), 4);
+    }
+
+    #[test]
+    fn slot_pubkeys_empty_when_window_outside_epoch() {
+        let epoch_schedule = EpochSchedule::custom(32, 32, false);
+        let leader = Pubkey::new_unique();
+        let schedule = synthetic_schedule(32, &[leader]);
+
+        let before = slot_pubkeys_for_range(&schedule, &epoch_schedule, 1, 0, 32);
+        let after = slot_pubkeys_for_range(&schedule, &epoch_schedule, 1, 64, 96);
+
+        assert!(before.is_empty());
+        assert!(after.is_empty());
     }
 
     #[test]

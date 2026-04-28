@@ -162,6 +162,30 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         first_leaders = ?preview,
                         "leader schedule built (Spike #12)",
                     );
+
+                    // Hand the SlotPubkeys snapshot to the sigverify stage
+                    // (MS5). Window: snapshot slot through the epoch boundary —
+                    // far enough that we don't have to refresh on every
+                    // received shred. A future epoch refresher will rebuild
+                    // and replace as Clock advances.
+                    if let Some(epoch_schedule) =
+                        state::sysvars::read_epoch_schedule(&store)
+                    {
+                        let map = state::leader_schedule::slot_pubkeys_for_range(
+                            &schedule,
+                            &epoch_schedule,
+                            clock.epoch,
+                            snapshot_meta.slot,
+                            epoch_schedule
+                                .get_first_slot_in_epoch(clock.epoch)
+                                .saturating_add(stats.slots_per_epoch),
+                        );
+                        tracing::info!(
+                            slot_pubkeys_size = map.len(),
+                            "sigverify SlotPubkeys map populated",
+                        );
+                        shred_stage.slot_pubkeys.replace(map);
+                    }
                 }
                 Err(e) => tracing::warn!(error = %e, "leader schedule build failed"),
             }

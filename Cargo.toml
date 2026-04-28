@@ -113,6 +113,14 @@ solana-vote = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
 # Don't enable `bincode` — that pulls solana-cpi/system-interface bumps we
 # don't need (we deserialize via `bincode::deserialize` directly).
 solana-stake-interface = { version = "=2.0.2", features = ["serde"] }
+# `SlotPubkeys = HashMap<Slot, Pubkey, BuildNoHashHasher<Slot>>` —
+# `solana_ledger::sigverify_shreds::verify_shreds` wants exactly this type,
+# so we construct it the same way agave does. Already in tree transitively.
+solana-nohash-hasher = "=0.2.1"
+# Sigverify thread pool + the lazy-lru cache type re-exported by
+# `solana_ledger::sigverify_shreds::LruCache`. Both already in tree.
+rayon = "=1.12.0"
+lazy-lru = "=0.1.4"
 # stake::id()/vote::id() — already in tree via solana-sdk-ids; explicit dep
 # already present above.
 # bincode v1 is what Solana sysvars are serialized with on the wire (snapshot

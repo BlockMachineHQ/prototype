@@ -7,16 +7,21 @@ use solana_gossip::cluster_info::ClusterInfo;
 use solana_ledger::shred::ShredFetchStats;
 use solana_net_utils::PortRange;
 
+pub mod decode;
 pub mod prefilter;
 pub mod receiver;
+pub mod sigverify;
 pub mod socket;
 
+pub use decode::DecodedFecSet;
 pub use prefilter::ShredFilterState;
+pub use sigverify::SharedSlotPubkeys;
 
 pub struct ShredStage {
     pub advertised: std::net::SocketAddr,
     pub filter: ShredFilterState,
     pub stats: Arc<Mutex<ShredFetchStats>>,
+    pub slot_pubkeys: SharedSlotPubkeys,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -36,18 +41,23 @@ pub fn spawn(
 
     let recv = receiver::spawn(&bound.sockets, exit.clone());
     let filter = ShredFilterState::new(cluster_info.my_shred_version());
-    let pre = prefilter::spawn(recv.batches, filter.clone(), exit);
+    let pre = prefilter::spawn(recv.batches, filter.clone(), exit.clone());
+
+    let slot_pubkeys = SharedSlotPubkeys::default();
+    let sv = sigverify::spawn(pre.downstream, slot_pubkeys.clone(), exit.clone());
+    let dec = decode::spawn(sv.downstream, exit);
 
     let mut threads = recv.threads;
     threads.push(pre.thread);
-
-    let drain = drain_thread(pre.downstream);
-    threads.push(drain);
+    threads.push(sv.thread);
+    threads.push(dec.thread);
+    threads.push(drain_thread(dec.downstream));
 
     Ok(ShredStage {
         advertised: bound.advertised,
         filter,
         stats: pre.stats,
+        slot_pubkeys,
         threads,
     })
 }
@@ -64,29 +74,37 @@ impl ShredStage {
     }
 }
 
-/// Placeholder consumer until M4 sigverify lands. Drains the prefilter's
-/// downstream so the bounded channel doesn't back up; counts non-discarded
-/// packets so the M3 gate ("≥85% of slots receive enough shreds for full FEC
-/// recovery") can be eyeballed from logs.
-fn drain_thread(rx: crossbeam_channel::Receiver<solana_streamer::packet::PacketBatch>) -> JoinHandle<()> {
+/// Placeholder consumer until the SVM-feed stage lands. Drains the decode
+/// output so the bounded channel doesn't back up; counts decoded FEC sets
+/// + total entries + total transactions so the MS5 gate ("decoded tx
+/// signatures match RPC for 10 sampled slots") can be eyeballed from logs.
+fn drain_thread(rx: crossbeam_channel::Receiver<DecodedFecSet>) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("solBlockMShredDrn".into())
         .spawn(move || {
             let mut last_log = std::time::Instant::now();
-            let mut kept: u64 = 0;
-            let mut batches: u64 = 0;
-            while let Ok(batch) = rx.recv() {
-                batches += 1;
-                for pkt in batch.iter() {
-                    if !pkt.meta().discard() {
-                        kept += 1;
-                    }
-                }
+            let mut sets: u64 = 0;
+            let mut entries: u64 = 0;
+            let mut transactions: u64 = 0;
+            while let Ok(decoded) = rx.recv() {
+                sets += 1;
+                entries += decoded.entries.len() as u64;
+                transactions += decoded
+                    .entries
+                    .iter()
+                    .map(|e| e.transactions.len() as u64)
+                    .sum::<u64>();
                 if last_log.elapsed() >= std::time::Duration::from_secs(10) {
-                    tracing::info!(batches, kept, "shred drain (M4 placeholder)");
+                    tracing::info!(
+                        sets,
+                        entries,
+                        transactions,
+                        "shred drain (post-decode, pre-SVM-feed placeholder)"
+                    );
                     last_log = std::time::Instant::now();
-                    batches = 0;
-                    kept = 0;
+                    sets = 0;
+                    entries = 0;
+                    transactions = 0;
                 }
             }
         })
