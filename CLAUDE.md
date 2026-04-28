@@ -4,7 +4,7 @@ A Rust prototype that turns Solana shreds into a Yellowstone-compatible gRPC str
 
 **Architecture as of 2026-04-28 — D9 in `docs/business-plan.md` / MS1–MS8 in `docs/stages.md`:** SVM-direct. We drive `solana-svm` directly against a custom in-memory account store (`src/state/`) — no `solana-runtime::Bank`, no `AccountsDb`. Snapshot is parsed by walking append-vec files via `solana-accounts-db::accounts_file::AccountsFile` (gated on `dev-context-only-utils`); each stored account is upserted into `state::store::AccountStore` (`RwLock<HashMap<Pubkey, AccountEntry>>`). Replay drives `TransactionBatchProcessor` from `src/replay/driver.rs` against a `StoreCallback`; on successful tx commit, account writes go through `bus.send(Update::Account(...))` from the same code path that mutates the store. There is no `AccountsUpdateNotifierInterface` impl — the legacy notifier shim was removed post-MS4. MS4 gate is met against an in-memory demo (`--demo-transfer`); the on-snapshot version waits for a Linux box.
 
-Hackathon deadline: **2026-05-12**. Tracker: `docs/stages.md`. Strategy: `docs/business-plan.md`.
+Hackathon submission window closes **2026-05-10** (last day); we target **submit by 2026-05-09** with **code freeze 2026-05-07** so 8th–9th are demo + correctness + README only. Tracker: `docs/stages.md`. Strategy: `docs/business-plan.md`.
 
 It is **not a validator**: no voting, no turbine retransmit, no RocksDB blockstore, no snapshot production. It downloads a snapshot, listens to shreds (TVU and/or Jito ShredStream — see `docs/architecture.md` "Shred ingress sources"), replays via `solana-svm`, and streams updates.
 

@@ -2,70 +2,69 @@
 
 ## Data flow
 
+Post-D9 (2026-04-28): SVM-direct. No Bank, no AccountsDb, no notifier-trait surface. The replay driver writes both sides — store mutation and bus emission — itself, from inside `commit_results`.
+
 ```
                                     ┌──────────────────┐
                                     │   gossip Spy     │  ClusterInfo + GossipService
                                     └─┬──────────────┬─┘
                                       │              │
-            ┌─────────────────────────┘              │ leader_schedule, epoch_stakes,
-            │ snapshot peers, vote shreds            │ TVU peers, vote tx
-            ▼                                        │
+            ┌─────────────────────────┘              │ leader_schedule (derived
+            │ snapshot peers, vote shreds            │ from stake+vote accts in
+            ▼                                        │ store), TVU peers, vote tx
    ┌──────────────────┐                              │
    │ snapshot::fetch  │  download_snapshot_archive   │
-   │ snapshot::load   │  bank_from_snapshot_archives │
-   └──────┬───────────┘  + AccountsDbConfig          │
-          │                + AccountsUpdateNotifier  │
-          │                + AccountSecondaryIndexes │
+   │ state::          │  walk accounts/<slot>.<id>   │
+   │   snapshot_loader│  via AccountsFile parser     │
+   └──────┬───────────┘  (no Bank, no AccountsDb)    │
+          │                                          │
           ▼                                          │
    ┌─────────────────────────────────────┐           │
-   │       BankForks (ArcSwap-fronted)   │ ◄─┐       │
-   │       ephemeral AccountsDb          │   │       │
+   │  state::store::AccountStore         │ ◄─┐       │
+   │  RwLock<HashMap<Pubkey,Entry>>      │   │       │
    └──────┬──────────────────────────────┘   │       │
           │                                  │       │
           ▼                                  │       │
-   ┌──────────────────┐                      │       │
-   │  replay executor │ ◄─Vec<Entry>──┐      │       │
-   │  (OS thread)     │  (parent_slot)│      │       │
-   └─┬────────────────┘                │      │       │
-     │ inside bank.commit_transactions │      │       │
-     │ → notifier traits fire SYNC:    │      │       │
-     │   AccountsUpdateNotifier        │      │       │
-     │   SlotStatusNotifier            │      │       │
-     │   TransactionNotifier           │      │       │
-     │   EntryNotifier                 │      │       │
-     │   BlockMetadataNotifier         │      │       │
-     ▼                                 │      │       │
-   ┌──────────────────┐                │      │       │
-   │ broadcast bus    │                │      │       │
-   │ tokio::sync::    │                │      │       │
-   │ broadcast(1024)  │                │      │       │
-   └──┬──────────┬────┘                │      │       │
-      │          │                     │      │       │
-      ▼          ▼                     │      │       │
-   gRPC:      gRPC:                    │      │       │
-   Subscribe  SubscribeDeshred ◄───────┘      │       │
-   (executed) (pre-execution)                 │       │
-                                              │       │
-   ┌──────────────────┐                       │       │
-   │ shred decoder    │ ──Vec<Entry>──────────┘       │
-   │ (FEC + deshred)  │                               │
-   └─┬────────────────┘                               │
-     │                                                │
-     ▼                                                │
-   ┌────────────────────────────────────────────────┐
-   │ ShredSource fanout (M3 + M3.5)                 │
-   │  ├─ TvuSocketReceiver     ◄─UDP TVU             │
-   │  └─ JitoShredStreamClient ◄─Jito gRPC           │
-   │  both push → shared EvictingSender<PacketBatch> │
-   │  FEC layer dedups (slot, fec_set, shred_idx)    │
-   └────────────────────────────────────────────────┘
-                                                      │
-   ┌──────────────────┐                               │
-   │ vote aggregator  │ ──CONFIRMED/FINALIZED─────────┘
-   │ (commitment)     │ → drives BankForks::set_root
-   └──────────────────┘
-
-   ┌──────────────────┐
+   ┌──────────────────────┐                  │       │
+   │ replay::driver       │ ◄─Vec<Entry>──┐  │       │
+   │ TransactionBatch     │  (per slot)   │  │       │
+   │ Processor (solana-svm)│              │  │       │
+   └─┬────────────────────┘               │  │       │
+     │ inside commit_results, per       │  │       │
+     │ writable account:                │  │       │
+     │   store.upsert(pubkey, account)  │  │       │
+     │   bus.send(Update::Account(..))  │  │       │
+     ▼                                  │  │       │
+   ┌──────────────────┐                 │  │       │
+   │  geyser::bus     │                 │  │       │
+   │  tokio::sync::   │                 │  │       │
+   │  broadcast(1024) │                 │  │       │
+   └──┬───────────────┘                 │  │       │
+      │                                 │  │       │
+      ▼                                 │  │       │
+   gRPC Subscribe (MS6)                 │  │       │
+                                        │  │       │
+   ┌──────────────────┐                 │  │       │
+   │ shred decoder    │ ──Vec<Entry>────┘  │       │
+   │ sigverify + FEC  │ (MS5)              │       │
+   │ (MS5)            │                    │       │
+   └─┬────────────────┘                    │       │
+     │                                     │       │
+     ▼                                     │       │
+   ┌────────────────────────────────────────┐      │
+   │ ShredSource fanout (M3 + M3.5)         │      │
+   │  ├─ TvuSocketReceiver     ◄─UDP TVU    │      │
+   │  └─ JitoShredStreamClient ◄─Jito gRPC  │      │
+   │  shared EvictingSender<PacketBatch>    │      │
+   │  FEC layer dedups (slot, fec_set, idx) │      │
+   └────────────────────────────────────────┘      │
+                                                    │
+   ┌──────────────────┐                             │
+   │ vote aggregator  │ ──CONFIRMED/FINALIZED───────┘
+   │ (commitment, M10)│ → drives single-fork root
+   └──────────────────┘                             │
+                                                    │
+   ┌──────────────────┐                             │
    │ repair (M12)     │ ──serve_repair UDP (deferred unless TVU delivery <90%)
    └──────────────────┘
 ```
@@ -84,42 +83,42 @@ The receive layer is a `ShredSource` trait, not a UDP-specific function. This de
 
 Business rationale and decision history: `docs/business-plan.md` D1, D2.
 
-## Why agave's geyser model is synchronous (and we mirror it)
+## Why writes flow from the SVM commit step (post-D9)
 
-A channel between Bank and notifier would let the plugin fall behind silently. Synchronous calls give the plugin direct backpressure: a slow plugin slows replay, the operator notices.
+Pre-D9 we mirrored agave's notifier-trait surface (5 traits, sync calls fired from inside `Bank::commit_transactions`). D9 dropped Bank, so there's no notifier surface to implement against. The driver now writes both sides itself in `commit_account` (`src/replay/driver.rs:235`): `store.upsert(...)` followed by `bus.send(Update::Account(_))`, on the replay thread.
 
-We respect this. Each notifier impl pushes a small `Update` enum into a `tokio::sync::broadcast` bounded queue with `send` and returns. The broadcast bus drops the slowest subscribers (`RecvError::Lagged`) before the producer ever blocks. That is the correct prototype-grade tradeoff: gRPC subscriber slowness must NOT corrupt replay, but a slow subscriber should not block the producer either.
+This keeps the synchronous-backpressure property a notifier impl would give us — a stalled bus pressures the same thread that's about to upsert the next account — without any `AccountsUpdateNotifierInterface` ceremony. The bus is a `tokio::sync::broadcast<Update>` of capacity 1024; on lag, broadcast drops the slowest subscriber's tail (`RecvError::Lagged`) before the producer ever blocks. That is the correct prototype-grade tradeoff: gRPC subscriber slowness must NOT corrupt replay, but a slow subscriber should not block the producer either.
 
 ## Threads vs tokio tasks
 
+Post-D9 the substrate is sync; tokio is scoped to the bus + the future MS6 grpc subsystem (which builds its own multi-thread runtime inside `grpc::serve`). Don't reintroduce `#[tokio::main]`.
+
 OS threads (blocking, CPU/syscall heavy):
 - `solBlockMShredRcv0..N` — one per TVU socket, blocking `recv_mmsg` loop.
-- `solBlockMSigverify00..N` — rayon pool for Ed25519 sig verification.
-- `solBlockMFecDecode00..N` — rayon pool for Reed-Solomon recovery.
-- `solBlockMReplay` — replay executor; pinned, NOT spawn_blocking (pool sharing would cause head-of-line blocking).
+- `solBlockMSigverify00..N` — rayon pool for Ed25519 sig verification (MS5).
+- `solBlockMFecDecode00..N` — rayon pool for Reed-Solomon recovery (MS5).
+- `solBlockMReplay` — `replay::driver` execute loop; pinned, NOT spawn_blocking (pool sharing would cause head-of-line blocking).
 
-Tokio tasks (async, light work):
-- gossip Spy (already async-ish via GossipService internals).
+Tokio tasks (async, light work — owned by `grpc::serve`'s runtime, MS6+):
 - gRPC server + per-subscription fanout.
-- vote aggregator.
-- commitment broadcaster.
+- vote aggregator (M10).
+- commitment broadcaster (M10).
 
-Notifier trait impls run on whichever thread invoked them — they MUST be cheap (push to bus, return). Filter evaluation happens in the per-subscription tokio task, never in the notifier.
+The SVM commit step writes to the store and bus on the replay thread; both must be cheap. Filter evaluation happens in the per-subscription tokio task inside grpc, never inline with replay.
 
 ## Channels
 
 | From | To | Type | Capacity | Drop policy |
 |---|---|---|---|---|
 | shred receiver | sigverify | `EvictingSender<PacketBatch>` | 1024 × 64 | drop oldest (matches `SHRED_FETCH_CHANNEL_SIZE`) |
-| sigverify | decoder | `tokio::sync::mpsc` | 8192 | drop oldest |
-| decoder | replay | `tokio::sync::mpsc` | 256 entry-batches | log + drop slot when full |
-| decoder | deshred bus | `tokio::sync::broadcast<Update>` | 1024 | per-subscriber lag drops |
-| notifiers | update bus | `tokio::sync::broadcast<Update>` | 1024 | per-subscriber lag drops |
-| commitment | update bus | same broadcast | (shared) | (shared) |
+| sigverify | decoder | `crossbeam::channel` (MS5) | 8192 | drop oldest |
+| decoder | replay::driver | `crossbeam::channel` (MS5) | 256 entry-batches | log + drop slot when full |
+| replay::driver | update bus | `tokio::sync::broadcast<Update>` | 1024 | per-subscriber lag drops (commit step writes inline) |
+| commitment (M10) | update bus | same broadcast | (shared) | (shared) |
 
-## ArcSwap pattern for hot reads
+## Hot-read path for `Get*` gRPC methods (MS6)
 
-Mirrors `BankForks::sharable_banks` (`runtime/src/bank_forks.rs:76`). The `Get*` gRPC methods (`GetSlot`, `GetLatestBlockhash`, `GetBlockHeight`, `IsBlockhashValid`) query a wait-free `arc_swap::ArcSwap<SharedState>` rather than locking BankForks every call. Updated on each freeze and each commitment transition.
+Deferred until MS6. Likely shape: a wait-free `arc_swap::ArcSwap<SharedState>` populated by the replay driver on each commit + by the commitment broadcaster on each level transition, queried by `GetSlot` / `GetLatestBlockhash` / `GetBlockHeight` / `IsBlockhashValid` without taking any lock against the store. The original inspiration was `BankForks::sharable_banks` (`runtime/src/bank_forks.rs:76`); the v0 we own is much smaller — there's no fork tree to share.
 
 ## What we explicitly do NOT do
 
@@ -127,7 +126,7 @@ Mirrors `BankForks::sharable_banks` (`runtime/src/bank_forks.rs:76`). The `Get*`
 - Turbine retransmit (we are a leaf only — bind TVU + TVU-forwards, advertise, never spawn `RetransmitStage`).
 - TPU forwarding.
 - RocksDB blockstore — we replicate `WindowService::run_insert`'s job in-memory with a `BTreeMap<ErasureSetId, FecSetBuffer>`.
-- Persistent AccountsDb across restarts — re-bootstrap from snapshot.
+- Persistent state across restarts — `AccountStore` is in-memory only; we re-bootstrap from snapshot on every start.
 - Tower BFT consensus — we observe vote txs, do not cast them.
 - Snapshot production — never emit `SnapshotHashes` CRDS values.
 - Multi-process plugin system — yellowstone-grpc supports `.so` plugin loading; we are in-process only.

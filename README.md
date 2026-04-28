@@ -4,7 +4,7 @@ Rust prototype that turns Solana shreds into a Yellowstone-compatible gRPC strea
 
 Ingress: TVU sockets and/or Jito ShredStream. Replay: `solana-svm` against `state::store::AccountStore`. Egress: Yellowstone gRPC (MS6, in flight).
 
-Hackathon deadline: **2026-05-12**.
+Hackathon submission closes **2026-05-10**; we target **submit 2026-05-09**, **code freeze 2026-05-07**.
 
 ## Docs
 
