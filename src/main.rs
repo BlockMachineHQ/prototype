@@ -39,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         snapshot_archives_dir,
         ledger_dir,
         skip_snapshot,
+        force_snapshot_fetch,
         tvu_port_range,
         tvu_sockets,
         tvu_recv_buffer_bytes,
@@ -89,37 +90,59 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut grpc_snapshot_slot: u64 = 0;
 
     if !skip_snapshot {
-        // Snapshot peers take longer to appear in CRDS than ContactInfo.
-        // Retry with backoff up to ~60s; if nothing appears, bail with a hint.
-        let peers = wait_for_snapshot_peers(&spy, Duration::from_secs(60))?;
-        tracing::info!(
-            candidates = peers.len(),
-            head_slot = peers[0].slot,
-            head_hash = %peers[0].hash.0,
-            head_rpc = %peers[0].rpc_addr,
-            "selected snapshot peers",
-        );
         let archives_dir = snapshot_archives_dir.clone();
-        let served_by = snapshot::fetch::fetch_full_snapshot(peers, &archives_dir)?;
-        tracing::info!(
-            peer = %served_by.pubkey,
-            rpc = %served_by.rpc_addr,
-            slot = served_by.slot,
-            incremental_tip = ?served_by.incremental.map(|(s, _)| s),
-            dir = %archives_dir.display(),
-            "full snapshot downloaded",
-        );
 
-        // SVM-direct loader (D9 / MS2): extract the .tar.zst and parse the
-        // append-vec accounts into our in-memory store. Skips Bank/AccountsDb.
-        // We pull the actual archive path from agave-snapshots's path helper
-        // rather than reconstructing the filename — the on-disk format
-        // (.tar.zst vs .tar.bz2, hash encoding) is agave's choice, not ours.
-        let archive_info = agave_snapshots::paths::get_highest_full_snapshot_archive_info(
-            &archives_dir,
-        )
-        .ok_or("no full snapshot archive found after fetch")?;
-        let archive_path = archive_info.path().to_path_buf();
+        // Reuse on-disk full archive across runs — a 110 GB download is too
+        // expensive to repeat for every dev loop. `--force-snapshot-fetch`
+        // bypasses the cache when freshness matters (benchmark, correctness).
+        let cached = if force_snapshot_fetch {
+            None
+        } else {
+            agave_snapshots::paths::get_highest_full_snapshot_archive_info(&archives_dir)
+        };
+
+        let archive_path = match cached {
+            Some(info) => {
+                tracing::info!(
+                    slot = info.slot(),
+                    path = %info.path().display(),
+                    "reusing on-disk full snapshot (pass --force-snapshot-fetch to refresh)",
+                );
+                info.path().to_path_buf()
+            }
+            None => {
+                // Snapshot peers take longer to appear in CRDS than ContactInfo.
+                // Retry with backoff up to ~60s; if nothing appears, bail with a hint.
+                let peers = wait_for_snapshot_peers(&spy, Duration::from_secs(60))?;
+                tracing::info!(
+                    candidates = peers.len(),
+                    head_slot = peers[0].slot,
+                    head_hash = %peers[0].hash.0,
+                    head_rpc = %peers[0].rpc_addr,
+                    "selected snapshot peers",
+                );
+                let served_by = snapshot::fetch::fetch_full_snapshot(peers, &archives_dir)?;
+                tracing::info!(
+                    peer = %served_by.pubkey,
+                    rpc = %served_by.rpc_addr,
+                    slot = served_by.slot,
+                    incremental_tip = ?served_by.incremental.map(|(s, _)| s),
+                    dir = %archives_dir.display(),
+                    "full snapshot downloaded",
+                );
+
+                // SVM-direct loader (D9 / MS2): extract the .tar.zst and parse
+                // the append-vec accounts into our in-memory store. Skips
+                // Bank/AccountsDb. We pull the actual archive path from
+                // agave-snapshots's path helper rather than reconstructing the
+                // filename — the on-disk format (.tar.zst vs .tar.bz2, hash
+                // encoding) is agave's choice, not ours.
+                agave_snapshots::paths::get_highest_full_snapshot_archive_info(&archives_dir)
+                    .ok_or("no full snapshot archive found after fetch")?
+                    .path()
+                    .to_path_buf()
+            }
+        };
         let extract_dir = ledger_dir.join("extracted");
         let snapshot_meta =
             state::snapshot_loader::load_full_snapshot(&archive_path, &extract_dir, &store)?;

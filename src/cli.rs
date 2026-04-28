@@ -24,11 +24,14 @@ pub struct CliArgs {
     )]
     pub entrypoints: Vec<SocketAddr>,
 
-    /// Local UDP port to bind for gossip (0 = OS-assigned).
+    /// Local UDP port to bind for gossip (0 = OS-assigned). Defaults to the
+    /// IPv4 wildcard because mainnet entrypoints are v4-only and macOS won't
+    /// route v4 traffic over a v6 wildcard socket (Linux's dual-stack default
+    /// hides this; on darwin it surfaces as EAFNOSUPPORT during ip-echo).
     #[arg(
         long,
         env = "GOSSIP_HOST",
-        default_value_t = parse_addr("[::]:0").expect("default ipv6 address must resolve"),
+        default_value_t = parse_addr("0.0.0.0:0").expect("default ipv4 address must resolve"),
     )]
     pub gossip_host: SocketAddr,
 
@@ -73,6 +76,14 @@ pub struct CliArgs {
     /// Skip the snapshot download. Useful while iterating on gossip-only flows.
     #[arg(long, env = "SKIP_SNAPSHOT", default_value_t = false)]
     pub skip_snapshot: bool,
+
+    /// Re-fetch the full snapshot even if a recent archive is already in
+    /// `--snapshot-archives-dir`. Default: reuse whatever's on disk so dev
+    /// loops don't pay the multi-GB download every run. The on-disk archive
+    /// can drift behind head — pass this flag (or `rm` the archive) when you
+    /// need fresh state, e.g. before a benchmark or correctness check.
+    #[arg(long, env = "FORCE_SNAPSHOT_FETCH", default_value_t = false)]
+    pub force_snapshot_fetch: bool,
 
     /// Inclusive-exclusive UDP port range to bind TVU sockets in (host order).
     /// Mirrors agave's `--dynamic-port-range` default. Picked once at startup
