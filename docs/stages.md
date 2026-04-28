@@ -67,7 +67,8 @@ If MS3 isn't producing real account writes from a hand-crafted transfer by end o
 | #4 | Cross-version dep tree | ✅ done (2026-04-28) — consolidated on 4.0.0-beta.7 |
 | #5 | TowerSync / BLS vote decoding in agave-votor-messages 4.0.0-beta.7 | ⬜ — needed at M10 |
 | #6 | Geyser notifier crate name + trait surface at our pinned version | ✅ done (2026-04-28) — `solana_accounts_db::accounts_update_notifier_interface`; only 2 notifier traits exist at beta.7 |
-| #7 | `Shredder::deshred` and `shred::recover` exact signatures | ⬜ — needed at M5 |
+| #7 | `Shredder::deshred` and `shred::recover` exact signatures | ✅ done (2026-04-28) — see `memory/spike7_shred_apis_beta7.md`. Also flagged: `LeaderScheduleCache` is Bank-coupled and unusable post-D9; replacement is `solana-leader-schedule::vote_keyed::LeaderSchedule::new(&VoteAccountsHashMap, ...)`. |
+| #12 | Leader schedule sourcing without Bank (MS5 unblocker) | ⬜ — gates MS5 sigverify. Three options weighed in `memory/spike7_shred_apis_beta7.md`; recommendation: compute from raw stake+vote accounts in snapshot. |
 | #8 | Jito ShredStream ToS for embedded third-party clients (with customer-supplied auth) | ⬜ — gates M3.5; tracked as Q2 in `docs/business-plan.md` |
 | #9 | Jito ShredStream wire format vs. raw TVU shreds (bit-identical or framed?) | ⬜ — gates M3.5; tracked as Q3 in `docs/business-plan.md` |
 | #10 | Jito ShredStream geographic endpoint coverage | ⬜ — gates customer-region pricing decisions; tracked as Q4 |
