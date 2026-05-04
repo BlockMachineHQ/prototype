@@ -72,8 +72,8 @@ A Rust binary that:
 ## Distribution & pricing
 
 ### Distribution model
-- **v0 (now → first 3 customers):** signed binary + design-partner contract. Manual onboarding, founder-led support.
-- **v1 (3–10 customers):** open-core repo, paid binary for "production" features (multi-source ingest dedup, ops tooling). Free tier is single-source TVU.
+- **v0 (now → first 3 customers):** **closed binary, stealth, design-partner-only** (D10, 2026-05-02). Signed binary distributed under NDA to named targets (Wintermute first; expand from MM/HFT desk warm intros). Founder-led onboarding and support. No public repo, no public benchmark numbers, until B4 (account-update accuracy) is green and ≥1 partner is running v0 in production. Accelerator (Alliance DAO) / community (IslandDAO) outreach starts only after that bar.
+- **v1 (3–10 customers):** open-core repo flips on. Paid binary for "production" features (multi-source ingest dedup, ops tooling). Free tier is single-source TVU. Open-core timing is gated on partner traction, not calendar.
 - **v2 (10+ customers):** consider a managed offering ONLY if customers ask for it AND the self-hosted product has stable retention. Do not preemptively build SaaS.
 
 ### Pricing model
@@ -140,6 +140,23 @@ ADR-style. Each entry: **Decision** / **Date** / **Status** / **Reasoning** / **
 - **Reasoning:** Multi-region is a complexity multiplier with marginal benefit for self-hosted (customers pick their own region). Deferred until a real customer is paying us less because we lack regions.
 - **Reversal cost:** Low.
 
+### D10 — Skip Colosseum; stealth → benchmark-validated MVP → partner-led GTM → accelerator/raise
+- **Date:** 2026-05-02
+- **Status:** Active
+- **Reasoning:** Hackathon distribution (Colosseum) optimizes for breadth-of-eyeballs and a 2026-05-09 deadline pressure that forced scope cuts incompatible with the ICP1 sales motion. Our customer (HFT/MM desks already paying Jito) does not buy from a hackathon leaderboard — they buy from a benchmark sheet and a design-partnership conversation. Defensible benchmarks (B1–B4 in `docs/benchmarks.md`) are the only thing that converts that customer; everything else is noise. Building those benchmarks privately, then going partner-direct, lets us:
+  1. Skip a marketing race we lose against Helius/Triton on a leaderboard.
+  2. Avoid publishing weak first-pass numbers under deadline pressure that we'd then have to walk back.
+  3. Keep optionality on positioning until benchmarks tell us which framing survives contact with reality.
+  Named targets:
+  - **Wintermute (https://www.wintermute.com/)** — market-maker, latency-sensitive, ICP1 archetype. Partner-channel pitch is "self-host the Yellowstone replay layer at the cost of one box." First design-partner candidate.
+  - **Alliance DAO (https://alliance.xyz/)** — accelerator with strong infra-investor coverage and a Solana cohort. Apply post-G1 (correctness gate green) so the application leads with a working benchmark, not a deck.
+  - **IslandDAO (https://islanddao.org/)** — Solana-focused community/investor surface. Useful for warm intros into MM/HFT desks and Solana-native infra investors. Engage when there's something concrete (B4 pass + first design partner) to share.
+- **Implications for D3 (self-hosted-only):** unchanged. Stealth reinforces D3 — no SaaS distraction.
+- **Implications for D6 (open core):** softened, **not reversed**. v0 is a closed binary distributed to named design partners under NDA until ≥1 partner is in production with B4 green. v1 (open core, free TVU-only tier as the recruiting funnel) ramps after that, not before. Publishing the repo before benchmarks land trades irreversibly the option to walk back early framing.
+- **Implications for `docs/stages.md`:** the 2026-05-07 / 2026-05-09 / 2026-05-10 hackathon dates are removed. MS5/MS6 still gate on Linux-box verification but no longer carry deadline pressure. MS7 (correctness sanity) remains the next-up gate; MS8 was framed as "demo + submission" — it becomes "demo + design-partner outreach materials" instead.
+- **Implications for `docs/benchmarks.md`:** B1–B4 stay Tier 1 / gating. B4 is the partner-conversation gate (was the submission gate); priority order unchanged.
+- **Reversal cost:** Low for the stealth-vs-Colosseum part (we just don't submit; nothing committed). Medium for the closed-binary-first part once a design partner signs an NDA — going back to "open from day 0" after that requires partner-by-partner consent. Reverse only if (a) two named targets independently say "we'd buy if it were open-source today" or (b) a competitor publishes the same wedge open-source and recruiting-funnel optionality vanishes.
+
 ### D9 — SVM-direct replay kernel; skip Bank + AccountsDb
 - **Date:** 2026-04-28
 - **Status:** Active
@@ -195,7 +212,7 @@ Before each major decision can be considered *load-bearing for the business*, th
 |---|---|---|
 | **G1 — Replay correctness** | M9 gate: 1000-slot match against RPC `getAccountInfo` for 50 accounts | ⬜ blocked on M7–M9 |
 | **G2 — Latency parity with Triton/Helius dedicated from same region** | Thorofare run, ours vs. theirs, end-to-end account update latency p95 within 30ms | ⬜ blocked on G1 + benchmarks |
-| **G3 — First design partner signed** | Real customer running v0 binary in production for ≥30 days | ⬜ blocked on G1 |
+| **G3 — First design partner signed** | Real customer (target: Wintermute or equivalent MM/HFT desk per D10) running v0 binary in production for ≥30 days under NDA | ⬜ blocked on G1 |
 | **G4 — Cost story validated** | Customer reports their TCO is materially lower than the alternative they replaced | ⬜ blocked on G3 |
 | **G5 — Jito independence** | Pipeline runs cleanly on TVU-only AND on ShredStream-only with same correctness gate | ⬜ blocked on M3.5 + G1 |
 

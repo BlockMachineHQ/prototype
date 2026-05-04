@@ -1,26 +1,9 @@
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
-
-use clap::Parser;
-use cli::CliArgs;
-
-use agave_snapshots::snapshot_archive_info::SnapshotArchiveInfoGetter;
-
-use crate::geyser::UpdateBus;
-use crate::gossip::{Spy, print_peers};
-use crate::state::AccountStore;
-
 pub mod cli;
-pub mod geyser;
 pub mod gossip;
-pub mod grpc;
-pub mod query;
-pub mod replay;
-pub mod shred;
-pub mod snapshot;
-pub mod state;
+//pub mod geyser;
+// pub mod query;
+//pub mod replay;
+//pub mod state;
 
 // Plain sync entry. The pipeline (gossip, shred ingest, snapshot fetch+load,
 // replay) is thread-based — agave's own model. tokio shows up as a scoped
@@ -45,48 +28,16 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tvu_recv_buffer_bytes,
         query_account,
         query_program,
-        demo_transfer,
         grpc_bind,
         no_grpc,
     } = CliArgs::parse();
 
-    if demo_transfer {
-        let outcome = replay::demo::run_system_transfer_demo()
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-        tracing::info!(
-            fee_payer = %outcome.fee_payer,
-            recipient = %outcome.recipient,
-            fee_payer_before = outcome.fee_payer_lamports_before,
-            fee_payer_after = outcome.fee_payer_lamports_after,
-            recipient_before = outcome.recipient_lamports_before,
-            recipient_after = outcome.recipient_lamports_after,
-            bus_account_updates = outcome.bus_account_updates,
-            "MS4 demo: system transfer executed",
-        );
-        return Ok(());
-    }
-
     tracing::info!(?entrypoints, "joining gossip");
-    let spy = Spy::start(identity, &entrypoints, gossip_host)?;
 
-    spy.wait_for_peers(500, wait);
-    print_peers(&spy.cluster_info);
+    let gossip_table = GossipTable::connect(identity, &entrypoints, gossip_host, None)?;
+    gossip_table.wait_for_peers(500, wait);
+    print_peers(&gossip_table);
 
-    // Bind TVU sockets and advertise BEFORE snapshot fetch — that way leaders
-    // start sending us shreds while the (slow) snapshot download runs, and
-    // by the time the bank is loaded our shred buffers already have data.
-    let shred_exit = Arc::new(AtomicBool::new(false));
-    let (mut shred_stage, decoded_rx) = shred::spawn(
-        &spy.cluster_info,
-        tvu_port_range,
-        tvu_sockets,
-        Some(tvu_recv_buffer_bytes),
-        shred_exit.clone(),
-    )?;
-
-    let bus = UpdateBus::default();
-    let store = AccountStore::new();
-    let mut grpc_driver: Option<Arc<replay::ReplayDriver>> = None;
     let mut grpc_snapshot_slot: u64 = 0;
 
     if !skip_snapshot {
@@ -101,19 +52,19 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             agave_snapshots::paths::get_highest_full_snapshot_archive_info(&archives_dir)
         };
 
-        let archive_path = match cached {
+        let (archive_path, fetched_peer) = match cached {
             Some(info) => {
                 tracing::info!(
                     slot = info.slot(),
                     path = %info.path().display(),
                     "reusing on-disk full snapshot (pass --force-snapshot-fetch to refresh)",
                 );
-                info.path().to_path_buf()
+                (info.path().to_path_buf(), None)
             }
             None => {
                 // Snapshot peers take longer to appear in CRDS than ContactInfo.
                 // Retry with backoff up to ~60s; if nothing appears, bail with a hint.
-                let peers = wait_for_snapshot_peers(&spy, Duration::from_secs(60))?;
+                let peers = wait_for_snapshot_peers(&gossip_table, Duration::from_secs(60))?;
                 tracing::info!(
                     candidates = peers.len(),
                     head_slot = peers[0].slot,
@@ -121,6 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     head_rpc = %peers[0].rpc_addr,
                     "selected snapshot peers",
                 );
+    
                 let served_by = snapshot::fetch::fetch_full_snapshot(peers, &archives_dir)?;
                 tracing::info!(
                     peer = %served_by.pubkey,
@@ -137,20 +89,77 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 // agave-snapshots's path helper rather than reconstructing the
                 // filename — the on-disk format (.tar.zst vs .tar.bz2, hash
                 // encoding) is agave's choice, not ours.
-                agave_snapshots::paths::get_highest_full_snapshot_archive_info(&archives_dir)
-                    .ok_or("no full snapshot archive found after fetch")?
-                    .path()
-                    .to_path_buf()
+                let path =
+                    agave_snapshots::paths::get_highest_full_snapshot_archive_info(&archives_dir)
+                        .ok_or("no full snapshot archive found after fetch")?
+                        .path()
+                        .to_path_buf();
+                (path, Some(served_by))
             }
         };
+
+        // Resolve the full's slot up front — needed both for the incremental
+        // fetch base and for finding any on-disk incremental that matches.
+        let full_slot =
+            agave_snapshots::paths::get_highest_full_snapshot_archive_info(&archives_dir)
+                .ok_or("no full snapshot archive on disk after fetch/reuse")?
+                .slot();
+
+        // If we just downloaded a full, also pull the served-by peer's
+        // incremental on top — they advertised one in CRDS, so the base slot
+        // is guaranteed to match. When reusing an on-disk full we skip the
+        // network hop: peers will typically have rolled to a newer full and
+        // their incremental's base wouldn't match ours.
+        if let Some(peer) = fetched_peer.as_ref() {
+            let _ = snapshot::fetch::fetch_incremental_snapshot(peer, &archives_dir)?;
+        }
+
         let extract_dir = ledger_dir.join("extracted");
-        let snapshot_meta =
+        let full_meta =
             state::snapshot_loader::load_full_snapshot(&archive_path, &extract_dir, &store)?;
         tracing::info!(
-            bank_slot = snapshot_meta.slot,
-            accounts_loaded = snapshot_meta.accounts_loaded,
-            "snapshot loaded into in-memory store",
+            bank_slot = full_meta.slot,
+            accounts_loaded = full_meta.accounts_loaded,
+            "full snapshot loaded into in-memory store",
         );
+
+        // Apply the highest incremental on disk that matches our full's slot,
+        // if any. Could be one we just downloaded or a leftover from a prior
+        // run; either way it's the freshest delta for this base. Account
+        // upserts are last-write-wins by (slot, write_version), so replaying
+        // the incremental's higher-slot writes correctly overwrites the full.
+        let snapshot_meta =
+            match agave_snapshots::paths::get_highest_incremental_snapshot_archive_info(
+                &archives_dir,
+                full_slot,
+            ) {
+                Some(incr_info) => {
+                    let incr_path = incr_info.path().to_path_buf();
+                    let incr_extract_dir = ledger_dir.join("extracted-incremental");
+                    let incr_meta = state::snapshot_loader::load_incremental_snapshot(
+                        &incr_path,
+                        &incr_extract_dir,
+                        &store,
+                    )?;
+                    tracing::info!(
+                        base_slot = full_slot,
+                        tip_slot = incr_meta.slot,
+                        accounts_overlaid = incr_meta.accounts_loaded,
+                        "incremental snapshot applied on top of full",
+                    );
+                    state::snapshot_loader::SnapshotMeta {
+                        slot: incr_meta.slot,
+                        accounts_loaded: full_meta.accounts_loaded + incr_meta.accounts_loaded,
+                    }
+                }
+                None => {
+                    tracing::info!(
+                        full_slot,
+                        "no matching incremental snapshot on disk; loading full only",
+                    );
+                    full_meta
+                }
+            };
 
         // MS3 sanity: prove the bincode roundtrip on Clock. If this is None
         // after a successful load, either the sysvar account is missing
@@ -197,9 +206,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     // far enough that we don't have to refresh on every
                     // received shred. A future epoch refresher will rebuild
                     // and replace as Clock advances.
-                    if let Some(epoch_schedule) =
-                        state::sysvars::read_epoch_schedule(&store)
-                    {
+                    if let Some(epoch_schedule) = state::sysvars::read_epoch_schedule(&store) {
                         let map = state::leader_schedule::slot_pubkeys_for_range(
                             &schedule,
                             &epoch_schedule,
@@ -307,12 +314,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(h) = grpc_handle {
         h.shutdown();
     }
-    spy.shutdown();
+    gossip_table.shutdown();
     Ok(())
 }
 
 fn wait_for_snapshot_peers(
-    spy: &Spy,
+    spy: &GossipTable,
     timeout: Duration,
 ) -> Result<Vec<snapshot::fetch::SnapshotPeer>, Box<dyn std::error::Error + Send + Sync>> {
     let deadline = Instant::now() + timeout;

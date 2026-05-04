@@ -36,6 +36,29 @@ pub fn load_full_snapshot(
     extract_dir: &Path,
     store: &AccountStore,
 ) -> Result<SnapshotMeta, AnyError> {
+    load_archive(archive_path, extract_dir, store)
+}
+
+/// Apply an incremental archive on top of an already-loaded full. Same wire
+/// format (snapshots/<slot>/ + accounts/<slot>.<id>) as a full, but the
+/// account files only cover slots above the full's base — `AccountStore::upsert`
+/// is keyed by pubkey with last-write-wins, and the incremental's slots are
+/// strictly higher than the full's, so simply replaying the upserts produces
+/// the correct merged state. Use a separate `extract_dir` from the full's so
+/// `find_bank_slot` resolves to the incremental's tip slot, not the full's.
+pub fn load_incremental_snapshot(
+    archive_path: &Path,
+    extract_dir: &Path,
+    store: &AccountStore,
+) -> Result<SnapshotMeta, AnyError> {
+    load_archive(archive_path, extract_dir, store)
+}
+
+fn load_archive(
+    archive_path: &Path,
+    extract_dir: &Path,
+    store: &AccountStore,
+) -> Result<SnapshotMeta, AnyError> {
     tracing::info!(
         archive = %archive_path.display(),
         dest = %extract_dir.display(),
