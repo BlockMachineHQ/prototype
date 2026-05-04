@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -83,25 +82,38 @@ fn discover_snapshot(
         .filter_map(|(peer, _)| peer.rpc().map(|addr| (*peer.pubkey(), addr)))
         .collect();
 
-    let gate = Arc::new(Gate::new(DISCOVERY_PARALLELISM));
-    let (tx, rx) = mpsc::channel::<ProbeResult>();
+    // Fixed worker pool over a job queue. Mainnet CRDS yields ~2-3k RPC
+    // candidates; spawning one OS thread per candidate (then gating their
+    // I/O) reserves several GB of stack VA for threads that spend their
+    // entire lives blocked on a permit. The pool size IS the concurrency
+    // limit — no semaphore needed.
+    let (job_tx, job_rx) = crossbeam_channel::unbounded::<(Pubkey, SocketAddr)>();
+    let (res_tx, res_rx) = crossbeam_channel::unbounded::<ProbeResult>();
 
-    thread::scope(|s| {
-        for (pubkey, rpc_addr) in candidates {
-            let tx = tx.clone();
-            let gate = gate.clone();
+    let results: Vec<ProbeResult> = thread::scope(|s| {
+        for _ in 0..DISCOVERY_PARALLELISM {
+            let job_rx = job_rx.clone();
+            let res_tx = res_tx.clone();
             s.spawn(move || {
-                let _permit = gate.acquire();
-                if let Some(pr) = probe_peer(agent, pubkey, rpc_addr) {
-                    let _ = tx.send(pr);
+                while let Ok((pubkey, rpc_addr)) = job_rx.recv() {
+                    if let Some(pr) = probe_peer(agent, pubkey, rpc_addr) {
+                        let _ = res_tx.send(pr);
+                    }
                 }
             });
         }
-        drop(tx);
+        drop(res_tx);
+
+        for cand in candidates {
+            let _ = job_tx.send(cand);
+        }
+        drop(job_tx);
+
+        res_rx.iter().collect()
     });
 
     let mut buckets: HashMap<(Slot, Hash), Vec<(Pubkey, SocketAddr)>> = HashMap::new();
-    for pr in rx.into_iter() {
+    for pr in results {
         tracing::info!(
             peer = %pr.pubkey,
             addr = %pr.rpc_addr,
@@ -167,42 +179,3 @@ fn parse_snapshot_name(name: &str) -> Option<(Slot, Hash)> {
     Some((slot, Hash::from(bytes)))
 }
 
-// Counting semaphore over `Mutex<usize>` + `Condvar`. std doesn't ship one
-// and a single 30-line impl beats pulling a dep. Used by both this module
-// (RPC discovery probes) and `fetch` (throughput probes).
-pub(super) struct Gate {
-    cap: usize,
-    state: Mutex<usize>,
-    cv: Condvar,
-}
-
-impl Gate {
-    pub(super) fn new(cap: usize) -> Self {
-        Self {
-            cap,
-            state: Mutex::new(0),
-            cv: Condvar::new(),
-        }
-    }
-
-    pub(super) fn acquire(self: &Arc<Self>) -> Permit<'_> {
-        let mut g = self.state.lock().unwrap();
-        while *g >= self.cap {
-            g = self.cv.wait(g).unwrap();
-        }
-        *g += 1;
-        Permit { gate: self }
-    }
-}
-
-pub(super) struct Permit<'a> {
-    gate: &'a Gate,
-}
-
-impl Drop for Permit<'_> {
-    fn drop(&mut self) {
-        let mut g = self.gate.state.lock().unwrap();
-        *g -= 1;
-        self.gate.cv.notify_one();
-    }
-}

@@ -25,14 +25,11 @@ use std::{
     io::{Read, Write},
     net::SocketAddr,
     path::Path,
-    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use solana_pubkey::Pubkey;
-
-use super::Gate;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -95,6 +92,11 @@ pub(super) fn run(
     Err(last_err.unwrap_or_else(|| "all ranked peers exhausted".into()))
 }
 
+// Used only as a "size estimate" for progress display. The download_full
+// function trusts each download peer's own Content-Length for completeness
+// validation — peers serve files of slightly different sizes at the same
+// path (we observed ~100 MB deltas), so cross-peer size comparison is not a
+// safe correctness signal.
 fn head_content_length(
     agent: &ureq::Agent,
     peers: &[(Pubkey, SocketAddr)],
@@ -137,30 +139,35 @@ fn probe_peers(
     filename: &str,
     min_kbps: u64,
 ) -> Vec<(Pubkey, SocketAddr, u64)> {
-    let gate = Arc::new(Gate::new(PROBE_PARALLELISM));
-    let (tx, rx) = mpsc::channel::<(Pubkey, SocketAddr, u64)>();
+    let (job_tx, job_rx) = crossbeam_channel::unbounded::<(Pubkey, SocketAddr, String)>();
+    let (res_tx, res_rx) = crossbeam_channel::unbounded::<(Pubkey, SocketAddr, u64)>();
 
-    thread::scope(|s| {
-        for (pubkey, addr) in peers {
-            let pubkey = *pubkey;
-            let addr = *addr;
-            let url = format!("http://{}/{}", addr, filename);
-            let tx = tx.clone();
-            let gate = gate.clone();
+    let mut results: Vec<(Pubkey, SocketAddr, u64)> = thread::scope(|s| {
+        for _ in 0..PROBE_PARALLELISM {
+            let job_rx = job_rx.clone();
+            let res_tx = res_tx.clone();
             s.spawn(move || {
-                let _permit = gate.acquire();
-                if let Some(kbps) = probe_one(agent, &url) {
-                    tracing::info!(peer = %pubkey, %addr, kbps, "probe ok");
-                    let _ = tx.send((pubkey, addr, kbps));
-                } else {
-                    tracing::warn!(peer = %pubkey, %addr, "probe failed");
+                while let Ok((pubkey, addr, url)) = job_rx.recv() {
+                    if let Some(kbps) = probe_one(agent, &url) {
+                        tracing::info!(peer = %pubkey, %addr, kbps, "probe ok");
+                        let _ = res_tx.send((pubkey, addr, kbps));
+                    } else {
+                        tracing::warn!(peer = %pubkey, %addr, "probe failed");
+                    }
                 }
             });
         }
-        drop(tx);
+        drop(res_tx);
+
+        for (pubkey, addr) in peers {
+            let url = format!("http://{}/{}", addr, filename);
+            let _ = job_tx.send((*pubkey, *addr, url));
+        }
+        drop(job_tx);
+
+        res_rx.iter().collect()
     });
 
-    let mut results: Vec<(Pubkey, SocketAddr, u64)> = rx.into_iter().collect();
     results.retain(|&(pubkey, addr, kbps)| {
         if kbps < min_kbps {
             tracing::info!(peer = %pubkey, %addr, kbps, floor = min_kbps, "below floor, dropping");
@@ -202,15 +209,33 @@ fn download_full(
     agent: &ureq::Agent,
     url: &str,
     dest: &Path,
-    expected: u64,
+    expected_for_progress: u64,
     min_kbps: u64,
 ) -> Result<(), BoxError> {
     let resp = agent.get(url).call()?;
     if resp.status() != 200 {
         return Err(format!("HTTP {} from {url}", resp.status()).into());
     }
-    let mut reader = resp.into_reader();
 
+    // Each peer serves its own snapshot file, sometimes with a slightly
+    // different size than another peer's at the same path (we observed
+    // ~100 MB deltas in practice). Trust THIS response's Content-Length for
+    // completeness, not the size we got from some unrelated peer's HEAD.
+    let peer_len = resp
+        .header("content-length")
+        .and_then(|s| s.parse::<u64>().ok());
+    if let Some(len) = peer_len {
+        if len != expected_for_progress {
+            tracing::info!(
+                peer_len = len,
+                head_len = expected_for_progress,
+                delta = len as i64 - expected_for_progress as i64,
+                "peer content-length differs from HEAD-probed size; trusting peer",
+            );
+        }
+    }
+
+    let mut reader = resp.into_reader();
     let mut file = OpenOptions::new()
         .create(true)
         .write(true)
@@ -243,7 +268,7 @@ fn download_full(
         }
 
         if last_log.elapsed() >= Duration::from_secs(2) {
-            let pct = (written as f64 / expected as f64) * 100.0;
+            let pct = (written as f64 / expected_for_progress as f64) * 100.0;
             let mbps = (written as f64) / started.elapsed().as_secs_f64() / 1_000_000.0;
             tracing::info!(
                 pct = format!("{pct:.1}%"),
@@ -256,8 +281,15 @@ fn download_full(
     }
     file.flush()?;
 
-    if written != expected {
-        return Err(format!("short read: got {written} of {expected} bytes").into());
+    // Validate against the ACTUAL response's declared length, if any. Without
+    // a Content-Length the body just terminates at EOF and we trust that.
+    if let Some(len) = peer_len {
+        if written != len {
+            return Err(format!(
+                "short read from peer: got {written} of {len} bytes (peer's own Content-Length)"
+            )
+            .into());
+        }
     }
     Ok(())
 }
