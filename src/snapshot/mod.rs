@@ -8,46 +8,60 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread;
 use std::time::Duration;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 
-const PROBE_CONCURRENCY: usize = 16;
+const DISCOVERY_PARALLELISM: usize = 16;
 
 pub struct SnapshotManager;
 
+/// Output of `discover`. Holds enough state for `fetch` to run after gossip
+/// has been shut down — peer set is captured by value.
+pub struct Discovered {
+    pub slot: Slot,
+    pub hash: Hash,
+    pub peers: Vec<(Pubkey, SocketAddr)>,
+}
+
 impl SnapshotManager {
-    pub async fn sync(
+    /// Probe gossip-discovered RPC peers for the consensus snapshot. Holds
+    /// only `&GossipTable`; once this returns, the caller is free to
+    /// `gossip_table.shutdown()` while the download proceeds. CRDS keeps
+    /// growing as long as gossip is alive (~140 MB/min on mainnet), so
+    /// shutting it down before the long download phase is the right move
+    /// for binaries that don't need shred ingest.
+    pub fn discover(
         gossip_table: &GossipTable,
+        probe_timeout: Duration,
+    ) -> Result<Discovered, Box<dyn Error + Send + Sync>> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(3))
+            .timeout_read(probe_timeout)
+            .build();
+        let (slot, hash, peers) = discover_snapshot(gossip_table, &agent)?;
+        tracing::info!(slot, %hash, peers = peers.len(), "consensus snapshot");
+        Ok(Discovered { slot, hash, peers })
+    }
+
+    /// Throughput-probe + single-source download of the snapshot identified
+    /// by `discovered`. No gossip dependency — safe to call after shutdown.
+    pub fn fetch(
+        discovered: &Discovered,
         archives_dir: &Path,
         connect_timeout: Duration,
-        probe_timeout: Duration,
         min_kbps: u64,
-    ) -> Result<(Slot, Hash), Box<dyn Error + Send + Sync>> {
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
         std::fs::create_dir_all(archives_dir)?;
 
-        let probe_client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(probe_timeout)
-            .build()?;
-
-        let download_client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .connect_timeout(connect_timeout)
-            .build()?;
-
-        let (slot, hash, peers) = discover_snapshot(gossip_table, &probe_client).await?;
-
-        tracing::info!(slot, %hash, peers = peers.len(), "consensus snapshot");
-
-        let filename = format!("snapshot-{}-{}.tar.zst", slot, hash);
+        let filename = format!("snapshot-{}-{}.tar.zst", discovered.slot, discovered.hash);
         let dest = archives_dir.join(&filename);
 
-        fetch::run(&download_client, &peers, &filename, &dest, min_kbps).await?;
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(connect_timeout)
+            .build();
 
-        Ok((slot, hash))
+        fetch::run(&agent, &discovered.peers, &filename, &dest, min_kbps)
     }
 }
 
@@ -59,40 +73,46 @@ struct ProbeResult {
     hash: Hash,
 }
 
-async fn discover_snapshot(
+fn discover_snapshot(
     gossip_table: &GossipTable,
-    client: &reqwest::Client,
+    agent: &ureq::Agent,
 ) -> Result<(Slot, Hash, Vec<(Pubkey, SocketAddr)>), Box<dyn Error + Send + Sync>> {
-    let sem = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
-    let mut tasks = JoinSet::new();
+    let candidates: Vec<(Pubkey, SocketAddr)> = gossip_table
+        .all_peers()
+        .iter()
+        .filter_map(|(peer, _)| peer.rpc().map(|addr| (*peer.pubkey(), addr)))
+        .collect();
 
-    for (peer, _) in gossip_table.all_peers() {
-        let pubkey = *peer.pubkey();
-        let Some(rpc_addr) = peer.rpc() else { continue };
-        let client = client.clone();
-        let permit = sem.clone();
-        tasks.spawn(async move {
-            let _guard = permit.acquire().await;
-            probe_peer(&client, pubkey, rpc_addr).await
-        });
-    }
+    let gate = Arc::new(Gate::new(DISCOVERY_PARALLELISM));
+    let (tx, rx) = mpsc::channel::<ProbeResult>();
+
+    thread::scope(|s| {
+        for (pubkey, rpc_addr) in candidates {
+            let tx = tx.clone();
+            let gate = gate.clone();
+            s.spawn(move || {
+                let _permit = gate.acquire();
+                if let Some(pr) = probe_peer(agent, pubkey, rpc_addr) {
+                    let _ = tx.send(pr);
+                }
+            });
+        }
+        drop(tx);
+    });
 
     let mut buckets: HashMap<(Slot, Hash), Vec<(Pubkey, SocketAddr)>> = HashMap::new();
-
-    while let Some(res) = tasks.join_next().await {
-        if let Ok(Some(pr)) = res {
-            tracing::info!(
-                peer = %pr.pubkey,
-                addr = %pr.rpc_addr,
-                name = %pr.resolved_name,
-                slot = pr.slot,
-                "snapshot probe ok",
-            );
-            buckets
-                .entry((pr.slot, pr.hash))
-                .or_default()
-                .push((pr.pubkey, pr.rpc_addr));
-        }
+    for pr in rx.into_iter() {
+        tracing::info!(
+            peer = %pr.pubkey,
+            addr = %pr.rpc_addr,
+            name = %pr.resolved_name,
+            slot = pr.slot,
+            "snapshot probe ok",
+        );
+        buckets
+            .entry((pr.slot, pr.hash))
+            .or_default()
+            .push((pr.pubkey, pr.rpc_addr));
     }
 
     if buckets.is_empty() {
@@ -112,19 +132,19 @@ async fn discover_snapshot(
     Ok((slot, hash, peers))
 }
 
-async fn probe_peer(
-    client: &reqwest::Client,
+fn probe_peer(
+    agent: &ureq::Agent,
     pubkey: Pubkey,
     rpc_addr: SocketAddr,
 ) -> Option<ProbeResult> {
     let probe_url = format!("http://{}/snapshot.tar.bz2", rpc_addr);
-    let resp = client.head(&probe_url).send().await.ok()?;
+    let resp = agent.head(&probe_url).call().ok()?;
 
-    if resp.status().as_u16() != 200 {
+    if resp.status() != 200 {
         return None;
     }
 
-    let final_url = resp.url().as_str();
+    let final_url = resp.get_url();
     let fname = final_url.rsplit('/').next()?;
     let (slot, hash) = parse_snapshot_name(fname)?;
 
@@ -145,4 +165,44 @@ fn parse_snapshot_name(name: &str) -> Option<(Slot, Hash)> {
     let hash_bytes = bs58::decode(hash_str).into_vec().ok()?;
     let bytes: [u8; 32] = hash_bytes.try_into().ok()?;
     Some((slot, Hash::from(bytes)))
+}
+
+// Counting semaphore over `Mutex<usize>` + `Condvar`. std doesn't ship one
+// and a single 30-line impl beats pulling a dep. Used by both this module
+// (RPC discovery probes) and `fetch` (throughput probes).
+pub(super) struct Gate {
+    cap: usize,
+    state: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl Gate {
+    pub(super) fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            state: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(super) fn acquire(self: &Arc<Self>) -> Permit<'_> {
+        let mut g = self.state.lock().unwrap();
+        while *g >= self.cap {
+            g = self.cv.wait(g).unwrap();
+        }
+        *g += 1;
+        Permit { gate: self }
+    }
+}
+
+pub(super) struct Permit<'a> {
+    gate: &'a Gate,
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        let mut g = self.gate.state.lock().unwrap();
+        *g -= 1;
+        self.gate.cv.notify_one();
+    }
 }

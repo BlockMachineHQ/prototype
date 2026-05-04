@@ -12,22 +12,27 @@
 //! resume across peers because different peers serve different files at the
 //! same path (we observed two peers reporting different Content-Length for
 //! the same filename), so a Range-style resume would silently corrupt.
+//!
+//! Sync on purpose. The earlier ~22 MB/s plateau on `reqwest::blocking` came
+//! from its hidden tokio runtime bridge (every read hops a channel from the
+//! runtime thread), not from a lack of read/write overlap. With ureq doing
+//! true blocking I/O on the TCP socket, sequential `read → write_all` keeps
+//! the link saturated: the kernel's TCP receive buffer absorbs bytes while
+//! the write syscall hits the page cache, which returns in microseconds.
 
 use std::{
+    fs::OpenOptions,
+    io::{Read, Write},
     net::SocketAddr,
     path::Path,
-    sync::Arc,
+    sync::{Arc, mpsc},
+    thread,
     time::{Duration, Instant},
 };
 
-use futures_util::StreamExt;
 use solana_pubkey::Pubkey;
-use tokio::{
-    fs::OpenOptions,
-    io::AsyncWriteExt,
-    sync::Semaphore,
-    task::JoinSet,
-};
+
+use super::Gate;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -35,18 +40,19 @@ const PROBE_DURATION: Duration = Duration::from_secs(3);
 const PROBE_BYTES_CAP: u64 = 16 * 1024 * 1024;
 const PROBE_PARALLELISM: usize = 4;
 const SPEED_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const READ_BUF: usize = 1024 * 1024;
 
-pub(super) async fn run(
-    client: &reqwest::Client,
+pub(super) fn run(
+    agent: &ureq::Agent,
     peers: &[(Pubkey, SocketAddr)],
     filename: &str,
     dest: &Path,
     min_kbps: u64,
 ) -> Result<(), BoxError> {
-    let total = head_content_length(client, peers, filename).await?;
+    let total = head_content_length(agent, peers, filename)?;
     tracing::info!(bytes = total, "snapshot size");
 
-    let ranked = probe_peers(client, peers, filename, min_kbps).await;
+    let ranked = probe_peers(agent, peers, filename, min_kbps);
     if ranked.is_empty() {
         return Err(format!(
             "no peers passed {min_kbps} KB/s probe floor (out of {})",
@@ -73,14 +79,14 @@ pub(super) async fn run(
             "starting download",
         );
         let url = format!("http://{}/{}", addr, filename);
-        match download_full(client, &url, &tmp, total, min_kbps).await {
+        match download_full(agent, &url, &tmp, total, min_kbps) {
             Ok(()) => {
-                tokio::fs::rename(&tmp, dest).await?;
+                std::fs::rename(&tmp, dest)?;
                 return Ok(());
             }
             Err(e) => {
                 tracing::warn!(peer = %pubkey, error = %e, "download failed; trying next peer");
-                let _ = tokio::fs::remove_file(&tmp).await;
+                let _ = std::fs::remove_file(&tmp);
                 last_err = Some(e);
             }
         }
@@ -89,24 +95,20 @@ pub(super) async fn run(
     Err(last_err.unwrap_or_else(|| "all ranked peers exhausted".into()))
 }
 
-async fn head_content_length(
-    client: &reqwest::Client,
+fn head_content_length(
+    agent: &ureq::Agent,
     peers: &[(Pubkey, SocketAddr)],
     filename: &str,
 ) -> Result<u64, BoxError> {
     for (pubkey, rpc_addr) in peers {
         let url = format!("http://{}/{}", rpc_addr, filename);
-        match client.head(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let cl = resp
-                    .headers()
-                    .get("content-length")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok());
+        match agent.head(&url).call() {
+            Ok(resp) if resp.status() == 200 => {
+                let cl = resp.header("content-length").and_then(|s| s.parse::<u64>().ok());
                 tracing::info!(
                     peer = %pubkey,
                     url = %url,
-                    status = %resp.status(),
+                    status = resp.status(),
                     content_length = ?cl,
                     "HEAD response",
                 );
@@ -115,7 +117,7 @@ async fn head_content_length(
                 }
             }
             Ok(resp) => {
-                tracing::warn!(peer = %pubkey, url = %url, status = %resp.status(), "HEAD: non-success");
+                tracing::warn!(peer = %pubkey, url = %url, status = resp.status(), "HEAD: non-success");
             }
             Err(e) => {
                 tracing::warn!(peer = %pubkey, url = %url, error = %e, "HEAD: connection failed");
@@ -125,65 +127,67 @@ async fn head_content_length(
     Err("no peer returned a valid Content-Length".into())
 }
 
-// Probe phase: open one GET per peer, read for up to PROBE_DURATION (or
-// PROBE_BYTES_CAP), measure kbps, drop below floor, sort descending.
-//
 // PROBE_PARALLELISM caps concurrent probes so we don't drown the local
 // downlink. Under contention each probe under-reports absolute throughput,
 // but the relative ranking is preserved as long as contention is symmetric,
 // which is what we need for picking the fastest peer.
-async fn probe_peers(
-    client: &reqwest::Client,
+fn probe_peers(
+    agent: &ureq::Agent,
     peers: &[(Pubkey, SocketAddr)],
     filename: &str,
     min_kbps: u64,
 ) -> Vec<(Pubkey, SocketAddr, u64)> {
-    let sem = Arc::new(Semaphore::new(PROBE_PARALLELISM));
-    let mut tasks = JoinSet::new();
+    let gate = Arc::new(Gate::new(PROBE_PARALLELISM));
+    let (tx, rx) = mpsc::channel::<(Pubkey, SocketAddr, u64)>();
 
-    for (pubkey, addr) in peers {
-        let pubkey = *pubkey;
-        let addr = *addr;
-        let url = format!("http://{}/{}", addr, filename);
-        let client = client.clone();
-        let sem = sem.clone();
-        tasks.spawn(async move {
-            let _permit = sem.acquire_owned().await.ok()?;
-            let kbps = probe_one(&client, &url).await?;
-            Some((pubkey, addr, kbps))
-        });
-    }
-
-    let mut results: Vec<(Pubkey, SocketAddr, u64)> = Vec::new();
-    while let Some(res) = tasks.join_next().await {
-        if let Ok(Some((pubkey, addr, kbps))) = res {
-            tracing::info!(peer = %pubkey, %addr, kbps, "probe ok");
-            if kbps >= min_kbps {
-                results.push((pubkey, addr, kbps));
-            } else {
-                tracing::info!(peer = %pubkey, %addr, kbps, floor = min_kbps, "probe below floor, dropping");
-            }
+    thread::scope(|s| {
+        for (pubkey, addr) in peers {
+            let pubkey = *pubkey;
+            let addr = *addr;
+            let url = format!("http://{}/{}", addr, filename);
+            let tx = tx.clone();
+            let gate = gate.clone();
+            s.spawn(move || {
+                let _permit = gate.acquire();
+                if let Some(kbps) = probe_one(agent, &url) {
+                    tracing::info!(peer = %pubkey, %addr, kbps, "probe ok");
+                    let _ = tx.send((pubkey, addr, kbps));
+                } else {
+                    tracing::warn!(peer = %pubkey, %addr, "probe failed");
+                }
+            });
         }
-    }
+        drop(tx);
+    });
 
-    results.sort_by(|a, b| b.2.cmp(&a.2));
+    let mut results: Vec<(Pubkey, SocketAddr, u64)> = rx.into_iter().collect();
+    results.retain(|&(pubkey, addr, kbps)| {
+        if kbps < min_kbps {
+            tracing::info!(peer = %pubkey, %addr, kbps, floor = min_kbps, "below floor, dropping");
+            false
+        } else {
+            true
+        }
+    });
+    results.sort_by_key(|&(_, _, kbps)| std::cmp::Reverse(kbps));
     results
 }
 
-async fn probe_one(client: &reqwest::Client, url: &str) -> Option<u64> {
-    let resp = client.get(url).send().await.ok()?;
-    if !resp.status().is_success() {
+fn probe_one(agent: &ureq::Agent, url: &str) -> Option<u64> {
+    let resp = agent.get(url).call().ok()?;
+    if resp.status() != 200 {
         return None;
     }
+    let mut reader = resp.into_reader();
     let started = Instant::now();
     let mut bytes: u64 = 0;
-    let mut stream = resp.bytes_stream();
+    let mut buf = vec![0u8; READ_BUF];
 
-    while bytes < PROBE_BYTES_CAP {
-        let remaining = PROBE_DURATION.checked_sub(started.elapsed())?;
-        match tokio::time::timeout(remaining, stream.next()).await {
-            Ok(Some(Ok(chunk))) => bytes += chunk.len() as u64,
-            _ => break,
+    while bytes < PROBE_BYTES_CAP && started.elapsed() < PROBE_DURATION {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => bytes += n as u64,
+            Err(_) => break,
         }
     }
 
@@ -194,36 +198,39 @@ async fn probe_one(client: &reqwest::Client, url: &str) -> Option<u64> {
     Some((bytes as f64 / secs / 1024.0) as u64)
 }
 
-async fn download_full(
-    client: &reqwest::Client,
+fn download_full(
+    agent: &ureq::Agent,
     url: &str,
     dest: &Path,
     expected: u64,
     min_kbps: u64,
 ) -> Result<(), BoxError> {
-    let resp = client.get(url).send().await?;
-    if !resp.status().is_success() {
+    let resp = agent.get(url).call()?;
+    if resp.status() != 200 {
         return Err(format!("HTTP {} from {url}", resp.status()).into());
     }
+    let mut reader = resp.into_reader();
 
     let mut file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
-        .open(dest)
-        .await?;
+        .open(dest)?;
 
     let started = Instant::now();
     let mut last_log = started;
     let mut last_check = started;
     let mut bytes_at_last_check: u64 = 0;
     let mut written: u64 = 0;
+    let mut buf = vec![0u8; READ_BUF];
 
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        file.write_all(&chunk).await?;
-        written += chunk.len() as u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        written += n as u64;
 
         if last_check.elapsed() >= SPEED_CHECK_INTERVAL {
             let delta = written - bytes_at_last_check;
@@ -247,7 +254,7 @@ async fn download_full(
             last_log = Instant::now();
         }
     }
-    file.flush().await?;
+    file.flush()?;
 
     if written != expected {
         return Err(format!("short read: got {written} of {expected} bytes").into());

@@ -49,7 +49,6 @@ thiserror = "2.0.18"
 # already pinned at that version. Dropping the 3.1.12 lineage avoids the
 # dual-version hazard. Wincode 0.4 derive chain is intact at beta.7.
 # See ~/.claude/projects/-Users-aniketprajapati-Projects-BlockMachine-prototype/memory/spike4_dep_tree_finding.md
-solana-download-utils = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
 solana-ledger = "=4.0.0-beta.7"
 # dev-context-only-utils exposes AppendVec::new_from_file + the append_vec
 # module publicly. Required for the SVM-direct snapshot loader (MS2) to parse
@@ -172,12 +171,13 @@ prost = "=0.11.9"
 prost-types = "=0.11.9"
 serde = { version = "1.0.228", features = ["derive"] }
 socket2 = "0.6.3"
-# `stream` enables Response::bytes_stream, which the snapshot fetcher consumes
-# during speed-probing and the multi-source range download.
-reqwest = { version = "0.13.3", features = ["stream"] }
-# StreamExt for `next()` on the bytes_stream above. futures-core is already
-# pinned for the gRPC stream surface; futures-util layers the combinators.
-futures-util = "0.3"
+# Snapshot HTTP fetch. Pure-blocking client, no tokio inside — keeps the
+# substrate threads-only. We tried reqwest::blocking and it bridges every
+# read through a hidden tokio runtime, costing ~2x throughput vs async
+# reqwest because the per-chunk channel hop blocks read/write overlap.
+# ureq is a real blocking client, no tokio. Snapshot URLs are plain HTTP
+# (RPC :8899/:18899), so TLS features are off.
+ureq = { version = "2", default-features = false }
 
 [build-dependencies]
 # Same pin as the runtime tonic. tonic-build 0.9.2 generates code consumed by

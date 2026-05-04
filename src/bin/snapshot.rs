@@ -109,17 +109,6 @@ mod cli {
     }
 }
 
-//pub mod geyser;
-// pub mod query;
-//pub mod replay;
-//pub mod state;
-
-// Plain sync entry. The pipeline (gossip, shred ingest, snapshot fetch+load,
-// replay) is thread-based — agave's own model. tokio shows up as a scoped
-// dependency only: `tokio::sync::broadcast` for the UpdateBus today, the
-// snapshot phase below spins up its own runtime for the multi-source HTTP
-// download and tears it down before replay starts, and the future grpc/
-// subsystem (MS6) will own its own multi-thread runtime inside that module.
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = dotenvy::dotenv();
     tracing_subscriber::fmt::init();
@@ -142,41 +131,26 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
     gossip_table.print_peers();
 
-    // Snapshot phase. Scoped tokio runtime — the multi-source downloader is
-    // async, but main stays sync. Runtime drops at the end of this block so we
-    // never carry it into replay.
-    let snapshot_id = {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("snapshot-dl")
-            .build()?;
+    let discovered = SnapshotManager::discover(&gossip_table, snapshot_probe_timeout)?;
 
-        let (slot, hash) = rt.block_on(SnapshotManager::sync(
-            &gossip_table,
-            &snapshot_archives_dir,
-            snapshot_connect_timeout,
-            snapshot_probe_timeout,
-            snapshot_min_peer_kbps,
-        ))?;
-
-        tracing::info!(slot, %hash, "snapshot ready");
-        slot
-    };
-
-    // Gossip is no longer needed for snapshot selection. Keeping it alive past
-    // this point only matters once shred ingest / turbine joins the pipeline,
-    // which lives outside this binary today.
+    // Free CRDS memory before the long download — at ~140 MB/min growth on
+    // mainnet, gossip dominates RSS over a 30-min snapshot stream.
     gossip_table.shutdown();
+    tracing::info!("gossip shut down; CRDS memory will release");
 
-    // Hand-off point for replay (MS3+). `ledger_dir` is where the unpacked
-    // accounts/banks land; `snapshot_id.slot` is the bank we boot from.
+    SnapshotManager::fetch(
+        &discovered,
+        &snapshot_archives_dir,
+        snapshot_connect_timeout,
+        snapshot_min_peer_kbps,
+    )?;
+    tracing::info!(slot = discovered.slot, hash = %discovered.hash, "snapshot ready");
+
     tracing::info!(
         ledger_dir = %ledger_dir.display(),
-        snapshot_slot = snapshot_id,
+        snapshot_slot = discovered.slot,
         "snapshot phase complete; replay not yet wired",
     );
-
-    let _ = ledger_dir; // silence unused until replay lands
 
     Ok(())
 }
