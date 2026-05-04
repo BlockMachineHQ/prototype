@@ -85,10 +85,6 @@ mod cli {
         pub ledger_dir: PathBuf,
 
         // ---- snapshot tuning ----
-        /// HTTP range-request connections per peer.
-        #[arg(long, env = "SNAPSHOT_CONNECTIONS_PER_PEER", default_value = "16")]
-        pub snapshot_connections_per_peer: usize,
-
         /// Per-request connect timeout for snapshot HTTP downloads.
         #[arg(
             long,
@@ -98,13 +94,18 @@ mod cli {
         )]
         pub snapshot_connect_timeout: Duration,
 
-        /// Drop peers slower than this KB/s during the download.
+        /// Max time to wait for each peer's redirect response during discovery.
+        #[arg(
+            long,
+            env = "SNAPSHOT_PROBE_TIMEOUT",
+            default_value = "8",
+            value_parser = parse_secs,
+        )]
+        pub snapshot_probe_timeout: Duration,
+
+        /// Drop peers below this KB/s during throughput probe + watchdog.
         #[arg(long, env = "SNAPSHOT_MIN_PEER_KBPS", default_value = "200")]
         pub snapshot_min_peer_kbps: u64,
-
-        /// Minimum chunk size when splitting the file for range requests.
-        #[arg(long, env = "SNAPSHOT_MIN_CHUNK_SIZE", default_value = "4194304")]
-        pub snapshot_min_chunk_size: u64,
     }
 }
 
@@ -131,10 +132,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         peer_discovery_target,
         snapshot_archives_dir,
         ledger_dir,
-        snapshot_connections_per_peer,
         snapshot_connect_timeout,
+        snapshot_probe_timeout,
         snapshot_min_peer_kbps,
-        snapshot_min_chunk_size,
     } = CliArgs::parse();
 
     tracing::info!(?entrypoints, "joining gossip");
@@ -154,10 +154,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let (slot, hash) = rt.block_on(SnapshotManager::sync(
             &gossip_table,
             &snapshot_archives_dir,
-            snapshot_connections_per_peer,
             snapshot_connect_timeout,
+            snapshot_probe_timeout,
             snapshot_min_peer_kbps,
-            snapshot_min_chunk_size,
         ))?;
 
         tracing::info!(slot, %hash, "snapshot ready");

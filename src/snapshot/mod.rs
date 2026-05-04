@@ -8,89 +8,141 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+const PROBE_CONCURRENCY: usize = 16;
 
 pub struct SnapshotManager;
 
 impl SnapshotManager {
-    /// End-to-end: gossip → consensus → speed-rank → multi-source download.
-    /// Returns the (slot, hash) of the snapshot now sitting on disk.
     pub async fn sync(
-        // Synced gossip table
         gossip_table: &GossipTable,
-        //
         archives_dir: &Path,
-        // Connection cap per peer during the actual download (the `-x` in aria2c).
-        connections_per_peer: usize,
-        // Per-request connect timeout.
         connect_timeout: Duration,
-        // Drop peers slower than this in the ranking phase. 0 disables filtering.
-        min_chunk_kbps: u64,
-        // Minimum chunk size when splitting the file (the `--min-split-size`).
-        min_chunk_size: u64,
+        probe_timeout: Duration,
+        min_kbps: u64,
     ) -> Result<(Slot, Hash), Box<dyn Error + Send + Sync>> {
-        let client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .connect_timeout(connect_timeout)
-            .pool_max_idle_per_host(connections_per_peer)
-            .build()?;
-
         std::fs::create_dir_all(archives_dir)?;
 
-        // Get the best peers for concurrent download of the highest slot
-        let (slot, hash, peers): (Slot, Hash, Vec<(Pubkey, SocketAddr)>) = {
-            // 1. Group peers by (slot, hash) as we read from CRDS. Each bucket is a
-            //    set of peers serving byte-identical snapshots — the invariant the
-            //    multi-source download relies on.
-            let mut buckets: HashMap<(Slot, Hash), Vec<(Pubkey, SocketAddr)>> = HashMap::new();
+        let probe_client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(probe_timeout)
+            .build()?;
 
-            for (peer, _) in gossip_table.all_peers() {
-                let pubkey = *peer.pubkey();
-                let Some(rpc_addr) = peer.rpc() else { continue };
-                let Some(hashes) = gossip_table.get_snapshot_hashes_for_node(&pubkey) else {
-                    continue;
-                };
-                let (slot, hash) = hashes.full;
+        let download_client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .connect_timeout(connect_timeout)
+            .build()?;
 
-                buckets
-                    .entry((slot, hash))
-                    .or_default()
-                    .push((pubkey, rpc_addr));
-            }
+        let (slot, hash, peers) = discover_snapshot(gossip_table, &probe_client).await?;
 
-            if buckets.is_empty() {
-                return Err("no snapshot peers found".into());
-            }
+        tracing::info!(slot, %hash, peers = peers.len(), "consensus snapshot");
 
-            // 2. Pick the largest bucket — the (slot, hash) most of the cluster
-            //    agrees on. Tiebreak by higher slot when bucket sizes match, so we
-            //    prefer fresher snapshots among equally-popular ones.
-            let ((slot, hash), peers) = buckets
-                .into_iter()
-                .max_by(|(key_a, peers_a), (key_b, peers_b)| {
-                    peers_a
-                        .len()
-                        .cmp(&peers_b.len())
-                        .then_with(|| key_a.0.cmp(&key_b.0))
-                })
-                .expect("non-empty by check above");
+        let filename = format!("snapshot-{}-{}.tar.zst", slot, hash);
+        let dest = archives_dir.join(&filename);
 
-            (slot, hash, peers)
-        };
-
-        let name = format!("snapshot-{}-{}.tar.zst", slot, hash);
-
-        fetch::run(
-            &client,
-            &peers,
-            &name,
-            &archives_dir,
-            connections_per_peer,
-            min_chunk_size,
-            min_chunk_kbps,
-        )
-        .await?;
+        fetch::run(&download_client, &peers, &filename, &dest, min_kbps).await?;
 
         Ok((slot, hash))
     }
+}
+
+struct ProbeResult {
+    pubkey: Pubkey,
+    rpc_addr: SocketAddr,
+    resolved_name: String,
+    slot: Slot,
+    hash: Hash,
+}
+
+async fn discover_snapshot(
+    gossip_table: &GossipTable,
+    client: &reqwest::Client,
+) -> Result<(Slot, Hash, Vec<(Pubkey, SocketAddr)>), Box<dyn Error + Send + Sync>> {
+    let sem = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
+    let mut tasks = JoinSet::new();
+
+    for (peer, _) in gossip_table.all_peers() {
+        let pubkey = *peer.pubkey();
+        let Some(rpc_addr) = peer.rpc() else { continue };
+        let client = client.clone();
+        let permit = sem.clone();
+        tasks.spawn(async move {
+            let _guard = permit.acquire().await;
+            probe_peer(&client, pubkey, rpc_addr).await
+        });
+    }
+
+    let mut buckets: HashMap<(Slot, Hash), Vec<(Pubkey, SocketAddr)>> = HashMap::new();
+
+    while let Some(res) = tasks.join_next().await {
+        if let Ok(Some(pr)) = res {
+            tracing::info!(
+                peer = %pr.pubkey,
+                addr = %pr.rpc_addr,
+                name = %pr.resolved_name,
+                slot = pr.slot,
+                "snapshot probe ok",
+            );
+            buckets
+                .entry((pr.slot, pr.hash))
+                .or_default()
+                .push((pr.pubkey, pr.rpc_addr));
+        }
+    }
+
+    if buckets.is_empty() {
+        return Err("no reachable snapshot peers found".into());
+    }
+
+    let ((slot, hash), peers) = buckets
+        .into_iter()
+        .max_by(|(key_a, peers_a), (key_b, peers_b)| {
+            peers_a
+                .len()
+                .cmp(&peers_b.len())
+                .then_with(|| key_a.0.cmp(&key_b.0))
+        })
+        .expect("non-empty by check above");
+
+    Ok((slot, hash, peers))
+}
+
+async fn probe_peer(
+    client: &reqwest::Client,
+    pubkey: Pubkey,
+    rpc_addr: SocketAddr,
+) -> Option<ProbeResult> {
+    let probe_url = format!("http://{}/snapshot.tar.bz2", rpc_addr);
+    let resp = client.head(&probe_url).send().await.ok()?;
+
+    if resp.status().as_u16() != 200 {
+        return None;
+    }
+
+    let final_url = resp.url().as_str();
+    let fname = final_url.rsplit('/').next()?;
+    let (slot, hash) = parse_snapshot_name(fname)?;
+
+    Some(ProbeResult {
+        pubkey,
+        rpc_addr,
+        resolved_name: fname.to_string(),
+        slot,
+        hash,
+    })
+}
+
+fn parse_snapshot_name(name: &str) -> Option<(Slot, Hash)> {
+    let name = name.strip_suffix(".tar.zst")?;
+    let name = name.strip_prefix("snapshot-")?;
+    let (slot_str, hash_str) = name.split_once('-')?;
+    let slot: Slot = slot_str.parse().ok()?;
+    let hash_bytes = bs58::decode(hash_str).into_vec().ok()?;
+    let bytes: [u8; 32] = hash_bytes.try_into().ok()?;
+    Some((slot, Hash::from(bytes)))
 }
