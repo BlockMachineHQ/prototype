@@ -46,9 +46,6 @@ pub(super) fn run(
     dest: &Path,
     min_kbps: u64,
 ) -> Result<(), BoxError> {
-    let total = head_content_length(agent, peers, filename)?;
-    tracing::info!(bytes = total, "snapshot size");
-
     let ranked = probe_peers(agent, peers, filename, min_kbps);
     if ranked.is_empty() {
         return Err(format!(
@@ -76,7 +73,7 @@ pub(super) fn run(
             "starting download",
         );
         let url = format!("http://{}/{}", addr, filename);
-        match download_full(agent, &url, &tmp, total, min_kbps) {
+        match download_full(agent, &url, &tmp, min_kbps) {
             Ok(()) => {
                 std::fs::rename(&tmp, dest)?;
                 return Ok(());
@@ -90,43 +87,6 @@ pub(super) fn run(
     }
 
     Err(last_err.unwrap_or_else(|| "all ranked peers exhausted".into()))
-}
-
-// Used only as a "size estimate" for progress display. The download_full
-// function trusts each download peer's own Content-Length for completeness
-// validation — peers serve files of slightly different sizes at the same
-// path (we observed ~100 MB deltas), so cross-peer size comparison is not a
-// safe correctness signal.
-fn head_content_length(
-    agent: &ureq::Agent,
-    peers: &[(Pubkey, SocketAddr)],
-    filename: &str,
-) -> Result<u64, BoxError> {
-    for (pubkey, rpc_addr) in peers {
-        let url = format!("http://{}/{}", rpc_addr, filename);
-        match agent.head(&url).call() {
-            Ok(resp) if resp.status() == 200 => {
-                let cl = resp.header("content-length").and_then(|s| s.parse::<u64>().ok());
-                tracing::info!(
-                    peer = %pubkey,
-                    url = %url,
-                    status = resp.status(),
-                    content_length = ?cl,
-                    "HEAD response",
-                );
-                if let Some(len) = cl {
-                    return Ok(len);
-                }
-            }
-            Ok(resp) => {
-                tracing::warn!(peer = %pubkey, url = %url, status = resp.status(), "HEAD: non-success");
-            }
-            Err(e) => {
-                tracing::warn!(peer = %pubkey, url = %url, error = %e, "HEAD: connection failed");
-            }
-        }
-    }
-    Err("no peer returned a valid Content-Length".into())
 }
 
 // PROBE_PARALLELISM caps concurrent probes so we don't drown the local
@@ -209,7 +169,6 @@ fn download_full(
     agent: &ureq::Agent,
     url: &str,
     dest: &Path,
-    expected_for_progress: u64,
     min_kbps: u64,
 ) -> Result<(), BoxError> {
     let resp = agent.get(url).call()?;
@@ -218,22 +177,14 @@ fn download_full(
     }
 
     // Each peer serves its own snapshot file, sometimes with a slightly
-    // different size than another peer's at the same path (we observed
-    // ~100 MB deltas in practice). Trust THIS response's Content-Length for
-    // completeness, not the size we got from some unrelated peer's HEAD.
+    // different size than another peer's at the same path — observed deltas
+    // range from ~100 MB to ~2.5 GB. So we read the Content-Length off THIS
+    // GET response and use it for both progress display and completeness
+    // validation; cross-peer comparison was never a correctness signal.
     let peer_len = resp
         .header("content-length")
         .and_then(|s| s.parse::<u64>().ok());
-    if let Some(len) = peer_len {
-        if len != expected_for_progress {
-            tracing::info!(
-                peer_len = len,
-                head_len = expected_for_progress,
-                delta = len as i64 - expected_for_progress as i64,
-                "peer content-length differs from HEAD-probed size; trusting peer",
-            );
-        }
-    }
+    tracing::info!(content_length = ?peer_len, "download started");
 
     let mut reader = resp.into_reader();
     let mut file = OpenOptions::new()
@@ -268,10 +219,10 @@ fn download_full(
         }
 
         if last_log.elapsed() >= Duration::from_secs(2) {
-            let pct = (written as f64 / expected_for_progress as f64) * 100.0;
             let mbps = (written as f64) / started.elapsed().as_secs_f64() / 1_000_000.0;
+            let pct = peer_len.map(|len| format!("{:.1}%", (written as f64 / len as f64) * 100.0));
             tracing::info!(
-                pct = format!("{pct:.1}%"),
+                pct = ?pct,
                 mbps = format!("{mbps:.2}"),
                 written,
                 "progress",
