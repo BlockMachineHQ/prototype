@@ -1,0 +1,21 @@
+[package]
+name = "bm-shred"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+solana-clock = { workspace = true }
+solana-entry = { workspace = true }
+solana-gossip = { workspace = true }
+solana-hash = { workspace = true }
+solana-ledger = { workspace = true }
+solana-net-utils = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-signature = { workspace = true }
+solana-streamer = { workspace = true }
+
+bincode = { workspace = true }
+crossbeam-channel = { workspace = true }
+lazy-lru = { workspace = true }
+rayon = { workspace = true }
+tracing = { workspace = true }

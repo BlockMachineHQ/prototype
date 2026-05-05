@@ -1051,80 +1051,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blockmachine"
-version = "0.1.0"
-dependencies = [
- "agave-snapshots",
- "agave-syscalls",
- "bincode",
- "bs58",
- "clap 4.6.1",
- "crossbeam-channel",
- "ctrlc",
- "dotenvy",
- "futures-core",
- "lazy-lru",
- "prost",
- "prost-types",
- "rayon",
- "serde",
- "socket2 0.6.3",
- "solana-account",
- "solana-accounts-db",
- "solana-address-lookup-table-interface",
- "solana-bpf-loader-program",
- "solana-builtins",
- "solana-clock",
- "solana-compute-budget",
- "solana-compute-budget-program",
- "solana-entry",
- "solana-epoch-schedule",
- "solana-fee-structure",
- "solana-gossip",
- "solana-hash 4.2.0",
- "solana-instruction",
- "solana-keypair",
- "solana-leader-schedule",
- "solana-ledger",
- "solana-loader-v4-program",
- "solana-message",
- "solana-net-utils",
- "solana-nohash-hasher",
- "solana-program-runtime",
- "solana-pubkey 4.1.0",
- "solana-rent 3.1.0",
- "solana-sdk-ids",
- "solana-signature",
- "solana-signer",
- "solana-stake-interface",
- "solana-streamer",
- "solana-svm",
- "solana-svm-callback",
- "solana-svm-feature-set",
- "solana-svm-transaction",
- "solana-svm-type-overrides",
- "solana-system-interface 2.0.0",
- "solana-system-program",
- "solana-system-transaction",
- "solana-transaction",
- "solana-transaction-error",
- "solana-vote",
- "solana-vote-program",
- "solana-zk-elgamal-proof-program",
- "solana-zk-token-proof-program",
- "tar",
- "thiserror 2.0.18",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-build",
- "tracing",
- "tracing-subscriber",
- "ureq",
- "zstd",
-]
-
-[[package]]
 name = "blst"
 version = "0.3.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1150,6 +1076,148 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "subtle",
+]
+
+[[package]]
+name = "bm-gossip"
+version = "0.1.0"
+dependencies = [
+ "socket2 0.6.3",
+ "solana-gossip",
+ "solana-keypair",
+ "solana-net-utils",
+ "solana-signer",
+ "tracing",
+]
+
+[[package]]
+name = "bm-grpc"
+version = "0.1.0"
+dependencies = [
+ "agave-snapshots",
+ "bm-gossip",
+ "bm-replay",
+ "bm-shred",
+ "bm-snapshot",
+ "bs58",
+ "clap 4.6.1",
+ "ctrlc",
+ "dotenvy",
+ "futures-core",
+ "prost",
+ "prost-types",
+ "serde",
+ "solana-clock",
+ "solana-keypair",
+ "solana-pubkey 4.1.0",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-build",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "bm-replay"
+version = "0.1.0"
+dependencies = [
+ "agave-syscalls",
+ "bincode",
+ "bm-shred",
+ "crossbeam-channel",
+ "solana-account",
+ "solana-address-lookup-table-interface",
+ "solana-bpf-loader-program",
+ "solana-builtins",
+ "solana-clock",
+ "solana-compute-budget",
+ "solana-compute-budget-program",
+ "solana-epoch-schedule",
+ "solana-fee-structure",
+ "solana-hash 4.2.0",
+ "solana-instruction",
+ "solana-keypair",
+ "solana-leader-schedule",
+ "solana-ledger",
+ "solana-loader-v4-program",
+ "solana-message",
+ "solana-nohash-hasher",
+ "solana-program-runtime",
+ "solana-pubkey 4.1.0",
+ "solana-rent 3.1.0",
+ "solana-sdk-ids",
+ "solana-signer",
+ "solana-stake-interface",
+ "solana-svm",
+ "solana-svm-callback",
+ "solana-svm-feature-set",
+ "solana-svm-transaction",
+ "solana-svm-type-overrides",
+ "solana-system-interface 2.0.0",
+ "solana-system-program",
+ "solana-system-transaction",
+ "solana-transaction",
+ "solana-transaction-error",
+ "solana-vote",
+ "solana-vote-program",
+ "solana-zk-elgamal-proof-program",
+ "solana-zk-token-proof-program",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "bm-shred"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "crossbeam-channel",
+ "lazy-lru",
+ "rayon",
+ "solana-clock",
+ "solana-entry",
+ "solana-gossip",
+ "solana-hash 4.2.0",
+ "solana-ledger",
+ "solana-net-utils",
+ "solana-pubkey 4.1.0",
+ "solana-signature",
+ "solana-streamer",
+ "tracing",
+]
+
+[[package]]
+name = "bm-snap"
+version = "0.1.0"
+dependencies = [
+ "bm-gossip",
+ "bm-snapshot",
+ "clap 4.6.1",
+ "dotenvy",
+ "solana-keypair",
+ "solana-pubkey 4.1.0",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "bm-snapshot"
+version = "0.1.0"
+dependencies = [
+ "bm-gossip",
+ "bs58",
+ "crossbeam-channel",
+ "solana-account",
+ "solana-accounts-db",
+ "solana-clock",
+ "solana-hash 4.2.0",
+ "solana-pubkey 4.1.0",
+ "tar",
+ "tracing",
+ "ureq",
+ "zstd",
 ]
 
 [[package]]

@@ -1,6 +1,7 @@
 pub mod fetch;
+// pub mod loader;
 
-use crate::gossip::GossipTable;
+use bm_gossip::GossipTable;
 use solana_clock::Slot;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;

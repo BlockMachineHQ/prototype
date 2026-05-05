@@ -18,10 +18,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use solana_account::AccountSharedData;
-use solana_accounts_db::accounts_file::{AccountsFile, StorageAccess};
+use solana_accounts_db::accounts_file::StorageAccess;
+use solana_accounts_db::append_vec::AppendVec;
 use solana_clock::Slot;
-
-use crate::state::store::AccountStore;
 
 type AnyError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -31,39 +30,18 @@ pub struct SnapshotMeta {
     pub accounts_loaded: usize,
 }
 
-pub fn load_full_snapshot(
-    archive_path: &Path,
-    extract_dir: &Path,
-    store: &AccountStore,
-) -> Result<SnapshotMeta, AnyError> {
-    load_archive(archive_path, extract_dir, store)
-}
-
-/// Apply an incremental archive on top of an already-loaded full. Same wire
-/// format (snapshots/<slot>/ + accounts/<slot>.<id>) as a full, but the
-/// account files only cover slots above the full's base — `AccountStore::upsert`
-/// is keyed by pubkey with last-write-wins, and the incremental's slots are
-/// strictly higher than the full's, so simply replaying the upserts produces
-/// the correct merged state. Use a separate `extract_dir` from the full's so
-/// `find_bank_slot` resolves to the incremental's tip slot, not the full's.
-pub fn load_incremental_snapshot(
-    archive_path: &Path,
-    extract_dir: &Path,
-    store: &AccountStore,
-) -> Result<SnapshotMeta, AnyError> {
-    load_archive(archive_path, extract_dir, store)
-}
-
 fn load_archive(
     archive_path: &Path,
     extract_dir: &Path,
     store: &AccountStore,
 ) -> Result<SnapshotMeta, AnyError> {
+
     tracing::info!(
         archive = %archive_path.display(),
         dest = %extract_dir.display(),
         "extracting snapshot",
     );
+
     extract_archive(archive_path, extract_dir)?;
 
     let slot = find_bank_slot(extract_dir)?;
@@ -103,15 +81,14 @@ fn find_bank_slot(extract_dir: &Path) -> Result<Slot, AnyError> {
             max_slot = Some(max_slot.map_or(slot, |m| m.max(slot)));
         }
     }
-    max_slot.ok_or_else(|| {
-        format!("no slot dir found in {}", snapshots_dir.display()).into()
-    })
+    max_slot.ok_or_else(|| format!("no slot dir found in {}", snapshots_dir.display()).into())
 }
 
 fn load_accounts_dir(accounts_dir: &Path, store: &AccountStore) -> Result<usize, AnyError> {
     // Collect (slot, path) so we can process in slot-ascending order: later
     // writes overwrite earlier ones in the HashMap.
     let mut files: Vec<(Slot, PathBuf)> = Vec::new();
+
     for entry in fs::read_dir(accounts_dir)? {
         let path = entry?.path();
         if !path.is_file() {
@@ -120,21 +97,25 @@ fn load_accounts_dir(accounts_dir: &Path, store: &AccountStore) -> Result<usize,
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Some(slot) = parse_slot_from_filename(name) else {
+
+        let Some(slot) = name.split('.').next().and_then(|s| s.parse::<Slot>().ok()) else {
             continue;
         };
+
         files.push((slot, path));
     }
+
     files.sort_by_key(|(slot, _)| *slot);
 
     let write_version_counter = AtomicU64::new(0);
     let mut total = 0;
+
     for (slot, path) in files {
         let file_size = path.metadata()?.len() as usize;
-        let (file, _num_accounts) = AccountsFile::new_from_file(&path, file_size, StorageAccess::File)?;
+        let (av, num_accounts) = AppendVec::new_from_file(path, file_size, StorageAccess::File)?;
 
-        file.scan_accounts_without_data(|offset, _meta_no_data| {
-            let _ = file.get_stored_account_callback(offset, |stored| {
+        av.scan_accounts_without_data(|offset, meta_no_data| {
+            av.get_stored_account_callback(offset, |stored| {
                 let pubkey = *stored.pubkey;
                 let account = AccountSharedData::create_from_existing_shared_data(
                     stored.lamports,
@@ -146,12 +127,10 @@ fn load_accounts_dir(accounts_dir: &Path, store: &AccountStore) -> Result<usize,
                 let wv = write_version_counter.fetch_add(1, Ordering::Relaxed);
                 store.upsert(pubkey, account, slot, wv);
             });
+
             total += 1;
         })?;
     }
-    Ok(total)
-}
 
-fn parse_slot_from_filename(name: &str) -> Option<Slot> {
-    name.split('.').next().and_then(|s| s.parse::<Slot>().ok())
+    Ok(total)
 }

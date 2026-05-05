@@ -33,7 +33,7 @@ use solana_transaction::versioned::sanitized::SanitizedVersionedTransaction;
 use crate::geyser::{SlotUpdate, Update};
 use crate::replay::ReplayDriver;
 use crate::replay::alt::StoreAddressLoader;
-use crate::shred::DecodedFecSet;
+use bm_shred::DecodedFecSet;
 use crate::state::AccountStore;
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);

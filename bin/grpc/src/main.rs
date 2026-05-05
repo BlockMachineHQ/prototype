@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     "selected snapshot peers",
                 );
     
-                let served_by = snapshot::fetch::fetch_full_snapshot(peers, &archives_dir)?;
+                let served_by = bm_snapshot::fetch::fetch_full_snapshot(peers, &archives_dir)?;
                 tracing::info!(
                     peer = %served_by.pubkey,
                     rpc = %served_by.rpc_addr,
@@ -111,7 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // network hop: peers will typically have rolled to a newer full and
         // their incremental's base wouldn't match ours.
         if let Some(peer) = fetched_peer.as_ref() {
-            let _ = snapshot::fetch::fetch_incremental_snapshot(peer, &archives_dir)?;
+            let _ = bm_snapshot::fetch::fetch_incremental_snapshot(peer, &archives_dir)?;
         }
 
         let extract_dir = ledger_dir.join("extracted");
@@ -245,7 +245,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // `shred::spawn` and now are still buffered in `decoded_rx` (bounded
         // 8192) — most are pre-snapshot junk we'd reject anyway via the
         // prefilter's root, so a quick drain on this side flushes them.
-        let driver = Arc::new(replay::ReplayDriver::new(
+        let driver = Arc::new(bm_replay::ReplayDriver::new(
             store.clone(),
             bus.clone(),
             snapshot_meta.slot,
@@ -254,7 +254,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         ));
         driver.refresh_sysvar_cache();
 
-        let feed = replay::feed::spawn(
+        let feed = bm_replay::feed::spawn(
             decoded_rx,
             driver.clone(),
             store.clone(),
@@ -276,7 +276,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // No driver to feed; drain decoded FEC sets so the channel doesn't
         // back up and the upstream stages keep pumping (useful for bare-shred
         // smoke tests against `--skip-snapshot`).
-        shred_stage.attach_thread(shred::spawn_drain(decoded_rx));
+        shred_stage.attach_thread(bm_shred::spawn_drain(decoded_rx));
         let _ = store;
     }
 
@@ -321,10 +321,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 fn wait_for_snapshot_peers(
     spy: &GossipTable,
     timeout: Duration,
-) -> Result<Vec<snapshot::fetch::SnapshotPeer>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Vec<bm_snapshot::fetch::SnapshotPeer>, Box<dyn std::error::Error + Send + Sync>> {
     let deadline = Instant::now() + timeout;
     loop {
-        let peers = snapshot::fetch::pick_snapshot_peers(&spy.cluster_info)?;
+        let peers = bm_snapshot::fetch::pick_snapshot_peers(&spy.cluster_info)?;
         if !peers.is_empty() {
             return Ok(peers);
         }

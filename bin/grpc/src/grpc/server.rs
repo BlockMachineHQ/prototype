@@ -40,7 +40,7 @@ use super::pb::geyser::{
     SubscribeUpdateSlot, geyser_server::Geyser, subscribe_update::UpdateOneof,
 };
 use crate::geyser::{Update, UpdateBus};
-use crate::replay::ReplayDriver;
+use bm_replay::ReplayDriver;
 
 const SUBSCRIBE_CHANNEL_CAPACITY: usize = 1024;
 const VERSION: &str = concat!("blockmachine ", env!("CARGO_PKG_VERSION"));

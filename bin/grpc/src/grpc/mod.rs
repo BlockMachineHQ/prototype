@@ -18,7 +18,7 @@ use std::time::Duration;
 use tonic::transport::Server;
 
 use crate::geyser::UpdateBus;
-use crate::replay::ReplayDriver;
+use bm_replay::ReplayDriver;
 
 pub mod pb;
 pub mod server;

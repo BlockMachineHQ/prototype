@@ -1,10 +1,16 @@
-[package]
-name = "blockmachine"
-version = "0.1.0"
-edition = "2024"
+[workspace]
+resolver = "2"
+members = [ "bin/*", "lib/*" ]
+package.version = "0.1.0"
+package.edition = "2024"
 
-[dependencies]
-# env
+[workspace.dependencies]
+bm-gossip = { path = "lib/gossip" }
+bm-replay = { path = "lib/replay" }
+bm-shred = { path = "lib/shred" }
+bm-snapshot = { path = "lib/snapshot" }
+
+# env / logging / shared infra
 dotenvy = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -135,8 +141,6 @@ solana-nohash-hasher = "=0.2.1"
 # `solana_ledger::sigverify_shreds::LruCache`. Both already in tree.
 rayon = "=1.12.0"
 lazy-lru = "=0.1.4"
-# stake::id()/vote::id() — already in tree via solana-sdk-ids; explicit dep
-# already present above.
 # bincode v1 is what Solana sysvars are serialized with on the wire (snapshot
 # accounts, on-chain Sysvar::from_account_info). Already in tree transitively;
 # pinning to that version avoids duplicates.
@@ -144,8 +148,6 @@ bincode = "=1.3.3"
 # Receiver half of solana-streamer's EvictingSender is a crossbeam Receiver;
 # the version pin matches what the rest of the stack already resolves to.
 crossbeam-channel = "=0.5.15"
-# solana-perf re-exports PacketBatch / PacketRefMut via solana-streamer; we
-# don't need it as a direct dep — solana_streamer::packet covers everything.
 # agave-snapshots — type definitions (SnapshotArchiveKind, SnapshotHash) used
 # at the snapshot::fetch boundary. solana-download-utils consumes these but
 # doesn't re-export them. agave-unstable-api needed for streaming_unarchive_snapshot
@@ -169,6 +171,9 @@ zstd = "=0.13.3"
 tonic = "=0.9.2"
 prost = "=0.11.9"
 prost-types = "=0.11.9"
+# Same pin as the runtime tonic. tonic-build 0.9.2 generates code consumed by
+# tonic 0.9.2 — bumping either side without the other breaks the build.
+tonic-build = "=0.9.2"
 serde = { version = "1.0.228", features = ["derive"] }
 socket2 = "0.6.3"
 # Snapshot HTTP fetch. Pure-blocking client, no tokio inside — keeps the
@@ -178,8 +183,3 @@ socket2 = "0.6.3"
 # ureq is a real blocking client, no tokio. Snapshot URLs are plain HTTP
 # (RPC :8899/:18899), so TLS features are off.
 ureq = { version = "2", default-features = false }
-
-[build-dependencies]
-# Same pin as the runtime tonic. tonic-build 0.9.2 generates code consumed by
-# tonic 0.9.2 — bumping either side without the other breaks the build.
-tonic-build = "=0.9.2"
