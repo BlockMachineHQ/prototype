@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [ "bin/*", "lib/*" ]
+exclude = [ "lib/proto" ]
 package.version = "0.1.0"
 package.edition = "2024"
 
@@ -51,6 +52,9 @@ solana-hash = "=4.2.0"
 # solana-signature 3.4 switched to wincode 0.5 — keep on 3.3 to match solana-ledger's derives.
 solana-signature = "=3.3.0"
 thiserror = "2.0.18"
+# Already pulled in transitively by prost-derive at 1.0.102 — pin to keep a
+# single anyhow in tree.
+anyhow = "=1.0.102"
 # Consolidated on 4.0.0-beta.7 to match the gossip/streamer/net-utils stack
 # already pinned at that version. Dropping the 3.1.12 lineage avoids the
 # dual-version hazard. Wincode 0.4 derive chain is intact at beta.7.

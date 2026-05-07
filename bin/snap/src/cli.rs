@@ -99,6 +99,16 @@ pub struct CliArgs {
     /// Drop peers below this KB/s during throughput probe + watchdog.
     #[arg(long, env = "SNAPSHOT_MIN_PEER_KBPS", default_value = "200")]
     pub snapshot_min_peer_kbps: u64,
+
+    /// TCP bind address for the snapshot account-fetch server. Default is
+    /// the IPv4 wildcard on a high port — the server speaks the plain
+    /// request/response protocol documented in `bm_snapshot::server`.
+    #[arg(
+            long,
+            env = "SNAPSHOT_SERVER_BIND",
+            default_value_t = parse_addr("0.0.0.0:9001").expect("default bind must resolve"),
+        )]
+    pub server_bind: SocketAddr,
 }
 
 pub fn parse_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {

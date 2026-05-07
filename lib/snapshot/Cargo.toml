@@ -12,6 +12,7 @@ solana-clock = { workspace = true }
 solana-hash = { workspace = true }
 solana-pubkey = { workspace = true }
 
+anyhow = { workspace = true }
 bs58 = { workspace = true }
 crossbeam-channel = { workspace = true }
 tar = { workspace = true }

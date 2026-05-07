@@ -1,5 +1,3 @@
-pub mod cli;
-pub mod gossip;
 //pub mod geyser;
 // pub mod query;
 //pub mod replay;

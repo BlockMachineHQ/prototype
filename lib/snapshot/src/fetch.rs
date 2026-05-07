@@ -31,8 +31,6 @@ use std::{
 
 use solana_pubkey::Pubkey;
 
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
-
 const PROBE_DURATION: Duration = Duration::from_secs(3);
 const PROBE_BYTES_CAP: u64 = 16 * 1024 * 1024;
 const PROBE_PARALLELISM: usize = 4;
@@ -45,15 +43,15 @@ pub(super) fn run(
     filename: &str,
     dest: &Path,
     min_kbps: u64,
-) -> Result<(), BoxError> {
+) -> anyhow::Result<()> {
     let ranked = probe_peers(agent, peers, filename, min_kbps);
     if ranked.is_empty() {
-        return Err(format!(
+        anyhow::bail!(
             "no peers passed {min_kbps} KB/s probe floor (out of {})",
             peers.len()
-        )
-        .into());
+        );
     }
+
     tracing::info!(
         kept = ranked.len(),
         total = peers.len(),
@@ -61,7 +59,7 @@ pub(super) fn run(
     );
 
     let tmp = dest.with_extension("partial");
-    let mut last_err: Option<BoxError> = None;
+    let mut last_err: Option<anyhow::Error> = None;
 
     for (i, (pubkey, addr, kbps)) in ranked.iter().enumerate() {
         tracing::info!(
@@ -86,7 +84,7 @@ pub(super) fn run(
         }
     }
 
-    Err(last_err.unwrap_or_else(|| "all ranked peers exhausted".into()))
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all ranked peers exhausted")))
 }
 
 // PROBE_PARALLELISM caps concurrent probes so we don't drown the local
@@ -170,10 +168,10 @@ fn download_full(
     url: &str,
     dest: &Path,
     min_kbps: u64,
-) -> Result<(), BoxError> {
+) -> anyhow::Result<()> {
     let resp = agent.get(url).call()?;
     if resp.status() != 200 {
-        return Err(format!("HTTP {} from {url}", resp.status()).into());
+        anyhow::bail!("HTTP {} from {url}", resp.status());
     }
 
     // Each peer serves its own snapshot file, sometimes with a slightly
@@ -212,7 +210,7 @@ fn download_full(
             let delta = written - bytes_at_last_check;
             let kbps = (delta as f64 / last_check.elapsed().as_secs_f64() / 1024.0) as u64;
             if kbps < min_kbps {
-                return Err(format!("watchdog: {kbps} KB/s below floor {min_kbps}").into());
+                anyhow::bail!("watchdog: {kbps} KB/s below floor {min_kbps}");
             }
             last_check = Instant::now();
             bytes_at_last_check = written;
@@ -236,10 +234,9 @@ fn download_full(
     // a Content-Length the body just terminates at EOF and we trust that.
     if let Some(len) = peer_len {
         if written != len {
-            return Err(format!(
+            anyhow::bail!(
                 "short read from peer: got {written} of {len} bytes (peer's own Content-Length)"
-            )
-            .into());
+            );
         }
     }
     Ok(())

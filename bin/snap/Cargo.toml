@@ -11,6 +11,7 @@ solana-keypair = { workspace = true }
 solana-pubkey = { workspace = true }
 
 clap = { workspace = true }
+ctrlc = { workspace = true }
 dotenvy = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

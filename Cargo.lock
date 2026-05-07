@@ -1195,6 +1195,7 @@ dependencies = [
  "bm-gossip",
  "bm-snapshot",
  "clap 4.6.1",
+ "ctrlc",
  "dotenvy",
  "solana-keypair",
  "solana-pubkey 4.1.0",
@@ -1206,6 +1207,7 @@ dependencies = [
 name = "bm-snapshot"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bm-gossip",
  "bs58",
  "crossbeam-channel",
