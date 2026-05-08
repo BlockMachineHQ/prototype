@@ -22,32 +22,42 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         snapshot_probe_timeout,
         snapshot_min_peer_kbps,
         server_bind,
+        reuse,
     } = cli::CliArgs::parse();
 
-    tracing::info!(?entrypoints, "joining gossip");
-
-    let gossip_table = GossipTable::connect(identity, &entrypoints, gossip_host, None)?;
-    gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
-    gossip_table.print_peers();
-
-    let (slot, hash, peers) = bm_snapshot::discover(&gossip_table, snapshot_probe_timeout)?;
-
-    // Free CRDS memory before the long download — at ~140 MB/min growth on
-    // mainnet, gossip dominates RSS over a 30-min snapshot stream.
-    gossip_table.shutdown();
-    tracing::info!("gossip shut down; CRDS memory will release");
-
-    let archive_path = bm_snapshot::fetch(
-        (slot, hash, peers),
-        &snapshot_archives_dir,
-        snapshot_connect_timeout,
-        snapshot_min_peer_kbps,
-    )?;
-
-    tracing::info!(slot = slot, hash = %hash, "snapshot ready");
-
     let extract_dir = ledger_dir.join("extracted");
-    let table = bm_snapshot::unpack(&archive_path, &extract_dir)?;
+
+    let table = if reuse {
+        tracing::info!(
+            dir = %extract_dir.display(),
+            "--re-use set: skipping gossip, download, and extraction",
+        );
+        bm_snapshot::reload(&extract_dir)?
+    } else {
+        tracing::info!(?entrypoints, "joining gossip");
+
+        let gossip_table = GossipTable::connect(identity, &entrypoints, gossip_host, None)?;
+        gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
+        gossip_table.print_peers();
+
+        let (slot, hash, peers) = bm_snapshot::discover(&gossip_table, snapshot_probe_timeout)?;
+
+        // Free CRDS memory before the long download — at ~140 MB/min growth on
+        // mainnet, gossip dominates RSS over a 30-min snapshot stream.
+        gossip_table.shutdown();
+        tracing::info!("gossip shut down; CRDS memory will release");
+
+        let archive_path = bm_snapshot::fetch(
+            (slot, hash, peers),
+            &snapshot_archives_dir,
+            snapshot_connect_timeout,
+            snapshot_min_peer_kbps,
+        )?;
+
+        tracing::info!(slot = slot, hash = %hash, "snapshot ready");
+
+        bm_snapshot::unpack(&archive_path, &extract_dir)?
+    };
 
     tracing::info!(
         bank_slot = table.bank_slot(),

@@ -81,3 +81,22 @@ pub fn unpack(archive_path: &Path, extract_dir: &Path) -> anyhow::Result<Snapsho
 
     Ok(table)
 }
+
+/// Rebuild a `SnapshotTable` from a previously extracted snapshot directory.
+/// Skips download and tar/zstd extraction entirely. Strict — fails if
+/// `extract_dir/snapshots/<slot>/` isn't present.
+pub fn reload(extract_dir: &Path) -> anyhow::Result<SnapshotTable> {
+    tracing::info!(
+        dir = %extract_dir.display(),
+        "reloading snapshot from extracted directory",
+    );
+
+    let bank_slot = unpack::find_bank_slot(extract_dir)?;
+    tracing::info!(bank_slot, "snapshot bank slot identified");
+
+    let accounts_dir = extract_dir.join("accounts");
+    let table = table::build(&accounts_dir, bank_slot)?;
+    tracing::info!(indexed = table.len(), "snapshot table built");
+
+    Ok(table)
+}

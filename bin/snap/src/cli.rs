@@ -109,6 +109,12 @@ pub struct CliArgs {
             default_value_t = parse_addr("0.0.0.0:9001").expect("default bind must resolve"),
         )]
     pub server_bind: SocketAddr,
+
+    /// Skip gossip, download, and extraction. Rebuild the SnapshotTable
+    /// from `<ledger_dir>/extracted` and start the server. Strict — fails
+    /// if that directory isn't a previously extracted snapshot.
+    #[arg(long = "re-use", env = "SNAPSHOT_REUSE", default_value_t = false)]
+    pub reuse: bool,
 }
 
 pub fn parse_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {
