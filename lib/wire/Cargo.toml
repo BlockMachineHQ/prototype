@@ -1,0 +1,43 @@
+[package]
+name = "bm-wire"
+version.workspace = true
+edition.workspace = true
+
+# Wire boundary crate. Two jobs:
+#   1. Host the protobuf-generated Yellowstone types (geyser/solana-storage)
+#      so the future gRPC binary can pull them from one place — no per-binary
+#      build.rs duplication.
+#   2. Host hand-rolled, plain-blocking wire protocols + clients for
+#      services we *don't* want gRPC for (snapshot account-fetch). Putting
+#      these clients here lets binaries (`bin/desh`) link against the wire
+#      crate without dragging in the server-side crate (`bm-snapshot`),
+#      which carries append-vec/tar/zstd/ureq + ~140MB of solana-accounts-db
+#      transitively.
+#
+# Strict invariant: NO tokio anywhere in this crate. The whole point of
+# avoiding gRPC for snapshot was to keep the substrate thread-based; this
+# crate is the place that boundary is enforced.
+
+[build-dependencies]
+# tonic-build (which pulls prost-build) is the same pin the rest of the
+# workspace uses — see CLAUDE.md "Wincode 0.4 / 0.5 ABI trap" and the
+# tonic/prost pin discussion in the workspace Cargo.toml.
+tonic-build = { workspace = true }
+
+[dependencies]
+prost = { workspace = true }
+prost-types = { workspace = true }
+# tonic is used purely for the `include_proto!` macro convenience; at
+# wire-protocol level Yellowstone clients don't care which tonic version is
+# on the server. The actual blocking snapshot client below does NOT use
+# tonic — it speaks a small length-delimited protobuf protocol over plain
+# `std::net::TcpStream`.
+tonic = { workspace = true }
+
+# Snapshot client deps. Pubkey is the only solana type that crosses the
+# boundary; account body fields are plain ints/bytes/Vec<u8>. This keeps
+# `bin/desh` off solana-account / solana-accounts-db entirely.
+solana-pubkey = { workspace = true }
+
+thiserror = { workspace = true }
+tracing = { workspace = true }

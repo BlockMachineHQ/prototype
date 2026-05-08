@@ -31,6 +31,19 @@ pub struct SnapshotTable {
     bank_slot: Slot,
 }
 
+/// View handed to [`SnapshotTable::scan_by_owner`] callbacks. Borrows the
+/// AppendVec mmap for the duration of the call — no clone, no allocation
+/// when `include_data == false`.
+pub struct ScanAccount<'a> {
+    pub pubkey: &'a Pubkey,
+    pub lamports: u64,
+    pub owner: &'a Pubkey,
+    pub executable: bool,
+    pub rent_epoch: u64,
+    /// `None` when the caller asked for no body (data wasn't read).
+    pub data: Option<&'a [u8]>,
+}
+
 impl SnapshotTable {
     pub fn bank_slot(&self) -> Slot {
         self.bank_slot
@@ -62,6 +75,48 @@ impl SnapshotTable {
             ));
         });
         out
+    }
+
+    /// Walk every account in the index (last-write-wins per pubkey) and
+    /// invoke `f` on each whose owner matches `owner`. The callback can
+    /// return `false` to stop early (used by the scan server to honour an
+    /// optional client-side limit). Returns the number of records emitted.
+    ///
+    /// v0 cost: one HashMap iteration plus one mmap read per pubkey.
+    /// Mainnet has ~500M accounts so this is multi-second; production
+    /// should add an opt-in owner index in `build()` later. For desh
+    /// bootstrap (stake + vote owners, both small total counts) the
+    /// linear walk is acceptable.
+    pub fn scan_by_owner<F>(&self, owner: &Pubkey, mut f: F) -> u64
+    where
+        F: FnMut(ScanAccount<'_>) -> bool,
+    {
+        let mut emitted: u64 = 0;
+        let mut keep_going = true;
+        for (pubkey, (file_id, offset)) in &self.index {
+            if !keep_going {
+                break;
+            }
+            let av = &self.files[*file_id as usize];
+            av.get_stored_account_callback(*offset, |stored| {
+                if stored.owner != owner {
+                    return;
+                }
+                let view = ScanAccount {
+                    pubkey,
+                    lamports: stored.lamports,
+                    owner: stored.owner,
+                    executable: stored.executable,
+                    rent_epoch: stored.rent_epoch,
+                    data: Some(stored.data),
+                };
+                emitted += 1;
+                if !f(view) {
+                    keep_going = false;
+                }
+            });
+        }
+        emitted
     }
 }
 

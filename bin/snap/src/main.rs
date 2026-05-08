@@ -48,6 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let extract_dir = ledger_dir.join("extracted");
     let table = bm_snapshot::unpack(&archive_path, &extract_dir)?;
+
     tracing::info!(
         bank_slot = table.bank_slot(),
         accounts = table.len(),
@@ -67,5 +68,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     tracing::info!(addr = %bound, "snapshot server ready; ctrl-c to stop");
     server.run()?;
+
     Ok(())
 }

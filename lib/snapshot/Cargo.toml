@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 bm-gossip = { workspace = true }
+bm-wire = { workspace = true }
 
 solana-account = { workspace = true }
 solana-accounts-db = { workspace = true }

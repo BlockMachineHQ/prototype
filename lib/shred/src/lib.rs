@@ -17,6 +17,11 @@ pub use decode::DecodedFecSet;
 pub use prefilter::ShredFilterState;
 pub use sigverify::SharedSlotPubkeys;
 
+/// Re-export so binaries can construct `SlotPubkeys` without depending on
+/// `solana-ledger` directly. The map is keyed by absolute slot, valued by
+/// the leader's identity pubkey — see `solana_ledger::sigverify_shreds`.
+pub use solana_ledger::sigverify_shreds::SlotPubkeys;
+
 pub struct ShredStage {
     pub advertised: std::net::SocketAddr,
     pub filter: ShredFilterState,

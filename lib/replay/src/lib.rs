@@ -6,7 +6,6 @@
 
 pub mod alt;
 pub mod callback;
-pub mod demo;
 pub mod driver;
 pub mod feed;
 
