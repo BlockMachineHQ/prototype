@@ -1,8 +1,8 @@
 mod discover;
 mod fetch;
+mod server;
 mod table;
 mod unpack;
-mod server;
 
 pub use server::SnapshotServer;
 pub use table::SnapshotTable;
@@ -12,6 +12,7 @@ use solana_clock::Slot;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -60,10 +61,15 @@ pub fn fetch(
 }
 
 /// Extract the archive, locate the bank slot, then build a `SnapshotTable`
-/// — an mmap-backed `Pubkey → AccountSharedData` lookup over every
-/// append-vec in the snapshot. The table owns the mmaps for its lifetime;
-/// drop it and the underlying files unmap.
-pub fn unpack(archive_path: &Path, extract_dir: &Path) -> anyhow::Result<SnapshotTable> {
+/// — a bounded-FD `Pubkey → AccountSharedData` lookup over every append-vec
+/// in the snapshot. `max_open_appendvecs` bounds the LRU of open AppendVecs
+/// at serve time; size it below `ulimit -n` with margin for the server's
+/// TCP fds.
+pub fn unpack(
+    archive_path: &Path,
+    extract_dir: &Path,
+    max_open_appendvecs: NonZeroUsize,
+) -> anyhow::Result<SnapshotTable> {
     tracing::info!(
         archive = %archive_path.display(),
         dest = %extract_dir.display(),
@@ -76,7 +82,7 @@ pub fn unpack(archive_path: &Path, extract_dir: &Path) -> anyhow::Result<Snapsho
     tracing::info!(bank_slot, "snapshot bank slot identified");
 
     let accounts_dir = extract_dir.join("accounts");
-    let table = table::build(&accounts_dir, bank_slot)?;
+    let table = table::SnapshotTable::build(&accounts_dir, bank_slot, max_open_appendvecs)?;
     tracing::info!(indexed = table.len(), "snapshot table built");
 
     Ok(table)
@@ -85,7 +91,10 @@ pub fn unpack(archive_path: &Path, extract_dir: &Path) -> anyhow::Result<Snapsho
 /// Rebuild a `SnapshotTable` from a previously extracted snapshot directory.
 /// Skips download and tar/zstd extraction entirely. Strict — fails if
 /// `extract_dir/snapshots/<slot>/` isn't present.
-pub fn reload(extract_dir: &Path) -> anyhow::Result<SnapshotTable> {
+pub fn reload(
+    extract_dir: &Path,
+    max_open_appendvecs: NonZeroUsize,
+) -> anyhow::Result<SnapshotTable> {
     tracing::info!(
         dir = %extract_dir.display(),
         "reloading snapshot from extracted directory",
@@ -95,7 +104,7 @@ pub fn reload(extract_dir: &Path) -> anyhow::Result<SnapshotTable> {
     tracing::info!(bank_slot, "snapshot bank slot identified");
 
     let accounts_dir = extract_dir.join("accounts");
-    let table = table::build(&accounts_dir, bank_slot)?;
+    let table = table::SnapshotTable::build(&accounts_dir, bank_slot, max_open_appendvecs)?;
     tracing::info!(indexed = table.len(), "snapshot table built");
 
     Ok(table)

@@ -6,7 +6,6 @@ package.edition = "2024"
 
 [workspace.dependencies]
 bm-gossip = { path = "lib/gossip" }
-bm-replay = { path = "lib/replay" }
 bm-shred = { path = "lib/shred" }
 bm-snapshot = { path = "lib/snapshot" }
 # Wire boundary: thin types + blocking clients used by binaries that don't
@@ -28,11 +27,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # and the rest of the binary stays threaded, which dodges the
 # solana-net-utils sync-helpers-panic-in-tokio trap.
 tokio = { version = "1", features = ["sync", "rt-multi-thread", "time", "macros"] }
-# tonic stream adapter — wraps a tokio mpsc Receiver into a Stream for the
-# server-streaming Subscribe response.
-tokio-stream = "=0.1.18"
-# `Stream` trait surface for the boxed response stream type.
-futures-core = "=0.3.32"
 # Base58-decoding pubkey strings in SubscribeRequest filters. Already in tree
 # transitively via solana-pubkey; pinning to that version avoids duplicates.
 bs58 = "=0.5.1"
@@ -149,6 +143,9 @@ solana-nohash-hasher = "=0.2.1"
 # `solana_ledger::sigverify_shreds::LruCache`. Both already in tree.
 rayon = "=1.12.0"
 lazy-lru = "=0.1.4"
+# Plain LRU for the SnapshotTable's open-AppendVec cache (separate from
+# lazy-lru above, which is the agave-flavored cache used inside sigverify).
+lru = "=0.18.0"
 # bincode v1 is what Solana sysvars are serialized with on the wire (snapshot
 # accounts, on-chain Sysvar::from_account_info). Already in tree transitively;
 # pinning to that version avoids duplicates.
@@ -156,12 +153,6 @@ bincode = "=1.3.3"
 # Receiver half of solana-streamer's EvictingSender is a crossbeam Receiver;
 # the version pin matches what the rest of the stack already resolves to.
 crossbeam-channel = "=0.5.15"
-# agave-snapshots — type definitions (SnapshotArchiveKind, SnapshotHash) used
-# at the snapshot::fetch boundary. solana-download-utils consumes these but
-# doesn't re-export them. agave-unstable-api needed for streaming_unarchive_snapshot
-# in the SVM-direct loader (the feature is enabled transitively via solana-runtime
-# anyway, but make our direct usage explicit).
-agave-snapshots = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
 # tar + zstd: snapshot archive extraction for the SVM-direct loader (MS2).
 # Both already in tree transitively via agave-snapshots; pinning to those
 # resolved versions avoids introducing duplicates. We bypass agave's
@@ -182,7 +173,6 @@ prost-types = "=0.11.9"
 # Same pin as the runtime tonic. tonic-build 0.9.2 generates code consumed by
 # tonic 0.9.2 — bumping either side without the other breaks the build.
 tonic-build = "=0.9.2"
-serde = { version = "1.0.228", features = ["derive"] }
 socket2 = "0.6.3"
 # Snapshot HTTP fetch. Pure-blocking client, no tokio inside — keeps the
 # substrate threads-only. We tried reqwest::blocking and it bridges every

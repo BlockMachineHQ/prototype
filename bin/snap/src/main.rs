@@ -23,6 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         snapshot_min_peer_kbps,
         server_bind,
         reuse,
+        max_open_appendvecs,
     } = cli::CliArgs::parse();
 
     let extract_dir = ledger_dir.join("extracted");
@@ -32,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             dir = %extract_dir.display(),
             "--re-use set: skipping gossip, download, and extraction",
         );
-        bm_snapshot::reload(&extract_dir)?
+        bm_snapshot::reload(&extract_dir, max_open_appendvecs)?
     } else {
         tracing::info!(?entrypoints, "joining gossip");
 
@@ -56,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         tracing::info!(slot = slot, hash = %hash, "snapshot ready");
 
-        bm_snapshot::unpack(&archive_path, &extract_dir)?
+        bm_snapshot::unpack(&archive_path, &extract_dir, max_open_appendvecs)?
     };
 
     tracing::info!(

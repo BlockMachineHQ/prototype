@@ -82,6 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .as_deref()
             .ok_or("EpochSchedule sysvar returned without data")?,
     )?;
+
     tracing::info!(
         clock_slot = clock.slot,
         clock_epoch = clock.epoch,
@@ -96,6 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let (schedule, stats) = leaders::build(&clock, &epoch_schedule, &stake_accounts, &vote_accounts)
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+
     tracing::info!(
         epoch = clock.epoch,
         slots_per_epoch = stats.slots_per_epoch,

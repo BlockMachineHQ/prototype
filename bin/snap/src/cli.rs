@@ -1,4 +1,5 @@
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -115,6 +116,18 @@ pub struct CliArgs {
     /// if that directory isn't a previously extracted snapshot.
     #[arg(long = "re-use", env = "SNAPSHOT_REUSE", default_value_t = false)]
     pub reuse: bool,
+
+    /// Maximum number of simultaneously-open append-vecs in the
+    /// SnapshotTable's LRU. Sized below `ulimit -n` with margin for the
+    /// server's per-connection TCP fds. Workloads that scan many distinct
+    /// owners (heavy `ScanByOwner` traffic) benefit from a larger cap; the
+    /// default is conservative for the typical 1024 default ulimit.
+    #[arg(
+        long,
+        env = "MAX_OPEN_APPENDVECS",
+        default_value = "512",
+    )]
+    pub max_open_appendvecs: NonZeroUsize,
 }
 
 pub fn parse_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {
