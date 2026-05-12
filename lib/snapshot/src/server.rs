@@ -109,8 +109,12 @@ fn handle_client(stream: TcpStream, table: &SnapshotTable) -> io::Result<()> {
 
     match kind {
         wire::RequestKind::GetInfo => serve_get_info(&mut writer, table, peer)?,
-        wire::RequestKind::GetAccounts => serve_get_accounts(&mut reader, &mut writer, table, peer)?,
-        wire::RequestKind::ScanByOwner => serve_scan_by_owner(&mut reader, &mut writer, table, peer)?,
+        wire::RequestKind::GetAccounts => {
+            serve_get_accounts(&mut reader, &mut writer, table, peer)?
+        }
+        wire::RequestKind::ScanByOwner => {
+            serve_scan_by_owner(&mut reader, &mut writer, table, peer)?
+        }
     }
 
     writer.flush()?;

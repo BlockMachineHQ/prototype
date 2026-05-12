@@ -101,19 +101,22 @@ fn probe_peers(
     let (res_tx, res_rx) = crossbeam_channel::unbounded::<(Pubkey, SocketAddr, u64)>();
 
     let mut results: Vec<(Pubkey, SocketAddr, u64)> = thread::scope(|s| {
-        for _ in 0..PROBE_PARALLELISM {
+        for i in 0..PROBE_PARALLELISM {
             let job_rx = job_rx.clone();
             let res_tx = res_tx.clone();
-            s.spawn(move || {
-                while let Ok((pubkey, addr, url)) = job_rx.recv() {
-                    if let Some(kbps) = probe_one(agent, &url) {
-                        tracing::info!(peer = %pubkey, %addr, kbps, "probe ok");
-                        let _ = res_tx.send((pubkey, addr, kbps));
-                    } else {
-                        tracing::warn!(peer = %pubkey, %addr, "probe failed");
+            thread::Builder::new()
+                .name(format!("bm-snap-thru-{i}"))
+                .spawn_scoped(s, move || {
+                    while let Ok((pubkey, addr, url)) = job_rx.recv() {
+                        if let Some(kbps) = probe_one(agent, &url) {
+                            tracing::info!(peer = %pubkey, %addr, kbps, "probe ok");
+                            let _ = res_tx.send((pubkey, addr, kbps));
+                        } else {
+                            tracing::warn!(peer = %pubkey, %addr, "probe failed");
+                        }
                     }
-                }
-            });
+                })
+                .expect("spawn snap throughput probe");
         }
         drop(res_tx);
 
@@ -163,12 +166,7 @@ fn probe_one(agent: &ureq::Agent, url: &str) -> Option<u64> {
     Some((bytes as f64 / secs / 1024.0) as u64)
 }
 
-fn download_full(
-    agent: &ureq::Agent,
-    url: &str,
-    dest: &Path,
-    min_kbps: u64,
-) -> anyhow::Result<()> {
+fn download_full(agent: &ureq::Agent, url: &str, dest: &Path, min_kbps: u64) -> anyhow::Result<()> {
     let resp = agent.get(url).call()?;
     if resp.status() != 200 {
         anyhow::bail!("HTTP {} from {url}", resp.status());

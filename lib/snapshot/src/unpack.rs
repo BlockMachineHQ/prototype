@@ -15,7 +15,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use crossbeam_channel::{bounded, Sender};
+use crossbeam_channel::{Sender, bounded};
 use solana_clock::Slot;
 use tar::EntryType;
 
@@ -40,85 +40,88 @@ pub(super) fn extract_archive(archive_path: &Path, extract_dir: &Path) -> anyhow
     let writer_dir = extract_dir.to_path_buf();
 
     thread::scope(|s| -> anyhow::Result<()> {
-        let writer = s.spawn(move || -> anyhow::Result<()> {
-            let mut bytes_written: u64 = 0;
-            let mut files_completed: u64 = 0;
-            let mut bytes_since_log: u64 = 0;
-            let mut files_since_log: u64 = 0;
-            let mut current: Option<File> = None;
+        let writer = thread::Builder::new()
+            .name("bm-snap-unpack-w".into())
+            .spawn_scoped(s, move || -> anyhow::Result<()> {
+                let mut bytes_written: u64 = 0;
+                let mut files_completed: u64 = 0;
+                let mut bytes_since_log: u64 = 0;
+                let mut files_since_log: u64 = 0;
+                let mut current: Option<File> = None;
 
-            for op in rx {
-                match op {
-                    Op::Dir(path) => {
-                        fs::create_dir_all(writer_dir.join(&path))?;
-                    }
-                    Op::FileStart { path, mode } => {
-                        let abs = writer_dir.join(&path);
-                        if let Some(parent) = abs.parent() {
-                            fs::create_dir_all(parent)?;
+                for op in rx {
+                    match op {
+                        Op::Dir(path) => {
+                            fs::create_dir_all(writer_dir.join(&path))?;
                         }
-                        current = Some(
-                            OpenOptions::new()
-                                .create(true)
-                                .write(true)
-                                .truncate(true)
-                                .mode(mode)
-                                .open(&abs)?,
-                        );
-                    }
-                    Op::Chunk(chunk) => {
-                        if let Some(f) = current.as_mut() {
-                            f.write_all(&chunk)?;
-                            bytes_written += chunk.len() as u64;
-                            bytes_since_log += chunk.len() as u64;
-                        }
-                    }
-                    Op::FileEnd => {
-                        if let Some(mut f) = current.take() {
-                            f.flush()?;
-                        }
-                        files_completed += 1;
-                        files_since_log += 1;
-
-                        if bytes_since_log >= LOG_EVERY_BYTES
-                            || files_since_log >= LOG_EVERY_FILES
-                        {
-                            tracing::info!(
-                                files = files_completed,
-                                mb = bytes_written / (1024 * 1024),
-                                "extracting",
+                        Op::FileStart { path, mode } => {
+                            let abs = writer_dir.join(&path);
+                            if let Some(parent) = abs.parent() {
+                                fs::create_dir_all(parent)?;
+                            }
+                            current = Some(
+                                OpenOptions::new()
+                                    .create(true)
+                                    .write(true)
+                                    .truncate(true)
+                                    .mode(mode)
+                                    .open(&abs)?,
                             );
-                            bytes_since_log = 0;
-                            files_since_log = 0;
                         }
-                    }
-                    Op::Symlink { link, target } => {
-                        let abs = writer_dir.join(&link);
-                        if let Some(parent) = abs.parent() {
-                            fs::create_dir_all(parent)?;
+                        Op::Chunk(chunk) => {
+                            if let Some(f) = current.as_mut() {
+                                f.write_all(&chunk)?;
+                                bytes_written += chunk.len() as u64;
+                                bytes_since_log += chunk.len() as u64;
+                            }
                         }
-                        let _ = fs::remove_file(&abs);
-                        std::os::unix::fs::symlink(&target, &abs)?;
-                    }
-                    Op::HardLink { link, target } => {
-                        let abs = writer_dir.join(&link);
-                        let target_abs = writer_dir.join(&target);
-                        if let Some(parent) = abs.parent() {
-                            fs::create_dir_all(parent)?;
+                        Op::FileEnd => {
+                            if let Some(mut f) = current.take() {
+                                f.flush()?;
+                            }
+                            files_completed += 1;
+                            files_since_log += 1;
+
+                            if bytes_since_log >= LOG_EVERY_BYTES
+                                || files_since_log >= LOG_EVERY_FILES
+                            {
+                                tracing::info!(
+                                    files = files_completed,
+                                    mb = bytes_written / (1024 * 1024),
+                                    "extracting",
+                                );
+                                bytes_since_log = 0;
+                                files_since_log = 0;
+                            }
                         }
-                        let _ = fs::remove_file(&abs);
-                        fs::hard_link(&target_abs, &abs)?;
+                        Op::Symlink { link, target } => {
+                            let abs = writer_dir.join(&link);
+                            if let Some(parent) = abs.parent() {
+                                fs::create_dir_all(parent)?;
+                            }
+                            let _ = fs::remove_file(&abs);
+                            std::os::unix::fs::symlink(&target, &abs)?;
+                        }
+                        Op::HardLink { link, target } => {
+                            let abs = writer_dir.join(&link);
+                            let target_abs = writer_dir.join(&target);
+                            if let Some(parent) = abs.parent() {
+                                fs::create_dir_all(parent)?;
+                            }
+                            let _ = fs::remove_file(&abs);
+                            fs::hard_link(&target_abs, &abs)?;
+                        }
                     }
                 }
-            }
 
-            tracing::info!(
-                files = files_completed,
-                mb = bytes_written / (1024 * 1024),
-                "extract done",
-            );
-            Ok(())
-        });
+                tracing::info!(
+                    files = files_completed,
+                    mb = bytes_written / (1024 * 1024),
+                    "extract done",
+                );
+                Ok(())
+            })
+            .expect("spawn snap unpack writer");
 
         let producer_result = produce(archive_path, tx);
         let writer_result = writer
@@ -147,9 +150,7 @@ fn produce(archive_path: &Path, tx: Sender<Op>) -> anyhow::Result<()> {
             let etype = header.entry_type();
             let mode = header.mode().unwrap_or(0o644);
             let link_target = match etype {
-                EntryType::Symlink | EntryType::Link => {
-                    header.link_name()?.map(|c| c.into_owned())
-                }
+                EntryType::Symlink | EntryType::Link => header.link_name()?.map(|c| c.into_owned()),
                 _ => None,
             };
             (etype, mode, link_target)

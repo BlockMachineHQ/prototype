@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use lru::LruCache;
+use rayon::ThreadPoolBuilder;
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use solana_account::AccountSharedData;
 use solana_accounts_db::accounts_file::StorageAccess;
@@ -125,28 +126,35 @@ impl SnapshotTable {
             file_slot_ids.push((slot, id));
         }
 
-        tracing::info!(
-            append_vecs = paths.len(),
-            bank_slot,
-            "scanning append vecs",
-        );
+        tracing::info!(append_vecs = paths.len(), bank_slot, "scanning append vecs",);
 
         // Open + scan + drop per closure. Peak FD usage during build is
-        // bounded by rayon's thread count, not by `paths.len()`.
-        let scanned: Vec<Vec<(Pubkey, Pubkey, usize)>> = paths
-            .par_iter()
-            .map(|(path, size)| -> anyhow::Result<Vec<(Pubkey, Pubkey, usize)>> {
-                let (av, num_accounts) =
-                    AppendVec::new_from_file(path, *size, StorageAccess::File)
-                        .with_context(|| format!("open append_vec {}", path.display()))?;
-                let mut acc = Vec::with_capacity(num_accounts);
-                av.scan_accounts_without_data(|offset, info| {
-                    acc.push((*info.pubkey, *info.owner, offset));
-                })
-                .with_context(|| format!("scan append_vec {}", path.display()))?;
-                Ok(acc)
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        // bounded by the pool's thread count, not by `paths.len()`. Dedicated
+        // pool so the workers carry a recognizable thread name instead of
+        // rayon's default `rayon-N` (the global pool would also mix with any
+        // other rayon user in the process).
+        let scan_pool = ThreadPoolBuilder::new()
+            .thread_name(|i| format!("bm-snap-scan-{i:02}"))
+            .build()
+            .context("build snap scan thread pool")?;
+        let scanned: Vec<Vec<(Pubkey, Pubkey, usize)>> = scan_pool.install(|| {
+            paths
+                .par_iter()
+                .map(
+                    |(path, size)| -> anyhow::Result<Vec<(Pubkey, Pubkey, usize)>> {
+                        let (av, num_accounts) =
+                            AppendVec::new_from_file(path, *size, StorageAccess::File)
+                                .with_context(|| format!("open append_vec {}", path.display()))?;
+                        let mut acc = Vec::with_capacity(num_accounts);
+                        av.scan_accounts_without_data(|offset, info| {
+                            acc.push((*info.pubkey, *info.owner, offset));
+                        })
+                        .with_context(|| format!("scan append_vec {}", path.display()))?;
+                        Ok(acc)
+                    },
+                )
+                .collect::<anyhow::Result<Vec<_>>>()
+        })?;
 
         // Reduce per-file scans into one entry per pubkey: keep only the
         // record from the highest `(slot, id, offset)` triple. Drops every

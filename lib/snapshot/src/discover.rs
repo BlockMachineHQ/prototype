@@ -28,16 +28,19 @@ pub(super) fn run(
     let (res_tx, res_rx) = crossbeam_channel::unbounded::<ProbeResult>();
 
     let results: Vec<ProbeResult> = thread::scope(|s| {
-        for _ in 0..DISCOVERY_PARALLELISM {
+        for i in 0..DISCOVERY_PARALLELISM {
             let job_rx = job_rx.clone();
             let res_tx = res_tx.clone();
-            s.spawn(move || {
-                while let Ok((pubkey, rpc_addr)) = job_rx.recv() {
-                    if let Some(pr) = probe_peer(agent, pubkey, rpc_addr) {
-                        let _ = res_tx.send(pr);
+            thread::Builder::new()
+                .name(format!("bm-snap-probe-{i:02}"))
+                .spawn_scoped(s, move || {
+                    while let Ok((pubkey, rpc_addr)) = job_rx.recv() {
+                        if let Some(pr) = probe_peer(agent, pubkey, rpc_addr) {
+                            let _ = res_tx.send(pr);
+                        }
                     }
-                }
-            });
+                })
+                .expect("spawn snap discover probe");
         }
         drop(res_tx);
 
