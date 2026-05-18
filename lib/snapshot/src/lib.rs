@@ -33,6 +33,7 @@ pub fn discover(
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(3))
         .timeout_read(probe_timeout)
+        .timeout_write(Duration::from_secs(5))
         .build();
 
     let (slot, hash, peers) = discover::run(gossip_table, &agent)?;
@@ -79,8 +80,16 @@ pub fn fetch(
     let filename = format!("snapshot-{}-{}.tar.zst", slot, hash);
     let dest = archives_dir.join(&filename);
 
+    // Per-read/write SO_*TIMEO is what actually prevents probe_one and
+    // download_full from parking on a peer that completes the handshake then
+    // stalls mid-body. The internal min_kbps watchdog only fires between
+    // reads, so without these a blocked recv() never surfaces. timeout_read
+    // is set well above SPEED_CHECK_INTERVAL (5s) so a slow-but-live link
+    // keeps draining; the watchdog handles "live but below floor" separately.
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(connect_timeout)
+        .timeout_read(Duration::from_secs(30))
+        .timeout_write(Duration::from_secs(5))
         .build();
 
     fetch::run(&agent, &peers, &filename, &dest, min_kbps)?;
