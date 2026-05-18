@@ -117,10 +117,7 @@ fn sort_and_dedup_shard(base: &Path, shard: usize) -> anyhow::Result<u64> {
     let keys_path = av::keys_path(base, shard);
     let meta_path = av::meta_path(base, shard);
 
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&row_path)
+    let file = File::open(&row_path)
         .with_context(|| format!("open {}", row_path.display()))?;
     let len = file.metadata()?.len();
 
@@ -140,9 +137,19 @@ fn sort_and_dedup_shard(base: &Path, shard: usize) -> anyhow::Result<u64> {
         "shard {shard}: row.tmp size {len} not multiple of {row_size}",
     );
 
-    let mut mmap = unsafe { MmapOptions::new().map_mut(&file) }
-        .with_context(|| format!("mmap_mut {}", row_path.display()))?;
-    let rows: &mut [Row] = bytemuck::cast_slice_mut(&mut mmap[..]);
+    // mmap read-only + copy into a Vec before sorting. The alternative
+    // (mmap_mut + sort-in-place) dirties every page of row.tmp; the
+    // kernel writeback daemon flushes those pages back to disk while
+    // the sort is still running, then we unlink the file seconds later
+    // and the writes are wasted. Across 256 shards that's ~137 GiB of
+    // pointless write traffic. Copy-to-RAM costs ~535 MiB per shard
+    // (8-way parallel → ~4 GiB peak) but skips the writeback entirely.
+    let mut rows: Vec<Row> = {
+        let mmap = unsafe { MmapOptions::new().map(&file) }
+            .with_context(|| format!("mmap {}", row_path.display()))?;
+        bytemuck::cast_slice::<u8, Row>(&mmap[..]).to_vec()
+    };
+    drop(file);
 
     rows.sort_unstable_by(|a, b| {
         a.pubkey.cmp(&b.pubkey).then_with(|| {
@@ -177,8 +184,6 @@ fn sort_and_dedup_shard(base: &Path, shard: usize) -> anyhow::Result<u64> {
     keys_w.flush()?;
     meta_w.flush()?;
 
-    drop(mmap);
-    drop(file);
     std::fs::remove_file(&row_path)
         .with_context(|| format!("unlink {}", row_path.display()))?;
 
@@ -249,10 +254,7 @@ fn sort_owner_shard(base: &Path, shard: usize) -> anyhow::Result<()> {
     let tmp_path = av::owner_tmp_path(base, shard);
     let final_path = av::owner_index_path(base, shard);
 
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&tmp_path)
+    let file = File::open(&tmp_path)
         .with_context(|| format!("open {}", tmp_path.display()))?;
     let len = file.metadata()?.len();
 
@@ -270,21 +272,25 @@ fn sort_owner_shard(base: &Path, shard: usize) -> anyhow::Result<()> {
         "owner shard {shard}: tmp size {len} not multiple of {entry_size}",
     );
 
-    let mut mmap = unsafe { MmapOptions::new().map_mut(&file) }
-        .with_context(|| format!("mmap_mut {}", tmp_path.display()))?;
-    let entries: &mut [OwnerIndexEntry] = bytemuck::cast_slice_mut(&mut mmap[..]);
-    entries.sort_unstable_by_key(|e| e.owner);
-    mmap.flush().context("mmap flush after sort")?;
-
-    drop(mmap);
+    // Same trade as sort_and_dedup_shard: copy to a Vec instead of
+    // sorting the mmap in place. The sorted output then goes to a
+    // brand-new file as one sequential write — strictly better than
+    // letting the kernel dribble dirty pages back to the tmp file.
+    let mut entries: Vec<OwnerIndexEntry> = {
+        let mmap = unsafe { MmapOptions::new().map(&file) }
+            .with_context(|| format!("mmap {}", tmp_path.display()))?;
+        bytemuck::cast_slice::<u8, OwnerIndexEntry>(&mmap[..]).to_vec()
+    };
     drop(file);
 
-    std::fs::rename(&tmp_path, &final_path).with_context(|| {
-        format!(
-            "rename {} -> {}",
-            tmp_path.display(),
-            final_path.display()
-        )
-    })?;
+    entries.sort_unstable_by_key(|e| e.owner);
+
+    let mut out = File::create(&final_path)
+        .with_context(|| format!("create {}", final_path.display()))?;
+    out.write_all(bytemuck::cast_slice(&entries))?;
+    drop(out);
+
+    std::fs::remove_file(&tmp_path)
+        .with_context(|| format!("unlink {}", tmp_path.display()))?;
     Ok(())
 }
