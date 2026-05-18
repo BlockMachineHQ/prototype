@@ -11,6 +11,7 @@
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
+use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use solana_clock::Slot;
@@ -33,6 +34,7 @@ pub(super) fn unpack_archive(
         tar::Archive::new(zstd)
     };
 
+    let start = Instant::now();
     let mut bank_slot: Option<Slot> = None;
     let mut bytes_extracted: u64 = 0;
     let mut files_extracted: u64 = 0;
@@ -72,9 +74,11 @@ pub(super) fn unpack_archive(
         files_since_log += 1;
 
         if bytes_since_log >= LOG_EVERY_BYTES || files_since_log >= LOG_EVERY_FILES {
+            let secs = start.elapsed().as_secs().max(1);
             tracing::info!(
                 files = files_extracted,
                 mb = bytes_extracted / (1024 * 1024),
+                mb_per_s = bytes_extracted / (1024 * 1024) / secs,
                 "extracting",
             );
             bytes_since_log = 0;
@@ -82,9 +86,12 @@ pub(super) fn unpack_archive(
         }
     }
 
+    let secs = start.elapsed().as_secs().max(1);
     tracing::info!(
         files = files_extracted,
         mb = bytes_extracted / (1024 * 1024),
+        mb_per_s = bytes_extracted / (1024 * 1024) / secs,
+        elapsed_s = secs,
         "extract done",
     );
 

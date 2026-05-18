@@ -30,6 +30,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use anyhow::Context;
 use memmap2::MmapOptions;
@@ -54,7 +55,10 @@ pub(super) fn finalize(base: &Path, bank_slot: Slot) -> anyhow::Result<u64> {
         .build()
         .context("build merge thread pool")?;
 
+    let overall = Instant::now();
+
     tracing::info!("phase B: per-shard sort + dedup");
+    let phase_b = Instant::now();
     let kept_per_shard: Vec<u64> = pool.install(|| {
         (0..SHARD_COUNT)
             .into_par_iter()
@@ -62,9 +66,14 @@ pub(super) fn finalize(base: &Path, bank_slot: Slot) -> anyhow::Result<u64> {
             .collect::<anyhow::Result<Vec<u64>>>()
     })?;
     let total_kept: u64 = kept_per_shard.iter().sum();
-    tracing::info!(total_kept, "phase B done");
+    tracing::info!(
+        total_kept,
+        elapsed_s = phase_b.elapsed().as_secs(),
+        "phase B done",
+    );
 
     tracing::info!("phase C: scatter owner_index");
+    let phase_c = Instant::now();
     let owner_writers: Vec<Mutex<BufWriter<File>>> = (0..SHARD_COUNT)
         .map(|i| -> anyhow::Result<_> {
             let path = av::owner_tmp_path(base, i);
@@ -96,19 +105,26 @@ pub(super) fn finalize(base: &Path, bank_slot: Slot) -> anyhow::Result<u64> {
     }
     // Drop the writers (close FDs) before phase D mmap-rws the same paths.
     drop(owner_writers);
+    tracing::info!(elapsed_s = phase_c.elapsed().as_secs(), "phase C done");
 
     tracing::info!("phase D: per-owner-shard sort");
+    let phase_d = Instant::now();
     pool.install(|| -> anyhow::Result<()> {
         (0..SHARD_COUNT)
             .into_par_iter()
             .try_for_each(|shard| sort_owner_shard(base, shard))
     })?;
+    tracing::info!(elapsed_s = phase_d.elapsed().as_secs(), "phase D done");
 
     let sidecar = av::bank_slot_path(base);
     std::fs::write(&sidecar, bank_slot.to_le_bytes())
         .with_context(|| format!("write {}", sidecar.display()))?;
 
-    tracing::info!(total_kept, "merge done");
+    tracing::info!(
+        total_kept,
+        elapsed_s = overall.elapsed().as_secs(),
+        "merge done",
+    );
     Ok(total_kept)
 }
 

@@ -25,6 +25,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::time::Instant;
 
 use anyhow::Context;
 use bytemuck::{Pod, Zeroable};
@@ -144,13 +145,21 @@ impl Store {
     /// shards. Returns the total account count actually written
     /// (pre-dedup; the merge pass collapses duplicates).
     pub(super) fn run(mut self, rx: Receiver<(Slot, u64, Vec<u8>)>) -> anyhow::Result<u64> {
+        let start = Instant::now();
         let mut total: u64 = 0;
         let mut av_count: u64 = 0;
         while let Ok((slot, av_id, bytes)) = rx.recv() {
             total += self.consume_av(slot, av_id, &bytes)?;
             av_count += 1;
             if av_count.is_multiple_of(500) {
-                tracing::info!(av_count, total, pct = av_count * 100 / total.max(1), "phase A: scattering accounts");
+                let secs = start.elapsed().as_secs().max(1);
+                tracing::info!(
+                    av_count,
+                    total,
+                    accts_per_s = total / secs,
+                    accts_per_av = total / av_count,
+                    "phase A: scattering accounts",
+                );
             }
         }
 
@@ -162,7 +171,14 @@ impl Store {
                 .with_context(|| format!("flush shard_{:03}.row.tmp", i))?;
         }
 
-        tracing::info!(av_count, total, "phase A done");
+        let secs = start.elapsed().as_secs().max(1);
+        tracing::info!(
+            av_count,
+            total,
+            accts_per_s = total / secs,
+            elapsed_s = secs,
+            "phase A done",
+        );
         Ok(total)
     }
 
