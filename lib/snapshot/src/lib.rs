@@ -30,7 +30,13 @@ pub fn discover(
     gossip_table: &GossipTable,
     probe_timeout: Duration,
 ) -> anyhow::Result<(Slot, Hash, Vec<(Pubkey, SocketAddr)>)> {
+    // Overall per-request deadline (covers DNS, connect, write, all
+    // redirect hops). timeout_read alone is per-recv via SO_RCVTIMEO,
+    // so a probe that stalls in DNS resolution on a hostname redirect
+    // or in the write phase will park a worker indefinitely — observed
+    // as 54/55 stuck for tens of seconds with one straggler.
     let agent = ureq::AgentBuilder::new()
+        .timeout(probe_timeout)
         .timeout_connect(Duration::from_secs(3))
         .timeout_read(probe_timeout)
         .timeout_write(Duration::from_secs(5))

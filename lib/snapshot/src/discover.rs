@@ -34,6 +34,7 @@ pub(super) fn run(
 
     let completed = AtomicUsize::new(0);
     let matched = AtomicUsize::new(0);
+    let in_flight = AtomicUsize::new(0);
 
     let results: Vec<ProbeResult> = thread::scope(|s| {
         for i in 0..DISCOVERY_PARALLELISM {
@@ -41,14 +42,17 @@ pub(super) fn run(
             let res_tx = res_tx.clone();
             let completed = &completed;
             let matched = &matched;
+            let in_flight = &in_flight;
             thread::Builder::new()
                 .name(format!("bm-snap-probe-{i:02}"))
                 .spawn_scoped(s, move || {
                     while let Ok((pubkey, rpc_addr)) = job_rx.recv() {
+                        in_flight.fetch_add(1, Ordering::Relaxed);
                         if let Some(pr) = probe_peer(agent, pubkey, rpc_addr) {
                             let _ = res_tx.send(pr);
                             matched.fetch_add(1, Ordering::Relaxed);
                         }
+                        in_flight.fetch_sub(1, Ordering::Relaxed);
                         completed.fetch_add(1, Ordering::Relaxed);
                     }
                 })
@@ -64,6 +68,8 @@ pub(super) fn run(
         // Heartbeat. Per-probe HEAD timeout is up to probe_timeout (~8s) and
         // there are thousands of candidates against 16 workers, so the phase
         // is otherwise silent for minutes — only successful probes log.
+        // in_flight surfaces stuck-worker situations (e.g. all but one done,
+        // one straggler running out the deadline).
         thread::Builder::new()
             .name("bm-snap-probe-tick".into())
             .spawn_scoped(s, || {
@@ -76,6 +82,7 @@ pub(super) fn run(
                     tracing::info!(
                         probed = done,
                         of = total,
+                        in_flight = in_flight.load(Ordering::Relaxed),
                         matches = matched.load(Ordering::Relaxed),
                         "snapshot discovery progress",
                     );
