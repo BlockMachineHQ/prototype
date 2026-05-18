@@ -4,7 +4,9 @@ use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
 // TODO: move this out to config
 const DISCOVERY_PARALLELISM: usize = 16;
@@ -18,6 +20,9 @@ pub(super) fn run(
         .iter()
         .filter_map(|(peer, _)| peer.rpc().map(|addr| (*peer.pubkey(), addr)))
         .collect();
+    let total = candidates.len();
+
+    tracing::info!(candidates = total, "probing rpc peers for snapshot");
 
     // Fixed worker pool over a job queue. Mainnet CRDS yields ~2-3k RPC
     // candidates; spawning one OS thread per candidate (then gating their
@@ -27,17 +32,24 @@ pub(super) fn run(
     let (job_tx, job_rx) = crossbeam_channel::unbounded::<(Pubkey, SocketAddr)>();
     let (res_tx, res_rx) = crossbeam_channel::unbounded::<ProbeResult>();
 
+    let completed = AtomicUsize::new(0);
+    let matched = AtomicUsize::new(0);
+
     let results: Vec<ProbeResult> = thread::scope(|s| {
         for i in 0..DISCOVERY_PARALLELISM {
             let job_rx = job_rx.clone();
             let res_tx = res_tx.clone();
+            let completed = &completed;
+            let matched = &matched;
             thread::Builder::new()
                 .name(format!("bm-snap-probe-{i:02}"))
                 .spawn_scoped(s, move || {
                     while let Ok((pubkey, rpc_addr)) = job_rx.recv() {
                         if let Some(pr) = probe_peer(agent, pubkey, rpc_addr) {
                             let _ = res_tx.send(pr);
+                            matched.fetch_add(1, Ordering::Relaxed);
                         }
+                        completed.fetch_add(1, Ordering::Relaxed);
                     }
                 })
                 .expect("spawn snap discover probe");
@@ -48,6 +60,28 @@ pub(super) fn run(
             let _ = job_tx.send(cand);
         }
         drop(job_tx);
+
+        // Heartbeat. Per-probe HEAD timeout is up to probe_timeout (~8s) and
+        // there are thousands of candidates against 16 workers, so the phase
+        // is otherwise silent for minutes — only successful probes log.
+        thread::Builder::new()
+            .name("bm-snap-probe-tick".into())
+            .spawn_scoped(s, || {
+                loop {
+                    thread::sleep(Duration::from_secs(3));
+                    let done = completed.load(Ordering::Relaxed);
+                    if done >= total {
+                        break;
+                    }
+                    tracing::info!(
+                        probed = done,
+                        of = total,
+                        matches = matched.load(Ordering::Relaxed),
+                        "snapshot discovery progress",
+                    );
+                }
+            })
+            .expect("spawn snap discover heartbeat");
 
         res_rx.iter().collect()
     });
