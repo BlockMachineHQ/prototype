@@ -270,7 +270,22 @@ fn sort_owner_shard(base: &Path, shard: usize) -> anyhow::Result<()> {
     let tmp_path = av::owner_tmp_path(base, shard);
     let final_path = av::owner_index_path(base, shard);
 
-    let file = File::open(&tmp_path)
+    // Owner shards are NOT uniformly sized — sharding key is `owner[0]`,
+    // and a few programs (SPL Token in particular) own hundreds of
+    // millions of accounts that all collapse into a single shard.
+    // The hot shard can be 30-50 GiB on mainnet, far past any reasonable
+    // RAM budget. So we mmap-rw + sort in place here (unlike
+    // sort_and_dedup_shard, which copies to a Vec because its shards
+    // are uniformly ~535 MiB).
+    //
+    // The writeback concern that motivated the in-RAM approach for
+    // Phase B doesn't apply here: this file is *renamed* into the
+    // final on success, so the dirty pages the kernel flushes during
+    // the sort ARE the final on-disk content — not wasted.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&tmp_path)
         .with_context(|| format!("open {}", tmp_path.display()))?;
     let len = file.metadata()?.len();
 
@@ -288,25 +303,21 @@ fn sort_owner_shard(base: &Path, shard: usize) -> anyhow::Result<()> {
         "owner shard {shard}: tmp size {len} not multiple of {entry_size}",
     );
 
-    // Same trade as sort_and_dedup_shard: copy to a Vec instead of
-    // sorting the mmap in place. The sorted output then goes to a
-    // brand-new file as one sequential write — strictly better than
-    // letting the kernel dribble dirty pages back to the tmp file.
-    let mut entries: Vec<OwnerIndexEntry> = {
-        let mmap = unsafe { MmapOptions::new().map(&file) }
-            .with_context(|| format!("mmap {}", tmp_path.display()))?;
-        bytemuck::cast_slice::<u8, OwnerIndexEntry>(&mmap[..]).to_vec()
-    };
+    let mut mmap = unsafe { MmapOptions::new().map_mut(&file) }
+        .with_context(|| format!("mmap_mut {}", tmp_path.display()))?;
+    let entries: &mut [OwnerIndexEntry] = bytemuck::cast_slice_mut(&mut mmap[..]);
+    entries.sort_unstable_by_key(|e| e.owner);
+    mmap.flush().context("mmap flush after sort")?;
+
+    drop(mmap);
     drop(file);
 
-    entries.sort_unstable_by_key(|e| e.owner);
-
-    let mut out = File::create(&final_path)
-        .with_context(|| format!("create {}", final_path.display()))?;
-    out.write_all(bytemuck::cast_slice(&entries))?;
-    drop(out);
-
-    std::fs::remove_file(&tmp_path)
-        .with_context(|| format!("unlink {}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, &final_path).with_context(|| {
+        format!(
+            "rename {} -> {}",
+            tmp_path.display(),
+            final_path.display()
+        )
+    })?;
     Ok(())
 }
