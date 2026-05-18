@@ -118,10 +118,12 @@ impl Store {
                 .write(true)
                 .open(&path)
                 .with_context(|| format!("open {}", path.display()))?;
-            // 256KiB buffer per file amortizes write syscalls for the
-            // constant-size 120B rows + variable data without burning
-            // hundreds of MiB across 512 handles.
-            Ok(BufWriter::with_capacity(256 * 1024, f))
+            // 8 MiB buffer per file: 8 MiB * 512 handles = ~4 GiB of
+            // staging RAM, which keeps disk writes long+sequential
+            // instead of scattering 256 KiB-grain bursts across all 256
+            // shards. On NVMe this is the difference between ~800 MB/s
+            // random-write throughput and 3+ GB/s sequential.
+            Ok(BufWriter::with_capacity(8 * 1024 * 1024, f))
         };
 
         let data = (0..SHARD_COUNT)
@@ -148,7 +150,7 @@ impl Store {
             total += self.consume_av(slot, av_id, &bytes)?;
             av_count += 1;
             if av_count.is_multiple_of(500) {
-                tracing::info!(av_count, total, "phase A: scattering accounts");
+                tracing::info!(av_count, total, pct = av_count * 100 / total.max(1), "phase A: scattering accounts");
             }
         }
 

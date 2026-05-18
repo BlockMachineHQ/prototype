@@ -74,7 +74,11 @@ pub(super) fn finalize(base: &Path, bank_slot: Slot) -> anyhow::Result<u64> {
                 .write(true)
                 .open(&path)
                 .with_context(|| format!("open {}", path.display()))?;
-            Ok(Mutex::new(BufWriter::with_capacity(256 * 1024, f)))
+            // 4 MiB * 256 shards = ~1 GiB of staging RAM for the
+            // scatter step. Same rationale as the Phase A buffers:
+            // larger contiguous flushes beat scattered 256 KiB writes
+            // on NVMe.
+            Ok(Mutex::new(BufWriter::with_capacity(4 * 1024 * 1024, f)))
         })
         .collect::<anyhow::Result<_>>()?;
 
