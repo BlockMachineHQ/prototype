@@ -146,6 +146,15 @@ lazy-lru = "=0.1.4"
 # Plain LRU for the SnapshotTable's open-AppendVec cache (separate from
 # lazy-lru above, which is the agave-flavored cache used inside sigverify).
 lru = "=0.18.0"
+# 4-file columnar snapshot store: mmap the per-shard keys/meta/data/owner_index
+# files for zero-copy binary search at serve time, and mmap-rw the transient
+# row.tmp files for in-place external sort. memmap2 over the raw libc mmap to
+# get Drop/error handling without pulling another runtime.
+memmap2 = "=0.9.10"
+# Zero-copy reinterpretation of the on-disk row layouts: 32B keys, 64B
+# DiskMetadata, 64B OwnerIndexEntry, 120B Row. `derive` for Pod/Zeroable on
+# our own structs. Tiny dep with no transitive bloat.
+bytemuck = { version = "=1.25.0", features = ["derive"] }
 # bincode v1 is what Solana sysvars are serialized with on the wire (snapshot
 # accounts, on-chain Sysvar::from_account_info). Already in tree transitively;
 # pinning to that version avoids duplicates.

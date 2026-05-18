@@ -1211,11 +1211,10 @@ dependencies = [
  "bm-gossip",
  "bm-wire",
  "bs58",
+ "bytemuck",
  "crossbeam-channel",
- "lru 0.18.0",
+ "memmap2 0.9.10",
  "rayon",
- "solana-account",
- "solana-accounts-db",
  "solana-clock",
  "solana-hash 4.2.0",
  "solana-pubkey 4.1.0",
@@ -2424,12 +2423,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
-name = "foldhash"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
-
-[[package]]
 name = "foreign-types"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2732,7 +2725,7 @@ checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
  "allocator-api2",
  "equivalent",
- "foldhash 0.1.5",
+ "foldhash",
 ]
 
 [[package]]
@@ -2740,11 +2733,6 @@ name = "hashbrown"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f467dd6dccf739c208452f8014c75c18bb8301b050ad1cfb27153803edb0f51"
-dependencies = [
- "allocator-api2",
- "equivalent",
- "foldhash 0.2.0",
-]
 
 [[package]]
 name = "headers"
@@ -3703,15 +3691,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e999beba7b6e8345721bd280141ed958096a2e4abdf74f67ff4ce49b4b54e47a"
 dependencies = [
  "hashbrown 0.12.3",
-]
-
-[[package]]
-name = "lru"
-version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a860605968fce16869fd239cf4237a82f3ac470723415db603b0e8b6c8d4fb9"
-dependencies = [
- "hashbrown 0.17.0",
 ]
 
 [[package]]
@@ -4838,7 +4817,7 @@ dependencies = [
  "cc",
  "libc",
  "libm",
- "lru 0.7.8",
+ "lru",
  "parking_lot 0.11.2",
  "smallvec",
  "spin",
@@ -5631,7 +5610,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "efc0ed36decb689413b9da5d57f2be49eea5bebb3cf7897015167b0c4336e731"
 dependencies = [
  "bincode",
- "qualifier_attr",
  "serde",
  "serde_bytes",
  "serde_derive",
@@ -5734,7 +5712,6 @@ dependencies = [
  "modular-bitfield",
  "num_cpus",
  "num_enum",
- "qualifier_attr",
  "rand 0.9.4",
  "rayon",
  "seqlock",
@@ -5748,7 +5725,6 @@ dependencies = [
  "solana-fee-calculator",
  "solana-genesis-config",
  "solana-hash 4.2.0",
- "solana-keypair",
  "solana-lattice-hash",
  "solana-measure",
  "solana-message",
@@ -5756,12 +5732,9 @@ dependencies = [
  "solana-nohash-hasher",
  "solana-pubkey 4.1.0",
  "solana-rayon-threadlimit",
- "solana-rent 3.1.0",
  "solana-reward-info",
  "solana-sha256-hasher",
- "solana-signer",
  "solana-slot-hashes",
- "solana-stake-interface",
  "solana-svm-transaction",
  "solana-system-interface 3.2.0",
  "solana-sysvar",
@@ -5769,7 +5742,6 @@ dependencies = [
  "solana-transaction",
  "solana-transaction-context",
  "solana-transaction-error",
- "solana-vote-program",
  "spl-generic-token",
  "static_assertions",
  "tempfile",
@@ -6579,7 +6551,7 @@ dependencies = [
  "indexmap 2.14.0",
  "itertools 0.14.0",
  "log",
- "lru 0.7.8",
+ "lru",
  "num-traits",
  "rand 0.9.4",
  "rand_chacha 0.9.0",
@@ -6811,7 +6783,7 @@ dependencies = [
  "itertools 0.14.0",
  "lazy-lru",
  "log",
- "lru 0.7.8",
+ "lru",
  "mockall",
  "num_cpus",
  "num_enum",

@@ -22,18 +22,23 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         snapshot_probe_timeout,
         snapshot_min_peer_kbps,
         server_bind,
-        reuse,
-        max_open_appendvecs,
     } = cli::CliArgs::parse();
 
     let extract_dir = ledger_dir.join("extracted");
+    let bank_slot_sidecar = extract_dir.join("bank_slot");
 
-    let table = if reuse {
+    let reader = if bank_slot_sidecar.exists() {
         tracing::info!(
             dir = %extract_dir.display(),
-            "--re-use set: skipping gossip, download, and extraction",
+            "columnar store present; skipping gossip + download + unpack",
         );
-        bm_snapshot::reload(&extract_dir, max_open_appendvecs)?
+        bm_snapshot::SnapshotReader::open(&extract_dir)?
+    } else if let Some(archive_path) = bm_snapshot::find_archive(&snapshot_archives_dir) {
+        tracing::info!(
+            archive = %archive_path.display(),
+            "snapshot archive present; skipping gossip + download",
+        );
+        bm_snapshot::unpack(&archive_path, &extract_dir)?
     } else {
         tracing::info!(?entrypoints, "joining gossip");
 
@@ -57,16 +62,16 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         tracing::info!(slot = slot, hash = %hash, "snapshot ready");
 
-        bm_snapshot::unpack(&archive_path, &extract_dir, max_open_appendvecs)?
+        bm_snapshot::unpack(&archive_path, &extract_dir)?
     };
 
     tracing::info!(
-        bank_slot = table.bank_slot(),
-        accounts = table.len(),
-        "snapshot table ready",
+        bank_slot = reader.bank_slot(),
+        accounts = reader.len(),
+        "snapshot reader ready",
     );
 
-    let server = bm_snapshot::SnapshotServer::bind(server_bind, Arc::new(table))?;
+    let server = bm_snapshot::SnapshotServer::bind(server_bind, Arc::new(reader))?;
     let bound = server.local_addr()?;
     let shutdown = server.shutdown_handle();
 

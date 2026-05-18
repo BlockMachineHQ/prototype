@@ -7,18 +7,17 @@ edition.workspace = true
 bm-gossip = { workspace = true }
 bm-wire = { workspace = true }
 
-solana-account = { workspace = true }
-solana-accounts-db = { workspace = true }
 solana-clock = { workspace = true }
 solana-hash = { workspace = true }
 solana-pubkey = { workspace = true }
 
 anyhow = { workspace = true }
 bs58 = { workspace = true }
+bytemuck = { workspace = true }
 crossbeam-channel = { workspace = true }
+memmap2 = { workspace = true }
 tar = { workspace = true }
 tracing = { workspace = true }
 ureq = { workspace = true }
 zstd = { workspace = true }
-lru = { workspace = true }
 rayon = { workspace = true }

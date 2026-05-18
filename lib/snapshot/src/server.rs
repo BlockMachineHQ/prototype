@@ -1,6 +1,6 @@
-//! Blocking TCP account-fetch server over a [`SnapshotTable`]. The wire
+//! Blocking TCP account-fetch server over a [`SnapshotReader`]. The wire
 //! format lives in [`bm_wire::snapshot`]; this module is just the accept
-//! loop + table glue. No tokio.
+//! loop + reader glue. No tokio.
 //!
 //! Three request kinds, each one-shot per connection:
 //!
@@ -10,7 +10,9 @@
 //! * `ScanByOwner` — every account whose owner matches, streamed as
 //!   `present = 1` records terminated by `present = 0`.
 //!
-//! See `bm_wire::snapshot` doc-comment for the field-level layout.
+//! `rent_epoch` is always served as `0` — the columnar store drops it
+//! per the 4-file spec, and no current consumer reads it. The wire
+//! format keeps the field for forward compat.
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -20,29 +22,33 @@ use std::thread;
 use std::time::Duration;
 
 use bm_wire::snapshot as wire;
-use solana_account::ReadableAccount;
 
-use crate::SnapshotTable;
+use crate::SnapshotReader;
 
 /// Polling cadence for the shutdown flag during accept. Plain `TcpListener`
 /// has no async cancel — a short non-blocking accept poll is the cheapest
 /// way to re-check the flag without burning a CPU.
 const ACCEPT_POLL: Duration = Duration::from_millis(200);
 
+/// Sentinel rent_epoch on the wire. The columnar store drops the field;
+/// downstream consumers (bm-desh sysvars + leader schedule) don't read
+/// it.
+const WIRE_RENT_EPOCH: u64 = 0;
+
 pub struct SnapshotServer {
     listener: TcpListener,
-    table: Arc<SnapshotTable>,
+    reader: Arc<SnapshotReader>,
     shutdown: Arc<AtomicBool>,
 }
 
 impl SnapshotServer {
-    pub fn bind(addr: SocketAddr, table: Arc<SnapshotTable>) -> io::Result<Self> {
+    pub fn bind(addr: SocketAddr, reader: Arc<SnapshotReader>) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
 
         Ok(Self {
             listener,
-            table,
+            reader,
             shutdown: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -55,8 +61,6 @@ impl SnapshotServer {
         self.shutdown.clone()
     }
 
-    /// Blocking accept loop. Spawns a thread per accepted connection and
-    /// returns when [`SnapshotServer::shutdown_handle`] flips true.
     pub fn run(self) -> io::Result<()> {
         let bound = self.listener.local_addr()?;
         tracing::info!(addr = %bound, "snapshot tcp server listening");
@@ -71,11 +75,11 @@ impl SnapshotServer {
                         tracing::warn!(error = %e, "set_nonblocking(false) failed; dropping conn");
                         continue;
                     }
-                    let table = self.table.clone();
+                    let reader = self.reader.clone();
                     thread::Builder::new()
                         .name("bm-snap-tcp".into())
                         .spawn(move || {
-                            if let Err(e) = handle_client(stream, &table) {
+                            if let Err(e) = handle_client(stream, &reader) {
                                 tracing::warn!(%peer, error = %e, "client handler ended");
                             }
                         })?;
@@ -93,41 +97,35 @@ impl SnapshotServer {
     }
 }
 
-fn handle_client(stream: TcpStream, table: &SnapshotTable) -> io::Result<()> {
+fn handle_client(stream: TcpStream, reader: &SnapshotReader) -> io::Result<()> {
     let peer = stream.peer_addr().ok();
 
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut writer = BufWriter::new(stream);
+    let mut r = BufReader::new(stream.try_clone()?);
+    let mut w = BufWriter::new(stream);
 
-    let kind_b = wire::read_u8(&mut reader)?;
+    let kind_b = wire::read_u8(&mut r)?;
     let Some(kind) = wire::RequestKind::from_u8(kind_b) else {
-        // Unknown kind — drop the connection. No error frame; this is the
-        // sole signaling we do for protocol mismatches.
         tracing::warn!(?peer, kind = kind_b, "unknown request kind");
         return Ok(());
     };
 
     match kind {
-        wire::RequestKind::GetInfo => serve_get_info(&mut writer, table, peer)?,
-        wire::RequestKind::GetAccounts => {
-            serve_get_accounts(&mut reader, &mut writer, table, peer)?
-        }
-        wire::RequestKind::ScanByOwner => {
-            serve_scan_by_owner(&mut reader, &mut writer, table, peer)?
-        }
+        wire::RequestKind::GetInfo => serve_get_info(&mut w, reader, peer)?,
+        wire::RequestKind::GetAccounts => serve_get_accounts(&mut r, &mut w, reader, peer)?,
+        wire::RequestKind::ScanByOwner => serve_scan_by_owner(&mut r, &mut w, reader, peer)?,
     }
 
-    writer.flush()?;
+    w.flush()?;
     Ok(())
 }
 
 fn serve_get_info<W: Write>(
     w: &mut W,
-    table: &SnapshotTable,
+    reader: &SnapshotReader,
     peer: Option<SocketAddr>,
 ) -> io::Result<()> {
-    wire::write_u64(w, table.bank_slot())?;
-    wire::write_u64(w, table.len() as u64)?;
+    wire::write_u64(w, reader.bank_slot())?;
+    wire::write_u64(w, reader.len())?;
     tracing::debug!(?peer, "GetInfo served");
     Ok(())
 }
@@ -135,7 +133,7 @@ fn serve_get_info<W: Write>(
 fn serve_get_accounts<R: Read, W: Write>(
     r: &mut R,
     w: &mut W,
-    table: &SnapshotTable,
+    reader: &SnapshotReader,
     peer: Option<SocketAddr>,
 ) -> io::Result<()> {
     let count = wire::read_u32(r)?;
@@ -147,17 +145,17 @@ fn serve_get_accounts<R: Read, W: Write>(
     let mut hits: u64 = 0;
     for _ in 0..count {
         let pubkey = wire::read_pubkey(r)?;
-        match table.get(&pubkey) {
-            Some(account) => {
+        match reader.get(&pubkey) {
+            Some(view) => {
                 hits += 1;
                 wire::write_u8(w, 1)?;
                 wire::write_account_body(
                     w,
-                    account.lamports(),
-                    account.owner(),
-                    account.executable(),
-                    account.rent_epoch(),
-                    Some(account.data()),
+                    view.lamports,
+                    &view.owner,
+                    view.executable,
+                    WIRE_RENT_EPOCH,
+                    Some(view.data),
                 )?;
             }
             None => {
@@ -172,7 +170,7 @@ fn serve_get_accounts<R: Read, W: Write>(
 fn serve_scan_by_owner<R: Read, W: Write>(
     r: &mut R,
     w: &mut W,
-    table: &SnapshotTable,
+    reader: &SnapshotReader,
     peer: Option<SocketAddr>,
 ) -> io::Result<()> {
     let owner = wire::read_pubkey(r)?;
@@ -185,23 +183,21 @@ fn serve_scan_by_owner<R: Read, W: Write>(
         }
     };
 
-    // The scan callback writes records straight onto the wire. Errors on
-    // the socket abort the scan via `keep_going = false`.
     let mut io_err: Option<io::Error> = None;
-    let emitted = table.scan_by_owner(&owner, |acct| {
+    let emitted = reader.scan_by_owner(&owner, |view| {
         if io_err.is_some() {
             return false;
         }
         if let Err(e) = (|| -> io::Result<()> {
             wire::write_u8(w, 1)?;
-            wire::write_pubkey(w, acct.pubkey)?;
+            wire::write_pubkey(w, &view.pubkey)?;
             wire::write_account_body(
                 w,
-                acct.lamports,
-                acct.owner,
-                acct.executable,
-                acct.rent_epoch,
-                if include_data { acct.data } else { None },
+                view.lamports,
+                &view.owner,
+                view.executable,
+                WIRE_RENT_EPOCH,
+                if include_data { Some(view.data) } else { None },
             )?;
             Ok(())
         })() {
@@ -215,7 +211,6 @@ fn serve_scan_by_owner<R: Read, W: Write>(
         return Err(e);
     }
 
-    // End-of-stream marker.
     wire::write_u8(w, 0)?;
     tracing::info!(
         ?peer,
