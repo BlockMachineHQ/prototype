@@ -470,7 +470,48 @@ What we got: zero `solana-accounts-db` dependency at runtime, no `accounts/<slot
 
 ---
 
-## 11. File:line reference
+## 11. Empirical timings (1.14B-account mainnet, 12-core Debian)
+
+Captured on `wip @ 1371022` ("revert phase D to mmap-rw sort"). Host: 12 vCPU / 31.3 GiB RAM / single `vda4` volume (1 TB). Snapshot already present locally — gossip + download skipped, extract started from `bm_snapshot::unpack`.
+
+| Phase | Wall | Dominant bottleneck | CPU usage | Disk | Notes |
+|---|---|---|---|---|---|
+| A scatter | 584 s | disk write (~670 MB/s sustained on vda4) | 1 core (~83%) | 808 MB/s logged scatter throughput; vda peak 1.92 GB/s; iowait → 39% | Process RSS 1.7 → 4.2 GiB as the 512 `BufWriter`s fill |
+| B sort+dedup | 119 s | rayon-bound 8-core sort | 8 cores (85–97%) | vda 884 MB/s during write-back | Process RSS 4.2 → 7.0 GiB (per-shard `mmap_mut row.tmp` sorts); dedup dropped 3.9M of 1.144B rows (~0.34%) |
+| C owner-index scatter | 95 s | disk write (smaller payload than A) | mixed; workers in `D` | vda 952 MB/s; vda4 occupancy 543 → 608 GiB (~65 GiB of `*.owner.tmp`) | |
+| D owner-shard sort | 377 s | **single-thread sort on a skewed mega-shard** | 1 core at 99%, 7 idle | 467 MB/s write-back; iowait → 0% once mmap resident | Process VIRT 46.9 GiB, RSS 27.3 GiB (page-cache-backed `mmap_mut`); the largest shard's sort time *is* phase D's wall time |
+
+End-to-end extract: **1176 s (~19.6 min)** → ~969k accounts/s amortized. `merge::finalize` (B + C + D) reported `elapsed_s=592` (matches 119 + 95 + 377). Peak vda4 occupancy during build: 608 GiB (baseline 126 GiB + ~482 GiB transient + final shard files).
+
+### 11.1 Where the time goes
+
+```mermaid
+pie
+    title Wall-clock share (1176 s total)
+    "Phase A scatter" : 584
+    "Phase B sort+dedup" : 119
+    "Phase C owner scatter" : 95
+    "Phase D owner sort" : 377
+```
+
+Phases A and D together account for ~82% of wall time. Both are single-resource bottlenecks: A is bandwidth-bound on one volume, D is compute-bound on one core. Neither benefits from adding cores or RAM under the current design.
+
+### 11.2 Headroom
+
+- **Phase A:** 11 idle cores throughout. Only lever is disk bandwidth — NVMe stripe, or splitting the 256 scatter targets across two volumes. Adding CPU does nothing.
+- **Phase D:** 7 idle cores throughout the long tail. Two candidate fixes:
+  - `par_sort` on the `mmap_mut` slice of the big shard (smallest diff; would roughly halve D wall time on its own).
+  - Pre-split oversized owner shards during Phase C so D's existing parallelism actually engages (larger surgery; subsumes the `par_sort` case and absorbs any future skew).
+
+Phase B already saturates the rayon pool. Phase C is bounded by the same disk as A but moves ~10× less data, so it doesn't matter much.
+
+### 11.3 Mmap balloon in Phase D
+
+The skewed big shard's `mmap_mut` page-cache footprint grew to 27.3 GiB during sort — well past the per-shard estimate in §8 (`~175 MiB/shard × 8 ≈ 1.4 GiB total`). That estimate assumed roughly uniform shard sizes; under realistic owner skew (system program, SPL token) the largest shard alone runs ~20× the per-shard budget. On this 31.3 GiB host it fit comfortably in page cache; a 16 GiB host would page-thrash through phase D.
+
+---
+
+## 12. File:line reference
 
 | concern | location |
 |---|---|
