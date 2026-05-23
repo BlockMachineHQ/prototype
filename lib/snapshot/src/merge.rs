@@ -29,6 +29,7 @@
 //! used, validated empirically to fit the 31 GiB RAM budget while
 //! pushing NVMe.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -40,6 +41,8 @@ use bm_store::{AccountEmit, OwnerEmit, SstHandles};
 use memmap2::MmapOptions;
 use rayon::ThreadPoolBuilder;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rayon::slice::ParallelSliceMut;
+use solana_pubkey::Pubkey;
 
 use crate::av::{self, OwnerIndexEntry, Row, SHARD_COUNT};
 
@@ -52,9 +55,23 @@ const SORT_PARALLELISM: usize = 8;
 /// consumed and unlinked; Phase D's owner.tmp files are also unlinked.
 /// On success the only files left in `base` are the SSTs under
 /// `sst_dir` (typically `base/sst/`).
-pub(super) fn finalize(base: &Path, sst_dir: &Path) -> anyhow::Result<SstHandles> {
+///
+/// `owner_filter` scopes what gets scattered to the owner.tmp shards in
+/// Phase B: only accounts whose owner is in the set produce an
+/// `OwnerIndexEntry`. Empty filter = scatter every owner (full index).
+/// Targeted filter shrinks the owner_index CF from ~50 GiB to ~MB on
+/// mainnet when the consumer only needs a few owners.
+pub(super) fn finalize(
+    base: &Path,
+    sst_dir: &Path,
+    owner_filter: &[Pubkey],
+) -> anyhow::Result<SstHandles> {
     std::fs::create_dir_all(sst_dir)
         .with_context(|| format!("create sst dir {}", sst_dir.display()))?;
+
+    // Empty set means "no filter" (index everything). Building the set
+    // once here keeps the per-row check cheap inside the hot dedup loop.
+    let owner_set: HashSet<[u8; 32]> = owner_filter.iter().map(|pk| *pk.as_array()).collect();
 
     let pool = ThreadPoolBuilder::new()
         .num_threads(SORT_PARALLELISM)
@@ -89,7 +106,7 @@ pub(super) fn finalize(base: &Path, sst_dir: &Path) -> anyhow::Result<SstHandles
     let per_shard: Vec<(std::path::PathBuf, u64)> = pool.install(|| {
         (0..SHARD_COUNT)
             .into_par_iter()
-            .map(|shard| build_account_shard(base, sst_dir, shard, &owner_writers))
+            .map(|shard| build_account_shard(base, sst_dir, shard, &owner_writers, &owner_set))
             .collect::<anyhow::Result<Vec<_>>>()
     })?;
 
@@ -146,6 +163,7 @@ fn build_account_shard(
     sst_dir: &Path,
     shard: usize,
     owner_writers: &[Mutex<BufWriter<File>>],
+    owner_set: &HashSet<[u8; 32]>,
 ) -> anyhow::Result<(std::path::PathBuf, u64)> {
     let row_path = av::row_tmp_path(base, shard);
     let data_path = av::data_path(base, shard);
@@ -217,19 +235,25 @@ fn build_account_shard(
         }
         last_pk = Some(row.pubkey);
 
-        let owner_shard = row.meta.owner[0] as usize;
-        owner_batches[owner_shard].push(OwnerIndexEntry {
-            owner: row.meta.owner,
-            account: row.pubkey,
-        });
-        if owner_batches[owner_shard].len() >= BATCH_CAP {
-            if let Err(e) = flush_owner_batch(
-                owner_shard,
-                &mut owner_batches[owner_shard],
-                owner_writers,
-            ) {
-                scatter_err = Some(e);
-                return None;
+        // Empty owner_set means "index everything"; non-empty means
+        // skip accounts whose owner isn't in the consumer's interest
+        // set. On mainnet bin/bm passes [stake, vote] which drops
+        // ~99.9% of the index.
+        if owner_set.is_empty() || owner_set.contains(&row.meta.owner) {
+            let owner_shard = row.meta.owner[0] as usize;
+            owner_batches[owner_shard].push(OwnerIndexEntry {
+                owner: row.meta.owner,
+                account: row.pubkey,
+            });
+            if owner_batches[owner_shard].len() >= BATCH_CAP {
+                if let Err(e) = flush_owner_batch(
+                    owner_shard,
+                    &mut owner_batches[owner_shard],
+                    owner_writers,
+                ) {
+                    scatter_err = Some(e);
+                    return None;
+                }
             }
         }
 
@@ -325,8 +349,10 @@ fn build_owner_shard(
     let entries: &mut [OwnerIndexEntry] = bytemuck::cast_slice_mut(&mut mmap[..]);
     // Sort by full 64-byte key (= owner ASC, then account ASC by struct
     // layout). Equivalent to lex compare of the OwnerEmit's
-    // owner‖pubkey rocksdb key.
-    entries.sort_unstable_by(|a, b| {
+    // owner‖pubkey rocksdb key. par_sort_unstable parallelises across
+    // the rayon pool — strict speedup vs. sequential sort, harmless
+    // when the shard is already small (post owner_filter).
+    entries.par_sort_unstable_by(|a, b| {
         a.owner
             .cmp(&b.owner)
             .then_with(|| a.account.cmp(&b.account))

@@ -1165,7 +1165,6 @@ name = "bm-store"
 version = "0.1.0"
 dependencies = [
  "rocksdb",
- "solana-account",
  "solana-clock",
  "solana-pubkey 4.1.0",
  "tempfile",

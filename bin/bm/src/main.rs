@@ -9,7 +9,7 @@ use std::time::Duration;
 use bm_gossip::GossipTable;
 use bm_snapshot::AccountsStore;
 use clap::Parser;
-use solana_account::{AccountSharedData, WritableAccount};
+use solana_account::{Account, AccountSharedData};
 use solana_clock::Clock;
 use solana_epoch_schedule::EpochSchedule;
 use solana_pubkey::{Pubkey, pubkey};
@@ -46,6 +46,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let extract_dir = ledger_dir.join("extracted");
 
+    // Only the leader-schedule bootstrap needs scan_by_owner today, and
+    // it asks for stake + vote. Indexing every owner would cost ~50 GiB
+    // of owner_index on mainnet for zero benefit. See
+    // `bm_snapshot::unpack` for the empty-filter (full-index) escape
+    // hatch.
+    let owner_filter: [Pubkey; 2] = [stake::id(), vote::id()];
+
     // ---- Phase 1: snapshot acquisition (reuse / unpack / fetch+unpack).
     //
     // Probe: if an existing rocksdb store at extract_dir/db/ already has
@@ -67,7 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             archive = %archive_path.display(),
             "snapshot archive present; skipping gossip + download",
         );
-        bm_snapshot::unpack(&archive_path, &extract_dir)?
+        bm_snapshot::unpack(&archive_path, &extract_dir, &owner_filter)?
     } else {
         drop(probe);
         tracing::info!(?entrypoints, "joining gossip for snapshot discovery");
@@ -91,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         )?;
         tracing::info!(slot, hash = %hash, "snapshot ready");
 
-        bm_snapshot::unpack(&archive_path, &extract_dir)?
+        bm_snapshot::unpack(&archive_path, &extract_dir, &owner_filter)?
     };
 
     let bank_slot = store.bank_slot();
@@ -228,17 +235,25 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 /// Drain an owner scan into a `Vec<(Pubkey, AccountSharedData)>` —
 /// materialised because [`leaders::build`] (and
 /// `solana_vote::VoteAccount::try_from`) consume `AccountSharedData`.
-/// `rent_epoch` is 0; bm-store's [`AccountRecord`] header has no slot for
-/// it and the wire format carried 0 too, so behavior is unchanged.
+/// Building via `Account { .. }.into()` moves `view.data` (the `From`
+/// impl wraps it in `Arc::new`); the alternative path
+/// `AccountSharedData::new + set_data_from_slice` clones, costing
+/// ~1.5M extra allocations on bootstrap. `rent_epoch` is 0; bm-store's
+/// AccountRecord header has no slot for it.
 fn scan_to_account_shared(
     store: &AccountsStore,
     owner: &Pubkey,
 ) -> Result<Vec<(Pubkey, AccountSharedData)>, Box<dyn std::error::Error + Send + Sync>> {
     let mut accounts: Vec<(Pubkey, AccountSharedData)> = Vec::new();
     store.scan_by_owner(owner, |view| {
-        let mut shared = AccountSharedData::new(view.lamports, view.data.len(), &view.owner);
-        shared.set_data_from_slice(&view.data);
-        shared.set_executable(view.executable);
+        let shared: AccountSharedData = Account {
+            lamports: view.lamports,
+            data: view.data,
+            owner: view.owner,
+            executable: view.executable,
+            rent_epoch: 0,
+        }
+        .into();
         accounts.push((view.pubkey, shared));
         true
     })?;

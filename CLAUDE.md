@@ -56,7 +56,10 @@ lib/
 
   snapshot/              Snapshot acquisition stack — discover, fetch, unpack
                          into a bm-store rocksdb. No serving — bm is the only
-                         consumer.
+                         consumer. `unpack(archive, extract_dir, owner_filter)`
+                         scopes the owner_index CF: bin/bm passes
+                         [stake, vote] which keeps the index at ~MB scale
+                         vs ~50 GiB for full indexing.
     src/discover.rs        Walks gossip-discovered RPC peers, parallel HEAD probes
                            for /snapshot.tar.bz2, parses the redirect filename for
                            (slot, hash). DISCOVERY_PARALLELISM=16 fixed pool.
@@ -79,29 +82,32 @@ lib/
                            (pubkey, slot DESC, av_id DESC, av_offset DESC), emit
                            a per-shard SST via bm_store::build_account_shard_sst,
                            scatter (owner, pubkey) entries into per-shard
-                           owner.tmp files. Phase D: mmap_mut each owner.tmp,
-                           sort by 64-byte key, emit owner-shard SST. SPL Token
-                           owns ~70% of all accounts so the matching owner-shard
-                           is 30-50 GiB; mmap-rw is preserved for that path.
-                           8-way rayon parallelism.
+                           owner.tmp files — filtered by the caller's
+                           owner_filter (bin/bm: stake + vote only, drops
+                           99.9% of writes). Phase D: mmap_mut each owner.tmp,
+                           par_sort by 64-byte key, emit owner-shard SST.
+                           mmap-rw is kept for resilience if the filter ever
+                           widens. 8-way rayon parallelism.
     src/lib.rs             discover / find_archive / fetch / unpack /
                            open_store entry points. unpack returns AccountsStore.
 
-  store/                 Persistent rocksdb-backed account KV. Three CFs:
+  store/                 Persistent rocksdb-backed account KV.
+                         Write-once-read-many: built by bulk_load (called once
+                         from bm_snapshot::unpack), read-only after. Three CFs:
                          accounts (pubkey → 48-byte header + data), owner_index
                          (owner ‖ pubkey → ε, prefix-scanned), meta (literal keys
                          "bank_slot" / "len" / "version").
     src/store.rs           AccountsStore facade. open creates dir + opens DB with
                            CF descriptors + stamps schema version on first run.
-                           get / scan_by_owner (internal db.snapshot() for MVCC
-                           consistency under concurrent writes; owner-orphan filter
-                           when an account changed owner since the entry was
-                           written). commit_slot (WAL on, sync off — replay
-                           rebuilds on crash). bulk_load (SST ingest + meta.len
-                           authoritative). apply_incremental (SST ingest with
-                           allow_global_seqno=true so newer entries shadow older
-                           for the same pubkey; meta.len NOT updated — incremental
-                           size is a delta).
+                           get / scan_by_owner (plain prefix iterator over
+                           owner_index — what's indexed is the bulk_load
+                           caller's decision; bin/bm scopes to stake + vote).
+                           bulk_load (ingest accounts + owner SSTs at the LSM
+                           bottom, then write meta.bank_slot + authoritative
+                           meta.len). No commit_slot / apply_incremental today
+                           — they were preemptive surface for replay and
+                           incrementals that don't exist yet; will be re-added
+                           shaped for the actual consumer when they land.
     src/sst.rs             SstHandles, AccountEmit, OwnerEmit, AccountSource trait.
                            build_account_shard_sst / build_owner_shard_sst consume
                            sorted iterators and emit one SST per shard.
@@ -173,7 +179,7 @@ lib/
 2. Otherwise, if `bm_snapshot::find_archive(<archives_dir>)` returns a matching `snapshot-*.tar.zst`, unpack it (gossip + download still skipped).
 3. Otherwise: `GossipTable::connect`, `wait_for_peers` (target peers or timeout), `bm_snapshot::discover` parallel-probes RPC peers for the consensus `(slot, hash)`, then `gossip_table.shutdown()` BEFORE the long download — the gossip subsystem leaks ~140 MB/min of process RSS on mainnet. CRDS itself is bounded (`CRDS_UNIQUE_PUBKEY_CAPACITY = 8192`, `MAX_CRDS_OBJECT_SIZE = 928` → ~7.6 MB ceiling), so the growth is somewhere in the inbound packet channel / sigverify / push-broadcast path; cause not pinpointed but the leak is real. Then `bm_snapshot::fetch` (throughput probe + single-source HTTP download with watchdog) and `bm_snapshot::unpack` (Phase A scatter → Phase B/D sort+SST → `AccountsStore::bulk_load`).
 4. Re-connect gossip for the TVU phase. The snap-phase table was consumed by `shutdown()` to bound the CRDS RSS over the download; reconnecting costs ~5-10 s of peer discovery but keeps gossip alive only while we actually need it.
-5. `store.get(&CLOCK_ID)` + `store.get(&EPOCH_SCHEDULE_ID)` → `bincode::deserialize` the sysvars. `store.scan_by_owner(&stake::id())` and `store.scan_by_owner(&vote::id())` → materialise into `Vec<(Pubkey, AccountSharedData)>` (one allocation per scanned account — bootstrap path, one-shot).
+5. `store.get(&CLOCK_ID)` + `store.get(&EPOCH_SCHEDULE_ID)` → `bincode::deserialize` the sysvars. `store.scan_by_owner(&stake::id())` and `store.scan_by_owner(&vote::id())` → materialise into `Vec<(Pubkey, AccountSharedData)>` via `Account { ..view }.into()` (moves the `Vec<u8>`, no second alloc). Both scans hit the skinny owner_index (bin/bm built it with filter `[stake, vote]`).
 6. `leaders::build` → vote-keyed `LeaderSchedule` (warmup/cooldown approximated). `leaders::slot_pubkeys_for_range` for `[bank_slot, end-of-epoch)` → `SlotPubkeys` map. Empty map → fail fast.
 7. `bm_shred::spawn` — bind/advertise TVU sockets, start receiver/prefilter/sigverify/decode.
 8. `slot_pubkeys.replace(...)` immediately so sigverify never sees an empty map; `filter.set_root(bank_slot)` + `filter.set_max_slot(bank_slot + 1024)` to drop ancient repair-loop shreds.
@@ -182,6 +188,7 @@ lib/
 
 ## What's intentionally NOT here
 
+- No `commit_slot` / `apply_incremental` writes on `bm-store` today. The store is built once by snapshot ingest and read-only after; when a replay layer or incremental front-end lands, the relevant write API gets re-added shaped for that caller (rather than maintaining preemptive surface).
 - No SVM execution wired into a binary. The previous `bm-replay` crate (paused, broken-on-arrival post workspace split) was deleted in the rocksdb cleanup; resurrecting it against `bm_store::AccountsStore` is a future milestone.
 - No gRPC server. Yellowstone proto types still build via `lib/wire`, but no binary serves them.
 - No TCP `SnapshotServer` / snapshot wire protocol. The previous two-process topology (`bm-snap` serving over TCP to `bm-desh`) is replaced by direct in-process `AccountsStore` calls; the wire snapshot code was deleted.

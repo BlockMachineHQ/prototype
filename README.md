@@ -14,7 +14,8 @@ lib/
   gossip/               wrapper around solana_gossip::ClusterInfo + GossipService
   snapshot/             discover, fetch, unpack-into-rocksdb
   store/                rocksdb-backed AccountsStore (accounts CF + owner_index CF
-                        + meta CF; SST-builder bulk_load + apply_incremental)
+                        + meta CF; write-once-read-many, bulk_load only —
+                        replay-write APIs come back when a caller arrives)
   wire/                 prost-built Yellowstone proto types (staged for future
                         gRPC binary; no runtime client/server today)
   shred/                TVU sockets, prefilter, sigverify, FEC decode →

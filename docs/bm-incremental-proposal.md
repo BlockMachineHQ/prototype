@@ -1,6 +1,6 @@
 # BlockMachine — incremental snapshot ingestion
 
-**Subject:** close the bootstrap-staleness gap that prevents `bm`'s TVU phase from keeping any live shreds today. Pull and apply agave incremental snapshots into the `bm_store::AccountsStore` (the `apply_incremental` API has landed; the discovery/fetch front-end has not), optionally on a continuous cadence after the snapshot is loaded.
+**Subject:** close the bootstrap-staleness gap that prevents `bm`'s TVU phase from keeping any live shreds today. Pull and apply agave incremental snapshots into the `bm_store::AccountsStore`, optionally on a continuous cadence after the snapshot is loaded. (The `apply_incremental` API previously landed but was removed in the post-rocksdb simplification — no caller — and will be re-added shaped for the discovery/fetch front-end when that work begins.)
 
 **Status:** proposal, no code yet. Awaiting design approval.
 

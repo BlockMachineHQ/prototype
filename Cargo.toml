@@ -24,16 +24,9 @@ dotenvy = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# tokio is scoped: `sync` for the broadcast UpdateBus + `rt-multi-thread`/
-# `time`/`macros` for the MS6 grpc runtime. `Sender::send` is non-async and
-# works without a runtime, so producers (the replay driver) can publish from
-# plain threads. The grpc/ subsystem builds and owns its multi-thread runtime
-# inside `grpc::serve` on a dedicated OS thread — main stays plain `fn main()`
-# and the rest of the binary stays threaded, which dodges the
-# solana-net-utils sync-helpers-panic-in-tokio trap.
-tokio = { version = "1", features = ["sync", "rt-multi-thread", "time", "macros"] }
-# Base58-decoding pubkey strings in SubscribeRequest filters. Already in tree
-# transitively via solana-pubkey; pinning to that version avoids duplicates.
+# Base58-decoding pubkey strings (snapshot discovery hash filenames).
+# Already in tree transitively via solana-pubkey; pinning to that version
+# avoids duplicates.
 bs58 = "=0.5.1"
 # Sync ctrl-c — main blocks on a recv_timeout off this handler instead of
 # pulling tokio::signal in just for shutdown.

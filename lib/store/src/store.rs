@@ -2,17 +2,19 @@
 //! (pubkey → AccountRecord), `owner_index` (owner‖pubkey → ε for prefix
 //! scans), `meta` (small literal keys like `bank_slot`, `len`, `version`).
 //!
-//! P0 surface: open + bank_slot + len + is_empty. Writes (commit_slot)
-//! and the SST ingest path land in P1/P2.
+//! Write-once-read-many: the store is built by `bulk_load` (called once by
+//! `bm_snapshot::unpack`) and is read-only after. `commit_slot` and
+//! `apply_incremental` are not implemented today — they were preemptive
+//! surface for a replay layer that doesn't exist yet, and when it lands
+//! the write API gets re-added shaped for that consumer.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use rocksdb::{
     BlockBasedOptions, ColumnFamilyDescriptor, DB, DBCompressionType, Direction,
-    IngestExternalFileOptions, IteratorMode, Options, SliceTransform, WriteBatch, WriteOptions,
+    IngestExternalFileOptions, IteratorMode, Options, SliceTransform, WriteBatch,
 };
-use solana_account::{AccountSharedData, ReadableAccount};
 use solana_clock::Slot;
 use solana_pubkey::Pubkey;
 
@@ -139,19 +141,20 @@ impl AccountsStore {
         }))
     }
 
-    /// Owner scan via callback. Yields every account whose stored
-    /// `owner` equals the requested owner, in `(owner, pubkey)` order.
+    /// Owner scan via callback. Yields every account whose
+    /// `(owner ‖ pubkey)` key sits in the owner_index CF, in
+    /// `(owner, pubkey)` order. The callback returns `false` to stop
+    /// early. Returns the count emitted.
     ///
-    /// MVCC: pins a rocksdb snapshot for the duration of the scan, so
-    /// concurrent `commit_slot` / `apply_incremental` calls don't
-    /// perturb the iteration. The callback returns `false` to stop
-    /// early. Returns the count actually emitted.
+    /// What gets indexed is the bulk_load caller's decision —
+    /// `bm_snapshot::unpack` accepts an `owner_filter` that scopes the
+    /// owner_index to only the owners a binary actually consumes (full
+    /// index by default; scoped to `{stake, vote}` by bin/bm). Calling
+    /// scan_by_owner with an owner not in that set returns 0.
     ///
-    /// Owner-orphan filter: a stale `(old_owner, pubkey)` entry in the
-    /// owner_index CF can outlive an account that changed owners (see
-    /// `commit_slot` docs). This scanner re-reads each candidate from
-    /// the accounts CF and drops entries where the actual `owner` no
-    /// longer matches the requested one.
+    /// No MVCC snapshot, no owner-orphan re-read: the store is
+    /// write-once-read-many today, so concurrent writers and
+    /// owner-change orphans don't exist.
     pub fn scan_by_owner<F>(&self, owner: &Pubkey, mut f: F) -> Result<u64>
     where
         F: FnMut(AccountView) -> bool,
@@ -165,9 +168,10 @@ impl AccountsStore {
             .cf_handle(CF_ACCOUNTS)
             .ok_or(StoreError::MissingCf(CF_ACCOUNTS))?;
 
-        let snap = self.db.snapshot();
         let prefix = owner.as_array();
-        let iter = snap.iterator_cf(&owner_cf, IteratorMode::From(prefix, Direction::Forward));
+        let iter = self
+            .db
+            .iterator_cf(&owner_cf, IteratorMode::From(prefix, Direction::Forward));
 
         let mut emitted: u64 = 0;
         for item in iter {
@@ -181,18 +185,16 @@ impl AccountsStore {
             }
             let account_bytes: [u8; 32] = key[32..64].try_into().expect("len-checked");
 
-            let Some(record) = snap.get_cf(&accounts_cf, account_bytes)? else {
-                // Owner_index points at a vanished account. Stale; skip.
-                continue;
-            };
-            let view = encode::read_record(&record).map_err(|reason| StoreError::Malformed {
+            let bytes = self.db.get_cf(&accounts_cf, account_bytes)?.ok_or_else(|| {
+                StoreError::Malformed {
+                    cf: CF_ACCOUNTS,
+                    reason: "owner_index references missing account".into(),
+                }
+            })?;
+            let view = encode::read_record(&bytes).map_err(|reason| StoreError::Malformed {
                 cf: CF_ACCOUNTS,
                 reason: reason.into(),
             })?;
-            if view.owner != *prefix {
-                // Owner changed since the index entry was written. Skip.
-                continue;
-            }
             let pubkey = Pubkey::new_from_array(account_bytes);
             let av = AccountView {
                 pubkey,
@@ -209,124 +211,15 @@ impl AccountsStore {
         Ok(emitted)
     }
 
-    /// Atomic per-slot commit. Writes go through the WAL but skip
-    /// per-batch fsync (`set_sync(false)`) — durability is anchored at
-    /// the slot pointer; replay can rebuild from shreds if a sub-slot
-    /// commit is lost on crash.
-    ///
-    /// Each entry writes:
-    /// - `accounts[pubkey]` = encoded record (overwrites any prior).
-    /// - `owner_index[owner ‖ pubkey]` = empty (idempotent re-put).
-    ///
-    /// The old owner-index entry survives if an account's owner changes
-    /// — `scan_by_owner` consumers must filter on the actual account's
-    /// owner (same shape as agave's secondary-index lag). Compaction is
-    /// a v0.2 concern.
-    ///
-    /// `len` is NOT updated here. Tracking it correctly would require a
-    /// read-before-write on the hot path; we keep `len` authoritative
-    /// only for bulk_load / apply_incremental output. After replay,
-    /// `len` reflects the last bulk-load count, which is fine for the
-    /// informational wire field.
-    pub fn commit_slot(&self, slot: Slot, writes: &[(Pubkey, AccountSharedData)]) -> Result<()> {
-        let accounts_cf = self
-            .db
-            .cf_handle(CF_ACCOUNTS)
-            .ok_or(StoreError::MissingCf(CF_ACCOUNTS))?;
-        let owner_cf = self
-            .db
-            .cf_handle(CF_OWNER)
-            .ok_or(StoreError::MissingCf(CF_OWNER))?;
-        let meta_cf = self
-            .db
-            .cf_handle(CF_META)
-            .ok_or(StoreError::MissingCf(CF_META))?;
-
-        let mut batch = WriteBatch::default();
-        let mut buf: Vec<u8> = Vec::with_capacity(256);
-        let mut owner_key = [0u8; 64];
-
-        for (pubkey, account) in writes {
-            let owner_bytes = account.owner().as_array();
-            let pubkey_bytes = pubkey.as_array();
-            encode::write_record(
-                &mut buf,
-                account.lamports(),
-                owner_bytes,
-                account.executable(),
-                account.data(),
-            );
-            batch.put_cf(&accounts_cf, pubkey_bytes, &buf);
-
-            owner_key[..32].copy_from_slice(owner_bytes);
-            owner_key[32..].copy_from_slice(pubkey_bytes);
-            batch.put_cf(&owner_cf, owner_key, &[]);
-        }
-
-        batch.put_cf(&meta_cf, META_BANK_SLOT, slot.to_le_bytes());
-
-        let mut opts = WriteOptions::default();
-        opts.set_sync(false);
-        self.db.write_opt(batch, &opts)?;
-        Ok(())
-    }
-
     /// Bulk-load a freshly-built `SstHandles` into the store. Ingests
     /// the accounts SSTs into `accounts` CF and owner SSTs into
     /// `owner_index` CF, then writes meta `bank_slot` + authoritative
-    /// `len` (overwrites any prior count).
+    /// `len`.
     ///
     /// `move_files=true` — the source SSTs are unlinked after ingest.
     /// Scratch dir cleanup is the caller's concern (rocksdb leaves it
     /// in place, just with the consumed SSTs gone).
-    ///
-    /// `allow_global_seqno=true` (default) means re-running bulk_load
-    /// on an existing store does last-write-wins shadowing per the same
-    /// rules as `apply_incremental`. For a wipe-and-replace flow,
-    /// callers should drop the rocksdb dir before opening — bm-snap's
-    /// re-use check handles this above.
     pub fn bulk_load(&self, handles: SstHandles, bank_slot: Slot) -> Result<()> {
-        let total = handles.total_accounts;
-        self.ingest(handles)?;
-
-        let meta_cf = self
-            .db
-            .cf_handle(CF_META)
-            .ok_or(StoreError::MissingCf(CF_META))?;
-        let mut batch = WriteBatch::default();
-        batch.put_cf(&meta_cf, META_BANK_SLOT, bank_slot.to_le_bytes());
-        batch.put_cf(&meta_cf, META_LEN, total.to_le_bytes());
-        self.db.write(batch)?;
-        Ok(())
-    }
-
-    /// Apply an incremental snapshot's SSTs on top of existing data.
-    /// Identical to `bulk_load` except `len` is NOT overwritten — an
-    /// incremental can both modify existing accounts (no count change)
-    /// and add new ones (count grows); without a per-key existence
-    /// check we can't compute the new total without a full scan. v1
-    /// leaves `len` at its post-bulk_load value; the wire field is
-    /// informational anyway. Future: cheap incremental len delta via
-    /// a per-shard count in the incremental SST trailer (out of
-    /// scope).
-    ///
-    /// Per-pubkey MVCC: rocksdb assigns the ingested SSTs a higher
-    /// global seqno than existing data, so reads see the incremental's
-    /// values first. Same shadowing semantics as a series of `Put`s.
-    pub fn apply_incremental(&self, handles: SstHandles, inc_slot: Slot) -> Result<()> {
-        self.ingest(handles)?;
-
-        let meta_cf = self
-            .db
-            .cf_handle(CF_META)
-            .ok_or(StoreError::MissingCf(CF_META))?;
-        self.db
-            .put_cf(&meta_cf, META_BANK_SLOT, inc_slot.to_le_bytes())?;
-        Ok(())
-    }
-
-    /// Shared ingest body for bulk_load + apply_incremental.
-    fn ingest(&self, handles: SstHandles) -> Result<()> {
         let accounts_cf = self
             .db
             .cf_handle(CF_ACCOUNTS)
@@ -335,10 +228,15 @@ impl AccountsStore {
             .db
             .cf_handle(CF_OWNER)
             .ok_or(StoreError::MissingCf(CF_OWNER))?;
+        let meta_cf = self
+            .db
+            .cf_handle(CF_META)
+            .ok_or(StoreError::MissingCf(CF_META))?;
 
         let mut ingest_opts = IngestExternalFileOptions::default();
         ingest_opts.set_move_files(true);
 
+        let total = handles.total_accounts;
         if !handles.accounts.is_empty() {
             self.db
                 .ingest_external_file_cf_opts(&accounts_cf, &ingest_opts, handles.accounts)?;
@@ -347,6 +245,11 @@ impl AccountsStore {
             self.db
                 .ingest_external_file_cf_opts(&owner_cf, &ingest_opts, handles.owner)?;
         }
+
+        let mut batch = WriteBatch::default();
+        batch.put_cf(&meta_cf, META_BANK_SLOT, bank_slot.to_le_bytes());
+        batch.put_cf(&meta_cf, META_LEN, total.to_le_bytes());
+        self.db.write(batch)?;
         Ok(())
     }
 
@@ -436,7 +339,6 @@ fn num_cpus() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solana_account::WritableAccount;
     use tempfile::tempdir;
 
     #[test]
@@ -481,112 +383,12 @@ mod tests {
         }
     }
 
-    /// Deterministic-but-varied synthetic account. Spreads across 4
-    /// owners and several data lengths so the per-owner index gets
-    /// non-trivial coverage.
-    fn synth(i: u32) -> (Pubkey, AccountSharedData) {
-        let mut pk_bytes = [0u8; 32];
-        pk_bytes[..4].copy_from_slice(&i.to_le_bytes());
-        pk_bytes[31] = (i % 251) as u8;
-        let pubkey = Pubkey::new_from_array(pk_bytes);
-
-        let mut owner_bytes = [0u8; 32];
-        owner_bytes[0] = (i % 4) as u8;
-        let owner = Pubkey::new_from_array(owner_bytes);
-
-        let data_len = (i as usize % 5) * 17;
-        let data: Vec<u8> = (0..data_len).map(|j| ((i as usize + j) % 251) as u8).collect();
-
-        let mut account = AccountSharedData::new(i as u64 + 1, data.len(), &owner);
-        account.set_data_from_slice(&data);
-        account.set_executable(i % 7 == 0);
-        (pubkey, account)
-    }
-
-    #[test]
-    fn commit_then_get_roundtrips_10k() {
-        let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
-
-        let writes: Vec<(Pubkey, AccountSharedData)> = (0..10_000).map(synth).collect();
-        store.commit_slot(42, &writes).unwrap();
-
-        assert_eq!(store.bank_slot(), 42);
-
-        for (pk, expected) in &writes {
-            let got = store.get(pk).unwrap().expect("must be present");
-            assert_eq!(got.lamports, expected.lamports());
-            assert_eq!(&got.owner, expected.owner());
-            assert_eq!(got.executable, expected.executable());
-            assert_eq!(got.data, expected.data());
-        }
-    }
-
     #[test]
     fn get_missing_returns_none() {
         let dir = tempdir().unwrap();
         let store = AccountsStore::open(dir.path()).unwrap();
         let pk = Pubkey::new_unique();
         assert!(store.get(&pk).unwrap().is_none());
-    }
-
-    #[test]
-    fn scan_by_owner_returns_only_matching() {
-        let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
-
-        let owner_a = Pubkey::new_unique();
-        let owner_b = Pubkey::new_unique();
-        let mut writes: Vec<(Pubkey, AccountSharedData)> = Vec::new();
-        for i in 0..50 {
-            let owner = if i % 2 == 0 { owner_a } else { owner_b };
-            let mut acc = AccountSharedData::new(i as u64 + 1, 8, &owner);
-            acc.set_data_from_slice(&(i as u64).to_le_bytes());
-            writes.push((Pubkey::new_unique(), acc));
-        }
-        store.commit_slot(7, &writes).unwrap();
-
-        let mut got_a: Vec<u64> = Vec::new();
-        let count_a = store
-            .scan_by_owner(&owner_a, |v| {
-                got_a.push(v.lamports);
-                true
-            })
-            .unwrap();
-        assert_eq!(count_a, 25);
-        assert_eq!(got_a.len(), 25);
-        for l in &got_a {
-            // owner_a got even i, lamports = i + 1, so all odd
-            assert_eq!(l % 2, 1);
-        }
-
-        let count_b = store.scan_by_owner(&owner_b, |_| true).unwrap();
-        assert_eq!(count_b, 25);
-
-        let count_unknown = store.scan_by_owner(&Pubkey::new_unique(), |_| true).unwrap();
-        assert_eq!(count_unknown, 0);
-    }
-
-    #[test]
-    fn scan_by_owner_drops_stale_after_owner_change() {
-        let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
-
-        let pk = Pubkey::new_unique();
-        let old_owner = Pubkey::new_unique();
-        let new_owner = Pubkey::new_unique();
-
-        let a1 = AccountSharedData::new(1, 0, &old_owner);
-        store.commit_slot(1, &[(pk, a1)]).unwrap();
-        let a2 = AccountSharedData::new(2, 0, &new_owner);
-        store.commit_slot(2, &[(pk, a2)]).unwrap();
-
-        // old_owner's stale index entry must NOT yield this account.
-        let stale = store.scan_by_owner(&old_owner, |_| true).unwrap();
-        assert_eq!(stale, 0);
-        // new_owner does yield it.
-        let fresh = store.scan_by_owner(&new_owner, |_| true).unwrap();
-        assert_eq!(fresh, 1);
     }
 
     #[test]
@@ -701,189 +503,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn apply_incremental_shadows_full_for_overlapping_pubkeys() {
-        use crate::sst::{AccountEmit, SstHandles};
-        use std::collections::BTreeMap;
-
-        let scratch = tempdir().unwrap();
-        let db_dir = tempdir().unwrap();
-        let owner = [0x55u8; 32];
-
-        // Full snapshot: 100 accts, lamports=i*10.
-        let mut full: Vec<([u8; 32], u64)> = (0..100u32)
-            .map(|i| {
-                let mut pk = [0u8; 32];
-                pk[..4].copy_from_slice(&i.to_be_bytes());
-                (pk, (i as u64) * 10)
-            })
-            .collect();
-        full.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let emits = full.iter().map(|(pk, lamports)| AccountEmit {
-            pubkey: *pk,
-            lamports: *lamports,
-            owner,
-            executable: false,
-            data: &[],
-        });
-        let (full_sst, full_n) =
-            crate::sst::build_account_shard_sst(scratch.path(), 0, emits).unwrap();
-        assert_eq!(full_n, 100);
-
-        let store = AccountsStore::open(db_dir.path()).unwrap();
-        store
-            .bulk_load(
-                SstHandles {
-                    accounts: vec![full_sst],
-                    owner: vec![],
-                    total_accounts: full_n,
-                },
-                10,
-            )
-            .unwrap();
-        assert_eq!(store.bank_slot(), 10);
-        assert_eq!(store.len(), 100);
-
-        // Incremental: half the pubkeys (every other), new lamports = i*1000.
-        let mut inc: Vec<([u8; 32], u64)> = full
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| i % 2 == 0)
-            .map(|(i, (pk, _))| (*pk, (i as u64) * 1000))
-            .collect();
-        inc.sort_by(|a, b| a.0.cmp(&b.0));
-
-        // Use a fresh scratch dir so SST filename doesn't collide.
-        let scratch2 = tempdir().unwrap();
-        let inc_emits = inc.iter().map(|(pk, lamports)| AccountEmit {
-            pubkey: *pk,
-            lamports: *lamports,
-            owner,
-            executable: false,
-            data: &[],
-        });
-        let (inc_sst, inc_n) =
-            crate::sst::build_account_shard_sst(scratch2.path(), 0, inc_emits).unwrap();
-        assert_eq!(inc_n, 50);
-
-        store
-            .apply_incremental(
-                SstHandles {
-                    accounts: vec![inc_sst],
-                    owner: vec![],
-                    total_accounts: inc_n,
-                },
-                20,
-            )
-            .unwrap();
-        assert_eq!(store.bank_slot(), 20);
-        // len is NOT updated by apply_incremental — should still be 100.
-        assert_eq!(store.len(), 100);
-
-        // Verify per-pubkey shadowing.
-        let inc_lookup: BTreeMap<[u8; 32], u64> = inc.into_iter().collect();
-        for (i, (pk, full_lamports)) in full.iter().enumerate() {
-            let view = store.get(&Pubkey::new_from_array(*pk)).unwrap().unwrap();
-            if let Some(&inc_lamports) = inc_lookup.get(pk) {
-                assert_eq!(
-                    view.lamports, inc_lamports,
-                    "incremental should shadow at i={i}"
-                );
-            } else {
-                assert_eq!(
-                    view.lamports, *full_lamports,
-                    "full value should survive at i={i}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn scan_by_owner_is_mvcc_consistent_during_concurrent_commits() {
-        use std::sync::{Arc, Barrier};
-        use std::thread;
-        use std::time::Duration;
-
-        let dir = tempdir().unwrap();
-        let store = Arc::new(AccountsStore::open(dir.path()).unwrap());
-        let owner = Pubkey::new_unique();
-
-        // Seed with 100 accounts owned by `owner`.
-        let mut seed: Vec<(Pubkey, AccountSharedData)> = Vec::new();
-        for i in 0..100u32 {
-            let pk = Pubkey::new_unique();
-            let mut a = AccountSharedData::new(i as u64 + 1, 4, &owner);
-            a.set_data_from_slice(&i.to_le_bytes());
-            seed.push((pk, a));
-        }
-        store.commit_slot(1, &seed).unwrap();
-
-        let barrier = Arc::new(Barrier::new(2));
-
-        let store_a = store.clone();
-        let barrier_a = barrier.clone();
-        let scanner = thread::spawn(move || {
-            // Wait for the writer to be ready, then start scanning. The
-            // scan internally takes an rocksdb snapshot at this point.
-            barrier_a.wait();
-            let mut got = 0u64;
-            let count = store_a
-                .scan_by_owner(&owner, |_| {
-                    got += 1;
-                    // Slow the scan so the writer has time to commit
-                    // between entries.
-                    thread::sleep(Duration::from_millis(2));
-                    true
-                })
-                .unwrap();
-            (count, got)
-        });
-
-        barrier.wait();
-        // Give scanner a moment to actually start the scan (so its
-        // snapshot lands BEFORE our writes).
-        thread::sleep(Duration::from_millis(10));
-
-        // Add 50 more accounts with the same owner, mid-scan.
-        let extras: Vec<(Pubkey, AccountSharedData)> = (0..50u32)
-            .map(|i| {
-                let pk = Pubkey::new_unique();
-                let mut a = AccountSharedData::new((i + 1000) as u64, 4, &owner);
-                a.set_data_from_slice(&i.to_le_bytes());
-                (pk, a)
-            })
-            .collect();
-        store.commit_slot(2, &extras).unwrap();
-
-        let (count, got) = scanner.join().unwrap();
-        assert_eq!(count, 100, "scan must see exactly the seed set");
-        assert_eq!(got, 100);
-
-        // After scan completes, a fresh scan does see the extras.
-        let post = store.scan_by_owner(&owner, |_| true).unwrap();
-        assert_eq!(post, 150);
-    }
-
-    #[test]
-    fn second_commit_overwrites_first() {
-        let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
-
-        let pk = Pubkey::new_unique();
-        let owner = Pubkey::new_unique();
-
-        let mut a1 = AccountSharedData::new(100, 4, &owner);
-        a1.set_data_from_slice(b"old!");
-        store.commit_slot(1, &[(pk, a1)]).unwrap();
-
-        let mut a2 = AccountSharedData::new(200, 6, &owner);
-        a2.set_data_from_slice(b"newer!");
-        store.commit_slot(2, &[(pk, a2)]).unwrap();
-
-        let got = store.get(&pk).unwrap().unwrap();
-        assert_eq!(got.lamports, 200);
-        assert_eq!(got.data, b"newer!");
-        assert_eq!(store.bank_slot(), 2);
-    }
 }
