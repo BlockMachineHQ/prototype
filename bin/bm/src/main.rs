@@ -1,0 +1,246 @@
+mod cli;
+mod leaders;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use bm_gossip::GossipTable;
+use bm_snapshot::AccountsStore;
+use clap::Parser;
+use solana_account::{AccountSharedData, WritableAccount};
+use solana_clock::Clock;
+use solana_epoch_schedule::EpochSchedule;
+use solana_pubkey::{Pubkey, pubkey};
+use solana_sdk_ids::{stake, vote};
+
+/// `SysvarC1ock11111111111111111111111111111111`
+const CLOCK_ID: Pubkey = pubkey!("SysvarC1ock11111111111111111111111111111111");
+/// `SysvarEpochSchedu1e111111111111111111111111`
+const EPOCH_SCHEDULE_ID: Pubkey = pubkey!("SysvarEpochSchedu1e111111111111111111111111");
+
+// Plain sync entry. The substrate is thread-based — gossip, snapshot
+// fetch/unpack, shred receivers, prefilter, sigverify, decode — all OS
+// threads. No tokio anywhere in this binary; `solana-net-utils` sync
+// helpers panic when called from inside a runtime.
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let _ = dotenvy::dotenv();
+    tracing_subscriber::fmt::init();
+
+    let cli::CliArgs {
+        entrypoints,
+        gossip_host,
+        identity,
+        peer_discovery_timeout,
+        peer_discovery_target,
+        snapshot_archives_dir,
+        ledger_dir,
+        snapshot_connect_timeout,
+        snapshot_probe_timeout,
+        snapshot_min_peer_kbps,
+        tvu_port_range,
+        tvu_num_sockets,
+        tvu_recv_buffer_bytes,
+    } = cli::CliArgs::parse();
+
+    let extract_dir = ledger_dir.join("extracted");
+
+    // ---- Phase 1: snapshot acquisition (reuse / unpack / fetch+unpack).
+    //
+    // Probe: if an existing rocksdb store at extract_dir/db/ already has
+    // a non-zero bank_slot, reuse it. AccountsStore::open creates an
+    // empty store on first call, so we open + check + (maybe) drop before
+    // unpack reopens the same path — rocksdb takes a file lock for the
+    // lifetime of the open handle.
+    let probe = bm_snapshot::open_store(&extract_dir)?;
+    let store = if probe.bank_slot() != 0 {
+        tracing::info!(
+            bank_slot = probe.bank_slot(),
+            accounts = probe.len(),
+            "rocksdb store populated; skipping gossip + download + unpack",
+        );
+        probe
+    } else if let Some(archive_path) = bm_snapshot::find_archive(&snapshot_archives_dir) {
+        drop(probe);
+        tracing::info!(
+            archive = %archive_path.display(),
+            "snapshot archive present; skipping gossip + download",
+        );
+        bm_snapshot::unpack(&archive_path, &extract_dir)?
+    } else {
+        drop(probe);
+        tracing::info!(?entrypoints, "joining gossip for snapshot discovery");
+
+        let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host, None)?;
+        gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
+        gossip_table.print_peers();
+
+        let (slot, hash, peers) = bm_snapshot::discover(&gossip_table, snapshot_probe_timeout)?;
+
+        // Free CRDS memory before the long download — at ~140 MB/min growth
+        // on mainnet, gossip dominates RSS over a 30-min snapshot stream.
+        gossip_table.shutdown();
+        tracing::info!("gossip shut down; CRDS memory will release");
+
+        let archive_path = bm_snapshot::fetch(
+            (slot, hash, peers),
+            &snapshot_archives_dir,
+            snapshot_connect_timeout,
+            snapshot_min_peer_kbps,
+        )?;
+        tracing::info!(slot, hash = %hash, "snapshot ready");
+
+        bm_snapshot::unpack(&archive_path, &extract_dir)?
+    };
+
+    let bank_slot = store.bank_slot();
+    tracing::info!(
+        bank_slot,
+        accounts = store.len(),
+        "snapshot store ready",
+    );
+
+    // ---- Phase 2: fresh gossip for TVU. The snap-phase table was consumed
+    // by shutdown() to bound the CRDS RSS leak across the long download,
+    // so we reconnect here. Costs ~5-10 s of peer discovery; in exchange
+    // gossip is only alive while we actually need it.
+    tracing::info!("re-joining gossip for TVU ingest");
+    let gossip_table = GossipTable::connect(identity, &entrypoints, gossip_host, None)?;
+    gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
+    gossip_table.print_peers();
+
+    // ---- Phase 3: leader schedule, direct from the in-process store.
+    //
+    // Fail fast if any step can't deliver — verified TVU ingest with an
+    // empty SlotPubkeys map silently discards every shred, which is
+    // invisible at the metric level.
+    let clock_view = store
+        .get(&CLOCK_ID)?
+        .ok_or("Clock sysvar missing from store")?;
+    let clock: Clock = bincode::deserialize(&clock_view.data)?;
+
+    let epoch_schedule_view = store
+        .get(&EPOCH_SCHEDULE_ID)?
+        .ok_or("EpochSchedule sysvar missing from store")?;
+    let epoch_schedule: EpochSchedule = bincode::deserialize(&epoch_schedule_view.data)?;
+
+    tracing::info!(
+        clock_slot = clock.slot,
+        clock_epoch = clock.epoch,
+        unix_ts = clock.unix_timestamp,
+        "clock + epoch_schedule loaded",
+    );
+
+    let stake_accounts = scan_to_account_shared(&store, &stake::id())?;
+    tracing::info!(stake = stake_accounts.len(), "stake accounts loaded");
+    let vote_accounts = scan_to_account_shared(&store, &vote::id())?;
+    tracing::info!(vote = vote_accounts.len(), "vote accounts loaded");
+
+    let (schedule, stats) = leaders::build(&clock, &epoch_schedule, &stake_accounts, &vote_accounts)
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+    tracing::info!(
+        epoch = clock.epoch,
+        slots_per_epoch = stats.slots_per_epoch,
+        stake_walked = stats.stake_accounts_walked,
+        stake_decoded = stats.stake_accounts_decoded,
+        vote_in_store = stats.vote_accounts_in_store,
+        vote_with_stake = stats.vote_accounts_with_stake,
+        vote_rejected = stats.vote_accounts_rejected,
+        total_stake = %stats.total_effective_stake,
+        "leader schedule built",
+    );
+
+    // Window: snapshot bank slot through the end of the current epoch. A
+    // future epoch refresher would rebuild this map and call
+    // `slot_pubkeys.replace`. For a smoke binary, one epoch is enough.
+    let epoch_end = epoch_schedule
+        .get_first_slot_in_epoch(clock.epoch)
+        .saturating_add(stats.slots_per_epoch);
+    let slot_pubkeys = leaders::slot_pubkeys_for_range(
+        &schedule,
+        &epoch_schedule,
+        clock.epoch,
+        bank_slot,
+        epoch_end,
+    );
+    if slot_pubkeys.is_empty() {
+        return Err("leader-slot map is empty for the requested window — refusing to ingest".into());
+    }
+    tracing::info!(
+        size = slot_pubkeys.len(),
+        snapshot_slot = bank_slot,
+        epoch_end,
+        "SlotPubkeys map ready",
+    );
+
+    // ---- Phase 4: TVU ingest. bm_shred::spawn binds sockets, advertises
+    // via ContactInfo, and starts the receiver/prefilter/sigverify/decode
+    // chain. Populate slot_pubkeys immediately so sigverify never sees an
+    // empty map; anchor the prefilter so ancient repair-loop shreds drop.
+    let exit = Arc::new(AtomicBool::new(false));
+    let (mut stage, decoded_rx) = bm_shred::spawn(
+        &gossip_table,
+        tvu_port_range,
+        tvu_num_sockets,
+        tvu_recv_buffer_bytes,
+        exit.clone(),
+    )?;
+    stage.slot_pubkeys.replace(slot_pubkeys);
+    stage.filter.set_root(bank_slot);
+    stage.filter.set_max_slot(bank_slot.saturating_add(1024));
+
+    tracing::info!(
+        advertised = %stage.advertised,
+        sockets = tvu_num_sockets,
+        "TVU shred ingest running; ctrl-c to stop",
+    );
+
+    // Drain decoded FEC sets in this binary — replay is a separate
+    // milestone. The drain logs aggregate stats every 10 s.
+    stage.attach_thread(bm_shred::spawn_drain(decoded_rx));
+
+    // ---- Block until ctrl-c or daily watchdog.
+    let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+    ctrlc::set_handler(move || {
+        let _ = shutdown_tx.send(());
+    })
+    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+        format!("install ctrl-c handler: {e}").into()
+    })?;
+    match shutdown_rx.recv_timeout(Duration::from_secs(60 * 60 * 24)) {
+        Ok(()) => tracing::info!("ctrl-c received, shutting down"),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            tracing::info!("daily watchdog elapsed, shutting down")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            tracing::warn!("shutdown channel disconnected, shutting down")
+        }
+    }
+
+    exit.store(true, Ordering::Relaxed);
+    stage.join();
+    gossip_table.shutdown();
+
+    Ok(())
+}
+
+/// Drain an owner scan into a `Vec<(Pubkey, AccountSharedData)>` —
+/// materialised because [`leaders::build`] (and
+/// `solana_vote::VoteAccount::try_from`) consume `AccountSharedData`.
+/// `rent_epoch` is 0; bm-store's [`AccountRecord`] header has no slot for
+/// it and the wire format carried 0 too, so behavior is unchanged.
+fn scan_to_account_shared(
+    store: &AccountsStore,
+    owner: &Pubkey,
+) -> Result<Vec<(Pubkey, AccountSharedData)>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut accounts: Vec<(Pubkey, AccountSharedData)> = Vec::new();
+    store.scan_by_owner(owner, |view| {
+        let mut shared = AccountSharedData::new(view.lamports, view.data.len(), &view.owner);
+        shared.set_data_from_slice(&view.data);
+        shared.set_executable(view.executable);
+        accounts.push((view.pubkey, shared));
+        true
+    })?;
+    Ok(accounts)
+}

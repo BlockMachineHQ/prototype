@@ -8,10 +8,15 @@ package.edition = "2024"
 bm-gossip = { path = "lib/gossip" }
 bm-shred = { path = "lib/shred" }
 bm-snapshot = { path = "lib/snapshot" }
-# Wire boundary: thin types + blocking clients used by binaries that don't
-# want to pull in heavy server crates (e.g. bm-snapshot's append-vec/tar/zstd
-# stack). Also hosts protobuf-generated types for the future gRPC egress.
-# Plain blocking I/O — no tokio inside this crate.
+# Persistent KV store for accounts (rocksdb-backed). Owns the on-disk
+# AccountsStore that bm-snapshot bulk-loads at end of unpack and that a
+# future replay layer will commit per-slot writebacks against. SST-builder
+# ingest is the only path fast enough to match Phase A's 670 MB/s scatter;
+# naive Put is 5–10× slower.
+bm-store = { path = "lib/store" }
+# Protobuf-generated Yellowstone types staged for the future gRPC binary.
+# No runtime client or server today; the previous hand-rolled snapshot
+# wire protocol was deleted when bin/bm replaced the snap+desh split.
 bm-wire = { path = "lib/wire" }
 
 # env / logging / shared infra
@@ -58,69 +63,17 @@ anyhow = "=1.0.102"
 # dual-version hazard. Wincode 0.4 derive chain is intact at beta.7.
 # See ~/.claude/projects/-Users-aniketprajapati-Projects-BlockMachine-prototype/memory/spike4_dep_tree_finding.md
 solana-ledger = "=4.0.0-beta.7"
-# dev-context-only-utils exposes AppendVec::new_from_file + the append_vec
-# module publicly. Required for the SVM-direct snapshot loader (MS2) to parse
-# accounts/<slot>.<id>.<size> files standalone without going through AccountsDb.
-solana-accounts-db = { version = "=4.0.0-beta.7", features = ["dev-context-only-utils"] }
 solana-entry = "=4.0.0-beta.7"
-# SVM-direct replay path (D9). solana-svm is the standalone SVM; we drive it
-# ourselves with a custom in-memory account store rather than going through
-# Bank+AccountsDb. Pinned to match the rest of the agave 4.0.0-beta.7 stack.
-#
-# Every public type in solana-svm is gated behind agave-unstable-api — without
-# the feature the crate's lib.rs is empty (`#![cfg(feature = ...)]`). Same for
-# the surrounding solana-svm-* / solana-program-runtime / solana-builtins /
-# agave-syscalls crates we drive directly from the replay layer (MS4).
-#
-# litesvm 0.11 was evaluated as a time-saver but pulls a full 3.1.14 stack
-# transitively (agave-feature-set, solana-program-runtime, solana-builtins,
-# solana-svm-* family, solana-bpf-loader-program etc. all at 3.1.14). That
-# would reintroduce the dual-stack mess Spike #4 resolved on 2026-04-28. We
-# pay the 5 days of TransactionProcessingCallback + builtin registration
-# boilerplate ourselves to keep the tree on a single 4.0.0-beta.7 stack.
-solana-svm = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-svm-callback = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-svm-feature-set = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-svm-transaction = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-svm-type-overrides = "=4.0.0-beta.7"
-solana-program-runtime = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-compute-budget = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-# Builtins source-of-truth + the program crates each builtin's Entrypoint::vm
-# lives in. Mirrors the BUILTINS list in solana-builtins (System, Vote, three
-# bpf-loaders, ComputeBudget, plus the feature-gated zk_token_proof, loader_v4
-# and zk_elgamal_proof). Stake program is BPF-migrated, not a builtin.
-solana-builtins = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-system-program = "=4.0.0-beta.7"
-solana-vote-program = "=4.0.0-beta.7"
-solana-bpf-loader-program = "=4.0.0-beta.7"
-solana-compute-budget-program = "=4.0.0-beta.7"
-solana-loader-v4-program = "=4.0.0-beta.7"
-solana-zk-token-proof-program = "=4.0.0-beta.7"
-solana-zk-elgamal-proof-program = "=4.0.0-beta.7"
-agave-syscalls = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-# SDK shapes used to build/sanitize the demo system transfer and to drive the
-# replay loop. All versions match what the rest of the 4.0.0-beta.7 stack
-# already resolves to in Cargo.lock.
+# Sysvar pubkey constants (CLOCK_ID, EPOCH_SCHEDULE_ID) + EpochSchedule layout
+# used by bin/bm's leader-schedule bootstrap. Both at the 3.1.x versions the
+# rest of the 4.0.0-beta.7 stack already resolves.
 solana-sdk-ids = "=3.1.0"
-solana-message = "=3.1.0"
-solana-instruction = "=3.4.0"
-solana-system-interface = "=2.0.0"
-solana-system-transaction = "=3.0.0"
-solana-rent = "=3.1.0"
 solana-epoch-schedule = "=3.1.0"
-solana-fee-structure = "=3.0.0"
-# Direct deps for the geyser notifier impl. Versions match what the rest of
-# the stack already resolves to in Cargo.lock — adding as direct deps does
-# not introduce duplicates.
+# AccountSharedData is what bin/bm hands `leaders::build` after materialising
+# stake/vote owner scans from bm-store. Clock has the bincode layout we
+# deserialize from the sysvar account body.
 solana-account = "=3.4.0"
 solana-clock = { version = "=3.0.1", features = ["serde"] }
-solana-transaction = "=3.1.0"
-solana-transaction-error = "=3.2.0"
-# ALT resolution at the SVM-feed boundary (MS5). bincode + bytemuck features
-# gate `AddressLookupTable::deserialize`; both are already enabled
-# transitively by other crates in tree, but pinning here makes the dependency
-# explicit so an upstream feature drop wouldn't break us silently.
-solana-address-lookup-table-interface = { version = "=3.0.1", features = ["bincode", "bytemuck"] }
 # Leader-schedule sourcing without Bank (Spike #12 / unblocks MS5 sigverify).
 # Already in tree transitively via solana-ledger; pinning to that version.
 # agave-unstable-api needed because vote_keyed::LeaderSchedule lives behind
@@ -190,3 +143,13 @@ socket2 = "0.6.3"
 # ureq is a real blocking client, no tokio. Snapshot URLs are plain HTTP
 # (RPC :8899/:18899), so TLS features are off.
 ureq = { version = "2", default-features = false }
+
+# Persistent account-store backend (bm-store). Pinned to 0.24.0 to match
+# the version solana-ledger 4.0.0-beta.7 already resolves transitively
+# (the blockstore is rocksdb-backed; we don't use it, but the link is in
+# tree). librocksdb-sys uses `links = "rocksdb"` so the C++ lib can only
+# appear once — any other rocksdb pin would conflict. SST-ingest +
+# global-seqno surface is stable across 0.22+ for the API we rely on
+# (IngestExternalFileOptions::allow_global_seqno, SstFileWriter,
+# CF-scoped writes).
+rocksdb = "=0.24.0"

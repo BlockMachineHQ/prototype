@@ -1,0 +1,47 @@
+[package]
+name = "bm"
+version.workspace = true
+edition.workspace = true
+
+# BlockMachine substrate. Single self-contained binary, three phases:
+#   1. Snapshot acquisition — reuse <ledger_dir>/extracted/db/ if populated,
+#      otherwise either unpack a local archive or join gossip + discover +
+#      fetch + unpack. End state: owned bm_store::AccountsStore.
+#   2. Leader-schedule bootstrap — sysvars + stake/vote owner scans read
+#      directly from the store; no wire protocol round-trip.
+#   3. TVU shred ingest — bm_shred::spawn binds UDP sockets, advertises
+#      via ContactInfo, runs receiver → prefilter → sigverify → decode.
+
+[dependencies]
+bm-gossip = { workspace = true }
+bm-shred = { workspace = true }
+bm-snapshot = { workspace = true }
+bm-store = { workspace = true }
+
+# AccountSharedData is what leaders::build consumes after we materialise
+# stake/vote owner scans from bm_store::AccountView. Clock + EpochSchedule
+# are bincode-deserialized straight from the sysvar account bodies.
+solana-account = { workspace = true }
+solana-clock = { workspace = true }
+solana-epoch-schedule = { workspace = true }
+solana-keypair = { workspace = true }
+# Leader schedule construction (Spike #12). Built directly from raw stake
+# + vote accounts; no Bank / LeaderScheduleCache.
+solana-leader-schedule = { workspace = true }
+# Re-exports `sigverify_shreds::SlotPubkeys` and the rest of the shred
+# crypto surface that `bm-shred` consumes.
+solana-ledger = { workspace = true }
+solana-net-utils = { workspace = true }
+solana-nohash-hasher = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-sdk-ids = { workspace = true }
+solana-stake-interface = { workspace = true }
+solana-vote = { workspace = true }
+
+bincode = { workspace = true }
+clap = { workspace = true }
+ctrlc = { workspace = true }
+dotenvy = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

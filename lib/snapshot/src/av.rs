@@ -13,10 +13,11 @@
 //! * write a 120B `Row` (pubkey + DiskMetadata + sort_key) to
 //!   `shard_X.row.tmp` for the sort+dedup pass in [`crate::merge`].
 //!
-//! The `keys` + `meta` finals and the `owner_index` shards are produced by
-//! `merge::finalize` after this phase drains. `rent_epoch` is discarded
-//! per the columnar spec (DiskMetadata is fixed at 64B); the server
-//! responds with 0 on the wire.
+//! After this phase drains, `merge::finalize` sorts each shard, dedups
+//! by pubkey (last-write-wins), and emits a per-shard rocksdb SST that
+//! `bm-store` ingests into the accounts CF. The owner_index is built in
+//! the same pass over the deduped rows. `rent_epoch` is discarded; the
+//! 48-byte `bm_store::AccountRecord` header has no slot for it.
 //!
 //! Single consumer is intentional: zstd decompression (~200–500 MB/s) is
 //! the producer bottleneck, parse+write is cheap. No Mutex needed —
@@ -84,20 +85,8 @@ pub fn data_path(base: &Path, shard: usize) -> std::path::PathBuf {
 pub fn row_tmp_path(base: &Path, shard: usize) -> std::path::PathBuf {
     base.join(format!("shard_{:03}.row.tmp", shard))
 }
-pub fn keys_path(base: &Path, shard: usize) -> std::path::PathBuf {
-    base.join(format!("shard_{:03}.keys", shard))
-}
-pub fn meta_path(base: &Path, shard: usize) -> std::path::PathBuf {
-    base.join(format!("shard_{:03}.meta", shard))
-}
 pub fn owner_tmp_path(base: &Path, shard: usize) -> std::path::PathBuf {
     base.join(format!("shard_{:03}.owner.tmp", shard))
-}
-pub fn owner_index_path(base: &Path, shard: usize) -> std::path::PathBuf {
-    base.join(format!("shard_{:03}.owner_index", shard))
-}
-pub fn bank_slot_path(base: &Path) -> std::path::PathBuf {
-    base.join("bank_slot")
 }
 
 /// Phase A writer. Owns `2 * SHARD_COUNT` BufWriter file handles and a

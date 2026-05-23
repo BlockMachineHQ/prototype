@@ -1,12 +1,6 @@
-//! BlockMachine wire boundary.
-//!
-//! - [`pb`]: protobuf-generated Yellowstone types (geyser + solana.storage).
-//!   Consumed by the gRPC egress binary. Generated at build time; this
-//!   crate does not run a tonic server itself.
-//! - [`snapshot`]: blocking, length-delimited TCP protocol for fetching
-//!   account state from `bin/snap`'s in-process [`SnapshotTable`]. Used by
-//!   `bin/desh` (and any other binary that needs leader-schedule state)
-//!   without dragging in `bm-snapshot`'s heavy server-side crates.
+//! BlockMachine wire boundary — protobuf-generated Yellowstone types
+//! (geyser + solana.storage). Consumed by the future gRPC egress binary.
+//! Generated at build time; this crate does not run a tonic server itself.
 
 pub mod pb {
     /// Yellowstone geyser surface. `tonic::include_proto!` resolves
@@ -27,5 +21,3 @@ pub mod pb {
         }
     }
 }
-
-pub mod snapshot;

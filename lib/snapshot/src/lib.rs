@@ -3,12 +3,9 @@ mod bytes;
 mod discover;
 mod fetch;
 mod merge;
-mod reader;
-mod server;
 mod unpack;
 
-pub use reader::{AccountView, SnapshotReader};
-pub use server::SnapshotServer;
+pub use bm_store::{AccountView, AccountsStore};
 
 use bm_gossip::GossipTable;
 use crossbeam_channel::bounded;
@@ -102,14 +99,14 @@ pub fn fetch(
     Ok(dest)
 }
 
-/// Run the full extract → scatter → merge pipeline against a snapshot
-/// archive. Producer thread (zstd/tar walk) ships append-vec byte blobs
-/// to a single consumer (`av::Store::run`) that scatter-writes them
-/// across 256 account shards. After the channel drains, `merge::finalize`
-/// sorts + dedups each shard, builds owner_index, and writes the
-/// `bank_slot` sidecar. Final step opens a [`SnapshotReader`] over the
-/// resulting files.
-pub fn unpack(archive_path: &Path, extract_dir: &Path) -> anyhow::Result<SnapshotReader> {
+/// Run the full extract → scatter → merge → rocksdb-ingest pipeline.
+/// Producer thread (zstd/tar walk) ships append-vec byte blobs to a
+/// single consumer (`av::Store::run`) that scatter-writes them across
+/// 256 account shards. `merge::finalize` then sorts + dedups each
+/// shard and emits per-shard SSTs (`extract_dir/sst/`). Finally,
+/// `AccountsStore::bulk_load` ingests the SSTs into the rocksdb at
+/// `extract_dir/db/` and stamps `meta.bank_slot`.
+pub fn unpack(archive_path: &Path, extract_dir: &Path) -> anyhow::Result<AccountsStore> {
     tracing::info!(
         archive = %archive_path.display(),
         dest = %extract_dir.display(),
@@ -123,10 +120,10 @@ pub fn unpack(archive_path: &Path, extract_dir: &Path) -> anyhow::Result<Snapsho
     // the consumer falls behind.
     let (tx, rx) = bounded::<(Slot, u64, Vec<u8>)>(8);
 
-    let store = av::Store::init(extract_dir)?;
+    let scatter = av::Store::init(extract_dir)?;
     let writer = thread::Builder::new()
         .name("bm-snap-scatter".into())
-        .spawn(move || store.run(rx))?;
+        .spawn(move || scatter.run(rx))?;
 
     let bank_slot = unpack::unpack_archive(archive_path, tx)?;
     tracing::info!(bank_slot, "snapshot bank slot identified");
@@ -136,15 +133,35 @@ pub fn unpack(archive_path: &Path, extract_dir: &Path) -> anyhow::Result<Snapsho
         .map_err(|_| anyhow::anyhow!("scatter writer panicked"))??;
     tracing::info!(written, "phase A drained");
 
-    let kept = merge::finalize(extract_dir, bank_slot)?;
-    tracing::info!(kept, bank_slot, "columnar shards finalized");
-
-    let reader = reader::SnapshotReader::open(extract_dir)?;
+    let sst_dir = extract_dir.join("sst");
+    let handles = merge::finalize(extract_dir, &sst_dir)?;
     tracing::info!(
-        bank_slot = reader.bank_slot(),
-        accounts = reader.len(),
-        "snapshot reader open",
+        accounts = handles.total_accounts,
+        bank_slot,
+        "ssts ready, opening store",
     );
 
-    Ok(reader)
+    let db_dir = extract_dir.join("db");
+    let store = AccountsStore::open(&db_dir)?;
+    store.bulk_load(handles, bank_slot)?;
+
+    // SST files were moved into the LSM during ingest; clean up the
+    // (now-empty) scratch dir best-effort. Failure here is harmless.
+    let _ = std::fs::remove_dir(&sst_dir);
+
+    tracing::info!(
+        bank_slot = store.bank_slot(),
+        accounts = store.len(),
+        "snapshot store ready",
+    );
+
+    Ok(store)
+}
+
+/// Reopen a previously-built store at `extract_dir/db/`. Returns an
+/// empty store (bank_slot == 0) if the directory doesn't exist yet —
+/// callers should treat `bank_slot() == 0` as "needs build".
+pub fn open_store(extract_dir: &Path) -> anyhow::Result<AccountsStore> {
+    let db_dir = extract_dir.join("db");
+    Ok(AccountsStore::open(&db_dir)?)
 }

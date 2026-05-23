@@ -1,0 +1,16 @@
+[package]
+name = "bm-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+solana-account = { workspace = true }
+solana-clock = { workspace = true }
+solana-pubkey = { workspace = true }
+
+rocksdb = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

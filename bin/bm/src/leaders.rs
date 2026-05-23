@@ -1,15 +1,14 @@
-//! Build a `SlotPubkeys` map from raw stake + vote accounts fetched over
-//! the snapshot wire protocol. Mirrors the logic in `bm-replay`'s
+//! Build a `SlotPubkeys` map from raw stake + vote accounts pulled out of
+//! `bm_store::AccountsStore`. Mirrors the logic in `bm-replay`'s
 //! leader_schedule module (Spike #12) but reads from a pair of
-//! `Vec<(Pubkey, AccountSharedData)>` instead of a live `AccountStore`,
-//! which lets `bin/desh` skip the SVM stack entirely.
+//! `Vec<(Pubkey, AccountSharedData)>` materialised from `scan_by_owner`
+//! rather than from a live `AccountStore`.
 //!
-//! v0 approximation matches bm-replay: warmup/cooldown ignored,
-//! `Delegation::stake` used directly when the target epoch falls inside
-//! the account's `[activation_epoch, deactivation_epoch)` window. Cost
-//! of the approximation is a small number of mis-attributed leader slots
-//! on warmup/cooldown edges, manifesting as recoverable sigverify
-//! failures.
+//! v0 approximation: warmup/cooldown ignored, `Delegation::stake` used
+//! directly when the target epoch falls inside the account's
+//! `[activation_epoch, deactivation_epoch)` window. Cost of the
+//! approximation is a small number of mis-attributed leader slots on
+//! warmup/cooldown edges, manifesting as recoverable sigverify failures.
 
 use std::collections::HashMap;
 
@@ -45,7 +44,7 @@ pub struct LeaderScheduleStats {
 }
 
 /// Build a `(LeaderSchedule, stats)` pair for `clock.epoch`. Stake/vote
-/// accounts come pre-fetched from the snapshot server.
+/// accounts come pre-fetched from the store via owner scans.
 pub fn build(
     clock: &Clock,
     epoch_schedule: &EpochSchedule,

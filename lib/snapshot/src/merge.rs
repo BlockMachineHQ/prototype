@@ -1,30 +1,33 @@
-//! Phases B, C, D of the columnar build pipeline. Phase A (parse +
-//! scatter) lives in [`crate::av`]; this module turns the transient
-//! `shard_X.row.tmp` files into the final `shard_X.{keys,meta}` finals
-//! and produces `shard_X.owner_index` shards keyed by `owner[0]`.
+//! Phases B/C/D of the snapshot build pipeline. Phase A (parse + scatter)
+//! lives in [`crate::av`]; this module turns the transient
+//! `shard_X.row.tmp` + `shard_X.data` files into the rocksdb-ready SSTs
+//! that `bm_store::AccountsStore::bulk_load` ingests.
 //!
-//! * **Phase B — per-(account-)shard sort + dedup.** mmap-rw each
-//!   `row.tmp`, sort by `(pubkey ASC, sort_key DESC)`, then walk + emit
-//!   one row per pubkey (highest `(slot, av_id, av_offset)` wins —
-//!   last-write-wins across append-vecs, matching agave's snapshot
-//!   loader). Orphaned data bytes from dropped duplicates stay in
-//!   `shard_X.data`; dedup rate within one snapshot is low and a
-//!   compaction pass is a v0.2 concern.
+//! * **Phase B (account-shard SST + owner scatter).** Per (account-)shard:
+//!   mmap-read `row.tmp`, sort by `(pubkey ASC, sort_key DESC)`, walk
+//!   dedup (first row per pubkey wins — last-write-wins across
+//!   append-vecs, matching agave's snapshot loader). For each surviving
+//!   row, read the blob bytes from `shard_X.data` and emit an
+//!   `AccountEmit` into the per-shard accounts SST builder. Meanwhile
+//!   bucket each `(owner, pubkey)` into the per-(owner-)shard
+//!   `shard_Y.owner.tmp` writer — same scatter the previous columnar
+//!   design did in Phase C, just folded into Phase B since the rows are
+//!   already in hand here.
 //!
-//! * **Phase C — owner_index scatter.** Walk each (now-sorted) shard's
-//!   keys + meta, build `OwnerIndexEntry { owner, account }`, append to
-//!   `shard_Y.owner.tmp` where `Y = owner[0]`. The X in `shard_X.{keys,
-//!   meta, data}` is account-keyed; the Y in `shard_Y.owner_index` is
-//!   owner-keyed. Same 0..255 range, different namespace — the spec's
-//!   "single localized read" claim for scan_by_owner only holds if
-//!   owner clusters are contiguous within one shard.
+//! * **Phase D (owner-shard SST).** Per (owner-)shard: mmap-rw the
+//!   `owner.tmp`, sort the 64-byte `OwnerIndexEntry`s by their full
+//!   byte order (which IS `(owner, account)` by struct layout), then
+//!   emit one owner SST whose keys are `owner ‖ account` and values are
+//!   empty. mmap-rw (not copy-to-Vec) is deliberate here: the largest
+//!   owner-shard on mainnet (SPL Token) is 30–50 GiB, won't fit in RAM
+//!   on the 31 GiB host. The dirty pages the kernel flushes during sort
+//!   are then re-read sequentially by the SST writer — we pay the
+//!   writeback once and the re-read is sequential within page cache.
 //!
-//! * **Phase D — per-(owner-)shard sort.** mmap-rw each `owner.tmp`,
-//!   sort by `owner ASC`, rename to `owner_index`.
-//!
-//! All three phases parallelize across shards via a dedicated rayon
-//! pool. Concurrency is capped at `SORT_PARALLELISM` so we don't
-//! page-fault hundreds of GB into RAM at once.
+//! All shard work fans out across an 8-thread rayon pool
+//! (`SORT_PARALLELISM`) — the same bound the previous columnar build
+//! used, validated empirically to fit the 31 GiB RAM budget while
+//! pushing NVMe.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -33,22 +36,26 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use anyhow::Context;
+use bm_store::{AccountEmit, OwnerEmit, SstHandles};
 use memmap2::MmapOptions;
 use rayon::ThreadPoolBuilder;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use solana_clock::Slot;
 
-use crate::av::{self, DiskMetadata, OwnerIndexEntry, Row, SHARD_COUNT};
+use crate::av::{self, OwnerIndexEntry, Row, SHARD_COUNT};
 
-/// Bound concurrent mmap-rw sorts. Each phase B shard is ~320 MiB on
-/// mainnet, each phase D shard is ~175 MiB; 8-way parallel keeps the
-/// resident-set ceiling reasonable on 32 GiB boxes while still pushing
-/// NVMe.
+/// Bound concurrent mmap-rw sorts. Each Phase B shard's sorted Vec is
+/// ~535 MiB on mainnet; 8-way parallel = ~4 GiB peak heap, fits 31 GiB.
 const SORT_PARALLELISM: usize = 8;
 
-/// Drive phases B, C, D and write the `bank_slot` sidecar. Returns the
-/// total deduped account count.
-pub(super) fn finalize(base: &Path, bank_slot: Slot) -> anyhow::Result<u64> {
+/// Run phases B and D and return the SST paths ready for
+/// `AccountsStore::bulk_load`. Phase A's outputs (`row.tmp`, `data`) are
+/// consumed and unlinked; Phase D's owner.tmp files are also unlinked.
+/// On success the only files left in `base` are the SSTs under
+/// `sst_dir` (typically `base/sst/`).
+pub(super) fn finalize(base: &Path, sst_dir: &Path) -> anyhow::Result<SstHandles> {
+    std::fs::create_dir_all(sst_dir)
+        .with_context(|| format!("create sst dir {}", sst_dir.display()))?;
+
     let pool = ThreadPoolBuilder::new()
         .num_threads(SORT_PARALLELISM)
         .thread_name(|i| format!("bm-snap-merge-{i:02}"))
@@ -57,23 +64,15 @@ pub(super) fn finalize(base: &Path, bank_slot: Slot) -> anyhow::Result<u64> {
 
     let overall = Instant::now();
 
-    tracing::info!("phase B: per-shard sort + dedup");
+    // ---- Phase B: per (account-)shard accounts SST + scatter owners.
+    // Phase C of the old pipeline (owner_index scatter) is folded in
+    // here since we have the sorted rows in RAM and don't want to walk
+    // them twice.
+    tracing::info!("phase B: per-shard sort + dedup + SST + owner scatter");
     let phase_b = Instant::now();
-    let kept_per_shard: Vec<u64> = pool.install(|| {
-        (0..SHARD_COUNT)
-            .into_par_iter()
-            .map(|shard| sort_and_dedup_shard(base, shard))
-            .collect::<anyhow::Result<Vec<u64>>>()
-    })?;
-    let total_kept: u64 = kept_per_shard.iter().sum();
-    tracing::info!(
-        total_kept,
-        elapsed_s = phase_b.elapsed().as_secs(),
-        "phase B done",
-    );
 
-    tracing::info!("phase C: scatter owner_index");
-    let phase_c = Instant::now();
+    // Per-(owner-)shard owner.tmp BufWriters, shared across all
+    // account-shard workers via Mutex. Same shape as the old Phase C.
     let owner_writers: Vec<Mutex<BufWriter<File>>> = (0..SHARD_COUNT)
         .map(|i| -> anyhow::Result<_> {
             let path = av::owner_tmp_path(base, i);
@@ -83,89 +82,105 @@ pub(super) fn finalize(base: &Path, bank_slot: Slot) -> anyhow::Result<u64> {
                 .write(true)
                 .open(&path)
                 .with_context(|| format!("open {}", path.display()))?;
-            // 4 MiB * 256 shards = ~1 GiB of staging RAM for the
-            // scatter step. Same rationale as the Phase A buffers:
-            // larger contiguous flushes beat scattered 256 KiB writes
-            // on NVMe.
             Ok(Mutex::new(BufWriter::with_capacity(4 * 1024 * 1024, f)))
         })
         .collect::<anyhow::Result<_>>()?;
 
-    pool.install(|| -> anyhow::Result<()> {
+    let per_shard: Vec<(std::path::PathBuf, u64)> = pool.install(|| {
         (0..SHARD_COUNT)
             .into_par_iter()
-            .try_for_each(|shard| scatter_owner_index(base, shard, &owner_writers))
+            .map(|shard| build_account_shard(base, sst_dir, shard, &owner_writers))
+            .collect::<anyhow::Result<Vec<_>>>()
     })?;
 
+    // Flush + drop owner_writers so Phase D can mmap-rw the same paths.
     for (i, m) in owner_writers.iter().enumerate() {
         m.lock()
             .unwrap()
             .flush()
             .with_context(|| format!("flush shard_{:03}.owner.tmp", i))?;
     }
-    // Drop the writers (close FDs) before phase D mmap-rws the same paths.
     drop(owner_writers);
-    tracing::info!(elapsed_s = phase_c.elapsed().as_secs(), "phase C done");
 
-    tracing::info!("phase D: per-owner-shard sort");
-    let phase_d = Instant::now();
-    pool.install(|| -> anyhow::Result<()> {
-        (0..SHARD_COUNT)
-            .into_par_iter()
-            .try_for_each(|shard| sort_owner_shard(base, shard))
-    })?;
-    tracing::info!(elapsed_s = phase_d.elapsed().as_secs(), "phase D done");
-
-    let sidecar = av::bank_slot_path(base);
-    std::fs::write(&sidecar, bank_slot.to_le_bytes())
-        .with_context(|| format!("write {}", sidecar.display()))?;
+    let total_accounts: u64 = per_shard.iter().map(|(_, k)| *k).sum();
+    let accounts_ssts: Vec<std::path::PathBuf> = per_shard.into_iter().map(|(p, _)| p).collect();
 
     tracing::info!(
-        total_kept,
+        total_accounts,
+        elapsed_s = phase_b.elapsed().as_secs(),
+        "phase B done",
+    );
+
+    // ---- Phase D: per (owner-)shard sort + owner SST.
+    tracing::info!("phase D: per-owner-shard sort + SST");
+    let phase_d = Instant::now();
+    let owner_ssts: Vec<std::path::PathBuf> = pool
+        .install(|| {
+            (0..SHARD_COUNT)
+                .into_par_iter()
+                .map(|shard| build_owner_shard(base, sst_dir, shard))
+                .collect::<anyhow::Result<Vec<Option<std::path::PathBuf>>>>()
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+    tracing::info!(elapsed_s = phase_d.elapsed().as_secs(), "phase D done");
+
+    tracing::info!(
+        total_accounts,
+        accounts_ssts = accounts_ssts.len(),
+        owner_ssts = owner_ssts.len(),
         elapsed_s = overall.elapsed().as_secs(),
         "merge done",
     );
-    Ok(total_kept)
+
+    Ok(SstHandles {
+        accounts: accounts_ssts,
+        owner: owner_ssts,
+        total_accounts,
+    })
 }
 
-fn sort_and_dedup_shard(base: &Path, shard: usize) -> anyhow::Result<u64> {
+fn build_account_shard(
+    base: &Path,
+    sst_dir: &Path,
+    shard: usize,
+    owner_writers: &[Mutex<BufWriter<File>>],
+) -> anyhow::Result<(std::path::PathBuf, u64)> {
     let row_path = av::row_tmp_path(base, shard);
-    let keys_path = av::keys_path(base, shard);
-    let meta_path = av::meta_path(base, shard);
+    let data_path = av::data_path(base, shard);
 
-    let file = File::open(&row_path)
+    let row_file = File::open(&row_path)
         .with_context(|| format!("open {}", row_path.display()))?;
-    let len = file.metadata()?.len();
-
-    if len == 0 {
-        // Empty shard — produce empty finals so the reader doesn't need
-        // to handle missing files.
-        File::create(&keys_path).with_context(|| format!("create {}", keys_path.display()))?;
-        File::create(&meta_path).with_context(|| format!("create {}", meta_path.display()))?;
-        drop(file);
+    let row_len = row_file.metadata()?.len();
+    if row_len == 0 {
+        // Empty shard — emit an empty SST so bulk_load doesn't have to
+        // special-case missing files. RocksDB tolerates zero-record SSTs.
+        drop(row_file);
         let _ = std::fs::remove_file(&row_path);
-        return Ok(0);
+        let _ = std::fs::remove_file(&data_path);
+        let empty = empty_account_sst(sst_dir, shard)?;
+        return Ok((empty, 0));
     }
 
     let row_size = std::mem::size_of::<Row>() as u64;
     anyhow::ensure!(
-        len % row_size == 0,
-        "shard {shard}: row.tmp size {len} not multiple of {row_size}",
+        row_len % row_size == 0,
+        "shard {shard}: row.tmp size {row_len} not multiple of {row_size}",
     );
 
-    // mmap read-only + copy into a Vec before sorting. The alternative
-    // (mmap_mut + sort-in-place) dirties every page of row.tmp; the
-    // kernel writeback daemon flushes those pages back to disk while
-    // the sort is still running, then we unlink the file seconds later
-    // and the writes are wasted. Across 256 shards that's ~137 GiB of
-    // pointless write traffic. Copy-to-RAM costs ~535 MiB per shard
-    // (8-way parallel → ~4 GiB peak) but skips the writeback entirely.
+    // mmap read-only + copy into a Vec before sorting. mmap_mut here
+    // would dirty every page; the kernel writeback daemon flushes those
+    // pages back to disk while the sort is still running, then we
+    // unlink the file seconds later — wasted writes. Copy-to-RAM costs
+    // ~535 MiB per shard (8-way parallel → ~4 GiB peak) but skips the
+    // writeback entirely.
     let mut rows: Vec<Row> = {
-        let mmap = unsafe { MmapOptions::new().map(&file) }
+        let mmap = unsafe { MmapOptions::new().map(&row_file) }
             .with_context(|| format!("mmap {}", row_path.display()))?;
         bytemuck::cast_slice::<u8, Row>(&mmap[..]).to_vec()
     };
-    drop(file);
+    drop(row_file);
 
     rows.sort_unstable_by(|a, b| {
         a.pubkey.cmp(&b.pubkey).then_with(|| {
@@ -177,111 +192,110 @@ fn sort_and_dedup_shard(base: &Path, shard: usize) -> anyhow::Result<u64> {
         })
     });
 
-    let mut keys_w = BufWriter::with_capacity(
-        1 << 20,
-        File::create(&keys_path).with_context(|| format!("create {}", keys_path.display()))?,
-    );
-    let mut meta_w = BufWriter::with_capacity(
-        1 << 20,
-        File::create(&meta_path).with_context(|| format!("create {}", meta_path.display()))?,
-    );
+    // mmap data file read-only for blob payload sourcing.
+    let data_file = File::open(&data_path)
+        .with_context(|| format!("open {}", data_path.display()))?;
+    let data_mmap = unsafe { MmapOptions::new().map(&data_file) }
+        .with_context(|| format!("mmap {}", data_path.display()))?;
 
-    let mut kept: u64 = 0;
+    // Per-thread per-owner-shard local batches to amortize the
+    // owner_writers Mutex acquisition cost. Same pattern + same cap as
+    // the previous Phase C scatter.
+    const BATCH_CAP: usize = 4096;
+    let mut owner_batches: Vec<Vec<OwnerIndexEntry>> =
+        (0..SHARD_COUNT).map(|_| Vec::with_capacity(BATCH_CAP)).collect();
+    let mut scatter_err: Option<anyhow::Error> = None;
+
     let mut last_pk: Option<[u8; 32]> = None;
-    for row in rows.iter() {
+    let mut kept: u64 = 0;
+    let emits = rows.iter().filter_map(|row| {
+        if scatter_err.is_some() {
+            return None;
+        }
         if last_pk == Some(row.pubkey) {
-            continue;
+            return None;
         }
         last_pk = Some(row.pubkey);
-        keys_w.write_all(&row.pubkey)?;
-        meta_w.write_all(bytemuck::bytes_of(&row.meta))?;
+
+        let owner_shard = row.meta.owner[0] as usize;
+        owner_batches[owner_shard].push(OwnerIndexEntry {
+            owner: row.meta.owner,
+            account: row.pubkey,
+        });
+        if owner_batches[owner_shard].len() >= BATCH_CAP {
+            if let Err(e) = flush_owner_batch(
+                owner_shard,
+                &mut owner_batches[owner_shard],
+                owner_writers,
+            ) {
+                scatter_err = Some(e);
+                return None;
+            }
+        }
+
+        let blob_off = row.meta.blob_offset as usize;
+        let blob_end = blob_off + row.meta.blob_len as usize;
         kept += 1;
+        Some(AccountEmit {
+            pubkey: row.pubkey,
+            lamports: row.meta.lamports,
+            owner: row.meta.owner,
+            executable: row.meta.executable != 0,
+            data: &data_mmap[blob_off..blob_end],
+        })
+    });
+
+    let (sst_path, written) = bm_store::build_account_shard_sst(sst_dir, shard as u8, emits)
+        .with_context(|| format!("build accounts SST for shard {shard}"))?;
+    debug_assert_eq!(written, kept);
+
+    if let Some(e) = scatter_err {
+        return Err(e);
     }
-    keys_w.flush()?;
-    meta_w.flush()?;
+
+    // Drain trailing owner batches.
+    for (owner_shard, batch) in owner_batches.iter_mut().enumerate() {
+        if !batch.is_empty() {
+            flush_owner_batch(owner_shard, batch, owner_writers)?;
+        }
+    }
+
+    drop(data_mmap);
+    drop(data_file);
 
     std::fs::remove_file(&row_path)
         .with_context(|| format!("unlink {}", row_path.display()))?;
+    std::fs::remove_file(&data_path)
+        .with_context(|| format!("unlink {}", data_path.display()))?;
 
-    Ok(kept)
+    Ok((sst_path, kept))
 }
 
-fn scatter_owner_index(
-    base: &Path,
-    shard: usize,
+fn flush_owner_batch(
+    owner_shard: usize,
+    batch: &mut Vec<OwnerIndexEntry>,
     owner_writers: &[Mutex<BufWriter<File>>],
 ) -> anyhow::Result<()> {
-    let keys_path = av::keys_path(base, shard);
-    let meta_path = av::meta_path(base, shard);
-    let keys_file = File::open(&keys_path)
-        .with_context(|| format!("open {}", keys_path.display()))?;
-    let meta_file = File::open(&meta_path)
-        .with_context(|| format!("open {}", meta_path.display()))?;
-    let keys_len = keys_file.metadata()?.len();
-
-    if keys_len == 0 {
-        return Ok(());
-    }
-
-    let keys_mmap = unsafe { MmapOptions::new().map(&keys_file) }
-        .with_context(|| format!("mmap {}", keys_path.display()))?;
-    let meta_mmap = unsafe { MmapOptions::new().map(&meta_file) }
-        .with_context(|| format!("mmap {}", meta_path.display()))?;
-
-    let keys: &[[u8; 32]] = bytemuck::cast_slice(&keys_mmap[..]);
-    let metas: &[DiskMetadata] = bytemuck::cast_slice(&meta_mmap[..]);
-    anyhow::ensure!(
-        keys.len() == metas.len(),
-        "shard {shard}: keys/meta length mismatch ({} vs {})",
-        keys.len(),
-        metas.len(),
-    );
-
-    // Per-owner-shard local batches amortize the Mutex acquisition cost.
-    // Flush each at 4096 entries (~256 KiB).
-    const BATCH_CAP: usize = 4096;
-    let mut batches: Vec<Vec<OwnerIndexEntry>> =
-        (0..SHARD_COUNT).map(|_| Vec::new()).collect();
-
-    for (account, meta) in keys.iter().zip(metas.iter()) {
-        let owner_shard = meta.owner[0] as usize;
-        batches[owner_shard].push(OwnerIndexEntry {
-            owner: meta.owner,
-            account: *account,
-        });
-        if batches[owner_shard].len() >= BATCH_CAP {
-            let mut w = owner_writers[owner_shard].lock().unwrap();
-            w.write_all(bytemuck::cast_slice(&batches[owner_shard]))?;
-            batches[owner_shard].clear();
-        }
-    }
-
-    for (owner_shard, b) in batches.into_iter().enumerate() {
-        if !b.is_empty() {
-            let mut w = owner_writers[owner_shard].lock().unwrap();
-            w.write_all(bytemuck::cast_slice(&b))?;
-        }
-    }
-
+    let mut w = owner_writers[owner_shard].lock().unwrap();
+    w.write_all(bytemuck::cast_slice(batch))
+        .with_context(|| format!("write owner shard {owner_shard} batch"))?;
+    batch.clear();
     Ok(())
 }
 
-fn sort_owner_shard(base: &Path, shard: usize) -> anyhow::Result<()> {
-    let tmp_path = av::owner_tmp_path(base, shard);
-    let final_path = av::owner_index_path(base, shard);
+fn empty_account_sst(sst_dir: &Path, shard: usize) -> anyhow::Result<std::path::PathBuf> {
+    let empty: [AccountEmit<'static>; 0] = [];
+    let (path, _) = bm_store::build_account_shard_sst(sst_dir, shard as u8, empty)
+        .with_context(|| format!("emit empty accounts SST for shard {shard}"))?;
+    Ok(path)
+}
 
-    // Owner shards are NOT uniformly sized — sharding key is `owner[0]`,
-    // and a few programs (SPL Token in particular) own hundreds of
-    // millions of accounts that all collapse into a single shard.
-    // The hot shard can be 30-50 GiB on mainnet, far past any reasonable
-    // RAM budget. So we mmap-rw + sort in place here (unlike
-    // sort_and_dedup_shard, which copies to a Vec because its shards
-    // are uniformly ~535 MiB).
-    //
-    // The writeback concern that motivated the in-RAM approach for
-    // Phase B doesn't apply here: this file is *renamed* into the
-    // final on success, so the dirty pages the kernel flushes during
-    // the sort ARE the final on-disk content — not wasted.
+fn build_owner_shard(
+    base: &Path,
+    sst_dir: &Path,
+    shard: usize,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    let tmp_path = av::owner_tmp_path(base, shard);
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -291,10 +305,8 @@ fn sort_owner_shard(base: &Path, shard: usize) -> anyhow::Result<()> {
 
     if len == 0 {
         drop(file);
-        File::create(&final_path)
-            .with_context(|| format!("create {}", final_path.display()))?;
         let _ = std::fs::remove_file(&tmp_path);
-        return Ok(());
+        return Ok(None);
     }
 
     let entry_size = std::mem::size_of::<OwnerIndexEntry>() as u64;
@@ -303,21 +315,39 @@ fn sort_owner_shard(base: &Path, shard: usize) -> anyhow::Result<()> {
         "owner shard {shard}: tmp size {len} not multiple of {entry_size}",
     );
 
+    // Skewed shards (SPL Token dominates owner_shard ~70) can be 30–50
+    // GiB on mainnet — too large for copy-to-Vec. mmap-rw in place
+    // (kernel pages on demand); the dirty pages the kernel flushes
+    // during the sort ARE the bytes we're about to re-read for SST
+    // emission, so the writeback isn't wasted.
     let mut mmap = unsafe { MmapOptions::new().map_mut(&file) }
         .with_context(|| format!("mmap_mut {}", tmp_path.display()))?;
     let entries: &mut [OwnerIndexEntry] = bytemuck::cast_slice_mut(&mut mmap[..]);
-    entries.sort_unstable_by_key(|e| e.owner);
-    mmap.flush().context("mmap flush after sort")?;
+    // Sort by full 64-byte key (= owner ASC, then account ASC by struct
+    // layout). Equivalent to lex compare of the OwnerEmit's
+    // owner‖pubkey rocksdb key.
+    entries.sort_unstable_by(|a, b| {
+        a.owner
+            .cmp(&b.owner)
+            .then_with(|| a.account.cmp(&b.account))
+    });
+    // No mmap.flush() — owner.tmp is unlinked below, so writing the
+    // dirty pages back to disk is wasted I/O. The in-memory `entries`
+    // are what the SST builder reads via the iter; the file's
+    // on-disk state doesn't matter.
+
+    let owner_emits = entries.iter().map(|e| OwnerEmit {
+        owner: e.owner,
+        pubkey: e.account,
+    });
+
+    let sst_path = bm_store::build_owner_shard_sst(sst_dir, shard as u8, owner_emits)
+        .with_context(|| format!("build owner SST for shard {shard}"))?;
 
     drop(mmap);
     drop(file);
+    std::fs::remove_file(&tmp_path)
+        .with_context(|| format!("unlink {}", tmp_path.display()))?;
 
-    std::fs::rename(&tmp_path, &final_path).with_context(|| {
-        format!(
-            "rename {} -> {}",
-            tmp_path.display(),
-            final_path.display()
-        )
-    })?;
-    Ok(())
+    Ok(Some(sst_path))
 }

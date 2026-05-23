@@ -1,6 +1,6 @@
 # BlockMachine — incremental snapshot ingestion
 
-**Subject:** close the bootstrap-staleness gap that prevents `bm-desh` from keeping any live shreds today. Pull and apply agave incremental snapshots into the shipping columnar store, optionally on a continuous cadence after the server is up.
+**Subject:** close the bootstrap-staleness gap that prevents `bm`'s TVU phase from keeping any live shreds today. Pull and apply agave incremental snapshots into the `bm_store::AccountsStore` (the `apply_incremental` API has landed; the discovery/fetch front-end has not), optionally on a continuous cadence after the snapshot is loaded.
 
 **Status:** proposal, no code yet. Awaiting design approval.
 
