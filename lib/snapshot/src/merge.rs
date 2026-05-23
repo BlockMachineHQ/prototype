@@ -1,4 +1,4 @@
-//! Phases B/C/D of the snapshot build pipeline. Phase A (parse + scatter)
+//! Phases B/C of the snapshot build pipeline. Phase A (parse + scatter)
 //! lives in [`crate::av`]; this module turns the transient
 //! `shard_X.row.tmp` + `shard_X.data` files into the rocksdb-ready SSTs
 //! that `bm_store::AccountsStore::bulk_load` ingests.
@@ -10,11 +10,10 @@
 //!   row, read the blob bytes from `shard_X.data` and emit an
 //!   `AccountEmit` into the per-shard accounts SST builder. Meanwhile
 //!   bucket each `(owner, pubkey)` into the per-(owner-)shard
-//!   `shard_Y.owner.tmp` writer — same scatter the previous columnar
-//!   design did in Phase C, just folded into Phase B since the rows are
-//!   already in hand here.
+//!   `shard_Y.owner.tmp` writer — owner scatter folded in here since the
+//!   sorted rows are already in hand, avoiding a second walk.
 //!
-//! * **Phase D (owner-shard SST).** Per (owner-)shard: mmap-rw the
+//! * **Phase C (owner-shard SST).** Per (owner-)shard: mmap-rw the
 //!   `owner.tmp`, sort the 64-byte `OwnerIndexEntry`s by their full
 //!   byte order (which IS `(owner, account)` by struct layout), then
 //!   emit one owner SST whose keys are `owner ‖ account` and values are
@@ -50,9 +49,9 @@ use crate::av::{self, OwnerIndexEntry, Row, SHARD_COUNT};
 /// ~535 MiB on mainnet; 8-way parallel = ~4 GiB peak heap, fits 31 GiB.
 const SORT_PARALLELISM: usize = 8;
 
-/// Run phases B and D and return the SST paths ready for
+/// Run phases B and C and return the SST paths ready for
 /// `AccountsStore::bulk_load`. Phase A's outputs (`row.tmp`, `data`) are
-/// consumed and unlinked; Phase D's owner.tmp files are also unlinked.
+/// consumed and unlinked; Phase C's owner.tmp files are also unlinked.
 /// On success the only files left in `base` are the SSTs under
 /// `sst_dir` (typically `base/sst/`).
 ///
@@ -82,14 +81,13 @@ pub(super) fn finalize(
     let overall = Instant::now();
 
     // ---- Phase B: per (account-)shard accounts SST + scatter owners.
-    // Phase C of the old pipeline (owner_index scatter) is folded in
-    // here since we have the sorted rows in RAM and don't want to walk
-    // them twice.
+    // Owner scatter is folded in here since we have the sorted rows in
+    // RAM and don't want to walk them twice.
     tracing::info!("phase B: per-shard sort + dedup + SST + owner scatter");
     let phase_b = Instant::now();
 
     // Per-(owner-)shard owner.tmp BufWriters, shared across all
-    // account-shard workers via Mutex. Same shape as the old Phase C.
+    // account-shard workers via Mutex.
     let owner_writers: Vec<Mutex<BufWriter<File>>> = (0..SHARD_COUNT)
         .map(|i| -> anyhow::Result<_> {
             let path = av::owner_tmp_path(base, i);
@@ -110,7 +108,7 @@ pub(super) fn finalize(
             .collect::<anyhow::Result<Vec<_>>>()
     })?;
 
-    // Flush + drop owner_writers so Phase D can mmap-rw the same paths.
+    // Flush + drop owner_writers so Phase C can mmap-rw the same paths.
     for (i, m) in owner_writers.iter().enumerate() {
         m.lock()
             .unwrap()
@@ -128,9 +126,9 @@ pub(super) fn finalize(
         "phase B done",
     );
 
-    // ---- Phase D: per (owner-)shard sort + owner SST.
-    tracing::info!("phase D: per-owner-shard sort + SST");
-    let phase_d = Instant::now();
+    // ---- Phase C: per (owner-)shard sort + owner SST.
+    tracing::info!("phase C: per-owner-shard sort + SST");
+    let phase_c = Instant::now();
     let owner_ssts: Vec<std::path::PathBuf> = pool
         .install(|| {
             (0..SHARD_COUNT)
@@ -141,7 +139,7 @@ pub(super) fn finalize(
         .into_iter()
         .flatten()
         .collect();
-    tracing::info!(elapsed_s = phase_d.elapsed().as_secs(), "phase D done");
+    tracing::info!(elapsed_s = phase_c.elapsed().as_secs(), "phase C done");
 
     tracing::info!(
         total_accounts,
@@ -217,8 +215,7 @@ fn build_account_shard(
         .with_context(|| format!("mmap {}", data_path.display()))?;
 
     // Per-thread per-owner-shard local batches to amortize the
-    // owner_writers Mutex acquisition cost. Same pattern + same cap as
-    // the previous Phase C scatter.
+    // owner_writers Mutex acquisition cost.
     const BATCH_CAP: usize = 4096;
     let mut owner_batches: Vec<Vec<OwnerIndexEntry>> =
         (0..SHARD_COUNT).map(|_| Vec::with_capacity(BATCH_CAP)).collect();

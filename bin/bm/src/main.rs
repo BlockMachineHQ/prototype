@@ -60,6 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // empty store on first call, so we open + check + (maybe) drop before
     // unpack reopens the same path — rocksdb takes a file lock for the
     // lifetime of the open handle.
+    tracing::info!("phase 1: snapshot acquisition");
     let probe = bm_snapshot::open_store(&extract_dir)?;
     let store = if probe.bank_slot() != 0 {
         tracing::info!(
@@ -112,7 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // by shutdown() to bound the CRDS RSS leak across the long download,
     // so we reconnect here. Costs ~5-10 s of peer discovery; in exchange
     // gossip is only alive while we actually need it.
-    tracing::info!("re-joining gossip for TVU ingest");
+    tracing::info!("phase 2: re-joining gossip for TVU ingest");
     let gossip_table = GossipTable::connect(identity, &entrypoints, gossip_host, None)?;
     gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
     gossip_table.print_peers();
@@ -122,6 +123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Fail fast if any step can't deliver — verified TVU ingest with an
     // empty SlotPubkeys map silently discards every shred, which is
     // invisible at the metric level.
+    tracing::info!("phase 3: building leader schedule from store");
     let clock_view = store
         .get(&CLOCK_ID)?
         .ok_or("Clock sysvar missing from store")?;
@@ -185,6 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // via ContactInfo, and starts the receiver/prefilter/sigverify/decode
     // chain. Populate slot_pubkeys immediately so sigverify never sees an
     // empty map; anchor the prefilter so ancient repair-loop shreds drop.
+    tracing::info!("phase 4: starting TVU shred ingest");
     let exit = Arc::new(AtomicBool::new(false));
     let (mut stage, decoded_rx) = bm_shred::spawn(
         &gossip_table,

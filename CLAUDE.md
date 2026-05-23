@@ -84,7 +84,7 @@ lib/
                            scatter (owner, pubkey) entries into per-shard
                            owner.tmp files — filtered by the caller's
                            owner_filter (bin/bm: stake + vote only, drops
-                           99.9% of writes). Phase D: mmap_mut each owner.tmp,
+                           99.9% of writes). Phase C: mmap_mut each owner.tmp,
                            par_sort by 64-byte key, emit owner-shard SST.
                            mmap-rw is kept for resilience if the filter ever
                            widens. 8-way rayon parallelism.

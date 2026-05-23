@@ -139,10 +139,9 @@ pub fn unpack(
     let bank_slot = unpack::unpack_archive(archive_path, tx)?;
     tracing::info!(bank_slot, "snapshot bank slot identified");
 
-    let written = writer
+    writer
         .join()
         .map_err(|_| anyhow::anyhow!("scatter writer panicked"))??;
-    tracing::info!(written, "phase A drained");
 
     let sst_dir = extract_dir.join("sst");
     let handles = merge::finalize(extract_dir, &sst_dir, owner_filter)?;
@@ -159,12 +158,6 @@ pub fn unpack(
     // SST files were moved into the LSM during ingest; clean up the
     // (now-empty) scratch dir best-effort. Failure here is harmless.
     let _ = std::fs::remove_dir(&sst_dir);
-
-    tracing::info!(
-        bank_slot = store.bank_slot(),
-        accounts = store.len(),
-        "snapshot store ready",
-    );
 
     Ok(store)
 }
