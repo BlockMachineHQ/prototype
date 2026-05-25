@@ -6,8 +6,8 @@ Add a new `## Run RNNN` section per run. Reuse the schema. If a metric isn't cap
 
 ## Open questions
 
-- [ ] **`vote_with_stake=759` vs ~1.8–2k expected active mainnet validators.** Reproduces deterministically across R001 (cold) and R002 (warm) — same snapshot, same number. Suspect the warmup approximation in `bin/bm/src/leaders.rs` (Spike #12 memory) over-filters delegations still warming up at `clock_slot=421211337`. Worth a `grep` for the predicate and a sanity-check against agave's leader-schedule selection criteria.
-- [ ] **Phase B/C and `bulk_load` wall-times not captured in R001.** Next cold run, scroll back further or `tee` to a file so we have the full A→B→C→bulk_load breakdown.
+- [ ] **Low `vote_with_stake` persists across snapshots.** R001/R002 report `vote_with_stake=759` at `clock_slot=421211337`; R003 reports `vote_with_stake=776` at `clock_slot=422039182`. This is no longer just "same snapshot, same number" determinism. Suspect the warmup approximation in `bin/bm/src/leaders.rs` (Spike #12 memory) over-filters delegations still warming up. Worth a sanity-check against agave's leader-schedule selection criteria.
+- [ ] **Phase B/C and `bulk_load` wall-times not captured in R001.** R003 captures Phase B/C (`elapsed_s=507`) and RocksDB open+bulk-load (~6 s), but R001 still lacks the full A→B→C→bulk_load breakdown.
 
 ## Host baseline (`152.53.86.48`)
 
@@ -100,3 +100,76 @@ Identical to R001 — `vote_with_stake=759`, `vote_rejected=89`, `SlotPubkeys si
 
 - Validates the `<ledger_dir>/extracted/db/` reuse short-circuit in `bin/bm/src/main.rs` phase 1.
 - CRDS reach 1,000-target in ~6 s — peer-discovery is not the bottleneck on warm restarts.
+
+---
+
+## Run R003 — 2026-05-25 cold start (mainnet, full + incremental)
+
+**Type:** cold — archive fetch + full/incremental extract + rocksdb store build
+**Cmd:** `target/release/bm` (exact flags not captured)
+**Snapshot:** `full_slot=422012174`, `incremental_slot=422039182`, effective `bank_slot=422039182`, `epoch=976`, `unix_ts=1779700639`
+
+### Phase timing
+
+| Phase | Wall time | Notes |
+|---|---|---|
+| 1: snapshot acquisition | — | fetch start not captured; download tail shown at 95.0% → 99.8%, ~287.6 MB/s, `written=119097148448` |
+| 1.A: full + incremental extract / av scatter | **611 s** (~10 min 11 s) | `archives=2`; `av_count=450140`, `total=1146099814`, `accts_per_s=1875777`; incremental archive identified `bank_slot=422039182` |
+| 1.B+C: sort + dedup + owner scatter | **507 s** (~8 min 27 s) | `total_accounts=1131507972`, `accounts_ssts=256`, `owner_ssts=2` |
+| 1.D: rocksdb open + `bulk_load` | **~6 s** | `ssts ready` at 09:44:10.803Z, `snapshot store ready` at 09:44:17.265Z |
+| 2: re-join gossip for TVU | **~10 s** | CRDS populated 0 → 1,037 peers, target=1,000 |
+| 3: leader schedule | **~290 s** (~4 min 50 s) | dominated by stake owner scan; `phase 3` at 09:44:27.600Z, `leader schedule built` at 09:49:17.972Z |
+| 4: TVU bind | **<1 s** | 8 sockets, advertised `152.53.86.48:8000` |
+| **Snapshot pair ready → TVU running** | **~23 min 47 s** | 09:25:30.498Z → 09:49:17.980Z |
+
+### Incremental snapshot check
+
+| Check | Value |
+|---|---|
+| Full slot | `422012174` |
+| Incremental slot | `422039182` |
+| Incremental advance over full | **27,008 slots** |
+| Archives extracted | **2** |
+| Store bank slot after extract | **422039182** |
+| Result | **Bootstrap incremental path works**: the effective store slot is the incremental slot, not the full slot |
+
+### Ingest counters
+
+| Counter | Value |
+|---|---|
+| accounts in store | **1,131,507,972** (1.13 B) |
+| av_count (Phase A done) | 450,140 |
+| account rows before dedup | 1,146,099,814 |
+| dedup delta | 14,591,842 |
+
+### Leader schedule fingerprint
+
+| Counter | Value |
+|---|---|
+| `stake_accounts` | 1,553,228 |
+| `stake_decoded` | 1,553,221 |
+| `vote_in_store` | 6,813 |
+| **`vote_with_stake`** | **776** ⚠️ |
+| `vote_rejected` | 89 |
+| `total_stake` | 427,921,196,648,199,246 lamports (~427.92 M SOL) |
+| `SlotPubkeys` size | 24,818 |
+| schedule range | `[422039182, 422064000)` (rest of epoch 976) |
+
+### Comparison against R001/R002
+
+| Metric | R001 cold | R002 warm | R003 cold + incremental |
+|---|---:|---:|---:|
+| effective `bank_slot` | 421,211,337 | 421,211,337 | **422,039,182** |
+| accounts in store | 1,139,313,492 | same as R001 | 1,131,507,972 |
+| Phase A scatter | 657 s | skipped | **611 s** |
+| Phase B/C | — | skipped | **507 s** |
+| CRDS to target | — | ~6 s | **~10 s** |
+| leader schedule path | <1 s captured | <1 s captured | **~290 s captured** |
+| `vote_with_stake` | 759 | 759 | **776** |
+| `SlotPubkeys` size | 420,663 | 420,663 | **24,818** |
+
+### Notes
+
+- R003 validates the bootstrap-only incremental design: a compatible full + incremental pair was fetched, both archives were extracted, and the store opened at `bank_slot=422039182` rather than the full snapshot's `422012174`.
+- Incremental application is not enough, by itself, to make TVU fresh at startup. The bank sysvar timestamp (`2026-05-25T09:17:19Z`) is ~32 min behind `TVU shred ingest running` (`2026-05-25T09:49:17Z`), so a `bank_slot + 1024` prefilter window is still likely behind live shreds.
+- `SlotPubkeys size=24818` is expected for this snapshot position: the bank slot is near the end of epoch 976 (`epoch_end=422064000`), leaving only 24,818 slots in the current epoch.
