@@ -69,13 +69,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "rocksdb store populated; skipping gossip + download + unpack",
         );
         probe
-    } else if let Some(archive_path) = bm_snapshot::find_archive(&snapshot_archives_dir) {
+    } else if let Some(archive_paths) = bm_snapshot::find_archive(&snapshot_archives_dir) {
         drop(probe);
         tracing::info!(
-            archive = %archive_path.display(),
-            "snapshot archive present; skipping gossip + download",
+            archives = archive_paths.len(),
+            "matching snapshot archive pair present; skipping gossip + download",
         );
-        bm_snapshot::unpack(&archive_path, &extract_dir, &owner_filter)?
+        bm_snapshot::unpack(&archive_paths, &extract_dir, &owner_filter)?
     } else {
         drop(probe);
         tracing::info!(?entrypoints, "joining gossip for snapshot discovery");
@@ -84,22 +84,32 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
         gossip_table.print_peers();
 
-        let (slot, hash, peers) = bm_snapshot::discover(&gossip_table, snapshot_probe_timeout)?;
+        let snapshot_pair = bm_snapshot::discover(&gossip_table, snapshot_probe_timeout)?;
 
         // Free CRDS memory before the long download — at ~140 MB/min growth
         // on mainnet, gossip dominates RSS over a 30-min snapshot stream.
         gossip_table.shutdown();
         tracing::info!("gossip shut down; CRDS memory will release");
 
-        let archive_path = bm_snapshot::fetch(
-            (slot, hash, peers),
+        let full_slot = snapshot_pair.full_slot;
+        let full_hash = snapshot_pair.full_hash;
+        let incremental_slot = snapshot_pair.incremental_slot;
+        let incremental_hash = snapshot_pair.incremental_hash;
+        let archive_paths = bm_snapshot::fetch(
+            snapshot_pair,
             &snapshot_archives_dir,
             snapshot_connect_timeout,
             snapshot_min_peer_kbps,
         )?;
-        tracing::info!(slot, hash = %hash, "snapshot ready");
+        tracing::info!(
+            full_slot,
+            full_hash = %full_hash,
+            incremental_slot,
+            incremental_hash = %incremental_hash,
+            "snapshot pair ready",
+        );
 
-        bm_snapshot::unpack(&archive_path, &extract_dir, &owner_filter)?
+        bm_snapshot::unpack(&archive_paths, &extract_dir, &owner_filter)?
     };
 
     let bank_slot = store.bank_slot();

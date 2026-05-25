@@ -87,6 +87,63 @@ pub(super) fn run(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all ranked peers exhausted")))
 }
 
+pub(super) fn run_pair(
+    agent: &ureq::Agent,
+    peers: &[(Pubkey, SocketAddr)],
+    full_filename: &str,
+    full_dest: &Path,
+    incremental_filename: &str,
+    incremental_dest: &Path,
+    min_kbps: u64,
+) -> anyhow::Result<()> {
+    let full_tmp = full_dest.with_extension("partial");
+    let incremental_tmp = incremental_dest.with_extension("partial");
+
+    let full_agent = agent.clone();
+    let incremental_agent = agent.clone();
+
+    let (full_res, incremental_res) = thread::scope(|s| {
+        let full = thread::Builder::new()
+            .name("bm-snap-fetch-full".into())
+            .spawn_scoped(s, || {
+                run(&full_agent, peers, full_filename, full_dest, min_kbps)
+            })
+            .expect("spawn full snapshot fetch worker");
+        let incremental = thread::Builder::new()
+            .name("bm-snap-fetch-incremental".into())
+            .spawn_scoped(s, || {
+                run(
+                    &incremental_agent,
+                    peers,
+                    incremental_filename,
+                    incremental_dest,
+                    min_kbps,
+                )
+            })
+            .expect("spawn incremental snapshot fetch worker");
+
+        let full_res = full
+            .join()
+            .map_err(|_| anyhow::anyhow!("full snapshot fetch worker panicked"))
+            .and_then(|r| r);
+        let incremental_res = incremental
+            .join()
+            .map_err(|_| anyhow::anyhow!("incremental snapshot fetch worker panicked"))
+            .and_then(|r| r);
+
+        (full_res, incremental_res)
+    });
+
+    if full_res.is_err() || incremental_res.is_err() {
+        let _ = std::fs::remove_file(&full_tmp);
+        let _ = std::fs::remove_file(&incremental_tmp);
+    }
+
+    full_res.map_err(|e| anyhow::anyhow!("full snapshot download failed: {e:#}"))?;
+    incremental_res.map_err(|e| anyhow::anyhow!("incremental snapshot download failed: {e:#}"))?;
+    Ok(())
+}
+
 // PROBE_PARALLELISM caps concurrent probes so we don't drown the local
 // downlink. Under contention each probe under-reports absolute throughput,
 // but the relative ranking is preserved as long as contention is symmetric,

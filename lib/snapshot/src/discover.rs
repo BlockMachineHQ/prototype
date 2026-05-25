@@ -14,7 +14,7 @@ const DISCOVERY_PARALLELISM: usize = 16;
 pub(super) fn run(
     gossip_table: &GossipTable,
     agent: &ureq::Agent,
-) -> anyhow::Result<(Slot, Hash, Vec<(Pubkey, SocketAddr)>)> {
+) -> anyhow::Result<super::SnapshotPair> {
     let candidates: Vec<(Pubkey, SocketAddr)> = gossip_table
         .all_peers()
         .iter()
@@ -93,73 +93,152 @@ pub(super) fn run(
         res_rx.iter().collect()
     });
 
-    let mut buckets: HashMap<(Slot, Hash), Vec<(Pubkey, SocketAddr)>> = HashMap::new();
+    select_pair(results)
+}
+
+fn select_pair(results: Vec<ProbeResult>) -> anyhow::Result<super::SnapshotPair> {
+    let mut buckets: HashMap<PairKey, Vec<(Pubkey, SocketAddr)>> = HashMap::new();
     for pr in results {
+        if pr.incremental.base_slot != pr.full.slot {
+            continue;
+        }
+
         tracing::info!(
             peer = %pr.pubkey,
             addr = %pr.rpc_addr,
-            name = %pr.resolved_name,
-            slot = pr.slot,
+            full_name = %pr.full_name,
+            incremental_name = %pr.incremental_name,
+            full_slot = pr.full.slot,
+            incremental_slot = pr.incremental.slot,
             "snapshot probe ok",
         );
         buckets
-            .entry((pr.slot, pr.hash))
+            .entry(PairKey {
+                full_slot: pr.full.slot,
+                full_hash: pr.full.hash,
+                incremental_slot: pr.incremental.slot,
+                incremental_hash: pr.incremental.hash,
+            })
             .or_default()
             .push((pr.pubkey, pr.rpc_addr));
     }
 
     if buckets.is_empty() {
-        anyhow::bail!("no reachable snapshot peers found");
+        anyhow::bail!(
+            "no reachable peers found with a compatible full + incremental snapshot pair"
+        );
     }
 
-    let ((slot, hash), peers) = buckets
+    let (pair, peers) = buckets
         .into_iter()
-        .max_by(|(key_a, peers_a), (key_b, peers_b)| {
-            peers_a
-                .len()
-                .cmp(&peers_b.len())
-                .then_with(|| key_a.0.cmp(&key_b.0))
+        .max_by(|(pair_a, peers_a), (pair_b, peers_b)| {
+            pair_a
+                .incremental_slot
+                .cmp(&pair_b.incremental_slot)
+                .then_with(|| peers_a.len().cmp(&peers_b.len()))
+                .then_with(|| pair_a.full_slot.cmp(&pair_b.full_slot))
         })
         .expect("non-empty by check above");
 
-    Ok((slot, hash, peers))
+    Ok(super::SnapshotPair {
+        full_slot: pair.full_slot,
+        full_hash: pair.full_hash,
+        incremental_slot: pair.incremental_slot,
+        incremental_hash: pair.incremental_hash,
+        peers,
+    })
 }
 
 struct ProbeResult {
     pubkey: Pubkey,
     rpc_addr: SocketAddr,
-    resolved_name: String,
-    slot: Slot,
-    hash: Hash,
+    full_name: String,
+    incremental_name: String,
+    full: FullSnapshotName,
+    incremental: IncrementalSnapshotName,
 }
 
 fn probe_peer(agent: &ureq::Agent, pubkey: Pubkey, rpc_addr: SocketAddr) -> Option<ProbeResult> {
-    let probe_url = format!("http://{}/snapshot.tar.bz2", rpc_addr);
-    let resp = agent.head(&probe_url).call().ok()?;
+    let full_name = resolve_snapshot_name(agent, rpc_addr, "snapshot.tar.bz2")?;
+    let incremental_name = resolve_snapshot_name(agent, rpc_addr, "incremental-snapshot.tar.bz2")?;
+    let full = parse_full_snapshot_name(&full_name)?;
+    let incremental = parse_incremental_snapshot_name(&incremental_name)?;
 
-    if resp.status() != 200 {
+    if incremental.base_slot != full.slot {
         return None;
     }
-
-    let final_url = resp.get_url();
-    let fname = final_url.rsplit('/').next()?;
-    let (slot, hash) = parse_snapshot_name(fname)?;
 
     Some(ProbeResult {
         pubkey,
         rpc_addr,
-        resolved_name: fname.to_string(),
+        full_name,
+        incremental_name,
+        full,
+        incremental,
+    })
+}
+
+fn resolve_snapshot_name(
+    agent: &ureq::Agent,
+    rpc_addr: SocketAddr,
+    endpoint: &str,
+) -> Option<String> {
+    let probe_url = format!("http://{}/{}", rpc_addr, endpoint);
+    let resp = agent.head(&probe_url).call().ok()?;
+    if resp.status() != 200 {
+        return None;
+    }
+    let final_url = resp.get_url();
+    final_url.rsplit('/').next().map(str::to_string)
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct PairKey {
+    full_slot: Slot,
+    full_hash: Hash,
+    incremental_slot: Slot,
+    incremental_hash: Hash,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct FullSnapshotName {
+    pub slot: Slot,
+    pub hash: Hash,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct IncrementalSnapshotName {
+    pub base_slot: Slot,
+    pub slot: Slot,
+    pub hash: Hash,
+}
+
+pub(super) fn parse_full_snapshot_name(name: &str) -> Option<FullSnapshotName> {
+    let name = name.strip_suffix(".tar.zst")?;
+    let name = name.strip_prefix("snapshot-")?;
+    let (slot_str, hash_str) = name.split_once('-')?;
+    let slot: Slot = slot_str.parse().ok()?;
+    let hash = parse_hash(hash_str)?;
+    Some(FullSnapshotName { slot, hash })
+}
+
+pub(super) fn parse_incremental_snapshot_name(name: &str) -> Option<IncrementalSnapshotName> {
+    let name = name.strip_suffix(".tar.zst")?;
+    let name = name.strip_prefix("incremental-snapshot-")?;
+    let (base_slot_str, rest) = name.split_once('-')?;
+    let (slot_str, hash_str) = rest.split_once('-')?;
+    let base_slot: Slot = base_slot_str.parse().ok()?;
+    let slot: Slot = slot_str.parse().ok()?;
+    let hash = parse_hash(hash_str)?;
+    Some(IncrementalSnapshotName {
+        base_slot,
         slot,
         hash,
     })
 }
 
-fn parse_snapshot_name(name: &str) -> Option<(Slot, Hash)> {
-    let name = name.strip_suffix(".tar.zst")?;
-    let name = name.strip_prefix("snapshot-")?;
-    let (slot_str, hash_str) = name.split_once('-')?;
-    let slot: Slot = slot_str.parse().ok()?;
+fn parse_hash(hash_str: &str) -> Option<Hash> {
     let hash_bytes = bs58::decode(hash_str).into_vec().ok()?;
     let bytes: [u8; 32] = hash_bytes.try_into().ok()?;
-    Some((slot, Hash::from(bytes)))
+    Some(Hash::from(bytes))
 }

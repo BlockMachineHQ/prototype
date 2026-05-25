@@ -232,6 +232,10 @@ fn build_account_shard(
         }
         last_pk = Some(row.pubkey);
 
+        if row.meta.lamports == 0 {
+            return None;
+        }
+
         // Empty owner_set means "index everything"; non-empty means
         // skip accounts whose owner isn't in the consumer's interest
         // set. On mainnet bin/bm passes [stake, vote] which drops
