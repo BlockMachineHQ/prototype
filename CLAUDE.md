@@ -201,8 +201,8 @@ lib/
 
 The user maintains exhaustive agave pipeline maps with file:line citations:
 
-- `~/Projects/SolanaValidators/agave/gossip_to_accounts_pipeline.md` — control plane: ip-echo, gossip, CRDS, snapshot download, bank reconstruction, BankForks lifecycle, AccountsDb, geyser threading model.
-- `~/Projects/SolanaValidators/agave/shred_ingestion_pipeline.md` — data plane: TVU sockets, ShredFetchStage, sigverify, FEC recovery, deshred, repair protocol, blockstore_processor.
+- `/Users/aniket/Projects/Solana/agave/gossip_to_accounts_pipeline.md` — control plane: ip-echo, gossip, CRDS, snapshot download, bank reconstruction, BankForks lifecycle, AccountsDb, geyser threading model.
+- `/Users/aniket/Projects/Solana/agave/shred_ingestion_pipeline.md` — data plane: TVU sockets, ShredFetchStage, sigverify, FEC recovery, deshred, repair protocol, blockstore_processor.
 
 Read these BEFORE re-implementing any pipeline stage.
 

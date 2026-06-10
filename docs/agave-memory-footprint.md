@@ -2,7 +2,7 @@
 
 **Subject:** Where agave's ~200–500GB of resident memory actually goes on mainnet, and what BlockMachine's replay process can skip by construction.
 
-**Scope:** mainnet steady-state. Numbers are order-of-magnitude. Cites are against the agave tree at `~/Projects/SolanaValidators/agave` (release-tracking branch); file:line will drift across releases but the structural costs are stable.
+**Scope:** mainnet steady-state. Numbers are order-of-magnitude. Cites are against the agave tree at `/Users/aniket/Projects/Solana/agave` (release-tracking branch); file:line will drift across releases but the structural costs are stable.
 
 ## TL;DR
 

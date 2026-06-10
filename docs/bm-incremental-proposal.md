@@ -414,7 +414,7 @@ pub fn unpack_many(
 
 - `docs/bm-store-architecture.md` — current columnar store design and §11 empirical timings.
 - `docs/bm-store-proposal.md` — the design discussion that produced the current store; §2.2 covers the in-RAM index sizing argument relevant to bm-replay.
-- `~/Projects/SolanaValidators/agave/gossip_to_accounts_pipeline.md` — agave's incremental snapshot production, CRDS `SnapshotHashes` advertisement, snapshot loader.
+- `/Users/aniket/Projects/Solana/agave/gossip_to_accounts_pipeline.md` — agave's incremental snapshot production, CRDS `SnapshotHashes` advertisement, snapshot loader.
 - `lib/snapshot/src/discover.rs` — current full-snapshot HEAD-probe pattern.
 - `lib/snapshot/src/{unpack,av,merge}.rs` — Phase A / B / C / D pipeline that an incremental's accounts ride through unchanged.
 - `lib/wire/src/snapshot.rs` — wire-protocol contract; `GetInfo` is the natural surface for any future "applied incremental slot" field.
