@@ -27,9 +27,10 @@ use std::{
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use solana_clock::Slot;
-use solana_entry::entry::Entry;
+use solana_entry::entry::{Entry, MaxDataShredsLen};
 use solana_ledger::shred::{ReedSolomonCache, Shred, Shredder, layout};
 use solana_streamer::packet::PacketBatch;
+use wincode::{Deserialize as _, containers::Vec as WincodeVec};
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const LOG_CADENCE: Duration = Duration::from_secs(5);
@@ -42,7 +43,11 @@ const MAX_BUFFERED_SETS: usize = 4096;
 #[derive(Debug, Clone)]
 pub struct DecodedFecSet {
     pub slot: Slot,
+    pub parent_slot: Slot,
     pub fec_set_index: u32,
+    pub first_shred_index: u32,
+    pub last_shred_index: u32,
+    pub last_in_slot: bool,
     pub entries: Vec<Entry>,
 }
 
@@ -196,6 +201,25 @@ fn try_finalize(
     // `Shred::payload()` returns `&Payload`, and `Payload: AsRef<[u8]>` —
     // hand it directly to avoid a Vec<&[u8]> indirection that confuses
     // the trait inference.
+    let Some(first_data_shred) = data_shreds.first() else {
+        stats.deshred_errors += 1;
+        return None;
+    };
+    let Some(last_data_shred) = data_shreds.last() else {
+        stats.deshred_errors += 1;
+        return None;
+    };
+    let parent_slot = match first_data_shred.parent() {
+        Ok(parent) => parent,
+        Err(_) => {
+            stats.parse_errors += 1;
+            return None;
+        }
+    };
+    let first_shred_index = first_data_shred.index();
+    let last_shred_index = last_data_shred.index();
+    let last_in_slot = data_shreds.iter().any(Shred::last_in_slot);
+
     let bytes: Vec<u8> = match Shredder::deshred(data_shreds.iter().map(|s| s.payload())) {
         Ok(b) => b,
         Err(_) => {
@@ -204,7 +228,7 @@ fn try_finalize(
         }
     };
 
-    let entries: Vec<Entry> = match bincode::deserialize(&bytes) {
+    let entries: Vec<Entry> = match <WincodeVec<Entry, MaxDataShredsLen>>::deserialize(&bytes) {
         Ok(e) => e,
         Err(_) => {
             stats.bincode_errors += 1;
@@ -214,7 +238,11 @@ fn try_finalize(
 
     Some(DecodedFecSet {
         slot: key.0,
+        parent_slot,
         fec_set_index: key.1,
+        first_shred_index,
+        last_shred_index,
+        last_in_slot,
         entries,
     })
 }

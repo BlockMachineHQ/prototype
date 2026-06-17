@@ -89,6 +89,7 @@ solana-svm-feature-set = { version = "=4.0.0-beta.7", features = ["agave-unstabl
 solana-svm-transaction = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
 solana-svm-type-overrides = "=4.0.0-beta.7"
 solana-program-runtime = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-runtime-transaction = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
 solana-compute-budget = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
 solana-builtins = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
 solana-system-program = "=4.0.0-beta.7"
@@ -150,6 +151,9 @@ bytemuck = { version = "=1.25.0", features = ["derive"] }
 # accounts, on-chain Sysvar::from_account_info). Already in tree transitively;
 # pinning to that version avoids duplicates.
 bincode = "=1.3.3"
+# Agave beta.7 shreds serialize Entry batches with wincode, not plain bincode.
+# Pin to the already-resolved 0.4 line used by solana-entry/ledger.
+wincode = "=0.4.9"
 serde = { version = "=1.0.228", features = ["derive"] }
 # Receiver half of solana-streamer's EvictingSender is a crossbeam Receiver;
 # the version pin matches what the rest of the stack already resolves to.

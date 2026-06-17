@@ -19,3 +19,4 @@ crossbeam-channel = { workspace = true }
 lazy-lru = { workspace = true }
 rayon = { workspace = true }
 tracing = { workspace = true }
+wincode = { workspace = true }

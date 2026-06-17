@@ -14,6 +14,7 @@ edition.workspace = true
 
 [dependencies]
 bm-gossip = { workspace = true }
+bm-replay = { workspace = true }
 bm-shred = { workspace = true }
 bm-snapshot = { workspace = true }
 bm-store = { workspace = true }

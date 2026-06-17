@@ -102,6 +102,25 @@ Created `lib/replay` with:
   - executes sanitized transactions
   - stages final writable / rollback account writes into overlay
 
+### TVU Replay Wiring Slice
+
+- `bm_shred::DecodedFecSet` now carries replay assembly metadata:
+  - `parent_slot`
+  - `first_shred_index`
+  - `last_shred_index`
+  - `last_in_slot`
+- Shred decode now deserializes entry batches with Agave beta.7's `wincode` shape instead of plain bincode.
+- Added `bm_replay::spawn_feed`:
+  - buffers decoded FEC sets by slot in RAM
+  - releases only contiguous complete slots whose `parent_slot` matches `ReplayDriver::current_slot()`
+  - sanitizes transactions with the existing `StoreAddressLoader`
+  - verifies transaction signatures before execution
+  - executes transaction entries through `ReplayDriver`
+  - advances the TVU prefilter root/max slot after each replayed slot
+- `bin/bm` now initializes the replay overlay/driver before reconnecting TVU gossip, so TVU sockets are started as soon as the TVU gossip connection is ready.
+- `bin/bm` attaches the replay feed instead of the placeholder decoded-shred drain.
+- No shred disk/blockstore was added. Live shreds, FEC sets, and decoded slots remain RAM-only; replay account commits flush to the existing `bm-store` RocksDB.
+
 ## Validation Passed
 
 Run commands already passed:
@@ -113,6 +132,24 @@ cargo check --workspace
 cargo test -p bm-replay
 cargo test -p bm-snapshot
 git diff --check
+```
+
+Additional run commands passed for the TVU replay wiring slice:
+
+```sh
+cargo check -p bm-shred
+cargo check -p bm-replay
+cargo check -p bm
+cargo test -p bm-replay
+cargo check --workspace
+git diff --check
+```
+
+Duplicate count remained at baseline:
+
+```sh
+cargo tree -d 2>/dev/null | rg '^[a-z]' | sort -u | wc -l
+# result: 173
 ```
 
 Also checked duplicate count:
@@ -135,7 +172,10 @@ Known placeholders:
 - Snapshot manifest seed parser exists, but `ReplayDriver` does not use it yet.
 - Does not compute/verify lt-hash or bank hash yet.
 - Does not execute slot sysvar writes yet.
-- Does not handle repair/slot assembly/rooting yet.
+- Slot assembly is RAM-only and only follows a complete parent-linked chain from the current replay slot.
+- Does not handle repair/backfill/root selection yet.
+- Does not verify PoH/tick counts yet.
+- Live TVU replay can stall if the immediate child chain from the snapshot slot was missed before sockets came up.
 
 Do not wire it into `bin/bm` as production replay until these are replaced.
 

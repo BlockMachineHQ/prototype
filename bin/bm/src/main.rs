@@ -19,6 +19,7 @@ use solana_sdk_ids::{stake, vote};
 const CLOCK_ID: Pubkey = pubkey!("SysvarC1ock11111111111111111111111111111111");
 /// `SysvarEpochSchedu1e111111111111111111111111`
 const EPOCH_SCHEDULE_ID: Pubkey = pubkey!("SysvarEpochSchedu1e111111111111111111111111");
+const REPLAY_MAX_HOT_ACCOUNTS: usize = 1_000_000;
 
 // Plain sync entry. The substrate is thread-based — gossip, snapshot
 // fetch/unpack, shred receivers, prefilter, sigverify, decode — all OS
@@ -112,24 +113,16 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         bm_snapshot::unpack(&archive_paths, &extract_dir, &owner_filter)?
     };
 
+    let store = Arc::new(store);
     let bank_slot = store.bank_slot();
     tracing::info!(bank_slot, accounts = store.len(), "snapshot store ready",);
 
-    // ---- Phase 2: fresh gossip for TVU. The snap-phase table was consumed
-    // by shutdown() to bound the CRDS RSS leak across the long download,
-    // so we reconnect here. Costs ~5-10 s of peer discovery; in exchange
-    // gossip is only alive while we actually need it.
-    tracing::info!("phase 2: re-joining gossip for TVU ingest");
-    let gossip_table = GossipTable::connect(identity, &entrypoints, gossip_host, None)?;
-    gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
-    gossip_table.print_peers();
-
-    // ---- Phase 3: leader schedule, direct from the in-process store.
+    // ---- Phase 2: leader schedule, direct from the in-process store.
     //
     // Fail fast if any step can't deliver — verified TVU ingest with an
     // empty SlotPubkeys map silently discards every shred, which is
     // invisible at the metric level.
-    tracing::info!("phase 3: building leader schedule from store");
+    tracing::info!("phase 2: building leader schedule from store");
     let clock_view = store
         .get(&CLOCK_ID)?
         .ok_or("Clock sysvar missing from store")?;
@@ -147,9 +140,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "clock + epoch_schedule loaded",
     );
 
-    let stake_accounts = scan_to_account_shared(&store, &stake::id())?;
+    let stake_accounts = scan_to_account_shared(store.as_ref(), &stake::id())?;
     tracing::info!(stake = stake_accounts.len(), "stake accounts loaded");
-    let vote_accounts = scan_to_account_shared(&store, &vote::id())?;
+    let vote_accounts = scan_to_account_shared(store.as_ref(), &vote::id())?;
     tracing::info!(vote = vote_accounts.len(), "vote accounts loaded");
 
     let (schedule, stats) =
@@ -192,11 +185,39 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "SlotPubkeys map ready",
     );
 
-    // ---- Phase 4: TVU ingest. bm_shred::spawn binds sockets, advertises
+    // ---- Phase 3: replay driver. This is initialized before TVU gossip
+    // reconnects so ingest can start immediately once the TVU sockets are
+    // advertised.
+    tracing::info!("phase 3: initializing replay driver");
+    let (overlay_store, overlay_flush) = bm_replay::OverlayStore::spawn(
+        store.clone(),
+        owner_filter.to_vec(),
+        REPLAY_MAX_HOT_ACCOUNTS,
+    );
+    let overlay_store = Arc::new(overlay_store);
+    let driver = bm_replay::ReplayDriver::new(overlay_store.clone(), bank_slot, clock.epoch);
+    driver.refresh_sysvar_cache();
+    tracing::info!(
+        bank_slot,
+        epoch = clock.epoch,
+        max_hot_accounts = REPLAY_MAX_HOT_ACCOUNTS,
+        "replay driver ready",
+    );
+
+    // ---- Phase 4: fresh gossip + TVU ingest. The snap-phase table was
+    // consumed by shutdown() to bound the CRDS RSS leak across the long
+    // download, so we reconnect here. Costs ~5-10 s of peer discovery; in
+    // exchange gossip is only alive while we actually need it.
+    tracing::info!("phase 4: re-joining gossip for TVU ingest");
+    let gossip_table = GossipTable::connect(identity, &entrypoints, gossip_host, None)?;
+    gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
+    gossip_table.print_peers();
+
+    // ---- Phase 5: TVU ingest. bm_shred::spawn binds sockets, advertises
     // via ContactInfo, and starts the receiver/prefilter/sigverify/decode
     // chain. Populate slot_pubkeys immediately so sigverify never sees an
     // empty map; anchor the prefilter so ancient repair-loop shreds drop.
-    tracing::info!("phase 4: starting TVU shred ingest");
+    tracing::info!("phase 5: starting TVU shred ingest");
     let exit = Arc::new(AtomicBool::new(false));
     let (mut stage, decoded_rx) = bm_shred::spawn(
         &gossip_table,
@@ -215,9 +236,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "TVU shred ingest running; ctrl-c to stop",
     );
 
-    // Drain decoded FEC sets in this binary — replay is a separate
-    // milestone. The drain logs aggregate stats every 10 s.
-    stage.attach_thread(bm_shred::spawn_drain(decoded_rx));
+    stage.attach_thread(bm_replay::spawn_feed(
+        decoded_rx,
+        driver,
+        stage.filter.clone(),
+        exit.clone(),
+    ));
+    drop(overlay_store);
 
     // ---- Block until ctrl-c or daily watchdog.
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
@@ -239,6 +264,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     exit.store(true, Ordering::Relaxed);
     stage.join();
+    if let Err(e) = overlay_flush.join() {
+        tracing::warn!(?e, "replay flush worker join failed");
+    }
     gossip_table.shutdown();
 
     Ok(())
@@ -250,8 +278,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 /// Building via `Account { .. }.into()` moves `view.data` (the `From`
 /// impl wraps it in `Arc::new`); the alternative path
 /// `AccountSharedData::new + set_data_from_slice` clones, costing
-/// ~1.5M extra allocations on bootstrap. `rent_epoch` is 0; bm-store's
-/// AccountRecord header has no slot for it.
+/// ~1.5M extra allocations on bootstrap.
 fn scan_to_account_shared(
     store: &AccountsStore,
     owner: &Pubkey,
@@ -263,7 +290,7 @@ fn scan_to_account_shared(
             data: view.data,
             owner: view.owner,
             executable: view.executable,
-            rent_epoch: 0,
+            rent_epoch: view.rent_epoch,
         }
         .into();
         accounts.push((view.pubkey, shared));
