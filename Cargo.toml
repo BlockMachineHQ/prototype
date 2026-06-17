@@ -14,6 +14,9 @@ bm-snapshot = { path = "lib/snapshot" }
 # ingest is the only path fast enough to match Phase A's 670 MB/s scatter;
 # naive Put is 5–10× slower.
 bm-store = { path = "lib/store" }
+# SVM-direct replay layer: consumes decoded FEC sets, executes transactions
+# against bm-store via solana-svm, and produces verified bit-identical state.
+bm-replay = { path = "lib/replay" }
 # Protobuf-generated Yellowstone types staged for the future gRPC binary.
 # No runtime client or server today; the previous hand-rolled snapshot
 # wire protocol was deleted when bin/bm replaced the snap+desh split.
@@ -75,6 +78,48 @@ solana-leader-schedule = { version = "=4.0.0-beta.7", features = ["agave-unstabl
 # `VoteAccount::try_from(AccountSharedData)` and `VoteAccountsHashMap` —
 # inputs to `LeaderSchedule::new`. Same gate.
 solana-vote = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+# SVM-direct replay stack. These are already resolved transitively through
+# solana-ledger/solana-runtime at beta.7; declaring them here lets bm-replay
+# use the same crates directly without introducing a second Solana stack.
+agave-feature-set = "=4.0.0-beta.7"
+agave-syscalls = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-svm = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-svm-callback = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-svm-feature-set = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-svm-transaction = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-svm-type-overrides = "=4.0.0-beta.7"
+solana-program-runtime = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-compute-budget = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-builtins = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-system-program = "=4.0.0-beta.7"
+solana-vote-program = "=4.0.0-beta.7"
+solana-bpf-loader-program = "=4.0.0-beta.7"
+solana-compute-budget-program = "=4.0.0-beta.7"
+solana-loader-v4-program = "=4.0.0-beta.7"
+solana-zk-token-proof-program = "=4.0.0-beta.7"
+solana-zk-elgamal-proof-program = "=4.0.0-beta.7"
+
+# SDK shapes needed by the SVM replay glue. Pins match the versions already
+# present in Cargo.lock, avoiding new duplicate solana-* nodes.
+solana-message = "=3.1.0"
+solana-instruction = "=3.4.0"
+solana-system-interface = "=2.0.0"
+solana-system-transaction = "=3.0.0"
+solana-rent = "=3.1.0"
+solana-fee-structure = "=3.0.0"
+solana-transaction = "=3.1.0"
+solana-transaction-error = "=3.2.0"
+solana-address-lookup-table-interface = { version = "=3.0.1", features = ["bincode", "bytemuck"] }
+
+# Verification / epoch-boundary leaf math. All are already in the lockfile;
+# these are type/math crates only and do not instantiate Bank/AccountsDb.
+solana-lattice-hash = "=4.0.0-beta.7"
+solana-inflation = "=3.1.0"
+solana-epoch-rewards-hasher = "=3.1.0"
+solana-epoch-rewards = "=3.0.1"
+solana-slot-hashes = "=3.0.1"
+solana-slot-history = "=3.0.0"
+solana-sysvar = "=3.1.1"
 # StakeStateV2 + Delegation. We bincode-deserialize stake-account data from
 # the snapshot to recover (voter_pubkey, stake) tuples and aggregate per
 # vote account. `serde` feature enables the serde derive on StakeStateV2.

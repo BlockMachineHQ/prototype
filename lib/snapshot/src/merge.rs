@@ -166,8 +166,7 @@ fn build_account_shard(
     let row_path = av::row_tmp_path(base, shard);
     let data_path = av::data_path(base, shard);
 
-    let row_file = File::open(&row_path)
-        .with_context(|| format!("open {}", row_path.display()))?;
+    let row_file = File::open(&row_path).with_context(|| format!("open {}", row_path.display()))?;
     let row_len = row_file.metadata()?.len();
     if row_len == 0 {
         // Empty shard — emit an empty SST so bulk_load doesn't have to
@@ -209,16 +208,17 @@ fn build_account_shard(
     });
 
     // mmap data file read-only for blob payload sourcing.
-    let data_file = File::open(&data_path)
-        .with_context(|| format!("open {}", data_path.display()))?;
+    let data_file =
+        File::open(&data_path).with_context(|| format!("open {}", data_path.display()))?;
     let data_mmap = unsafe { MmapOptions::new().map(&data_file) }
         .with_context(|| format!("mmap {}", data_path.display()))?;
 
     // Per-thread per-owner-shard local batches to amortize the
     // owner_writers Mutex acquisition cost.
     const BATCH_CAP: usize = 4096;
-    let mut owner_batches: Vec<Vec<OwnerIndexEntry>> =
-        (0..SHARD_COUNT).map(|_| Vec::with_capacity(BATCH_CAP)).collect();
+    let mut owner_batches: Vec<Vec<OwnerIndexEntry>> = (0..SHARD_COUNT)
+        .map(|_| Vec::with_capacity(BATCH_CAP))
+        .collect();
     let mut scatter_err: Option<anyhow::Error> = None;
 
     let mut last_pk: Option<[u8; 32]> = None;
@@ -247,11 +247,9 @@ fn build_account_shard(
                 account: row.pubkey,
             });
             if owner_batches[owner_shard].len() >= BATCH_CAP {
-                if let Err(e) = flush_owner_batch(
-                    owner_shard,
-                    &mut owner_batches[owner_shard],
-                    owner_writers,
-                ) {
+                if let Err(e) =
+                    flush_owner_batch(owner_shard, &mut owner_batches[owner_shard], owner_writers)
+                {
                     scatter_err = Some(e);
                     return None;
                 }
@@ -264,6 +262,7 @@ fn build_account_shard(
         Some(AccountEmit {
             pubkey: row.pubkey,
             lamports: row.meta.lamports,
+            rent_epoch: row.meta.rent_epoch,
             owner: row.meta.owner,
             executable: row.meta.executable != 0,
             data: &data_mmap[blob_off..blob_end],
@@ -288,10 +287,8 @@ fn build_account_shard(
     drop(data_mmap);
     drop(data_file);
 
-    std::fs::remove_file(&row_path)
-        .with_context(|| format!("unlink {}", row_path.display()))?;
-    std::fs::remove_file(&data_path)
-        .with_context(|| format!("unlink {}", data_path.display()))?;
+    std::fs::remove_file(&row_path).with_context(|| format!("unlink {}", row_path.display()))?;
+    std::fs::remove_file(&data_path).with_context(|| format!("unlink {}", data_path.display()))?;
 
     Ok((sst_path, kept))
 }
@@ -373,8 +370,7 @@ fn build_owner_shard(
 
     drop(mmap);
     drop(file);
-    std::fs::remove_file(&tmp_path)
-        .with_context(|| format!("unlink {}", tmp_path.display()))?;
+    std::fs::remove_file(&tmp_path).with_context(|| format!("unlink {}", tmp_path.display()))?;
 
     Ok(Some(sst_path))
 }

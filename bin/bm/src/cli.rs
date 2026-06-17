@@ -11,7 +11,6 @@ use solana_net_utils::PortRange;
 pub struct CliArgs {
     // ---- Gossip / identity (both snap-phase discovery and TVU-phase
     //      ingest bind a GossipTable; identity + entrypoints are shared).
-
     /// Gossip entrypoints (host:port). Defaults to mainnet-beta.
     #[arg(
         long,
@@ -64,12 +63,11 @@ pub struct CliArgs {
         long,
         env = "GOSSIP_TARGET_PEER_COUNT",
         help_heading = "Gossip",
-        default_value = "200",
+        default_value = "200"
     )]
     pub peer_discovery_target: usize,
 
     // ---- Snapshot acquisition (Phase 1).
-
     /// Directory to download snapshot archives into.
     #[arg(
         long,
@@ -117,12 +115,11 @@ pub struct CliArgs {
         long,
         env = "SNAPSHOT_MIN_PEER_KBPS",
         help_heading = "Snapshot",
-        default_value = "200",
+        default_value = "200"
     )]
     pub snapshot_min_peer_kbps: u64,
 
     // ---- TVU ingest (Phase 3).
-
     /// TVU UDP port range. Mirrors agave's validator port range default.
     /// Multi-bind allocates `tvu_num_sockets` sockets within this range
     /// using SO_REUSEPORT.
@@ -142,7 +139,7 @@ pub struct CliArgs {
         long,
         env = "TVU_NUM_SOCKETS",
         help_heading = "TVU",
-        default_value = "8",
+        default_value = "8"
     )]
     pub tvu_num_sockets: usize,
 
@@ -173,8 +170,12 @@ pub fn parse_port_range(s: &str) -> Result<PortRange, String> {
     let (lo, hi) = s
         .split_once('-')
         .ok_or_else(|| format!("expected LO-HI, got {s:?}"))?;
-    let lo = lo.parse::<u16>().map_err(|e| format!("low port {lo:?}: {e}"))?;
-    let hi = hi.parse::<u16>().map_err(|e| format!("high port {hi:?}: {e}"))?;
+    let lo = lo
+        .parse::<u16>()
+        .map_err(|e| format!("low port {lo:?}: {e}"))?;
+    let hi = hi
+        .parse::<u16>()
+        .map_err(|e| format!("high port {hi:?}: {e}"))?;
     if lo >= hi {
         return Err(format!("port range must have lo < hi, got {lo}-{hi}"));
     }

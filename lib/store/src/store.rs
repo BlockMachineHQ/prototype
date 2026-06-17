@@ -2,11 +2,7 @@
 //! (pubkey → AccountRecord), `owner_index` (owner‖pubkey → ε for prefix
 //! scans), `meta` (small literal keys like `bank_slot`, `len`, `version`).
 //!
-//! Write-once-read-many: the store is built by `bulk_load` (called once by
-//! `bm_snapshot::unpack`) and is read-only after. `commit_slot` and
-//! `apply_incremental` are not implemented today — they were preemptive
-//! surface for a replay layer that doesn't exist yet, and when it lands
-//! the write API gets re-added shaped for that consumer.
+//! Built by `bulk_load` from a snapshot, then advanced by replay commits.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -33,7 +29,7 @@ pub(crate) const META_VERSION: &[u8] = b"version";
 /// Bumped on any incompatible change to the on-disk layout (CF set, key
 /// encoding, record format). Open() errors out on mismatch — bm-store is
 /// a derived artifact; rebuild rather than migrate.
-pub(crate) const SCHEMA_VERSION: u32 = 1;
+pub(crate) const SCHEMA_VERSION: u32 = 2;
 
 /// Owner-index keys are owner[32] ‖ pubkey[32]; the owner prefix is what
 /// `scan_by_owner` iterates over.
@@ -45,9 +41,19 @@ const OWNER_PREFIX_LEN: usize = 32;
 pub struct AccountView {
     pub pubkey: Pubkey,
     pub lamports: u64,
+    pub rent_epoch: u64,
     pub owner: Pubkey,
     pub executable: bool,
     pub data: Vec<u8>,
+}
+
+pub struct AccountWrite<'a> {
+    pub pubkey: Pubkey,
+    pub lamports: u64,
+    pub rent_epoch: u64,
+    pub owner: Pubkey,
+    pub executable: bool,
+    pub data: &'a [u8],
 }
 
 pub struct AccountsStore {
@@ -135,6 +141,7 @@ impl AccountsStore {
         Ok(Some(AccountView {
             pubkey: *pubkey,
             lamports: view.lamports,
+            rent_epoch: view.rent_epoch,
             owner: Pubkey::new_from_array(view.owner),
             executable: view.executable,
             data: view.data.to_vec(),
@@ -152,9 +159,8 @@ impl AccountsStore {
     /// index by default; scoped to `{stake, vote}` by bin/bm). Calling
     /// scan_by_owner with an owner not in that set returns 0.
     ///
-    /// No MVCC snapshot, no owner-orphan re-read: the store is
-    /// write-once-read-many today, so concurrent writers and
-    /// owner-change orphans don't exist.
+    /// Replay commits maintain owner-index entries for the owners passed to
+    /// `commit_slot`; callers should not scan owners outside that set.
     pub fn scan_by_owner<F>(&self, owner: &Pubkey, mut f: F) -> Result<u64>
     where
         F: FnMut(AccountView) -> bool,
@@ -185,12 +191,13 @@ impl AccountsStore {
             }
             let account_bytes: [u8; 32] = key[32..64].try_into().expect("len-checked");
 
-            let bytes = self.db.get_cf(&accounts_cf, account_bytes)?.ok_or_else(|| {
-                StoreError::Malformed {
+            let bytes = self
+                .db
+                .get_cf(&accounts_cf, account_bytes)?
+                .ok_or_else(|| StoreError::Malformed {
                     cf: CF_ACCOUNTS,
                     reason: "owner_index references missing account".into(),
-                }
-            })?;
+                })?;
             let view = encode::read_record(&bytes).map_err(|reason| StoreError::Malformed {
                 cf: CF_ACCOUNTS,
                 reason: reason.into(),
@@ -199,6 +206,7 @@ impl AccountsStore {
             let av = AccountView {
                 pubkey,
                 lamports: view.lamports,
+                rent_epoch: view.rent_epoch,
                 owner: Pubkey::new_from_array(view.owner),
                 executable: view.executable,
                 data: view.data.to_vec(),
@@ -249,6 +257,105 @@ impl AccountsStore {
         let mut batch = WriteBatch::default();
         batch.put_cf(&meta_cf, META_BANK_SLOT, bank_slot.to_le_bytes());
         batch.put_cf(&meta_cf, META_LEN, total.to_le_bytes());
+        self.db.write(batch)?;
+        Ok(())
+    }
+
+    /// Atomically apply one rooted replay commit.
+    ///
+    /// `indexed_owners` scopes the secondary index maintenance. Empty means
+    /// index every owner; bin/bm will pass `[stake, vote]` to keep the index
+    /// skinny while still supporting rewards and leader-schedule scans.
+    pub fn commit_slot(
+        &self,
+        bank_slot: Slot,
+        indexed_owners: &[Pubkey],
+        writes: &[AccountWrite<'_>],
+        deletes: &[Pubkey],
+    ) -> Result<()> {
+        let accounts_cf = self
+            .db
+            .cf_handle(CF_ACCOUNTS)
+            .ok_or(StoreError::MissingCf(CF_ACCOUNTS))?;
+        let owner_cf = self
+            .db
+            .cf_handle(CF_OWNER)
+            .ok_or(StoreError::MissingCf(CF_OWNER))?;
+        let meta_cf = self
+            .db
+            .cf_handle(CF_META)
+            .ok_or(StoreError::MissingCf(CF_META))?;
+
+        let mut len = self.len();
+        let mut batch = WriteBatch::default();
+
+        for pubkey in deletes {
+            if let Some(old_bytes) = self.db.get_cf(&accounts_cf, pubkey.as_array())? {
+                let old =
+                    encode::read_record(&old_bytes).map_err(|reason| StoreError::Malformed {
+                        cf: CF_ACCOUNTS,
+                        reason: reason.into(),
+                    })?;
+                let old_owner = Pubkey::new_from_array(old.owner);
+                batch.delete_cf(&accounts_cf, pubkey.as_array());
+                if owner_is_indexed(&old_owner, indexed_owners) {
+                    batch.delete_cf(&owner_cf, owner_key(&old_owner, pubkey));
+                }
+                len = len.saturating_sub(1);
+            }
+        }
+
+        for write in writes {
+            let old_owner = match self.db.get_cf(&accounts_cf, write.pubkey.as_array())? {
+                Some(old_bytes) => {
+                    let old = encode::read_record(&old_bytes).map_err(|reason| {
+                        StoreError::Malformed {
+                            cf: CF_ACCOUNTS,
+                            reason: reason.into(),
+                        }
+                    })?;
+                    Some(Pubkey::new_from_array(old.owner))
+                }
+                None => None,
+            };
+
+            if write.lamports == 0 {
+                if let Some(old_owner) = old_owner {
+                    batch.delete_cf(&accounts_cf, write.pubkey.as_array());
+                    if owner_is_indexed(&old_owner, indexed_owners) {
+                        batch.delete_cf(&owner_cf, owner_key(&old_owner, &write.pubkey));
+                    }
+                    len = len.saturating_sub(1);
+                }
+                continue;
+            }
+
+            if let Some(old_owner) = old_owner {
+                if old_owner != write.owner && owner_is_indexed(&old_owner, indexed_owners) {
+                    batch.delete_cf(&owner_cf, owner_key(&old_owner, &write.pubkey));
+                }
+            } else {
+                len = len.saturating_add(1);
+            }
+
+            if owner_is_indexed(&write.owner, indexed_owners) {
+                batch.put_cf(&owner_cf, owner_key(&write.owner, &write.pubkey), []);
+            }
+
+            let mut encoded = Vec::new();
+            encode::write_record(
+                &mut encoded,
+                write.lamports,
+                write.rent_epoch,
+                write.owner.as_array(),
+                write.executable,
+                write.data,
+            );
+            batch.put_cf(&accounts_cf, write.pubkey.as_array(), &encoded);
+        }
+
+        batch.put_cf(&meta_cf, META_BANK_SLOT, bank_slot.to_le_bytes());
+        batch.put_cf(&meta_cf, META_LEN, len.to_le_bytes());
         self.db.write(batch)?;
         Ok(())
     }
@@ -330,6 +437,17 @@ fn parse_u32_le(bytes: &[u8], cf: &'static str, what: &'static str) -> Result<u3
     Ok(u32::from_le_bytes(buf))
 }
 
+fn owner_is_indexed(owner: &Pubkey, indexed_owners: &[Pubkey]) -> bool {
+    indexed_owners.is_empty() || indexed_owners.iter().any(|candidate| candidate == owner)
+}
+
+fn owner_key(owner: &Pubkey, pubkey: &Pubkey) -> [u8; 64] {
+    let mut key = [0u8; 64];
+    key[..32].copy_from_slice(owner.as_array());
+    key[32..].copy_from_slice(pubkey.as_array());
+    key
+}
+
 fn num_cpus() -> i32 {
     std::thread::available_parallelism()
         .map(|n| n.get() as i32)
@@ -403,6 +521,7 @@ mod tests {
         struct Synth {
             pubkey: [u8; 32],
             lamports: u64,
+            rent_epoch: u64,
             owner: [u8; 32],
             executable: bool,
             data: Vec<u8>,
@@ -418,6 +537,7 @@ mod tests {
             all.push(Synth {
                 pubkey: pk,
                 lamports: i as u64 + 1,
+                rent_epoch: i as u64 + 77,
                 owner,
                 executable: i % 13 == 0,
                 data,
@@ -441,6 +561,7 @@ mod tests {
             let emits = group.iter().map(|s| AccountEmit {
                 pubkey: s.pubkey,
                 lamports: s.lamports,
+                rent_epoch: s.rent_epoch,
                 owner: s.owner,
                 executable: s.executable,
                 data: &s.data,
@@ -461,11 +582,8 @@ mod tests {
         }
         let mut owner_ssts = Vec::new();
         for (shard, mut group) in owner_shards {
-            group.sort_by(|a, b| {
-                a.owner.cmp(&b.owner).then_with(|| a.pubkey.cmp(&b.pubkey))
-            });
-            let path =
-                crate::sst::build_owner_shard_sst(scratch.path(), shard, group).unwrap();
+            group.sort_by(|a, b| a.owner.cmp(&b.owner).then_with(|| a.pubkey.cmp(&b.pubkey)));
+            let path = crate::sst::build_owner_shard_sst(scratch.path(), shard, group).unwrap();
             owner_ssts.push(path);
         }
 
@@ -486,6 +604,7 @@ mod tests {
             let pk = Pubkey::new_from_array(s.pubkey);
             let view = store.get(&pk).unwrap().expect("ingested");
             assert_eq!(view.lamports, s.lamports);
+            assert_eq!(view.rent_epoch, s.rent_epoch);
             assert_eq!(view.owner.as_array(), &s.owner);
             assert_eq!(view.executable, s.executable);
             assert_eq!(view.data, s.data);
@@ -494,13 +613,82 @@ mod tests {
         // Per-owner count == sum of indices we put in.
         for owner_bytes in &owners {
             let owner_pk = Pubkey::new_from_array(*owner_bytes);
-            let expected = all
-                .iter()
-                .filter(|s| s.owner == *owner_bytes)
-                .count() as u64;
+            let expected = all.iter().filter(|s| s.owner == *owner_bytes).count() as u64;
             let count = store.scan_by_owner(&owner_pk, |_| true).unwrap();
             assert_eq!(count, expected, "owner {:?}", owner_bytes);
         }
     }
 
+    #[test]
+    fn commit_slot_writes_deletes_and_maintains_owner_index() {
+        let dir = tempdir().unwrap();
+        let store = AccountsStore::open(dir.path()).unwrap();
+        let owner_a = Pubkey::new_unique();
+        let owner_b = Pubkey::new_unique();
+        let pk_a = Pubkey::new_unique();
+        let pk_b = Pubkey::new_unique();
+
+        let indexed = [owner_a, owner_b];
+        store
+            .commit_slot(
+                10,
+                &indexed,
+                &[
+                    AccountWrite {
+                        pubkey: pk_a,
+                        lamports: 100,
+                        rent_epoch: 1,
+                        owner: owner_a,
+                        executable: false,
+                        data: b"alpha",
+                    },
+                    AccountWrite {
+                        pubkey: pk_b,
+                        lamports: 200,
+                        rent_epoch: 2,
+                        owner: owner_a,
+                        executable: true,
+                        data: b"beta",
+                    },
+                ],
+                &[],
+            )
+            .unwrap();
+
+        assert_eq!(store.bank_slot(), 10);
+        assert_eq!(store.len(), 2);
+        let view_b = store.get(&pk_b).unwrap().expect("second write");
+        assert_eq!(view_b.lamports, 200);
+        assert_eq!(view_b.rent_epoch, 2);
+        assert_eq!(view_b.owner, owner_a);
+        assert_eq!(view_b.data, b"beta");
+        assert_eq!(store.scan_by_owner(&owner_a, |_| true).unwrap(), 2);
+
+        store
+            .commit_slot(
+                11,
+                &indexed,
+                &[AccountWrite {
+                    pubkey: pk_a,
+                    lamports: 300,
+                    rent_epoch: 3,
+                    owner: owner_b,
+                    executable: false,
+                    data: b"gamma",
+                }],
+                &[pk_b],
+            )
+            .unwrap();
+
+        assert_eq!(store.bank_slot(), 11);
+        assert_eq!(store.len(), 1);
+        assert!(store.get(&pk_b).unwrap().is_none());
+        let view = store.get(&pk_a).unwrap().expect("updated");
+        assert_eq!(view.lamports, 300);
+        assert_eq!(view.rent_epoch, 3);
+        assert_eq!(view.owner, owner_b);
+        assert_eq!(view.data, b"gamma");
+        assert_eq!(store.scan_by_owner(&owner_a, |_| true).unwrap(), 0);
+        assert_eq!(store.scan_by_owner(&owner_b, |_| true).unwrap(), 1);
+    }
 }

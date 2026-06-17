@@ -4,28 +4,30 @@
 //! ```text
 //! off  size  field
 //! 0    8     lamports: u64 LE
-//! 8    32    owner: [u8; 32]
-//! 40   1     executable: u8
-//! 41   3     _pad: [u8; 3]      (align next u32)
-//! 44   4     data_len: u32 LE
-//! 48   ..    data: [u8; data_len]
+//! 8    8     rent_epoch: u64 LE
+//! 16   32    owner: [u8; 32]
+//! 48   1     executable: u8
+//! 49   3     _pad: [u8; 3]      (align next u32)
+//! 52   4     data_len: u32 LE
+//! 56   ..    data: [u8; data_len]
 //! ```
 //!
-//! No `rent_epoch` (matches the columnar predecessor; wire serves 0).
 //! No per-record hash (no bank-hash verification, by design).
 
-pub const HEADER_LEN: usize = 48;
+pub const HEADER_LEN: usize = 56;
 
 const OFF_LAMPORTS: usize = 0;
-const OFF_OWNER: usize = 8;
-const OFF_EXECUTABLE: usize = 40;
-const OFF_DATA_LEN: usize = 44;
-const OFF_DATA: usize = 48;
+const OFF_RENT_EPOCH: usize = 8;
+const OFF_OWNER: usize = 16;
+const OFF_EXECUTABLE: usize = 48;
+const OFF_DATA_LEN: usize = 52;
+const OFF_DATA: usize = 56;
 
 /// Borrowed view over a freshly-decoded record. `data` aliases into the
 /// caller's buffer; copy out via `.to_vec()` when ownership is needed.
 pub struct RecordView<'a> {
     pub lamports: u64,
+    pub rent_epoch: u64,
     pub owner: [u8; 32],
     pub executable: bool,
     pub data: &'a [u8],
@@ -36,6 +38,7 @@ pub struct RecordView<'a> {
 pub fn write_record(
     out: &mut Vec<u8>,
     lamports: u64,
+    rent_epoch: u64,
     owner: &[u8; 32],
     executable: bool,
     data: &[u8],
@@ -49,6 +52,7 @@ pub fn write_record(
     out.reserve(HEADER_LEN + data.len());
 
     out.extend_from_slice(&lamports.to_le_bytes());
+    out.extend_from_slice(&rent_epoch.to_le_bytes());
     out.extend_from_slice(owner);
     out.push(executable as u8);
     out.extend_from_slice(&[0u8; 3]);
@@ -61,10 +65,15 @@ pub fn write_record(
 /// (`AccountsStore::get`) wraps into `StoreError::Malformed`.
 pub fn read_record(bytes: &[u8]) -> Result<RecordView<'_>, &'static str> {
     if bytes.len() < HEADER_LEN {
-        return Err("record shorter than 48-byte header");
+        return Err("record shorter than 56-byte header");
     }
     let lamports = u64::from_le_bytes(
         bytes[OFF_LAMPORTS..OFF_LAMPORTS + 8]
+            .try_into()
+            .expect("len-checked above"),
+    );
+    let rent_epoch = u64::from_le_bytes(
+        bytes[OFF_RENT_EPOCH..OFF_RENT_EPOCH + 8]
             .try_into()
             .expect("len-checked above"),
     );
@@ -84,6 +93,7 @@ pub fn read_record(bytes: &[u8]) -> Result<RecordView<'_>, &'static str> {
 
     Ok(RecordView {
         lamports,
+        rent_epoch,
         owner,
         executable,
         data,
@@ -94,11 +104,12 @@ pub fn read_record(bytes: &[u8]) -> Result<RecordView<'_>, &'static str> {
 mod tests {
     use super::*;
 
-    fn roundtrip(lamports: u64, owner: [u8; 32], executable: bool, data: &[u8]) {
+    fn roundtrip(lamports: u64, rent_epoch: u64, owner: [u8; 32], executable: bool, data: &[u8]) {
         let mut buf = Vec::new();
-        write_record(&mut buf, lamports, &owner, executable, data);
+        write_record(&mut buf, lamports, rent_epoch, &owner, executable, data);
         let view = read_record(&buf).unwrap();
         assert_eq!(view.lamports, lamports);
+        assert_eq!(view.rent_epoch, rent_epoch);
         assert_eq!(view.owner, owner);
         assert_eq!(view.executable, executable);
         assert_eq!(view.data, data);
@@ -106,29 +117,29 @@ mod tests {
 
     #[test]
     fn empty_data() {
-        roundtrip(0, [0xAA; 32], false, &[]);
+        roundtrip(0, 0, [0xAA; 32], false, &[]);
     }
 
     #[test]
     fn small_data() {
-        roundtrip(1_000_000, [0x42; 32], true, b"hello");
+        roundtrip(1_000_000, 42, [0x42; 32], true, b"hello");
     }
 
     #[test]
     fn ten_kib_data() {
         let data: Vec<u8> = (0..10 * 1024).map(|i| (i % 251) as u8).collect();
-        roundtrip(u64::MAX, [0x7F; 32], false, &data);
+        roundtrip(u64::MAX, u64::MAX - 1, [0x7F; 32], false, &data);
     }
 
     #[test]
     fn truncated_header_errors() {
-        assert!(read_record(&[0u8; 47]).is_err());
+        assert!(read_record(&[0u8; 55]).is_err());
     }
 
     #[test]
     fn data_len_mismatch_errors() {
         let mut buf = Vec::new();
-        write_record(&mut buf, 1, &[0; 32], false, b"abc");
+        write_record(&mut buf, 1, 0, &[0; 32], false, b"abc");
         buf.truncate(buf.len() - 1);
         assert!(read_record(&buf).is_err());
     }

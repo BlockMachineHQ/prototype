@@ -32,7 +32,9 @@ pub fn bind_tvu(
     let advertise_ip = cluster_info
         .my_contact_info()
         .gossip()
-        .ok_or_else(|| std::io::Error::other("ContactInfo has no gossip socket — gossip not started?"))?
+        .ok_or_else(|| {
+            std::io::Error::other("ContactInfo has no gossip socket — gossip not started?")
+        })?
         .ip();
 
     let bind_ip = match advertise_ip {

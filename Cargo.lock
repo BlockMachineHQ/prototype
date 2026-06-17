@@ -1120,6 +1120,60 @@ dependencies = [
 ]
 
 [[package]]
+name = "bm-replay"
+version = "0.1.0"
+dependencies = [
+ "agave-feature-set",
+ "agave-syscalls",
+ "bincode",
+ "bm-shred",
+ "bm-store",
+ "crossbeam-channel",
+ "rayon",
+ "solana-account",
+ "solana-address-lookup-table-interface",
+ "solana-bpf-loader-program",
+ "solana-builtins",
+ "solana-clock",
+ "solana-compute-budget",
+ "solana-compute-budget-program",
+ "solana-epoch-rewards",
+ "solana-epoch-rewards-hasher",
+ "solana-epoch-schedule",
+ "solana-fee-structure",
+ "solana-hash 4.2.0",
+ "solana-inflation",
+ "solana-instruction",
+ "solana-lattice-hash",
+ "solana-loader-v4-program",
+ "solana-message",
+ "solana-program-runtime",
+ "solana-pubkey 4.1.0",
+ "solana-rent 3.1.0",
+ "solana-sdk-ids",
+ "solana-slot-hashes",
+ "solana-slot-history",
+ "solana-stake-interface",
+ "solana-svm",
+ "solana-svm-callback",
+ "solana-svm-feature-set",
+ "solana-svm-transaction",
+ "solana-svm-type-overrides",
+ "solana-system-interface 2.0.0",
+ "solana-system-program",
+ "solana-system-transaction",
+ "solana-sysvar",
+ "solana-transaction",
+ "solana-transaction-error",
+ "solana-vote",
+ "solana-vote-program",
+ "solana-zk-elgamal-proof-program",
+ "solana-zk-token-proof-program",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
 name = "bm-shred"
 version = "0.1.0"
 dependencies = [

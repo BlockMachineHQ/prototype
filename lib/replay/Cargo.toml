@@ -1,0 +1,56 @@
+[package]
+name = "bm-replay"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bm-shred = { workspace = true }
+bm-store = { workspace = true }
+
+agave-feature-set = { workspace = true }
+agave-syscalls = { workspace = true }
+solana-account = { workspace = true }
+solana-address-lookup-table-interface = { workspace = true }
+solana-bpf-loader-program = { workspace = true }
+solana-builtins = { workspace = true }
+solana-clock = { workspace = true }
+solana-compute-budget = { workspace = true }
+solana-compute-budget-program = { workspace = true }
+solana-epoch-rewards = { workspace = true }
+solana-epoch-rewards-hasher = { workspace = true }
+solana-epoch-schedule = { workspace = true }
+solana-fee-structure = { workspace = true }
+solana-hash = { workspace = true }
+solana-inflation = { workspace = true }
+solana-instruction = { workspace = true }
+solana-lattice-hash = { workspace = true }
+solana-loader-v4-program = { workspace = true }
+solana-message = { workspace = true }
+solana-program-runtime = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-rent = { workspace = true }
+solana-sdk-ids = { workspace = true }
+solana-slot-hashes = { workspace = true }
+solana-slot-history = { workspace = true }
+solana-stake-interface = { workspace = true }
+solana-svm = { workspace = true }
+solana-svm-callback = { workspace = true }
+solana-svm-feature-set = { workspace = true }
+solana-svm-transaction = { workspace = true }
+solana-svm-type-overrides = { workspace = true }
+solana-sysvar = { workspace = true }
+solana-system-interface = { workspace = true }
+solana-system-program = { workspace = true }
+solana-system-transaction = { workspace = true }
+solana-transaction = { workspace = true }
+solana-transaction-error = { workspace = true }
+solana-vote = { workspace = true }
+solana-vote-program = { workspace = true }
+solana-zk-elgamal-proof-program = { workspace = true }
+solana-zk-token-proof-program = { workspace = true }
+
+bincode = { workspace = true }
+crossbeam-channel = { workspace = true }
+rayon = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

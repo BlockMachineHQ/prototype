@@ -68,7 +68,8 @@ pub fn build(
         }
     }
 
-    let mut vote_lookup: HashMap<Pubkey, AccountSharedData> = HashMap::with_capacity(vote_accounts.len());
+    let mut vote_lookup: HashMap<Pubkey, AccountSharedData> =
+        HashMap::with_capacity(vote_accounts.len());
     for (pk, account) in vote_accounts {
         vote_lookup.insert(*pk, account.clone());
     }

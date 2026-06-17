@@ -113,11 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
 
     let bank_slot = store.bank_slot();
-    tracing::info!(
-        bank_slot,
-        accounts = store.len(),
-        "snapshot store ready",
-    );
+    tracing::info!(bank_slot, accounts = store.len(), "snapshot store ready",);
 
     // ---- Phase 2: fresh gossip for TVU. The snap-phase table was consumed
     // by shutdown() to bound the CRDS RSS leak across the long download,
@@ -156,8 +152,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let vote_accounts = scan_to_account_shared(&store, &vote::id())?;
     tracing::info!(vote = vote_accounts.len(), "vote accounts loaded");
 
-    let (schedule, stats) = leaders::build(&clock, &epoch_schedule, &stake_accounts, &vote_accounts)
-        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+    let (schedule, stats) =
+        leaders::build(&clock, &epoch_schedule, &stake_accounts, &vote_accounts)
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
     tracing::info!(
         epoch = clock.epoch,
         slots_per_epoch = stats.slots_per_epoch,
@@ -184,7 +181,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         epoch_end,
     );
     if slot_pubkeys.is_empty() {
-        return Err("leader-slot map is empty for the requested window — refusing to ingest".into());
+        return Err(
+            "leader-slot map is empty for the requested window — refusing to ingest".into(),
+        );
     }
     tracing::info!(
         size = slot_pubkeys.len(),

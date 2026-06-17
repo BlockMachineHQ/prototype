@@ -16,7 +16,10 @@
 //! it in without restarting the stage.
 
 use std::{
-    sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{Builder, JoinHandle},
     time::{Duration, Instant},
 };
@@ -98,7 +101,18 @@ fn run(
     downstream: Sender<PacketBatch>,
     slot_pubkeys: SharedSlotPubkeys,
     pool: Arc<ThreadPool>,
-    cache: Arc<RwLock<LruCache<(solana_signature::Signature, solana_pubkey::Pubkey, solana_hash::Hash), ()>>>,
+    cache: Arc<
+        RwLock<
+            LruCache<
+                (
+                    solana_signature::Signature,
+                    solana_pubkey::Pubkey,
+                    solana_hash::Hash,
+                ),
+                (),
+            >,
+        >,
+    >,
     exit: Arc<AtomicBool>,
 ) {
     let mut last_log = Instant::now();

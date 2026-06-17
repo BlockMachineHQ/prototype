@@ -17,7 +17,8 @@
 //! by pubkey (last-write-wins), and emits a per-shard rocksdb SST that
 //! `bm-store` ingests into the accounts CF. The owner_index is built in
 //! the same pass over the deduped rows. `rent_epoch` is discarded; the
-//! 48-byte `bm_store::AccountRecord` header has no slot for it.
+//! `rent_epoch` is retained in the `bm_store::AccountRecord` header so replay
+//! loads can round-trip the same account shape the SVM sees.
 //!
 //! Single consumer is intentional: zstd decompression (~200–500 MB/s) is
 //! the producer bottleneck, parse+write is cheap. No Mutex needed —
@@ -48,6 +49,7 @@ pub const SHARD_COUNT: usize = 256;
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct DiskMetadata {
     pub lamports: u64,
+    pub rent_epoch: u64,
     pub owner: [u8; 32],
     pub executable: u8,
     pub _pad1: [u8; 7],
@@ -55,7 +57,7 @@ pub struct DiskMetadata {
     pub blob_len: u32,
     pub _pad2: [u8; 4],
 }
-const _: () = assert!(std::mem::size_of::<DiskMetadata>() == 64);
+const _: () = assert!(std::mem::size_of::<DiskMetadata>() == 72);
 
 #[repr(C, align(8))]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -77,7 +79,7 @@ pub struct Row {
     pub sort_av_id: u64,
     pub sort_av_offset: u64,
 }
-const _: () = assert!(std::mem::size_of::<Row>() == 120);
+const _: () = assert!(std::mem::size_of::<Row>() == 128);
 
 pub fn data_path(base: &Path, shard: usize) -> std::path::PathBuf {
     base.join(format!("shard_{:03}.data", shard))
@@ -153,7 +155,8 @@ impl Store {
         }
 
         for (i, w) in self.data.iter_mut().enumerate() {
-            w.flush().with_context(|| format!("flush shard_{:03}.data", i))?;
+            w.flush()
+                .with_context(|| format!("flush shard_{:03}.data", i))?;
         }
         for (i, w) in self.rows.iter_mut().enumerate() {
             w.flush()
@@ -189,7 +192,7 @@ impl Store {
             let pubkey = bytes::read_pubkey(buf, off + 16)
                 .ok_or_else(|| anyhow::anyhow!("av {slot}.{av_id}: short pubkey"))?;
 
-            // AccountMeta: lamports (u64), rent_epoch (u64, skipped),
+            // AccountMeta: lamports (u64), rent_epoch (u64),
             // owner ([u8; 32]), executable (u8). Layout relative to
             // ACCOUNT_META_OFFSET: 0..8 lamports, 8..16 rent_epoch,
             // 16..48 owner, 48..49 executable. Trailing 7B padding to
@@ -197,6 +200,8 @@ impl Store {
             let am = off + ACCOUNT_META_OFFSET;
             let lamports = bytes::read_u64_le(buf, am)
                 .ok_or_else(|| anyhow::anyhow!("av {slot}.{av_id}: short lamports"))?;
+            let rent_epoch = bytes::read_u64_le(buf, am + 8)
+                .ok_or_else(|| anyhow::anyhow!("av {slot}.{av_id}: short rent_epoch"))?;
             let owner = bytes::read_pubkey(buf, am + 16)
                 .ok_or_else(|| anyhow::anyhow!("av {slot}.{av_id}: short owner"))?;
             let executable = *buf
@@ -237,6 +242,7 @@ impl Store {
                 pubkey,
                 meta: DiskMetadata {
                     lamports,
+                    rent_epoch,
                     owner,
                     executable,
                     _pad1: [0; 7],

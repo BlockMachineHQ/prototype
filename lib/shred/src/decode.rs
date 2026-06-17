@@ -17,7 +17,10 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{Builder, JoinHandle},
     time::{Duration, Instant},
 };
@@ -77,11 +80,7 @@ struct DecoderStats {
     duplicate_shreds: u64,
 }
 
-fn run(
-    inbox: Receiver<PacketBatch>,
-    downstream: Sender<DecodedFecSet>,
-    exit: Arc<AtomicBool>,
-) {
+fn run(inbox: Receiver<PacketBatch>, downstream: Sender<DecodedFecSet>, exit: Arc<AtomicBool>) {
     // BTreeMap so aging by oldest slot is a cheap pop_first / range walk.
     let mut sets: BTreeMap<(Slot, u32), FecSetBuffer> = BTreeMap::new();
     let rs_cache = ReedSolomonCache::default();

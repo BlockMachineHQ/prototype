@@ -34,6 +34,7 @@ pub struct SstHandles {
 pub struct AccountEmit<'a> {
     pub pubkey: [u8; 32],
     pub lamports: u64,
+    pub rent_epoch: u64,
     pub owner: [u8; 32],
     pub executable: bool,
     pub data: &'a [u8],
@@ -70,6 +71,7 @@ where
         encode::write_record(
             &mut buf,
             emit.lamports,
+            emit.rent_epoch,
             &emit.owner,
             emit.executable,
             emit.data,
@@ -83,11 +85,7 @@ where
 
 /// Emit one owner-index SST for `shard` at `scratch_dir/owner_<shard>.sst`.
 /// `sorted` must be ascending by the concatenated `(owner, pubkey)` key.
-pub fn build_owner_shard_sst<I>(
-    scratch_dir: &Path,
-    shard: u8,
-    sorted: I,
-) -> Result<PathBuf>
+pub fn build_owner_shard_sst<I>(scratch_dir: &Path, shard: u8, sorted: I) -> Result<PathBuf>
 where
     I: IntoIterator<Item = OwnerEmit>,
 {
@@ -117,6 +115,7 @@ impl<'a> AccountSource for AccountEmit<'a> {
         AccountEmit {
             pubkey: self.pubkey,
             lamports: self.lamports,
+            rent_epoch: self.rent_epoch,
             owner: self.owner,
             executable: self.executable,
             data: self.data,
@@ -129,6 +128,7 @@ impl<'a> AccountSource for &AccountEmit<'a> {
         AccountEmit {
             pubkey: self.pubkey,
             lamports: self.lamports,
+            rent_epoch: self.rent_epoch,
             owner: self.owner,
             executable: self.executable,
             data: self.data,
@@ -152,6 +152,7 @@ mod tests {
             emits.push(AccountEmit {
                 pubkey: pk,
                 lamports: i as u64,
+                rent_epoch: i as u64 + 100,
                 owner: [9; 32],
                 executable: false,
                 data: &[],
