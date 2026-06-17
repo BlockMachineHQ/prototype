@@ -25,6 +25,10 @@ Correctness is non-negotiable. Optimize only things that do not affect account s
 
 ## Completed
 
+### Checkpoint
+
+- Committed the initial replay substrate checkpoint as `1921707 replay substrate checkpoint`.
+
 ### Dependencies / Workspace
 
 - Added `bm-replay` path dependency to the workspace.
@@ -69,6 +73,13 @@ Correctness is non-negotiable. Optimize only things that do not affect account s
 - `lib/snapshot/src/merge.rs` passes `rent_epoch` into `bm_store::AccountEmit`.
 - `lib/store/src/sst.rs` writes `rent_epoch` into SST account records.
 
+### Snapshot Manifest Seed Parser
+
+- Added `bm_snapshot::parse_manifest_seed` / `ManifestSeed` in `lib/snapshot/src/manifest.rs`.
+- Parser scans the snapshot archive tar stream for `snapshots/<slot>/<slot>` and bincode-deserializes the beta.7 bank manifest.
+- Re-declares minimal serde wire structs locally; does not depend on or instantiate `solana-runtime`, `Bank`, or `AccountsDb`.
+- Extracted seed fields include bank hash, parent hash, parent slot, accounts lt-hash, lamports-per-signature, blockhash queue seed, timing fields, epoch schedule, inflation, bank-hash stats, capitalization, transaction/signature counts, accounts data len, leader id, and delta flag.
+
 ### bm-replay
 
 Created `lib/replay` with:
@@ -100,6 +111,7 @@ cargo check -p bm-replay
 cargo test -p bm-store
 cargo check --workspace
 cargo test -p bm-replay
+cargo test -p bm-snapshot
 git diff --check
 ```
 
@@ -120,7 +132,7 @@ Known placeholders:
 - Uses `LAMPORTS_PER_SIGNATURE = 5000`.
 - Uses `Rent::default()`.
 - Does not derive feature set from feature accounts yet.
-- Does not use the snapshot manifest seed yet.
+- Snapshot manifest seed parser exists, but `ReplayDriver` does not use it yet.
 - Does not compute/verify lt-hash or bank hash yet.
 - Does not execute slot sysvar writes yet.
 - Does not handle repair/slot assembly/rooting yet.
@@ -138,6 +150,9 @@ Do not wire it into `bin/bm` as production replay until these are replaced.
 - `lib/store/src/store.rs`
 - `lib/snapshot/src/av.rs`
 - `lib/snapshot/src/merge.rs`
+- `lib/snapshot/src/manifest.rs`
+- `lib/snapshot/src/lib.rs`
+- `lib/snapshot/Cargo.toml`
 
 ## Existing / Formatter-Touched Diffs
 
@@ -154,25 +169,16 @@ Do not revert these unless explicitly asked. Treat them as unrelated formatting/
 
 ## Next Work
 
-### 1. Snapshot Manifest Seed Parser
+### 1. Wire Snapshot Manifest Seed
 
-Add parsing for the bank manifest at `snapshots/<slot>/<slot>`.
+Thread `bm_snapshot::parse_manifest_seed` into the snapshot bootstrap path and replay driver setup.
 
-Needed seed fields:
+Immediate needs:
 
-- snapshot bank hash
-- parent hash
-- accounts lt-hash
-- lamports per signature
-- blockhash queue seed
-- timing fields needed for Clock / inflation math if not already available elsewhere
-
-Reference source:
-
-- `/Users/aniket/Projects/Solana/agave-v4.0.0-beta.7/runtime/src/serde_snapshot.rs`
-- beta.7 only; do not port this from newer master by accident.
-
-Keep the parser minimal. Re-declare only the needed serde structs if possible. Avoid depending on or instantiating `solana-runtime` / `AccountsDb`.
+- Decide where the parsed `ManifestSeed` is persisted or returned alongside `AccountsStore`.
+- Replace replay fee placeholder with manifest/blockhash-queue lamports-per-signature state.
+- Replace replay timing/epoch/inflation placeholders with manifest-derived values where applicable.
+- Keep the parser tied to beta.7 reference layout; do not port from newer Agave by accident.
 
 ### 2. Replace Driver Placeholders
 

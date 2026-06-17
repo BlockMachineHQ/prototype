@@ -1,0 +1,492 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow};
+use serde::Deserialize;
+use solana_account::AccountSharedData;
+use solana_clock::{Epoch, Slot, UnixTimestamp};
+use solana_hash::Hash;
+use solana_lattice_hash::lt_hash::LtHash;
+use solana_pubkey::Pubkey;
+use tar::EntryType;
+
+const LT_HASH_ELEMENTS: usize = LtHash::NUM_ELEMENTS;
+
+#[derive(Clone, Debug)]
+pub struct ManifestSeed {
+    pub manifest_slot: Slot,
+    pub bank_slot: Slot,
+    pub bank_hash: Hash,
+    pub parent_hash: Hash,
+    pub parent_slot: Slot,
+    pub accounts_lt_hash: AccountsLtHashSeed,
+    pub lamports_per_signature: u64,
+    pub blockhash_queue: BlockhashQueueSeed,
+    pub fee_rate_governor: FeeRateGovernorSeed,
+    pub timing: TimingSeed,
+    pub epoch_schedule: EpochScheduleSeed,
+    pub inflation: InflationSeed,
+    pub bank_hash_stats: BankHashStatsSeed,
+    pub capitalization: u64,
+    pub transaction_count: u64,
+    pub signature_count: u64,
+    pub accounts_data_len: u64,
+    pub leader_id: Pubkey,
+    pub is_delta: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountsLtHashSeed(pub [u16; LT_HASH_ELEMENTS]);
+
+#[derive(Clone, Debug)]
+pub struct BlockhashQueueSeed {
+    pub last_hash_index: u64,
+    pub last_hash: Option<Hash>,
+    pub hashes: Vec<BlockhashEntrySeed>,
+    pub max_age: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlockhashEntrySeed {
+    pub hash: Hash,
+    pub lamports_per_signature: u64,
+    pub hash_index: u64,
+    pub timestamp: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct FeeRateGovernorSeed {
+    pub target_lamports_per_signature: u64,
+    pub target_signatures_per_slot: u64,
+    pub min_lamports_per_signature: u64,
+    pub max_lamports_per_signature: u64,
+    pub burn_percent: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct TimingSeed {
+    pub tick_height: u64,
+    pub max_tick_height: u64,
+    pub hashes_per_tick: Option<u64>,
+    pub ticks_per_slot: u64,
+    pub ns_per_slot: u128,
+    pub genesis_creation_time: UnixTimestamp,
+    pub slots_per_year: f64,
+    pub block_height: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct EpochScheduleSeed {
+    pub slots_per_epoch: u64,
+    pub leader_schedule_slot_offset: u64,
+    pub warmup: bool,
+    pub first_normal_epoch: u64,
+    pub first_normal_slot: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct InflationSeed {
+    pub initial: f64,
+    pub terminal: f64,
+    pub taper: f64,
+    pub foundation: f64,
+    pub foundation_term: f64,
+    pub _unused: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct BankHashStatsSeed {
+    pub num_updated_accounts: u64,
+    pub num_removed_accounts: u64,
+    pub num_lamports_stored: u64,
+    pub total_data_len: u64,
+    pub num_executable_accounts: u64,
+}
+
+pub fn parse_manifest_seed(archive_path: &Path) -> Result<ManifestSeed> {
+    let mut archive = {
+        let f =
+            File::open(archive_path).with_context(|| format!("open {}", archive_path.display()))?;
+        let buf = BufReader::with_capacity(8 * 1024 * 1024, f);
+        let zstd = zstd::stream::read::Decoder::new(buf)
+            .with_context(|| format!("zstd decode {}", archive_path.display()))?;
+        tar::Archive::new(zstd)
+    };
+
+    let mut seed: Option<ManifestSeed> = None;
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        let etype = entry.header().entry_type();
+        if !matches!(etype, EntryType::Regular | EntryType::Continuous) {
+            continue;
+        }
+
+        let path = entry.path()?.into_owned();
+        let Some(manifest_slot) = parse_manifest_path(&path) else {
+            continue;
+        };
+
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        let parsed = parse_manifest_bytes(manifest_slot, &bytes)
+            .with_context(|| format!("parse manifest {}", path.display()))?;
+        seed = Some(match seed {
+            Some(old) if old.manifest_slot > parsed.manifest_slot => old,
+            _ => parsed,
+        });
+    }
+
+    seed.ok_or_else(|| anyhow!("no snapshots/<slot>/<slot> manifest found in archive"))
+}
+
+pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<ManifestSeed> {
+    let (bank, accounts_db, extra): (SnapshotBank, SnapshotAccountsDbFields, SnapshotExtraFields) =
+        bincode::deserialize(bytes)?;
+
+    let SnapshotAccountsDbFields(
+        _storage,
+        _write_version,
+        accounts_db_slot,
+        bank_hash_info,
+        _historical_roots,
+        _historical_roots_with_hash,
+    ) = accounts_db;
+
+    anyhow::ensure!(
+        bank.slot == manifest_slot,
+        "manifest path slot {manifest_slot} does not match bank slot {}",
+        bank.slot
+    );
+    anyhow::ensure!(
+        accounts_db_slot == bank.slot,
+        "accounts-db slot {accounts_db_slot} does not match bank slot {}",
+        bank.slot
+    );
+    anyhow::ensure!(
+        bank.unused_epoch_stakes.is_empty(),
+        "legacy epoch stakes field is unexpectedly populated"
+    );
+
+    let accounts_lt_hash = extra
+        .accounts_lt_hash
+        .ok_or_else(|| anyhow!("manifest missing accounts_lt_hash"))?;
+
+    Ok(ManifestSeed {
+        manifest_slot,
+        bank_slot: bank.slot,
+        bank_hash: bank.hash,
+        parent_hash: bank.parent_hash,
+        parent_slot: bank.parent_slot,
+        accounts_lt_hash,
+        lamports_per_signature: extra.lamports_per_signature,
+        blockhash_queue: bank.blockhash_queue.into(),
+        fee_rate_governor: bank.fee_rate_governor,
+        timing: TimingSeed {
+            tick_height: bank.tick_height,
+            max_tick_height: bank.max_tick_height,
+            hashes_per_tick: bank.hashes_per_tick,
+            ticks_per_slot: bank.ticks_per_slot,
+            ns_per_slot: bank.ns_per_slot,
+            genesis_creation_time: bank.genesis_creation_time,
+            slots_per_year: bank.slots_per_year,
+            block_height: bank.block_height,
+        },
+        epoch_schedule: bank.epoch_schedule,
+        inflation: bank.inflation,
+        bank_hash_stats: bank_hash_info.stats,
+        capitalization: bank.capitalization,
+        transaction_count: bank.transaction_count,
+        signature_count: bank.signature_count,
+        accounts_data_len: bank.accounts_data_len,
+        leader_id: bank.leader_id,
+        is_delta: bank.is_delta,
+    })
+}
+
+fn parse_manifest_path(path: &Path) -> Option<Slot> {
+    let mut comps = path.components();
+    if comps.next()?.as_os_str() != "snapshots" {
+        return None;
+    }
+    let slot = comps.next()?.as_os_str().to_str()?.parse::<Slot>().ok()?;
+    if comps.next()?.as_os_str().to_str()? != slot.to_string() {
+        return None;
+    }
+    if comps.next().is_some() {
+        return None;
+    }
+    Some(slot)
+}
+
+impl From<SnapshotBlockhashQueue> for BlockhashQueueSeed {
+    fn from(queue: SnapshotBlockhashQueue) -> Self {
+        let mut hashes: Vec<BlockhashEntrySeed> = queue
+            .hashes
+            .into_iter()
+            .map(|(hash, info)| BlockhashEntrySeed {
+                hash,
+                lamports_per_signature: info.fee_calculator.lamports_per_signature,
+                hash_index: info.hash_index,
+                timestamp: info.timestamp,
+            })
+            .collect();
+        hashes.sort_unstable_by_key(|entry| entry.hash_index);
+        Self {
+            last_hash_index: queue.last_hash_index,
+            last_hash: queue.last_hash,
+            hashes,
+            max_age: queue.max_age,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AccountsLtHashSeed {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = AccountsLtHashSeed;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "{LT_HASH_ELEMENTS} u16 lt-hash elements")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut values = [0u16; LT_HASH_ELEMENTS];
+                for (i, value) in values.iter_mut().enumerate() {
+                    *value = seq
+                        .next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
+                }
+                Ok(AccountsLtHashSeed(values))
+            }
+        }
+
+        deserializer.deserialize_tuple(LT_HASH_ELEMENTS, Visitor)
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct SnapshotBank {
+    blockhash_queue: SnapshotBlockhashQueue,
+    _unused_ancestors: HashMap<Slot, usize>,
+    hash: Hash,
+    parent_hash: Hash,
+    parent_slot: Slot,
+    _hard_forks: SnapshotHardForks,
+    transaction_count: u64,
+    tick_height: u64,
+    signature_count: u64,
+    capitalization: u64,
+    max_tick_height: u64,
+    hashes_per_tick: Option<u64>,
+    ticks_per_slot: u64,
+    ns_per_slot: u128,
+    genesis_creation_time: UnixTimestamp,
+    slots_per_year: f64,
+    accounts_data_len: u64,
+    slot: Slot,
+    _unused_epoch: Epoch,
+    block_height: u64,
+    leader_id: Pubkey,
+    _unused_collector_fees: u64,
+    _unused_fee_calculator: u64,
+    fee_rate_governor: FeeRateGovernorSeed,
+    _unused_collected_rent: u64,
+    _unused_rent_collector: SnapshotRentCollector,
+    epoch_schedule: EpochScheduleSeed,
+    inflation: InflationSeed,
+    _stakes: SnapshotStakes<SnapshotDelegation>,
+    _unused_accounts: SnapshotUnusedAccounts,
+    unused_epoch_stakes: HashMap<Epoch, ()>,
+    is_delta: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct SnapshotBlockhashQueue {
+    last_hash_index: u64,
+    last_hash: Option<Hash>,
+    hashes: HashMap<Hash, SnapshotHashInfo>,
+    max_age: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct SnapshotHashInfo {
+    fee_calculator: SnapshotFeeCalculator,
+    hash_index: u64,
+    timestamp: u64,
+}
+
+#[derive(Deserialize)]
+struct SnapshotFeeCalculator {
+    lamports_per_signature: u64,
+}
+
+#[derive(Deserialize)]
+struct SnapshotHardForks {
+    _hard_forks: Vec<(u64, usize)>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotRentCollector {
+    _epoch: Epoch,
+    _epoch_schedule: EpochScheduleSeed,
+    _slots_per_year: f64,
+    _rent: SnapshotRent,
+}
+
+#[derive(Deserialize)]
+struct SnapshotRent {
+    _lamports_per_byte_year: u64,
+    _exemption_threshold: f64,
+    _burn_percent: u8,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct SnapshotStakes<T> {
+    vote_accounts: SnapshotVoteAccounts,
+    stake_delegations: Vec<(Pubkey, T)>,
+    unused: u64,
+    epoch: Epoch,
+    stake_history: SnapshotStakeHistory,
+}
+
+#[derive(Deserialize)]
+struct SnapshotVoteAccounts {
+    _vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>,
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct SnapshotStakeHistory(Vec<(Epoch, SnapshotStakeHistoryEntry)>);
+
+#[derive(Deserialize)]
+struct SnapshotStakeHistoryEntry {
+    _effective: u64,
+    _activating: u64,
+    _deactivating: u64,
+}
+
+#[derive(Deserialize)]
+struct SnapshotDelegation {
+    _voter_pubkey: Pubkey,
+    _stake: u64,
+    _activation_epoch: Epoch,
+    _deactivation_epoch: Epoch,
+    _warmup_cooldown_rate: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct SnapshotStake {
+    delegation: SnapshotDelegation,
+    credits_observed: u64,
+}
+
+#[derive(Deserialize)]
+struct SnapshotUnusedAccounts {
+    _unused1: HashSet<Pubkey>,
+    _unused2: HashSet<Pubkey>,
+    _unused3: HashMap<Pubkey, u64>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct SnapshotAccountsDbFields(
+    Vec<(Slot, Vec<SnapshotStorageEntry>)>,
+    u64,
+    Slot,
+    SnapshotBankHashInfo,
+    Vec<Slot>,
+    Vec<(Slot, Hash)>,
+);
+
+#[derive(Deserialize)]
+struct SnapshotStorageEntry {
+    _id: usize,
+    _accounts_current_len: usize,
+}
+
+#[derive(Deserialize)]
+struct SnapshotBankHashInfo {
+    _unused_accounts_delta_hash: [u8; 32],
+    _unused_accounts_hash: [u8; 32],
+    stats: BankHashStatsSeed,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct SnapshotExtraFields {
+    lamports_per_signature: u64,
+    _unused_incremental_snapshot_persistence: Option<SnapshotUnusedIncrementalSnapshotPersistence>,
+    _unused_epoch_accounts_hash: Option<Hash>,
+    versioned_epoch_stakes: Vec<(u64, SnapshotVersionedEpochStakes)>,
+    accounts_lt_hash: Option<AccountsLtHashSeed>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotUnusedIncrementalSnapshotPersistence {
+    _full_slot: u64,
+    _full_hash: [u8; 32],
+    _full_capitalization: u64,
+    _incremental_hash: [u8; 32],
+    _incremental_capitalization: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+enum SnapshotVersionedEpochStakes {
+    Current {
+        stakes: SnapshotStakes<SnapshotStake>,
+        total_stake: u64,
+        node_id_to_vote_accounts: HashMap<Pubkey, SnapshotNodeVoteAccounts>,
+        epoch_authorized_voters: HashMap<Pubkey, Pubkey>,
+    },
+}
+
+#[derive(Deserialize)]
+struct SnapshotNodeVoteAccounts {
+    _vote_accounts: Vec<Pubkey>,
+    _total_stake: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_path_requires_matching_leaf() {
+        assert_eq!(
+            parse_manifest_path(Path::new("snapshots/123/123")),
+            Some(123)
+        );
+        assert_eq!(parse_manifest_path(Path::new("snapshots/123/124")), None);
+        assert_eq!(parse_manifest_path(Path::new("snapshots/123/123/x")), None);
+        assert_eq!(parse_manifest_path(Path::new("accounts/123.0")), None);
+    }
+
+    #[test]
+    fn accounts_lt_hash_deserializes_fixed_tuple_without_vec_len() {
+        let mut bytes = Vec::with_capacity(LT_HASH_ELEMENTS * 2);
+        for i in 0..LT_HASH_ELEMENTS {
+            bytes.extend_from_slice(&(i as u16).to_le_bytes());
+        }
+
+        let hash: AccountsLtHashSeed = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(hash.0[0], 0);
+        assert_eq!(hash.0[17], 17);
+        assert_eq!(hash.0[LT_HASH_ELEMENTS - 1], (LT_HASH_ELEMENTS - 1) as u16);
+    }
+}

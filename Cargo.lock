@@ -1198,6 +1198,7 @@ name = "bm-snapshot"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bincode",
  "bm-gossip",
  "bm-store",
  "bs58",
@@ -1205,8 +1206,11 @@ dependencies = [
  "crossbeam-channel",
  "memmap2 0.9.10",
  "rayon",
+ "serde",
+ "solana-account",
  "solana-clock",
  "solana-hash 4.2.0",
+ "solana-lattice-hash",
  "solana-pubkey 4.1.0",
  "tar",
  "tracing",

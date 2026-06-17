@@ -2,10 +2,12 @@ mod av;
 mod bytes;
 mod discover;
 mod fetch;
+pub mod manifest;
 mod merge;
 mod unpack;
 
 pub use bm_store::{AccountView, AccountsStore};
+pub use manifest::{ManifestSeed, parse_manifest_seed};
 
 use bm_gossip::GossipTable;
 use crossbeam_channel::bounded;
