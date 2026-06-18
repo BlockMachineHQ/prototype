@@ -44,9 +44,13 @@ const REPAIR_RECV_TIMEOUT: Duration = Duration::from_millis(20);
 // needs broad peer-pool management (verify many peers, cap per-peer rate) — a
 // future redesign. Duplicate suppression rides on the cooldown + the window's
 // own missing-index tracking, so we do NOT scan in_flight per request.
-const REQUESTS_PER_TICK: usize = 32;
+const REQUESTS_PER_TICK: usize = 64;
 const MAX_REPAIR_TARGET_SLOTS: usize = 128;
 const MAX_MISSING_PER_SLOT: usize = 32;
+/// Keep exploring unverified peers until the verified pool reaches this size, so
+/// load spreads thinly (each peer throttles us if hit too hard). More verified
+/// peers = higher sustainable total request rate = faster catch-up.
+const VERIFIED_POOL_TARGET: usize = 192;
 /// Number of unknown slots above root to proactively probe each tick so repair
 /// can bootstrap an empty window and drive forward catch-up. See
 /// `ShredWindow::repair_targets`.
@@ -554,14 +558,33 @@ fn select_peer(
         return None;
     }
     // Prefer peers that have pong-verified us — unverified peers drop the first
-    // request and answer with a ping challenge instead of the shred. Fall back
-    // to the full round-robin set to keep bootstrapping fresh handshakes.
-    let pool: Vec<(Pubkey, SocketAddr)> = peers
-        .iter()
-        .copied()
-        .filter(|(_, addr)| verified.get(addr).is_some_and(|since| since.elapsed() < VERIFIED_TTL))
-        .collect();
-    let pool = if pool.is_empty() { &peers } else { &pool };
+    // request and answer with a ping challenge instead of the shred. But keep
+    // *growing* the verified pool: until it reaches the target, spend ~1/4 of
+    // picks probing unverified peers (each triggers a ping/pong that verifies
+    // them). A bigger verified pool lets us spread a higher total request rate
+    // thinly enough that no single peer throttles us.
+    let is_verified =
+        |addr: &SocketAddr| verified.get(addr).is_some_and(|since| since.elapsed() < VERIFIED_TTL);
+    let verified_pool: Vec<(Pubkey, SocketAddr)> =
+        peers.iter().copied().filter(|(_, addr)| is_verified(addr)).collect();
+
+    let explore = verified_pool.is_empty()
+        || (verified_pool.len() < VERIFIED_POOL_TARGET && *cursor % 4 == 0);
+    if explore {
+        let unverified: Vec<(Pubkey, SocketAddr)> =
+            peers.iter().copied().filter(|(_, addr)| !is_verified(addr)).collect();
+        if !unverified.is_empty() {
+            let peer = unverified[*cursor % unverified.len()];
+            *cursor = cursor.saturating_add(1);
+            return Some(peer);
+        }
+    }
+
+    let pool = if verified_pool.is_empty() {
+        &peers
+    } else {
+        &verified_pool
+    };
     let peer = pool[*cursor % pool.len()];
     *cursor = cursor.saturating_add(1);
     Some(peer)
