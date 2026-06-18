@@ -35,17 +35,26 @@ use crate::{
     window::{InsertResult, ShredWindow, SlotComplete, WindowError},
 };
 
-const REPAIR_TICK: Duration = Duration::from_millis(150);
-const REPAIR_RECV_TIMEOUT: Duration = Duration::from_millis(50);
-const REQUESTS_PER_TICK: usize = 16;
+const REPAIR_TICK: Duration = Duration::from_millis(100);
+const REPAIR_RECV_TIMEOUT: Duration = Duration::from_millis(20);
+// Catch-up throughput is bound by *per-peer* rate-limiting, not our total send
+// rate: flooding the small set of pong-verified peers (which we prefer) makes
+// them throttle us and responses collapse. So keep the per-tick budget moderate
+// (a few hundred req/s spread over verified peers). Real tip-following catch-up
+// needs broad peer-pool management (verify many peers, cap per-peer rate) — a
+// future redesign. Duplicate suppression rides on the cooldown + the window's
+// own missing-index tracking, so we do NOT scan in_flight per request.
+const REQUESTS_PER_TICK: usize = 32;
 const MAX_REPAIR_TARGET_SLOTS: usize = 128;
-const MAX_MISSING_PER_SLOT: usize = 16;
+const MAX_MISSING_PER_SLOT: usize = 32;
 /// Number of unknown slots above root to proactively probe each tick so repair
 /// can bootstrap an empty window and drive forward catch-up. See
 /// `ShredWindow::repair_targets`.
 const FRONTIER_PROBE_SLOTS: usize = 32;
 const REQUEST_COOLDOWN: Duration = Duration::from_millis(500);
-const REQUEST_EXPIRATION: Duration = Duration::from_secs(60);
+// Lenient enough to not drop a slow (throttled-peer) response as a nonce_miss,
+// but short enough to bound in_flight at moderate request rates.
+const REQUEST_EXPIRATION: Duration = Duration::from_secs(20);
 /// How long a peer stays "verified" after it pongs our handshake. Verified peers
 /// serve repair requests directly; unverified ones ping-challenge (and drop) the
 /// first request, so we route to verified peers whenever we have any.
@@ -254,6 +263,7 @@ fn run(
 
         if last_log.elapsed() >= LOG_CADENCE {
             verified.retain(|_, since| since.elapsed() < VERIFIED_TTL);
+            cooldowns.retain(|_, last| last.elapsed() < REQUEST_COOLDOWN);
             tracing::info!(
                 requests_sent = stats.requests_sent,
                 request_errors = stats.request_errors,
@@ -473,9 +483,6 @@ fn try_send_request(
     now: Instant,
     key: RequestKey,
 ) -> bool {
-    if in_flight.values().any(|request| request.key == key) {
-        return false;
-    }
     if cooldowns
         .get(&key)
         .is_some_and(|last| now.duration_since(*last) < REQUEST_COOLDOWN)
@@ -705,6 +712,7 @@ mod tests {
                 slot: 10,
                 index: 4,
             },
+            peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             expires: Instant::now(),
         };
         assert!(request.matches(10, 4));
