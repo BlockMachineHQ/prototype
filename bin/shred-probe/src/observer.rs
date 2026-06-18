@@ -27,6 +27,12 @@ use solana_streamer::streamer::StreamerReceiveStats;
 const RECV_TIMEOUT: Duration = Duration::from_millis(250);
 /// Drop slots more than this far below the highest verified slot to bound RAM.
 const PRUNE_KEEP_SLOTS: u64 = 4096;
+/// A coding shred's `num_data_shreds` (u16, LE) sits right after the 83-byte
+/// common header (`CodingShredHeader.num_data_shreds`). Reading it from a coding
+/// shred is how we learn a batch's data count even when the `data_complete`
+/// data shred was lost in transit.
+const CODING_NUM_DATA_START: usize = 83;
+const CODING_NUM_DATA_END: usize = 85;
 
 /// Cross-thread state shared with the tip tracker: the tracker publishes the
 /// live tip, the observer publishes the highest verified slot, and either side
@@ -283,6 +289,11 @@ fn process_batch(
             iv.coding += 1;
             obs.coding_indexes.insert(index);
             batch_obs.coding_recv += 1;
+            // Learn the batch's data count from the coding header — reliable even
+            // when the data_complete data shred was lost.
+            if batch_obs.num_data.is_none() {
+                batch_obs.num_data = coding_num_data(payload);
+            }
             if !batch_obs.resolved {
                 batch_obs.shreds.push(shred);
             }
@@ -305,7 +316,7 @@ fn process_batch(
         // FEC recovery: reconstruct this batch's missing data shreds once enough
         // shreds (data + coding) have arrived. Disjoint field borrows.
         if let Some(b) = obs.batches.get_mut(&fec) {
-            maybe_recover(b, &mut obs.data_present, cache, iv);
+            maybe_recover(b, &mut obs.data_present, &mut obs.last_index, cache, iv);
         }
 
         // Completion — raw turbine vs after recovery.
@@ -323,13 +334,14 @@ fn process_batch(
 }
 
 /// Try to reconstruct a batch's missing data shreds. Cheap-gated: only attempts
-/// once the batch has its `num_data` (from the data-complete shred) and at least
+/// once the batch has its `num_data` (from a coding shred header) and at least
 /// `num_data` total shreds — `recover` then fills the gaps. On success the
-/// recovered data indexes are added to `data_present` and the held shreds are
-/// dropped.
+/// recovered data indexes are added to `data_present`, a recovered last-in-slot
+/// shred sets `last_index`, and the held shreds are dropped.
 fn maybe_recover(
     batch: &mut Batch,
     data_present: &mut BTreeSet<u32>,
+    last_index: &mut Option<u32>,
     cache: &ReedSolomonCache,
     iv: &mut Interval,
 ) {
@@ -355,7 +367,15 @@ fn maybe_recover(
         Ok(recovered) => {
             let mut count = 0u64;
             for shred in recovered.flatten() {
-                if shred.is_data() && data_present.insert(shred.index()) {
+                if !shred.is_data() {
+                    continue;
+                }
+                // A recovered last-in-slot shred is how a slot whose final shred
+                // was lost in transit learns its last_index.
+                if shred.last_in_slot() {
+                    *last_index = Some(shred.index());
+                }
+                if data_present.insert(shred.index()) {
                     count += 1;
                 }
             }
@@ -516,6 +536,11 @@ fn prune(slots: &mut BTreeMap<Slot, SlotObs>, highest_verified: Slot) {
     for slot in stale {
         slots.remove(&slot);
     }
+}
+
+fn coding_num_data(payload: &[u8]) -> Option<u32> {
+    let bytes = payload.get(CODING_NUM_DATA_START..CODING_NUM_DATA_END)?;
+    Some(u32::from(u16::from_le_bytes(bytes.try_into().ok()?)))
 }
 
 fn hash_payload(payload: &[u8]) -> u64 {
