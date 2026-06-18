@@ -191,19 +191,29 @@ lib/
                            sees throughput metrics). SharedSlotPubkeys is the
                            handle bin/bm populates after building the leader
                            schedule.
-    src/decode.rs          Parses verified (non-discarded) packets and calls
-                           ShredWindow::insert_payload. On InsertResult::Completed
-                           sends a SlotComplete downstream (bounded). Coding shreds
-                           are ignored — there is NO FEC recovery; a slot completes
-                           only once every data shred 0..last_index has arrived
-                           (via turbine and/or repair). Deshred + entry decode
-                           happen later in ShredWindow::take_slot.
+    src/decode.rs          Parses verified (non-discarded) packets — data AND
+                           coding — and calls ShredWindow::insert_payload. On
+                           InsertResult::Completed sends a SlotComplete downstream
+                           (bounded). FEC recovery itself lives in window.rs; a
+                           slot completes once every data shred 0..last_index has
+                           either arrived (turbine/repair) or been reconstructed.
+                           Deshred + entry decode happen later in
+                           ShredWindow::take_slot.
     src/window.rs          ShredWindow — disk-backed, Arc<Mutex>-shared by decode,
                            repair, and the replay feed. Append-only rotating
                            segments under <shreds_dir>/segments (256 MiB target,
                            disk-cap eviction of oldest incomplete slots). Per-slot
                            SlotMeta tracks received indexes + last_index +
                            parent_slot; is_complete = contiguous 0..last_index.
+                           FEC recovery: incoming shreds are grouped by
+                           fec_set_index into FecBatch; once a set has >= num_data
+                           shreds (data + coding; num_data learned from the coding
+                           header) solana_ledger::shred::recover reconstructs the
+                           missing data shreds, which are written to disk via the
+                           same path as received ones (coding shreds are buffered
+                           in RAM only until the set resolves, then dropped). This
+                           is what lets turbine-fed slots complete — the live probe
+                           found 0% complete without it, ~74% with it.
                            take_slot(slot) → deshred + decode Vec<Entry>;
                            prune_below(root) drops replayed slots + advances root;
                            repair_targets(max_slots, max_missing, frontier_probe)
@@ -283,7 +293,7 @@ The actual phase numbering lives in `bin/bm/src/main.rs`:
 
 - **No bank-hash computation** (and no `apply_incremental`). This is now the load-bearing gap: without per-slot bank hashes there is no faithful `SlotHashes`/`Clock`, so replay diverges — see the ⚠️ note on `lib/replay/src/driver.rs`. Fixing per-slot sysvar synthesis is the top open item (`runs/2026-06-18-overnight-status.md`).
 - No fork tracking, no vote-tx-driven consensus, no commitment ladder. Replay assumes the rooted chain reported by completed shreds (a conflicting-parent completion just errors).
-- No FEC recovery — coding shreds are dropped; a slot completes only when every data shred has arrived (turbine + repair). No turbine *retransmit* (we are a leaf, not a relayer).
+- No turbine *retransmit* (we are a leaf, not a relayer). FEC recovery **is** here now (`lib/shred/src/window.rs`): coding shreds reconstruct missing data shreds, which is what lets turbine-fed slots complete (the probe measured 0% completion without it). What's still absent is turbine *anchoring at the live tip* in `bm` — `bm` brackets the prefilter window at the stale snapshot slot, so it discards live turbine and relies on repair; the snapshot-free probe is what proved the FEC path against the live tip.
 - No gRPC server. Yellowstone proto types still build via `lib/wire`, but no binary serves them.
 - No TCP `SnapshotServer` / snapshot wire protocol. The previous two-process topology (`bm-snap` serving over TCP to `bm-desh`) is replaced by direct in-process `AccountsStore` calls.
 - No RocksDB blockstore — rocksdb is for accounts only; transient shreds live in the disk-backed `ShredWindow` under `<ledger>/shreds`.

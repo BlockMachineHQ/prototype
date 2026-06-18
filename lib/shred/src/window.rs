@@ -9,7 +9,9 @@ use std::{
 
 use solana_clock::Slot;
 use solana_entry::entry::{Entry, MaxDataShredsLen};
-use solana_ledger::shred::{Error as ShredError, ShredFlags, Shredder, layout};
+use solana_ledger::shred::{
+    Error as ShredError, ReedSolomonCache, Shred, ShredFlags, Shredder, layout, recover,
+};
 use thiserror::Error;
 use wincode::{Deserialize as _, containers::Vec as WincodeVec};
 
@@ -17,6 +19,13 @@ const SEGMENT_TARGET_BYTES: u64 = 256 * 1024 * 1024;
 const RECORD_HEADER_LEN: u64 = 8 + 4 + 1 + 4;
 const DATA_SHRED_PARENT_OFFSET_START: usize = 83;
 const DATA_SHRED_PARENT_OFFSET_END: usize = 85;
+/// `CodingShredHeader.num_data_shreds` (u16, LE) — sits right after the 83-byte
+/// common header. Reading the batch's data count from a coding shred is how a
+/// FEC set learns how many data shreds it needs even when the `data_complete`
+/// data shred (which carries the same fact for received-only completion) was the
+/// one lost in transit.
+const CODING_NUM_DATA_OFFSET_START: usize = 83;
+const CODING_NUM_DATA_OFFSET_END: usize = 85;
 
 #[derive(Clone)]
 pub struct ShredWindow {
@@ -42,6 +51,14 @@ pub enum InsertResult {
     Duplicate,
     Inserted,
     Completed(SlotComplete),
+}
+
+/// Whether recording an incoming shred actually changed window state — drives
+/// whether `insert_payload` bothers to attempt FEC recovery + a completion check.
+enum RecordStatus {
+    New,
+    Duplicate,
+    Ignored,
 }
 
 #[derive(Debug, Error)]
@@ -78,6 +95,7 @@ struct WindowInner {
     segments: BTreeMap<u64, SegmentMeta>,
     slots: BTreeMap<Slot, SlotMeta>,
     total_segment_bytes: u64,
+    rs_cache: ReedSolomonCache,
 }
 
 #[derive(Debug, Default)]
@@ -88,15 +106,40 @@ struct SegmentMeta {
 
 #[derive(Debug)]
 struct SlotMeta {
-    parent_slot: Slot,
+    /// `None` until the first data shred (received or FEC-recovered) is recorded —
+    /// coding shreds carry no parent pointer, so a slot seeded only by coding
+    /// shreds has no parent until recovery reconstructs a data shred.
+    parent_slot: Option<Slot>,
     last_index: Option<u32>,
     highest_seen: u32,
     received: BTreeSet<u32>,
     completed_data_indexes: BTreeSet<u32>,
     locations: BTreeMap<u32, ShredLocation>,
+    /// Erasure (FEC) sets keyed by `fec_set_index`, used only to drive
+    /// Reed-Solomon recovery of missing data shreds; resolved sets free their
+    /// buffers but the (small) bookkeeping is retained to drop late duplicates.
+    batches: BTreeMap<u32, FecBatch>,
     bytes: u64,
     last_seen: Instant,
     completion_sent: bool,
+}
+
+/// One erasure (FEC) set — the data + coding shreds sharing a `fec_set_index`.
+/// Received payloads are buffered only until the set resolves (every data shred
+/// received, or the missing ones reconstructed from the coding shreds), then the
+/// buffer is freed. Recovered *data* shreds are written to disk via the normal
+/// data path so the rest of the window (completion, `take_slot`) treats them
+/// identically to received ones; coding shreds never touch disk.
+#[derive(Debug, Default)]
+struct FecBatch {
+    /// Number of data shreds in the set — learned from a coding shred's header
+    /// or from the `data_complete` data shred, whichever arrives first.
+    num_data: Option<u32>,
+    data_indexes: BTreeSet<u32>,
+    coding_indexes: BTreeSet<u32>,
+    /// Received payloads (data + coding) held for `recover`; cleared on resolve.
+    buffered: Vec<Vec<u8>>,
+    resolved: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -131,6 +174,7 @@ impl ShredWindow {
                 segments,
                 slots: BTreeMap::new(),
                 total_segment_bytes: 0,
+                rs_cache: ReedSolomonCache::default(),
             })),
         })
     }
@@ -160,8 +204,11 @@ impl ShredWindow {
                 .map(|(&index, &loc)| (index, loc))
                 .collect();
             let completed_data_indexes = meta.completed_data_indexes.clone();
+            let parent_slot = meta
+                .parent_slot
+                .expect("complete slot has data shred 0, which carries the parent");
             (
-                meta.parent_slot,
+                parent_slot,
                 completed_data_indexes,
                 locations,
                 inner.segments_dir.clone(),
@@ -208,11 +255,13 @@ impl ShredWindow {
             .collect();
 
         for meta in inner.slots.values() {
-            if meta.parent_slot > inner.root {
-                match inner.slots.get(&meta.parent_slot) {
-                    Some(parent) if parent.is_complete() => {}
-                    _ => {
-                        wanted.insert(meta.parent_slot);
+            if let Some(parent_slot) = meta.parent_slot {
+                if parent_slot > inner.root {
+                    match inner.slots.get(&parent_slot) {
+                        Some(parent) if parent.is_complete() => {}
+                        _ => {
+                            wanted.insert(parent_slot);
+                        }
                     }
                 }
             }
@@ -278,61 +327,107 @@ impl ShredWindow {
 
 impl WindowInner {
     fn insert_payload(&mut self, payload: &[u8]) -> Result<InsertResult> {
-        let flags = match layout::get_flags(payload) {
-            Ok(flags) => flags,
-            Err(ShredError::InvalidShredType) => return Ok(InsertResult::Ignored),
-            Err(error) => return Err(WindowError::Shred(error.to_string())),
-        };
         let slot = layout::get_slot(payload).ok_or(WindowError::InvalidShred("missing slot"))?;
         if slot <= self.root {
             return Ok(InsertResult::Ignored);
         }
         let index = layout::get_index(payload).ok_or(WindowError::InvalidShred("missing index"))?;
-        let parent_slot = parse_parent_slot(payload, slot)?;
+        let fec_set_index = layout::get_fec_set_index(payload)
+            .ok_or(WindowError::InvalidShred("missing fec set index"))?;
 
-        let slot_exists = self.slots.contains_key(&slot);
+        // `get_flags` yields the data shred's flags, or `InvalidShredType` for a
+        // coding shred (which has no flags byte). That's our data-vs-coding split.
+        let status = match layout::get_flags(payload) {
+            Ok(flags) => self.record_data(slot, index, fec_set_index, flags, payload)?,
+            Err(ShredError::InvalidShredType) => {
+                self.record_coding(slot, index, fec_set_index, payload)?
+            }
+            Err(error) => return Err(WindowError::Shred(error.to_string())),
+        };
+        match status {
+            RecordStatus::Duplicate => return Ok(InsertResult::Duplicate),
+            RecordStatus::Ignored => return Ok(InsertResult::Ignored),
+            RecordStatus::New => {}
+        }
+
+        // A newly recorded shred may complete its erasure set — reconstruct the
+        // missing data shreds and land them on disk like received ones.
+        self.try_recover(slot, fec_set_index)?;
+
+        let meta = self.slots.get_mut(&slot).expect("slot recorded above");
+        let result = if meta.is_complete() && !meta.completion_sent {
+            meta.completion_sent = true;
+            let parent_slot = meta
+                .parent_slot
+                .expect("complete slot has data shred 0, which carries the parent");
+            InsertResult::Completed(SlotComplete { slot, parent_slot })
+        } else {
+            InsertResult::Inserted
+        };
+
+        self.enforce_disk_cap()?;
+        Ok(result)
+    }
+
+    fn ensure_slot(&mut self, slot: Slot) -> &mut SlotMeta {
+        self.slots.entry(slot).or_insert_with(|| SlotMeta {
+            parent_slot: None,
+            last_index: None,
+            highest_seen: 0,
+            received: BTreeSet::new(),
+            completed_data_indexes: BTreeSet::new(),
+            locations: BTreeMap::new(),
+            batches: BTreeMap::new(),
+            bytes: 0,
+            last_seen: Instant::now(),
+            completion_sent: false,
+        })
+    }
+
+    /// Record a data shred (received via turbine/repair, or FEC-recovered):
+    /// append it to disk and update the slot's index/parent/completion state.
+    /// Recovered shreds reach here too, so this is the single place a data shred
+    /// becomes part of the window.
+    fn record_data(
+        &mut self,
+        slot: Slot,
+        index: u32,
+        fec_set_index: u32,
+        flags: ShredFlags,
+        payload: &[u8],
+    ) -> Result<RecordStatus> {
+        let parent_slot = parse_parent_slot(payload, slot)?;
         if let Some(meta) = self.slots.get(&slot) {
             if meta.received.contains(&index) {
-                return Ok(InsertResult::Duplicate);
+                return Ok(RecordStatus::Duplicate);
             }
-            if meta.parent_slot != parent_slot {
+            if let Some(existing) = meta.parent_slot
+                && existing != parent_slot
+            {
                 return Err(WindowError::ConflictingParentSlots {
                     slot,
-                    first: meta.parent_slot,
+                    first: existing,
                     second: parent_slot,
                 });
             }
-            if let Some(first) = meta.last_index {
-                if flags.contains(ShredFlags::LAST_SHRED_IN_SLOT) && first != index {
-                    return Err(WindowError::ConflictingLastIndex {
-                        slot,
-                        first,
-                        second: index,
-                    });
-                }
+            if let Some(first) = meta.last_index
+                && flags.contains(ShredFlags::LAST_SHRED_IN_SLOT)
+                && first != index
+            {
+                return Err(WindowError::ConflictingLastIndex {
+                    slot,
+                    first,
+                    second: index,
+                });
             }
         }
 
-        if !slot_exists {
-            self.slots.insert(
-                slot,
-                SlotMeta {
-                    parent_slot,
-                    last_index: None,
-                    highest_seen: 0,
-                    received: BTreeSet::new(),
-                    completed_data_indexes: BTreeSet::new(),
-                    locations: BTreeMap::new(),
-                    bytes: 0,
-                    last_seen: Instant::now(),
-                    completion_sent: false,
-                },
-            );
-        }
-
         let location = self.append_payload(slot, index, flags, payload)?;
-        let meta = self.slots.get_mut(&slot).expect("slot inserted above");
+        let meta = self.ensure_slot(slot);
         meta.last_seen = Instant::now();
+        if meta.parent_slot.is_none() {
+            meta.parent_slot = Some(parent_slot);
+        }
         meta.highest_seen = meta.highest_seen.max(index);
         meta.bytes = meta.bytes.saturating_add(u64::from(location.len));
         meta.received.insert(index);
@@ -344,15 +439,114 @@ impl WindowInner {
             meta.last_index = Some(index);
         }
 
-        let result = if meta.is_complete() && !meta.completion_sent {
-            meta.completion_sent = true;
-            InsertResult::Completed(SlotComplete { slot, parent_slot })
-        } else {
-            InsertResult::Inserted
+        // Buffer for recovery only while the set is unresolved. A resolved set
+        // (e.g. one whose missing shreds we just rebuilt) skips this — it neither
+        // needs nor re-grows a buffer.
+        let batch = meta.batches.entry(fec_set_index).or_default();
+        if !batch.resolved {
+            batch.data_indexes.insert(index);
+            batch.buffered.push(payload.to_vec());
+            if flags.contains(ShredFlags::DATA_COMPLETE_SHRED) {
+                batch.num_data = Some(index.saturating_sub(fec_set_index).saturating_add(1));
+            }
+        }
+        Ok(RecordStatus::New)
+    }
+
+    /// Record a coding shred — buffered in memory for FEC recovery only, never
+    /// written to disk. Learns the set's data count from the coding header.
+    fn record_coding(
+        &mut self,
+        slot: Slot,
+        index: u32,
+        fec_set_index: u32,
+        payload: &[u8],
+    ) -> Result<RecordStatus> {
+        let num_data = coding_num_data(payload);
+        let meta = self.ensure_slot(slot);
+        meta.last_seen = Instant::now();
+        let batch = meta.batches.entry(fec_set_index).or_default();
+        if batch.resolved {
+            return Ok(RecordStatus::Ignored);
+        }
+        if !batch.coding_indexes.insert(index) {
+            return Ok(RecordStatus::Duplicate);
+        }
+        if batch.num_data.is_none() {
+            batch.num_data = num_data;
+        }
+        batch.buffered.push(payload.to_vec());
+        Ok(RecordStatus::New)
+    }
+
+    /// Reed-Solomon recover an erasure set's missing data shreds once enough of
+    /// its shreds (data + coding) have arrived, then land each reconstructed data
+    /// shred on disk via [`Self::record_data`]. A no-op until the set is both
+    /// recoverable and actually missing data.
+    fn try_recover(&mut self, slot: Slot, fec_set_index: u32) -> Result<()> {
+        let recovered: Vec<Vec<u8>> = {
+            let Some(meta) = self.slots.get_mut(&slot) else {
+                return Ok(());
+            };
+            let Some(batch) = meta.batches.get_mut(&fec_set_index) else {
+                return Ok(());
+            };
+            if batch.resolved {
+                return Ok(());
+            }
+            let Some(num_data) = batch.num_data else {
+                return Ok(());
+            };
+            let have_data = batch.data_indexes.len() as u32;
+            if have_data >= num_data {
+                // Every data shred already in hand — nothing to recover; free RAM.
+                batch.resolved = true;
+                batch.buffered = Vec::new();
+                return Ok(());
+            }
+            if have_data + (batch.coding_indexes.len() as u32) < num_data {
+                return Ok(()); // not yet recoverable
+            }
+
+            let shreds: Vec<Shred> = batch
+                .buffered
+                .iter()
+                .filter_map(|p| Shred::new_from_serialized_shred(p.clone()).ok())
+                .collect();
+            batch.resolved = true;
+            batch.buffered = Vec::new();
+            match recover(shreds, &self.rs_cache) {
+                Ok(iter) => iter
+                    .flatten()
+                    .filter(Shred::is_data)
+                    .map(|shred| shred.payload().to_vec())
+                    .collect(),
+                Err(error) => {
+                    tracing::debug!(slot, fec_set_index, %error, "FEC recover failed");
+                    Vec::new()
+                }
+            }
         };
 
-        self.enforce_disk_cap()?;
-        Ok(result)
+        let mut count = 0u64;
+        for payload in &recovered {
+            let Some(index) = layout::get_index(payload) else {
+                continue;
+            };
+            let Some(fec) = layout::get_fec_set_index(payload) else {
+                continue;
+            };
+            let Ok(flags) = layout::get_flags(payload) else {
+                continue; // recovered shred should be data; skip anything else
+            };
+            if let RecordStatus::New = self.record_data(slot, index, fec, flags, payload)? {
+                count += 1;
+            }
+        }
+        if count > 0 {
+            tracing::debug!(slot, fec_set_index, recovered = count, "FEC recovered data shreds");
+        }
+        Ok(())
     }
 
     fn append_payload(
@@ -487,6 +681,11 @@ fn parse_parent_slot(payload: &[u8], slot: Slot) -> Result<Slot> {
         .ok_or(WindowError::InvalidShred("parent offset underflow"))
 }
 
+fn coding_num_data(payload: &[u8]) -> Option<u32> {
+    let bytes = payload.get(CODING_NUM_DATA_OFFSET_START..CODING_NUM_DATA_OFFSET_END)?;
+    Some(u32::from(u16::from_le_bytes(bytes.try_into().ok()?)))
+}
+
 fn read_payloads(segments_dir: &Path, locations: &[(u32, ShredLocation)]) -> Result<Vec<Vec<u8>>> {
     let mut files = HashMap::<u64, File>::new();
     let mut payloads = Vec::with_capacity(locations.len());
@@ -548,6 +747,7 @@ fn segment_path(segments_dir: &Path, segment_id: u64) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use solana_hash::Hash;
@@ -632,13 +832,16 @@ mod tests {
     }
 
     #[test]
-    fn coding_shreds_are_ignored() {
+    fn fec_recovery_reconstructs_missing_data_shred() {
         let dir = temp_dir();
-        let window = ShredWindow::open(&dir, 1024 * 1024, 0).unwrap();
+        let window = ShredWindow::open(&dir, 1024 * 1024, 12).unwrap();
         let keypair = Keypair::new();
         let shredder = Shredder::new(13, 12, 0, 0).unwrap();
-        let entries = vec![Entry::new(&Hash::default(), 1, Vec::new())];
-        let (_, coding) = shredder.entries_to_merkle_shreds_for_tests(
+        let entries = vec![
+            Entry::new(&Hash::default(), 1, Vec::new()),
+            Entry::new(&Hash::default(), 2, Vec::new()),
+        ];
+        let (data, coding) = shredder.entries_to_merkle_shreds_for_tests(
             &keypair,
             &entries,
             true,
@@ -648,15 +851,43 @@ mod tests {
             &ReedSolomonCache::default(),
             &mut ProcessShredsStats::default(),
         );
+        assert!(!coding.is_empty(), "test needs coding shreds to recover from");
 
-        assert!(!coding.is_empty());
-        for shred in coding {
-            assert_eq!(
-                window.insert_payload(shred.payload()).unwrap(),
-                InsertResult::Ignored
-            );
+        // Feed every data shred but one — the slot must stay incomplete, since
+        // raw data alone is non-contiguous.
+        let dropped = data.len() / 2;
+        let mut completed = None;
+        for (i, shred) in data.iter().enumerate() {
+            if i == dropped {
+                continue;
+            }
+            if let InsertResult::Completed(c) = window.insert_payload(shred.payload()).unwrap() {
+                completed = Some(c);
+            }
         }
-        assert!(window.take_slot(13).unwrap().is_none());
+        assert!(
+            completed.is_none(),
+            "slot must not complete while a data shred is missing"
+        );
+
+        // The coding shreds let Reed-Solomon rebuild the dropped data shred,
+        // which completes the slot and is itself decodable off disk.
+        for shred in &coding {
+            if let InsertResult::Completed(c) = window.insert_payload(shred.payload()).unwrap() {
+                completed = Some(c);
+            }
+        }
+        assert_eq!(
+            completed,
+            Some(SlotComplete {
+                slot: 13,
+                parent_slot: 12
+            }),
+            "FEC recovery should complete the slot"
+        );
+
+        let (_, decoded) = window.take_slot(13).unwrap().unwrap();
+        assert_eq!(decoded, entries);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -731,12 +962,17 @@ mod tests {
     }
 
     fn temp_dir() -> PathBuf {
+        // A process-wide counter, not just a timestamp: parallel test threads can
+        // read the same coarse clock tick and otherwise collide on one directory,
+        // where one test's `ShredWindow::open` deletes another's still-in-use dir.
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "bm-shred-window-test-{}-{nanos}",
+            "bm-shred-window-test-{}-{nanos}-{seq}",
             std::process::id()
         ))
     }
