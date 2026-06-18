@@ -12,7 +12,6 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use bm_gossip::GossipTable;
 use bm_shred::SlotPubkeys;
 use serde::Deserialize;
 use solana_clock::Slot;
@@ -48,17 +47,6 @@ impl Rpc {
             .build();
         let endpoints = endpoints.into_iter().map(normalize_url).collect();
         Self { agent, endpoints }
-    }
-
-    /// RPC endpoints discovered from gossip CRDS (same source `discover.rs`
-    /// uses). Order is gossip's; `retain_reachable` then prunes the dead ones.
-    pub fn from_gossip(gossip_table: &GossipTable, request_timeout: Duration) -> Self {
-        let endpoints: Vec<String> = gossip_table
-            .all_peers()
-            .iter()
-            .filter_map(|(peer, _)| peer.rpc().map(|addr| format!("http://{addr}")))
-            .collect();
-        Self::new(endpoints, request_timeout)
     }
 
     pub fn endpoints(&self) -> &[String] {

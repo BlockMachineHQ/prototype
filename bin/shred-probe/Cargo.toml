@@ -26,6 +26,9 @@ ctrlc              = { workspace = true }
 dotenvy            = { workspace = true }
 tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }
-ureq               = { workspace = true }     # blocking JSON-RPC, no tokio
+# TLS enabled (rustls) so the probe can reach https full-RPC endpoints — the
+# gossip-discovered validators serve only minimal RPC (no getSlotLeaders), so a
+# full-RPC endpoint like https://api.mainnet-beta.solana.com is required.
+ureq               = { workspace = true, features = ["tls"] }
 serde              = { workspace = true }      # response structs
 serde_json         = { workspace = true }
