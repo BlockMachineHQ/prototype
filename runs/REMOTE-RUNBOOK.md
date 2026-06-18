@@ -20,9 +20,10 @@ ssh -o ClearAllForwardings=yes snapshot 'bash -lc "bash /home/sol/bench-launch.s
 ssh -o ClearAllForwardings=yes snapshot 'tail -f /home/sol/bm-bench-run.log'   # Ctrl-C to detach
 ```
 
-The two things that bite you: **(1)** `bm` crashes at phase 5 without `GOSSIP_HOST` set (§4);
-**(2)** the on-disk snapshot is weeks stale so live TVU decodes nothing (§9). Neither is a
-crash you caused — both are explained below.
+The things that bite you: **(1)** `bm` crashes at phase 5 without `GOSSIP_HOST` set (§4);
+**(2)** the on-disk snapshot is weeks stale so live TVU decodes nothing (§9); **(3)** the host **ufw**
+firewall drops unsolicited inbound UDP, so turbine reception is 0 until you open the TVU range (§4b).
+None is a crash you caused — all are explained below.
 
 ---
 
@@ -98,6 +99,32 @@ GOSSIP_HOST=152.53.86.48:8001 RUST_LOG=info ./target/release/bm
   `curl ifconfig.me` returns will not work). Find it with `ip route get 1.1.1.1`.
 - Port `8001` is the conventional gossip port; verify free with `ss -lun | grep :8001`.
 - TVU sockets bind the range `8000-10000` (default, 8 sockets) and advertise `152.53.86.48:<port>`.
+
+---
+
+## 4b. ⚠️ Firewall — open the TVU UDP range (else turbine reception = 0)
+
+The host runs **ufw** (iptables-nft) with `INPUT` policy **drop**. The only inbound that passes is
+`ct state related,established` (so request/response traffic — gossip pulls, repair replies, the
+snapshot download — works), plus SSH. There is **no inbound-UDP allow for the TVU range**, so
+**unsolicited inbound turbine shreds are dropped** and `prefilter/sigverify/decode` show 0 packets.
+Repair still works (request/response → conntrack-allowed), which is why catch-up runs anyway.
+
+Open the range once (persists across reboots):
+
+```sh
+ssh -t snapshot 'sudo ufw allow 8000:10000/udp'    # needs sudo PASSWORD — must be interactive (-t)
+ssh -o ClearAllForwardings=yes snapshot 'sudo ufw status verbose'   # confirm: 8000:10000/udp ALLOW Anywhere
+```
+
+- Source must be **Anywhere** — turbine comes from many leaders, repair from many peers.
+- `sudo` on this host **prompts for a password** (no passwordless sudo): run it interactively
+  (`ssh -t`) — a non-interactive `bash -lc "sudo ..."` will fail with "a password is required".
+- Inspect the live ruleset with `sudo nft list ruleset` or `sudo iptables-save`.
+- Stale cruft to ignore/clean: a dead `udp dport 8001` rule pinned to source `1.2.3.4` (0 packets),
+  and TCP allows on 8000/9001 from earlier experiments.
+- After opening: re-run `bm` and watch the TVU counters. Non-zero ⇒ firewall was the cause; still 0 ⇒
+  the unstaked / not-in-turbine-tree question is the next thing to chase (or a provider-edge firewall).
 
 ---
 
@@ -254,4 +281,7 @@ incremental's slot.
   *after* the multi-minute store build. Fix: auto-detect public IP (ip-echo, like agave) or
   fail fast at startup with a clear message. Also reword `lib/shred/src/socket.rs:36` — gossip is
   started; only the advertisable address is missing.
+- **Host ufw firewall blocks inbound turbine** (§4b): `INPUT` policy `drop` + only
+  `established,related` allowed → unsolicited inbound UDP to the TVU range is dropped, so turbine
+  reception is 0. `sudo ufw allow 8000:10000/udp` to test real turbine; repair is unaffected.
 - Store schema bumps require a manual `rm -rf extracted/db` + re-ingest; no auto-migration.

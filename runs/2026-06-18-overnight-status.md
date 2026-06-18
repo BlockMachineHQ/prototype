@@ -45,6 +45,35 @@ rayon pool) after the feed exits, which looked like a hang.
 
 ---
 
+## ⚠️ CORRECTION (2026-06-18, post-handoff) — turbine = 0 is the HOST FIREWALL, not (only) lack of stake
+
+The overnight claim that there's "no firewall" (see Blocker #2 / "TURBINE RECEPTION = 0" below) was
+**wrong**. The host runs an active **ufw** firewall (iptables-nft). `INPUT` policy is **drop**, with a
+single stateful allow — `ct state related,established accept` (the ~321 B-packet counter) — plus SSH
+and a couple of TCP ports. The `ufw-user-input` chain has **no inbound-UDP allow for the TVU range**;
+the only UDP rule is `ip saddr 1.2.3.4 udp dport 8001` (a dead placeholder, 0 packets).
+
+Mechanism (fully explains the symptoms):
+- **Repair & gossip work** because they're request/response: our outbound UDP `NEW` is allowed
+  (`ufw-track-output`), so the peer's reply returns as `established` → accepted.
+- **Turbine = 0** because turbine shreds are **unsolicited inbound** UDP — a leader pushes to our TVU
+  port with no prior flow → no conntrack entry → hits `policy drop` before the socket sees it.
+
+This is a **confirmed, sufficient** cause, and unlike "get stake" it is **fixable**. On the host:
+
+```sh
+sudo ufw allow 8000:10000/udp        # whole TVU range + gossip 8001; source must be Anywhere
+sudo ufw status verbose              # confirm the rule is listed
+```
+
+The "unstaked / not in any leader's turbine tree" theory is **still untested** — it was masked by the
+firewall and can only be evaluated after the port is open. After opening: re-run and watch
+prefilter/sigverify/decode — non-zero ⇒ the firewall was the whole story; still 0 ⇒ *then* chase the
+stake/tree question (or a provider-edge firewall above the host). The "no firewall" / "likely
+inherent" wording in the sections below is **superseded** by this note.
+
+---
+
 ## CURRENT STATE  _(updated 07:33 CEST)_
 
 - **Phase:** Running on `replay-feed-resilient`. Data plane healthy after 1hr+ (`current_slot`
@@ -85,12 +114,13 @@ There is **no proactive "repair forward from root" seed.** → **FIX on branch `
 add a frontier probe that `HighestWindowIndex`-requests the next N unknown slots above `root`,
 seeding the window so the reactive expansion + replay catch-up loop can start.
 
-**Blocker #2 — no turbine reception at TVU (separate, likely inherent).**
-Host receives ~5,500 UDP/s system-wide (gossip), but the TVU receiver produces 0 batches. As an
-unstaked, freshly-advertised node we may simply not be in any leader's turbine tree. Less critical:
-catch-up is driven by **repair**, not turbine. Park this; revisit if repair catch-up works but can't
-reach live tip. (Possible later experiments: widen prefilter window so turbine can pre-buffer ahead;
-verify advertised TVU addr reachability.)
+**Blocker #2 — no turbine reception at TVU.** *(SUPERSEDED — see the CORRECTION near the top: the
+cause is the host **ufw firewall** dropping unsolicited inbound UDP, not lack of stake.)*
+Host receives ~5,500 UDP/s system-wide (gossip), but the TVU receiver produces 0 batches. Originally
+attributed to being an unstaked, freshly-advertised node not in any leader's turbine tree — but that
+was never tested, because the ufw `INPUT drop` policy drops unsolicited inbound UDP to the TVU range
+first. Catch-up is driven by **repair** (request/response, so conntrack-allowed) regardless. Open
+`8000:10000/udp` on the host, then re-test the stake/tree theory.
 
 ---
 
@@ -180,14 +210,15 @@ can be removed once you're satisfied.)
 Zero errors / forks / FlushFailed / sigverify failures. `current_slot` 427193431→463 (+32 in 300s
 = **0.11 slots/s**), ~1000-2200 transactions executed per 10s window. Correct & stable, just slow.
 
-## TURBINE RECEPTION = 0 (known limitation, not fixed)
+## TURBINE RECEPTION = 0  *(CAUSE FOUND post-handoff: host firewall — see CORRECTION near top)*
 
-After 12 min uptime the main TVU path (prefilter/sigverify/decode) still shows **0 packets**. TVU
-sockets are bound (8× `0.0.0.0:8000`), no firewall. As an **unstaked, freshly-joined** node we're
-not selected into any leader's stake-weighted turbine retransmit tree, so no live shreds arrive.
-**Implication:** repair is the only ingest path; following the live tip via repair alone is unlikely
-for an unstaked node. Turbine reception would need stake or explicit peering — out of scope for a
-code fix tonight. Replay correctness is proven regardless.
+After 12 min uptime the main TVU path (prefilter/sigverify/decode) shows **0 packets**. TVU sockets
+are bound (8× `0.0.0.0:8000`). The overnight note here said "no firewall" — **that was wrong**: the
+host runs **ufw** with `INPUT` policy `drop` and only a stateful `established,related` allow, so
+unsolicited inbound turbine shreds (a leader pushing to our TVU port) are dropped before the socket.
+The "unstaked / not in any retransmit tree" hypothesis is plausible but **untested** — it was masked
+by the firewall. **Fix:** `sudo ufw allow 8000:10000/udp`, then re-run and re-check this path.
+Repair (request/response) is unaffected and remains the working ingest path either way.
 
 ## ITERATION 3 — branch `repair-throughput-tuning` (stacked on iter 2)
 
@@ -233,6 +264,39 @@ only reached ~860/s (not the 1600 targeted). The **single repair thread saturate
 can't drain responses. So **~64/tick is the ceiling for the current single-thread / per-request
 design.** Reverted to the committed 64.
 
+## ITERATION 5 — branch `spike-shred-recv` (peer-cache + parallel sigverify + panic-resilience, 2026-06-19)
+
+**Goal:** execute NEXT STEPS #1 + #2 — remove the iter4 single-thread ceiling and measure catch-up.
+
+**Changes (3 commits, pushed):**
+- `perf(repair)`: **per-tick peer-pool caching** — `repair_peers` (a CRDS read-lock scan + clone) ran
+  *per request*; hoisted to once/tick (`build_peer_pools`/`select_from_pools`). Its `lowest_slot <= slot`
+  filter is monotonic, so caching for the lowest target slot is conservatively valid for the whole tick.
+  `REQUESTS_PER_TICK` 64→128.
+- `perf(repair)`: **parallel response sigverify** — `prepare_response` (nonce-match, single-thread) +
+  `verify_and_insert_batch` (ed25519 on a 4-thread rayon pool, like the turbine stage).
+- `fix(replay)`: **feed survives SVM panics** — `catch_unwind` per slot. The first live run died because
+  the bpf-loader builtin→core-BPF migration (`lib.rs:304`) *panics* under our all-features-enabled /
+  stale-sysvar env (a facet of the #1 fidelity gap), unwinding past the resilient feed's Err-only guard
+  and freezing replay (root stops → repair starves). catch_unwind turns it into the same skip+advance.
+
+**Live result (host, firewall now open):**
+- Repair runs **clean at 128/tick** where iter4's 160/tick *stalled*: `requests_sent ~670/s,
+  responses ~600/s, sigverify_failed=0, nonce_misses=0, request_errors=0, verified_peers=208,
+  in_flight ~1200`. **The send + sigverify ceilings are gone.**
+- **Catch-up ~0.40 slots/s** — *not* the hoped >2.5. The limiter **moved**: `buffered_slots=0` ⇒ repair
+  (not replay) is the bottleneck, now bound by **shred-fetch throughput ~600 shreds/s** (in_flight 1200
+  ÷ 670/s ≈ **1.8 s avg response latency**), not the send-CPU/sigverify path the changes fixed.
+  `requests_sent` (670/s) sits below the 1280/s cap ⇒ target/cooldown/latency limited, not send-limited.
+
+**Conclusion:** removing the CPU ceiling was necessary but not sufficient. Per-request WindowIndex repair
+fetches ~1 shred/request; catching ~3000 shreds/s needs a much larger verified pool at higher aggregate
+rate, or **turbine handoff** once catch-up brings `current_slot` into window. Side-finding: with the
+firewall open but `bm` still anchored at the stale snapshot, turbine floods in (~12k pps) and is
+**100% discarded** — wasted prefilter/receiver CPU until the tip is reached. FEC recovery
+(`lib/shred/window.rs`) also landed this branch but is exercised by *turbine*, so it stays dormant
+during repair-only catch-up.
+
 ## Throughput summary
 
 | Iteration | config | catch-up | verified peers |
@@ -241,21 +305,27 @@ design.** Reverted to the committed 64.
 | iter3 (scale-safe + 32/tick) | 32/tick | 0.26 slots/s | 28 |
 | **iter4 (pool growth + 64/tick)** | **64/tick** | **0.56 slots/s** | **209** |
 | iter4 probe (160/tick) | 160/tick | STALL (single-thread) | 209 |
+| **iter5 (peer cache + parallel sigverify + 128/tick)** | **128/tick** | **~0.40 slots/s** | **208** |
 
-Mainnet produces ~2.5 slots/s, so we still fall behind tip by ~1.9 slots/s. Replay **correctness** is
-proven; closing the tip gap is a throughput problem with two clear paths (NEXT STEPS).
+Mainnet produces ~2.5 slots/s. iter5 removed the iter4 send/sigverify ceiling (clean at 128/tick, 0
+errors) but catch-up did **not** rise — the limiter moved to repair **shred-fetch throughput**
+(~600 shreds/s, ~1.8 s response latency), confirmed by `buffered_slots=0` (repair-bound, not
+replay-bound). Per-request repair (~1 shred/request) can't reach ~3000 shreds/s; the remaining path to
+the tip is a larger verified pool at higher rate, or **turbine handoff** once caught up.
 
 ## NEXT STEPS (recommended, for review)
 
-1. **Per-tick peer-list caching in repair** (unlocks higher request rates). `send_repair_requests`
-   should fetch `repair_peers` + partition verified/unverified **once per tick** and pass the cached
-   pools to peer selection, instead of `select_peer` re-filtering per request. This is the single
-   change that removes the iter4 single-thread ceiling.
-2. **Multi-thread repair sigverify** (rayon pool, like the turbine sigverify stage) so response
-   processing isn't serialized on one thread. Combined with (1), repair could plausibly exceed
-   2.5 slots/s and catch the tip with a large verified pool.
-3. **Turbine reception** is the *natural* tip-follower but yields **0 packets** as an unstaked node
-   (not in any leader's retransmit tree). Needs stake or explicit peering — investigate separately.
+1. **Per-tick peer-list caching in repair** — ✅ **DONE (iter5, `spike-shred-recv`)**. `build_peer_pools`
+   fetches `repair_peers` + partitions verified/unverified once per tick; `select_from_pools` round-robins
+   the cached pools. Removed the iter4 single-thread ceiling — clean at 128/tick where 160/tick stalled.
+2. **Multi-thread repair sigverify** — ✅ **DONE (iter5)**. `verify_and_insert_batch` runs ed25519 on a
+   4-thread rayon pool. Combined with (1) it did **not** reach 2.5 slots/s: catch-up is now bound by
+   shred-fetch throughput (~600 shreds/s), not the send/sigverify path — see ITERATION 5. The real
+   tip-follower is turbine (now firewall-unblocked) once catch-up brings `current_slot` into window.
+3. **Turbine reception** is the *natural* tip-follower but yields **0 packets** — **CAUSE FOUND
+   (post-handoff): the host ufw firewall** (`INPUT drop`, only `established,related` allowed) drops
+   unsolicited inbound UDP to the TVU range. Fix: `sudo ufw allow 8000:10000/udp`, then re-test
+   whether an unstaked node actually receives turbine (the stake/tree question is still open).
 4. **Replay correctness verification**: the SVM driver executes txs but does **not** compute/verify
    bank hashes, so we only know replay runs without error, not that account states match mainnet.
    Add a periodic bank-hash or account-state cross-check against an RPC/known-good to prove fidelity.
