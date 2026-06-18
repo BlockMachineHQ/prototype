@@ -37,20 +37,23 @@ rayon pool) after the feed exits, which looked like a hang.
 
 ---
 
-## CURRENT STATE  _(updated 06:12 CEST)_
+## CURRENT STATE  _(updated 06:19 CEST)_
 
-- **Phase:** ✅ **REPLAY WORKS END-TO-END & STABLE.** Real mainnet blocks executed via SVM,
-  **~0.56 slots/s** (5× the first working version), 0 errors. Running on branch `repair-peer-pool`.
-- **Store (built, reusable):** `bank_slot=427193404`, 1,123,145,635 accounts, epoch 988. Snapshot full `427122267` / incr `427193404`.
+- **Phase:** ✅ **Running continuously**, resilient feed. Replays real mainnet blocks via SVM,
+  ~0.52 slots/s, survives the ALT-divergence by skipping ~3-4% of slots. Branch `replay-feed-resilient`.
+- **Store (built, reusable):** `bank_slot=427193404`, 1.123B accounts, epoch 988. Snapshot full `427122267` / incr `427193404`.
 - **Branches (stacked, newest last):** `repair-frontier-probe` → `leader-schedule-from-epoch-stakes`
-  → `repair-throughput-tuning` → `repair-peer-pool` (deployed). All commits on **local + remote host**
-  (NOT pushed to origin — left for your review/PR).
-- **3 correctness blockers fixed + repair throughput 5×** (0.11→0.56 slots/s). All replay-correctness
-  bugs resolved; the rest is throughput (see NEXT STEPS).
-- **Latest:** `repair responses≈500/s sigverify_failed=0`; replay ~0.56 slots/s,
-  `transactions_replayed≈7000-8500/window`, `verified_peers=209`, 0 forks/errors.
+  → `repair-throughput-tuning` → `repair-peer-pool` → `replay-feed-resilient` (**deployed**).
+  All commits on **local + remote host** — NOT pushed to origin (left for your review/PR).
+- **What's solid:** snapshot→store→leader-schedule→repair→decode→replay all work; ~96% of slots
+  replay cleanly. Repair throughput 5× improved (0.11→0.56 slots/s).
+- **What's NOT solid (the headline bug above):** replay is **not bit-faithful** — stale per-slot
+  sysvars cause divergence; ~3-4% of slots reference accounts (ALTs) that diverged and get skipped.
+- **Latest:** replay `current_slot` climbing, `slots_replayed`≈5-8/window, `slots_skipped`≈0-1/window,
+  `transactions_replayed`≈5000-9000/window, `verified_peers=209`, repair `sigverify_failed=0`.
 - **The `bm-bench-run.log` on the host is the live run.** Per-iteration logs archived as
-  `/home/sol/iter*-run.log`. Resource CSV: `/home/sol/bm-bench-metrics.csv`.
+  `/home/sol/iter*-run.log`. Resource CSV: `/home/sol/bm-bench-metrics.csv`. A watchdog re-alerts me
+  if it dies/stalls.
 
 ---
 
@@ -263,10 +266,19 @@ mainnet blocks**, then improved repair throughput **5×**:
 3. **`repair-throughput-tuning`** — removed an O(n) per-request scan, bounded in_flight, moderate rate
    (0.11→0.26 slots/s).
 4. **`repair-peer-pool`** — grow the verified-peer pool (28→209) so a higher rate spreads safely
-   (0.26→0.56 slots/s). **Deployed.**
+   (0.26→0.56 slots/s).
+5. **`replay-feed-resilient`** — discovered (via sustained running) that replay **diverges from
+   mainnet** and one bad tx killed the whole pipeline. Made the feed skip+continue on a slot's
+   replay failure. Now runs continuously; ~3-4% of slots skip (the ALT divergence). **Deployed.**
+   ⚠️ The underlying fidelity bug (stale per-slot sysvars) is **the #1 unfixed issue** — see the
+   CRITICAL FINDING at the top.
 
-Plus a hardened `runs/bench-launch.sh` (wait-for-exit to avoid the rocksdb LOCK race) and a richer
-`runs/bm-status.sh` status dumper. All tests pass (10/10 shred). 0 errors/forks across the working runs.
+Plus a hardened `runs/bench-launch.sh` (wait-for-exit to avoid the rocksdb LOCK race), a richer
+`runs/bm-status.sh` dumper, and `runs/bm-watchdog.sh`. All tests pass (10/10 shred, 1/1 replay).
+
+**Bottom line for you:** the substrate is wired end-to-end and proven on real mainnet blocks; repair
+catch-up is 5× faster; and the big open item is **replay fidelity** (per-slot sysvars), now pinned
+with a concrete reproduction. Branches are stacked and ready to review/PR.
 
 ---
 
