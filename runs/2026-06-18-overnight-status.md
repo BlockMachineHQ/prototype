@@ -9,6 +9,14 @@ The "Current state" block at the very top is kept current.
 
 ---
 
+> **UPDATE 2026-06-19 (iter 6, `spike-shred-recv`):** the per-slot sysvar root cause below is
+> now **addressed in code** — `lib/replay/src/sysvars.rs` synthesizes an exact per-slot Clock
+> (slot/epoch/leader_schedule_epoch) + seeded/extended SlotHashes and feeds the real
+> `epoch_total_stake`, refreshed before each slot. Builds + unit-tested (5/5 replay tests).
+> **Not yet validated on a live run** — the proof is a long remote replay showing `slots_skipped`
+> stays low past the old ~500-slot cliff. See **ITERATION 6** below for what's fixed and the
+> remaining gaps (unix_timestamp fidelity, frozen processor effective-slot, no bank hashes).
+
 ## ⚠️ CRITICAL FINDING — replay diverges from mainnet, then one bad tx kills the pipeline
 
 After ~3 min of clean replay (483 slots, `427193404`→`427193887`), the feed died at slot `427193888`:
@@ -296,6 +304,43 @@ firewall open but `bm` still anchored at the stale snapshot, turbine floods in (
 **100% discarded** — wasted prefilter/receiver CPU until the tip is reached. FEC recovery
 (`lib/shred/window.rs`) also landed this branch but is exercised by *turbine*, so it stays dormant
 during repair-only catch-up.
+
+## ITERATION 6 — branch `spike-shred-recv` (per-slot sysvars — the #1 fidelity fix, 2026-06-19)
+
+**Goal:** kill the root-cause divergence (CRITICAL FINDING at top): the SVM executed every slot
+against sysvars filled ONCE at startup (frozen `Clock.slot`, stale `SlotHashes`, `epoch_total_stake=0`).
+
+**Approach (from an agave per-slot-sysvar map, `runtime/src/bank.rs` `prepare_for_block_execution`).**
+Key finding that scoped this *without* a bank-hash redesign: **SlotHashes hash VALUES are never read
+during execution** — ALT deactivation-cooldown (`bank/address_lookup_table.rs` → `SlotHashes::position`)
+and durable nonces use only the slot *numbers*. So everything execution actually consumes is derivable
+from data we already hold (slot number, `EpochSchedule`, the per-slot blockhash, the frozen epoch stakes):
+
+- `lib/replay/src/sysvars.rs` (new) — `SlotSysvars::advance(slot, parent, parent_hash)` synthesizes:
+  - **Clock** — `slot`/`epoch`/`leader_schedule_epoch` exact; `unix_timestamp` a monotonic slot-count
+    estimate (`seed + elapsed_slots * 400ms`).
+  - **SlotHashes** — seeded from the snapshot's account (real mainnet hashes ≤ bank_slot), parent
+    appended each slot with the parent's blockhash as a placeholder value.
+- `driver.rs` — `prepare_slot(slot, parent)` stages those sysvar accounts into the overlay then
+  `refresh_sysvar_cache` (reset + refill reads them back via `StoreCallback`); `record_block` remembers
+  each replayed slot's blockhash for the next child's SlotHashes entry. `epoch_total_stake` now =
+  manifest frozen total (was 0) → `sol_get_epoch_stake` syscall sees a real value.
+- `feed.rs` — `replay_slot` calls `prepare_slot` BEFORE executing the slot (mirrors agave ordering),
+  records the slot blockhash even on skip so SlotHashes keeps its slot numbers.
+- `ReplayDriver::new` signature now takes `(store, clock, epoch_schedule, epoch_total_stake)`.
+
+**Status:** builds clean; unit tests cover exact-Clock round-trip + SlotHashes seed/append (5/5 replay,
+10/10 shred). **Pending live validation on the remote host.**
+
+**Remaining fidelity gaps (deliberately out of scope this iteration):**
+1. `Clock.unix_timestamp` is a slot-count estimate, not agave's stake-weighted vote-timestamp estimate
+   (would need processing vote txs + per-vote-account timestamps/stakes).
+2. The SVM processor's INTERNAL `slot`/`epoch` stay frozen — those fields are private without the
+   `dev-context-only-utils` feature (which the project forbids), so the program cache's effective-slot
+   gating doesn't advance; programs deployed/upgraded after the snapshot slot can resolve to a stale
+   version. Narrower than the Clock gap (rare vs every-tx), but real.
+3. No bank hashes → SlotHashes hash values are placeholders (fine for execution) and there's still no
+   bank-hash *verification* of replayed state (NEXT STEPS #4).
 
 ## Throughput summary
 

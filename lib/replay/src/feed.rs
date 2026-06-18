@@ -172,7 +172,7 @@ fn replay_ready_slots(
         // and commit_results never runs on a panicking tx, so the driver stays
         // usable for the next slot.
         let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            replay_slot(slot, entries, driver, pool, stats)
+            replay_slot(slot, parent, entries, driver, pool, stats)
         }));
         match replayed {
             Ok(Ok(())) => {}
@@ -195,6 +195,7 @@ fn replay_ready_slots(
 
 fn replay_slot(
     slot: Slot,
+    parent_slot: Slot,
     entries: Vec<Entry>,
     driver: &ReplayDriver,
     pool: &ThreadPool,
@@ -205,6 +206,15 @@ fn replay_slot(
         .iter()
         .map(|entry| entry.transactions.len() as u64)
         .sum::<u64>();
+    // The slot's blockhash is its final entry hash. Synthesize the per-slot
+    // sysvars (Clock/SlotHashes) for this slot BEFORE executing it, then record
+    // its blockhash for the next child — recorded even if execution below fails,
+    // so a skipped slot still contributes its slot number to SlotHashes.
+    let block_hash = entries.last().map(|entry| entry.hash);
+    driver.prepare_slot(slot, parent_slot)?;
+    if let Some(hash) = block_hash {
+        driver.record_block(slot, hash);
+    }
 
     for entry in entries {
         if entry.transactions.is_empty() {

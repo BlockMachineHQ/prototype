@@ -5,6 +5,7 @@ pub mod callback;
 pub mod driver;
 pub mod feed;
 pub mod overlay;
+pub mod sysvars;
 
 pub use alt::StoreAddressLoader;
 pub use callback::StoreCallback;

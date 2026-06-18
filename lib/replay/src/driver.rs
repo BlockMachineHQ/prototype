@@ -1,14 +1,17 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agave_syscalls::{
     create_program_runtime_environment_v1, create_program_runtime_environment_v2,
 };
 use solana_builtins::BUILTINS;
-use solana_clock::{Epoch, Slot};
+use solana_clock::{Clock, Slot};
 use solana_compute_budget::compute_budget::ComputeBudget;
+use solana_epoch_schedule::EpochSchedule;
 use solana_hash::Hash;
+use solana_sdk_ids::sysvar;
+use solana_slot_hashes::SlotHashes;
 use solana_program_runtime::loaded_programs::{
     BlockRelation, ForkGraph, ProgramCacheEntry, ProgramRuntimeEnvironments,
 };
@@ -28,6 +31,7 @@ use solana_transaction::sanitized::SanitizedTransaction;
 
 use crate::callback::StoreCallback;
 use crate::overlay::{OverlayError, OverlayStore};
+use crate::sysvars::SlotSysvars;
 
 pub struct SingleForkGraph;
 
@@ -44,11 +48,29 @@ pub struct ReplayDriver {
     pub processor: TransactionBatchProcessor<SingleForkGraph>,
     pub fork_graph: SvmArc<SvmRwLock<SingleForkGraph>>,
     pub feature_set: SVMFeatureSet,
+    /// Frozen total active stake for the snapshot's epoch (the manifest's
+    /// `versioned_epoch_stakes` total). Feeds `TransactionProcessingEnvironment`
+    /// so the `sol_get_epoch_stake` syscall sees a real value, not 0. Constant
+    /// within the epoch, which is all a within-epoch catch-up replay spans.
+    epoch_total_stake: u64,
     slot: AtomicU64,
+    /// Running per-slot sysvars (Clock, SlotHashes). Behind a Mutex only for
+    /// interior mutability under `&self`; the replay feed is single-threaded.
+    sysvars: Mutex<SlotSysvars>,
+    /// The most recently replayed (slot, blockhash), used as the SlotHashes
+    /// placeholder hash for that slot when it becomes a parent.
+    last_block: Mutex<Option<(Slot, Hash)>>,
 }
 
 impl ReplayDriver {
-    pub fn new(store: Arc<OverlayStore>, slot: Slot, epoch: Epoch) -> Self {
+    pub fn new(
+        store: Arc<OverlayStore>,
+        clock: Clock,
+        epoch_schedule: EpochSchedule,
+        epoch_total_stake: u64,
+    ) -> Self {
+        let slot = clock.slot;
+        let epoch = clock.epoch;
         let feature_set = SVMFeatureSet::all_enabled();
         let compute_budget = ComputeBudget::new_with_defaults(
             feature_set.raise_cpi_nesting_limit_to_8,
@@ -80,12 +102,23 @@ impl ReplayDriver {
 
         register_builtins(&processor, &feature_set);
 
+        let sysvars = SlotSysvars::new(
+            clock,
+            read_sysvar_account(&store, &sysvar::clock::id()),
+            read_slot_hashes(&store),
+            read_sysvar_account(&store, &sysvar::slot_hashes::id()),
+            epoch_schedule,
+        );
+
         Self {
             store,
             processor,
             fork_graph,
             feature_set,
+            epoch_total_stake,
             slot: AtomicU64::new(slot),
+            sysvars: Mutex::new(sysvars),
+            last_block: Mutex::new(None),
         }
     }
 
@@ -95,6 +128,31 @@ impl ReplayDriver {
 
     pub fn set_slot(&self, slot: Slot) {
         self.slot.store(slot, Ordering::Relaxed);
+    }
+
+    /// Synthesize the per-slot sysvars for `slot` and refresh the SVM cache from
+    /// them, BEFORE the slot's transactions execute (mirrors agave's
+    /// `prepare_for_block_execution`). Staging the sysvar accounts into the
+    /// overlay is what the cache refill reads back through `StoreCallback`.
+    pub fn prepare_slot(&self, slot: Slot, parent_slot: Slot) -> Result<(), OverlayError> {
+        let parent_hash = match *self.last_block.lock().unwrap() {
+            Some((recorded, hash)) if recorded == parent_slot => Some(hash),
+            _ => None,
+        };
+        let writes = self
+            .sysvars
+            .lock()
+            .unwrap()
+            .advance(slot, parent_slot, parent_hash);
+        self.store.stage_commit(slot, writes, Vec::new())?;
+        self.refresh_sysvar_cache();
+        Ok(())
+    }
+
+    /// Record a replayed slot's blockhash (its final entry hash) so the next
+    /// child slot can place it into SlotHashes as the parent's placeholder hash.
+    pub fn record_block(&self, slot: Slot, blockhash: Hash) {
+        *self.last_block.lock().unwrap() = Some((slot, blockhash));
     }
 
     pub fn refresh_sysvar_cache(&self) {
@@ -119,7 +177,7 @@ impl ReplayDriver {
         let environment = TransactionProcessingEnvironment {
             blockhash,
             blockhash_lamports_per_signature: LAMPORTS_PER_SIGNATURE,
-            epoch_total_stake: 0,
+            epoch_total_stake: self.epoch_total_stake,
             feature_set: self.feature_set,
             program_runtime_environments_for_execution: self.processor.environments.clone(),
             program_runtime_environments_for_deployment: self.processor.environments.clone(),
@@ -193,6 +251,31 @@ impl ReplayDriver {
         self.store
             .stage_commit(slot, writes.into_iter().collect(), Vec::new())
     }
+}
+
+/// Read a sysvar account from the store as a template. Clock is guaranteed to
+/// exist (the binary asserts it before constructing the driver); a missing
+/// account falls back to a default, leaving that sysvar effectively unseeded.
+fn read_sysvar_account(store: &OverlayStore, id: &Pubkey) -> solana_account::AccountSharedData {
+    store
+        .get(id)
+        .ok()
+        .flatten()
+        .map(|overlay| overlay.account)
+        .unwrap_or_default()
+}
+
+/// Seed the running SlotHashes ring from the snapshot's account so it carries
+/// mainnet's real recent (slot, hash) pairs up to the snapshot slot; replay
+/// only appends placeholder-hash entries for slots beyond it.
+fn read_slot_hashes(store: &OverlayStore) -> SlotHashes {
+    use solana_account::ReadableAccount;
+    store
+        .get(&sysvar::slot_hashes::id())
+        .ok()
+        .flatten()
+        .and_then(|overlay| bincode::deserialize::<SlotHashes>(overlay.account.data()).ok())
+        .unwrap_or_default()
 }
 
 fn default_check_result(tx: &SanitizedTransaction) -> CheckedTransactionDetails {

@@ -206,11 +206,18 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         REPLAY_MAX_HOT_ACCOUNTS,
     );
     let overlay_store = Arc::new(overlay_store);
-    let driver = bm_replay::ReplayDriver::new(overlay_store.clone(), bank_slot, clock.epoch);
+    let epoch_total_stake = u64::try_from(stats.total_effective_stake).unwrap_or(u64::MAX);
+    let driver = bm_replay::ReplayDriver::new(
+        overlay_store.clone(),
+        clock.clone(),
+        epoch_schedule.clone(),
+        epoch_total_stake,
+    );
     driver.refresh_sysvar_cache();
     tracing::info!(
         bank_slot,
         epoch = clock.epoch,
+        epoch_total_stake,
         max_hot_accounts = REPLAY_MAX_HOT_ACCOUNTS,
         "replay driver ready",
     );
