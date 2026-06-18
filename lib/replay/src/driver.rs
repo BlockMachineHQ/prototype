@@ -45,9 +45,14 @@ pub const LAMPORTS_PER_SIGNATURE: u64 = 5000;
 
 pub struct ReplayDriver {
     pub store: Arc<OverlayStore>,
-    pub processor: TransactionBatchProcessor<SingleForkGraph>,
+    /// Behind a Mutex because the processor's internal (slot, epoch) is private
+    /// and only advanceable by replacing the whole processor via `new_from`
+    /// (see `prepare_slot`), which needs `&self` interior mutability. The replay
+    /// feed is single-threaded, so there is no contention.
+    pub processor: Mutex<TransactionBatchProcessor<SingleForkGraph>>,
     pub fork_graph: SvmArc<SvmRwLock<SingleForkGraph>>,
     pub feature_set: SVMFeatureSet,
+    epoch_schedule: EpochSchedule,
     /// Frozen total active stake for the snapshot's epoch (the manifest's
     /// `versioned_epoch_stakes` total). Feeds `TransactionProcessingEnvironment`
     /// so the `sol_get_epoch_stake` syscall sees a real value, not 0. Constant
@@ -107,14 +112,15 @@ impl ReplayDriver {
             read_sysvar_account(&store, &sysvar::clock::id()),
             read_slot_hashes(&store),
             read_sysvar_account(&store, &sysvar::slot_hashes::id()),
-            epoch_schedule,
+            epoch_schedule.clone(),
         );
 
         Self {
             store,
-            processor,
+            processor: Mutex::new(processor),
             fork_graph,
             feature_set,
+            epoch_schedule,
             epoch_total_stake,
             slot: AtomicU64::new(slot),
             sysvars: Mutex::new(sysvars),
@@ -145,6 +151,21 @@ impl ReplayDriver {
             .unwrap()
             .advance(slot, parent_slot, parent_hash);
         self.store.stage_commit(slot, writes, Vec::new())?;
+        // Advance the SVM processor's internal (slot, epoch) to this slot. The
+        // processor's slot is private and set once at construction, so the only
+        // way to move it forward (keeping the shared program cache via Arc) is to
+        // rebuild via `new_from`. Without this the per-batch program cache stays
+        // frozen at the snapshot slot, and the bpf-loader deploy/upgrade path's
+        // `assert_eq!(clock.slot, program_cache_for_tx_batch.slot())` (agave
+        // solana-program-runtime deploy.rs `deploy_program!`) panics on every
+        // slot that deploys or upgrades a program. It also unfreezes the program
+        // cache's effective-slot gating so post-snapshot deploys resolve current.
+        let epoch = self.epoch_schedule.get_epoch(slot);
+        {
+            let mut guard = self.processor.lock().unwrap();
+            let advanced = guard.new_from(slot, epoch);
+            *guard = advanced;
+        }
         self.refresh_sysvar_cache();
         Ok(())
     }
@@ -159,8 +180,9 @@ impl ReplayDriver {
         let cb = StoreCallback {
             store: self.store.clone(),
         };
-        self.processor.reset_sysvar_cache();
-        self.processor.fill_missing_sysvar_cache_entries(&cb);
+        let processor = self.processor.lock().unwrap();
+        processor.reset_sysvar_cache();
+        processor.fill_missing_sysvar_cache_entries(&cb);
     }
 
     pub fn execute(
@@ -172,16 +194,6 @@ impl ReplayDriver {
         self.set_slot(slot);
         let cb = StoreCallback {
             store: self.store.clone(),
-        };
-
-        let environment = TransactionProcessingEnvironment {
-            blockhash,
-            blockhash_lamports_per_signature: LAMPORTS_PER_SIGNATURE,
-            epoch_total_stake: self.epoch_total_stake,
-            feature_set: self.feature_set,
-            program_runtime_environments_for_execution: self.processor.environments.clone(),
-            program_runtime_environments_for_deployment: self.processor.environments.clone(),
-            rent: solana_rent::Rent::default(),
         };
 
         let config = TransactionProcessingConfig {
@@ -197,13 +209,25 @@ impl ReplayDriver {
         let check_results: Vec<TransactionCheckResult> =
             txs.iter().map(|tx| Ok(default_check_result(tx))).collect();
 
-        let output = self.processor.load_and_execute_sanitized_transactions(
-            &cb,
-            txs,
-            check_results,
-            &environment,
-            &config,
-        );
+        let output = {
+            let processor = self.processor.lock().unwrap();
+            let environment = TransactionProcessingEnvironment {
+                blockhash,
+                blockhash_lamports_per_signature: LAMPORTS_PER_SIGNATURE,
+                epoch_total_stake: self.epoch_total_stake,
+                feature_set: self.feature_set,
+                program_runtime_environments_for_execution: processor.environments.clone(),
+                program_runtime_environments_for_deployment: processor.environments.clone(),
+                rent: solana_rent::Rent::default(),
+            };
+            processor.load_and_execute_sanitized_transactions(
+                &cb,
+                txs,
+                check_results,
+                &environment,
+                &config,
+            )
+        };
         self.commit_results(slot, txs, &output)?;
         Ok(output)
     }
