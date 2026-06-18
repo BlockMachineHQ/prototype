@@ -9,7 +9,35 @@ The "Current state" block at the very top is kept current.
 
 ---
 
-## CURRENT STATE  _(updated 05:54 CEST)_
+## ⚠️ CRITICAL FINDING — replay diverges from mainnet, then one bad tx kills the pipeline
+
+After ~3 min of clean replay (483 slots, `427193404`→`427193887`), the feed died at slot `427193888`:
+```
+ERROR bm_replay::feed: replay feed failed error=Transaction loads an address table account that doesn't exist
+```
+**Two distinct bugs:**
+
+1. **Replay fidelity (root cause, redesign-level).** A transaction referenced an Address Lookup Table
+   account that **isn't in the overlay/store** (`alt.rs:33-37` → `LookupTableAccountNotFound`). The
+   write-capture path is correct (`driver.rs:153-195` stages all writable accounts of successful
+   txs), so the ALT must have failed to be created earlier — i.e. **replay execution diverged from
+   mainnet.** Prime suspect: **sysvars are loaded once at startup and never updated per slot**
+   (`main.rs:207` calls `refresh_sysvar_cache` once; the SVM sees a frozen `Clock.slot=427193404`,
+   stale `SlotHashes`/`RecentBlockhashes`), plus `epoch_total_stake: 0` is hardcoded
+   (`driver.rs:122`). A faithful replayer must synthesize per-slot sysvars like a real bank does.
+   → **This is the #1 thing to fix for correct replay.** (We never bank-hash-verify, so this is the
+   first concrete proof of divergence.)
+
+2. **Brittleness (smaller).** A single transaction-level error sets the global `exit` flag
+   (`feed.rs:116-122`), tearing down the *entire* pipeline (shred ingest + repair too). One bad tx
+   should not kill everything. → Addressed on branch `replay-feed-resilient` (skip + continue).
+
+The earlier "iter4 stalled" alarm was THIS crash: the process stays alive (idle gossip + parked
+rayon pool) after the feed exits, which looked like a hang.
+
+---
+
+## CURRENT STATE  _(updated 06:12 CEST)_
 
 - **Phase:** ✅ **REPLAY WORKS END-TO-END & STABLE.** Real mainnet blocks executed via SVM,
   **~0.56 slots/s** (5× the first working version), 0 errors. Running on branch `repair-peer-pool`.
