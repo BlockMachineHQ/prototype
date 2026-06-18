@@ -39,6 +39,7 @@ struct FeedStats {
     completed_slots_seen: u64,
     stale_sets: u64,
     slots_replayed: u64,
+    slots_skipped: u64,
     entries_replayed: u64,
     transactions_replayed: u64,
     buffered_slots_dropped: u64,
@@ -51,6 +52,7 @@ impl Default for FeedStats {
             completed_slots_seen: 0,
             stale_sets: 0,
             slots_replayed: 0,
+            slots_skipped: 0,
             entries_replayed: 0,
             transactions_replayed: 0,
             buffered_slots_dropped: 0,
@@ -154,7 +156,16 @@ fn replay_ready_slots(
         let (_, entries) = window
             .take_slot(slot)?
             .ok_or(ReplayFeedError::MissingCompletedSlot { slot })?;
-        replay_slot(slot, entries, driver, pool, stats)?;
+        // A transaction-level failure (an unresolvable address lookup table,
+        // execution divergence from a not-yet-faithful replay environment) must
+        // not tear down the whole pipeline. Log + skip the slot and keep going:
+        // replay state diverges from here, but ingest/repair/decode stay alive so
+        // we can see how far we get and what else breaks. Structural errors
+        // (window/overlay/flush) below still propagate as fatal.
+        if let Err(error) = replay_slot(slot, entries, driver, pool, stats) {
+            tracing::warn!(slot, %error, "slot replay failed; skipping (replay state diverges)");
+            stats.slots_skipped += 1;
+        }
         driver.set_slot(slot);
         driver.store.check_flush_error()?;
         filter.set_root(slot);
@@ -263,6 +274,7 @@ fn maybe_log(stats: &mut FeedStats, slots: &BTreeMap<Slot, Slot>, current_slot: 
         completed_slots_seen = stats.completed_slots_seen,
         stale_sets = stats.stale_sets,
         slots_replayed = stats.slots_replayed,
+        slots_skipped = stats.slots_skipped,
         entries_replayed = stats.entries_replayed,
         transactions_replayed = stats.transactions_replayed,
         buffered_slots_dropped = stats.buffered_slots_dropped,
@@ -272,6 +284,7 @@ fn maybe_log(stats: &mut FeedStats, slots: &BTreeMap<Slot, Slot>, current_slot: 
     stats.completed_slots_seen = 0;
     stats.stale_sets = 0;
     stats.slots_replayed = 0;
+    stats.slots_skipped = 0;
     stats.entries_replayed = 0;
     stats.transactions_replayed = 0;
     stats.buffered_slots_dropped = 0;
