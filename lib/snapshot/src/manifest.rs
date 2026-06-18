@@ -35,6 +35,12 @@ pub struct ManifestSeed {
     pub accounts_data_len: u64,
     pub leader_id: Pubkey,
     pub is_delta: bool,
+    /// Frozen per-epoch vote-account stakes from the bank manifest, keyed by
+    /// epoch. Each entry is `(vote_pubkey, stake, vote_account)` — the exact
+    /// distribution the cluster used to compute that epoch's leader schedule.
+    /// Rebuilding the schedule from *live* accounts produces a different shuffle
+    /// (every shred then fails sigverify), so consumers must use this.
+    pub epoch_vote_stakes: HashMap<Epoch, Vec<(Pubkey, u64, AccountSharedData)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,9 +175,29 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         "legacy epoch stakes field is unexpectedly populated"
     );
 
-    let accounts_lt_hash = extra
-        .accounts_lt_hash
-        .ok_or_else(|| anyhow!("manifest missing accounts_lt_hash"))?;
+    let SnapshotExtraFields {
+        lamports_per_signature,
+        accounts_lt_hash,
+        versioned_epoch_stakes,
+        ..
+    } = extra;
+
+    let accounts_lt_hash =
+        accounts_lt_hash.ok_or_else(|| anyhow!("manifest missing accounts_lt_hash"))?;
+
+    let epoch_vote_stakes = versioned_epoch_stakes
+        .into_iter()
+        .map(|(epoch, versioned)| {
+            let SnapshotVersionedEpochStakes::Current { stakes, .. } = versioned;
+            let votes = stakes
+                .vote_accounts
+                .vote_accounts
+                .into_iter()
+                .map(|(vote_pubkey, (stake, account))| (vote_pubkey, stake, account))
+                .collect();
+            (epoch, votes)
+        })
+        .collect();
 
     Ok(ManifestSeed {
         manifest_slot,
@@ -180,7 +206,7 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         parent_hash: bank.parent_hash,
         parent_slot: bank.parent_slot,
         accounts_lt_hash,
-        lamports_per_signature: extra.lamports_per_signature,
+        lamports_per_signature,
         blockhash_queue: bank.blockhash_queue.into(),
         fee_rate_governor: bank.fee_rate_governor,
         timing: TimingSeed {
@@ -202,6 +228,7 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         accounts_data_len: bank.accounts_data_len,
         leader_id: bank.leader_id,
         is_delta: bank.is_delta,
+        epoch_vote_stakes,
     })
 }
 
@@ -365,7 +392,7 @@ struct SnapshotStakes<T> {
 
 #[derive(Deserialize)]
 struct SnapshotVoteAccounts {
-    _vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>,
+    vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>,
 }
 
 #[derive(Deserialize)]

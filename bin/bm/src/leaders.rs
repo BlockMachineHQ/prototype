@@ -109,6 +109,50 @@ pub fn build(
     Ok((schedule, stats))
 }
 
+/// Build a `(LeaderSchedule, stats)` from the cluster's *frozen* epoch stakes
+/// (parsed out of the snapshot manifest), keyed by vote pubkey and valued by
+/// `(stake, vote_account)`. Unlike [`build`], this uses the exact distribution
+/// the cluster used to compute the schedule — no live-stake recomputation, no
+/// warmup/cooldown approximation — so the resulting schedule matches the network
+/// and shreds verify. `vote_stakes` is `(vote_pubkey, stake, vote_account)`.
+pub fn build_from_epoch_stakes(
+    epoch: Epoch,
+    slots_per_epoch: u64,
+    vote_stakes: &[(Pubkey, u64, AccountSharedData)],
+) -> Result<(LeaderSchedule, LeaderScheduleStats), BuildError> {
+    let mut map: VoteAccountsHashMap = HashMap::with_capacity(vote_stakes.len());
+    let mut total: u128 = 0;
+    let mut rejected = 0usize;
+    for (vote_pubkey, stake, account) in vote_stakes {
+        if *stake == 0 {
+            continue;
+        }
+        match VoteAccount::try_from(account.clone()) {
+            Ok(va) => {
+                total = total.saturating_add(*stake as u128);
+                map.insert(*vote_pubkey, (*stake, va));
+            }
+            Err(_) => rejected += 1,
+        }
+    }
+
+    if map.is_empty() {
+        return Err(BuildError::EmptyStakeMap(epoch));
+    }
+
+    let stats = LeaderScheduleStats {
+        stake_accounts_walked: 0,
+        stake_accounts_decoded: 0,
+        vote_accounts_in_store: vote_stakes.len(),
+        vote_accounts_with_stake: map.len(),
+        vote_accounts_rejected: rejected,
+        total_effective_stake: total,
+        slots_per_epoch,
+    };
+    let schedule = LeaderSchedule::new(&map, epoch, slots_per_epoch, NUM_CONSECUTIVE_LEADER_SLOTS);
+    Ok((schedule, stats))
+}
+
 /// Translate a [`LeaderSchedule`] into the [`SlotPubkeys`] map shape that
 /// `verify_shreds` consumes — keyed by absolute slot, valued by the
 /// leader's identity pubkey. Range is half-open `[start_slot, end_slot)`
