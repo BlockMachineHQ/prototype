@@ -39,12 +39,17 @@ const REPAIR_TICK: Duration = Duration::from_millis(100);
 const REPAIR_RECV_TIMEOUT: Duration = Duration::from_millis(20);
 // Catch-up throughput is bound by *per-peer* rate-limiting, not our total send
 // rate: flooding the small set of pong-verified peers (which we prefer) makes
-// them throttle us and responses collapse. So keep the per-tick budget moderate
-// (a few hundred req/s spread over verified peers). Real tip-following catch-up
-// needs broad peer-pool management (verify many peers, cap per-peer rate) — a
-// future redesign. Duplicate suppression rides on the cooldown + the window's
-// own missing-index tracking, so we do NOT scan in_flight per request.
-const REQUESTS_PER_TICK: usize = 64;
+// them throttle us and responses collapse. So spread the budget over a large
+// verified pool (VERIFIED_POOL_TARGET) and keep per-peer rate sustainable.
+// Duplicate suppression rides on the cooldown + the window's own missing-index
+// tracking, so we do NOT scan in_flight per request.
+//
+// 128/tick over ~200 verified peers @ 100 ms ticks is ~6 req/s per peer — under
+// the ~10/s throttle onset observed on the host, ~2× the prior 64/tick rate.
+// The earlier 160/tick stall was the per-request gossip-CRDS rescan (now hoisted
+// to once per tick, see `build_peer_pools`), not the send rate itself; the exact
+// ceiling still wants live validation on the bench host.
+const REQUESTS_PER_TICK: usize = 128;
 const MAX_REPAIR_TARGET_SLOTS: usize = 128;
 const MAX_MISSING_PER_SLOT: usize = 32;
 /// Keep exploring unverified peers until the verified pool reaches this size, so
@@ -413,13 +418,29 @@ fn send_repair_requests(
     stats: &mut RepairStats,
     now: Instant,
 ) {
-    let mut sent = 0usize;
     let targets = window.repair_targets(
         MAX_REPAIR_TARGET_SLOTS,
         MAX_MISSING_PER_SLOT,
         FRONTIER_PROBE_SLOTS,
     );
-    for target in targets {
+    let Some(first) = targets.first() else {
+        return;
+    };
+
+    // Build the peer pools ONCE per tick. `repair_peers` takes a CRDS read-lock
+    // and clones every matching contact-info; doing that per request (up to
+    // REQUESTS_PER_TICK times) was the single-thread send ceiling. Its only
+    // slot-dependence is `lowest_slot <= slot`, which is monotonic — so peers
+    // returned for the *lowest* target slot also serve every higher target slot,
+    // making one query for `first.slot` conservatively correct for the whole tick.
+    let pools = build_peer_pools(cluster_info, &config.validators, first.slot, verified);
+    if pools.is_empty() {
+        stats.no_peers += 1;
+        return;
+    }
+
+    let mut sent = 0usize;
+    for target in &targets {
         if sent >= REQUESTS_PER_TICK {
             break;
         }
@@ -430,22 +451,12 @@ fn send_repair_requests(
                 index,
             };
             if try_send_request(
-                socket,
-                config,
-                cluster_info,
-                identity,
-                in_flight,
-                cooldowns,
-                verified,
-                peer_cursor,
-                stats,
-                now,
-                key,
+                socket, identity, in_flight, cooldowns, &pools, peer_cursor, stats, now, key,
             ) {
                 sent += 1;
             }
         }
-        for index in target.missing {
+        for &index in &target.missing {
             if sent >= REQUESTS_PER_TICK {
                 break;
             }
@@ -455,17 +466,7 @@ fn send_repair_requests(
                 index: u64::from(index),
             };
             if try_send_request(
-                socket,
-                config,
-                cluster_info,
-                identity,
-                in_flight,
-                cooldowns,
-                verified,
-                peer_cursor,
-                stats,
-                now,
-                key,
+                socket, identity, in_flight, cooldowns, &pools, peer_cursor, stats, now, key,
             ) {
                 sent += 1;
             }
@@ -476,12 +477,10 @@ fn send_repair_requests(
 #[allow(clippy::too_many_arguments)]
 fn try_send_request(
     socket: &UdpSocket,
-    config: &RepairConfig,
-    cluster_info: &ClusterInfo,
     identity: &Keypair,
     in_flight: &mut HashMap<Nonce, InflightRequest>,
     cooldowns: &mut HashMap<RequestKey, Instant>,
-    verified: &HashMap<SocketAddr, Instant>,
+    pools: &PeerPools,
     peer_cursor: &mut usize,
     stats: &mut RepairStats,
     now: Instant,
@@ -494,9 +493,7 @@ fn try_send_request(
         return false;
     }
 
-    let Some((peer_id, addr)) =
-        select_peer(cluster_info, &config.validators, key.slot, peer_cursor, verified)
-    else {
+    let Some((peer_id, addr)) = select_from_pools(pools, peer_cursor) else {
         stats.no_peers += 1;
         return false;
     };
@@ -532,13 +529,29 @@ fn try_send_request(
     }
 }
 
-fn select_peer(
+/// Per-tick snapshot of the repair peer set, partitioned by pong-verification so
+/// peer selection over the tick's many requests is a cheap index, not a repeated
+/// gossip-CRDS scan + clone.
+struct PeerPools {
+    verified: Vec<(Pubkey, SocketAddr)>,
+    unverified: Vec<(Pubkey, SocketAddr)>,
+}
+
+impl PeerPools {
+    fn is_empty(&self) -> bool {
+        self.verified.is_empty() && self.unverified.is_empty()
+    }
+}
+
+/// Scan gossip for repair-capable peers once and split them into verified /
+/// unverified. The expensive part (`repair_peers` locks + clones the CRDS table)
+/// happens here, once per tick — see `send_repair_requests`.
+fn build_peer_pools(
     cluster_info: &ClusterInfo,
     validators: &[Pubkey],
     slot: Slot,
-    cursor: &mut usize,
     verified: &HashMap<SocketAddr, Instant>,
-) -> Option<(Pubkey, SocketAddr)> {
+) -> PeerPools {
     let mut peers = contact_info_to_repair_addrs(cluster_info.repair_peers(slot));
     if !validators.is_empty() {
         peers.retain(|(pubkey, _)| validators.contains(pubkey));
@@ -554,37 +567,38 @@ fn select_peer(
             );
         }
     }
-    if peers.is_empty() {
-        return None;
-    }
-    // Prefer peers that have pong-verified us — unverified peers drop the first
-    // request and answer with a ping challenge instead of the shred. But keep
-    // *growing* the verified pool: until it reaches the target, spend ~1/4 of
-    // picks probing unverified peers (each triggers a ping/pong that verifies
-    // them). A bigger verified pool lets us spread a higher total request rate
-    // thinly enough that no single peer throttles us.
     let is_verified =
         |addr: &SocketAddr| verified.get(addr).is_some_and(|since| since.elapsed() < VERIFIED_TTL);
-    let verified_pool: Vec<(Pubkey, SocketAddr)> =
-        peers.iter().copied().filter(|(_, addr)| is_verified(addr)).collect();
+    let (verified, unverified) = peers.into_iter().partition(|(_, addr)| is_verified(addr));
+    PeerPools {
+        verified,
+        unverified,
+    }
+}
 
-    let explore = verified_pool.is_empty()
-        || (verified_pool.len() < VERIFIED_POOL_TARGET && *cursor % 4 == 0);
-    if explore {
-        let unverified: Vec<(Pubkey, SocketAddr)> =
-            peers.iter().copied().filter(|(_, addr)| !is_verified(addr)).collect();
-        if !unverified.is_empty() {
-            let peer = unverified[*cursor % unverified.len()];
-            *cursor = cursor.saturating_add(1);
-            return Some(peer);
-        }
+/// Round-robin a peer out of the pre-built pools. Prefer pong-verified peers —
+/// unverified ones drop the first request and answer with a ping challenge
+/// instead of the shred. But keep *growing* the verified pool: until it reaches
+/// the target, spend ~1/4 of picks probing unverified peers (each triggers a
+/// ping/pong that verifies them). A bigger verified pool lets us spread a higher
+/// total request rate thinly enough that no single peer throttles us.
+fn select_from_pools(pools: &PeerPools, cursor: &mut usize) -> Option<(Pubkey, SocketAddr)> {
+    let explore = pools.verified.is_empty()
+        || (pools.verified.len() < VERIFIED_POOL_TARGET && *cursor % 4 == 0);
+    if explore && !pools.unverified.is_empty() {
+        let peer = pools.unverified[*cursor % pools.unverified.len()];
+        *cursor = cursor.saturating_add(1);
+        return Some(peer);
     }
 
-    let pool = if verified_pool.is_empty() {
-        &peers
+    let pool = if pools.verified.is_empty() {
+        &pools.unverified
     } else {
-        &verified_pool
+        &pools.verified
     };
+    if pool.is_empty() {
+        return None;
+    }
     let peer = pool[*cursor % pool.len()];
     *cursor = cursor.saturating_add(1);
     Some(peer)
