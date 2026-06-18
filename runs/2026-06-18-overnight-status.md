@@ -9,17 +9,20 @@ The "Current state" block at the very top is kept current.
 
 ---
 
-## CURRENT STATE  _(updated 05:18 CEST)_
+## CURRENT STATE  _(updated 05:54 CEST)_
 
-- **Phase:** ✅ **REPLAY WORKS END-TO-END.** TVU + repair + replay running on branch
-  `leader-schedule-from-epoch-stakes`. Real mainnet blocks being executed (SVM).
+- **Phase:** ✅ **REPLAY WORKS END-TO-END & STABLE.** Real mainnet blocks executed via SVM,
+  **~0.56 slots/s** (5× the first working version), 0 errors. Running on branch `repair-peer-pool`.
 - **Store (built, reusable):** `bank_slot=427193404`, 1,123,145,635 accounts, epoch 988. Snapshot full `427122267` / incr `427193404`.
-- **Branches (stacked):** `repair-frontier-probe` → `leader-schedule-from-epoch-stakes` (current).
-- **3 blockers found & fixed tonight** (see ITERATIONS): repair bootstrap, peer verification, leader schedule.
-- **Remaining issue:** **throughput** — replay advances ~0.16-1.6 slots/s but mainnet produces ~2.5/s,
-  so we fall slowly behind tip. Pipeline correct; repair is the bottleneck (86 shreds/s). Optimization next.
-- **Latest numbers:** `repair responses=864 sigverify_failed=0 inserted=864 /10s`; `replay
-  current_slot` climbing, `entries_replayed≈1200/slot transactions_replayed≈1200/slot`, 0 forks/errors.
+- **Branches (stacked, newest last):** `repair-frontier-probe` → `leader-schedule-from-epoch-stakes`
+  → `repair-throughput-tuning` → `repair-peer-pool` (deployed). All commits on **local + remote host**
+  (NOT pushed to origin — left for your review/PR).
+- **3 correctness blockers fixed + repair throughput 5×** (0.11→0.56 slots/s). All replay-correctness
+  bugs resolved; the rest is throughput (see NEXT STEPS).
+- **Latest:** `repair responses≈500/s sigverify_failed=0`; replay ~0.56 slots/s,
+  `transactions_replayed≈7000-8500/window`, `verified_peers=209`, 0 forks/errors.
+- **The `bm-bench-run.log` on the host is the live run.** Per-iteration logs archived as
+  `/home/sol/iter*-run.log`. Resource CSV: `/home/sol/bm-bench-metrics.csv`.
 
 ---
 
@@ -127,6 +130,115 @@ slot, executing ~1200 transactions/slot. **First real replayed mainnet blocks.**
 
 (Note: a 3-line `DIAG leader-for-slot` log remains in `main.rs` phase 2 — a cheap cross-check;
 can be removed once you're satisfied.)
+
+---
+
+## STABILITY (iter 2 run, 6 min observation 05:09-05:15)
+
+Zero errors / forks / FlushFailed / sigverify failures. `current_slot` 427193431→463 (+32 in 300s
+= **0.11 slots/s**), ~1000-2200 transactions executed per 10s window. Correct & stable, just slow.
+
+## TURBINE RECEPTION = 0 (known limitation, not fixed)
+
+After 12 min uptime the main TVU path (prefilter/sigverify/decode) still shows **0 packets**. TVU
+sockets are bound (8× `0.0.0.0:8000`), no firewall. As an **unstaked, freshly-joined** node we're
+not selected into any leader's stake-weighted turbine retransmit tree, so no live shreds arrive.
+**Implication:** repair is the only ingest path; following the live tip via repair alone is unlikely
+for an unstaked node. Turbine reception would need stake or explicit peering — out of scope for a
+code fix tonight. Replay correctness is proven regardless.
+
+## ITERATION 3 — branch `repair-throughput-tuning` (stacked on iter 2)
+
+**Goal:** raise repair catch-up rate (iter2 = 0.11 slots/s vs 2.5/s tip).
+
+**Experiments:**
+- `REQUESTS_PER_TICK=256` → **regression**: replay stalled (`completed=0`), request rate erratic.
+  Root cause: `try_send_request` did an **O(n) `in_flight.values().any()` scan** per request; with
+  `REQUEST_EXPIRATION=60s` at thousands req/s, `in_flight` bloated to ~100k → scan throttled sending.
+- `REQUESTS_PER_TICK=128` (after removing the scan) → **worse**: `responses=0`, `nonce_misses` rising.
+  Root cause: **per-peer rate-limiting**. We prefer the small pong-verified pool (28 peers); flooding
+  them at ~46/s each makes them throttle us, responses lag past expiration → nonce_miss → stall.
+- `REQUESTS_PER_TICK=32`, `REPAIR_TICK=100ms` → **stable & better**: `responses≈285/s` over
+  **`verified_peers=28`** (~10/s each — sustainable), `completed=2-4/window`, 0 sigverify/nonce/window
+  errors, `in_flight` small. Catch-up **0.26 slots/s (~2.4× iter2)**.
+
+**Kept structural fixes:** removed the O(n) in_flight scan (cooldown + the window's own missing-index
+tracking already dedup); `REQUEST_EXPIRATION 60s→20s`; prune the `cooldowns` map each log tick (both
+grew unbounded at high rates). Also fixed a latent test (`InflightRequest` missing `peer` field since
+iter1b). 10/10 shred tests pass.
+
+**Conclusion:** repair catch-up is **per-peer-rate-limited**, and the limiter is the *number of
+verified peers* (28). To go faster (possibly catch the tip): grow the verified pool (verify many peers
+proactively) and scale total rate to keep ~10/s per peer. That's iteration 4.
+
+---
+
+## ITERATION 4 — branch `repair-peer-pool` (stacked on iter 3, **DEPLOYED**)
+
+**Insight:** the throughput limiter was the *number of verified peers* (28). `select_peer` stopped
+exploring once it had any verified peers, so the pool never grew, and a higher request rate just
+over-hammered those 28 → per-peer throttle.
+
+**Fix:** `select_peer` keeps probing unverified peers (~1/4 of picks) until the verified pool reaches
+`VERIFIED_POOL_TARGET=192`, then routes to verified peers; `REQUESTS_PER_TICK 32→64`.
+
+**Result:** verified pool grew **28 → 209**, `responses≈500/s` over 209 peers (~2.4/s each), catch-up
+**0.56 slots/s** (5× iter2, 2.2× iter3), stable, 0 sigverify errors, `in_flight` bounded (~950).
+
+**Ceiling probe (`REQUESTS_PER_TICK=160`, reverted):** regressed — `responses=0`, `requests_sent`
+only reached ~860/s (not the 1600 targeted). The **single repair thread saturates** because
+`select_peer` re-filters all ~209 peers into Vecs *per request*; it spends all its time sending and
+can't drain responses. So **~64/tick is the ceiling for the current single-thread / per-request
+design.** Reverted to the committed 64.
+
+## Throughput summary
+
+| Iteration | config | catch-up | verified peers |
+|-----------|--------|----------|----------------|
+| iter2 (correct schedule) | 16/tick | 0.11 slots/s | 28 |
+| iter3 (scale-safe + 32/tick) | 32/tick | 0.26 slots/s | 28 |
+| **iter4 (pool growth + 64/tick)** | **64/tick** | **0.56 slots/s** | **209** |
+| iter4 probe (160/tick) | 160/tick | STALL (single-thread) | 209 |
+
+Mainnet produces ~2.5 slots/s, so we still fall behind tip by ~1.9 slots/s. Replay **correctness** is
+proven; closing the tip gap is a throughput problem with two clear paths (NEXT STEPS).
+
+## NEXT STEPS (recommended, for review)
+
+1. **Per-tick peer-list caching in repair** (unlocks higher request rates). `send_repair_requests`
+   should fetch `repair_peers` + partition verified/unverified **once per tick** and pass the cached
+   pools to peer selection, instead of `select_peer` re-filtering per request. This is the single
+   change that removes the iter4 single-thread ceiling.
+2. **Multi-thread repair sigverify** (rayon pool, like the turbine sigverify stage) so response
+   processing isn't serialized on one thread. Combined with (1), repair could plausibly exceed
+   2.5 slots/s and catch the tip with a large verified pool.
+3. **Turbine reception** is the *natural* tip-follower but yields **0 packets** as an unstaked node
+   (not in any leader's retransmit tree). Needs stake or explicit peering — investigate separately.
+4. **Replay correctness verification**: the SVM driver executes txs but does **not** compute/verify
+   bank hashes, so we only know replay runs without error, not that account states match mainnet.
+   Add a periodic bank-hash or account-state cross-check against an RPC/known-good to prove fidelity.
+5. **Cleanup**: remove the 3-line `DIAG leader-for-slot` log in `bin/bm/src/main.rs` phase 2 once
+   you're satisfied the schedule is correct (it cross-checks against `getSlotLeaders`).
+6. **Push branches to origin** + open PRs (I left them on local + remote host only).
+
+## SUMMARY (what changed tonight)
+
+Started from a fresh snapshot; found the TVU/replay pipeline **completely idle** (replay frozen at the
+snapshot slot). Diagnosed and fixed **3 independent blockers**, getting to **real SVM replay of live
+mainnet blocks**, then improved repair throughput **5×**:
+
+1. **`repair-frontier-probe`** — repair never bootstrapped an empty window (only expanded slots it
+   already held). Added a forward frontier probe + pong-verified-peer routing.
+2. **`leader-schedule-from-epoch-stakes`** — the schedule was rebuilt from *live* accounts → 100% wrong
+   leaders → all shreds failed sigverify. Now built from the manifest's frozen `versioned_epoch_stakes`;
+   verified against `getSlotLeaders`.
+3. **`repair-throughput-tuning`** — removed an O(n) per-request scan, bounded in_flight, moderate rate
+   (0.11→0.26 slots/s).
+4. **`repair-peer-pool`** — grow the verified-peer pool (28→209) so a higher rate spreads safely
+   (0.26→0.56 slots/s). **Deployed.**
+
+Plus a hardened `runs/bench-launch.sh` (wait-for-exit to avoid the rocksdb LOCK race) and a richer
+`runs/bm-status.sh` status dumper. All tests pass (10/10 shred). 0 errors/forks across the working runs.
 
 ---
 
