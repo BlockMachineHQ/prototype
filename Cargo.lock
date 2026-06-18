@@ -5508,6 +5508,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
+name = "shred-probe"
+version = "0.1.0"
+dependencies = [
+ "bm-gossip",
+ "bm-shred",
+ "clap 4.6.1",
+ "crossbeam-channel",
+ "ctrlc",
+ "dotenvy",
+ "serde",
+ "serde_json",
+ "solana-clock",
+ "solana-keypair",
+ "solana-ledger",
+ "solana-net-utils",
+ "solana-nohash-hasher",
+ "solana-pubkey 4.1.0",
+ "solana-streamer",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
+]
+
+[[package]]
 name = "signal-hook"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

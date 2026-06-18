@@ -1,0 +1,116 @@
+//! Polls `getSlot` on a fixed cadence, slides the prefilter window to bracket
+//! the live tip, and refreshes the leader map when the window leaves its
+//! covered range (or on a periodic floor). This is the crucial difference from
+//! `bm`, which anchors the window to a stale snapshot slot: here the window
+//! tracks the tip, so live turbine actually passes the prefilter.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{Builder, JoinHandle};
+use std::time::{Duration, Instant};
+
+use bm_shred::{SharedSlotPubkeys, ShredFilterState};
+use solana_clock::Slot;
+
+use crate::observer::Shared;
+use crate::rpc::Rpc;
+
+pub struct Params {
+    pub behind: u64,
+    pub ahead: u64,
+    pub quorum: usize,
+    pub poll_interval: Duration,
+    pub refresh_interval: Duration,
+    /// `[lo, hi)` already covered by the map `main` built at startup, so the
+    /// tracker doesn't immediately re-fetch the same window.
+    pub initial_covered: (Slot, Slot),
+}
+
+pub fn spawn(
+    rpc: Rpc,
+    filter: ShredFilterState,
+    slot_pubkeys: SharedSlotPubkeys,
+    shared: Shared,
+    params: Params,
+    exit: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    Builder::new()
+        .name("shredProbeTip".into())
+        .spawn(move || run(rpc, filter, slot_pubkeys, shared, params, exit))
+        .expect("spawn tip tracker")
+}
+
+fn run(
+    rpc: Rpc,
+    filter: ShredFilterState,
+    slot_pubkeys: SharedSlotPubkeys,
+    shared: Shared,
+    params: Params,
+    exit: Arc<AtomicBool>,
+) {
+    let mut covered = params.initial_covered;
+    let mut last_refresh = Instant::now();
+
+    while !exit.load(Ordering::Relaxed) {
+        sleep_interruptible(params.poll_interval, &exit);
+        if exit.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let tip = match rpc.get_slot() {
+            Ok(tip) => tip,
+            Err(e) => {
+                tracing::warn!(%e, "getSlot failed; keeping previous tip + window");
+                continue;
+            }
+        };
+        shared.tip.store(tip, Ordering::Relaxed);
+
+        let root = tip.saturating_sub(params.behind);
+        let max_slot = tip.saturating_add(params.ahead);
+        filter.set_root(root);
+        filter.set_max_slot(max_slot);
+
+        let needs_refresh = root < covered.0
+            || max_slot >= covered.1
+            || last_refresh.elapsed() >= params.refresh_interval;
+        if !needs_refresh {
+            continue;
+        }
+
+        let len = max_slot.saturating_sub(root).saturating_add(1);
+        match rpc.build_slot_pubkeys(root, len, params.quorum) {
+            Ok((map, agreement)) => {
+                slot_pubkeys.replace(map);
+                covered = (root, max_slot.saturating_add(1));
+                last_refresh = Instant::now();
+                tracing::info!(
+                    tip,
+                    root,
+                    max_slot,
+                    slots = agreement.slots,
+                    endpoints_queried = agreement.endpoints_queried,
+                    endpoints_ok = agreement.endpoints_ok,
+                    disagreements = agreement.slots_with_disagreement,
+                    "leader map refreshed (TentativeRpc)",
+                );
+            }
+            Err(e) => tracing::warn!(%e, "leader map refresh failed; keeping previous map"),
+        }
+    }
+}
+
+/// Sleep up to `total`, waking every 250 ms to check the exit flag so shutdown
+/// isn't blocked for a whole poll interval.
+fn sleep_interruptible(total: Duration, exit: &AtomicBool) {
+    let step = Duration::from_millis(250);
+    let mut remaining = total;
+    while remaining > Duration::ZERO {
+        if exit.load(Ordering::Relaxed) {
+            return;
+        }
+        let nap = remaining.min(step);
+        std::thread::sleep(nap);
+        remaining = remaining.saturating_sub(nap);
+    }
+}
