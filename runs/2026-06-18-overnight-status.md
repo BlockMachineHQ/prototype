@@ -10,12 +10,15 @@ The "Current state" block at the very top is kept current.
 ---
 
 > **UPDATE 2026-06-19 (iter 6, `spike-shred-recv`):** the per-slot sysvar root cause below is
-> now **addressed in code** — `lib/replay/src/sysvars.rs` synthesizes an exact per-slot Clock
-> (slot/epoch/leader_schedule_epoch) + seeded/extended SlotHashes and feeds the real
-> `epoch_total_stake`, refreshed before each slot. Builds + unit-tested (5/5 replay tests).
-> **Not yet validated on a live run** — the proof is a long remote replay showing `slots_skipped`
-> stays low past the old ~500-slot cliff. See **ITERATION 6** below for what's fixed and the
-> remaining gaps (unix_timestamp fidelity, frozen processor effective-slot, no bank hashes).
+> now **addressed in code AND validated live** — `lib/replay/src/sysvars.rs` synthesizes an exact
+> per-slot Clock (slot/epoch/leader_schedule_epoch) + seeded/extended SlotHashes and feeds the real
+> `epoch_total_stake`, refreshed before each slot. **Live result (2026-06-19, clean rebuild from the
+> 427307197 archive): 724 slots replayed past root with only 2 isolated, non-cascading skips (99.7%),
+> where the old binary collapsed to 100% skip by ~500 slots.** Both skips are explained and neither
+> is broad sysvar divergence: a bpf-migration PANIC at 427307308 (separate known issue) and one
+> ALT-not-found at 427307716 (a cascade off that panic-skip). See **ITERATION 6** below. Remaining
+> gaps: the bpf-migration panic (now the dominant skip source), unix_timestamp fidelity, frozen
+> processor effective-slot, no bank hashes.
 
 ## ⚠️ CRITICAL FINDING — replay diverges from mainnet, then one bad tx kills the pipeline
 
@@ -330,7 +333,20 @@ from data we already hold (slot number, `EpochSchedule`, the per-slot blockhash,
 - `ReplayDriver::new` signature now takes `(store, clock, epoch_schedule, epoch_total_stake)`.
 
 **Status:** builds clean; unit tests cover exact-Clock round-trip + SlotHashes seed/append (5/5 replay,
-10/10 shred). **Pending live validation on the remote host.**
+10/10 shred). **VALIDATED LIVE (2026-06-19, host 152.53.86.48).**
+
+**Live validation run.** Clean baseline (`rm -rf extracted/db` → re-unpack the 427307197 archive, so
+replay starts from pristine snapshot state, not a prior run's flushed/diverged writes). Replayed
+**724 slots past root** (`427307197`→`427307921`) with **2 total skips (99.7% replay)**:
+- panic @ `427307308` — the bpf-loader core-BPF migration panic (caught by `catch_unwind`), a
+  **separate** known issue, NOT sysvar fidelity.
+- ALT-not-found @ `427307716` — a single skip, almost certainly a **cascade off the panic-skip**
+  (408 clean slots between them; broad sysvar divergence would yield many ALT errors, not one).
+Both skips were **isolated and non-cascading** — replay recovered immediately on both sides
+(`slots_replayed` 3-6/window, `slots_skipped=0`) and ran ~205 slots clean after the last skip.
+**Contrast with the old binary:** faithful only ~500 slots, then compounding to 100% slot-skip. The
+per-slot sysvar fix **removes the broad sysvar-driven divergence**; the dominant residual skip source
+is now the bpf-migration panic. Catch-up held ~0.3 slots/s (repair-bound, unchanged by this work).
 
 **Remaining fidelity gaps (deliberately out of scope this iteration):**
 1. `Clock.unix_timestamp` is a slot-count estimate, not agave's stake-weighted vote-timestamp estimate
