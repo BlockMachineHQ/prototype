@@ -1,20 +1,21 @@
 # BlockMachine — `bm` substrate prototype
 
-A Rust workspace prototype that downloads a Solana snapshot into a persistent rocksdb-backed `AccountsStore`, builds a leader schedule directly from that store, and runs a TVU shred ingest pipeline (gossip → receive → prefilter → sigverify → FEC decode → entries) — all in one process.
+A Rust workspace prototype that downloads a Solana snapshot into a persistent rocksdb-backed `AccountsStore`, builds the leader schedule from the snapshot manifest's frozen epoch stakes, ingests shreds (gossip → receive → prefilter → sigverify → FEC decode → on-disk window), pulls the chain forward with UDP **repair**, and **replays** the resulting blocks through `solana-svm` — all in one process.
 
 One binary today:
 
-- **`bm`** — joins gossip, downloads + extracts a snapshot into `bm_store::AccountsStore`, re-joins gossip for TVU ingest, reads sysvars + stake/vote accounts directly from the store to build a leader schedule, binds TVU sockets, and runs the verified shred → FEC → entries substrate.
+- **`bm`** — joins gossip, downloads + extracts a snapshot into `bm_store::AccountsStore`, builds a leader schedule, re-joins gossip for TVU ingest, binds TVU sockets, runs the verified shred → FEC → entries substrate, **repairs** missing shreds to drive forward catch-up, and **replays** completed slots through an SVM `ReplayDriver` (account writes staged into an `OverlayStore` over the rocksdb base).
 
-This is **not a validator**: no voting, no turbine retransmit, no RocksDB blockstore (the rocksdb in tree is for `bm_store`'s accounts, not for shreds), no snapshot production, no SVM execution. It's not currently a streamer either: the gRPC server (Yellowstone-compatible, previously in `bin/grpc/`) was removed during the workspace split. The proto types still compile via `lib/wire` because the eventual gRPC binary will reuse them, but no binary serves them today.
+This is **not a validator**: no voting, no turbine retransmit, no RocksDB blockstore (the rocksdb in tree is for `bm_store`'s accounts, not for shreds), no snapshot production. It is **not yet a faithful replayer either** — see the ⚠️ note under "Replay" below and `runs/2026-06-18-overnight-status.md`: the SVM sees stale per-slot sysvars, so replay diverges from mainnet after ~500 slots. It's not a streamer: the gRPC server (Yellowstone-compatible, previously in `bin/grpc/`) was removed during the workspace split. The proto types still compile via `lib/wire` because the eventual gRPC binary will reuse them, but no binary serves them today.
 
 ## Build & run
 
 ```sh
 cargo build
 
-# download + extract + serve a mainnet snapshot, then start TVU ingest
-cargo run -p bm
+# download + extract a mainnet snapshot, then ingest + repair + replay.
+# GOSSIP_HOST is effectively mandatory (a real public ip:port) — see the runbook.
+GOSSIP_HOST=<public_ip>:8001 RUST_LOG=info cargo run -p bm --release
 ```
 
 `bm` defaults `--identity` to `~/.config/solana/id.json` and `--entrypoints` to mainnet-beta. See `bin/bm/src/cli.rs` for the rest of the flags — three groups in `--help`: **Gossip** (entrypoints, identity, peer discovery), **Snapshot** (archives dir, ledger dir, fetch tuning), **TVU** (port range, num sockets, recv buffer). Reuse is implicit: if `<ledger_dir>/extracted/db/` holds a populated rocksdb store, `bm` skips gossip + download + unpack and reopens it directly.
@@ -23,30 +24,55 @@ cargo run -p bm
 
 ```
 bin/
-  bm/                    Single substrate binary.
+  bm/                    Single substrate binary. Straight-line phases, all
+                         thread-based (no tokio).
     src/main.rs            Phase 1: probe rocksdb at <ledger_dir>/extracted/db/ —
-                           if populated, reuse; else if a local archive exists,
-                           unpack it; else join gossip, discover, shutdown gossip,
-                           fetch, unpack. End state: owned AccountsStore.
-                           Phase 2: re-connect gossip (snap-phase consumed the
+                           if populated (bank_slot != 0), reuse; else if a local
+                           archive exists, unpack it; else join gossip, discover,
+                           shutdown gossip, fetch, unpack. End state: owned
+                           AccountsStore.
+                           Phase 2: build the leader schedule. build_leader_schedule
+                           prefers the snapshot manifest's FROZEN epoch stakes
+                           (parse_manifest_seed on the small incremental archive →
+                           leaders::build_from_epoch_stakes), falling back to a
+                           live-accounts approximation only if no archive is
+                           present. Fails fast on an empty SlotPubkeys map (an
+                           empty map silently discards every shred). A DIAG log
+                           prints the leader for bank_slot+1/+4/+8 to cross-check
+                           against getSlotLeaders — remove once settled.
+                           Phase 3: init the replay driver (bm_replay::OverlayStore
+                           + ReplayDriver, REPLAY_MAX_HOT_ACCOUNTS=1M) before TVU
+                           so ingest can start immediately.
+                           Phase 4: re-connect gossip (snap-phase consumed the
                            table via shutdown() to bound CRDS RSS over the long
                            download).
-                           Phase 3: read sysvars + stake/vote owner-scans from
-                           the store; leaders::build → SlotPubkeys map.
-                           Phase 4: bm_shred::spawn → set_root + set_max_slot +
-                           drain. Block on ctrl-c / 24h watchdog, then flip the
-                           exit flag, join the stage, shutdown gossip.
-                           Fails fast if leader schedule can't be built — verified
-                           TVU ingest with an empty SlotPubkeys map silently
-                           discards every shred.
+                           Phase 5: ShredWindow::open + bm_shred::spawn (TVU
+                           sockets + receiver/prefilter/sigverify/decode), populate
+                           slot_pubkeys, set_root(bank_slot) + set_max_slot, attach
+                           bm_replay::spawn_feed, and (if --repair) attach
+                           bm_shred::repair::spawn. Block on ctrl-c / 24h watchdog,
+                           then flip the exit flag, join the stage + flush worker,
+                           shutdown gossip.
     src/cli.rs             CliArgs (clap). Grouped via help_heading: Gossip /
                            Snapshot / TVU. Defaults: ~/.blockmachine/snapshots,
                            ~/.blockmachine/ledger, 8000-10000 TVU port range,
-                           8 sockets.
-    src/leaders.rs         Build SlotPubkeys map from
-                           Vec<(Pubkey, AccountSharedData)> obtained via
-                           store.scan_by_owner. v0 warmup/cooldown approximation
-                           (Spike #12 in memory).
+                           8 sockets, shreds dir <ledger>/shreds, 8 GiB shred disk
+                           cap, repair ON. TVU group also has --shreds-dir,
+                           --shred-disk-cap, --repair/--no-repair, --repair-port,
+                           --repair-validators. NOTE: --gossip-host defaults to
+                           0.0.0.0:0 which makes the self-advertised ContactInfo
+                           lack a gossip addr → phase 5 errors; pass a real
+                           public ip:port (env GOSSIP_HOST). See runs/REMOTE-RUNBOOK.md §4.
+    src/leaders.rs         build_from_epoch_stakes (primary): build a vote-keyed
+                           LeaderSchedule from the manifest's exact frozen
+                           (vote, stake, vote_account) distribution → matches the
+                           cluster's schedule, shreds verify. build (fallback):
+                           rebuild from live stake/vote accounts — a v0
+                           warmup/cooldown approximation (Spike #12) whose shuffle
+                           does NOT match the cluster, so shreds fail sigverify;
+                           only a last resort when no archive is available.
+                           slot_pubkeys_for_range → SlotPubkeys map keyed by slot,
+                           valued by the leader's identity pubkey.
 
 lib/
   gossip/                Thin wrapper around solana_gossip ClusterInfo + GossipService.
@@ -91,12 +117,11 @@ lib/
     src/lib.rs             discover / find_archive / fetch / unpack /
                            open_store entry points. unpack returns AccountsStore.
 
-  store/                 Persistent rocksdb-backed account KV.
-                         Write-once-read-many: built by bulk_load (called once
-                         from bm_snapshot::unpack), read-only after. Three CFs:
-                         accounts (pubkey → 48-byte header + data), owner_index
-                         (owner ‖ pubkey → ε, prefix-scanned), meta (literal keys
-                         "bank_slot" / "len" / "version").
+  store/                 Persistent rocksdb-backed account KV. Bulk-built by
+                         snapshot ingest, then mutated slot-by-slot by replay.
+                         Three CFs: accounts (pubkey → 48-byte header + data),
+                         owner_index (owner ‖ pubkey → ε, prefix-scanned), meta
+                         (literal keys "bank_slot" / "len" / "version").
     src/store.rs           AccountsStore facade. open creates dir + opens DB with
                            CF descriptors + stamps schema version on first run.
                            get / scan_by_owner (plain prefix iterator over
@@ -104,10 +129,11 @@ lib/
                            caller's decision; bin/bm scopes to stake + vote).
                            bulk_load (ingest accounts + owner SSTs at the LSM
                            bottom, then write meta.bank_slot + authoritative
-                           meta.len). No commit_slot / apply_incremental today
-                           — they were preemptive surface for replay and
-                           incrementals that don't exist yet; will be re-added
-                           shaped for the actual consumer when they land.
+                           meta.len). commit_slot(slot, indexed_owners, writes,
+                           deletes) — the per-slot write path used by the replay
+                           OverlayStore flush worker; updates accounts + owner_index
+                           for owners in indexed_owners. AccountWrite / AccountView
+                           are the borrow-friendly write/read shapes.
     src/sst.rs             SstHandles, AccountEmit, OwnerEmit, AccountSource trait.
                            build_account_shard_sst / build_owner_shard_sst consume
                            sorted iterators and emit one SST per shard.
@@ -133,9 +159,15 @@ lib/
                            protobuf package nesting level, so the storage module
                            must live at pb::solana::storage::confirmed_block).
 
-  shred/                 TVU substrate. Public API: bm_shred::spawn returns a
-                           (ShredStage, Receiver<DecodedFecSet>); spawn_drain runs
-                           a placeholder consumer that logs aggregate stats every 10s.
+  shred/                 TVU substrate + repair + on-disk shred window. Public
+                           API: bm_shred::spawn(gossip, port_range, num_sockets,
+                           recv_buf, ShredWindow, exit) → (ShredStage,
+                           Receiver<SlotComplete>). ShredStage exposes filter
+                           (ShredFilterState), slot_pubkeys (SharedSlotPubkeys),
+                           advertised, completion_sender, attach_thread, join.
+                           Decode writes shreds into the ShredWindow; the window
+                           emits SlotComplete; repair fills gaps into the same
+                           window.
     src/socket.rs          bind_tvu: multi-bind UDP via solana_net_utils
                            multi_bind_in_range_with_config (SO_REUSEPORT one socket
                            per receiver thread). Advertises the bound port via
@@ -159,16 +191,76 @@ lib/
                            sees throughput metrics). SharedSlotPubkeys is the
                            handle bin/bm populates after building the leader
                            schedule.
-    src/decode.rs          Parses verified packets to Shred, buffers per
-                           (slot, fec_set_index) up to MAX_BUFFERED_SETS=4096 (~150
-                           MiB worst case), runs solana_ledger::shred::recover +
-                           Shredder::deshred + bincode-decodes Vec<Entry> on
-                           data-complete, emits one DecodedFecSet downstream
-                           (bounded 8192). Per-FEC-set, NOT per-slot — within-slot
-                           ordering is the consumer's problem.
-    src/lib.rs             spawn wires the four stages and returns the stage handle
-                           + a decoded receiver. ShredStage::join + attach_thread
-                           let the binary fold a custom drain into the join set.
+    src/decode.rs          Parses verified (non-discarded) packets and calls
+                           ShredWindow::insert_payload. On InsertResult::Completed
+                           sends a SlotComplete downstream (bounded). Coding shreds
+                           are ignored — there is NO FEC recovery; a slot completes
+                           only once every data shred 0..last_index has arrived
+                           (via turbine and/or repair). Deshred + entry decode
+                           happen later in ShredWindow::take_slot.
+    src/window.rs          ShredWindow — disk-backed, Arc<Mutex>-shared by decode,
+                           repair, and the replay feed. Append-only rotating
+                           segments under <shreds_dir>/segments (256 MiB target,
+                           disk-cap eviction of oldest incomplete slots). Per-slot
+                           SlotMeta tracks received indexes + last_index +
+                           parent_slot; is_complete = contiguous 0..last_index.
+                           take_slot(slot) → deshred + decode Vec<Entry>;
+                           prune_below(root) drops replayed slots + advances root;
+                           repair_targets(max_slots, max_missing, frontier_probe)
+                           returns incomplete slots > root PLUS a forward
+                           "frontier probe" of the next N unknown slots above root
+                           (the seed that lets repair bootstrap an empty window).
+    src/repair.rs          UDP repair (RepairConfig, repair::spawn — single
+                           bmRepair thread). Each REPAIR_TICK builds repair_targets
+                           and sends WindowIndex / HighestWindowIndex requests
+                           (signed RepairProtocol). Peer selection prefers
+                           pong-verified peers and keeps growing that pool toward
+                           VERIFIED_POOL_TARGET (unverified peers ping-challenge +
+                           drop the first request). Responses are sigverified
+                           against SlotPubkeys, then inserted into the window;
+                           completion emits SlotComplete. This is what drives
+                           forward catch-up when live turbine is out of the
+                           prefilter's [root, root+1024] window. Throughput is
+                           per-peer-rate-limited (see the overnight report).
+    src/lib.rs             spawn wires receiver → prefilter → sigverify → decode and
+                           returns the stage handle + the SlotComplete receiver.
+                           ShredStage::join + attach_thread let the binary fold the
+                           replay feed and repair threads into the join set.
+
+  replay/                SVM replay over the snapshot store. Drives solana-svm
+                         directly (no litesvm). ⚠️ NOT bit-faithful yet — see the
+                         driver note below.
+    src/overlay.rs         OverlayStore — a hot in-memory write buffer (HashMap)
+                           over the rocksdb base, plus a bmReplayFlush worker that
+                           drains staged writes via AccountsStore::commit_slot and
+                           evicts durable hot entries past max_hot_accounts (1M).
+                           get() reads hot-then-base. stage_commit queues a slot's
+                           writes/deletes; check_flush_error surfaces a dead worker.
+    src/driver.rs          ReplayDriver — a solana-svm TransactionBatchProcessor
+                           (SVMFeatureSet::all_enabled, builtins, SingleForkGraph).
+                           execute(slot, txs, blockhash) → load_and_execute →
+                           commit_results stages the writable accounts of
+                           successful txs (rollback accounts otherwise) into the
+                           overlay. ⚠️ refresh_sysvar_cache runs ONCE at startup,
+                           so the SVM executes every slot against a frozen
+                           Clock.slot / stale SlotHashes (+ epoch_total_stake=0).
+                           This is the root cause of replay divergence — faithful
+                           per-slot sysvars need bank-hash computation (a redesign).
+    src/feed.rs            spawn_feed — consumes SlotComplete, buffers (slot →
+                           parent) and replays in strict parent-contiguous order:
+                           take_slot → sanitize_and_verify_entry (resolves ALTs via
+                           alt.rs) → driver.execute, then advances current_slot,
+                           bumps the prefilter root/max_slot, and prunes the window.
+                           Resilient: a slot that fails to replay is logged +
+                           SKIPPED (slots_skipped) rather than tearing down the
+                           whole pipeline; structural (window/overlay/flush) errors
+                           still propagate as fatal.
+    src/callback.rs        StoreCallback — TransactionProcessingCallback that loads
+                           accounts from the overlay for the SVM.
+    src/alt.rs             StoreAddressLoader — AddressLoader that resolves v0
+                           address-lookup-table accounts from the overlay; a missing
+                           ALT yields LookupTableAccountNotFound (the concrete
+                           symptom of replay divergence).
 ```
 
 ## Single-process flow
@@ -179,27 +271,32 @@ lib/
 2. Otherwise, if `bm_snapshot::find_archive(<archives_dir>)` returns a matching `snapshot-*.tar.zst`, unpack it (gossip + download still skipped).
 3. Otherwise: `GossipTable::connect`, `wait_for_peers` (target peers or timeout), `bm_snapshot::discover` parallel-probes RPC peers for the consensus `(slot, hash)`, then `gossip_table.shutdown()` BEFORE the long download — the gossip subsystem leaks ~140 MB/min of process RSS on mainnet. CRDS itself is bounded (`CRDS_UNIQUE_PUBKEY_CAPACITY = 8192`, `MAX_CRDS_OBJECT_SIZE = 928` → ~7.6 MB ceiling), so the growth is somewhere in the inbound packet channel / sigverify / push-broadcast path; cause not pinpointed but the leak is real. Then `bm_snapshot::fetch` (throughput probe + single-source HTTP download with watchdog) and `bm_snapshot::unpack` (Phase A scatter → Phase B/C sort+SST → `AccountsStore::bulk_load`).
 4. Re-connect gossip for the TVU phase. The snap-phase table was consumed by `shutdown()` to bound the CRDS RSS over the download; reconnecting costs ~5-10 s of peer discovery but keeps gossip alive only while we actually need it.
-5. `store.get(&CLOCK_ID)` + `store.get(&EPOCH_SCHEDULE_ID)` → `bincode::deserialize` the sysvars. `store.scan_by_owner(&stake::id())` and `store.scan_by_owner(&vote::id())` → materialise into `Vec<(Pubkey, AccountSharedData)>` via `Account { ..view }.into()` (moves the `Vec<u8>`, no second alloc). Both scans hit the skinny owner_index (bin/bm built it with filter `[stake, vote]`).
-6. `leaders::build` → vote-keyed `LeaderSchedule` (warmup/cooldown approximated). `leaders::slot_pubkeys_for_range` for `[bank_slot, end-of-epoch)` → `SlotPubkeys` map. Empty map → fail fast.
-7. `bm_shred::spawn` — bind/advertise TVU sockets, start receiver/prefilter/sigverify/decode.
-8. `slot_pubkeys.replace(...)` immediately so sigverify never sees an empty map; `filter.set_root(bank_slot)` + `filter.set_max_slot(bank_slot + 1024)` to drop ancient repair-loop shreds.
-9. `bm_shred::spawn_drain` consumes the `DecodedFecSet` channel and logs aggregate stats every 10 s.
-10. Block on a ctrl-c channel (24 h watchdog), then flip the exit flag, join the stage, and `gossip_table.shutdown()`.
+The actual phase numbering lives in `bin/bm/src/main.rs`:
+
+- **Phase 1 — snapshot.** Reuse the store / unpack a local archive / gossip-discover + download + unpack (the path above). End state: `Arc<AccountsStore>`.
+- **Phase 2 — leader schedule.** `store.get(&CLOCK_ID/&EPOCH_SCHEDULE_ID)` → deserialize the sysvars. `build_leader_schedule` parses the incremental archive's manifest for the FROZEN epoch stakes and `leaders::build_from_epoch_stakes` → a `SlotPubkeys` map that matches the cluster (falls back to a live-accounts approximation only with no archive). Empty map → fail fast. A DIAG log cross-checks a few leaders against `getSlotLeaders`.
+- **Phase 3 — replay driver.** `bm_replay::OverlayStore::spawn` (+ `bmReplayFlush` worker) and `ReplayDriver::new` + `refresh_sysvar_cache`, before TVU so ingest can feed it immediately.
+- **Phase 4 — re-connect gossip** for the TVU phase (the snap-phase table was consumed by `shutdown()` to bound the CRDS RSS leak over the download).
+- **Phase 5 — TVU ingest + replay + repair.** `ShredWindow::open`, `bm_shred::spawn` (sockets + receiver/prefilter/sigverify/decode→window), `slot_pubkeys.replace(...)`, `filter.set_root(bank_slot)` + `set_max_slot(bank_slot + 1024)`. `bm_replay::spawn_feed` consumes `SlotComplete` and replays in order. If `--repair`, `bm_shred::repair::spawn` drives forward catch-up (the only ingest path when live turbine is out of the `[root, root+1024]` window). Block on ctrl-c / 24 h watchdog, then flip the exit flag, join the stage + flush worker, `gossip_table.shutdown()`.
 
 ## What's intentionally NOT here
 
-- No `commit_slot` / `apply_incremental` writes on `bm-store` today. The store is built once by snapshot ingest and read-only after; when a replay layer or incremental front-end lands, the relevant write API gets re-added shaped for that caller (rather than maintaining preemptive surface).
-- No SVM execution wired into a binary. The previous `bm-replay` crate (paused, broken-on-arrival post workspace split) was deleted in the rocksdb cleanup; resurrecting it against `bm_store::AccountsStore` is a future milestone.
+- **No bank-hash computation** (and no `apply_incremental`). This is now the load-bearing gap: without per-slot bank hashes there is no faithful `SlotHashes`/`Clock`, so replay diverges — see the ⚠️ note on `lib/replay/src/driver.rs`. Fixing per-slot sysvar synthesis is the top open item (`runs/2026-06-18-overnight-status.md`).
+- No fork tracking, no vote-tx-driven consensus, no commitment ladder. Replay assumes the rooted chain reported by completed shreds (a conflicting-parent completion just errors).
+- No FEC recovery — coding shreds are dropped; a slot completes only when every data shred has arrived (turbine + repair). No turbine *retransmit* (we are a leaf, not a relayer).
 - No gRPC server. Yellowstone proto types still build via `lib/wire`, but no binary serves them.
-- No TCP `SnapshotServer` / snapshot wire protocol. The previous two-process topology (`bm-snap` serving over TCP to `bm-desh`) is replaced by direct in-process `AccountsStore` calls; the wire snapshot code was deleted.
-- No fork tracking, no bank-hash computation, no vote-tx execution, no commitment ladder.
-- No turbine retransmit, no repair, no RocksDB blockstore (rocksdb is for accounts only), no snapshot production.
-- No async runtime in `lib/wire`. `bin/bm` is plain `fn main()`.
-- No shred buffer / "race to tip" on-disk staging — shreds that land before the snapshot is built get dropped today. RAM-buffered + on-disk-rotating shred store is deferred.
+- No TCP `SnapshotServer` / snapshot wire protocol. The previous two-process topology (`bm-snap` serving over TCP to `bm-desh`) is replaced by direct in-process `AccountsStore` calls.
+- No RocksDB blockstore — rocksdb is for accounts only; transient shreds live in the disk-backed `ShredWindow` under `<ledger>/shreds`.
+- No async runtime in `lib/wire`. `bin/bm` is plain `fn main()` — all stages are OS threads.
 
-## Reference docs (outside this repo)
+## Reference docs
 
-The user maintains exhaustive agave pipeline maps with file:line citations:
+In-repo, read these for current state + how to run:
+
+- `runs/2026-06-18-overnight-status.md` — the live state-of-the-world: what works end-to-end, the replay-fidelity bug (quantified), the repair throughput work, and prioritized next steps. **Start here.**
+- `runs/REMOTE-RUNBOOK.md` — build/run/monitor `bm` on the remote `snapshot` host (SSH quirks, the mandatory `GOSSIP_HOST`, phases, data sizes). `runs/bench-launch.sh` / `bm-status.sh` / `bm-watchdog.sh` are the tooling.
+
+Outside this repo, the user maintains exhaustive agave pipeline maps with file:line citations:
 
 - `/Users/aniket/Projects/Solana/agave/gossip_to_accounts_pipeline.md` — control plane: ip-echo, gossip, CRDS, snapshot download, bank reconstruction, BankForks lifecycle, AccountsDb, geyser threading model.
 - `/Users/aniket/Projects/Solana/agave/shred_ingestion_pipeline.md` — data plane: TVU sockets, ShredFetchStage, sigverify, FEC recovery, deshred, repair protocol, blockstore_processor.
@@ -208,7 +305,7 @@ Read these BEFORE re-implementing any pipeline stage.
 
 ## "Verify before changing" rules
 
-- Don't add `litesvm`. 0.11 pulls a full 3.1.14 stack (agave-feature-set, solana-program-runtime, solana-svm-* family, solana-bpf-loader-program, etc.) that reintroduces the dual stack the workspace deliberately consolidated to `=4.0.0-beta.7`. Drive `solana-svm` directly when a future replay binary lands.
+- Don't add `litesvm`. 0.11 pulls a full 3.1.14 stack (agave-feature-set, solana-program-runtime, solana-svm-* family, solana-bpf-loader-program, etc.) that reintroduces the dual stack the workspace deliberately consolidated to `=4.0.0-beta.7`. `lib/replay` already drives `solana-svm` directly at `=4.0.0-beta.7` — extend that, don't reach for litesvm.
 - Don't add a new `solana-*` / `agave-*` crate at a version that introduces a duplicate of any already-resolved version. Run `cargo tree -d` first. Workspace `Cargo.toml` has the per-crate pin reasoning inline; treat those comments as source-of-truth.
 - Don't bump `rocksdb` away from `=0.24.0`. The pin matches solana-ledger 4.0.0-beta.7's transitive resolution; `librocksdb-sys` uses `links = "rocksdb"` so any other version would conflict.
 - Don't introduce tokio inside `lib/wire`. Hosting the Yellowstone protos doesn't require it; keep the staging area runtime-free so the future gRPC binary owns its runtime in one place.
