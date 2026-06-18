@@ -19,6 +19,10 @@ use crate::observer::Shared;
 /// 10 s tolerates a slow peer without parking the tip tracker.
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const REPAIR_WINDOW_DISK_CAP: u64 = 2 * 1024 * 1024 * 1024;
+/// Keep at most this many reachable RPC endpoints after the startup probe.
+const RPC_REACHABLE_KEEP: usize = 16;
+/// Parallel workers for the reachability probe (mirrors discover.rs's pool).
+const RPC_PROBE_WORKERS: usize = 16;
 
 // Plain sync entry — threads only, no tokio (solana-net-utils sync helpers
 // panic inside a runtime). Snapshot-free: gossip → RPC bootstrap → TVU chain
@@ -59,13 +63,19 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     gossip_table.print_peers();
 
     // ---- Phase 2: RPC bootstrap. Build a leader map bracketing the live tip.
-    let rpc = if rpc_peers.is_empty() {
+    let mut rpc = if rpc_peers.is_empty() {
         rpc::Rpc::from_gossip(&gossip_table, RPC_TIMEOUT)
     } else {
         rpc::Rpc::new(rpc_peers, RPC_TIMEOUT)
     };
     if rpc.endpoints().is_empty() {
         return Err("no RPC endpoints (none passed via --rpc-peers, none discovered in gossip)".into());
+    }
+    // Most gossip-advertised RPC ports are firewalled/dead — prune to a short
+    // all-reachable set so the tip poll + leader refresh don't stall on timeouts.
+    rpc.retain_reachable(RPC_REACHABLE_KEEP, RPC_PROBE_WORKERS);
+    if rpc.endpoints().is_empty() {
+        return Err("no reachable RPC endpoints (all getSlot probes timed out)".into());
     }
     tracing::info!(endpoints = rpc.endpoints().len(), quorum = rpc_quorum, "rpc endpoints ready");
 

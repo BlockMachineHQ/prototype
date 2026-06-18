@@ -4,6 +4,10 @@
 //! it. `getSlotLeaders` returns the exact `slot -> leader-identity` mapping
 //! that `verify_shreds` consumes — no stake math, no snapshot — which is why
 //! an RPC-bootstrapped schedule is a legitimate sigverify root (H2).
+//!
+//! Gossip advertises ~300 RPC addresses on mainnet but most are firewalled or
+//! don't serve public RPC, so we parallel-probe them once (`retain_reachable`)
+//! and keep only the responsive ones before doing any real work.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -36,8 +40,10 @@ pub struct Agreement {
 
 impl Rpc {
     pub fn new(endpoints: Vec<String>, request_timeout: Duration) -> Self {
+        // Short connect timeout: a dead RPC port should fail fast during the
+        // parallel reachability probe rather than parking a worker for seconds.
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(5))
+            .timeout_connect(Duration::from_secs(2))
             .timeout(request_timeout)
             .build();
         let endpoints = endpoints.into_iter().map(normalize_url).collect();
@@ -45,7 +51,7 @@ impl Rpc {
     }
 
     /// RPC endpoints discovered from gossip CRDS (same source `discover.rs`
-    /// uses). Order is gossip's; callers cross-check up to `--rpc-quorum`.
+    /// uses). Order is gossip's; `retain_reachable` then prunes the dead ones.
     pub fn from_gossip(gossip_table: &GossipTable, request_timeout: Duration) -> Self {
         let endpoints: Vec<String> = gossip_table
             .all_peers()
@@ -59,14 +65,52 @@ impl Rpc {
         &self.endpoints
     }
 
+    /// Parallel-probe every endpoint with `getSlot` and retain only those that
+    /// answer (capped at `max_keep`). Most gossip-advertised RPC ports are
+    /// unreachable, so this turns a ~300-entry list with a few live servers
+    /// into a short all-live list — making the tip poll + leader refresh fast.
+    pub fn retain_reachable(&mut self, max_keep: usize, workers: usize) {
+        let endpoints = std::mem::take(&mut self.endpoints);
+        let total = endpoints.len();
+        let agent = &self.agent;
+
+        let mut good: Vec<String> = std::thread::scope(|scope| {
+            let (job_tx, job_rx) = crossbeam_channel::unbounded::<String>();
+            let (res_tx, res_rx) = crossbeam_channel::unbounded::<String>();
+            for url in endpoints {
+                let _ = job_tx.send(url);
+            }
+            drop(job_tx);
+            for _ in 0..workers.max(1) {
+                let job_rx = job_rx.clone();
+                let res_tx = res_tx.clone();
+                scope.spawn(move || {
+                    while let Ok(url) = job_rx.recv() {
+                        if fetch_slot(agent, &url).is_ok() {
+                            let _ = res_tx.send(url);
+                        }
+                    }
+                });
+            }
+            drop(res_tx);
+            res_rx.iter().collect()
+        });
+
+        good.truncate(max_keep);
+        tracing::info!(
+            reachable = good.len(),
+            of = total,
+            "pruned RPC endpoints to reachable set",
+        );
+        self.endpoints = good;
+    }
+
     /// Current `processed` tip — sit as close to the live edge as possible.
     /// Tries endpoints in order; returns the first success.
     pub fn get_slot(&self) -> Result<Slot> {
-        let body =
-            r#"{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"processed"}]}"#;
         let mut last_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
         for url in &self.endpoints {
-            match self.post::<Slot>(url, body.to_string()) {
+            match fetch_slot(&self.agent, url) {
                 Ok(slot) => return Ok(slot),
                 Err(e) => last_err = Some(e),
             }
@@ -74,36 +118,11 @@ impl Rpc {
         Err(last_err.unwrap_or_else(|| "no RPC endpoints configured".into()))
     }
 
-    /// `getSlotLeaders(start, limit)` against a single endpoint: `result[i]` is
-    /// the identity of slot `start + i`.
-    fn get_slot_leaders(&self, url: &str, start: Slot, limit: u64) -> Result<Vec<Pubkey>> {
-        let body = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"getSlotLeaders","params":[{start},{limit}]}}"#
-        );
-        let raw: Vec<String> = self.post(url, body)?;
-        parse_leaders(&raw)
-    }
-
-    /// Full `[start, start + len)` leader list from one endpoint, chunked to
-    /// respect the 5000-per-call cap.
-    fn get_slot_leaders_full(&self, url: &str, start: Slot, len: u64) -> Result<Vec<Pubkey>> {
-        let mut out = Vec::with_capacity(len as usize);
-        let mut slot = start;
-        let mut remaining = len;
-        while remaining > 0 {
-            let chunk = remaining.min(MAX_LEADERS_PER_CALL);
-            let mut leaders = self.get_slot_leaders(url, slot, chunk)?;
-            out.append(&mut leaders);
-            slot = slot.saturating_add(chunk);
-            remaining -= chunk;
-        }
-        Ok(out)
-    }
-
-    /// Build a `SlotPubkeys` map for `[start, start + len)` by cross-checking
-    /// up to `quorum` endpoints and taking the per-slot majority leader.
-    /// Disagreements are counted (a finding in their own right) but never fatal
-    /// for a probe — a single reachable peer is acceptable.
+    /// Build a `SlotPubkeys` map for `[start, start + len)` by cross-checking up
+    /// to `quorum` *reachable* endpoints (iterating past dead ones) and taking
+    /// the per-slot majority leader. Disagreements are counted (a finding in
+    /// their own right) but never fatal — one good peer is acceptable for a
+    /// probe.
     pub fn build_slot_pubkeys(
         &self,
         start: Slot,
@@ -111,11 +130,16 @@ impl Rpc {
         quorum: usize,
     ) -> Result<(SlotPubkeys, Agreement)> {
         let len_usize = len as usize;
-        let queried = self.endpoints.len().min(quorum.max(1));
+        let want = quorum.max(1);
 
         let mut columns: Vec<Vec<Pubkey>> = Vec::new();
-        for url in self.endpoints.iter().take(queried) {
-            match self.get_slot_leaders_full(url, start, len) {
+        let mut attempts = 0usize;
+        for url in &self.endpoints {
+            if columns.len() >= want {
+                break;
+            }
+            attempts += 1;
+            match fetch_leaders_full(&self.agent, url, start, len) {
                 Ok(leaders) if leaders.len() == len_usize => columns.push(leaders),
                 Ok(leaders) => tracing::warn!(
                     %url,
@@ -123,12 +147,12 @@ impl Rpc {
                     want = len_usize,
                     "getSlotLeaders returned wrong length; skipping endpoint",
                 ),
-                Err(e) => tracing::warn!(%url, %e, "getSlotLeaders failed; skipping endpoint"),
+                Err(e) => tracing::warn!(%url, %e, "getSlotLeaders failed; trying next endpoint"),
             }
         }
 
         if columns.is_empty() {
-            return Err("no RPC endpoint returned a usable leader schedule".into());
+            return Err("no reachable RPC endpoint returned a usable leader schedule".into());
         }
 
         let mut map: SlotPubkeys =
@@ -151,29 +175,58 @@ impl Rpc {
         }
 
         let agreement = Agreement {
-            endpoints_queried: queried,
+            endpoints_queried: attempts,
             endpoints_ok: columns.len(),
             slots: len_usize,
             slots_with_disagreement: disagreements,
         };
         Ok((map, agreement))
     }
+}
 
-    fn post<T: serde::de::DeserializeOwned>(&self, url: &str, body: String) -> Result<T> {
-        let resp = self
-            .agent
-            .post(url)
-            .set("Content-Type", "application/json")
-            .send_string(&body)?;
-        let text = resp.into_string()?;
-        let parsed: RpcResponse<T> = serde_json::from_str(&text)?;
-        if let Some(err) = parsed.error {
-            return Err(format!("rpc error {}: {}", err.code, err.message).into());
-        }
-        parsed
-            .result
-            .ok_or_else(|| "rpc response missing result".into())
+fn fetch_slot(agent: &ureq::Agent, url: &str) -> Result<Slot> {
+    let body =
+        r#"{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"processed"}]}"#;
+    post(agent, url, body.to_string())
+}
+
+/// `getSlotLeaders(start, limit)`: `result[i]` is the identity of `start + i`.
+fn fetch_leaders(agent: &ureq::Agent, url: &str, start: Slot, limit: u64) -> Result<Vec<Pubkey>> {
+    let body =
+        format!(r#"{{"jsonrpc":"2.0","id":1,"method":"getSlotLeaders","params":[{start},{limit}]}}"#);
+    let raw: Vec<String> = post(agent, url, body)?;
+    parse_leaders(&raw)
+}
+
+/// Full `[start, start + len)` leader list from one endpoint, chunked to
+/// respect the 5000-per-call cap.
+fn fetch_leaders_full(agent: &ureq::Agent, url: &str, start: Slot, len: u64) -> Result<Vec<Pubkey>> {
+    let mut out = Vec::with_capacity(len as usize);
+    let mut slot = start;
+    let mut remaining = len;
+    while remaining > 0 {
+        let chunk = remaining.min(MAX_LEADERS_PER_CALL);
+        let mut leaders = fetch_leaders(agent, url, slot, chunk)?;
+        out.append(&mut leaders);
+        slot = slot.saturating_add(chunk);
+        remaining -= chunk;
     }
+    Ok(out)
+}
+
+fn post<T: serde::de::DeserializeOwned>(agent: &ureq::Agent, url: &str, body: String) -> Result<T> {
+    let resp = agent
+        .post(url)
+        .set("Content-Type", "application/json")
+        .send_string(&body)?;
+    let text = resp.into_string()?;
+    let parsed: RpcResponse<T> = serde_json::from_str(&text)?;
+    if let Some(err) = parsed.error {
+        return Err(format!("rpc error {}: {}", err.code, err.message).into());
+    }
+    parsed
+        .result
+        .ok_or_else(|| "rpc response missing result".into())
 }
 
 #[derive(Deserialize)]
