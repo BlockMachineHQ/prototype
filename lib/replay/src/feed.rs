@@ -162,9 +162,28 @@ fn replay_ready_slots(
         // replay state diverges from here, but ingest/repair/decode stay alive so
         // we can see how far we get and what else breaks. Structural errors
         // (window/overlay/flush) below still propagate as fatal.
-        if let Err(error) = replay_slot(slot, entries, driver, pool, stats) {
-            tracing::warn!(slot, %error, "slot replay failed; skipping (replay state diverges)");
-            stats.slots_skipped += 1;
+        //
+        // A *panic* inside the SVM gets the same treatment — e.g. the bpf-loader's
+        // builtin-to-core-BPF migration path (lib.rs:304) tripping over our
+        // all-features-enabled / stale-sysvar environment unwinds rather than
+        // returning Err, and would otherwise kill this thread and freeze replay
+        // (root stops advancing → repair starves). catch_unwind is safe here: the
+        // overlay locks are acquired/released per call (never held across execute),
+        // and commit_results never runs on a panicking tx, so the driver stays
+        // usable for the next slot.
+        let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            replay_slot(slot, entries, driver, pool, stats)
+        }));
+        match replayed {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(slot, %error, "slot replay failed; skipping (replay state diverges)");
+                stats.slots_skipped += 1;
+            }
+            Err(_) => {
+                tracing::warn!(slot, "slot replay panicked; skipping (replay state diverges)");
+                stats.slots_skipped += 1;
+            }
         }
         driver.set_slot(slot);
         driver.store.check_flush_error()?;
