@@ -46,6 +46,10 @@ const MAX_MISSING_PER_SLOT: usize = 16;
 const FRONTIER_PROBE_SLOTS: usize = 32;
 const REQUEST_COOLDOWN: Duration = Duration::from_millis(500);
 const REQUEST_EXPIRATION: Duration = Duration::from_secs(60);
+/// How long a peer stays "verified" after it pongs our handshake. Verified peers
+/// serve repair requests directly; unverified ones ping-challenge (and drop) the
+/// first request, so we route to verified peers whenever we have any.
+const VERIFIED_TTL: Duration = Duration::from_secs(600);
 const LOG_CADENCE: Duration = Duration::from_secs(10);
 const REPAIR_PING_TOKEN_SIZE: usize = 32;
 const REPAIR_RESPONSE_SERIALIZED_PING_BYTES: usize = 4 + 32 + REPAIR_PING_TOKEN_SIZE + 64;
@@ -166,6 +170,7 @@ impl StdHash for RequestKey {
 
 struct InflightRequest {
     key: RequestKey,
+    peer: SocketAddr,
     expires: Instant,
 }
 
@@ -199,6 +204,7 @@ fn run(
 ) {
     let mut in_flight = HashMap::<Nonce, InflightRequest>::new();
     let mut cooldowns = HashMap::<RequestKey, Instant>::new();
+    let mut verified = HashMap::<SocketAddr, Instant>::new();
     let mut peer_cursor = 0usize;
     let mut last_tick = Instant::now();
     let mut last_log = Instant::now();
@@ -215,6 +221,8 @@ fn run(
                 &complete_tx,
                 &cache,
                 &mut in_flight,
+                &mut cooldowns,
+                &mut verified,
                 &mut stats,
                 &buf[..size],
                 from_addr,
@@ -236,6 +244,7 @@ fn run(
                 &window,
                 &mut in_flight,
                 &mut cooldowns,
+                &verified,
                 &mut peer_cursor,
                 &mut stats,
                 now,
@@ -244,6 +253,7 @@ fn run(
         }
 
         if last_log.elapsed() >= LOG_CADENCE {
+            verified.retain(|_, since| since.elapsed() < VERIFIED_TTL);
             tracing::info!(
                 requests_sent = stats.requests_sent,
                 request_errors = stats.request_errors,
@@ -258,6 +268,7 @@ fn run(
                 completed = stats.completed,
                 window_errors = stats.window_errors,
                 in_flight = in_flight.len(),
+                verified_peers = verified.len(),
                 "repair window"
             );
             stats = RepairStats::default();
@@ -267,6 +278,7 @@ fn run(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn handle_response(
     socket: &UdpSocket,
     identity: &Keypair,
@@ -275,6 +287,8 @@ fn handle_response(
     complete_tx: &Sender<SlotComplete>,
     cache: &RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
     in_flight: &mut HashMap<Nonce, InflightRequest>,
+    cooldowns: &mut HashMap<RequestKey, Instant>,
+    verified: &mut HashMap<SocketAddr, Instant>,
     stats: &mut RepairStats,
     bytes: &[u8],
     from_addr: SocketAddr,
@@ -295,6 +309,21 @@ fn handle_response(
                         Err(e) => tracing::debug!(%e, %from_addr, "repair pong send failed"),
                     },
                     Err(e) => tracing::debug!(%e, "repair pong serialize failed"),
+                }
+                // The peer dropped the request that triggered this ping. Mark it
+                // verified (future requests are served directly) and re-queue the
+                // in-flight requests we sent it so the next tick re-sends them —
+                // now preferentially to a verified peer.
+                verified.insert(from_addr, Instant::now());
+                let stale: Vec<Nonce> = in_flight
+                    .iter()
+                    .filter(|(_, request)| request.peer == from_addr)
+                    .map(|(&nonce, _)| nonce)
+                    .collect();
+                for nonce in stale {
+                    if let Some(request) = in_flight.remove(&nonce) {
+                        cooldowns.remove(&request.key);
+                    }
                 }
                 return;
             }
@@ -356,6 +385,7 @@ fn handle_response(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_repair_requests(
     socket: &UdpSocket,
     config: &RepairConfig,
@@ -364,6 +394,7 @@ fn send_repair_requests(
     window: &ShredWindow,
     in_flight: &mut HashMap<Nonce, InflightRequest>,
     cooldowns: &mut HashMap<RequestKey, Instant>,
+    verified: &HashMap<SocketAddr, Instant>,
     peer_cursor: &mut usize,
     stats: &mut RepairStats,
     now: Instant,
@@ -391,6 +422,7 @@ fn send_repair_requests(
                 identity,
                 in_flight,
                 cooldowns,
+                verified,
                 peer_cursor,
                 stats,
                 now,
@@ -415,6 +447,7 @@ fn send_repair_requests(
                 identity,
                 in_flight,
                 cooldowns,
+                verified,
                 peer_cursor,
                 stats,
                 now,
@@ -434,6 +467,7 @@ fn try_send_request(
     identity: &Keypair,
     in_flight: &mut HashMap<Nonce, InflightRequest>,
     cooldowns: &mut HashMap<RequestKey, Instant>,
+    verified: &HashMap<SocketAddr, Instant>,
     peer_cursor: &mut usize,
     stats: &mut RepairStats,
     now: Instant,
@@ -450,7 +484,7 @@ fn try_send_request(
     }
 
     let Some((peer_id, addr)) =
-        select_peer(cluster_info, &config.validators, key.slot, peer_cursor)
+        select_peer(cluster_info, &config.validators, key.slot, peer_cursor, verified)
     else {
         stats.no_peers += 1;
         return false;
@@ -471,6 +505,7 @@ fn try_send_request(
                 nonce,
                 InflightRequest {
                     key,
+                    peer: addr,
                     expires: now + REQUEST_EXPIRATION,
                 },
             );
@@ -491,6 +526,7 @@ fn select_peer(
     validators: &[Pubkey],
     slot: Slot,
     cursor: &mut usize,
+    verified: &HashMap<SocketAddr, Instant>,
 ) -> Option<(Pubkey, SocketAddr)> {
     let mut peers = contact_info_to_repair_addrs(cluster_info.repair_peers(slot));
     if !validators.is_empty() {
@@ -510,7 +546,16 @@ fn select_peer(
     if peers.is_empty() {
         return None;
     }
-    let peer = peers[*cursor % peers.len()];
+    // Prefer peers that have pong-verified us — unverified peers drop the first
+    // request and answer with a ping challenge instead of the shred. Fall back
+    // to the full round-robin set to keep bootstrapping fresh handshakes.
+    let pool: Vec<(Pubkey, SocketAddr)> = peers
+        .iter()
+        .copied()
+        .filter(|(_, addr)| verified.get(addr).is_some_and(|since| since.elapsed() < VERIFIED_TTL))
+        .collect();
+    let pool = if pool.is_empty() { &peers } else { &pool };
+    let peer = pool[*cursor % pool.len()];
     *cursor = cursor.saturating_add(1);
     Some(peer)
 }
