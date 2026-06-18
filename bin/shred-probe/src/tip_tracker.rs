@@ -15,6 +15,13 @@ use solana_clock::Slot;
 use crate::observer::Shared;
 use crate::rpc::Rpc;
 
+/// Fetch the leader map this many slots wider than the prefilter window on each
+/// side, so the sliding window stays inside coverage for ~MARGIN/slot-rate
+/// seconds instead of leaving it every tick (which would re-fetch getSlotLeaders
+/// every second and hammer the RPC). 1536 keeps the total span under the
+/// 5000-per-call cap for the default ±512 window.
+const LEADER_COVERAGE_MARGIN: u64 = 1536;
+
 pub struct Params {
     pub behind: u64,
     pub ahead: u64,
@@ -78,11 +85,15 @@ fn run(
             continue;
         }
 
-        let len = max_slot.saturating_sub(root).saturating_add(1);
-        match rpc.build_slot_pubkeys(root, len, params.quorum) {
+        // Fetch a band wider than the prefilter window so coverage outlasts many
+        // ticks of window slide — otherwise we'd re-fetch every second.
+        let fetch_lo = root.saturating_sub(LEADER_COVERAGE_MARGIN);
+        let fetch_hi = max_slot.saturating_add(LEADER_COVERAGE_MARGIN);
+        let len = fetch_hi.saturating_sub(fetch_lo).saturating_add(1);
+        match rpc.build_slot_pubkeys(fetch_lo, len, params.quorum) {
             Ok((map, agreement)) => {
                 slot_pubkeys.replace(map);
-                covered = (root, max_slot.saturating_add(1));
+                covered = (fetch_lo, fetch_hi.saturating_add(1));
                 last_refresh = Instant::now();
                 tracing::info!(
                     tip,
