@@ -1,10 +1,15 @@
 //! Verified-packet tabulator — the probe's deliverable. Consumes the
-//! post-sigverify `PacketBatch` stream and measures shred shape, per-slot
-//! completion from turbine alone, and lag to the live tip. The per-stage
-//! filtering breakdown (prefilter vs sigverify discard reasons) is emitted by
-//! those stages' own 5 s logs; the verified stream carries every packet
-//! (discarded or kept, since both stages only *mark*), so the observer reports
-//! the end-to-end kept-rate and owns the shape/completion/lag view.
+//! post-sigverify `PacketBatch` stream and measures shred shape, lag to the
+//! live tip, and per-slot completion — both from raw turbine data shreds AND
+//! after **FEC recovery** (reconstructing missing data shreds from the coding
+//! shreds in each erasure batch). The raw-vs-recovered comparison is the
+//! headline H3 number: turbine delivers ~1:1 data:coding but loses enough data
+//! shreds that almost no slot completes without recovery.
+//!
+//! The per-stage filtering breakdown (prefilter vs sigverify discard reasons)
+//! is emitted by those stages' own 5 s logs; the verified stream carries every
+//! packet (discarded or kept, since both stages only *mark*), so the observer
+//! reports the end-to-end kept-rate here.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash as _, Hasher};
@@ -15,17 +20,13 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use solana_clock::Slot;
-use solana_ledger::shred::{ShredFlags, ShredType, layout};
+use solana_ledger::shred::{ReedSolomonCache, Shred, layout, recover};
 use solana_streamer::packet::PacketBatch;
 use solana_streamer::streamer::StreamerReceiveStats;
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(250);
 /// Drop slots more than this far below the highest verified slot to bound RAM.
-const PRUNE_KEEP_SLOTS: u64 = 8192;
-/// Data-shred parent offset lives at bytes 83..85 (LE u16) — same as
-/// `window.rs::parse_parent_slot`.
-const PARENT_OFFSET_START: usize = 83;
-const PARENT_OFFSET_END: usize = 85;
+const PRUNE_KEEP_SLOTS: u64 = 4096;
 
 /// Cross-thread state shared with the tip tracker: the tracker publishes the
 /// live tip, the observer publishes the highest verified slot, and either side
@@ -49,15 +50,44 @@ pub fn spawn(
         .expect("spawn observer")
 }
 
+/// One erasure batch (all shreds with the same `fec_set_index` in a slot).
+struct Batch {
+    data_recv: BTreeSet<u32>,
+    coding_recv: u32,
+    /// Known once the `data_complete` shred of the batch arrives:
+    /// `last_data_index - fec_set_index + 1`.
+    num_data: Option<u32>,
+    /// Held only until the batch is resolved (data-complete or recovered), then
+    /// dropped to bound memory.
+    shreds: Vec<Shred>,
+    resolved: bool,
+}
+
+impl Batch {
+    fn new() -> Self {
+        Self {
+            data_recv: BTreeSet::new(),
+            coding_recv: 0,
+            num_data: None,
+            shreds: Vec::new(),
+            resolved: false,
+        }
+    }
+}
+
 struct SlotObs {
     parent_slot: Option<Slot>,
     last_index: Option<u32>,
-    data_indexes: BTreeSet<u32>,
+    /// Data shred indexes actually received via turbine.
+    data_received: BTreeSet<u32>,
+    /// Data shred indexes present after FEC recovery (received ∪ recovered).
+    data_present: BTreeSet<u32>,
+    batches: BTreeMap<u32, Batch>,
     coding_indexes: BTreeSet<u32>,
-    fec_sets: BTreeSet<u32>,
     seen: HashMap<(u32, bool), u64>,
     first_seen: Instant,
-    completed_at: Option<Instant>,
+    completed_recv_only: bool,
+    completed_with_fec_at: Option<Instant>,
 }
 
 impl SlotObs {
@@ -65,30 +95,32 @@ impl SlotObs {
         Self {
             parent_slot: None,
             last_index: None,
-            data_indexes: BTreeSet::new(),
+            data_received: BTreeSet::new(),
+            data_present: BTreeSet::new(),
+            batches: BTreeMap::new(),
             coding_indexes: BTreeSet::new(),
-            fec_sets: BTreeSet::new(),
             seen: HashMap::new(),
             first_seen: now,
-            completed_at: None,
+            completed_recv_only: false,
+            completed_with_fec_at: None,
         }
     }
+}
 
-    /// Contiguous data range `0..=last_index` — the same completeness rule the
-    /// real `ShredWindow` uses, but over turbine-only reception.
-    fn is_complete(&self) -> bool {
-        let Some(last) = self.last_index else {
+/// Contiguous data range `0..=last_index` — the same completeness rule the real
+/// `ShredWindow` uses.
+fn is_complete(data: &BTreeSet<u32>, last_index: Option<u32>) -> bool {
+    let Some(last) = last_index else {
+        return false;
+    };
+    let mut expected = 0u32;
+    for &index in data.range(..=last) {
+        if index != expected {
             return false;
-        };
-        let mut expected = 0u32;
-        for &index in self.data_indexes.range(..=last) {
-            if index != expected {
-                return false;
-            }
-            expected = expected.saturating_add(1);
         }
-        expected == last.saturating_add(1)
+        expected = expected.saturating_add(1);
     }
+    expected == last.saturating_add(1)
 }
 
 /// Counters reset each report interval.
@@ -103,7 +135,10 @@ struct Interval {
     coding: u64,
     duplicates: u64,
     conflicts: u64,
-    completed_turbine: u64,
+    completed_recv_only: u64,
+    completed_with_fec: u64,
+    recovered_data_shreds: u64,
+    batches_recovered: u64,
     completion_ms: Vec<u64>,
     min_slot: Option<Slot>,
     max_slot: Option<Slot>,
@@ -117,9 +152,12 @@ fn run(
     report_interval: Duration,
     exit: Arc<AtomicBool>,
 ) {
+    let cache = ReedSolomonCache::default();
     let mut slots: BTreeMap<Slot, SlotObs> = BTreeMap::new();
     let mut iv = Interval::default();
-    let mut total_completed: u64 = 0;
+    let mut total_recv_only: u64 = 0;
+    let mut total_with_fec: u64 = 0;
+    let mut total_recovered: u64 = 0;
     let mut highest_verified: Slot = 0;
 
     let mut last_report = Instant::now();
@@ -129,12 +167,23 @@ fn run(
 
     while !exit.load(Ordering::Relaxed) {
         match inbox.recv_timeout(RECV_TIMEOUT) {
-            Ok(batch) => process_batch(&batch, &mut slots, &mut iv, &mut total_completed, &mut highest_verified, &shared),
+            Ok(batch) => process_batch(
+                &batch,
+                &cache,
+                &mut slots,
+                &mut iv,
+                &mut highest_verified,
+                &shared,
+            ),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
         if last_report.elapsed() >= report_interval {
+            total_recv_only += iv.completed_recv_only;
+            total_with_fec += iv.completed_with_fec;
+            total_recovered += iv.recovered_data_shreds;
+
             let recv_packets = recv_stats.packets_count.load(Ordering::Relaxed) as u64;
             let recv_batches = recv_stats.packet_batches_count.load(Ordering::Relaxed) as u64;
             let recv_dropped = recv_stats.num_packets_dropped.load(Ordering::Relaxed) as u64;
@@ -144,7 +193,11 @@ fn run(
                 &iv,
                 &slots,
                 &shared,
-                total_completed,
+                Totals {
+                    recv_only: total_recv_only,
+                    with_fec: total_with_fec,
+                    recovered: total_recovered,
+                },
                 highest_verified,
                 secs,
                 recv_packets.saturating_sub(last_recv_packets),
@@ -165,9 +218,9 @@ fn run(
 
 fn process_batch(
     batch: &PacketBatch,
+    cache: &ReedSolomonCache,
     slots: &mut BTreeMap<Slot, SlotObs>,
     iv: &mut Interval,
-    total_completed: &mut u64,
     highest_verified: &mut Slot,
     shared: &Shared,
 ) {
@@ -184,15 +237,21 @@ fn process_batch(
             iv.parse_errors += 1;
             continue;
         };
-        let Some(id) = layout::get_shred_id(payload) else {
-            iv.parse_errors += 1;
-            continue;
-        };
-        let slot = id.slot();
-        let index = id.index();
-        let is_coding = matches!(id.shred_type(), ShredType::Code);
-
         iv.kept_bytes += payload.len() as u64;
+        let hash = hash_payload(payload);
+        let shred = match Shred::new_from_serialized_shred(payload.to_vec()) {
+            Ok(shred) => shred,
+            Err(_) => {
+                iv.parse_errors += 1;
+                continue;
+            }
+        };
+
+        let slot = shred.slot();
+        let index = shred.index();
+        let fec = shred.fec_set_index();
+        let is_coding = shred.is_code();
+
         iv.min_slot = Some(iv.min_slot.map_or(slot, |m| m.min(slot)));
         iv.max_slot = Some(iv.max_slot.map_or(slot, |m| m.max(slot)));
         iv.distinct_slots.insert(slot);
@@ -204,7 +263,6 @@ fn process_batch(
         let obs = slots.entry(slot).or_insert_with(|| SlotObs::new(now));
 
         // Duplicate (same bytes) vs conflict (same key, different bytes).
-        let hash = hash_payload(payload);
         let key = (index, is_coding);
         if let Some(&prev) = obs.seen.get(&key) {
             if prev == hash {
@@ -216,34 +274,104 @@ fn process_batch(
         }
         obs.seen.insert(key, hash);
 
-        if let Some(fec) = layout::get_fec_set_index(payload) {
-            obs.fec_sets.insert(fec);
+        if obs.parent_slot.is_none() && !is_coding {
+            obs.parent_slot = shred.parent().ok();
         }
 
+        let batch_obs = obs.batches.entry(fec).or_insert_with(Batch::new);
         if is_coding {
-            obs.coding_indexes.insert(index);
             iv.coding += 1;
-            continue;
+            obs.coding_indexes.insert(index);
+            batch_obs.coding_recv += 1;
+            if !batch_obs.resolved {
+                batch_obs.shreds.push(shred);
+            }
+        } else {
+            iv.data += 1;
+            obs.data_received.insert(index);
+            obs.data_present.insert(index);
+            batch_obs.data_recv.insert(index);
+            if shred.data_complete() {
+                batch_obs.num_data = Some(index.saturating_sub(fec).saturating_add(1));
+            }
+            if shred.last_in_slot() {
+                obs.last_index = Some(index);
+            }
+            if !batch_obs.resolved {
+                batch_obs.shreds.push(shred);
+            }
         }
 
-        obs.data_indexes.insert(index);
-        iv.data += 1;
-        if obs.parent_slot.is_none() {
-            obs.parent_slot = parse_parent_slot(payload, slot);
+        // FEC recovery: reconstruct this batch's missing data shreds once enough
+        // shreds (data + coding) have arrived. Disjoint field borrows.
+        if let Some(b) = obs.batches.get_mut(&fec) {
+            maybe_recover(b, &mut obs.data_present, cache, iv);
         }
-        if let Ok(flags) = layout::get_flags(payload)
-            && flags.contains(ShredFlags::LAST_SHRED_IN_SLOT)
-        {
-            obs.last_index = Some(index);
+
+        // Completion — raw turbine vs after recovery.
+        if !obs.completed_recv_only && is_complete(&obs.data_received, obs.last_index) {
+            obs.completed_recv_only = true;
+            iv.completed_recv_only += 1;
         }
-        if obs.completed_at.is_none() && obs.is_complete() {
-            obs.completed_at = Some(now);
-            iv.completed_turbine += 1;
-            *total_completed += 1;
+        if obs.completed_with_fec_at.is_none() && is_complete(&obs.data_present, obs.last_index) {
+            obs.completed_with_fec_at = Some(now);
+            iv.completed_with_fec += 1;
             iv.completion_ms
                 .push(now.duration_since(obs.first_seen).as_millis() as u64);
         }
     }
+}
+
+/// Try to reconstruct a batch's missing data shreds. Cheap-gated: only attempts
+/// once the batch has its `num_data` (from the data-complete shred) and at least
+/// `num_data` total shreds — `recover` then fills the gaps. On success the
+/// recovered data indexes are added to `data_present` and the held shreds are
+/// dropped.
+fn maybe_recover(
+    batch: &mut Batch,
+    data_present: &mut BTreeSet<u32>,
+    cache: &ReedSolomonCache,
+    iv: &mut Interval,
+) {
+    if batch.resolved {
+        return;
+    }
+    let Some(num_data) = batch.num_data else {
+        return;
+    };
+    // All data shreds already received — nothing to recover; free the buffer.
+    if batch.data_recv.len() as u32 >= num_data {
+        batch.resolved = true;
+        batch.shreds = Vec::new();
+        return;
+    }
+    if batch.data_recv.len() as u32 + batch.coding_recv < num_data {
+        return; // not yet recoverable
+    }
+
+    // Owned clone so `recover`'s returned iterator (which captures its input
+    // type) doesn't borrow `batch.shreds` — lets us drop the buffer below.
+    match recover(batch.shreds.clone(), cache) {
+        Ok(recovered) => {
+            let mut count = 0u64;
+            for shred in recovered.flatten() {
+                if shred.is_data() && data_present.insert(shred.index()) {
+                    count += 1;
+                }
+            }
+            iv.recovered_data_shreds += count;
+            iv.batches_recovered += 1;
+            batch.resolved = true;
+            batch.shreds = Vec::new();
+        }
+        Err(e) => tracing::debug!(%e, "FEC recover attempt failed"),
+    }
+}
+
+struct Totals {
+    recv_only: u64,
+    with_fec: u64,
+    recovered: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -251,7 +379,7 @@ fn report(
     iv: &Interval,
     slots: &BTreeMap<Slot, SlotObs>,
     shared: &Shared,
-    total_completed: u64,
+    totals: Totals,
     highest_verified: Slot,
     secs: f64,
     recv_packets_delta: u64,
@@ -275,7 +403,7 @@ fn report(
     // Reception (H1, H4).
     tracing::info!(
         recv_pps = (recv_packets_delta as f64 / secs) as u64,
-        recv_bps_batches = (recv_batches_delta as f64 / secs) as u64,
+        recv_batches_ps = (recv_batches_delta as f64 / secs) as u64,
         recv_dropped = recv_dropped_delta,
         recv_channel_len,
         verified_kept_pps = (iv.kept as f64 / secs) as u64,
@@ -303,7 +431,7 @@ fn report(
     // Shred shape (H3).
     let tracked = slots.len();
     let (slots_with_parent, parent_gaps) = parent_link_stats(slots);
-    let total_fec_sets: usize = slots.values().map(|s| s.fec_sets.len()).sum();
+    let total_fec_sets: usize = slots.values().map(|s| s.batches.len()).sum();
     tracing::info!(
         data = iv.data,
         coding = iv.coding,
@@ -316,19 +444,24 @@ fn report(
         "probe report :: shred shape",
     );
 
-    // Completion (H3).
+    // FEC recovery + completion (H3) — the headline: raw vs recovered.
     let mut completion = iv.completion_ms.clone();
     completion.sort_unstable();
     let (saw_last_incomplete, no_last_index) = completion_pending(slots);
     tracing::info!(
-        completed_turbine_interval = iv.completed_turbine,
-        completed_turbine_total = total_completed,
+        completed_recv_only_interval = iv.completed_recv_only,
+        completed_recv_only_total = totals.recv_only,
+        completed_with_fec_interval = iv.completed_with_fec,
+        completed_with_fec_total = totals.with_fec,
+        batches_recovered_interval = iv.batches_recovered,
+        recovered_data_shreds_interval = iv.recovered_data_shreds,
+        recovered_data_shreds_total = totals.recovered,
         ttc_ms_min = completion.first().copied().unwrap_or(0),
         ttc_ms_median = median(&completion),
         ttc_ms_max = completion.last().copied().unwrap_or(0),
-        saw_last_index_incomplete = saw_last_incomplete,
+        still_incomplete_saw_last = saw_last_incomplete,
         never_saw_last_index = no_last_index,
-        "probe report :: completion (turbine-only)",
+        "probe report :: completion (recv-only vs FEC-recovered)",
     );
 
     // Integrity (any conflict is noteworthy).
@@ -341,9 +474,9 @@ fn report(
     }
 }
 
-/// Among tracked slots, how many have a known parent and how many of those
-/// point at a non-adjacent slot (`parent != slot - 1`, i.e. a skip — expected
-/// on mainnet, but quantified here).
+/// Among tracked slots, how many have a known parent and how many point at a
+/// non-adjacent slot (`parent != slot - 1`, i.e. a skip — expected on mainnet,
+/// but quantified here).
 fn parent_link_stats(slots: &BTreeMap<Slot, SlotObs>) -> (usize, usize) {
     let mut with_parent = 0;
     let mut gaps = 0;
@@ -358,13 +491,14 @@ fn parent_link_stats(slots: &BTreeMap<Slot, SlotObs>) -> (usize, usize) {
     (with_parent, gaps)
 }
 
-/// Slots that saw `last_index` but never completed (missing data shreds →
-/// would need FEC/repair), and slots that never saw `last_index` at all.
+/// Slots still incomplete (after FEC) that saw `last_index` vs those that never
+/// saw it. A slot that saw its last shred but stays incomplete even after
+/// recovery genuinely lost more than the coding shreds could cover.
 fn completion_pending(slots: &BTreeMap<Slot, SlotObs>) -> (usize, usize) {
     let mut saw_last_incomplete = 0;
     let mut no_last_index = 0;
     for obs in slots.values() {
-        if obs.completed_at.is_some() {
+        if obs.completed_with_fec_at.is_some() {
             continue;
         }
         if obs.last_index.is_some() {
@@ -382,12 +516,6 @@ fn prune(slots: &mut BTreeMap<Slot, SlotObs>, highest_verified: Slot) {
     for slot in stale {
         slots.remove(&slot);
     }
-}
-
-fn parse_parent_slot(payload: &[u8], slot: Slot) -> Option<Slot> {
-    let bytes = payload.get(PARENT_OFFSET_START..PARENT_OFFSET_END)?;
-    let offset = u16::from_le_bytes(bytes.try_into().ok()?);
-    slot.checked_sub(Slot::from(offset))
 }
 
 fn hash_payload(payload: &[u8]) -> u64 {
