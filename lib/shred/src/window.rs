@@ -198,6 +198,7 @@ impl ShredWindow {
         &self,
         max_slots: usize,
         max_missing_per_slot: usize,
+        frontier_probe: usize,
     ) -> Vec<RepairTarget> {
         let inner = self.inner.lock().unwrap();
         let mut wanted: BTreeSet<Slot> = inner
@@ -215,6 +216,29 @@ impl ShredWindow {
                     }
                 }
             }
+        }
+
+        // Frontier probe: proactively target the next `frontier_probe` *unknown*
+        // slots just above root. Without this an empty window never bootstraps —
+        // `repair_targets` would only ever expand slots we already hold a shred
+        // for, but on a fresh snapshot nothing seeds the window (live turbine is
+        // out of the prefilter range), so replay can never advance past the
+        // snapshot slot. These slots hit the `else` arm below → a
+        // HighestWindowIndex(slot, 0) probe; responders reveal which slots exist
+        // (mainnet skips some), and the real next slot's parent pointer lets the
+        // replay feed step over any skipped numbers. The probe window slides
+        // forward automatically as replay advances root (`prune_below`).
+        let mut slot = inner.root.saturating_add(1);
+        let mut probed = 0usize;
+        let mut scanned = 0usize;
+        let max_scan = frontier_probe.saturating_mul(4);
+        while probed < frontier_probe && scanned < max_scan {
+            if !inner.slots.contains_key(&slot) {
+                wanted.insert(slot);
+                probed += 1;
+            }
+            slot = slot.saturating_add(1);
+            scanned += 1;
         }
 
         wanted
@@ -633,6 +657,37 @@ mod tests {
             );
         }
         assert!(window.take_slot(13).unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn frontier_probe_seeds_empty_window() {
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, 1024 * 1024, 100).unwrap();
+
+        // Without a probe an empty window has nothing to repair → no bootstrap.
+        assert!(window.repair_targets(128, 16, 0).is_empty());
+
+        // With a probe, the next N unknown slots above root become targets, each
+        // a HighestWindowIndex(slot, 0) request to discover whether it exists.
+        let targets = window.repair_targets(128, 16, 4);
+        let slots: Vec<_> = targets.iter().map(|target| target.slot).collect();
+        assert_eq!(slots, vec![101, 102, 103, 104]);
+        assert!(
+            targets
+                .iter()
+                .all(|target| target.highest_request_index == Some(0)
+                    && target.missing.is_empty())
+        );
+
+        // max_slots still caps the total fan-out.
+        let capped: Vec<_> = window
+            .repair_targets(2, 16, 4)
+            .iter()
+            .map(|target| target.slot)
+            .collect();
+        assert_eq!(capped, vec![101, 102]);
+
         fs::remove_dir_all(dir).unwrap();
     }
 

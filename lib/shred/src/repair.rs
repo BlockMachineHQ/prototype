@@ -40,6 +40,10 @@ const REPAIR_RECV_TIMEOUT: Duration = Duration::from_millis(50);
 const REQUESTS_PER_TICK: usize = 16;
 const MAX_REPAIR_TARGET_SLOTS: usize = 128;
 const MAX_MISSING_PER_SLOT: usize = 16;
+/// Number of unknown slots above root to proactively probe each tick so repair
+/// can bootstrap an empty window and drive forward catch-up. See
+/// `ShredWindow::repair_targets`.
+const FRONTIER_PROBE_SLOTS: usize = 32;
 const REQUEST_COOLDOWN: Duration = Duration::from_millis(500);
 const REQUEST_EXPIRATION: Duration = Duration::from_secs(60);
 const LOG_CADENCE: Duration = Duration::from_secs(10);
@@ -365,7 +369,11 @@ fn send_repair_requests(
     now: Instant,
 ) {
     let mut sent = 0usize;
-    let targets = window.repair_targets(MAX_REPAIR_TARGET_SLOTS, MAX_MISSING_PER_SLOT);
+    let targets = window.repair_targets(
+        MAX_REPAIR_TARGET_SLOTS,
+        MAX_MISSING_PER_SLOT,
+        FRONTIER_PROBE_SLOTS,
+    );
     for target in targets {
         if sent >= REQUESTS_PER_TICK {
             break;
