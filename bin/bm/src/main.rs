@@ -43,9 +43,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tvu_port_range,
         tvu_num_sockets,
         tvu_recv_buffer_bytes,
+        shreds_dir,
+        shred_disk_cap_bytes,
+        repair,
+        no_repair,
+        repair_port,
+        repair_validators,
     } = cli::CliArgs::parse();
 
     let extract_dir = ledger_dir.join("extracted");
+    let shreds_dir = shreds_dir.unwrap_or_else(|| ledger_dir.join("shreds"));
+    let repair_enabled = repair && !no_repair;
 
     // Only the leader-schedule bootstrap needs scan_by_owner today, and
     // it asks for stake + vote. Indexing every owner would cost ~50 GiB
@@ -209,7 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // download, so we reconnect here. Costs ~5-10 s of peer discovery; in
     // exchange gossip is only alive while we actually need it.
     tracing::info!("phase 4: re-joining gossip for TVU ingest");
-    let gossip_table = GossipTable::connect(identity, &entrypoints, gossip_host, None)?;
+    let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host, None)?;
     gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
     gossip_table.print_peers();
 
@@ -219,11 +227,20 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // empty map; anchor the prefilter so ancient repair-loop shreds drop.
     tracing::info!("phase 5: starting TVU shred ingest");
     let exit = Arc::new(AtomicBool::new(false));
+    let shred_window = bm_shred::ShredWindow::open(&shreds_dir, shred_disk_cap_bytes, bank_slot)?;
+    tracing::info!(
+        dir = %shreds_dir.display(),
+        disk_cap_bytes = shred_disk_cap_bytes,
+        repair_enabled,
+        repair_validators = repair_validators.len(),
+        "shred disk window ready",
+    );
     let (mut stage, decoded_rx) = bm_shred::spawn(
         &gossip_table,
         tvu_port_range,
         tvu_num_sockets,
         tvu_recv_buffer_bytes,
+        shred_window.clone(),
         exit.clone(),
     )?;
     stage.slot_pubkeys.replace(slot_pubkeys);
@@ -238,10 +255,27 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     stage.attach_thread(bm_replay::spawn_feed(
         decoded_rx,
+        shred_window.clone(),
         driver,
         stage.filter.clone(),
         exit.clone(),
     ));
+    if repair_enabled {
+        let cluster_info = Arc::clone(&*gossip_table);
+        let repair_thread = bm_shred::repair::spawn(
+            bm_shred::repair::RepairConfig {
+                port: repair_port,
+                validators: repair_validators,
+            },
+            cluster_info,
+            identity.clone(),
+            shred_window.clone(),
+            stage.slot_pubkeys.clone(),
+            stage.completion_sender(),
+            exit.clone(),
+        )?;
+        stage.attach_thread(repair_thread);
+    }
     drop(overlay_store);
 
     // ---- Block until ctrl-c or daily watchdog.

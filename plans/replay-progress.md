@@ -121,6 +121,14 @@ Created `lib/replay` with:
 - `bin/bm` attaches the replay feed instead of the placeholder decoded-shred drain.
 - No shred disk/blockstore was added. Live shreds, FEC sets, and decoded slots remain RAM-only; replay account commits flush to the existing `bm-store` RocksDB.
 
+### Shred Disk Window + Repair Slice
+
+- Replaced the RAM per-FEC-set recover path with a segmented disk-backed shred window in `bm-shred`.
+- The window stores verified raw data-shred payloads in rolling segment logs plus a per-slot in-RAM index; coding shreds are dropped.
+- `bm-shred` now emits `SlotComplete { slot, parent_slot }`; `bm-replay` calls `ShredWindow::take_slot(slot)` and replays whole slots in parent-chain order.
+- Added a minimal UDP repair client with locally re-declared beta.7-compatible repair request wire types, ping/pong, nonce tracking, self-sigverify, and repair-shred ingest.
+- `bin/bm` now exposes `--shreds-dir`, `--shred-disk-cap`, `--repair`, `--no-repair`, `--repair-port`, and repeatable `--repair-validators`.
+
 ## Validation Passed
 
 Run commands already passed:
@@ -172,8 +180,8 @@ Known placeholders:
 - Snapshot manifest seed parser exists, but `ReplayDriver` does not use it yet.
 - Does not compute/verify lt-hash or bank hash yet.
 - Does not execute slot sysvar writes yet.
-- Slot assembly is RAM-only and only follows a complete parent-linked chain from the current replay slot.
-- Does not handle repair/backfill/root selection yet.
+- Slot assembly is disk-backed and only follows a complete parent-linked chain from the current replay slot.
+- Minimal best-effort repair/backfill exists; no fork tracking or rooted vote selection yet.
 - Does not verify PoH/tick counts yet.
 - Live TVU replay can stall if the immediate child chain from the snapshot slot was missed before sockets came up.
 

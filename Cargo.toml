@@ -43,6 +43,7 @@ solana-gossip = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
 solana-streamer = "=4.0.0-beta.7"
 solana-net-utils = "=4.0.0-beta.7"
 solana-keypair = "=3.1.2"
+solana-packet = "=4.1.0"
 solana-signer = "=3.0.0"
 solana-pubkey = "=4.1.0"
 # Pin solana-hash to 4.2.x — agave-votor-messages 4.0.0-beta.7 derives wincode 0.4 SchemaRead
@@ -135,6 +136,7 @@ solana-nohash-hasher = "=0.2.1"
 # `solana_ledger::sigverify_shreds::LruCache`. Both already in tree.
 rayon = "=1.12.0"
 lazy-lru = "=0.1.4"
+rand = "=0.9.4"
 # Plain LRU for the SnapshotTable's open-AppendVec cache (separate from
 # lazy-lru above, which is the agave-flavored cache used inside sigverify).
 lru = "=0.18.0"

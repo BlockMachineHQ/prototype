@@ -5,6 +5,15 @@ Last updated: 2026-06-18
 Handoff note for the next agent. Intentionally concrete. Implement Phase 1 and
 Phase 2 together; validate end-to-end before a single commit.
 
+Implementation update:
+- Disk window uses rolling segment logs under `<shreds_dir>/segments/`, not one
+  file per slot. RAM holds the per-slot index from `(slot,index)` to
+  `(segment,offset,len)`.
+- TVU decode now writes verified data shreds into the disk window and emits
+  `SlotComplete`; replay pulls whole slots with `ShredWindow::take_slot`.
+- Minimal repair client is wired behind `--repair` / `--no-repair` and emits
+  completions into the same slot-complete channel as TVU decode.
+
 ## Goal
 
 Replace the fragile RAM per-FEC-set `recover()` path with a disk-backed,
@@ -18,9 +27,9 @@ This supersedes the "Remaining Shred Reception / Contiguity Work" item in
 ## Locked Decisions
 
 - No sharding for the shred store. Replay reads one whole slot at a time, in
-  parent-chain order, exactly once, never re-reading (rooted-only). There is no
-  parallel-read or random-point-lookup workload to shard for. One file per slot
-  already gives isolation + O(1) reclaim.
+  parent-chain order, exactly once, never re-reading (rooted-only). The store is
+  a rolling segmented append log plus an in-RAM per-slot index; this avoids
+  inode churn while preserving sequential writes and read-once whole-slot pulls.
 - Recover-free happy path. Finalize a slot only when its data shreds are
   structurally complete; deshred directly. `recover()` is removed, coding
   shreds are dropped.
@@ -95,19 +104,22 @@ Only `RepairProtocol` / `RepairRequestHeader` / `ShredRepairType` live in
 New: `lib/shred/src/window.rs`. Replaces `lib/shred/src/decode.rs` buffering.
 
 On disk (`<ledger_dir>/shreds/`):
-- One append-only file per slot, `<slot>.shreds`, holding length-prefixed raw
-  data shred payloads in arrival order. Reclaim = `unlink`.
+- Rolling append-only segment files under `segments/<segment>.log`. Each record
+  stores `(slot, index, flags, payload_len, raw data-shred payload)`. Reclaim =
+  unlink whole segments once their referenced shreds are consumed/evicted.
 
 In RAM, per buffered slot (small):
 - `parent_slot: Slot`
 - `last_index: Option<u32>` (set when `LAST_SHRED_IN_SLOT` flag seen)
 - `received: BTreeSet<u32>` (dedup + completeness)
 - `completed_data_indexes: BTreeSet<u32>` (indices with `DATA_COMPLETE_SHRED`)
+- `locations: BTreeMap<u32, ShredLocation>` mapping shred index to segment offset
 - byte size, last-seen instant
 
 Write path:
 - Parse each verified packet's payload with `layout::get_*` (slot, index,
-  flags). Dedup via `received`. Append payload to the slot file. Update meta.
+  flags). Dedup via `received`. Append payload to the active segment and store
+  its location in the per-slot RAM index. Update meta.
 - Drop coding shreds at ingest.
 
 Finalize = structural completion (no recover):
@@ -120,11 +132,11 @@ Finalize = structural completion (no recover):
 
 Output + lifecycle:
 - Emit `SlotComplete { slot, parent_slot }`; replay calls back
-  `take_slot(slot) -> Option<(parent_slot, Vec<Entry>)>`, then the store deletes
-  the file.
+  `take_slot(slot) -> Option<(parent_slot, Vec<Entry>)>`, then the store drops
+  that slot's locations and reclaims fully-dead segments.
 - Wipe `shreds/` on startup (transient window; replay root persists in bm-store).
-- Prune files below the replay root; cap total disk, evict oldest below a
-  watermark.
+- Prune slot metadata below the replay root; cap total segment bytes, evict
+  oldest buffered slots when above the cap, and reclaim dead segments.
 
 `lib/replay/src/feed.rs` simplifies: drop the `SlotBuffer` / FEC-set reassembly;
 consume whole ordered slots, gate on `parent == current`, execute, advance the

@@ -10,12 +10,14 @@ use solana_net_utils::PortRange;
 pub mod decode;
 pub mod prefilter;
 pub mod receiver;
+pub mod repair;
 pub mod sigverify;
 pub mod socket;
+pub mod window;
 
-pub use decode::DecodedFecSet;
 pub use prefilter::ShredFilterState;
 pub use sigverify::SharedSlotPubkeys;
+pub use window::{ShredWindow, SlotComplete, WindowError};
 
 /// Re-export so binaries can construct `SlotPubkeys` without depending on
 /// `solana-ledger` directly. The map is keyed by absolute slot, valued by
@@ -27,6 +29,7 @@ pub struct ShredStage {
     pub filter: ShredFilterState,
     pub stats: Arc<Mutex<ShredFetchStats>>,
     pub slot_pubkeys: SharedSlotPubkeys,
+    completion_tx: crossbeam_channel::Sender<SlotComplete>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -41,8 +44,9 @@ pub fn spawn(
     port_range: PortRange,
     num_sockets: usize,
     recv_buffer_size: Option<usize>,
+    window: ShredWindow,
     exit: Arc<AtomicBool>,
-) -> std::io::Result<(ShredStage, crossbeam_channel::Receiver<DecodedFecSet>)> {
+) -> std::io::Result<(ShredStage, crossbeam_channel::Receiver<SlotComplete>)> {
     let bound = socket::bind_tvu(cluster_info, port_range, num_sockets, recv_buffer_size)?;
     tracing::info!(
         advertised = %bound.advertised,
@@ -56,7 +60,7 @@ pub fn spawn(
 
     let slot_pubkeys = SharedSlotPubkeys::default();
     let sv = sigverify::spawn(pre.downstream, slot_pubkeys.clone(), exit.clone());
-    let dec = decode::spawn(sv.downstream, exit);
+    let dec = decode::spawn(sv.downstream, window, exit);
 
     let mut threads = recv.threads;
     threads.push(pre.thread);
@@ -68,6 +72,7 @@ pub fn spawn(
         filter,
         stats: pre.stats,
         slot_pubkeys,
+        completion_tx: dec.downstream_tx,
         threads,
     };
     Ok((stage, dec.downstream))
@@ -90,38 +95,31 @@ impl ShredStage {
     pub fn attach_thread(&mut self, handle: JoinHandle<()>) {
         self.threads.push(handle);
     }
+
+    pub fn completion_sender(&self) -> crossbeam_channel::Sender<SlotComplete> {
+        self.completion_tx.clone()
+    }
 }
 
 /// Placeholder consumer used pre-snapshot. Drains the decode output so the
 /// bounded channel doesn't back up while we wait for the snapshot+driver to
 /// come up; once the SVM-feed takes over, this thread is replaced.
-pub fn spawn_drain(rx: crossbeam_channel::Receiver<DecodedFecSet>) -> JoinHandle<()> {
+pub fn spawn_drain(rx: crossbeam_channel::Receiver<SlotComplete>) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("solBlockMShredDrn".into())
         .spawn(move || {
             let mut last_log = std::time::Instant::now();
-            let mut sets: u64 = 0;
-            let mut entries: u64 = 0;
-            let mut transactions: u64 = 0;
-            while let Ok(decoded) = rx.recv() {
-                sets += 1;
-                entries += decoded.entries.len() as u64;
-                transactions += decoded
-                    .entries
-                    .iter()
-                    .map(|e| e.transactions.len() as u64)
-                    .sum::<u64>();
+            let mut slots: u64 = 0;
+            while let Ok(complete) = rx.recv() {
+                slots += 1;
                 if last_log.elapsed() >= std::time::Duration::from_secs(10) {
                     tracing::info!(
-                        sets,
-                        entries,
-                        transactions,
+                        slots,
+                        last_slot = complete.slot,
                         "shred drain (pre-snapshot, no driver yet)",
                     );
                     last_log = std::time::Instant::now();
-                    sets = 0;
-                    entries = 0;
-                    transactions = 0;
+                    slots = 0;
                 }
             }
         })

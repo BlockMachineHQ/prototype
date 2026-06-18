@@ -5,6 +5,9 @@ use std::time::Duration;
 
 use solana_keypair::Keypair;
 use solana_net_utils::PortRange;
+use solana_pubkey::Pubkey;
+
+const DEFAULT_SHRED_DISK_CAP_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 #[derive(clap::Parser)]
 #[command(version, about, long_about = None)]
@@ -147,6 +150,47 @@ pub struct CliArgs {
     /// clamp to `net.core.rmem_max`. Leave unset to use the system default.
     #[arg(long, env = "TVU_RECV_BUFFER_BYTES", help_heading = "TVU")]
     pub tvu_recv_buffer_bytes: Option<usize>,
+
+    /// Directory for transient disk-backed shreds. Defaults to
+    /// `<ledger_dir>/shreds` when unset.
+    #[arg(
+        long,
+        env = "SHREDS_DIR",
+        help_heading = "TVU",
+        value_parser = parse_path,
+    )]
+    pub shreds_dir: Option<PathBuf>,
+
+    /// Disk cap in bytes for transient shred segments (0 = unlimited).
+    #[arg(
+        long = "shred-disk-cap",
+        env = "SHRED_DISK_CAP",
+        help_heading = "TVU",
+        default_value_t = DEFAULT_SHRED_DISK_CAP_BYTES,
+    )]
+    pub shred_disk_cap_bytes: u64,
+
+    /// Enable best-effort UDP repair.
+    #[arg(long, help_heading = "TVU", default_value_t = true)]
+    pub repair: bool,
+
+    /// Disable best-effort UDP repair.
+    #[arg(long, help_heading = "TVU", default_value_t = false)]
+    pub no_repair: bool,
+
+    /// Local UDP port for repair requests/responses (0 = OS-assigned).
+    #[arg(long, env = "REPAIR_PORT", help_heading = "TVU", default_value_t = 0)]
+    pub repair_port: u16,
+
+    /// Preferred repair validator identity pubkeys. Repeatable.
+    #[arg(
+        long,
+        env = "REPAIR_VALIDATORS",
+        help_heading = "TVU",
+        value_delimiter = ',',
+        value_parser = parse_pubkey,
+    )]
+    pub repair_validators: Vec<Pubkey>,
 }
 
 pub fn parse_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {
@@ -187,6 +231,11 @@ pub fn parse_keypair(s: &str) -> Result<Arc<Keypair>, String> {
     solana_keypair::read_keypair_file(&path)
         .map_err(|e| format!("failed to read keypair from {}: {e}", path.display()))
         .map(Arc::new)
+}
+
+pub fn parse_pubkey(s: &str) -> Result<Pubkey, String> {
+    s.parse::<Pubkey>()
+        .map_err(|e| format!("invalid pubkey {s:?}: {e}"))
 }
 
 pub fn expand_tilde(s: &str) -> PathBuf {

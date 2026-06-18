@@ -1,0 +1,662 @@
+use std::{
+    collections::HashMap,
+    hash::{Hash as StdHash, Hasher},
+    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{Builder, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use bincode::Options as _;
+use crossbeam_channel::Sender;
+use lazy_lru::LruCache;
+use serde::{Deserialize, Serialize};
+use solana_clock::Slot;
+use solana_gossip::{
+    cluster_info::ClusterInfo,
+    contact_info::{ContactInfo, Protocol},
+    ping_pong::{Ping, Pong},
+};
+use solana_keypair::{Keypair, signable::Signable};
+use solana_ledger::{
+    shred::{Nonce, layout},
+    sigverify_shreds::{LruCache as SigverifyLru, verify_shred_cpu},
+};
+use solana_packet::{PACKET_DATA_SIZE, Packet, PacketFlags};
+use solana_pubkey::Pubkey;
+use solana_signature::{SIGNATURE_BYTES, Signature};
+use solana_signer::Signer;
+
+use crate::{
+    sigverify::SharedSlotPubkeys,
+    window::{InsertResult, ShredWindow, SlotComplete, WindowError},
+};
+
+const REPAIR_TICK: Duration = Duration::from_millis(150);
+const REPAIR_RECV_TIMEOUT: Duration = Duration::from_millis(50);
+const REQUESTS_PER_TICK: usize = 16;
+const MAX_REPAIR_TARGET_SLOTS: usize = 128;
+const MAX_MISSING_PER_SLOT: usize = 16;
+const REQUEST_COOLDOWN: Duration = Duration::from_millis(500);
+const REQUEST_EXPIRATION: Duration = Duration::from_secs(60);
+const LOG_CADENCE: Duration = Duration::from_secs(10);
+const REPAIR_PING_TOKEN_SIZE: usize = 32;
+const REPAIR_RESPONSE_SERIALIZED_PING_BYTES: usize = 4 + 32 + REPAIR_PING_TOKEN_SIZE + 64;
+const SIGVERIFY_CACHE_CAPACITY: usize = 8 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct RepairConfig {
+    pub port: u16,
+    pub validators: Vec<Pubkey>,
+}
+
+pub fn spawn(
+    config: RepairConfig,
+    cluster_info: Arc<ClusterInfo>,
+    identity: Arc<Keypair>,
+    window: ShredWindow,
+    slot_pubkeys: SharedSlotPubkeys,
+    complete_tx: Sender<SlotComplete>,
+    exit: Arc<AtomicBool>,
+) -> std::io::Result<JoinHandle<()>> {
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port);
+    let socket = UdpSocket::bind(bind_addr)?;
+    socket.set_read_timeout(Some(REPAIR_RECV_TIMEOUT))?;
+    let local_addr = socket.local_addr()?;
+    tracing::info!(%local_addr, "repair socket bound");
+
+    let cache = Arc::new(RwLock::new(SigverifyLru::new(SIGVERIFY_CACHE_CAPACITY)));
+
+    Builder::new()
+        .name("bmRepair".into())
+        .spawn(move || {
+            run(
+                socket,
+                config,
+                cluster_info,
+                identity,
+                window,
+                slot_pubkeys,
+                complete_tx,
+                cache,
+                exit,
+            )
+        })
+        .map_err(|e| std::io::Error::other(format!("spawn repair: {e}")))
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[allow(dead_code)]
+enum RepairProtocol {
+    LegacyWindowIndex,
+    LegacyHighestWindowIndex,
+    LegacyOrphan,
+    LegacyWindowIndexWithNonce,
+    LegacyHighestWindowIndexWithNonce,
+    LegacyOrphanWithNonce,
+    LegacyAncestorHashes,
+    Pong(Pong),
+    WindowIndex {
+        header: RepairRequestHeader,
+        slot: Slot,
+        shred_index: u64,
+    },
+    HighestWindowIndex {
+        header: RepairRequestHeader,
+        slot: Slot,
+        shred_index: u64,
+    },
+    Orphan {
+        header: RepairRequestHeader,
+        slot: Slot,
+    },
+    AncestorHashes {
+        header: RepairRequestHeader,
+        slot: Slot,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct RepairRequestHeader {
+    signature: Signature,
+    sender: Pubkey,
+    recipient: Pubkey,
+    timestamp: u64,
+    nonce: Nonce,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+enum RepairResponse {
+    Ping(Ping<REPAIR_PING_TOKEN_SIZE>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RequestKind {
+    Window,
+    Highest,
+}
+
+#[derive(Clone, Copy, Debug, Eq)]
+struct RequestKey {
+    kind: RequestKind,
+    slot: Slot,
+    index: u64,
+}
+
+impl PartialEq for RequestKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.slot == other.slot && self.index == other.index
+    }
+}
+
+impl StdHash for RequestKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.kind.hash(state);
+        self.slot.hash(state);
+        self.index.hash(state);
+    }
+}
+
+struct InflightRequest {
+    key: RequestKey,
+    expires: Instant,
+}
+
+#[derive(Default)]
+struct RepairStats {
+    requests_sent: u64,
+    request_errors: u64,
+    no_peers: u64,
+    pings: u64,
+    pongs: u64,
+    responses: u64,
+    nonce_misses: u64,
+    nonce_mismatches: u64,
+    sigverify_failed: u64,
+    inserted: u64,
+    completed: u64,
+    window_errors: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run(
+    socket: UdpSocket,
+    config: RepairConfig,
+    cluster_info: Arc<ClusterInfo>,
+    identity: Arc<Keypair>,
+    window: ShredWindow,
+    slot_pubkeys: SharedSlotPubkeys,
+    complete_tx: Sender<SlotComplete>,
+    cache: Arc<RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>>,
+    exit: Arc<AtomicBool>,
+) {
+    let mut in_flight = HashMap::<Nonce, InflightRequest>::new();
+    let mut cooldowns = HashMap::<RequestKey, Instant>::new();
+    let mut peer_cursor = 0usize;
+    let mut last_tick = Instant::now();
+    let mut last_log = Instant::now();
+    let mut stats = RepairStats::default();
+    let mut buf = [0u8; PACKET_DATA_SIZE];
+
+    while !exit.load(Ordering::Relaxed) {
+        match socket.recv_from(&mut buf) {
+            Ok((size, from_addr)) => handle_response(
+                &socket,
+                &identity,
+                &window,
+                &slot_pubkeys,
+                &complete_tx,
+                &cache,
+                &mut in_flight,
+                &mut stats,
+                &buf[..size],
+                from_addr,
+            ),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => tracing::debug!(%e, "repair recv failed"),
+        }
+
+        let now = Instant::now();
+        if now.duration_since(last_tick) >= REPAIR_TICK {
+            expire_requests(&mut in_flight, now);
+            send_repair_requests(
+                &socket,
+                &config,
+                &cluster_info,
+                &identity,
+                &window,
+                &mut in_flight,
+                &mut cooldowns,
+                &mut peer_cursor,
+                &mut stats,
+                now,
+            );
+            last_tick = now;
+        }
+
+        if last_log.elapsed() >= LOG_CADENCE {
+            tracing::info!(
+                requests_sent = stats.requests_sent,
+                request_errors = stats.request_errors,
+                no_peers = stats.no_peers,
+                pings = stats.pings,
+                pongs = stats.pongs,
+                responses = stats.responses,
+                nonce_misses = stats.nonce_misses,
+                nonce_mismatches = stats.nonce_mismatches,
+                sigverify_failed = stats.sigverify_failed,
+                inserted = stats.inserted,
+                completed = stats.completed,
+                window_errors = stats.window_errors,
+                in_flight = in_flight.len(),
+                "repair window"
+            );
+            stats = RepairStats::default();
+            last_log = Instant::now();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_response(
+    socket: &UdpSocket,
+    identity: &Keypair,
+    window: &ShredWindow,
+    slot_pubkeys: &SharedSlotPubkeys,
+    complete_tx: &Sender<SlotComplete>,
+    cache: &RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
+    in_flight: &mut HashMap<Nonce, InflightRequest>,
+    stats: &mut RepairStats,
+    bytes: &[u8],
+    from_addr: SocketAddr,
+) {
+    if bytes.len() == REPAIR_RESPONSE_SERIALIZED_PING_BYTES {
+        if let Ok(RepairResponse::Ping(ping)) = bincode::options()
+            .with_limit(bytes.len() as u64)
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .deserialize::<RepairResponse>(bytes)
+        {
+            if ping.verify() {
+                stats.pings += 1;
+                let pong = RepairProtocol::Pong(Pong::new(&ping, identity));
+                match bincode::serialize(&pong) {
+                    Ok(pong) => match socket.send_to(&pong, from_addr) {
+                        Ok(_) => stats.pongs += 1,
+                        Err(e) => tracing::debug!(%e, %from_addr, "repair pong send failed"),
+                    },
+                    Err(e) => tracing::debug!(%e, "repair pong serialize failed"),
+                }
+                return;
+            }
+        }
+    }
+
+    let mut packet = Packet::default();
+    if bytes.len() > packet.buffer_mut().len() {
+        return;
+    }
+    packet.buffer_mut()[..bytes.len()].copy_from_slice(bytes);
+    packet.meta_mut().size = bytes.len();
+    packet.meta_mut().set_socket_addr(&from_addr);
+    packet.meta_mut().flags |= PacketFlags::REPAIR;
+
+    let Some((shred, Some(nonce))) = layout::get_shred_and_repair_nonce((&packet).into()) else {
+        return;
+    };
+    let Some(shred_slot) = layout::get_slot(shred) else {
+        return;
+    };
+    let Some(shred_index) = layout::get_index(shred).map(u64::from) else {
+        return;
+    };
+
+    let Some(inflight) = in_flight.remove(&nonce) else {
+        stats.nonce_misses += 1;
+        return;
+    };
+    if !inflight.matches(shred_slot, shred_index) {
+        stats.nonce_mismatches += 1;
+        return;
+    }
+
+    let leaders = slot_pubkeys.snapshot_clone();
+    if !verify_shred_cpu((&packet).into(), &leaders, cache) {
+        stats.sigverify_failed += 1;
+        return;
+    }
+
+    stats.responses += 1;
+    let shred = shred.to_vec();
+    match window.insert_payload(&shred) {
+        Ok(InsertResult::Inserted) => stats.inserted += 1,
+        Ok(InsertResult::Completed(complete)) => {
+            stats.inserted += 1;
+            stats.completed += 1;
+            let _ = complete_tx.try_send(complete);
+        }
+        Ok(InsertResult::Duplicate | InsertResult::Ignored) => {}
+        Err(WindowError::Io(e)) => {
+            stats.window_errors += 1;
+            tracing::warn!(%e, "repair shred disk insert failed");
+        }
+        Err(e) => {
+            stats.window_errors += 1;
+            tracing::debug!(%e, "repair shred insert failed");
+        }
+    }
+}
+
+fn send_repair_requests(
+    socket: &UdpSocket,
+    config: &RepairConfig,
+    cluster_info: &ClusterInfo,
+    identity: &Keypair,
+    window: &ShredWindow,
+    in_flight: &mut HashMap<Nonce, InflightRequest>,
+    cooldowns: &mut HashMap<RequestKey, Instant>,
+    peer_cursor: &mut usize,
+    stats: &mut RepairStats,
+    now: Instant,
+) {
+    let mut sent = 0usize;
+    let targets = window.repair_targets(MAX_REPAIR_TARGET_SLOTS, MAX_MISSING_PER_SLOT);
+    for target in targets {
+        if sent >= REQUESTS_PER_TICK {
+            break;
+        }
+        if let Some(index) = target.highest_request_index {
+            let key = RequestKey {
+                kind: RequestKind::Highest,
+                slot: target.slot,
+                index,
+            };
+            if try_send_request(
+                socket,
+                config,
+                cluster_info,
+                identity,
+                in_flight,
+                cooldowns,
+                peer_cursor,
+                stats,
+                now,
+                key,
+            ) {
+                sent += 1;
+            }
+        }
+        for index in target.missing {
+            if sent >= REQUESTS_PER_TICK {
+                break;
+            }
+            let key = RequestKey {
+                kind: RequestKind::Window,
+                slot: target.slot,
+                index: u64::from(index),
+            };
+            if try_send_request(
+                socket,
+                config,
+                cluster_info,
+                identity,
+                in_flight,
+                cooldowns,
+                peer_cursor,
+                stats,
+                now,
+                key,
+            ) {
+                sent += 1;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_send_request(
+    socket: &UdpSocket,
+    config: &RepairConfig,
+    cluster_info: &ClusterInfo,
+    identity: &Keypair,
+    in_flight: &mut HashMap<Nonce, InflightRequest>,
+    cooldowns: &mut HashMap<RequestKey, Instant>,
+    peer_cursor: &mut usize,
+    stats: &mut RepairStats,
+    now: Instant,
+    key: RequestKey,
+) -> bool {
+    if in_flight.values().any(|request| request.key == key) {
+        return false;
+    }
+    if cooldowns
+        .get(&key)
+        .is_some_and(|last| now.duration_since(*last) < REQUEST_COOLDOWN)
+    {
+        return false;
+    }
+
+    let Some((peer_id, addr)) =
+        select_peer(cluster_info, &config.validators, key.slot, peer_cursor)
+    else {
+        stats.no_peers += 1;
+        return false;
+    };
+    let nonce = fresh_nonce(in_flight);
+    let request = repair_request(key, identity, peer_id, nonce);
+    let bytes = match repair_proto_to_bytes(&request, identity) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            stats.request_errors += 1;
+            tracing::debug!(%e, "repair request serialize failed");
+            return false;
+        }
+    };
+    match socket.send_to(&bytes, addr) {
+        Ok(_) => {
+            in_flight.insert(
+                nonce,
+                InflightRequest {
+                    key,
+                    expires: now + REQUEST_EXPIRATION,
+                },
+            );
+            cooldowns.insert(key, now);
+            stats.requests_sent += 1;
+            true
+        }
+        Err(e) => {
+            stats.request_errors += 1;
+            tracing::debug!(%e, %addr, "repair request send failed");
+            false
+        }
+    }
+}
+
+fn select_peer(
+    cluster_info: &ClusterInfo,
+    validators: &[Pubkey],
+    slot: Slot,
+    cursor: &mut usize,
+) -> Option<(Pubkey, SocketAddr)> {
+    let mut peers = contact_info_to_repair_addrs(cluster_info.repair_peers(slot));
+    if !validators.is_empty() {
+        peers.retain(|(pubkey, _)| validators.contains(pubkey));
+        if peers.is_empty() {
+            let validators: std::collections::HashSet<_> = validators.iter().copied().collect();
+            peers = contact_info_to_repair_addrs(
+                cluster_info
+                    .all_peers()
+                    .into_iter()
+                    .map(|(contact_info, _)| contact_info)
+                    .filter(|contact_info| validators.contains(contact_info.pubkey()))
+                    .collect(),
+            );
+        }
+    }
+    if peers.is_empty() {
+        return None;
+    }
+    let peer = peers[*cursor % peers.len()];
+    *cursor = cursor.saturating_add(1);
+    Some(peer)
+}
+
+fn contact_info_to_repair_addrs(peers: Vec<ContactInfo>) -> Vec<(Pubkey, SocketAddr)> {
+    peers
+        .into_iter()
+        .filter_map(|contact_info| {
+            contact_info
+                .serve_repair(Protocol::UDP)
+                .map(|addr| (*contact_info.pubkey(), addr))
+        })
+        .collect()
+}
+
+fn repair_request(
+    key: RequestKey,
+    identity: &Keypair,
+    recipient: Pubkey,
+    nonce: Nonce,
+) -> RepairProtocol {
+    let header = RepairRequestHeader {
+        signature: Signature::default(),
+        sender: identity.pubkey(),
+        recipient,
+        timestamp: unix_timestamp_ms(),
+        nonce,
+    };
+    match key.kind {
+        RequestKind::Window => RepairProtocol::WindowIndex {
+            header,
+            slot: key.slot,
+            shred_index: key.index,
+        },
+        RequestKind::Highest => RepairProtocol::HighestWindowIndex {
+            header,
+            slot: key.slot,
+            shred_index: key.index,
+        },
+    }
+}
+
+fn repair_proto_to_bytes(request: &RepairProtocol, keypair: &Keypair) -> bincode::Result<Vec<u8>> {
+    let mut payload = bincode::serialize(request)?;
+    let signable_data = [&payload[..4], &payload[4 + SIGNATURE_BYTES..]].concat();
+    let signature = keypair.sign_message(&signable_data);
+    payload[4..4 + SIGNATURE_BYTES].copy_from_slice(signature.as_ref());
+    Ok(payload)
+}
+
+fn fresh_nonce(in_flight: &HashMap<Nonce, InflightRequest>) -> Nonce {
+    for _ in 0..8 {
+        let nonce = rand::random::<Nonce>();
+        if !in_flight.contains_key(&nonce) {
+            return nonce;
+        }
+    }
+    rand::random::<Nonce>()
+}
+
+fn expire_requests(in_flight: &mut HashMap<Nonce, InflightRequest>, now: Instant) {
+    in_flight.retain(|_, request| now < request.expires);
+}
+
+fn unix_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time before unix epoch")
+        .as_millis() as u64
+}
+
+impl InflightRequest {
+    fn matches(&self, slot: Slot, index: u64) -> bool {
+        match self.key.kind {
+            RequestKind::Window => self.key.slot == slot && self.key.index == index,
+            RequestKind::Highest => self.key.slot == slot && index >= self.key.index,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use solana_signature::Signature;
+
+    use super::*;
+
+    #[test]
+    fn repair_request_signature_offsets_match_agave() {
+        let keypair = Keypair::new();
+        let recipient = Pubkey::new_unique();
+        let request = repair_request(
+            RequestKey {
+                kind: RequestKind::Window,
+                slot: 42,
+                index: 7,
+            },
+            &keypair,
+            recipient,
+            9,
+        );
+        let bytes = repair_proto_to_bytes(&request, &keypair).unwrap();
+        assert_eq!(bytes.len(), 160);
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 8);
+
+        let signature = Signature::from(<[u8; SIGNATURE_BYTES]>::try_from(&bytes[4..68]).unwrap());
+        let signed_data = [&bytes[..4], &bytes[68..]].concat();
+        assert!(signature.verify(keypair.pubkey().as_ref(), &signed_data));
+        assert_eq!(Pubkey::try_from(&bytes[68..100]).unwrap(), keypair.pubkey());
+        assert_eq!(Pubkey::try_from(&bytes[100..132]).unwrap(), recipient);
+        assert_eq!(u32::from_le_bytes(bytes[140..144].try_into().unwrap()), 9);
+        assert_eq!(u64::from_le_bytes(bytes[144..152].try_into().unwrap()), 42);
+        assert_eq!(u64::from_le_bytes(bytes[152..160].try_into().unwrap()), 7);
+    }
+
+    #[test]
+    fn highest_request_uses_discriminant_nine() {
+        let keypair = Keypair::new();
+        let request = repair_request(
+            RequestKey {
+                kind: RequestKind::Highest,
+                slot: 42,
+                index: 7,
+            },
+            &keypair,
+            Pubkey::new_unique(),
+            9,
+        );
+        let bytes = repair_proto_to_bytes(&request, &keypair).unwrap();
+        assert_eq!(bytes.len(), 160);
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 9);
+    }
+
+    #[test]
+    fn pong_discriminant_is_seven() {
+        let keypair = Keypair::new();
+        let ping = Ping::<REPAIR_PING_TOKEN_SIZE>::new([1; REPAIR_PING_TOKEN_SIZE], &keypair);
+        let pong = RepairProtocol::Pong(Pong::new(&ping, &keypair));
+        let bytes = bincode::serialize(&pong).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 7);
+    }
+
+    #[test]
+    fn inflight_highest_accepts_at_or_above_requested_index() {
+        let request = InflightRequest {
+            key: RequestKey {
+                kind: RequestKind::Highest,
+                slot: 10,
+                index: 4,
+            },
+            expires: Instant::now(),
+        };
+        assert!(request.matches(10, 4));
+        assert!(request.matches(10, 9));
+        assert!(!request.matches(10, 3));
+        assert!(!request.matches(11, 9));
+    }
+}
