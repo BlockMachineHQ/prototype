@@ -13,6 +13,8 @@ use std::{
 use bincode::Options as _;
 use crossbeam_channel::Sender;
 use lazy_lru::LruCache;
+use rayon::prelude::*;
+use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde::{Deserialize, Serialize};
 use solana_clock::Slot;
 use solana_gossip::{
@@ -69,6 +71,15 @@ const REQUEST_EXPIRATION: Duration = Duration::from_secs(20);
 /// first request, so we route to verified peers whenever we have any.
 const VERIFIED_TTL: Duration = Duration::from_secs(600);
 const LOG_CADENCE: Duration = Duration::from_secs(10);
+/// Rayon pool for response sigverify. The ed25519 verify in `verify_shred_cpu`
+/// is lock-free (only the cache lookup briefly locks), so this parallelizes the
+/// crypto. Sized like the turbine sigverify stage; during catch-up turbine is
+/// out of window so its pool is idle and these cores are free.
+const REPAIR_SIGVERIFY_THREADS: usize = 4;
+/// Cap on responses drained + sigverified per loop iteration before yielding to
+/// the send tick — keeps tick cadence tight under a response flood while still
+/// amortizing the rayon dispatch over a worthwhile batch.
+const MAX_VERIFY_BATCH: usize = 256;
 const REPAIR_PING_TOKEN_SIZE: usize = 32;
 const REPAIR_RESPONSE_SERIALIZED_PING_BYTES: usize = 4 + 32 + REPAIR_PING_TOKEN_SIZE + 64;
 const SIGVERIFY_CACHE_CAPACITY: usize = 8 * 1024;
@@ -228,28 +239,61 @@ fn run(
     let mut last_log = Instant::now();
     let mut stats = RepairStats::default();
     let mut buf = [0u8; PACKET_DATA_SIZE];
+    let pool = ThreadPoolBuilder::new()
+        .num_threads(REPAIR_SIGVERIFY_THREADS)
+        .thread_name(|i| format!("bmRepairSv{i:02}"))
+        .build()
+        .expect("build repair sigverify thread pool");
 
     while !exit.load(Ordering::Relaxed) {
-        match socket.recv_from(&mut buf) {
-            Ok((size, from_addr)) => handle_response(
-                &socket,
-                &identity,
-                &window,
-                &slot_pubkeys,
-                &complete_tx,
-                &cache,
-                &mut in_flight,
-                &mut cooldowns,
-                &mut verified,
-                &mut stats,
-                &buf[..size],
-                from_addr,
-            ),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => tracing::debug!(%e, "repair recv failed"),
+        // Drain the socket into a batch, nonce-matching each response inline
+        // (in_flight is single-threaded), then sigverify the whole batch in
+        // parallel. The ed25519 verify was the serial cost on this thread;
+        // batching it onto the rayon pool keeps response processing from
+        // bottlenecking the higher request rates the per-tick peer caching
+        // unlocked.
+        let mut pending: Vec<Packet> = Vec::new();
+        loop {
+            match socket.recv_from(&mut buf) {
+                Ok((size, from_addr)) => {
+                    if let Some(packet) = prepare_response(
+                        &socket,
+                        &identity,
+                        &mut in_flight,
+                        &mut cooldowns,
+                        &mut verified,
+                        &mut stats,
+                        &buf[..size],
+                        from_addr,
+                    ) {
+                        pending.push(packet);
+                    }
+                    if pending.len() >= MAX_VERIFY_BATCH {
+                        break;
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(e) => {
+                    tracing::debug!(%e, "repair recv failed");
+                    break;
+                }
+            }
         }
+
+        verify_and_insert_batch(
+            pending,
+            &pool,
+            &window,
+            &slot_pubkeys,
+            &cache,
+            &complete_tx,
+            &mut stats,
+        );
 
         let now = Instant::now();
         if now.duration_since(last_tick) >= REPAIR_TICK {
@@ -296,22 +340,22 @@ fn run(
     }
 }
 
+/// Cheap, single-threaded handling of one received datagram: answer a ping
+/// challenge (and re-queue that peer's in-flight requests), or nonce-match a
+/// shred response against `in_flight`. Returns the packet to sigverify when it's
+/// a matched shred response; `None` otherwise. The expensive ed25519 verify is
+/// deferred to [`verify_and_insert_batch`] so it can run off this thread.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn handle_response(
+fn prepare_response(
     socket: &UdpSocket,
     identity: &Keypair,
-    window: &ShredWindow,
-    slot_pubkeys: &SharedSlotPubkeys,
-    complete_tx: &Sender<SlotComplete>,
-    cache: &RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
     in_flight: &mut HashMap<Nonce, InflightRequest>,
     cooldowns: &mut HashMap<RequestKey, Instant>,
     verified: &mut HashMap<SocketAddr, Instant>,
     stats: &mut RepairStats,
     bytes: &[u8],
     from_addr: SocketAddr,
-) {
+) -> Option<Packet> {
     if bytes.len() == REPAIR_RESPONSE_SERIALIZED_PING_BYTES {
         if let Ok(RepairResponse::Ping(ping)) = bincode::options()
             .with_limit(bytes.len() as u64)
@@ -344,14 +388,14 @@ fn handle_response(
                         cooldowns.remove(&request.key);
                     }
                 }
-                return;
+                return None;
             }
         }
     }
 
     let mut packet = Packet::default();
     if bytes.len() > packet.buffer_mut().len() {
-        return;
+        return None;
     }
     packet.buffer_mut()[..bytes.len()].copy_from_slice(bytes);
     packet.meta_mut().size = bytes.len();
@@ -359,47 +403,71 @@ fn handle_response(
     packet.meta_mut().flags |= PacketFlags::REPAIR;
 
     let Some((shred, Some(nonce))) = layout::get_shred_and_repair_nonce((&packet).into()) else {
-        return;
+        return None;
     };
-    let Some(shred_slot) = layout::get_slot(shred) else {
-        return;
-    };
-    let Some(shred_index) = layout::get_index(shred).map(u64::from) else {
-        return;
-    };
+    let shred_slot = layout::get_slot(shred)?;
+    let shred_index = layout::get_index(shred).map(u64::from)?;
 
     let Some(inflight) = in_flight.remove(&nonce) else {
         stats.nonce_misses += 1;
-        return;
+        return None;
     };
     if !inflight.matches(shred_slot, shred_index) {
         stats.nonce_mismatches += 1;
+        return None;
+    }
+    Some(packet)
+}
+
+/// Sigverify a drained batch of nonce-matched responses in parallel, then insert
+/// the verified shreds into the window. Inserts stay sequential — the window
+/// mutex makes them cheap relative to the (now parallelized) crypto.
+fn verify_and_insert_batch(
+    pending: Vec<Packet>,
+    pool: &ThreadPool,
+    window: &ShredWindow,
+    slot_pubkeys: &SharedSlotPubkeys,
+    cache: &RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
+    complete_tx: &Sender<SlotComplete>,
+    stats: &mut RepairStats,
+) {
+    if pending.is_empty() {
         return;
     }
-
     let leaders = slot_pubkeys.snapshot_clone();
-    if !verify_shred_cpu((&packet).into(), &leaders, cache) {
-        stats.sigverify_failed += 1;
-        return;
-    }
+    let verdicts: Vec<bool> = pool.install(|| {
+        pending
+            .par_iter()
+            .map(|packet| verify_shred_cpu(packet.into(), &leaders, cache))
+            .collect()
+    });
 
-    stats.responses += 1;
-    let shred = shred.to_vec();
-    match window.insert_payload(&shred) {
-        Ok(InsertResult::Inserted) => stats.inserted += 1,
-        Ok(InsertResult::Completed(complete)) => {
-            stats.inserted += 1;
-            stats.completed += 1;
-            let _ = complete_tx.try_send(complete);
+    for (packet, ok) in pending.iter().zip(verdicts) {
+        if !ok {
+            stats.sigverify_failed += 1;
+            continue;
         }
-        Ok(InsertResult::Duplicate | InsertResult::Ignored) => {}
-        Err(WindowError::Io(e)) => {
-            stats.window_errors += 1;
-            tracing::warn!(%e, "repair shred disk insert failed");
-        }
-        Err(e) => {
-            stats.window_errors += 1;
-            tracing::debug!(%e, "repair shred insert failed");
+        let Some(shred) = layout::get_shred(packet) else {
+            continue;
+        };
+        stats.responses += 1;
+        let shred = shred.to_vec();
+        match window.insert_payload(&shred) {
+            Ok(InsertResult::Inserted) => stats.inserted += 1,
+            Ok(InsertResult::Completed(complete)) => {
+                stats.inserted += 1;
+                stats.completed += 1;
+                let _ = complete_tx.try_send(complete);
+            }
+            Ok(InsertResult::Duplicate | InsertResult::Ignored) => {}
+            Err(WindowError::Io(e)) => {
+                stats.window_errors += 1;
+                tracing::warn!(%e, "repair shred disk insert failed");
+            }
+            Err(e) => {
+                stats.window_errors += 1;
+                tracing::debug!(%e, "repair shred insert failed");
+            }
         }
     }
 }
