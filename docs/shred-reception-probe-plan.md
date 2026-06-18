@@ -1,10 +1,13 @@
 # Plan: `shred-probe` — a TVU shred-reception diagnostic binary
 
 **Branch:** `spike-shred-recv`
-**Status:** IMPLEMENTED 2026-06-19 (build order steps 1–10). `bin/shred-probe`
-builds, is clippy-clean, RPC-parse unit tests pass. Step 11 (run on the remote
-`snapshot` host + capture a metrics session into `runs/`) is the remaining work.
-See "Implementation notes / deviations" below.
+**Status:** IMPLEMENTED + RUN 2026-06-19. `bin/shred-probe` builds, clippy-clean,
+unit tests pass, and ran live on the remote `snapshot` host. **Results:
+`runs/2026-06-19-shred-probe-findings.md`.** Headline: turbine reception works
+(lag 0); RPC `getSlotLeaders` is a 100%-valid sigverify root; turbine-alone
+completion is 0% without FEC and ~74% **with FEC recovery** (added to the
+observer during the run — `recover()` per erasure batch). #1 ingest-redesign
+item: add FEC recovery to `lib/shred`. See "Implementation notes" below.
 **Related:** `docs/sharded-shred-landing-store-discussion.md` (§4 early leader-schedule
 bootstrap, §5 tentative verification), `runs/2026-06-18-overnight-status.md` (replay/
 repair state), and the prefilter-window discussion that motivated this spike.
