@@ -28,6 +28,14 @@ ERROR bm_replay::feed: replay feed failed error=Transaction loads an address tab
    → **This is the #1 thing to fix for correct replay.** (We never bank-hash-verify, so this is the
    first concrete proof of divergence.)
 
+   **Severity quantified (1-hour resilient run, 06:14-07:31):** replay stays faithful for only
+   **~500 slots** (`427193404`→~`427193900`), then the divergence **compounds** — each diverged
+   account makes more downstream txs unresolvable — until by ~slot `427194xxx` **100% of slots skip**
+   (`slots_replayed=0 slots_skipped=5-6`/window). The data plane stayed healthy the whole hour:
+   `current_slot` kept advancing ~0.9 slots/s via repair, no crash, no leak, all threads alive. So:
+   **ingest/repair/decode/frontier-advance are robust; faithful *replay* survives ~500 slots.** Fixing
+   the per-slot sysvars is what unlocks sustained correct replay.
+
 2. **Brittleness (smaller).** A single transaction-level error sets the global `exit` flag
    (`feed.rs:116-122`), tearing down the *entire* pipeline (shred ingest + repair too). One bad tx
    should not kill everything. → Addressed on branch `replay-feed-resilient` (skip + continue).
@@ -37,10 +45,13 @@ rayon pool) after the feed exits, which looked like a hang.
 
 ---
 
-## CURRENT STATE  _(updated 06:19 CEST)_
+## CURRENT STATE  _(updated 07:33 CEST)_
 
-- **Phase:** ✅ **Running continuously**, resilient feed. Replays real mainnet blocks via SVM,
-  ~0.52 slots/s, survives the ALT-divergence by skipping ~3-4% of slots. Branch `replay-feed-resilient`.
+- **Phase:** Running on `replay-feed-resilient`. Data plane healthy after 1hr+ (`current_slot`
+  advancing ~0.9 slots/s via repair, no crash). **Faithful replay finished ~500 slots in; now skipping
+  100% of slots** due to compounded divergence (the sysvar fidelity bug above). The run is left alive
+  (proves pipeline robustness) but is no longer doing *useful* replay until the fidelity fix lands.
+  No background watchdog (the "replay stopped" condition is now permanent/expected, not a crash).
 - **Store (built, reusable):** `bank_slot=427193404`, 1.123B accounts, epoch 988. Snapshot full `427122267` / incr `427193404`.
 - **Branches (stacked, newest last):** `repair-frontier-probe` → `leader-schedule-from-epoch-stakes`
   → `repair-throughput-tuning` → `repair-peer-pool` → `replay-feed-resilient` (**deployed**).
