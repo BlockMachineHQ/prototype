@@ -1,132 +1,235 @@
-//! Per-slot sysvar synthesis.
+//! Per-slot sysvar synthesis, byte-exact to agave `v4.0.0-beta.7`.
 //!
-//! A faithful bank refreshes Clock, SlotHashes, RecentBlockhashes, etc. at
-//! every slot boundary (agave `Bank::prepare_for_block_execution` →
-//! `update_clock` / `update_slot_hashes` / …). Our replay driver historically
-//! filled the SVM sysvar cache ONCE at startup, so every slot executed against
-//! a frozen `Clock.slot` and stale `SlotHashes` — the root cause of replay
-//! divergence from mainnet.
+//! A bank rewrites a small set of sysvar accounts as it crosses each slot
+//! boundary, and those rewritten accounts are part of the slot's
+//! lattice-hash delta — so to reproduce mainnet's bank hash we must reproduce
+//! the sysvar account BYTES exactly, not just the values execution happens to
+//! read. Mirrors `Bank::{update_slot_hashes, update_clock, update_slot_history}`
+//! and the `create_account_with_fields` / `adjust_sysvar_balance_for_rent`
+//! account-construction path.
 //!
-//! We do not compute bank hashes, so we reproduce only the subset that (a)
-//! transaction execution actually reads and (b) is derivable without a bank
-//! hash:
+//! Per intra-epoch slot (no epoch boundary, no hard fork) exactly three sysvar
+//! accounts change:
 //!
-//! - **Clock** — `slot` / `epoch` / `leader_schedule_epoch` are exact
-//!   (deterministic from the slot + `EpochSchedule`). `unix_timestamp` is a
-//!   deterministic slot-count estimate, NOT the stake-weighted vote-timestamp
-//!   estimate a real bank derives (that needs vote-tx processing); it advances
-//!   monotonically so time-gated programs see a moving clock. The exact
-//!   timestamp is the remaining timestamp-fidelity gap.
-//! - **SlotHashes** — correct slot numbers, seeded from the snapshot account
-//!   and extended with each replayed parent. The stored hash VALUES are
-//!   placeholders (the parent slot's blockhash) because we lack real bank
-//!   hashes — this is safe: execution reads only the slot positions (ALT
-//!   deactivation-cooldown via `SlotHashes::position`, durable nonces), never
-//!   the hash bytes.
+//! - **SlotHashes** (at bank construction) — `add(parent_slot, parent_bank_hash)`.
+//!   The hash is now the parent's REAL bank hash (the driver's parent-hash
+//!   chain), not a placeholder, which is required for the bytes to match.
+//!   Always serialized to 20 488 bytes (512 entries), zero-padded.
+//! - **Clock** (at bank construction) — `slot`/`epoch`/`leader_schedule_epoch`
+//!   exact from the slot + `EpochSchedule`; `unix_timestamp` the stake-weighted
+//!   vote-timestamp estimate (`timestamp::calculate_stake_weighted_timestamp`),
+//!   clamped to never decrease; `epoch_start_timestamp` carried forward
+//!   intra-epoch. 40 bytes.
+//! - **SlotHistory** (at freeze) — `add(slot)` for the current slot. 131 097 bytes.
 //!
-//! Deliberately omitted here: RecentBlockhashes (deprecated; our check-results
-//! pass no nonce so age validation is bypassed, and ~no program reads it) and
-//! real bank hashes (a separate redesign that would also unlock bank-hash
-//! verification of replayed state).
+//! Deliberately NOT rewritten intra-epoch (agave no-ops them): StakeHistory and
+//! LastRestartSlot (epoch-boundary / hard-fork only) and RecentBlockhashes
+//! (deprecated; our nonce-less check-results bypass age validation). The
+//! snapshot's accounts for those carry forward unchanged.
 
-use solana_account::AccountSharedData;
-use solana_clock::{Clock, DEFAULT_MS_PER_SLOT, Slot};
+use std::collections::HashMap;
+use std::time::Duration;
+
+use solana_account::{AccountSharedData, ReadableAccount};
+use solana_clock::{Clock, Slot, UnixTimestamp};
 use solana_epoch_schedule::EpochSchedule;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
+use solana_rent::Rent;
 use solana_sdk_ids::sysvar;
 use solana_slot_hashes::SlotHashes;
+use solana_slot_history::SlotHistory;
+
+use crate::timestamp::{
+    MAX_ALLOWABLE_DRIFT_PERCENTAGE_FAST, MAX_ALLOWABLE_DRIFT_PERCENTAGE_SLOW_V2, MaxAllowableDrift,
+    calculate_stake_weighted_timestamp,
+};
+
+/// `solana_sysvar`'s golden `SysvarSerialize::size_of` overrides — the data
+/// length agave always allocates for each, zero-padding past the live bytes.
+const SLOT_HASHES_LEN: usize = 20_488;
+const SLOT_HISTORY_LEN: usize = 131_097;
+/// Clock has no `size_of` override; its serialized length is constant (40).
+const CLOCK_LEN: usize = 40;
+
+/// `warp_timestamp_again` has been active on mainnet for years, so the
+/// stake-weighted timestamp always runs with the u64-fix path.
+const FIX_ESTIMATE_INTO_U64: bool = true;
 
 pub struct SlotSysvars {
     epoch_schedule: EpochSchedule,
+    /// `ns_per_slot` from the snapshot manifest's bank timing; the timestamp
+    /// estimate's PoH offset uses it as the slot duration.
+    ns_per_slot: u128,
     clock: Clock,
-    /// Snapshot Clock account, kept as a template so each rewrite inherits the
+    /// Snapshot sysvar accounts kept as templates so each rewrite inherits the
     /// real owner / rent-exempt lamports (agave's
-    /// `inherit_specially_retained_account_fields`).
+    /// `inherit_specially_retained_account_fields`). These fields are constant
+    /// intra-epoch (sysvar data sizes are fixed), so the snapshot value is the
+    /// correct inherited value for every slot.
     clock_account: AccountSharedData,
     slot_hashes: SlotHashes,
     slot_hashes_account: AccountSharedData,
-    /// The snapshot slot + its timestamp, the fixed point the per-slot
-    /// `unix_timestamp` estimate counts forward from.
-    seed_slot: Slot,
-    seed_unix_timestamp: i64,
+    slot_history: SlotHistory,
+    slot_history_account: AccountSharedData,
 }
 
 impl SlotSysvars {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         clock: Clock,
         clock_account: AccountSharedData,
         slot_hashes: SlotHashes,
         slot_hashes_account: AccountSharedData,
+        slot_history: SlotHistory,
+        slot_history_account: AccountSharedData,
         epoch_schedule: EpochSchedule,
+        ns_per_slot: u128,
     ) -> Self {
-        let seed_slot = clock.slot;
-        let seed_unix_timestamp = clock.unix_timestamp;
         Self {
             epoch_schedule,
+            ns_per_slot,
             clock,
             clock_account,
             slot_hashes,
             slot_hashes_account,
-            seed_slot,
-            seed_unix_timestamp,
+            slot_history,
+            slot_history_account,
         }
     }
 
-    /// Advance the running sysvars to `slot` (whose parent is `parent_slot`) and
-    /// return the sysvar accounts to stage, so the SVM sysvar cache can be
-    /// refilled from them. `parent_hash` is the parent slot's blockhash, used
-    /// only as the SlotHashes placeholder; `None` for the first replayed slot,
-    /// whose parent is already the newest entry in the seeded ring.
+    /// Bank-construction sysvar rewrites for `slot` (parent `parent_slot`,
+    /// whose real bank hash is `parent_bank_hash`): SlotHashes += parent, and
+    /// the recomputed Clock. Returns the accounts to stage (the driver mixes
+    /// them into the lattice and refills the SVM sysvar cache from them).
+    ///
+    /// `recent_timestamps` is each staked vote account's live `(last_voted_slot,
+    /// timestamp)`; `epoch_stakes` is the frozen per-epoch stake weighting.
     pub fn advance(
         &mut self,
         slot: Slot,
         parent_slot: Slot,
-        parent_hash: Option<Hash>,
+        parent_bank_hash: Hash,
+        recent_timestamps: &HashMap<Pubkey, (Slot, UnixTimestamp)>,
+        epoch_stakes: &HashMap<Pubkey, (u64, ())>,
+        rent: &Rent,
     ) -> Vec<(Pubkey, AccountSharedData)> {
         // `SlotHashes::add` dedups by slot and keeps the newest 512 sorted, so a
         // re-add of an already-present parent is a no-op overwrite.
-        if let Some(hash) = parent_hash {
-            self.slot_hashes.add(parent_slot, hash);
-        }
+        self.slot_hashes.add(parent_slot, parent_bank_hash);
 
-        let epoch = self.epoch_schedule.get_epoch(slot);
-        let elapsed = slot.saturating_sub(self.seed_slot);
-        let estimate = self
-            .seed_unix_timestamp
-            .saturating_add((elapsed.saturating_mul(DEFAULT_MS_PER_SLOT) / 1000) as i64);
-        // Non-decreasing, like a real bank's timestamp.
-        let unix_timestamp = estimate.max(self.clock.unix_timestamp);
-        if epoch != self.clock.epoch {
-            self.clock.epoch_start_timestamp = unix_timestamp;
-        }
-        self.clock.slot = slot;
-        self.clock.epoch = epoch;
-        self.clock.leader_schedule_epoch = self.epoch_schedule.get_leader_schedule_epoch(slot);
-        self.clock.unix_timestamp = unix_timestamp;
+        self.update_clock(slot, parent_slot, recent_timestamps, epoch_stakes);
 
-        let mut clock_account = self.clock_account.clone();
-        clock_account
-            .set_data_from_slice(&bincode::serialize(&self.clock).expect("serialize clock sysvar"));
-        let mut slot_hashes_account = self.slot_hashes_account.clone();
-        slot_hashes_account.set_data_from_slice(
-            &bincode::serialize(&self.slot_hashes).expect("serialize slot_hashes sysvar"),
-        );
+        let clock_account =
+            sysvar_account(&self.clock_account, &self.clock, CLOCK_LEN, rent);
+        let slot_hashes_account =
+            sysvar_account(&self.slot_hashes_account, &self.slot_hashes, SLOT_HASHES_LEN, rent);
 
         vec![
             (sysvar::clock::id(), clock_account),
             (sysvar::slot_hashes::id(), slot_hashes_account),
         ]
     }
+
+    /// Freeze-time sysvar rewrite: SlotHistory marks `slot` present.
+    pub fn finalize(&mut self, slot: Slot, rent: &Rent) -> (Pubkey, AccountSharedData) {
+        self.slot_history.add(slot);
+        let account =
+            sysvar_account(&self.slot_history_account, &self.slot_history, SLOT_HISTORY_LEN, rent);
+        (sysvar::slot_history::id(), account)
+    }
+
+    /// Mirror of `Bank::update_clock` + `get_timestamp_estimate` (intra-epoch).
+    fn update_clock(
+        &mut self,
+        slot: Slot,
+        parent_slot: Slot,
+        recent_timestamps: &HashMap<Pubkey, (Slot, UnixTimestamp)>,
+        epoch_stakes: &HashMap<Pubkey, (u64, ())>,
+    ) {
+        let epoch = self.epoch_schedule.get_epoch(slot);
+        let parent_epoch = self.epoch_schedule.get_epoch(parent_slot);
+
+        let ancestor_timestamp = self.clock.unix_timestamp;
+        // agave passes `Some((first_slot_in_epoch(parent_epoch), parent_clock
+        // .epoch_start_timestamp))` as the drift anchor.
+        let epoch_start_anchor = Some((
+            self.epoch_schedule.get_first_slot_in_epoch(parent_epoch),
+            self.clock.epoch_start_timestamp,
+        ));
+        let max_allowable_drift = MaxAllowableDrift {
+            fast: MAX_ALLOWABLE_DRIFT_PERCENTAGE_FAST,
+            slow: MAX_ALLOWABLE_DRIFT_PERCENTAGE_SLOW_V2,
+        };
+        let slot_duration = Duration::from_nanos(self.ns_per_slot as u64);
+
+        // `unix_timestamp` starts at the parent's value and only moves to the
+        // estimate when one exists; it never decreases (monotonic clamp).
+        let mut unix_timestamp = ancestor_timestamp;
+        if let Some(estimate) = calculate_stake_weighted_timestamp(
+            recent_timestamps,
+            epoch_stakes,
+            slot,
+            slot_duration,
+            epoch_start_anchor,
+            max_allowable_drift,
+            FIX_ESTIMATE_INTO_U64,
+        ) {
+            unix_timestamp = estimate.max(ancestor_timestamp);
+        }
+
+        // Intra-epoch the epoch start carries forward; only an epoch boundary
+        // refreshes it to the new timestamp.
+        let epoch_start_timestamp = if parent_epoch != epoch {
+            unix_timestamp
+        } else {
+            self.clock.epoch_start_timestamp
+        };
+
+        self.clock = Clock {
+            slot,
+            epoch_start_timestamp,
+            epoch,
+            leader_schedule_epoch: self.epoch_schedule.get_leader_schedule_epoch(slot),
+            unix_timestamp,
+        };
+    }
+}
+
+/// Reproduce `create_account_with_fields` + `adjust_sysvar_balance_for_rent`:
+/// the account is owned by the sysvar program, non-executable, its data is the
+/// bincode serialization front-loaded into a zero-filled buffer of the golden
+/// `size_of` length, and its lamports are `max(rent_min(data_len),
+/// inherited_lamports)`. `rent_epoch` is inherited but is irrelevant — the
+/// lattice does not hash it.
+fn sysvar_account<T: serde::Serialize>(
+    template: &AccountSharedData,
+    value: &T,
+    size_of: usize,
+    rent: &Rent,
+) -> AccountSharedData {
+    let serialized = bincode::serialize(value).expect("serialize sysvar");
+    let data_len = size_of.max(serialized.len());
+    let mut data = vec![0u8; data_len];
+    data[..serialized.len()].copy_from_slice(&serialized);
+
+    // A pre-existing account would never be missing here (the snapshot carries
+    // every sysvar), so the template's lamports/rent_epoch are the inherited
+    // fields; `1` is agave's RENT_UNADJUSTED_INITIAL_BALANCE fallback.
+    let inherited_lamports = template.lamports().max(1);
+    let lamports = rent.minimum_balance(data_len).max(inherited_lamports);
+
+    let mut account = AccountSharedData::new(lamports, 0, &sysvar::id());
+    account.set_data_from_slice(&data);
+    account
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solana_account::ReadableAccount;
 
     fn seed() -> (SlotSysvars, EpochSchedule, Slot) {
-        let owner = solana_sdk_ids::sysvar::id();
+        let owner = sysvar::id();
         let epoch_schedule = EpochSchedule::custom(432_000, 432_000, false);
         let seed_slot = 432_000 * 988 + 10;
         let clock = Clock {
@@ -137,21 +240,42 @@ mod tests {
             unix_timestamp: 1_700_000_000,
         };
         let slot_hashes = SlotHashes::new(&[(seed_slot, Hash::new_unique())]);
+        // Rent-exempt template lamports for each fixed size.
+        let rent = Rent::default();
+        let clock_account =
+            AccountSharedData::new(rent.minimum_balance(CLOCK_LEN), 0, &owner);
+        let slot_hashes_account =
+            AccountSharedData::new(rent.minimum_balance(SLOT_HASHES_LEN), 0, &owner);
+        let slot_history_account =
+            AccountSharedData::new(rent.minimum_balance(SLOT_HISTORY_LEN), 0, &owner);
         let sysvars = SlotSysvars::new(
             clock,
-            AccountSharedData::new(1_000_000, 0, &owner),
+            clock_account,
             slot_hashes,
-            AccountSharedData::new(1_000_000, 0, &owner),
+            slot_hashes_account,
+            SlotHistory::default(),
+            slot_history_account,
             epoch_schedule.clone(),
+            400_000_000, // 400ms in ns
         );
         (sysvars, epoch_schedule, seed_slot)
     }
 
+    fn no_timestamps() -> (
+        HashMap<Pubkey, (Slot, UnixTimestamp)>,
+        HashMap<Pubkey, (u64, ())>,
+    ) {
+        (HashMap::new(), HashMap::new())
+    }
+
     #[test]
-    fn advance_writes_exact_clock_that_round_trips() {
+    fn advance_writes_exact_clock_fields_and_padded_slot_hashes() {
         let (mut sysvars, epoch_schedule, seed_slot) = seed();
+        let rent = Rent::default();
+        let (recent, stakes) = no_timestamps();
         let slot = seed_slot + 100;
-        let writes = sysvars.advance(slot, slot - 1, Some(Hash::new_unique()));
+        let parent_hash = Hash::new_unique();
+        let writes = sysvars.advance(slot, slot - 1, parent_hash, &recent, &stakes, &rent);
 
         assert_eq!(writes[0].0, sysvar::clock::id());
         let clock: Clock = bincode::deserialize(writes[0].1.data()).unwrap();
@@ -161,31 +285,67 @@ mod tests {
             clock.leader_schedule_epoch,
             epoch_schedule.get_leader_schedule_epoch(slot)
         );
-        // 100 slots * 400ms = 40s past the seed timestamp.
-        assert_eq!(clock.unix_timestamp, 1_700_000_000 + 40);
-    }
+        // No vote timestamps → estimate is None → clock holds at the ancestor.
+        assert_eq!(clock.unix_timestamp, 1_700_000_000);
 
-    #[test]
-    fn advance_appends_parent_to_slot_hashes_keeping_seed() {
-        let (mut sysvars, _, seed_slot) = seed();
-        let parent_slot = seed_slot + 1;
-        let parent_hash = Hash::new_unique();
-        let writes = sysvars.advance(seed_slot + 2, parent_slot, Some(parent_hash));
-
+        // SlotHashes data is always the golden length, zero-padded.
         assert_eq!(writes[1].0, sysvar::slot_hashes::id());
+        assert_eq!(writes[1].1.data().len(), SLOT_HASHES_LEN);
         let slot_hashes: SlotHashes = bincode::deserialize(writes[1].1.data()).unwrap();
-        // Newest entry is the appended parent; the seeded slot is still present.
-        assert_eq!(slot_hashes.slot_hashes()[0], (parent_slot, parent_hash));
-        assert!(slot_hashes.position(&seed_slot).is_some());
+        assert_eq!(slot_hashes.slot_hashes()[0], (slot - 1, parent_hash));
+        // Owner is the sysvar program, rent-exempt.
+        assert_eq!(writes[1].1.owner(), &sysvar::id());
+        assert_eq!(writes[1].1.lamports(), rent.minimum_balance(SLOT_HASHES_LEN));
     }
 
     #[test]
-    fn first_slot_without_parent_hash_leaves_ring_seeded() {
+    fn timestamp_is_stake_weighted_and_monotonic() {
+        let (mut sysvars, epoch_schedule, seed_slot) = seed();
+        let rent = Rent::default();
+        let slot = seed_slot + 10;
+        // The PoH offset is measured from the epoch start, not the seed: votes
+        // matching it land inside the drift band so the estimate is taken
+        // verbatim (no clamp).
+        let epoch_start = epoch_schedule.get_first_slot_in_epoch(epoch_schedule.get_epoch(slot));
+        let poh_secs = (slot - epoch_start) * 400 / 1000; // 400ms/slot
+        let poh_matching_ts = 1_700_000_000 + poh_secs as i64;
+
+        let v0 = Pubkey::new_unique();
+        let v1 = Pubkey::new_unique();
+        let mut recent = HashMap::new();
+        recent.insert(v0, (slot, poh_matching_ts));
+        recent.insert(v1, (slot, poh_matching_ts));
+        let mut stakes = HashMap::new();
+        stakes.insert(v0, (100u64, ()));
+        stakes.insert(v1, (100u64, ()));
+
+        let writes = sysvars.advance(slot, slot - 1, Hash::new_unique(), &recent, &stakes, &rent);
+        let clock: Clock = bincode::deserialize(writes[0].1.data()).unwrap();
+        let ts1 = clock.unix_timestamp;
+        // Stake-weighted median of two agreeing votes at the PoH estimate.
+        assert_eq!(ts1, poh_matching_ts);
+
+        // A subsequent slot whose (even drift-clamped) estimate is below the
+        // ancestor must not move the clock backwards.
+        let mut recent2 = HashMap::new();
+        recent2.insert(v0, (slot, 1_600_000_000));
+        recent2.insert(v1, (slot, 1_600_000_000));
+        let writes2 =
+            sysvars.advance(slot + 1, slot, Hash::new_unique(), &recent2, &stakes, &rent);
+        let clock2: Clock = bincode::deserialize(writes2[0].1.data()).unwrap();
+        assert!(clock2.unix_timestamp >= ts1, "clock moved backwards");
+        assert_eq!(clock2.unix_timestamp, ts1);
+    }
+
+    #[test]
+    fn finalize_adds_slot_to_padded_history() {
         let (mut sysvars, _, seed_slot) = seed();
-        // First replayed slot: parent (== seed slot) already newest in the ring.
-        let writes = sysvars.advance(seed_slot + 1, seed_slot, None);
-        let slot_hashes: SlotHashes = bincode::deserialize(writes[1].1.data()).unwrap();
-        assert_eq!(slot_hashes.slot_hashes().len(), 1);
-        assert_eq!(slot_hashes.slot_hashes()[0].0, seed_slot);
+        let rent = Rent::default();
+        let slot = seed_slot + 5;
+        let (id, account) = sysvars.finalize(slot, &rent);
+        assert_eq!(id, sysvar::slot_history::id());
+        assert_eq!(account.data().len(), SLOT_HISTORY_LEN);
+        let history: SlotHistory = bincode::deserialize(account.data()).unwrap();
+        assert_eq!(history.check(slot), solana_slot_history::Check::Found);
     }
 }

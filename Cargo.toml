@@ -92,6 +92,8 @@ solana-svm-type-overrides = "=4.0.0-beta.7"
 solana-program-runtime = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
 solana-runtime-transaction = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
 solana-compute-budget = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-compute-budget-instruction = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-fee = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
 solana-builtins = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
 solana-system-program = "=4.0.0-beta.7"
 solana-vote-program = "=4.0.0-beta.7"

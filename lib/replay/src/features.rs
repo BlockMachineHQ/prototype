@@ -27,10 +27,8 @@ pub fn active_feature_set(store: &OverlayStore, slot: Slot) -> FeatureSet {
         let Some(feature) = feature_from_account(&account.account) else {
             continue;
         };
-        if let Some(activation_slot) = feature.activated_at {
-            if slot >= activation_slot {
-                feature_set.activate(feature_id, activation_slot);
-            }
+        if let Some(activation_slot) = feature.activated_at.filter(|&at| slot >= at) {
+            feature_set.activate(feature_id, activation_slot);
         }
     }
     feature_set

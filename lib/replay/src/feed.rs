@@ -9,6 +9,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_clock::Slot;
 use solana_entry::entry::{self, Entry, EntryType};
+use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use solana_runtime_transaction::runtime_transaction::RuntimeTransaction;
 use solana_transaction::sanitized::{MessageHash, SanitizedTransaction};
@@ -16,6 +17,7 @@ use thiserror::Error;
 
 use crate::alt::StoreAddressLoader;
 use crate::driver::ReplayDriver;
+use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
@@ -33,6 +35,19 @@ enum ReplayFeedError {
     Overlay(#[from] OverlayError),
     #[error(transparent)]
     Window(#[from] bm_shred::WindowError),
+}
+
+/// What a single slot's replay produced, fed into the vote oracle by the caller
+/// (kept out of the `catch_unwind` so a partial/panicked slot never corrupts
+/// the oracle).
+struct SlotOutcome {
+    entry_count: u64,
+    tx_count: u64,
+    /// bm's computed bank hash for this slot (None if bank-hash tracking is off
+    /// or the slot had no blockhash to finalize against).
+    computed_hash: Option<Hash>,
+    /// `(voted_slot, attested_bank_hash)` harvested from this slot's vote txs.
+    votes: Vec<(Slot, Hash)>,
 }
 
 struct FeedStats {
@@ -89,6 +104,17 @@ fn run(
     let mut slots: BTreeMap<Slot, Slot> = BTreeMap::new();
     let mut stats = FeedStats::default();
 
+    // Vote oracle: cluster-attested bank hashes vs bm's computed ones. The floor
+    // is the snapshot slot — votes for earlier slots are irrelevant. Seed it with
+    // the snapshot slot's manifest hash so the first cluster votes (which lag,
+    // referencing recent slots) cross-check the manifest hash too.
+    let mut oracle = Oracle::new(driver.current_slot());
+    let mut first_match_logged = false;
+    let mut first_mismatch_logged = false;
+    if let Some((slot, hash)) = driver.snapshot_bank_hash() {
+        oracle.observe_computed(slot, hash);
+    }
+
     while !exit.load(Ordering::Relaxed) {
         match rx.recv_timeout(RECV_TIMEOUT) {
             Ok(complete) => {
@@ -115,9 +141,17 @@ fn run(
                 }
 
                 trim_slots(&mut slots, driver.current_slot(), &mut stats);
-                if let Err(error) =
-                    replay_ready_slots(&mut slots, &window, &driver, &filter, &pool, &mut stats)
-                {
+                if let Err(error) = replay_ready_slots(
+                    &mut slots,
+                    &window,
+                    &driver,
+                    &filter,
+                    &pool,
+                    &mut stats,
+                    &mut oracle,
+                    &mut first_match_logged,
+                    &mut first_mismatch_logged,
+                ) {
                     tracing::error!(%error, "replay feed failed");
                     exit.store(true, Ordering::Relaxed);
                     break;
@@ -127,10 +161,11 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
-        maybe_log(&mut stats, &slots, driver.current_slot());
+        maybe_log(&mut stats, &slots, driver.current_slot(), &oracle);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_ready_slots(
     slots: &mut BTreeMap<Slot, Slot>,
     window: &ShredWindow,
@@ -138,6 +173,9 @@ fn replay_ready_slots(
     filter: &ShredFilterState,
     pool: &ThreadPool,
     stats: &mut FeedStats,
+    oracle: &mut Oracle,
+    first_match_logged: &mut bool,
+    first_mismatch_logged: &mut bool,
 ) -> Result<(), ReplayFeedError> {
     loop {
         let parent = driver.current_slot();
@@ -163,19 +201,34 @@ fn replay_ready_slots(
         // we can see how far we get and what else breaks. Structural errors
         // (window/overlay/flush) below still propagate as fatal.
         //
-        // A *panic* inside the SVM gets the same treatment — e.g. the bpf-loader's
-        // builtin-to-core-BPF migration path (lib.rs:304) tripping over our
-        // all-features-enabled / stale-sysvar environment unwinds rather than
-        // returning Err, and would otherwise kill this thread and freeze replay
-        // (root stops advancing → repair starves). catch_unwind is safe here: the
-        // overlay locks are acquired/released per call (never held across execute),
-        // and commit_results never runs on a panicking tx, so the driver stays
-        // usable for the next slot.
+        // A *panic* inside the SVM gets the same treatment — it unwinds rather
+        // than returning Err, and would otherwise kill this thread and freeze
+        // replay (root stops advancing → repair starves). catch_unwind is safe
+        // here: the overlay locks are acquired/released per call (never held
+        // across execute), the driver's bank-hash lock recovers from poison, and
+        // commit_results never runs on a panicking tx, so the driver stays usable.
         let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            replay_slot(slot, parent, entries, driver, pool, stats)
+            replay_slot(slot, parent, entries, driver, pool)
         }));
         match replayed {
-            Ok(Ok(())) => {}
+            Ok(Ok(outcome)) => {
+                stats.slots_replayed += 1;
+                stats.entries_replayed += outcome.entry_count;
+                stats.transactions_replayed += outcome.tx_count;
+                tracing::info!(
+                    slot,
+                    entries = outcome.entry_count,
+                    transactions = outcome.tx_count,
+                    "slot replayed"
+                );
+                reconcile_oracle(
+                    slot,
+                    &outcome,
+                    oracle,
+                    first_match_logged,
+                    first_mismatch_logged,
+                );
+            }
             Ok(Err(error)) => {
                 tracing::warn!(slot, %error, "slot replay failed; skipping (replay state diverges)");
                 stats.slots_skipped += 1;
@@ -190,6 +243,54 @@ fn replay_ready_slots(
         filter.set_root(slot);
         filter.set_max_slot(slot.saturating_add(1024));
         window.prune_below(slot)?;
+        oracle.prune_below(slot);
+    }
+}
+
+/// Feed a finished slot's computed hash + harvested votes into the oracle and
+/// log the milestone transitions (first match, first divergence).
+fn reconcile_oracle(
+    slot: Slot,
+    outcome: &SlotOutcome,
+    oracle: &mut Oracle,
+    first_match_logged: &mut bool,
+    first_mismatch_logged: &mut bool,
+) {
+    if let Some(r) = outcome
+        .computed_hash
+        .and_then(|hash| oracle.observe_computed(slot, hash))
+    {
+        log_reconcile(r, first_match_logged, first_mismatch_logged);
+    }
+    for (voted_slot, hash) in &outcome.votes {
+        if let Some(r) = oracle.observe_cluster_vote(*voted_slot, *hash) {
+            log_reconcile(r, first_match_logged, first_mismatch_logged);
+        }
+    }
+}
+
+fn log_reconcile(r: Reconcile, first_match_logged: &mut bool, first_mismatch_logged: &mut bool) {
+    match r {
+        Reconcile::Match(slot) => {
+            if !*first_match_logged {
+                *first_match_logged = true;
+                tracing::info!(slot, "bank-hash MATCH (first) — replayed state agrees with cluster vote");
+            } else {
+                tracing::debug!(slot, "bank-hash match");
+            }
+        }
+        Reconcile::Mismatch {
+            slot,
+            computed,
+            cluster,
+        } => {
+            if !*first_mismatch_logged {
+                *first_mismatch_logged = true;
+                tracing::info!(slot, %computed, %cluster, "bank-hash MISMATCH (first) — divergence from cluster");
+            } else {
+                tracing::debug!(slot, %computed, %cluster, "bank-hash mismatch");
+            }
+        }
     }
 }
 
@@ -199,8 +300,7 @@ fn replay_slot(
     entries: Vec<Entry>,
     driver: &ReplayDriver,
     pool: &ThreadPool,
-    stats: &mut FeedStats,
-) -> Result<(), ReplayFeedError> {
+) -> Result<SlotOutcome, ReplayFeedError> {
     let entry_count = entries.len() as u64;
     let tx_count = entries
         .iter()
@@ -216,25 +316,35 @@ fn replay_slot(
         driver.record_block(slot, hash);
     }
 
+    let mut votes = Vec::new();
     for entry in entries {
         if entry.transactions.is_empty() {
             continue;
         }
         let blockhash = entry.hash;
         let txs = sanitize_and_verify_entry(entry, driver, pool)?;
+        for tx in &txs {
+            if let Some(pair) = oracle::vote_bank_hash(tx) {
+                votes.push(pair);
+            }
+        }
         driver.execute(slot, &txs, blockhash)?;
     }
 
-    stats.slots_replayed += 1;
-    stats.entries_replayed += entry_count;
-    stats.transactions_replayed += tx_count;
-    tracing::info!(
-        slot,
-        entries = entry_count,
-        transactions = tx_count,
-        "slot replayed"
-    );
-    Ok(())
+    // Freeze the slot: distribute fees, run incinerator, mark SlotHistory, then
+    // compute + chain the bank hash. `block_hash` is the slot's last entry hash
+    // (== agave's `last_blockhash`).
+    let computed_hash = match block_hash {
+        Some(last_blockhash) => driver.finalize_slot(slot, parent_slot, last_blockhash)?,
+        None => None,
+    };
+
+    Ok(SlotOutcome {
+        entry_count,
+        tx_count,
+        computed_hash,
+        votes,
+    })
 }
 
 fn sanitize_and_verify_entry(
@@ -288,7 +398,12 @@ fn trim_slots(slots: &mut BTreeMap<Slot, Slot>, current_slot: Slot, stats: &mut 
     }
 }
 
-fn maybe_log(stats: &mut FeedStats, slots: &BTreeMap<Slot, Slot>, current_slot: Slot) {
+fn maybe_log(
+    stats: &mut FeedStats,
+    slots: &BTreeMap<Slot, Slot>,
+    current_slot: Slot,
+    oracle: &Oracle,
+) {
     if stats.last_log.elapsed() < LOG_CADENCE {
         return;
     }
@@ -296,6 +411,7 @@ fn maybe_log(stats: &mut FeedStats, slots: &BTreeMap<Slot, Slot>, current_slot: 
     let next_replayable = slots
         .iter()
         .find_map(|(&slot, &parent_slot)| (parent_slot == current_slot).then_some(slot));
+    let ostats = oracle.stats();
     tracing::info!(
         current_slot,
         buffered_slots = slots.len(),
@@ -307,6 +423,10 @@ fn maybe_log(stats: &mut FeedStats, slots: &BTreeMap<Slot, Slot>, current_slot: 
         entries_replayed = stats.entries_replayed,
         transactions_replayed = stats.transactions_replayed,
         buffered_slots_dropped = stats.buffered_slots_dropped,
+        bankhash_matched = ostats.matched,
+        bankhash_mismatched = ostats.mismatched,
+        bankhash_cluster_only = ostats.cluster_only,
+        bankhash_pending = oracle.pending(),
         "replay feed window",
     );
 
