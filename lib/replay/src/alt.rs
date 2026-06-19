@@ -30,11 +30,27 @@ impl AddressLoader for StoreAddressLoader {
         let mut readonly = Vec::new();
 
         for lookup in lookups {
-            let entry = self
-                .store
-                .get(&lookup.account_key)
-                .map_err(|_| AddressLoaderError::LookupTableAccountNotFound)?
-                .ok_or(AddressLoaderError::LookupTableAccountNotFound)?;
+            let entry = match self.store.get(&lookup.account_key) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => {
+                    // DIAG (temporary): distinguish "genuinely absent" (in_base=false
+                    // → post-snapshot ALT whose create never landed) from "hidden by a
+                    // hot tombstone" (in_base=true → overlay deleted an ALT that exists
+                    // in the snapshot). The owner/len of the base account confirms it is
+                    // really an ALT vs some unrelated account at that key.
+                    let base = self.store.base().get(&lookup.account_key).ok().flatten();
+                    tracing::warn!(
+                        target: "alt_diag",
+                        alt = %lookup.account_key,
+                        in_base = base.is_some(),
+                        base_owner = base.as_ref().map(|v| v.owner.to_string()).unwrap_or_default(),
+                        base_len = base.as_ref().map(|v| v.data.len()).unwrap_or(0),
+                        "ALT_MISSING"
+                    );
+                    return Err(AddressLoaderError::LookupTableAccountNotFound);
+                }
+                Err(_) => return Err(AddressLoaderError::LookupTableAccountNotFound),
+            };
             let table = AddressLookupTable::deserialize(entry.account.data())
                 .map_err(|_| AddressLoaderError::InvalidAccountData)?;
 
