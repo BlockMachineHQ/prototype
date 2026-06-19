@@ -6,7 +6,7 @@ does NOT do.
 
 **Status:** learning note. All claims are cited to agave source at
 `/Users/aniket/Projects/Solana/agave`. Read alongside
-`docs/shred-turbine-repair-concepts.md` (shred/slot/fork vocabulary).
+`docs/reference/turbine-repair.md` (shred/slot/fork vocabulary).
 
 ---
 

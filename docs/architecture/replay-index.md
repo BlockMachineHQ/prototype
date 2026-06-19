@@ -4,7 +4,7 @@
 
 **Status:** design note. Pseudo-code is illustrative, distilled from Agave 4.x (`agave/ledger/src/blockstore.rs`, `blockstore_meta.rs`, `core/src/replay_stage.rs`). File:line citations are to the local agave checkout.
 
-**Related:** `docs/sharded-shred-landing-store-discussion.md` (§8 index model, §19 Agave comparison). `docs/shred-turbine-repair-concepts.md` (shred/FEC/replay concepts).
+**Related:** `docs/design/landing-store.md` (§8 index model, §19 Agave comparison). `docs/reference/turbine-repair.md` (shred/FEC/replay concepts).
 
 ---
 

@@ -4,7 +4,7 @@
 
 **Status:** design discussion, no code yet. This is intentionally not a closed spec. It records the current direction, contradictions in that direction, and what is likely to hurt later.
 
-**Related:** `docs/shred-spool-pipeline.md` describes a simpler FIFO spool. `docs/shred-storage-comparison.md` argues that replay needs a slot-indexed landing store rather than FIFO segment handoff. `docs/shred-turbine-repair-concepts.md` explains the Turbine, shred, FEC, repair, and replay concepts behind these decisions.
+**Related:** `docs/design/shred-spool.md` describes a simpler FIFO spool. `docs/design/shred-storage.md` argues that replay needs a slot-indexed landing store rather than FIFO segment handoff. `docs/reference/turbine-repair.md` explains the Turbine, shred, FEC, repair, and replay concepts behind these decisions.
 
 ---
 
@@ -692,4 +692,4 @@ The useful subset of Blockstore may be larger than it looks.
 
 If the landing store keeps accumulating slot meta, FEC recovery, repair lookup, duplicate state, root cleanup, restart metadata, and fork APIs, then it is no longer a spool. It is a small Blockstore. That may still be the right local design, but we should notice when we cross that line.
 
-For the conceptual background behind these tradeoffs, see `docs/shred-turbine-repair-concepts.md`.
+For the conceptual background behind these tradeoffs, see `docs/reference/turbine-repair.md`.

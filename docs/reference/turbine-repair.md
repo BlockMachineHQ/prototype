@@ -2,7 +2,7 @@ r# BlockMachine - shred, Turbine, and repair concepts
 
 **Subject:** concise background for the Solana shred ingestion concepts that matter when designing BlockMachine's spool, landing store, repair, and replay path.
 
-**Status:** reference note. This document is not an implementation plan. It explains the concepts that drive the design decisions in `docs/sharded-shred-landing-store-discussion.md`.
+**Status:** reference note. This document is not an implementation plan. It explains the concepts that drive the design decisions in `docs/design/landing-store.md`.
 
 ---
 

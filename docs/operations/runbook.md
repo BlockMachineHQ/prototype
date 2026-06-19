@@ -2,7 +2,7 @@
 
 Operational guide for running the `bm` substrate on the remote **`snapshot`** host.
 Written for an agent (or human) starting with **zero prior context**. Pair it with the
-dated reports in this `runs/` directory for concrete numbers.
+dated reports in `docs/reports/` for concrete numbers.
 
 ---
 
@@ -13,7 +13,7 @@ dated reports in this `runs/` directory for concrete numbers.
 ssh -o ClearAllForwardings=yes snapshot 'bash -lc "cd /home/sol/prototype && git fetch && git checkout <branch> && cargo build -p bm --release"'
 
 # run it — GOSSIP_HOST IS MANDATORY (see §4), use tmux so it survives SSH drops
-scp -o ClearAllForwardings=yes runs/bench-launch.sh snapshot:/home/sol/   # or hand-roll, see §6
+scp -o ClearAllForwardings=yes docs/operations/scripts/bench-launch.sh snapshot:/home/sol/   # or hand-roll, see §6
 ssh -o ClearAllForwardings=yes snapshot 'bash -lc "bash /home/sol/bench-launch.sh"'
 
 # watch it
@@ -146,7 +146,7 @@ ssh -o ClearAllForwardings=yes snapshot 'sudo ufw status verbose'   # confirm: 8
 
 ## 6. Running it (tmux)
 
-Use `runs/bench-launch.sh` (in this repo) — it starts the sampler + `bm` in two tmux sessions
+Use `docs/operations/scripts/bench-launch.sh` (in this repo) — it starts the sampler + `bm` in two tmux sessions
 with correct quoting. Or, minimal run without the sampler:
 
 ```sh
@@ -205,7 +205,7 @@ ssh -o ClearAllForwardings=yes snapshot 'ps -o pid,%cpu,%mem,rss,etime -p $(pgre
 
 ## 8. Benchmarking (resource sampler)
 
-`runs/bm-sampler.py` (pure stdlib, reads `/proc`) samples every N seconds while `bm` is alive
+`docs/operations/scripts/bm-sampler.py` (pure stdlib, reads `/proc`) samples every N seconds while `bm` is alive
 and writes a CSV. Columns:
 
 ```
@@ -219,7 +219,7 @@ sys_iowait_pct, disk_read_mbps, disk_write_mbps, load1, mem_used_gb
 
 Run it alongside `bm` (the launcher does this automatically):
 ```sh
-scp -o ClearAllForwardings=yes runs/bm-sampler.py snapshot:/home/sol/
+scp -o ClearAllForwardings=yes docs/operations/scripts/bm-sampler.py snapshot:/home/sol/
 ssh -o ClearAllForwardings=yes snapshot 'bash -lc "tmux new-session -d -s bm-bench \
   \"python3 /home/sol/bm-sampler.py 3 /home/sol/bm-run.log /home/sol/bm-metrics.csv vda\""'
 ```

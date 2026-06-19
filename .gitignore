@@ -1,1 +1,5 @@
 target/
+
+# Run-artifact logs (tee'd bm output). Docs + scripts under docs/ ARE tracked;
+# the raw per-run logs are large (multi-MB/GB) and reproducible — keep them local.
+docs/reports/*.log

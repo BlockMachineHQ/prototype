@@ -6,7 +6,7 @@ One binary today:
 
 - **`bm`** — joins gossip, downloads + extracts a snapshot into `bm_store::AccountsStore`, builds a leader schedule, re-joins gossip for TVU ingest, binds TVU sockets, runs the verified shred → FEC → entries substrate, **repairs** missing shreds to drive forward catch-up, and **replays** completed slots through an SVM `ReplayDriver` (account writes staged into an `OverlayStore` over the rocksdb base).
 
-This is **not a validator**: no voting, no turbine retransmit, no RocksDB blockstore (the rocksdb in tree is for `bm_store`'s accounts, not for shreds), no snapshot production. It is **not yet a fully faithful replayer either** — the SVM now executes each slot against synthesized per-slot sysvars (Clock/SlotHashes) + the real epoch_total_stake, which removes the dominant frozen-`Clock.slot` divergence; remaining gaps are `Clock.unix_timestamp` fidelity and no bank hashes (so no replay verification). (The processor's internal effective-slot, previously frozen, now advances per-slot via `new_from` — that fixed the bpf-loader deploy/upgrade panic.) See the ⚠️ note under "Replay" below and `runs/2026-06-18-overnight-status.md`. It's not a streamer: the gRPC server (Yellowstone-compatible, previously in `bin/grpc/`) was removed during the workspace split. The proto types still compile via `lib/wire` because the eventual gRPC binary will reuse them, but no binary serves them today.
+This is **not a validator**: no voting, no turbine retransmit, no RocksDB blockstore (the rocksdb in tree is for `bm_store`'s accounts, not for shreds), no snapshot production. It is **not yet a fully faithful replayer either** — the SVM now executes each slot against synthesized per-slot sysvars (Clock/SlotHashes) + the real epoch_total_stake, which removes the dominant frozen-`Clock.slot` divergence; remaining gaps are `Clock.unix_timestamp` fidelity and no bank hashes (so no replay verification). (The processor's internal effective-slot, previously frozen, now advances per-slot via `new_from` — that fixed the bpf-loader deploy/upgrade panic.) See the ⚠️ note under "Replay" below and `docs/reports/2026-06-19-handoff.md` (latest) / `docs/reports/2026-06-18-status.md` (deeper background). It's not a streamer: the gRPC server (Yellowstone-compatible, previously in `bin/grpc/`) was removed during the workspace split. The proto types still compile via `lib/wire` because the eventual gRPC binary will reuse them, but no binary serves them today.
 
 ## Build & run
 
@@ -62,7 +62,7 @@ bin/
                            --repair-validators. NOTE: --gossip-host defaults to
                            0.0.0.0:0 which makes the self-advertised ContactInfo
                            lack a gossip addr → phase 5 errors; pass a real
-                           public ip:port (env GOSSIP_HOST). See runs/REMOTE-RUNBOOK.md §4.
+                           public ip:port (env GOSSIP_HOST). See docs/operations/runbook.md §4.
     src/leaders.rs         build_from_epoch_stakes (primary): build a vote-keyed
                            LeaderSchedule from the manifest's exact frozen
                            (vote, stake, vote_account) distribution → matches the
@@ -317,7 +317,7 @@ The actual phase numbering lives in `bin/bm/src/main.rs`:
 
 ## What's intentionally NOT here
 
-- **No bank-hash computation** (and no `apply_incremental`). Per-slot sysvar *synthesis* now exists (`lib/replay/src/sysvars.rs`: exact Clock slot/epoch, seeded+extended SlotHashes, real epoch_total_stake), which is what removed the dominant frozen-`Clock.slot` divergence. What's still missing is real bank hashes — they would give faithful `SlotHashes` hash values AND enable bank-hash *verification* of replayed state (today we only know replay runs without error). That, plus stake-weighted `Clock.unix_timestamp`, are the remaining fidelity items (the SVM processor's internal effective-slot now advances per-slot via `new_from`; see `runs/2026-06-19-overnight-handoff.md`).
+- **No bank-hash computation** (and no `apply_incremental`). Per-slot sysvar *synthesis* now exists (`lib/replay/src/sysvars.rs`: exact Clock slot/epoch, seeded+extended SlotHashes, real epoch_total_stake), which is what removed the dominant frozen-`Clock.slot` divergence. What's still missing is real bank hashes — they would give faithful `SlotHashes` hash values AND enable bank-hash *verification* of replayed state (today we only know replay runs without error). That, plus stake-weighted `Clock.unix_timestamp`, are the remaining fidelity items (the SVM processor's internal effective-slot now advances per-slot via `new_from`; see `docs/reports/2026-06-19-handoff.md`).
 - No fork tracking, no vote-tx-driven consensus, no commitment ladder. Replay assumes the rooted chain reported by completed shreds (a conflicting-parent completion just errors).
 - No turbine *retransmit* (we are a leaf, not a relayer). FEC recovery **is** here now (`lib/shred/src/window.rs`): coding shreds reconstruct missing data shreds, which is what lets turbine-fed slots complete (the probe measured 0% completion without it). What's still absent is turbine *anchoring at the live tip* in `bm` — `bm` brackets the prefilter window at the stale snapshot slot, so it discards live turbine and relies on repair; the snapshot-free probe is what proved the FEC path against the live tip.
 - No gRPC server. Yellowstone proto types still build via `lib/wire`, but no binary serves them.
@@ -325,12 +325,36 @@ The actual phase numbering lives in `bin/bm/src/main.rs`:
 - No RocksDB blockstore — rocksdb is for accounts only; transient shreds live in the disk-backed `ShredWindow` under `<ledger>/shreds`.
 - No async runtime in `lib/wire`. `bin/bm` is plain `fn main()` — all stages are OS threads.
 
-## Reference docs
+## Documentation map
 
-In-repo, read these for current state + how to run:
+All prose docs live under `docs/`, grouped by purpose; the index is here. Run-driving
+scripts live in `docs/operations/scripts/`. The `bm-run` skill
+(`.claude/skills/bm-run/`) wraps the operational procedures into one invocation.
 
-- `runs/2026-06-18-overnight-status.md` — the live state-of-the-world: what works end-to-end, the replay-fidelity bug (quantified), the repair throughput work, and prioritized next steps. **Start here.**
-- `runs/REMOTE-RUNBOOK.md` — build/run/monitor `bm` on the remote `snapshot` host (SSH quirks, the mandatory `GOSSIP_HOST`, phases, data sizes). `runs/bench-launch.sh` / `bm-status.sh` / `bm-watchdog.sh` are the tooling.
+- **`docs/architecture/`** — how `bm` is actually built today (canonical/"final").
+  - `store.md` — columnar rocksdb `AccountsStore` (`lib/snapshot` + `lib/store`).
+  - `replay-index.md` — index requirements that shaped the store/replay path.
+- **`docs/design/`** — proposals + discussions; the reasoning behind the architecture.
+  - `incremental-snapshot.md`, `landing-store.md`, `shred-spool.md`,
+    `shred-storage.md`, `reception-probe.md`, `egress-shaping.md`.
+- **`docs/reference/`** — external background concepts (Solana/agave, not bm-specific).
+  - `agave-memory.md`, `poh.md`, `turbine-repair.md`.
+- **`docs/operations/`** — run / benchmark / test the pipeline on the remote host.
+  - `runbook.md` — build/run/monitor on the `snapshot` host (SSH quirks, mandatory
+    `GOSSIP_HOST`, phases, data sizes). **Start here to run anything.**
+  - `scripts.md` — map of every script in `scripts/` (which one, when, how to log it).
+  - `environment.md` — the `snapshot` host's SSH access + on-disk layout.
+  - `scripts/` — the `.sh`/`.py` tooling: `sync-check.sh`, `fresh-run.sh`,
+    `clean-soak.sh`, `run-replay-test.sh`, `capture-pristine.sh`, `watch-validate.sh`,
+    `bm-status.sh`, `bm-watchdog.sh`, `bm-sampler.py`, the `grep-*` helpers, …
+- **`docs/reports/`** — dated session state: findings, handoffs, run metrics.
+  - `2026-06-19-handoff.md` — latest session (iter 7): deploy-slot + ForkGraph fixes.
+    **Start here for what changed most recently.** Its live-validation verdict was
+    never captured (the soak was still running at session end) — re-run to confirm.
+  - `2026-06-18-status.md` — deeper state-of-the-world; predates iter 7, so its
+    "remaining gaps" still name the bpf panic iter 7 then fixed.
+  - `2026-06-19-shred-probe.md`, `2026-06-18-tvu-ingest.md`, `replay-progress.md`,
+    `shred-ingest.md`, `run-metrics.md`.
 
 Outside this repo, the user maintains exhaustive agave pipeline maps with file:line citations:
 
@@ -338,6 +362,23 @@ Outside this repo, the user maintains exhaustive agave pipeline maps with file:l
 - `/Users/aniket/Projects/Solana/agave/shred_ingestion_pipeline.md` — data plane: TVU sockets, ShredFetchStage, sigverify, FEC recovery, deshred, repair protocol, blockstore_processor.
 
 Read these BEFORE re-implementing any pipeline stage.
+
+## Running on the remote host — fresh-run protocol
+
+`bm` runs on the remote `snapshot` host, driven by `docs/operations/scripts/` (and the
+`bm-run` skill). Two invariants hold for EVERY agent-driven run, by default:
+
+1. **Verify local ↔ origin ↔ host are in sync first.** Run
+   `bash docs/operations/scripts/sync-check.sh` on the local machine before driving a
+   run. `local != origin` is **fatal** — push first; the host builds from origin, so
+   unpushed local edits would run a stale binary. `host != origin` self-heals (the run
+   scripts `git reset --hard origin/<branch>` on the host).
+2. **A "fresh run" wipes the ENTIRE `~/.blockmachine`.** `fresh-run.sh` does
+   `rm -rf ~/.blockmachine` (snapshots + ledger + shreds + store) and cold-starts,
+   forcing a full re-download (~109 GB, ~20-30 min before replay). This is distinct
+   from `clean-soak.sh` (keeps the local archive, re-unpacks) and `run-replay-test.sh`
+   (resets the store from `db.pristine`). Use a fresh run only when you truly want
+   zero reused state.
 
 ## "Verify before changing" rules
 

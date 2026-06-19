@@ -1,12 +1,12 @@
 # shred-probe — live mainnet findings (2026-06-19)
 
 Results from running `bin/shred-probe` on the remote `snapshot` host
-(`152.53.86.48`, see `REMOTE-RUNBOOK.md`) against live mainnet. The probe is
+(`152.53.86.48`, see `docs/operations/runbook.md`) against live mainnet. The probe is
 snapshot-free: it bootstraps the leader schedule from RPC `getSlotLeaders` and
 brackets the prefilter window around the **live tip** (vs `bm`, which anchors to
 the stale snapshot slot and therefore discards ~100% of live turbine).
 
-Plan + design: `docs/shred-reception-probe-plan.md`. Branch: `spike-shred-recv`.
+Plan + design: `docs/design/reception-probe.md`. Branch: `spike-shred-recv`.
 
 **Headline:** an unstaked leaf on this host receives live turbine and keeps up
 with the tip (lag 0); an RPC `getSlotLeaders` schedule is a 100%-valid sigverify

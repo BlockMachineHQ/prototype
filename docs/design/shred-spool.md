@@ -6,7 +6,7 @@
 
 **Scope:** `lib/shred` and `bin/bm`. The spool sits between sigverify and FEC decode. It is not a replacement for agave blockstore and does not introduce a permanent ledger database.
 
-**Related:** `docs/shred-storage-comparison.md` compares this FIFO spool shape with a slot-indexed landing store and Agave Blockstore. Read that first if the target is replay correctness rather than only a temporary lag buffer.
+**Related:** `docs/design/shred-storage.md` compares this FIFO spool shape with a slot-indexed landing store and Agave Blockstore. Read that first if the target is replay correctness rather than only a temporary lag buffer.
 
 ---
 

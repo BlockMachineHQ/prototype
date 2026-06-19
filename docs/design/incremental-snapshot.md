@@ -38,7 +38,7 @@ The heed3 / RocksDB question reframes once you separate read-mostly bootstrap st
 
 ## 1. Background
 
-Skip if you've read `docs/bm-store-architecture.md`.
+Skip if you've read `docs/architecture/store.md`.
 
 ### 1.1 The current pipeline (one paragraph)
 
@@ -69,7 +69,7 @@ The first is the smaller diff. The second is the right answer for continuous pol
 
 ### 2.1 The staleness math, written down once
 
-Observed on the 2026-05-19 mainnet run (see `docs/bm-store-architecture.md` §11):
+Observed on the 2026-05-19 mainnet run (see `docs/architecture/store.md` §11):
 
 ```
 snapshot bank_slot                       = 420610532
@@ -412,7 +412,7 @@ pub fn unpack_many(
 
 ## 11. References
 
-- `docs/bm-store-architecture.md` — current columnar store design and §11 empirical timings.
+- `docs/architecture/store.md` — current columnar store design and §11 empirical timings.
 - `docs/bm-store-proposal.md` — the design discussion that produced the current store; §2.2 covers the in-RAM index sizing argument relevant to bm-replay.
 - `/Users/aniket/Projects/Solana/agave/gossip_to_accounts_pipeline.md` — agave's incremental snapshot production, CRDS `SnapshotHashes` advertisement, snapshot loader.
 - `lib/snapshot/src/discover.rs` — current full-snapshot HEAD-probe pattern.

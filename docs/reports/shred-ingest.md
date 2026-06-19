@@ -22,7 +22,7 @@ loss (and the bootstrap gap) is filled by fetching missing shreds. Output a
 contiguous, parent-linked, rooted slot stream into the existing replay feed.
 
 This supersedes the "Remaining Shred Reception / Contiguity Work" item in
-`plans/replay-progress.md`.
+`docs/reports/replay-progress.md`.
 
 ## Locked Decisions
 
@@ -48,7 +48,7 @@ This supersedes the "Remaining Shred Reception / Contiguity Work" item in
 ## Replay Access Pattern (the study that drove the design)
 
 From `lib/replay/src/feed.rs` + `driver.rs` and the Locked Decisions in
-`plans/replay-progress.md`:
+`docs/reports/replay-progress.md`:
 
 - Strictly sequential by chain order. `replay_ready_slots` only ever wants the
   single slot whose `parent_slot == driver.current_slot()`.
@@ -222,7 +222,7 @@ Unstaked best-effort:
 - `lib/shred/src/lib.rs`, `decode.rs` — rewire stage, change output to `SlotComplete` / `take_slot`.
 - `lib/replay/src/feed.rs` — consume `SlotComplete`, drop FEC-set assembly.
 - `bin/bm/src/{main,cli}.rs` — dirs, flags, start repair.
-- `plans/replay-progress.md` — record the slice when landed.
+- `docs/reports/replay-progress.md` — record the slice when landed.
 
 ## Validation (all before any commit)
 

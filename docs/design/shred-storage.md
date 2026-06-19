@@ -2,7 +2,7 @@
 
 **Subject:** comparison of storage shapes for verified TVU shreds while BlockMachine moves from a smoke-test decoder toward a replay-capable substrate.
 
-**Status:** design note, no code yet. This document compares storage shapes and should be read before implementing `docs/shred-spool-pipeline.md` as-is.
+**Status:** design note, no code yet. This document compares storage shapes and should be read before implementing `docs/design/shred-spool.md` as-is.
 
 **Scope:** future `lib/shred` storage stage, possible future `lib/ledger` or `bm_ledger`, and the `bin/bm` TVU/replay handoff.
 
@@ -117,7 +117,7 @@ Failures:
 
 ### B. FIFO shred spool
 
-The spool proposal in `docs/shred-spool-pipeline.md`:
+The spool proposal in `docs/design/shred-spool.md`:
 
 ```text
 sigverify -> RAM buffer -> append file -> sealed segment queue -> reader -> decode
