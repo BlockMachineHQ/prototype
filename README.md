@@ -1,50 +1,101 @@
 # BlockMachine
 
-Rust workspace prototype that downloads a Solana snapshot into a rocksdb-backed `AccountsStore`, builds a leader schedule directly from that store, and runs a TVU shred ingest pipeline (gossip → receive → prefilter → sigverify → FEC decode → entries) — all in one process.
+**Agave-correct Solana account state on a small machine — fed by shreds, verified by bank hash.**
 
-One binary: `bm`. There is no SVM execution, no gRPC server, no `Bank` / `AccountsDb` / RocksDB blockstore (rocksdb is for accounts only), no voting, no turbine retransmit.
+BlockMachine is an open-source Solana replay client that executes every transaction with the
+real Solana SVM and emits account updates that match mainnet bit-for-bit. It is built to plug
+directly into [Jito ShredStream](https://docs.jito.wtf/), materialize state at the speed of shred
+reception, and run in ~32GB of RAM instead of the hundreds of GB a full validator needs.
 
-## Layout
+No validator. No 1TB box. Just the account-state firehose you actually wanted, on commodity hardware.
+
+---
+
+## Why
+
+Getting complete, correct account state out of Solana today means running a full validator/RPC node
+with a Geyser plugin — expensive, heavy, and hard to colocate. Teams already ingesting shreds for
+speed still have to stand up that fat node *just* to turn blocks into usable state.
+
+BlockMachine is the missing piece: point your shred stream at it, get Agave-correct account updates
+out the other side. Because the box is small, you can run many of them, tightly colocated across the
+leader schedule.
+
+## How it works
 
 ```
-bin/
-  bm/                   single substrate binary: snapshot acquisition →
-                        leader schedule → TVU ingest, in one process
-lib/
-  gossip/               wrapper around solana_gossip::ClusterInfo + GossipService
-  snapshot/             discover, fetch, unpack-into-rocksdb
-  store/                rocksdb-backed AccountsStore (accounts CF + owner_index CF
-                        + meta CF; write-once-read-many, bulk_load only —
-                        replay-write APIs come back when a caller arrives)
-  wire/                 prost-built Yellowstone proto types (staged for future
-                        gRPC binary; no runtime client/server today)
-  shred/                TVU sockets, prefilter, sigverify, FEC decode →
-                        DecodedFecSet
+  Shred stream  ──▶  Deshred + reassemble  ──▶  Solana SVM execution  ──▶  Account updates
+  (turbine/repair                                      │                    (processed / confirmed)
+   today; ShredStream                                  ▼
+   is the target)                               Bank hash check
+                                               (matches mainnet)
 ```
 
-## Build & run
-
-```sh
-cargo run -p bm
-```
-
-Defaults: `--identity ~/.config/solana/id.json`, `--entrypoints` mainnet-beta, `--snapshot-archives-dir ~/.blockmachine/snapshots`, `--ledger-dir ~/.blockmachine/ledger`, `--tvu-port-range 8000-10000`, `--tvu-num-sockets 8`. Flags are grouped under **Gossip** / **Snapshot** / **TVU** in `--help`; see `bin/bm/src/cli.rs` for the full list.
-
-Re-use is implicit: if `<ledger_dir>/extracted/db/` holds a populated rocksdb store, `bm` skips gossip + download + unpack and reopens it directly. Drop a `snapshot-*.tar.zst` into `--snapshot-archives-dir` to skip download but still re-unpack.
-
-## Single-process flow
-
-1. Probe `<ledger_dir>/extracted/db/` — if populated, reuse the rocksdb store; gossip + download + unpack all skipped.
-2. Otherwise, if a local archive exists in `--snapshot-archives-dir`, unpack it (gossip + download skipped).
-3. Otherwise: join gossip, wait for CRDS, probe RPC peers for the consensus `(slot, hash)`, **shut gossip down before the download** (the subsystem leaks ~140 MB/min of RSS on mainnet — CRDS itself is bounded; the growth is in the surrounding inbound/sigverify/push machinery), single-source HTTP download with throughput probe + watchdog (RPC peers don't honour HTTP Range), 2-thread tar/zstd extraction, Phase A scatter + Phase B/C sort+SST → `AccountsStore::bulk_load`.
-4. Re-connect gossip for the TVU phase (snap-phase `shutdown()` consumed the original table).
-5. Read sysvars (`Clock`, `EpochSchedule`) + owner-scan `stake::id()` and `vote::id()` directly from the store. Build a vote-keyed `LeaderSchedule` (warmup/cooldown approximated — see `bin/bm/src/leaders.rs`). Translate into a `SlotPubkeys` map for `[bank_slot, end-of-epoch)`.
-6. Spawn the shred substrate (`bm_shred::spawn`): multi-bind TVU sockets, advertise via `ClusterInfo::set_tvu_socket`, run prefilter → sigverify → decode.
-7. Drain decoded FEC sets (replay is out of scope for this binary today).
-8. Block on ctrl-c (24h watchdog), then exit flag → join stage → shutdown gossip.
+- **Executes every transaction.** State is a chained computation — you cannot execute a partial set
+  and get the right answer. BlockMachine runs the full slot through `solana-svm`, then emits a
+  filtered slice for the programs you care about.
+- **Bank-hash verified (the correctness gate, landing next).** Every replayed slot's bank hash gets
+  checked against the network; a match is a near-cryptographic guarantee that every account (address,
+  data, lamports, owner, executable) is identical to what the validator wrote. Today the substrate
+  executes each slot against synthesized per-slot sysvars and runs end-to-end on real mainnet blocks;
+  bank-hash computation + verification is the next milestone (see [Status](#status)).
+- **Two commitment levels.** `processed` on execution; `confirmed` once the vote lands. Confirmed is
+  gated on consensus — BlockMachine adds near-zero overhead on top of the unavoidable vote wait, and
+  never emits confirmed before votes exist.
+- **Disk-backed state, hot cache in RAM.** Accounts for your configured program set stay resident;
+  the cold long tail is served from a sharded RocksDB store. Full-slot execution always happens
+  regardless of what's cached, so correctness never depends on the cache.
 
 ## Status
 
-No SVM-driven binary today. The previous `bm-replay` crate (paused, broken-on-arrival post workspace split) was deleted during the rocksdb cleanup; resurrecting it against `bm_store::AccountsStore` is a future milestone.
+> ⚠️ **Early / in active development.** Not production-ready. APIs and config will change.
 
-See `CLAUDE.md` for the full module map and engineering rules.
+| Component                     | State                |
+| ----------------------------- | -------------------- |
+| Snapshot / AppendVec loading  | ✅ Done              |
+| Shred ingestion + FEC recovery| 🔬 In testing        |
+| Replay + SVM execution        | 🚧 In progress       |
+| Bank-hash verification        | 🗺️ Planned           |
+| Fork handling / reorg         | 🗺️ Planned           |
+| gRPC / output streaming       | 🗺️ Planned           |
+
+Today the prototype downloads a mainnet snapshot into a persistent RocksDB account store, builds the
+leader schedule from the snapshot's frozen epoch stakes, ingests shreds over TVU (turbine + UDP
+repair, with FEC recovery), and replays completed slots through `solana-svm`. ShredStream as the
+front-end, bank-hash verification, and the streaming output are the next steps.
+
+## Hardware
+
+Targets **32GB RAM / 12 vCPU** as the design point. The real driver is the size of the hot account
+set you pin in memory — a larger configured program set may want 64GB. Cold accounts live on disk.
+
+## Who it's for
+
+- **DEX aggregators / RFQ routers** — broad, fresh, correct pool state across many programs without a node.
+- **Market makers already on ShredStream** — confirmed account state without running a validator alongside the shred feed.
+- **Indexers & data teams** — Agave-correct state at a fraction of the hardware footprint.
+
+Not aimed at wallets/consumer dApps that just want a managed RPC endpoint.
+
+## Building
+
+```bash
+git clone https://github.com/BlockMachineHQ/prototype blockmachine
+cd blockmachine
+cargo build --release
+```
+
+Module map, engineering rules, and the run/validate/benchmark playbook live in
+[`CLAUDE.md`](CLAUDE.md) and [`docs/`](docs/).
+
+*(Configuration, shred-source setup, and program-filter docs coming as the replay path stabilizes.)*
+
+## License
+
+TBD.
+
+---
+
+*Built by [Aniket Prajapati](https://aniketprajapati.me) — previously founding engineer on
+[Lite-RPC](https://github.com/blockworks-foundation/lite-rpc) (Solana Foundation–seeded; lean Rust
+infra replacing 256GB validators for TX forwarding).*
