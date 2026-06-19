@@ -6,7 +6,7 @@ One binary today:
 
 - **`bm`** — joins gossip, downloads + extracts a snapshot into `bm_store::AccountsStore`, builds a leader schedule, re-joins gossip for TVU ingest, binds TVU sockets, runs the verified shred → FEC → entries substrate, **repairs** missing shreds to drive forward catch-up, and **replays** completed slots through an SVM `ReplayDriver` (account writes staged into an `OverlayStore` over the rocksdb base).
 
-This is **not a validator**: no voting, no turbine retransmit, no RocksDB blockstore (the rocksdb in tree is for `bm_store`'s accounts, not for shreds), no snapshot production. It is **not yet a fully faithful replayer either** — the SVM now executes each slot against synthesized per-slot sysvars (Clock/SlotHashes) + the real epoch_total_stake, which removes the dominant frozen-`Clock.slot` divergence; remaining gaps are `Clock.unix_timestamp` fidelity, the processor's frozen internal effective-slot, and no bank hashes (so no replay verification). See the ⚠️ note under "Replay" below and `runs/2026-06-18-overnight-status.md`. It's not a streamer: the gRPC server (Yellowstone-compatible, previously in `bin/grpc/`) was removed during the workspace split. The proto types still compile via `lib/wire` because the eventual gRPC binary will reuse them, but no binary serves them today.
+This is **not a validator**: no voting, no turbine retransmit, no RocksDB blockstore (the rocksdb in tree is for `bm_store`'s accounts, not for shreds), no snapshot production. It is **not yet a fully faithful replayer either** — the SVM now executes each slot against synthesized per-slot sysvars (Clock/SlotHashes) + the real epoch_total_stake, which removes the dominant frozen-`Clock.slot` divergence; remaining gaps are `Clock.unix_timestamp` fidelity and no bank hashes (so no replay verification). (The processor's internal effective-slot, previously frozen, now advances per-slot via `new_from` — that fixed the bpf-loader deploy/upgrade panic.) See the ⚠️ note under "Replay" below and `runs/2026-06-18-overnight-status.md`. It's not a streamer: the gRPC server (Yellowstone-compatible, previously in `bin/grpc/`) was removed during the workspace split. The proto types still compile via `lib/wire` because the eventual gRPC binary will reuse them, but no binary serves them today.
 
 ## Build & run
 
@@ -252,18 +252,23 @@ lib/
                            commit_results stages the writable accounts of
                            successful txs (rollback accounts otherwise) into the
                            overlay. prepare_slot(slot, parent) synthesizes the
-                           per-slot sysvars (sysvars.rs) BEFORE executing the slot
-                           and refreshes the SVM cache from them;
-                           epoch_total_stake is now the manifest's frozen total,
-                           not 0. ⚠️ Remaining fidelity gaps: Clock.unix_timestamp
-                           is a slot-count estimate, not the stake-weighted vote
-                           estimate; the processor's INTERNAL slot/epoch stay
-                           frozen (those fields are private without
-                           dev-context-only-utils), so the program cache's
-                           effective-slot gating doesn't advance — programs
-                           deployed/upgraded after the snapshot slot can resolve
-                           stale; and no bank hashes (so no SlotHashes hash values
-                           and no bank-hash verification).
+                           per-slot sysvars (sysvars.rs) BEFORE executing the slot,
+                           ADVANCES the processor's internal (slot, epoch) via
+                           TransactionBatchProcessor::new_from(slot, epoch) (the
+                           processor is behind a Mutex for that), and refreshes the
+                           SVM cache from the staged sysvars; epoch_total_stake is
+                           the manifest's frozen total, not 0. The new_from advance
+                           is what makes the bpf-loader deploy/upgrade path's
+                           assert_eq!(clock.slot, program_cache_for_tx_batch.slot())
+                           pass (it panicked + skip-cascaded before) AND unfreezes
+                           the program cache's effective-slot gating. NOTE: the
+                           internal slot is NOT private-locked behind
+                           dev-context-only-utils — new_from is the public API that
+                           moves it while preserving the shared program cache (Arc).
+                           ⚠️ Remaining fidelity gaps: Clock.unix_timestamp is a
+                           slot-count estimate, not the stake-weighted vote
+                           estimate; and no bank hashes (so no SlotHashes hash
+                           values and no bank-hash verification).
     src/sysvars.rs         SlotSysvars — per-slot Clock + SlotHashes synthesis,
                            mirroring agave Bank::prepare_for_block_execution. Clock
                            slot/epoch/leader_schedule_epoch exact from slot +
@@ -312,7 +317,7 @@ The actual phase numbering lives in `bin/bm/src/main.rs`:
 
 ## What's intentionally NOT here
 
-- **No bank-hash computation** (and no `apply_incremental`). Per-slot sysvar *synthesis* now exists (`lib/replay/src/sysvars.rs`: exact Clock slot/epoch, seeded+extended SlotHashes, real epoch_total_stake), which is what removed the dominant frozen-`Clock.slot` divergence. What's still missing is real bank hashes — they would give faithful `SlotHashes` hash values AND enable bank-hash *verification* of replayed state (today we only know replay runs without error). That, plus stake-weighted `Clock.unix_timestamp` and advancing the SVM processor's internal effective-slot, are the remaining fidelity items (`runs/2026-06-18-overnight-status.md`).
+- **No bank-hash computation** (and no `apply_incremental`). Per-slot sysvar *synthesis* now exists (`lib/replay/src/sysvars.rs`: exact Clock slot/epoch, seeded+extended SlotHashes, real epoch_total_stake), which is what removed the dominant frozen-`Clock.slot` divergence. What's still missing is real bank hashes — they would give faithful `SlotHashes` hash values AND enable bank-hash *verification* of replayed state (today we only know replay runs without error). That, plus stake-weighted `Clock.unix_timestamp`, are the remaining fidelity items (the SVM processor's internal effective-slot now advances per-slot via `new_from`; see `runs/2026-06-19-overnight-handoff.md`).
 - No fork tracking, no vote-tx-driven consensus, no commitment ladder. Replay assumes the rooted chain reported by completed shreds (a conflicting-parent completion just errors).
 - No turbine *retransmit* (we are a leaf, not a relayer). FEC recovery **is** here now (`lib/shred/src/window.rs`): coding shreds reconstruct missing data shreds, which is what lets turbine-fed slots complete (the probe measured 0% completion without it). What's still absent is turbine *anchoring at the live tip* in `bm` — `bm` brackets the prefilter window at the stale snapshot slot, so it discards live turbine and relies on repair; the snapshot-free probe is what proved the FEC path against the live tip.
 - No gRPC server. Yellowstone proto types still build via `lib/wire`, but no binary serves them.
