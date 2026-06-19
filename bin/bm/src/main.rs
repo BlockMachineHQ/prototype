@@ -22,13 +22,35 @@ const CLOCK_ID: Pubkey = pubkey!("SysvarC1ock11111111111111111111111111111111");
 const EPOCH_SCHEDULE_ID: Pubkey = pubkey!("SysvarEpochSchedu1e111111111111111111111111");
 const REPLAY_MAX_HOT_ACCOUNTS: usize = 1_000_000;
 
+// Replaying vote transactions makes `solana_vote_program::vote_state` log a
+// multi-KB WARN per dropped lockout — expected noise for a no-consensus replay,
+// but it dwarfs everything else (observed ~290 GB of log in ~2.5 h at
+// RUST_LOG=info). Force that one target to `error` unless the operator has
+// explicitly set a directive for it in RUST_LOG.
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let mut filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let vote_configured = std::env::var("RUST_LOG")
+        .map(|v| v.contains("solana_vote_program"))
+        .unwrap_or(false);
+    if !vote_configured {
+        filter = filter.add_directive(
+            "solana_vote_program=error"
+                .parse()
+                .expect("static directive parses"),
+        );
+    }
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
 // Plain sync entry. The substrate is thread-based — gossip, snapshot
 // fetch/unpack, shred receivers, prefilter, sigverify, decode — all OS
 // threads. No tokio anywhere in this binary; `solana-net-utils` sync
 // helpers panic when called from inside a runtime.
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = dotenvy::dotenv();
-    tracing_subscriber::fmt::init();
+    init_tracing();
 
     let cli::CliArgs {
         entrypoints,
