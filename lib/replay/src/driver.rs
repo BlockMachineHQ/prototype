@@ -36,8 +36,24 @@ use crate::sysvars::SlotSysvars;
 pub struct SingleForkGraph;
 
 impl ForkGraph for SingleForkGraph {
-    fn relationship(&self, _a: Slot, _b: Slot) -> BlockRelation {
-        BlockRelation::Unknown
+    /// Replay follows a single linear parent-contiguous chain (no forks), so any
+    /// earlier slot is an ancestor of any later slot. The program cache's
+    /// `extract` gates entry visibility on this: an entry whose `deployment_slot`
+    /// is not `Equal`/`Ancestor` of the current batch slot is treated as
+    /// out-of-branch and never resolved. Returning `Unknown` here was harmless
+    /// while the processor slot was frozen at the snapshot slot (post-snapshot
+    /// programs were never loaded), but once `prepare_slot` advances the slot via
+    /// `new_from`, a program deployed/closed after the snapshot has
+    /// `deployment_slot > latest_root_slot`, so `Unknown` makes `extract` loop
+    /// forever in `replenish_program_cache` (observed: a program closed at
+    /// 427307213 spun `assign_program` indefinitely). Reporting true linear
+    /// ancestry resolves it.
+    fn relationship(&self, a: Slot, b: Slot) -> BlockRelation {
+        match a.cmp(&b) {
+            std::cmp::Ordering::Equal => BlockRelation::Equal,
+            std::cmp::Ordering::Less => BlockRelation::Ancestor,
+            std::cmp::Ordering::Greater => BlockRelation::Descendant,
+        }
     }
 }
 
