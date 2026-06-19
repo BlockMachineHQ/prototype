@@ -9,7 +9,7 @@
 #
 #   bash docs/operations/scripts/sync-check.sh [branch]
 set -uo pipefail
-BRANCH="${1:-spike-shred-recv}"
+BRANCH="${1:-bankhash-retrofit}"
 HOST_REPO=/home/sol/prototype
 
 if [ -n "$(git status --porcelain)" ]; then

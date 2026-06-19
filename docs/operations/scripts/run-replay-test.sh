@@ -27,7 +27,7 @@ sleep 2
 
 # Rebuild at HEAD so the test runs the latest pushed fixes.
 git fetch origin 2>&1 | tail -1
-git reset --hard origin/spike-shred-recv 2>&1 | tail -1
+git reset --hard origin/bankhash-retrofit 2>&1 | tail -1
 cargo build -p bm --release 2>&1 | tail -3
 
 rm -rf "$LEDGER/extracted/db"
