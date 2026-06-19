@@ -22,8 +22,14 @@ if [ ! -d "$LEDGER/extracted/db.pristine" ]; then
 fi
 
 tmux kill-session -t bm-run 2>/dev/null
-pkill -x bm 2>/dev/null
+pkill -9 -x bm 2>/dev/null
 sleep 2
+
+# Rebuild at HEAD so the test runs the latest pushed fixes.
+git fetch origin 2>&1 | tail -1
+git reset --hard origin/spike-shred-recv 2>&1 | tail -1
+cargo build -p bm --release 2>&1 | tail -3
+
 rm -rf "$LEDGER/extracted/db"
 cp -r "$LEDGER/extracted/db.pristine" "$LEDGER/extracted/db"
 

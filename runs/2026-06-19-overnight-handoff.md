@@ -29,16 +29,42 @@ parallel to shred ingestion once, use multiple branches if needed.
 
 ## What changed (code)
 
-### `lib/replay/src/driver.rs` — `998f2da`
+The deploy-slot fix came in **two commits** — the second is the important one. The
+first (`998f2da`) made the symptom move; advancing the processor slot exposed a
+latent program-cache infinite loop that the frozen slot had been hiding. Both are
+needed together.
+
+### 1. `998f2da` — advance the processor internal slot (`lib/replay/src/driver.rs`)
 - `processor` field is now `Mutex<TransactionBatchProcessor<SingleForkGraph>>`
   (interior mutability so `prepare_slot(&self)` can replace it; feed is
   single-threaded → no contention).
-- `prepare_slot` now rebuilds the processor via `new_from(slot, epoch)` so its
-  internal slot matches our synthesized `Clock.slot`. The deploy/upgrade assert
-  passes; also unfreezes program-cache effective-slot gating (post-snapshot
-  deploys resolve current instead of stale).
+- `prepare_slot` rebuilds the processor via `new_from(slot, epoch)` so its internal
+  slot matches our synthesized `Clock.slot` → the bpf-loader `deploy_program!`
+  assert passes.
 - `execute` / `refresh_sysvar_cache` lock the processor.
-- Builds clean; 4/4 replay unit tests pass locally.
+
+### 2. `f1baf59` — linear-chain `ForkGraph` (`lib/replay/src/driver.rs`) ⚠️ critical
+- **Symptom:** with `998f2da` alone, the clean soak replayed 427307198–**427307212**
+  then **wedged in a tight infinite loop at 427307213** — `ProgramCache::assign_program()
+  failed key=2bFjq4…` (a LoaderV3 program *closed* at 427307213) at µs intervals,
+  ~50 GB of ERROR spam in minutes, bm unkillable by SIGTERM. **The prior frozen-slot
+  run replayed 427307213 fine** — so advancing the slot caused this.
+- **Root cause:** `SingleForkGraph::relationship` returned `BlockRelation::Unknown`
+  for all pairs. `ProgramCache::extract` (agave loaded_programs.rs:1069) only treats
+  a cache entry as in-branch when `deployment_slot <= latest_root_slot` (frozen at
+  the snapshot slot) **OR** the fork graph reports `Equal`/`Ancestor` vs the current
+  slot. With `Unknown`, any program deployed/closed *after* the snapshot is never
+  resolvable, so `replenish_program_cache` loops forever (its assign-failure escape
+  only fires under `limit_to_load_programs`, which we don't set). Frozen slot hid it
+  (post-snapshot programs were never loaded).
+- **Fix:** replay is a single linear parent-contiguous chain, so report real
+  ancestry: `a<b ⇒ Ancestor`, `a==b ⇒ Equal`, `a>b ⇒ Descendant`. `extract` now
+  resolves post-snapshot programs (incl. correct 1-slot delayed visibility on the
+  deploy slot) and the loop terminates.
+
+Both build clean; 4/4 replay unit tests pass. **Lesson:** the SVM program cache is
+inert while the processor slot is frozen; the moment you advance it you inherit the
+real fork-graph + root-advancement contract.
 
 ---
 
@@ -77,8 +103,26 @@ Host scripts added under `runs/` (scp'd to `/home/sol`):
 
 ## Second skip: ALT-not-found @ 427307716
 
-<!-- cascade vs independent -->
-(pending)
+Prior run: `slot replay failed ... Transaction loads an address table account
+that doesn't exist`. Slot 427307716 has 1652 txs, **311 v0 txs looking up 143
+distinct ALTs** (RPC).
+
+**Reasoning (cascade most likely):** a *pristine* store from the 427307197
+snapshot contains every account that existed at that slot, so an ALT
+"not found" during replay can only mean the ALT was **created after the
+snapshot** in a slot our replay diverged on. In the prior run the deploy slot
+427307308 was *skipped* (panic), so any post-snapshot ALT whose creation
+depended (directly or transitively) on that skipped state would be missing →
+exactly this symptom 408 slots later, with no other ALT errors in between (a
+broad divergence would have produced many). The deploy fix removes that skip.
+
+**Empirical check:** the clean soak replays 427307716 ~408 slots after 427307308;
+if it now replays cleanly, the ALT skip was a cascade (resolved). If it still
+skips, it's independent — next step is to log the missing ALT pubkey in
+`lib/replay/src/alt.rs` (the `LookupTableAccountNotFound` arm) and trace its
+creation slot via RPC `getSignaturesForAddress`.
+
+Verdict: <!-- FILLED FROM SOAK --> (pending — soak in progress)
 
 ---
 
