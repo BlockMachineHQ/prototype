@@ -9,6 +9,7 @@ bm-store = { workspace = true }
 
 agave-feature-set = { workspace = true }
 agave-syscalls = { workspace = true }
+solana-feature-gate-interface = { workspace = true }
 solana-account = { workspace = true }
 solana-address-lookup-table-interface = { workspace = true }
 solana-bpf-loader-program = { workspace = true }
@@ -51,7 +52,10 @@ solana-vote-program = { workspace = true }
 solana-zk-elgamal-proof-program = { workspace = true }
 solana-zk-token-proof-program = { workspace = true }
 
+solana-sha256-hasher = { workspace = true }
+
 bincode = { workspace = true }
+blake3 = { workspace = true }
 crossbeam-channel = { workspace = true }
 rayon = { workspace = true }
 thiserror = { workspace = true }

@@ -115,7 +115,15 @@ solana-address-lookup-table-interface = { version = "=3.0.1", features = ["binco
 
 # Verification / epoch-boundary leaf math. All are already in the lockfile;
 # these are type/math crates only and do not instantiate Bank/AccountsDb.
-solana-lattice-hash = "=4.0.0-beta.7"
+solana-lattice-hash = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+# Bank-hash retrofit: blake3 for the per-account lattice hash (matches agave's
+# pin; 1.8.5 already resolved transitively via solana-lattice-hash), and the
+# sha256 hashv agave uses to assemble the bank hash (3.1.0 already in lock).
+blake3 = "1.8.3"
+solana-sha256-hasher = "=3.1.0"
+# Parse feature-gate accounts to reconstruct the real active FeatureSet at the
+# replay slot (vs all_enabled). Already in the lockfile.
+solana-feature-gate-interface = "=3.1.0"
 solana-inflation = "=3.1.0"
 solana-epoch-rewards-hasher = "=3.1.0"
 solana-epoch-rewards = "=3.0.1"

@@ -1,0 +1,37 @@
+//! Reconstruct the real `FeatureSet` active at the replay slot from the
+//! snapshot store's feature-gate accounts, mirroring agave
+//! `Bank::compute_active_feature_set` (runtime/src/bank.rs, v4.0.0-beta.7).
+//!
+//! This replaces `SVMFeatureSet::all_enabled()`: `all_enabled` activates
+//! features that are NOT yet live on the cluster at the replay slot, which
+//! changes transaction execution semantics (syscalls, loader rules, fee math)
+//! and diverges the resulting account state from the cluster's. Features only
+//! activate at epoch boundaries, so this is built once at construction and is
+//! constant for an intra-epoch replay.
+
+use agave_feature_set::{FEATURE_NAMES, FeatureSet};
+use solana_clock::Slot;
+use solana_feature_gate_interface::state::from_account as feature_from_account;
+
+use crate::overlay::OverlayStore;
+
+/// Build the `FeatureSet` whose `active` set is exactly the features whose
+/// gate account reports `activated_at <= slot` (agave starts from the
+/// all-inactive default and activates each that has landed).
+pub fn active_feature_set(store: &OverlayStore, slot: Slot) -> FeatureSet {
+    let mut feature_set = FeatureSet::default();
+    for feature_id in FEATURE_NAMES.keys() {
+        let Some(account) = store.get(feature_id).ok().flatten() else {
+            continue;
+        };
+        let Some(feature) = feature_from_account(&account.account) else {
+            continue;
+        };
+        if let Some(activation_slot) = feature.activated_at {
+            if slot >= activation_slot {
+                feature_set.activate(feature_id, activation_slot);
+            }
+        }
+    }
+    feature_set
+}

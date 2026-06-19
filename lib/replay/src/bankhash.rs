@@ -1,0 +1,179 @@
+//! Bank-hash computation, byte-identical to agave `v4.0.0-beta.7`.
+//!
+//! At this version the bank hash is purely the **accounts lattice hash** (the
+//! older Merkle accounts-delta-hash is gone). The lattice hash is homomorphic,
+//! so the cumulative hash over the *entire* account state is maintained with a
+//! single 2 KiB accumulator: each modified account mixes its pre-image out and
+//! its post-image in. The accumulator is seeded once from the snapshot
+//! manifest's `accounts_lt_hash` (`bm_snapshot::ManifestSeed`), never by
+//! re-hashing the full account set.
+//!
+//! Reference (agave v4.0.0-beta.7):
+//! - `runtime/src/bank.rs::hash_internal_state`
+//! - `accounts-db/src/accounts_db.rs::{lt_hash_account, hash_account_helper}`
+
+use solana_account::ReadableAccount;
+use solana_hash::Hash;
+use solana_lattice_hash::lt_hash::LtHash;
+use solana_pubkey::Pubkey;
+
+/// Per-account lattice hash, matching agave's `AccountsDb::lt_hash_account`.
+///
+/// A zero-lamport account hashes to the lattice identity (it contributes
+/// nothing to the cumulative hash). Otherwise the blake3 input is, in order,
+/// `lamports (LE) ‖ data ‖ executable (u8) ‖ owner ‖ pubkey`. `rent_epoch` is
+/// deliberately absent — agave does not hash it, so bm storing it as 0 is fine.
+pub fn account_lt_hash(pubkey: &Pubkey, account: &impl ReadableAccount) -> LtHash {
+    if account.lamports() == 0 {
+        return LtHash::identity();
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&account.lamports().to_le_bytes());
+    hasher.update(account.data());
+    hasher.update(&[account.executable() as u8]);
+    hasher.update(account.owner().as_ref());
+    hasher.update(pubkey.as_ref());
+    LtHash::with(&hasher)
+}
+
+/// Cumulative accounts lattice hash, maintained incrementally across slots.
+#[derive(Clone)]
+pub struct AccountsLtHash(LtHash);
+
+impl AccountsLtHash {
+    /// Seed from the snapshot manifest's frozen lattice hash. The raw `[u16;
+    /// 1024]` is `bm_snapshot::AccountsLtHashSeed.0`.
+    pub fn from_seed(seed: [u16; LtHash::NUM_ELEMENTS]) -> Self {
+        Self(LtHash(seed))
+    }
+
+    /// Apply one account's change for the current slot. `old`/`new` are the
+    /// pre/post states; pass `None` for an account that did not previously
+    /// exist (creation) or no longer exists (deletion). A `None`, zero-lamport,
+    /// or default account contributes the identity element, so the three cases
+    /// fall out naturally: create = mix_in(new), delete = mix_out(old),
+    /// update = mix_out(old) + mix_in(new).
+    pub fn apply<A: ReadableAccount>(
+        &mut self,
+        pubkey: &Pubkey,
+        old: Option<&A>,
+        new: Option<&A>,
+    ) {
+        if let Some(old) = old {
+            self.0.mix_out(&account_lt_hash(pubkey, old));
+        }
+        if let Some(new) = new {
+            self.0.mix_in(&account_lt_hash(pubkey, new));
+        }
+    }
+
+    /// The 2048-byte little-endian serialization the bank hash mixes in
+    /// (agave casts the `[u16; 1024]` via bytemuck on LE platforms).
+    fn lt_bytes(&self) -> [u8; LtHash::NUM_ELEMENTS * 2] {
+        let mut bytes = [0u8; LtHash::NUM_ELEMENTS * 2];
+        for (i, v) in self.0.0.iter().enumerate() {
+            bytes[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// blake3 checksum of the lattice hash (mainly for logging / parity with
+    /// agave's `accounts_lt_hash checksum` line).
+    pub fn checksum(&self) -> [u8; 32] {
+        self.0.checksum().0
+    }
+}
+
+/// Assemble the slot's bank hash, matching `Bank::hash_internal_state`.
+///
+/// `hash = sha256(parent_hash ‖ signature_count_le ‖ last_blockhash)`, then
+/// `hash = sha256(hash ‖ accounts_lt_hash_bytes)`. Hard-fork mixing is omitted:
+/// it only applies at hard-fork slots, which an intra-epoch catch-up replay
+/// does not cross.
+pub fn bank_hash(
+    parent_hash: &Hash,
+    signature_count: u64,
+    last_blockhash: &Hash,
+    accounts_lt_hash: &AccountsLtHash,
+) -> Hash {
+    let stage1 = sha256v(&[
+        parent_hash.as_ref(),
+        &signature_count.to_le_bytes(),
+        last_blockhash.as_ref(),
+    ]);
+    sha256v(&[stage1.as_ref(), &accounts_lt_hash.lt_bytes()])
+}
+
+fn sha256v(slices: &[&[u8]]) -> Hash {
+    // Bridge by bytes in case solana-sha256-hasher's `Hash` ever resolves to a
+    // different solana-hash version than ours; the 32-byte digest is invariant.
+    Hash::new_from_array(solana_sha256_hasher::hashv(slices).to_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solana_account::{AccountSharedData, WritableAccount};
+
+    // agave lattice-hash golden vectors (lt_hash/src/lt_hash.rs test_hello_world)
+    // — proves LtHash::with + checksum behave identically in our dep tree.
+    #[test]
+    fn lt_hash_hello_checksum_matches_agave() {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"hello");
+        let checksum = LtHash::with(&hasher).checksum();
+        assert_eq!(
+            checksum.0,
+            [
+                79, 156, 26, 184, 156, 205, 94, 208, 182, 235, 33, 147, 111, 153, 229, 152, 207,
+                133, 75, 109, 182, 198, 119, 61, 11, 81, 41, 70, 24, 87, 100, 85,
+            ]
+        );
+    }
+
+    #[test]
+    fn zero_lamport_account_is_identity() {
+        let acct = AccountSharedData::default();
+        assert_eq!(account_lt_hash(&Pubkey::new_unique(), &acct), LtHash::identity());
+    }
+
+    // Homomorphism: creating then deleting an account returns the accumulator to
+    // its seed, and an update equals delete-old + create-new.
+    #[test]
+    fn apply_is_invertible_and_order_independent() {
+        let seed = [0x1234u16; LtHash::NUM_ELEMENTS];
+        let pk = Pubkey::new_unique();
+        let mut a = AccountSharedData::default();
+        a.set_lamports(100);
+        a.set_data_from_slice(&[1, 2, 3]);
+
+        // create then delete == identity transform
+        let mut acc = AccountsLtHash::from_seed(seed);
+        acc.apply(&pk, None, Some(&a));
+        acc.apply(&pk, Some(&a), None);
+        assert_eq!(acc.checksum(), AccountsLtHash::from_seed(seed).checksum());
+
+        // update (old->new) == mix_out(old) then mix_in(new), regardless of how
+        // we decompose it
+        let mut b = a.clone();
+        b.set_lamports(250);
+        let mut one_step = AccountsLtHash::from_seed(seed);
+        one_step.apply(&pk, Some(&a), Some(&b));
+        let mut two_step = AccountsLtHash::from_seed(seed);
+        two_step.apply(&pk, Some(&a), None);
+        two_step.apply(&pk, None, Some(&b));
+        assert_eq!(one_step.checksum(), two_step.checksum());
+    }
+
+    #[test]
+    fn bank_hash_is_deterministic() {
+        let acc = AccountsLtHash::from_seed([7u16; LtHash::NUM_ELEMENTS]);
+        let parent = Hash::new_unique();
+        let blockhash = Hash::new_unique();
+        let h1 = bank_hash(&parent, 42, &blockhash, &acc);
+        let h2 = bank_hash(&parent, 42, &blockhash, &acc);
+        assert_eq!(h1, h2);
+        // signature_count is part of the preimage
+        assert_ne!(h1, bank_hash(&parent, 43, &blockhash, &acc));
+    }
+}

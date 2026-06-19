@@ -1,11 +1,14 @@
 //! SVM-direct replay layer.
 
 pub mod alt;
+pub mod bankhash;
 pub mod callback;
 pub mod driver;
+pub mod features;
 pub mod feed;
 pub mod overlay;
 pub mod sysvars;
+pub mod timestamp;
 
 pub use alt::StoreAddressLoader;
 pub use callback::StoreCallback;
