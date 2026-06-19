@@ -214,7 +214,8 @@ impl ReplayDriver {
 
         let config = TransactionProcessingConfig {
             recording_config: ExecutionRecordingConfig {
-                enable_log_recording: false,
+                // DIAG (temporary): on for ALT-create failure logs in commit_results.
+                enable_log_recording: true,
                 enable_return_data_recording: false,
                 enable_cpi_recording: false,
                 enable_transaction_balance_recording: false,
@@ -254,13 +255,37 @@ impl ReplayDriver {
         txs: &[SanitizedTransaction],
         output: &LoadAndExecuteSanitizedTransactionsOutput,
     ) -> Result<(), OverlayError> {
+        // DIAG (temporary): surface the fate of txs that invoke the ALT program
+        // (Core BPF) — createLookupTable/extendLookupTable. Distinguishes a load
+        // failure (program didn't resolve) from an execution failure (ran + errored).
+        let alt_program = solana_sdk_ids::address_lookup_table::id();
         let mut writes = HashMap::new();
         for (tx, result) in txs.iter().zip(output.processing_results.iter()) {
+            let touches_alt = tx.message().account_keys().iter().any(|k| k == &alt_program);
             let Ok(processed) = result else {
+                if touches_alt {
+                    tracing::warn!(target: "alt_diag", slot, sig = %tx.signature(), err = ?result.as_ref().err(), "ALT_TX_NOT_PROCESSED");
+                }
                 continue;
             };
             match processed {
                 ProcessedTransaction::Executed(executed) => {
+                    if touches_alt {
+                        if executed.was_successful() {
+                            tracing::warn!(target: "alt_diag", slot, sig = %tx.signature(), "ALT_TX_OK");
+                        } else {
+                            let logs: Vec<String> = executed
+                                .execution_details
+                                .log_messages
+                                .iter()
+                                .flatten()
+                                .rev()
+                                .take(4)
+                                .cloned()
+                                .collect();
+                            tracing::warn!(target: "alt_diag", slot, sig = %tx.signature(), status = ?executed.execution_details.status, ?logs, "ALT_TX_EXEC_FAIL");
+                        }
+                    }
                     if executed.was_successful() {
                         for (index, (pubkey, account)) in
                             executed.loaded_transaction.accounts.iter().enumerate()
@@ -278,6 +303,9 @@ impl ReplayDriver {
                     }
                 }
                 ProcessedTransaction::FeesOnly(fees_only) => {
+                    if touches_alt {
+                        tracing::warn!(target: "alt_diag", slot, sig = %tx.signature(), err = ?fees_only.load_error, "ALT_TX_FEESONLY");
+                    }
                     for (pubkey, account) in fees_only.rollback_accounts.iter() {
                         writes.insert(*pubkey, account.clone());
                     }
