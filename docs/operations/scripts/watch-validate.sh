@@ -34,6 +34,17 @@ for i in $(seq 1 720); do          # up to ~6h @ 30s
   MIS=$(echo "$WIN" | grep -aoE "bankhash_mismatched=[0-9]+" | grep -aoE "[0-9]+")
   REPL=$(grep -ac "slot replayed" "$LOG" 2>/dev/null || echo 0)
   SKIP=$(grep -aciE "slot replay failed|slot replay panicked" "$LOG" 2>/dev/null || echo 0)
+
+  # SUCCESS: bank hashes now reconcile against cluster votes. 10 matches rules
+  # out a coincidental single-slot match — a correct delta matches ~every slot.
+  if [ "${MAT:-0}" -ge 10 ]; then
+    { echo "=== SUCCESS $(date -u +%FT%TZ) — bank-hash matches cluster ==="
+      echo "$CUR matched=$MAT mismatched=${MIS:-?} replayed=$REPL skipped=$SKIP"
+      grep -a "bank-hash MATCH (first)" "$LOG" | head -1 | strip
+      echo "=== DONE_VALIDATE ==="; } > "$OUT"
+    exit 0
+  fi
+
   echo "[$i] $(date -u +%FT%TZ) $CUR replayed=$REPL skipped=$SKIP bankhash matched=${MAT:-?} mismatched=${MIS:-?}" >> "$OUT"
 
   pgrep -x bm >/dev/null || { { echo "=== BM_DOWN $(date -u +%FT%TZ) $CUR replayed=$REPL skipped=$SKIP ===";

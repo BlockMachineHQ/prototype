@@ -206,6 +206,7 @@ impl ReplayDriver {
             read_sysvar_account(&store, &sysvar::slot_hashes::id()),
             read_sysvar::<SlotHistory>(&store, &sysvar::slot_history::id()),
             read_sysvar_account(&store, &sysvar::slot_history::id()),
+            read_sysvar_account(&store, &sysvar::recent_blockhashes::id()),
             epoch_schedule.clone(),
             ns_per_slot,
         );
@@ -529,8 +530,15 @@ impl ReplayDriver {
         if incinerator_touched {
             writes.push((incinerator::id(), fees::incinerated()));
         }
-        // SlotHistory marks the current slot present (agave does this in freeze).
-        writes.push(self.sysvars.lock().unwrap().finalize(slot, &self.rent));
+        // SlotHistory marks the current slot present and RecentBlockhashes
+        // registers this slot's blockhash (agave does both in freeze / at the
+        // block boundary); the driver mixes both into the lattice below.
+        writes.extend(
+            self.sysvars
+                .lock()
+                .unwrap()
+                .finalize(slot, last_blockhash, &self.rent),
+        );
 
         self.apply_writes(slot, writes)?;
 

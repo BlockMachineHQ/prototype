@@ -8,7 +8,7 @@
 //! and the `create_account_with_fields` / `adjust_sysvar_balance_for_rent`
 //! account-construction path.
 //!
-//! Per intra-epoch slot (no epoch boundary, no hard fork) exactly three sysvar
+//! Per intra-epoch slot (no epoch boundary, no hard fork) exactly four sysvar
 //! accounts change:
 //!
 //! - **SlotHashes** (at bank construction) — `add(parent_slot, parent_bank_hash)`.
@@ -21,13 +21,18 @@
 //!   clamped to never decrease; `epoch_start_timestamp` carried forward
 //!   intra-epoch. 40 bytes.
 //! - **SlotHistory** (at freeze) — `add(slot)` for the current slot. 131 097 bytes.
+//! - **RecentBlockhashes** (at the block boundary) — `register_recent_blockhash`
+//!   prepends the slot's blockhash (newest-first, lamports_per_signature 5000)
+//!   and rewrites the account. Deprecated for execution READS, but agave STILL
+//!   rewrites the ACCOUNT every slot (`update_recent_blockhashes`), so it is part
+//!   of the slot's accounts-delta and MUST be reproduced for the bank hash to
+//!   match. 6008 bytes (150 entries), zero-padded.
 //!
 //! Deliberately NOT rewritten intra-epoch (agave no-ops them): StakeHistory and
-//! LastRestartSlot (epoch-boundary / hard-fork only) and RecentBlockhashes
-//! (deprecated; our nonce-less check-results bypass age validation). The
-//! snapshot's accounts for those carry forward unchanged.
+//! LastRestartSlot (epoch-boundary / hard-fork only). The snapshot's accounts for
+//! those carry forward unchanged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use solana_account::{AccountSharedData, ReadableAccount};
@@ -51,6 +56,13 @@ const SLOT_HASHES_LEN: usize = 20_488;
 const SLOT_HISTORY_LEN: usize = 131_097;
 /// Clock has no `size_of` override; its serialized length is constant (40).
 const CLOCK_LEN: usize = 40;
+/// RecentBlockhashes golden `size_of`: `8` (vec len) + `MAX_RECENT_BLOCKHASHES`
+/// × `40` (32-byte hash + 8-byte lamports_per_signature) = 6008.
+const RECENT_BLOCKHASHES_LEN: usize = 6008;
+const MAX_RECENT_BLOCKHASHES: usize = 150;
+/// mainnet `fee_rate_governor.lamports_per_signature`, registered with every
+/// blockhash (constant; the fee governor has not moved off the default).
+const LAMPORTS_PER_SIGNATURE: u64 = 5000;
 
 /// `warp_timestamp_again` has been active on mainnet for years, so the
 /// stake-weighted timestamp always runs with the u64-fix path.
@@ -72,6 +84,11 @@ pub struct SlotSysvars {
     slot_hashes_account: AccountSharedData,
     slot_history: SlotHistory,
     slot_history_account: AccountSharedData,
+    /// RecentBlockhashes account template (inherited owner / rent-exempt lamports)
+    /// plus the running newest-first `(blockhash, lamports_per_signature)` ring,
+    /// seeded from the snapshot account and extended one entry per slot.
+    recent_blockhashes_account: AccountSharedData,
+    recent_blockhashes: VecDeque<(Hash, u64)>,
 }
 
 impl SlotSysvars {
@@ -83,9 +100,11 @@ impl SlotSysvars {
         slot_hashes_account: AccountSharedData,
         slot_history: SlotHistory,
         slot_history_account: AccountSharedData,
+        recent_blockhashes_account: AccountSharedData,
         epoch_schedule: EpochSchedule,
         ns_per_slot: u128,
     ) -> Self {
+        let recent_blockhashes = parse_recent_blockhashes(recent_blockhashes_account.data());
         Self {
             epoch_schedule,
             ns_per_slot,
@@ -95,6 +114,8 @@ impl SlotSysvars {
             slot_hashes_account,
             slot_history,
             slot_history_account,
+            recent_blockhashes_account,
+            recent_blockhashes,
         }
     }
 
@@ -131,12 +152,36 @@ impl SlotSysvars {
         ]
     }
 
-    /// Freeze-time sysvar rewrite: SlotHistory marks `slot` present.
-    pub fn finalize(&mut self, slot: Slot, rent: &Rent) -> (Pubkey, AccountSharedData) {
+    /// Freeze-time sysvar rewrites: SlotHistory marks `slot` present, and the
+    /// slot's `blockhash` is registered into RecentBlockhashes (agave's
+    /// `register_recent_blockhash` at the block boundary). Both accounts are part
+    /// of the slot's accounts-delta; the driver mixes them into the lattice.
+    pub fn finalize(
+        &mut self,
+        slot: Slot,
+        blockhash: Hash,
+        rent: &Rent,
+    ) -> Vec<(Pubkey, AccountSharedData)> {
         self.slot_history.add(slot);
-        let account =
+        let slot_history_account =
             sysvar_account(&self.slot_history_account, &self.slot_history, SLOT_HISTORY_LEN, rent);
-        (sysvar::slot_history::id(), account)
+
+        // Prepend this slot's blockhash (newest-first) and re-serialize. `old`
+        // entries past 150 fall off the back, matching the BlockhashQueue ring.
+        self.recent_blockhashes
+            .push_front((blockhash, LAMPORTS_PER_SIGNATURE));
+        self.recent_blockhashes.truncate(MAX_RECENT_BLOCKHASHES);
+        let recent_blockhashes_account = sysvar_account_from_bytes(
+            &self.recent_blockhashes_account,
+            &serialize_recent_blockhashes(&self.recent_blockhashes),
+            RECENT_BLOCKHASHES_LEN,
+            rent,
+        );
+
+        vec![
+            (sysvar::slot_history::id(), slot_history_account),
+            (sysvar::recent_blockhashes::id(), recent_blockhashes_account),
+        ]
     }
 
     /// Mirror of `Bank::update_clock` + `get_timestamp_estimate` (intra-epoch).
@@ -209,9 +254,20 @@ fn sysvar_account<T: serde::Serialize>(
     rent: &Rent,
 ) -> AccountSharedData {
     let serialized = bincode::serialize(value).expect("serialize sysvar");
+    sysvar_account_from_bytes(template, &serialized, size_of, rent)
+}
+
+/// As `sysvar_account`, but for a value already serialized to bytes (the
+/// RecentBlockhashes account, whose agave-exact layout we build by hand).
+fn sysvar_account_from_bytes(
+    template: &AccountSharedData,
+    serialized: &[u8],
+    size_of: usize,
+    rent: &Rent,
+) -> AccountSharedData {
     let data_len = size_of.max(serialized.len());
     let mut data = vec![0u8; data_len];
-    data[..serialized.len()].copy_from_slice(&serialized);
+    data[..serialized.len()].copy_from_slice(serialized);
 
     // A pre-existing account would never be missing here (the snapshot carries
     // every sysvar), so the template's lamports/rent_epoch are the inherited
@@ -222,6 +278,43 @@ fn sysvar_account<T: serde::Serialize>(
     let mut account = AccountSharedData::new(lamports, 0, &sysvar::id());
     account.set_data_from_slice(&data);
     account
+}
+
+/// Parse the RecentBlockhashes sysvar account into a newest-first ring of
+/// `(blockhash, lamports_per_signature)`. The on-account layout mirrors agave's
+/// bincode `RecentBlockhashes(Vec<Entry>)`: a u64 count (LE) followed by each
+/// `Entry` as `Hash(32) ‖ lamports_per_signature(u64 LE)`, then zero padding.
+/// Entry 0 is the most recent (the BlockhashQueue sorts by descending
+/// `hash_index` into the account).
+fn parse_recent_blockhashes(data: &[u8]) -> VecDeque<(Hash, u64)> {
+    if data.len() < 8 {
+        return VecDeque::new();
+    }
+    let count = u64::from_le_bytes(data[0..8].try_into().unwrap()) as usize;
+    let mut entries = VecDeque::with_capacity(count.min(MAX_RECENT_BLOCKHASHES));
+    let mut off = 8;
+    for _ in 0..count {
+        if off + 40 > data.len() {
+            break;
+        }
+        let hash = Hash::new_from_array(data[off..off + 32].try_into().unwrap());
+        let lamports_per_signature = u64::from_le_bytes(data[off + 32..off + 40].try_into().unwrap());
+        entries.push_back((hash, lamports_per_signature));
+        off += 40;
+    }
+    entries
+}
+
+/// Serialize a newest-first ring back to agave's on-account byte layout (before
+/// zero-padding to the golden size).
+fn serialize_recent_blockhashes(entries: &VecDeque<(Hash, u64)>) -> Vec<u8> {
+    let mut data = Vec::with_capacity(8 + entries.len() * 40);
+    data.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    for (hash, lamports_per_signature) in entries {
+        data.extend_from_slice(hash.as_ref());
+        data.extend_from_slice(&lamports_per_signature.to_le_bytes());
+    }
+    data
 }
 
 #[cfg(test)]
@@ -248,6 +341,8 @@ mod tests {
             AccountSharedData::new(rent.minimum_balance(SLOT_HASHES_LEN), 0, &owner);
         let slot_history_account =
             AccountSharedData::new(rent.minimum_balance(SLOT_HISTORY_LEN), 0, &owner);
+        let recent_blockhashes_account =
+            AccountSharedData::new(rent.minimum_balance(RECENT_BLOCKHASHES_LEN), 0, &owner);
         let sysvars = SlotSysvars::new(
             clock,
             clock_account,
@@ -255,6 +350,7 @@ mod tests {
             slot_hashes_account,
             SlotHistory::default(),
             slot_history_account,
+            recent_blockhashes_account,
             epoch_schedule.clone(),
             400_000_000, // 400ms in ns
         );
@@ -338,14 +434,47 @@ mod tests {
     }
 
     #[test]
-    fn finalize_adds_slot_to_padded_history() {
+    fn finalize_adds_slot_to_padded_history_and_registers_blockhash() {
         let (mut sysvars, _, seed_slot) = seed();
         let rent = Rent::default();
         let slot = seed_slot + 5;
-        let (id, account) = sysvars.finalize(slot, &rent);
-        assert_eq!(id, sysvar::slot_history::id());
-        assert_eq!(account.data().len(), SLOT_HISTORY_LEN);
-        let history: SlotHistory = bincode::deserialize(account.data()).unwrap();
+        let blockhash = Hash::new_unique();
+        let writes = sysvars.finalize(slot, blockhash, &rent);
+
+        // SlotHistory marks the slot present, padded to the golden length.
+        assert_eq!(writes[0].0, sysvar::slot_history::id());
+        assert_eq!(writes[0].1.data().len(), SLOT_HISTORY_LEN);
+        let history: SlotHistory = bincode::deserialize(writes[0].1.data()).unwrap();
         assert_eq!(history.check(slot), solana_slot_history::Check::Found);
+
+        // RecentBlockhashes prepends this slot's blockhash newest-first, padded.
+        assert_eq!(writes[1].0, sysvar::recent_blockhashes::id());
+        assert_eq!(writes[1].1.data().len(), RECENT_BLOCKHASHES_LEN);
+        let entries = parse_recent_blockhashes(writes[1].1.data());
+        assert_eq!(entries.front(), Some(&(blockhash, LAMPORTS_PER_SIGNATURE)));
+    }
+
+    #[test]
+    fn recent_blockhashes_byte_layout_and_roundtrip() {
+        // u64 count (LE) then each entry as Hash(32) ‖ lamports_per_signature(u64
+        // LE) — agave's bincode `RecentBlockhashes(Vec<Entry>)` layout.
+        let h0 = Hash::new_from_array([9u8; 32]);
+        let h1 = Hash::new_from_array([3u8; 32]);
+        let mut ring = VecDeque::new();
+        ring.push_back((h0, LAMPORTS_PER_SIGNATURE));
+        ring.push_back((h1, LAMPORTS_PER_SIGNATURE));
+
+        let bytes = serialize_recent_blockhashes(&ring);
+        assert_eq!(bytes.len(), 8 + 2 * 40);
+        assert_eq!(&bytes[0..8], &2u64.to_le_bytes());
+        assert_eq!(&bytes[8..40], &[9u8; 32]);
+        assert_eq!(&bytes[40..48], &LAMPORTS_PER_SIGNATURE.to_le_bytes());
+        assert_eq!(&bytes[48..80], &[3u8; 32]);
+        assert_eq!(parse_recent_blockhashes(&bytes), ring);
+
+        // Trailing zero padding (as on the real account) is ignored on parse.
+        let mut padded = bytes.clone();
+        padded.resize(RECENT_BLOCKHASHES_LEN, 0);
+        assert_eq!(parse_recent_blockhashes(&padded), ring);
     }
 }
