@@ -261,6 +261,23 @@ impl ReplayDriver {
         bh.bank_hashes.iter().min_by_key(|(s, _)| **s).map(|(s, h)| (*s, *h))
     }
 
+    /// Frozen `(vote_pubkey → delegated_stake)` + total active stake for the
+    /// snapshot epoch, feeding the oracle's stake-weighted DUPLICATE_THRESHOLD
+    /// check. `None` when bank-hash tracking is disabled (no manifest seed) —
+    /// then there are no computed hashes to reconcile against anyway. The total
+    /// is the manifest's frozen `epoch_total_stake`, the same denominator agave
+    /// uses for duplicate confirmation.
+    pub fn epoch_stake_weights(&self) -> Option<(HashMap<Pubkey, u64>, u64)> {
+        let guard = lock_recover(&self.bankhash);
+        let bh = guard.as_ref()?;
+        let weights = bh
+            .epoch_stakes
+            .iter()
+            .map(|(vote_pubkey, (stake, _))| (*vote_pubkey, *stake))
+            .collect();
+        Some((weights, self.epoch_total_stake))
+    }
+
     /// Synthesize the per-slot sysvars for `slot`, mix them into the lattice,
     /// advance the SVM processor to this slot, and refresh the sysvar cache —
     /// BEFORE the slot's transactions execute (mirrors agave's

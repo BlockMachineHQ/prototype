@@ -258,14 +258,18 @@ lib/
     src/oracle.rs          Vote oracle — FREE bank-hash verification: every replayed
                            vote tx carries the bank hash of the slot it votes on, so
                            cluster (slot → attested hash) vs computed (slot → bm's
-                           hash) reconcile from the tx stream, no external RPC. A
-                           reconciled mismatch is FATAL — the feed halts like agave's
-                           freeze_and_verify_bank_hash (see Fidelity discipline). A
-                           clean run is one where every reconciled slot matches.
-                           (Caveat: the cluster hash is first-vote-wins, NOT yet
-                           stake-weighted; agave waits for DUPLICATE_THRESHOLD 52%
-                           stake — closing that gap is the path to halting only on a
-                           supermajority-confirmed divergence.)
+                           hash) reconcile from the tx stream, no external RPC. The
+                           cluster hash is STAKE-WEIGHTED: per (slot, hash) it tallies
+                           distinct-voter delegated stake (frozen epoch stakes) and a
+                           slot reconciles only once one hash crosses agave's
+                           DUPLICATE_THRESHOLD (52%, a strict majority → unique) —
+                           mirroring cluster_info_vote_listener's VoteStakeTracker, not
+                           first-vote-wins, so minority-fork / off-canonical votes
+                           never trigger a halt. A reconciled (supermajority-confirmed)
+                           mismatch is FATAL — the feed halts like agave's
+                           freeze_and_verify_bank_hash and exits the process non-zero
+                           (see Fidelity discipline). A clean run is one where every
+                           reconciled slot matches.
 ```
 
 ## Runtime phases (`bin/bm/src/main.rs`)

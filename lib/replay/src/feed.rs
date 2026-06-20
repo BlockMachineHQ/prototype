@@ -63,8 +63,9 @@ struct SlotOutcome {
     /// bm's computed bank hash for this slot (None if bank-hash tracking is off
     /// or the slot had no blockhash to finalize against).
     computed_hash: Option<Hash>,
-    /// `(voted_slot, attested_bank_hash)` harvested from this slot's vote txs.
-    votes: Vec<(Slot, Hash)>,
+    /// `(vote_account, voted_slot, attested_bank_hash)` harvested from this
+    /// slot's vote txs. The vote account is the oracle's stake-weight key.
+    votes: Vec<(Pubkey, Slot, Hash)>,
 }
 
 struct FeedStats {
@@ -119,11 +120,14 @@ fn run(
     let mut slots: BTreeMap<Slot, Slot> = BTreeMap::new();
     let mut stats = FeedStats::default();
 
-    // Vote oracle: cluster-attested bank hashes vs bm's computed ones. The floor
-    // is the snapshot slot — votes for earlier slots are irrelevant. Seed it with
-    // the snapshot slot's manifest hash so the first cluster votes (which lag,
-    // referencing recent slots) cross-check the manifest hash too.
-    let mut oracle = Oracle::new(driver.current_slot());
+    // Vote oracle: cluster-attested bank hashes vs bm's computed ones, weighted
+    // by the frozen epoch stakes so a slot reconciles only once vote accounts
+    // holding > DUPLICATE_THRESHOLD (52%) of stake agree on a hash — not on the
+    // first vote seen. The floor is the snapshot slot — votes for earlier slots
+    // are irrelevant. Seed it with the snapshot slot's manifest hash so the first
+    // cluster votes (which lag, referencing recent slots) cross-check it too.
+    let (stakes, total_stake) = driver.epoch_stake_weights().unwrap_or_default();
+    let mut oracle = Oracle::new(driver.current_slot(), stakes, total_stake);
     if let Some((slot, hash)) = driver.snapshot_bank_hash() {
         oracle.observe_computed(slot, hash);
     }
@@ -144,10 +148,9 @@ fn run(
                             slot,
                             first = *parent_slot,
                             second = complete.parent_slot,
-                            "replay feed failed"
+                            "replay feed halted — slot reported two parents (ambiguous chain)"
                         );
-                        exit.store(true, Ordering::Relaxed);
-                        break;
+                        fatal_halt(&exit);
                     }
                 } else {
                     slots.insert(slot, complete.parent_slot);
@@ -163,9 +166,8 @@ fn run(
                     &mut stats,
                     &mut oracle,
                 ) {
-                    tracing::error!(%error, "replay feed failed");
-                    exit.store(true, Ordering::Relaxed);
-                    break;
+                    tracing::error!(%error, "replay feed halted — fatal divergence");
+                    fatal_halt(&exit);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -174,6 +176,21 @@ fn run(
 
         maybe_log(&mut stats, &slots, driver.current_slot(), &oracle);
     }
+}
+
+/// Terminate the whole process on a fatal replay divergence. Mirrors agave:
+/// `ValidatorError::BankHashMismatch` (`core/src/validator.rs`) aborts the
+/// validator and `replay_stage` exits with code 1 on unrecoverable conditions —
+/// neither logs-and-continues, because every later slot would build on diverged
+/// state. Flipping the shared `exit` alone is not enough here: the main thread is
+/// parked on the 24 h watchdog and sibling ingest/repair threads keep spinning,
+/// so the process would wedge instead of failing. Flip `exit` (so anything that
+/// does observe it stops) then exit non-zero. The fatal log has already been
+/// emitted by the caller; the fmt subscriber writes stderr synchronously, so it
+/// is flushed before this returns.
+fn fatal_halt(exit: &Arc<AtomicBool>) -> ! {
+    exit.store(true, Ordering::Relaxed);
+    std::process::exit(1);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -254,8 +271,8 @@ fn reconcile_oracle(
     {
         check_reconcile(r)?;
     }
-    for (voted_slot, hash) in &outcome.votes {
-        if let Some(r) = oracle.observe_cluster_vote(*voted_slot, *hash) {
+    for (voter, voted_slot, hash) in &outcome.votes {
+        if let Some(r) = oracle.observe_cluster_vote(*voter, *voted_slot, *hash) {
             check_reconcile(r)?;
         }
     }
