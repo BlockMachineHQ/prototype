@@ -1085,10 +1085,12 @@ dependencies = [
  "bincode",
  "bm-gossip",
  "bm-replay",
+ "bm-rpc",
  "bm-shred",
  "bm-snapshot",
  "bm-store",
  "clap 4.6.1",
+ "crossbeam-channel",
  "ctrlc",
  "dotenvy",
  "solana-account",
@@ -1185,6 +1187,21 @@ dependencies = [
  "solana-zk-token-proof-program",
  "thiserror 2.0.18",
  "tracing",
+]
+
+[[package]]
+name = "bm-rpc"
+version = "0.1.0"
+dependencies = [
+ "bm-shred",
+ "crossbeam-channel",
+ "serde",
+ "serde_json",
+ "solana-clock",
+ "solana-nohash-hasher",
+ "solana-pubkey 4.1.0",
+ "tracing",
+ "ureq",
 ]
 
 [[package]]
@@ -5523,13 +5540,12 @@ name = "shred-probe"
 version = "0.1.0"
 dependencies = [
  "bm-gossip",
+ "bm-rpc",
  "bm-shred",
  "clap 4.6.1",
  "crossbeam-channel",
  "ctrlc",
  "dotenvy",
- "serde",
- "serde_json",
  "solana-clock",
  "solana-keypair",
  "solana-ledger",
@@ -5539,7 +5555,6 @@ dependencies = [
  "solana-streamer",
  "tracing",
  "tracing-subscriber",
- "ureq",
 ]
 
 [[package]]

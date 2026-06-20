@@ -1,19 +1,22 @@
 //! Polls `getSlot` on a fixed cadence, slides the prefilter window to bracket
 //! the live tip, and refreshes the leader map when the window leaves its
 //! covered range (or on a periodic floor). This is the crucial difference from
-//! `bm`, which anchors the window to a stale snapshot slot: here the window
-//! tracks the tip, so live turbine actually passes the prefilter.
+//! anchoring the window to a stale snapshot slot: here the window tracks the
+//! tip, so live turbine actually passes the prefilter.
+//!
+//! The tracker publishes the observed tip into a caller-supplied
+//! `Arc<AtomicU64>` so consumers (a probe's observer, bm's bootstrap) can read
+//! it without this crate knowing anything about them.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bm_shred::{SharedSlotPubkeys, ShredFilterState};
 use solana_clock::Slot;
 
-use crate::observer::Shared;
-use crate::rpc::Rpc;
+use crate::Rpc;
 
 /// Fetch the leader map this many slots wider than the prefilter window on each
 /// side, so the sliding window stays inside coverage for ~MARGIN/slot-rate
@@ -28,7 +31,7 @@ pub struct Params {
     pub quorum: usize,
     pub poll_interval: Duration,
     pub refresh_interval: Duration,
-    /// `[lo, hi)` already covered by the map `main` built at startup, so the
+    /// `[lo, hi)` already covered by the map the caller built at startup, so the
     /// tracker doesn't immediately re-fetch the same window.
     pub initial_covered: (Slot, Slot),
 }
@@ -37,13 +40,13 @@ pub fn spawn(
     rpc: Rpc,
     filter: ShredFilterState,
     slot_pubkeys: SharedSlotPubkeys,
-    shared: Shared,
+    tip_out: Arc<AtomicU64>,
     params: Params,
     exit: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     Builder::new()
-        .name("shredProbeTip".into())
-        .spawn(move || run(rpc, filter, slot_pubkeys, shared, params, exit))
+        .name("bmTipTracker".into())
+        .spawn(move || run(rpc, filter, slot_pubkeys, tip_out, params, exit))
         .expect("spawn tip tracker")
 }
 
@@ -51,7 +54,7 @@ fn run(
     rpc: Rpc,
     filter: ShredFilterState,
     slot_pubkeys: SharedSlotPubkeys,
-    shared: Shared,
+    tip_out: Arc<AtomicU64>,
     params: Params,
     exit: Arc<AtomicBool>,
 ) {
@@ -71,7 +74,7 @@ fn run(
                 continue;
             }
         };
-        shared.tip.store(tip, Ordering::Relaxed);
+        tip_out.store(tip, Ordering::Relaxed);
 
         let root = tip.saturating_sub(params.behind);
         let max_slot = tip.saturating_add(params.ahead);

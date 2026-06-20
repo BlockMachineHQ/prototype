@@ -96,6 +96,9 @@ struct WindowInner {
     slots: BTreeMap<Slot, SlotMeta>,
     total_segment_bytes: u64,
     rs_cache: ReedSolomonCache,
+    /// Last time the disk-cap guard warned it could not evict without dropping
+    /// the replay frontier — rate-limits that warning off the per-append hot path.
+    last_cap_warn: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -175,6 +178,7 @@ impl ShredWindow {
                 slots: BTreeMap::new(),
                 total_segment_bytes: 0,
                 rs_cache: ReedSolomonCache::default(),
+                last_cap_warn: None,
             })),
         })
     }
@@ -609,6 +613,22 @@ impl WindowInner {
             let Some((&slot, _)) = self.slots.iter().next() else {
                 break;
             };
+            // Frontier-safety: only slots at or below `root` have been replayed
+            // (or were never replayable) and are safe to drop to reclaim old
+            // segments. A slot ABOVE `root` is still owed to the replay feed —
+            // evicting it would silently drop the replay frontier (a hole the
+            // feed builds later state on), which is exactly the corruption the
+            // original unconditional evict-lowest caused. Per fidelity
+            // discipline we refuse, tolerate the overage, and warn that the cap
+            // is undersized for the live `[root, tip]` window. (The only way to
+            // free disk is to drop the oldest — i.e. lowest — slots, since their
+            // shreds live in the reclaimable non-active segments; reclaiming
+            // here without dropping the frontier would require segment
+            // compaction, which is not silent-safe and out of scope.)
+            if slot > self.root {
+                self.warn_cap_exceeded(slot);
+                break;
+            }
             let Some(meta) = self.slots.remove(&slot) else {
                 break;
             };
@@ -624,6 +644,30 @@ impl WindowInner {
             }
         }
         Ok(())
+    }
+
+    /// Rate-limited (10 s) warning that the disk cap is exceeded but the lowest
+    /// retained slot is above the replay root, so evicting it would corrupt
+    /// replay. Off the per-append hot path via `last_cap_warn`.
+    fn warn_cap_exceeded(&mut self, frontier_slot: Slot) {
+        const WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+        let now = Instant::now();
+        let due = self
+            .last_cap_warn
+            .is_none_or(|last| now.duration_since(last) >= WARN_INTERVAL);
+        if !due {
+            return;
+        }
+        self.last_cap_warn = Some(now);
+        tracing::warn!(
+            used_bytes = self.total_segment_bytes,
+            cap_bytes = self.disk_cap_bytes,
+            root = self.root,
+            frontier_slot,
+            "shred window over disk cap but the lowest retained slot is above the replay \
+             root — refusing to evict the replay frontier; raise --shred-disk-cap (disk \
+             will exceed the cap until replay advances the root)",
+        );
     }
 
     fn remove_slot_locations(&mut self, locations: &[(u32, ShredLocation)]) -> Result<()> {
@@ -926,6 +970,50 @@ mod tests {
             .collect();
         assert_eq!(capped, vec![101, 102]);
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disk_cap_never_evicts_above_root() {
+        let dir = temp_dir();
+        // A 1-byte cap puts the window "over cap" the instant any shred lands,
+        // so enforce_disk_cap runs on every append. Root is 100; slot 101 is the
+        // replay frontier the feed will consume next.
+        let window = ShredWindow::open(&dir, 1, 100).unwrap();
+        let keypair = Keypair::new();
+        let shredder = Shredder::new(101, 100, 0, 0).unwrap();
+        let entries = vec![
+            Entry::new(&Hash::default(), 1, Vec::new()),
+            Entry::new(&Hash::default(), 2, Vec::new()),
+        ];
+        let (data, _) = shredder.entries_to_merkle_shreds_for_tests(
+            &keypair,
+            &entries,
+            true,
+            Hash::default(),
+            0,
+            0,
+            &ReedSolomonCache::default(),
+            &mut ProcessShredsStats::default(),
+        );
+
+        let mut completed = false;
+        for shred in &data {
+            if let InsertResult::Completed(_) = window.insert_payload(shred.payload()).unwrap() {
+                completed = true;
+            }
+        }
+
+        // Despite being permanently over the disk cap, slot 101 (above root) was
+        // never evicted: it still completes and decodes off disk. The original
+        // unconditional evict-lowest would have dropped it (the frontier) mid-fill.
+        assert!(
+            completed,
+            "a slot above root must complete, not be evicted under cap pressure"
+        );
+        let (parent, decoded) = window.take_slot(101).unwrap().unwrap();
+        assert_eq!(parent, 100);
+        assert_eq!(decoded, entries);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,7 +1,5 @@
 mod cli;
 mod observer;
-mod rpc;
-mod tip_tracker;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,9 +73,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "no --rpc-peers given; using the default public full-RPC for the leader \
              bootstrap (gossip RPC peers serve only minimal API — no getSlotLeaders)",
         );
-        rpc::Rpc::new(vec![DEFAULT_RPC.to_string()], RPC_TIMEOUT)
+        bm_rpc::Rpc::new(vec![DEFAULT_RPC.to_string()], RPC_TIMEOUT)
     } else {
-        rpc::Rpc::new(rpc_peers, RPC_TIMEOUT)
+        bm_rpc::Rpc::new(rpc_peers, RPC_TIMEOUT)
     };
     // Drop unreachable endpoints up front so the tip poll + leader refresh don't
     // stall on timeouts (matters when --rpc-peers is a long gossip-derived list).
@@ -143,12 +141,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         report_interval,
         exit.clone(),
     ));
-    handles.push(tip_tracker::spawn(
+    handles.push(bm_rpc::tip_tracker::spawn(
         rpc,
         filter.clone(),
         slot_pubkeys.clone(),
-        shared.clone(),
-        tip_tracker::Params {
+        shared.tip.clone(),
+        bm_rpc::tip_tracker::Params {
             behind: leader_window_behind,
             ahead: leader_window_ahead,
             quorum: rpc_quorum,

@@ -17,6 +17,9 @@ bm-store = { path = "lib/store" }
 # SVM-direct replay layer: consumes decoded FEC sets, executes transactions
 # against bm-store via solana-svm, and produces verified bit-identical state.
 bm-replay = { path = "lib/replay" }
+# Hand-rolled JSON-RPC client (getSlot / getSlotLeaders) + tip tracker, shared
+# by bin/shred-probe and bin/bm's parallel snapshot+spool bootstrap.
+bm-rpc = { path = "lib/rpc" }
 # Protobuf-generated Yellowstone types staged for the future gRPC binary.
 # No runtime client or server today; the previous hand-rolled snapshot
 # wire protocol was deleted when bin/bm replaced the snap+desh split.

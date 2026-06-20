@@ -1,19 +1,23 @@
 mod cli;
 mod leaders;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use bm_gossip::GossipTable;
+use bm_shred::{ShredStage, ShredWindow, SlotComplete};
 use bm_snapshot::{AccountsStore, ManifestSeed};
 use clap::Parser;
+use crossbeam_channel::Receiver;
 use solana_account::{Account, AccountSharedData};
 use solana_clock::{Clock, MAX_PROCESSING_AGE, Slot};
 use solana_epoch_schedule::EpochSchedule;
 use solana_leader_schedule::LeaderSchedule;
+use solana_net_utils::PortRange;
 use solana_pubkey::{Pubkey, pubkey};
 use solana_sdk_ids::{stake, vote};
 
@@ -22,6 +26,16 @@ const CLOCK_ID: Pubkey = pubkey!("SysvarC1ock11111111111111111111111111111111");
 /// `SysvarEpochSchedu1e111111111111111111111111`
 const EPOCH_SCHEDULE_ID: Pubkey = pubkey!("SysvarEpochSchedu1e111111111111111111111111");
 const REPLAY_MAX_HOT_ACCOUNTS: usize = 1_000_000;
+
+/// Per-request RPC timeout for the spool-phase leader bootstrap.
+const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Keep at most this many reachable RPC endpoints after the startup probe.
+const RPC_REACHABLE_KEEP: usize = 16;
+/// Parallel workers for the RPC reachability probe.
+const RPC_PROBE_WORKERS: usize = 16;
+/// Default full-RPC endpoint when `--rpc-peers` is unset. Must serve
+/// `getSlotLeaders` (full RPC API) — gossip-discovered validators do not.
+const DEFAULT_RPC: &str = "https://api.mainnet-beta.solana.com";
 
 // Replaying vote transactions makes `solana_vote_program::vote_state` log a
 // multi-KB WARN per dropped lockout — expected noise for a no-consensus replay,
@@ -72,11 +86,22 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         no_repair,
         repair_port,
         repair_validators,
+        rpc_peers,
+        rpc_quorum,
+        leader_window_behind,
+        leader_window_ahead,
+        leader_refresh_interval,
+        tip_poll_interval,
     } = cli::CliArgs::parse();
 
     let extract_dir = ledger_dir.join("extracted");
     let shreds_dir = shreds_dir.unwrap_or_else(|| ledger_dir.join("shreds"));
     let repair_enabled = repair && !no_repair;
+
+    // Shared shutdown flag — created up front so the parallel-bootstrap spool
+    // threads (started during the snapshot download) and the post-store replay
+    // threads observe the same flag.
+    let exit = Arc::new(AtomicBool::new(false));
 
     // Only the leader-schedule bootstrap needs scan_by_owner today, and
     // it asks for stake + vote. Indexing every owner would cost ~50 GiB
@@ -94,20 +119,23 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // lifetime of the open handle.
     tracing::info!("phase 1: snapshot acquisition");
     let probe = bm_snapshot::open_store(&extract_dir)?;
-    let store = if probe.bank_slot() != 0 {
+    let (store, spool): (AccountsStore, Option<Spool>) = if probe.bank_slot() != 0 {
         tracing::info!(
             bank_slot = probe.bank_slot(),
             accounts = probe.len(),
             "rocksdb store populated; skipping gossip + download + unpack",
         );
-        probe
+        (probe, None)
     } else if let Some(archive_paths) = bm_snapshot::find_archive(&snapshot_archives_dir) {
         drop(probe);
         tracing::info!(
             archives = archive_paths.len(),
             "matching snapshot archive pair present; skipping gossip + download",
         );
-        bm_snapshot::unpack(&archive_paths, &extract_dir, &owner_filter)?
+        (
+            bm_snapshot::unpack(&archive_paths, &extract_dir, &owner_filter)?,
+            None,
+        )
     } else {
         drop(probe);
         tracing::info!(?entrypoints, "joining gossip for snapshot discovery");
@@ -118,15 +146,35 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         let snapshot_pair = bm_snapshot::discover(&gossip_table, snapshot_probe_timeout)?;
 
-        // Free CRDS memory before the long download — at ~140 MB/min growth
-        // on mainnet, gossip dominates RSS over a 30-min snapshot stream.
-        gossip_table.shutdown();
-        tracing::info!("gossip shut down; CRDS memory will release");
-
+        // Parallel bootstrap: keep gossip ALIVE (TVU reception needs the socket
+        // advertised via live ContactInfo) and start spooling live turbine to
+        // disk now, so the slots produced *during* the download are already
+        // on-disk + replayable when the store lands. This reintroduces the CRDS
+        // RSS growth the serial path dodged by shutting gossip down here — an
+        // accepted cost: the spool collapses the otherwise-multi-hour repair
+        // catch-up to a small seed gap.
         let full_slot = snapshot_pair.full_slot;
         let full_hash = snapshot_pair.full_hash;
         let incremental_slot = snapshot_pair.incremental_slot;
         let incremental_hash = snapshot_pair.incremental_hash;
+
+        let spool = start_spool(
+            gossip_table,
+            incremental_slot,
+            &shreds_dir,
+            shred_disk_cap_bytes,
+            tvu_port_range,
+            tvu_num_sockets,
+            tvu_recv_buffer_bytes,
+            &rpc_peers,
+            rpc_quorum,
+            leader_window_behind,
+            leader_window_ahead,
+            leader_refresh_interval,
+            tip_poll_interval,
+            exit.clone(),
+        )?;
+
         let archive_paths = bm_snapshot::fetch(
             snapshot_pair,
             &snapshot_archives_dir,
@@ -141,7 +189,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "snapshot pair ready",
         );
 
-        bm_snapshot::unpack(&archive_paths, &extract_dir, &owner_filter)?
+        let store = bm_snapshot::unpack(&archive_paths, &extract_dir, &owner_filter)?;
+        (store, Some(spool))
     };
 
     let store = Arc::new(store);
@@ -304,42 +353,87 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "replay driver ready",
     );
 
-    // ---- Phase 4: fresh gossip + TVU ingest. The snap-phase table was
-    // consumed by shutdown() to bound the CRDS RSS leak across the long
-    // download, so we reconnect here. Costs ~5-10 s of peer discovery; in
-    // exchange gossip is only alive while we actually need it.
-    tracing::info!("phase 4: re-joining gossip for TVU ingest");
-    let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host, None)?;
-    gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
-    gossip_table.print_peers();
+    // ---- Phase 4/5: TVU ingest + replay hand-off.
+    //
+    // Network-fetch path: the spool is already running — gossip is alive and the
+    // disk window is warm with the slots produced during the download. Retire the
+    // tip tracker, swap the RPC schedule for the frozen manifest one, re-anchor
+    // the prefilter at the snapshot slot, and harvest the collector's seed.
+    // Otherwise (reuse / local archive) nothing overlapped the (absent) download:
+    // connect gossip + start TVU cold, with an empty seed.
+    let (gossip_table, mut stage, shred_window, decoded_rx, seed): (
+        GossipTable,
+        ShredStage,
+        ShredWindow,
+        Receiver<SlotComplete>,
+        BTreeMap<Slot, Slot>,
+    ) = match spool {
+        Some(spool) => {
+            tracing::info!(
+                snapshot_slot = spool.snapshot_slot,
+                bank_slot,
+                "phase 4/5: handing the warm spool off to replay",
+            );
+            if spool.snapshot_slot != bank_slot {
+                tracing::warn!(
+                    spool_root = spool.snapshot_slot,
+                    bank_slot,
+                    "spool window root differs from store bank slot (replay uses the bank slot)",
+                );
+            }
+            // Retire the tip tracker so it stops sliding the prefilter + replacing
+            // the RPC schedule — the replay feed owns the prefilter from here.
+            spool.tip_tracker_stop.store(true, Ordering::Relaxed);
+            if let Err(e) = spool.tip_tracker.join() {
+                tracing::warn!(?e, "tip tracker join failed");
+            }
 
-    // ---- Phase 5: TVU ingest. bm_shred::spawn binds sockets, advertises
-    // via ContactInfo, and starts the receiver/prefilter/sigverify/decode
-    // chain. Populate slot_pubkeys immediately so sigverify never sees an
-    // empty map; anchor the prefilter so ancient repair-loop shreds drop.
-    tracing::info!("phase 5: starting TVU shred ingest");
-    let exit = Arc::new(AtomicBool::new(false));
-    let shred_window = bm_shred::ShredWindow::open(&shreds_dir, shred_disk_cap_bytes, bank_slot)?;
+            let stage = spool.stage;
+            stage.slot_pubkeys.replace(slot_pubkeys);
+            stage.filter.set_root(bank_slot);
+            stage.filter.set_max_slot(bank_slot.saturating_add(1024));
+
+            // Stop the collector and take the seed (every slot the window
+            // completed during the download) for the replay feed.
+            spool.collector_stop.store(true, Ordering::Relaxed);
+            let seed = spool.collector.join().unwrap_or_else(|e| {
+                tracing::warn!(?e, "spool collector join failed; replaying without seed");
+                BTreeMap::new()
+            });
+            tracing::info!(seeded_slots = seed.len(), "spool seed harvested");
+
+            (spool.gossip_table, stage, spool.window, spool.decoded_rx, seed)
+        }
+        None => {
+            tracing::info!("phase 4: re-joining gossip for TVU ingest");
+            let gossip_table =
+                GossipTable::connect(identity.clone(), &entrypoints, gossip_host, None)?;
+            gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
+            gossip_table.print_peers();
+
+            tracing::info!("phase 5: starting TVU shred ingest");
+            let shred_window =
+                ShredWindow::open(&shreds_dir, shred_disk_cap_bytes, bank_slot)?;
+            let (stage, decoded_rx) = bm_shred::spawn(
+                &gossip_table,
+                tvu_port_range,
+                tvu_num_sockets,
+                tvu_recv_buffer_bytes,
+                shred_window.clone(),
+                exit.clone(),
+            )?;
+            stage.slot_pubkeys.replace(slot_pubkeys);
+            stage.filter.set_root(bank_slot);
+            stage.filter.set_max_slot(bank_slot.saturating_add(1024));
+            (gossip_table, stage, shred_window, decoded_rx, BTreeMap::new())
+        }
+    };
+
     tracing::info!(
         dir = %shreds_dir.display(),
         disk_cap_bytes = shred_disk_cap_bytes,
         repair_enabled,
         repair_validators = repair_validators.len(),
-        "shred disk window ready",
-    );
-    let (mut stage, decoded_rx) = bm_shred::spawn(
-        &gossip_table,
-        tvu_port_range,
-        tvu_num_sockets,
-        tvu_recv_buffer_bytes,
-        shred_window.clone(),
-        exit.clone(),
-    )?;
-    stage.slot_pubkeys.replace(slot_pubkeys);
-    stage.filter.set_root(bank_slot);
-    stage.filter.set_max_slot(bank_slot.saturating_add(1024));
-
-    tracing::info!(
         advertised = %stage.advertised,
         sockets = tvu_num_sockets,
         "TVU shred ingest running; ctrl-c to stop",
@@ -350,6 +444,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         shred_window.clone(),
         driver,
         stage.filter.clone(),
+        seed,
         exit.clone(),
     ));
     if repair_enabled {
@@ -396,6 +491,138 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     gossip_table.shutdown();
 
     Ok(())
+}
+
+/// Live TVU spool started during the snapshot download (network-fetch path
+/// only). Carries the gossip table (kept alive so the bound TVU socket stays
+/// advertised), the running shred stage + warm disk window, the decode receiver
+/// for the replay hand-off, and the two spool-phase-only threads — the tip
+/// tracker (RPC leader-window slide) and the completion collector — each with a
+/// dedicated stop flag so the hand-off retires them without touching the global
+/// exit.
+struct Spool {
+    gossip_table: GossipTable,
+    stage: ShredStage,
+    window: ShredWindow,
+    decoded_rx: Receiver<SlotComplete>,
+    tip_tracker: JoinHandle<()>,
+    tip_tracker_stop: Arc<AtomicBool>,
+    collector: JoinHandle<BTreeMap<Slot, Slot>>,
+    collector_stop: Arc<AtomicBool>,
+    snapshot_slot: Slot,
+}
+
+/// Bind TVU + bracket the live tip with an RPC `getSlotLeaders` schedule, then
+/// spool verified turbine into a disk window while the snapshot downloads. The
+/// window opens at the snapshot slot `S` so nothing below it is ignored and the
+/// frontier-safe disk cap protects the whole spool; the prefilter is anchored at
+/// the live tip (not `S`) so live turbine actually passes. `gossip_table` is
+/// moved in and kept alive for the duration of the run.
+#[allow(clippy::too_many_arguments)]
+fn start_spool(
+    gossip_table: GossipTable,
+    snapshot_slot: Slot,
+    shreds_dir: &std::path::Path,
+    shred_disk_cap_bytes: u64,
+    tvu_port_range: PortRange,
+    tvu_num_sockets: usize,
+    tvu_recv_buffer_bytes: Option<usize>,
+    rpc_peers: &[String],
+    rpc_quorum: usize,
+    leader_window_behind: u64,
+    leader_window_ahead: u64,
+    leader_refresh_interval: Duration,
+    tip_poll_interval: Duration,
+    exit: Arc<AtomicBool>,
+) -> Result<Spool, Box<dyn std::error::Error + Send + Sync>> {
+    let window = ShredWindow::open(shreds_dir, shred_disk_cap_bytes, snapshot_slot)?;
+    let (stage, decoded_rx) = bm_shred::spawn(
+        &gossip_table,
+        tvu_port_range,
+        tvu_num_sockets,
+        tvu_recv_buffer_bytes,
+        window.clone(),
+        exit.clone(),
+    )?;
+
+    // RPC leader bootstrap bracketing the live tip — the manifest's frozen
+    // schedule isn't available until unpack finishes. getSlotLeaders needs a
+    // full-RPC endpoint (gossip-discovered validators answer -32601); default to
+    // the public one when --rpc-peers is unset.
+    let endpoints = if rpc_peers.is_empty() {
+        tracing::warn!(
+            default = DEFAULT_RPC,
+            "no --rpc-peers; using the default public full-RPC for the spool leader bootstrap",
+        );
+        vec![DEFAULT_RPC.to_string()]
+    } else {
+        rpc_peers.to_vec()
+    };
+    let mut rpc = bm_rpc::Rpc::new(endpoints, RPC_TIMEOUT);
+    rpc.retain_reachable(RPC_REACHABLE_KEEP, RPC_PROBE_WORKERS);
+    if rpc.endpoints().is_empty() {
+        return Err("no reachable RPC endpoints for the spool leader bootstrap".into());
+    }
+
+    let tip = rpc.get_slot()?;
+    let root = tip.saturating_sub(leader_window_behind);
+    let max_slot = tip.saturating_add(leader_window_ahead);
+    let len = max_slot.saturating_sub(root).saturating_add(1);
+    let (initial_map, agreement) = rpc.build_slot_pubkeys(root, len, rpc_quorum)?;
+    stage.slot_pubkeys.replace(initial_map);
+    stage.filter.set_root(root);
+    stage.filter.set_max_slot(max_slot);
+    tracing::info!(
+        tip,
+        root,
+        max_slot,
+        snapshot_slot,
+        endpoints_ok = agreement.endpoints_ok,
+        disagreements = agreement.slots_with_disagreement,
+        advertised = %stage.advertised,
+        cap_bytes = shred_disk_cap_bytes,
+        "spool: TVU bound + advertised, RPC leader map ready, prefilter anchored at live tip",
+    );
+
+    // Tip tracker slides the prefilter window + refreshes the RPC schedule as the
+    // tip advances over the download. Dedicated stop flag so the hand-off can
+    // retire it before the replay feed re-anchors the prefilter at S.
+    let tip_tracker_stop = Arc::new(AtomicBool::new(false));
+    let tip_out = Arc::new(AtomicU64::new(tip));
+    let tip_tracker = bm_rpc::tip_tracker::spawn(
+        rpc,
+        stage.filter.clone(),
+        stage.slot_pubkeys.clone(),
+        tip_out,
+        bm_rpc::tip_tracker::Params {
+            behind: leader_window_behind,
+            ahead: leader_window_ahead,
+            quorum: rpc_quorum,
+            poll_interval: tip_poll_interval,
+            refresh_interval: leader_refresh_interval,
+            initial_covered: (root, max_slot.saturating_add(1)),
+        },
+        tip_tracker_stop.clone(),
+    );
+
+    // Collector drains decode completions into a (slot → parent) map while there
+    // is no replay driver yet — decode `try_send`s onto a bounded channel, so an
+    // undrained channel silently drops completions. Takes a clone of the receiver;
+    // the original goes to the replay feed at hand-off for later completions.
+    let collector_stop = Arc::new(AtomicBool::new(false));
+    let collector = bm_replay::spawn_spool_collector(decoded_rx.clone(), collector_stop.clone());
+
+    Ok(Spool {
+        gossip_table,
+        stage,
+        window,
+        decoded_rx,
+        tip_tracker,
+        tip_tracker_stop,
+        collector,
+        collector_stop,
+        snapshot_slot,
+    })
 }
 
 /// Build the leader schedule for `clock.epoch`, preferring the cluster's frozen

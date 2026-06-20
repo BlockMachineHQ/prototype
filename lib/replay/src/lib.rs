@@ -15,6 +15,6 @@ pub mod timestamp;
 pub use alt::StoreAddressLoader;
 pub use callback::StoreCallback;
 pub use driver::{BankHashSeed, LAMPORTS_PER_SIGNATURE, ReplayDriver, SingleForkGraph};
-pub use feed::spawn_feed;
+pub use feed::{spawn_feed, spawn_spool_collector};
 pub use oracle::Oracle;
 pub use overlay::{OverlayAccount, OverlayError, OverlayFlushWorker, OverlayStore};

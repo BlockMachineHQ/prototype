@@ -22,7 +22,14 @@ use crate::overlay::OverlayError;
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const LOG_CADENCE: Duration = Duration::from_secs(10);
-const MAX_BUFFERED_SLOTS: usize = 512;
+/// Max (slot → parent) reorder hints buffered ahead of the replay frontier.
+/// Sized to hold a full parallel-bootstrap spool: replay starts at the snapshot
+/// slot `S` and must buffer every completed slot up to the live tip
+/// (~download-window slots, a few thousand) while repair fills the `[S, T0]`
+/// seed gap that gates parent-contiguous progress. 8192 covers a long download
+/// with margin; only a replay that falls permanently behind real-time (a
+/// separate go/no-go failure) would exceed it.
+const MAX_BUFFERED_SLOTS: usize = 8192;
 const REPLAY_VERIFY_THREADS: usize = 4;
 
 #[derive(Debug, Error)]
@@ -92,16 +99,52 @@ impl Default for FeedStats {
     }
 }
 
+/// Drain `SlotComplete`s into a (slot → parent) map until `stop` is set, then
+/// return the accumulated map. Used during the parallel bootstrap to collect
+/// every slot the window completes *while the snapshot is still downloading* —
+/// the replay driver doesn't exist yet, but the completion signals must not be
+/// dropped (decode `try_send`s onto a bounded channel, so an undrained channel
+/// silently loses them). At hand-off the caller joins this and feeds the map to
+/// [`spawn_feed`] as its `initial` seed, so replay knows about the whole spool.
+/// Takes a *clone* of the decode receiver; the original is handed to `spawn_feed`
+/// for live completions that arrive after the hand-off.
+pub fn spawn_spool_collector(
+    rx: Receiver<SlotComplete>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<BTreeMap<Slot, Slot>> {
+    Builder::new()
+        .name("bmSpoolCollect".into())
+        .spawn(move || {
+            let mut slots: BTreeMap<Slot, Slot> = BTreeMap::new();
+            while !stop.load(Ordering::Relaxed) {
+                match rx.recv_timeout(RECV_TIMEOUT) {
+                    Ok(complete) => {
+                        slots.entry(complete.slot).or_insert(complete.parent_slot);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            // Drain anything already queued so the hand-off loses nothing.
+            while let Ok(complete) = rx.try_recv() {
+                slots.entry(complete.slot).or_insert(complete.parent_slot);
+            }
+            slots
+        })
+        .expect("spawn spool collector")
+}
+
 pub fn spawn_feed(
     rx: Receiver<SlotComplete>,
     window: ShredWindow,
     driver: ReplayDriver,
     filter: ShredFilterState,
+    initial: BTreeMap<Slot, Slot>,
     exit: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     Builder::new()
         .name("bmReplayFeed".into())
-        .spawn(move || run(rx, window, driver, filter, exit))
+        .spawn(move || run(rx, window, driver, filter, initial, exit))
         .expect("spawn replay feed")
 }
 
@@ -110,6 +153,7 @@ fn run(
     window: ShredWindow,
     driver: ReplayDriver,
     filter: ShredFilterState,
+    initial: BTreeMap<Slot, Slot>,
     exit: Arc<AtomicBool>,
 ) {
     let pool = ThreadPoolBuilder::new()
@@ -117,7 +161,10 @@ fn run(
         .thread_name(|i| format!("bmReplayVerify{i:02}"))
         .build()
         .expect("build replay verification thread pool");
-    let mut slots: BTreeMap<Slot, Slot> = BTreeMap::new();
+    // Seeded from the spool collector at the parallel-bootstrap hand-off: every
+    // slot the window completed while the snapshot downloaded. Empty on a plain
+    // (serial) start.
+    let mut slots: BTreeMap<Slot, Slot> = initial;
     let mut stats = FeedStats::default();
 
     // Vote oracle: cluster-attested bank hashes vs bm's computed ones, weighted
@@ -130,6 +177,19 @@ fn run(
     let mut oracle = Oracle::new(driver.current_slot(), stakes, total_stake);
     if let Some((slot, hash)) = driver.snapshot_bank_hash() {
         oracle.observe_computed(slot, hash);
+    }
+
+    // Drop any seeded slots at/below the snapshot slot + cap the buffer, then
+    // replay whatever is already parent-contiguous from the snapshot slot before
+    // blocking on the live stream. With a spool seed nothing is usually ready yet
+    // (the `[S, T0]` seed gap gates progress until repair fills it), but a seed
+    // with no gap replays immediately rather than stalling until the next signal.
+    trim_slots(&mut slots, driver.current_slot(), &mut stats);
+    if let Err(error) = replay_ready_slots(
+        &mut slots, &window, &driver, &filter, &pool, &mut stats, &mut oracle,
+    ) {
+        tracing::error!(%error, "replay feed halted — fatal divergence");
+        fatal_halt(&exit);
     }
 
     while !exit.load(Ordering::Relaxed) {

@@ -1,9 +1,9 @@
 //! Hand-rolled JSON-RPC client (over `ureq` + `serde_json`, no tokio, no
-//! rpc-client crate) for the three calls the probe needs: `getSlot` to find
+//! rpc-client crate) for the three calls bootstrap needs: `getSlot` to find
 //! the live tip and `getSlotLeaders` to build a `SlotPubkeys` map bracketing
 //! it. `getSlotLeaders` returns the exact `slot -> leader-identity` mapping
 //! that `verify_shreds` consumes — no stake math, no snapshot — which is why
-//! an RPC-bootstrapped schedule is a legitimate sigverify root (H2).
+//! an RPC-bootstrapped schedule is a legitimate sigverify root.
 //!
 //! Gossip advertises ~300 RPC addresses on mainnet but most are firewalled or
 //! don't serve public RPC, so we parallel-probe them once (`retain_reachable`)
@@ -18,6 +18,8 @@ use solana_clock::Slot;
 use solana_nohash_hasher::BuildNoHashHasher;
 use solana_pubkey::Pubkey;
 
+pub mod tip_tracker;
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// `getSlotLeaders` caps `limit` at 5000 per call; wider windows are chunked.
@@ -28,7 +30,7 @@ pub struct Rpc {
     endpoints: Vec<String>,
 }
 
-/// Cross-peer agreement summary for a leader-map build (H2 / discussion §5).
+/// Cross-peer agreement summary for a leader-map build.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Agreement {
     pub endpoints_queried: usize,
@@ -109,8 +111,7 @@ impl Rpc {
     /// Build a `SlotPubkeys` map for `[start, start + len)` by cross-checking up
     /// to `quorum` *reachable* endpoints (iterating past dead ones) and taking
     /// the per-slot majority leader. Disagreements are counted (a finding in
-    /// their own right) but never fatal — one good peer is acceptable for a
-    /// probe.
+    /// their own right) but never fatal — one good peer is acceptable.
     pub fn build_slot_pubkeys(
         &self,
         start: Slot,
