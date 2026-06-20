@@ -141,10 +141,13 @@ impl SlotSysvars {
 
         self.update_clock(slot, parent_slot, recent_timestamps, epoch_stakes);
 
-        let clock_account =
-            sysvar_account(&self.clock_account, &self.clock, CLOCK_LEN, rent);
-        let slot_hashes_account =
-            sysvar_account(&self.slot_hashes_account, &self.slot_hashes, SLOT_HASHES_LEN, rent);
+        let clock_account = sysvar_account(&self.clock_account, &self.clock, CLOCK_LEN, rent);
+        let slot_hashes_account = sysvar_account(
+            &self.slot_hashes_account,
+            &self.slot_hashes,
+            SLOT_HASHES_LEN,
+            rent,
+        );
 
         vec![
             (sysvar::clock::id(), clock_account),
@@ -163,8 +166,12 @@ impl SlotSysvars {
         rent: &Rent,
     ) -> Vec<(Pubkey, AccountSharedData)> {
         self.slot_history.add(slot);
-        let slot_history_account =
-            sysvar_account(&self.slot_history_account, &self.slot_history, SLOT_HISTORY_LEN, rent);
+        let slot_history_account = sysvar_account(
+            &self.slot_history_account,
+            &self.slot_history,
+            SLOT_HISTORY_LEN,
+            rent,
+        );
 
         // Prepend this slot's blockhash (newest-first) and re-serialize. `old`
         // entries past 150 fall off the back, matching the BlockhashQueue ring.
@@ -305,7 +312,8 @@ fn parse_recent_blockhashes(data: &[u8]) -> VecDeque<(Hash, u64)> {
             break;
         }
         let hash = Hash::new_from_array(data[off..off + 32].try_into().unwrap());
-        let lamports_per_signature = u64::from_le_bytes(data[off + 32..off + 40].try_into().unwrap());
+        let lamports_per_signature =
+            u64::from_le_bytes(data[off + 32..off + 40].try_into().unwrap());
         entries.push_back((hash, lamports_per_signature));
         off += 40;
     }
@@ -353,8 +361,7 @@ mod tests {
         let slot_hashes = SlotHashes::new(&[(seed_slot, Hash::new_unique())]);
         // Rent-exempt template lamports for each fixed size.
         let rent = Rent::default();
-        let clock_account =
-            AccountSharedData::new(rent.minimum_balance(CLOCK_LEN), 0, &owner);
+        let clock_account = AccountSharedData::new(rent.minimum_balance(CLOCK_LEN), 0, &owner);
         let slot_hashes_account =
             AccountSharedData::new(rent.minimum_balance(SLOT_HASHES_LEN), 0, &owner);
         let slot_history_account =
@@ -409,7 +416,10 @@ mod tests {
         assert_eq!(slot_hashes.slot_hashes()[0], (slot - 1, parent_hash));
         // Owner is the sysvar program, rent-exempt.
         assert_eq!(writes[1].1.owner(), &sysvar::id());
-        assert_eq!(writes[1].1.lamports(), rent.minimum_balance(SLOT_HASHES_LEN));
+        assert_eq!(
+            writes[1].1.lamports(),
+            rent.minimum_balance(SLOT_HASHES_LEN)
+        );
     }
 
     #[test]
@@ -444,8 +454,7 @@ mod tests {
         let mut recent2 = HashMap::new();
         recent2.insert(v0, (slot, 1_600_000_000));
         recent2.insert(v1, (slot, 1_600_000_000));
-        let writes2 =
-            sysvars.advance(slot + 1, slot, Hash::new_unique(), &recent2, &stakes, &rent);
+        let writes2 = sysvars.advance(slot + 1, slot, Hash::new_unique(), &recent2, &stakes, &rent);
         let clock2: Clock = bincode::deserialize(writes2[0].1.data()).unwrap();
         assert!(clock2.unix_timestamp >= ts1, "clock moved backwards");
         assert_eq!(clock2.unix_timestamp, ts1);

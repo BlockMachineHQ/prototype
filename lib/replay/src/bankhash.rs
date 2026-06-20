@@ -53,12 +53,7 @@ impl AccountsLtHash {
     /// or default account contributes the identity element, so the three cases
     /// fall out naturally: create = mix_in(new), delete = mix_out(old),
     /// update = mix_out(old) + mix_in(new).
-    pub fn apply<A: ReadableAccount>(
-        &mut self,
-        pubkey: &Pubkey,
-        old: Option<&A>,
-        new: Option<&A>,
-    ) {
+    pub fn apply<A: ReadableAccount>(&mut self, pubkey: &Pubkey, old: Option<&A>, new: Option<&A>) {
         if let Some(old) = old {
             self.0.mix_out(&account_lt_hash(pubkey, old));
         }
@@ -134,7 +129,10 @@ mod tests {
     #[test]
     fn zero_lamport_account_is_identity() {
         let acct = AccountSharedData::default();
-        assert_eq!(account_lt_hash(&Pubkey::new_unique(), &acct), LtHash::identity());
+        assert_eq!(
+            account_lt_hash(&Pubkey::new_unique(), &acct),
+            LtHash::identity()
+        );
     }
 
     // Homomorphism: creating then deleting an account returns the accumulator to

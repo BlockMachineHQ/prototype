@@ -109,7 +109,14 @@ pub(super) fn run_pair(
         let full = thread::Builder::new()
             .name("bm-snap-fetch-full".into())
             .spawn_scoped(s, || {
-                run(&full_agent, peers, full_filename, full_dest, min_kbps, "full")
+                run(
+                    &full_agent,
+                    peers,
+                    full_filename,
+                    full_dest,
+                    min_kbps,
+                    "full",
+                )
             })
             .expect("spawn full snapshot fetch worker");
         let incremental = thread::Builder::new()

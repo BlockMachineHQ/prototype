@@ -519,7 +519,15 @@ fn send_repair_requests(
                 index,
             };
             if try_send_request(
-                socket, identity, in_flight, cooldowns, &pools, peer_cursor, stats, now, key,
+                socket,
+                identity,
+                in_flight,
+                cooldowns,
+                &pools,
+                peer_cursor,
+                stats,
+                now,
+                key,
             ) {
                 sent += 1;
             }
@@ -534,7 +542,15 @@ fn send_repair_requests(
                 index: u64::from(index),
             };
             if try_send_request(
-                socket, identity, in_flight, cooldowns, &pools, peer_cursor, stats, now, key,
+                socket,
+                identity,
+                in_flight,
+                cooldowns,
+                &pools,
+                peer_cursor,
+                stats,
+                now,
+                key,
             ) {
                 sent += 1;
             }
@@ -635,8 +651,11 @@ fn build_peer_pools(
             );
         }
     }
-    let is_verified =
-        |addr: &SocketAddr| verified.get(addr).is_some_and(|since| since.elapsed() < VERIFIED_TTL);
+    let is_verified = |addr: &SocketAddr| {
+        verified
+            .get(addr)
+            .is_some_and(|since| since.elapsed() < VERIFIED_TTL)
+    };
     let (verified, unverified) = peers.into_iter().partition(|(_, addr)| is_verified(addr));
     PeerPools {
         verified,

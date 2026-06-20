@@ -186,7 +186,11 @@ impl Oracle {
         if new_candidate_hash {
             self.stats.cluster_disagreements += 1;
         }
-        if crossed { self.try_reconcile(slot) } else { None }
+        if crossed {
+            self.try_reconcile(slot)
+        } else {
+            None
+        }
     }
 
     fn try_reconcile(&mut self, slot: Slot) -> Option<Reconcile> {

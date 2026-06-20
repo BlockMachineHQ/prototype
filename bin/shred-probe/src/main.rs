@@ -85,7 +85,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if rpc.endpoints().is_empty() {
         return Err("no reachable RPC endpoints (all getSlot probes timed out)".into());
     }
-    tracing::info!(endpoints = rpc.endpoints().len(), quorum = rpc_quorum, "rpc endpoints ready");
+    tracing::info!(
+        endpoints = rpc.endpoints().len(),
+        quorum = rpc_quorum,
+        "rpc endpoints ready"
+    );
 
     let tip = rpc.get_slot()?;
     let root = tip.saturating_sub(leader_window_behind);
@@ -105,8 +109,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // ---- Phase 3: wire the TVU chain manually (mirrors bm_shred::spawn but
     // stops before decode — the observer consumes the verified stream).
-    let bound =
-        bm_shred::socket::bind_tvu(&gossip_table, tvu_port_range, tvu_num_sockets, tvu_recv_buffer_bytes)?;
+    let bound = bm_shred::socket::bind_tvu(
+        &gossip_table,
+        tvu_port_range,
+        tvu_num_sockets,
+        tvu_recv_buffer_bytes,
+    )?;
     tracing::info!(
         advertised = %bound.advertised,
         sockets = bound.sockets.len(),

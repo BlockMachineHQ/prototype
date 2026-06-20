@@ -83,7 +83,12 @@ pub struct CliArgs {
 
     /// Number of TVU UDP sockets to bind on the same port (one receiver
     /// thread each, kernel-fanned via SO_REUSEPORT).
-    #[arg(long, env = "TVU_NUM_SOCKETS", help_heading = "TVU", default_value = "8")]
+    #[arg(
+        long,
+        env = "TVU_NUM_SOCKETS",
+        help_heading = "TVU",
+        default_value = "8"
+    )]
     pub tvu_num_sockets: usize,
 
     /// Optional SO_RCVBUF size (bytes) for each TVU socket.
@@ -93,12 +98,7 @@ pub struct CliArgs {
     // ---- RPC bootstrap (the heart of H2).
     /// Comma-separated RPC endpoint URLs (e.g. `http://host:8899`) to use for
     /// `getSlot` / `getSlotLeaders` instead of discovering them from gossip.
-    #[arg(
-        long,
-        env = "RPC_PEERS",
-        help_heading = "RPC",
-        value_delimiter = ',',
-    )]
+    #[arg(long, env = "RPC_PEERS", help_heading = "RPC", value_delimiter = ',')]
     pub rpc_peers: Vec<String>,
 
     /// How many RPC peers to cross-check per leader-schedule fetch. Per slot
@@ -132,7 +132,12 @@ pub struct CliArgs {
     pub enable_repair: bool,
 
     /// Local UDP port for repair requests/responses (0 = OS-assigned).
-    #[arg(long, env = "REPAIR_PORT", help_heading = "Repair", default_value_t = 0)]
+    #[arg(
+        long,
+        env = "REPAIR_PORT",
+        help_heading = "Repair",
+        default_value_t = 0
+    )]
     pub repair_port: u16,
 
     // ---- Runtime.

@@ -180,15 +180,21 @@ fn fetch_slot(agent: &ureq::Agent, url: &str) -> Result<Slot> {
 
 /// `getSlotLeaders(start, limit)`: `result[i]` is the identity of `start + i`.
 fn fetch_leaders(agent: &ureq::Agent, url: &str, start: Slot, limit: u64) -> Result<Vec<Pubkey>> {
-    let body =
-        format!(r#"{{"jsonrpc":"2.0","id":1,"method":"getSlotLeaders","params":[{start},{limit}]}}"#);
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"getSlotLeaders","params":[{start},{limit}]}}"#
+    );
     let raw: Vec<String> = post(agent, url, body)?;
     parse_leaders(&raw)
 }
 
 /// Full `[start, start + len)` leader list from one endpoint, chunked to
 /// respect the 5000-per-call cap.
-fn fetch_leaders_full(agent: &ureq::Agent, url: &str, start: Slot, len: u64) -> Result<Vec<Pubkey>> {
+fn fetch_leaders_full(
+    agent: &ureq::Agent,
+    url: &str,
+    start: Slot,
+    len: u64,
+) -> Result<Vec<Pubkey>> {
     let mut out = Vec::with_capacity(len as usize);
     let mut slot = start;
     let mut remaining = len;
@@ -290,9 +296,6 @@ mod tests {
     #[test]
     fn normalizes_bare_host_to_http() {
         assert_eq!(normalize_url("host:8899".into()), "http://host:8899");
-        assert_eq!(
-            normalize_url("http://host:8899".into()),
-            "http://host:8899"
-        );
+        assert_eq!(normalize_url("http://host:8899".into()), "http://host:8899");
     }
 }

@@ -544,7 +544,12 @@ impl WindowInner {
             }
         }
         if count > 0 {
-            tracing::debug!(slot, fec_set_index, recovered = count, "FEC recovered data shreds");
+            tracing::debug!(
+                slot,
+                fec_set_index,
+                recovered = count,
+                "FEC recovered data shreds"
+            );
         }
         Ok(())
     }
@@ -851,7 +856,10 @@ mod tests {
             &ReedSolomonCache::default(),
             &mut ProcessShredsStats::default(),
         );
-        assert!(!coding.is_empty(), "test needs coding shreds to recover from");
+        assert!(
+            !coding.is_empty(),
+            "test needs coding shreds to recover from"
+        );
 
         // Feed every data shred but one — the slot must stay incomplete, since
         // raw data alone is non-contiguous.
@@ -907,8 +915,7 @@ mod tests {
         assert!(
             targets
                 .iter()
-                .all(|target| target.highest_request_index == Some(0)
-                    && target.missing.is_empty())
+                .all(|target| target.highest_request_index == Some(0) && target.missing.is_empty())
         );
 
         // max_slots still caps the total fan-out.

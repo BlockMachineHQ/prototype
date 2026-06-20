@@ -61,10 +61,18 @@ impl StoreAddressLoader {
         // `lookup` runs is_active + active-addresses-len gating, then maps each
         // index, returning InvalidLookupIndex if any is out of the active range.
         let mut writable = lookup_table
-            .lookup(self.current_slot, &lookup.writable_indexes, &self.slot_hashes)
+            .lookup(
+                self.current_slot,
+                &lookup.writable_indexes,
+                &self.slot_hashes,
+            )
             .map_err(into_address_loader_error)?;
         let mut readonly = lookup_table
-            .lookup(self.current_slot, &lookup.readonly_indexes, &self.slot_hashes)
+            .lookup(
+                self.current_slot,
+                &lookup.readonly_indexes,
+                &self.slot_hashes,
+            )
             .map_err(into_address_loader_error)?;
 
         loaded.writable.append(&mut writable);
@@ -191,8 +199,11 @@ mod tests {
             last_extended_slot: CURRENT_SLOT - 1, // extended before this slot → active
             ..LookupTableMeta::default()
         };
-        let (loader, dir, _overlay) =
-            loader_with(key, address_lookup_table::id(), table_bytes(meta, vec![a, b]));
+        let (loader, dir, _overlay) = loader_with(
+            key,
+            address_lookup_table::id(),
+            table_bytes(meta, vec![a, b]),
+        );
 
         let loaded = loader
             .load_addresses(&[lookup_for(key, vec![0], vec![1])])
@@ -267,8 +278,11 @@ mod tests {
     fn missing_table_is_not_found() {
         let key = Pubkey::new_unique();
         // Commit an unrelated account; look up a different key.
-        let (loader, dir, _overlay) =
-            loader_with(Pubkey::new_unique(), address_lookup_table::id(), vec![0u8; 56]);
+        let (loader, dir, _overlay) = loader_with(
+            Pubkey::new_unique(),
+            address_lookup_table::id(),
+            vec![0u8; 56],
+        );
 
         let err = loader
             .load_addresses(&[lookup_for(key, vec![0], vec![])])
