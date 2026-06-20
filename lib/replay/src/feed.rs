@@ -29,6 +29,23 @@ const REPLAY_VERIFY_THREADS: usize = 4;
 enum ReplayFeedError {
     #[error("completed slot {slot} missing from shred window")]
     MissingCompletedSlot { slot: Slot },
+    /// The SVM panicked replaying a slot. `catch_unwind` converts the unwind into
+    /// this fatal error rather than swallowing it — a slot that does not replay is
+    /// a hard halt, not a skip (fidelity discipline).
+    #[error("slot {slot} replay panicked")]
+    SlotReplayPanicked { slot: Slot },
+    /// bm's computed bank hash disagreed with the cluster-attested hash carried
+    /// in a replayed vote. Fatal, mirroring agave: `Bank::freeze_and_verify_bank_hash`
+    /// (runtime/src/bank.rs) and `ValidatorError::BankHashMismatch`
+    /// (core/src/validator.rs) refuse to proceed past a frozen bank whose hash
+    /// fails verification — they do not log-and-continue. `actual` is bm's
+    /// computed hash, `expected` is the cluster's attested hash.
+    #[error("bank hash mismatch for slot {slot}: actual={computed}, expected={cluster}")]
+    BankHashMismatch {
+        slot: Slot,
+        computed: Hash,
+        cluster: Hash,
+    },
     #[error(transparent)]
     Transaction(#[from] solana_transaction_error::TransactionError),
     #[error(transparent)]
@@ -54,7 +71,6 @@ struct FeedStats {
     completed_slots_seen: u64,
     stale_sets: u64,
     slots_replayed: u64,
-    slots_skipped: u64,
     entries_replayed: u64,
     transactions_replayed: u64,
     buffered_slots_dropped: u64,
@@ -67,7 +83,6 @@ impl Default for FeedStats {
             completed_slots_seen: 0,
             stale_sets: 0,
             slots_replayed: 0,
-            slots_skipped: 0,
             entries_replayed: 0,
             transactions_replayed: 0,
             buffered_slots_dropped: 0,
@@ -109,8 +124,6 @@ fn run(
     // the snapshot slot's manifest hash so the first cluster votes (which lag,
     // referencing recent slots) cross-check the manifest hash too.
     let mut oracle = Oracle::new(driver.current_slot());
-    let mut first_match_logged = false;
-    let mut first_mismatch_logged = false;
     if let Some((slot, hash)) = driver.snapshot_bank_hash() {
         oracle.observe_computed(slot, hash);
     }
@@ -149,8 +162,6 @@ fn run(
                     &pool,
                     &mut stats,
                     &mut oracle,
-                    &mut first_match_logged,
-                    &mut first_mismatch_logged,
                 ) {
                     tracing::error!(%error, "replay feed failed");
                     exit.store(true, Ordering::Relaxed);
@@ -174,8 +185,6 @@ fn replay_ready_slots(
     pool: &ThreadPool,
     stats: &mut FeedStats,
     oracle: &mut Oracle,
-    first_match_logged: &mut bool,
-    first_mismatch_logged: &mut bool,
 ) -> Result<(), ReplayFeedError> {
     loop {
         let parent = driver.current_slot();
@@ -194,50 +203,32 @@ fn replay_ready_slots(
         let (_, entries) = window
             .take_slot(slot)?
             .ok_or(ReplayFeedError::MissingCompletedSlot { slot })?;
-        // A transaction-level failure (an unresolvable address lookup table,
-        // execution divergence from a not-yet-faithful replay environment) must
-        // not tear down the whole pipeline. Log + skip the slot and keep going:
-        // replay state diverges from here, but ingest/repair/decode stay alive so
-        // we can see how far we get and what else breaks. Structural errors
-        // (window/overlay/flush) below still propagate as fatal.
-        //
-        // A *panic* inside the SVM gets the same treatment — it unwinds rather
-        // than returning Err, and would otherwise kill this thread and freeze
-        // replay (root stops advancing → repair starves). catch_unwind is safe
-        // here: the overlay locks are acquired/released per call (never held
-        // across execute), the driver's bank-hash lock recovers from poison, and
-        // commit_results never runs on a panicking tx, so the driver stays usable.
-        let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Fidelity discipline (CLAUDE.md): a slot that does not replay to the
+        // protocol-correct result is a HARD HALT, not a skip — pressing past it
+        // (an unresolvable ALT, an execution divergence) builds every later slot
+        // on diverged state. An SVM *panic* unwinds instead of returning Err;
+        // catch_unwind converts it into the same fatal error rather than swallowing
+        // it, and rather than letting it tear down only this thread (which would
+        // freeze replay while ingest/repair keep spinning). The catch is sound:
+        // overlay locks release per call (never held across execute), the driver's
+        // bank-hash lock recovers from poison, and commit_results never runs on a
+        // panicking tx, so the unwind leaves no half-applied slot.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             replay_slot(slot, parent, entries, driver, pool)
-        }));
-        match replayed {
-            Ok(Ok(outcome)) => {
-                stats.slots_replayed += 1;
-                stats.entries_replayed += outcome.entry_count;
-                stats.transactions_replayed += outcome.tx_count;
-                tracing::info!(
-                    slot,
-                    entries = outcome.entry_count,
-                    transactions = outcome.tx_count,
-                    "slot replayed"
-                );
-                reconcile_oracle(
-                    slot,
-                    &outcome,
-                    oracle,
-                    first_match_logged,
-                    first_mismatch_logged,
-                );
-            }
-            Ok(Err(error)) => {
-                tracing::warn!(slot, %error, "slot replay failed; skipping (replay state diverges)");
-                stats.slots_skipped += 1;
-            }
-            Err(_) => {
-                tracing::warn!(slot, "slot replay panicked; skipping (replay state diverges)");
-                stats.slots_skipped += 1;
-            }
-        }
+        }))
+        .map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })??;
+
+        stats.slots_replayed += 1;
+        stats.entries_replayed += outcome.entry_count;
+        stats.transactions_replayed += outcome.tx_count;
+        tracing::info!(
+            slot,
+            entries = outcome.entry_count,
+            transactions = outcome.tx_count,
+            "slot replayed"
+        );
+        reconcile_oracle(slot, &outcome, oracle)?;
+
         driver.set_slot(slot);
         driver.store.check_flush_error()?;
         filter.set_root(slot);
@@ -247,50 +238,45 @@ fn replay_ready_slots(
     }
 }
 
-/// Feed a finished slot's computed hash + harvested votes into the oracle and
-/// log the milestone transitions (first match, first divergence).
+/// Feed a finished slot's computed hash + harvested votes into the oracle. A
+/// mismatch is FATAL and returns `BankHashMismatch`, matching agave's refusal to
+/// proceed past a frozen bank whose hash fails verification (agave's verify is
+/// likewise silent on success — the running match count lands in the periodic
+/// summary line, not a per-slot log).
 fn reconcile_oracle(
     slot: Slot,
     outcome: &SlotOutcome,
     oracle: &mut Oracle,
-    first_match_logged: &mut bool,
-    first_mismatch_logged: &mut bool,
-) {
+) -> Result<(), ReplayFeedError> {
     if let Some(r) = outcome
         .computed_hash
         .and_then(|hash| oracle.observe_computed(slot, hash))
     {
-        log_reconcile(r, first_match_logged, first_mismatch_logged);
+        check_reconcile(r)?;
     }
     for (voted_slot, hash) in &outcome.votes {
         if let Some(r) = oracle.observe_cluster_vote(*voted_slot, *hash) {
-            log_reconcile(r, first_match_logged, first_mismatch_logged);
+            check_reconcile(r)?;
         }
     }
+    Ok(())
 }
 
-fn log_reconcile(r: Reconcile, first_match_logged: &mut bool, first_mismatch_logged: &mut bool) {
+fn check_reconcile(r: Reconcile) -> Result<(), ReplayFeedError> {
     match r {
         Reconcile::Match(slot) => {
-            if !*first_match_logged {
-                *first_match_logged = true;
-                tracing::info!(slot, "bank-hash MATCH (first) — replayed state agrees with cluster vote");
-            } else {
-                tracing::debug!(slot, "bank-hash match");
-            }
+            tracing::debug!(slot, "bank-hash match");
+            Ok(())
         }
         Reconcile::Mismatch {
             slot,
             computed,
             cluster,
-        } => {
-            if !*first_mismatch_logged {
-                *first_mismatch_logged = true;
-                tracing::info!(slot, %computed, %cluster, "bank-hash MISMATCH (first) — divergence from cluster");
-            } else {
-                tracing::debug!(slot, %computed, %cluster, "bank-hash mismatch");
-            }
-        }
+        } => Err(ReplayFeedError::BankHashMismatch {
+            slot,
+            computed,
+            cluster,
+        }),
     }
 }
 
@@ -419,7 +405,6 @@ fn maybe_log(
         completed_slots_seen = stats.completed_slots_seen,
         stale_sets = stats.stale_sets,
         slots_replayed = stats.slots_replayed,
-        slots_skipped = stats.slots_skipped,
         entries_replayed = stats.entries_replayed,
         transactions_replayed = stats.transactions_replayed,
         buffered_slots_dropped = stats.buffered_slots_dropped,
@@ -433,7 +418,6 @@ fn maybe_log(
     stats.completed_slots_seen = 0;
     stats.stale_sets = 0;
     stats.slots_replayed = 0;
-    stats.slots_skipped = 0;
     stats.entries_replayed = 0;
     stats.transactions_replayed = 0;
     stats.buffered_slots_dropped = 0;

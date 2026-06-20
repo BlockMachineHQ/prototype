@@ -258,9 +258,14 @@ lib/
     src/oracle.rs          Vote oracle — FREE bank-hash verification: every replayed
                            vote tx carries the bank hash of the slot it votes on, so
                            cluster (slot → attested hash) vs computed (slot → bm's
-                           hash) reconcile from the tx stream, no external RPC. Early
-                           slots mismatch until the modified-account set closes; first
-                           sustained MATCH is the fidelity signal.
+                           hash) reconcile from the tx stream, no external RPC. A
+                           reconciled mismatch is FATAL — the feed halts like agave's
+                           freeze_and_verify_bank_hash (see Fidelity discipline). A
+                           clean run is one where every reconciled slot matches.
+                           (Caveat: the cluster hash is first-vote-wins, NOT yet
+                           stake-weighted; agave waits for DUPLICATE_THRESHOLD 52%
+                           stake — closing that gap is the path to halting only on a
+                           supermajority-confirmed divergence.)
 ```
 
 ## Runtime phases (`bin/bm/src/main.rs`)
@@ -300,13 +305,55 @@ incinerator burn into a 2 KiB accounts-lattice accumulator seeded from the
 manifest's frozen `accounts_lt_hash`, and assembles a per-slot bank hash intended
 to be byte-identical to agave 4.0.0-beta.7. The `oracle` cross-checks those
 computed hashes for free against the bank hashes carried in replayed vote
-transactions — no external RPC.
+transactions — no external RPC — and **halts replay on the first mismatch**,
+mirroring agave's refusal to proceed past a frozen bank that fails hash
+verification (see Fidelity discipline).
 
-**Status: not yet validated.** A fresh host run is still needed to confirm the
-first sustained oracle MATCH; until then we know replay runs without error and
-the self-checks pass, but not that the computed state is bit-identical. There is
+**Status: not yet validated.** A fresh host run is still needed: bit-faithfulness
+is confirmed only when replay runs without the oracle halting (every reconciled
+slot matches). Until then we know replay executes and the self-checks pass, but
+not that the computed state is bit-identical — and with halt-on-mismatch a fresh
+run now stops at the first divergent slot, naming exactly where to look. There is
 no fork tracking, vote-driven consensus, or commitment ladder; replay assumes the
 rooted chain reported by completed shreds.
+
+## Fidelity discipline (non-negotiable)
+
+bm aims to be a **bit-faithful** agave replayer. On any protocol-touching code the
+bar is *exact reproduction* — never "close enough":
+
+- **Hard-error on divergence — never tolerate, never skip.** When replayed state
+  disagrees with the protocol-correct result (a bank-hash mismatch vs the cluster,
+  a slot that won't replay, a missing ALT), **halt** exactly as agave aborts —
+  `Bank::freeze_and_verify_bank_hash` / `ValidatorError::BankHashMismatch`
+  (`runtime/src/bank.rs`, `core/src/validator.rs`) refuse to proceed; they do not
+  log-and-continue. A run that silently presses past a divergence builds every
+  later slot on corrupt state and reports a false "it ran fine." The feed is fatal
+  on the first reconciled bank-hash mismatch, on any slot that fails to replay,
+  and on an SVM panic — `feed.rs`'s `catch_unwind` converts the unwind into a
+  fatal halt, never a skip.
+- **No temp / placeholder / stand-in values.** Every value fed to the SVM is the
+  real protocol value — the real active `FeatureSet` (not `all_enabled`), the real
+  frozen stakes, the real synthesized sysvars. Never fabricate a default to "make
+  it run"; a missing real value is a hard error, not a guess.
+- **No default values unless the default IS the protocol-correct value.** Avoid
+  `Default::default()`, `..Default::default()`, `unwrap_or_default()`, and
+  zero-init on protocol data — a default silently substitutes a placeholder that
+  reads as a real value and gets left there untraced. If the real value isn't
+  available, fail loud (hard error / assert); don't default past it. The rare
+  legitimate default must be exactly what agave uses, with a comment saying so.
+- **Protocol logic is a verbatim port of agave — always.** Any stage reproducing
+  agave (prefilter, sigverify, FEC, bank hash, fees, timestamp, sysvars) matches
+  agave's constants, order of operations, and byte layout, cross-referenced to
+  agave `file:line`. Don't reinvent, approximate, or "improve" it. Read the agave
+  pipeline maps + source first (see Documentation map).
+- **No extra shenanigans.** No clever shortcuts, heuristics, or approximations
+  that deviate from agave even when they look harmless. If agave does X, bm does X.
+- **Assert invariants — let them fail loud.** Encode protocol invariants as
+  `assert!` / `assert_eq!`, as agave does (e.g. `assert_eq!(clock.slot,
+  program_cache.slot())`). An invariant that must hold is an assert that
+  hard-fails, not a silent assumption or a tolerant fallback. This is how you
+  "trust internal code" (Verify-before-changing rules) without hiding a divergence.
 
 ## Documentation map
 
