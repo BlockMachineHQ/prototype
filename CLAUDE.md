@@ -17,7 +17,7 @@ rocksdb base).
 This is **not a validator**: no voting, no turbine retransmit, no RocksDB
 blockstore (the in-tree rocksdb is for accounts, not shreds), no snapshot
 production. It is **not yet a bit-faithful replayer** — see "Replay fidelity"
-below. The `bankhash-retrofit` branch is adding an incremental lattice bank-hash
+below. The `wip` branch is adding an incremental lattice bank-hash
 to close that gap. There is no gRPC server today; the Yellowstone proto types
 still compile via `lib/wire` for an eventual streaming binary, but nothing serves
 them.
@@ -241,7 +241,7 @@ SlotHashes / recent_blockhashes) + the real frozen `epoch_total_stake`, which
 removed the dominant frozen-`Clock.slot` divergence, and the processor's internal
 effective-slot advances per-slot via `new_from`. **Remaining gaps:**
 `Clock.unix_timestamp` is a slot-count estimate (not the stake-weighted vote
-estimate), and bank hashes are being added on `bankhash-retrofit` — until that
+estimate), and bank hashes are being added on `wip` — until that
 lands there is no bank-hash verification of replayed state (we only know replay
 runs without error). There is no fork tracking, vote-driven consensus, or
 commitment ladder; replay assumes the rooted chain reported by completed shreds.
