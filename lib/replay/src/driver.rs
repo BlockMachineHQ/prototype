@@ -1,13 +1,20 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use agave_feature_set::{FeatureSet, raise_cpi_nesting_limit_to_8};
+use agave_feature_set::{
+    FeatureSet, limit_instruction_accounts, raise_cpi_nesting_limit_to_8,
+    require_static_nonce_account, static_instruction_limit,
+};
+use agave_reserved_account_keys::ReservedAccountKeys;
 use agave_syscalls::{
     create_program_runtime_environment_v1, create_program_runtime_environment_v2,
 };
+use solana_account::ReadableAccount;
 use solana_builtins::BUILTINS;
-use solana_clock::{Clock, Slot, UnixTimestamp};
+use solana_clock::{Clock, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
+use solana_nonce::state::DurableNonce;
+use solana_nonce_account::verify_nonce_account;
 use solana_compute_budget::compute_budget::ComputeBudget;
 use solana_compute_budget_instruction::compute_budget_instruction_details::ComputeBudgetInstructionDetails;
 use solana_epoch_schedule::EpochSchedule;
@@ -33,8 +40,10 @@ use solana_svm_feature_set::SVMFeatureSet;
 use solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage};
 use solana_svm_type_overrides::sync::{Arc as SvmArc, RwLock as SvmRwLock};
 use solana_transaction::sanitized::SanitizedTransaction;
+use solana_transaction_error::TransactionError;
 use solana_vote::vote_account::VoteAccount;
 
+use crate::alt::StoreAddressLoader;
 use crate::bankhash::{self, AccountsLtHash};
 use crate::callback::StoreCallback;
 use crate::features;
@@ -118,6 +127,21 @@ struct BankHashState {
     touched: HashSet<Pubkey>,
 }
 
+/// Transaction-sanitization parameters derived once from the real active
+/// `FeatureSet`, mirroring agave's replay sanitize call site
+/// (`Bank::verify_transaction_with_serialized_message`, runtime/src/bank.rs):
+/// the two instruction-limit flags come from their feature gates and the
+/// reserved-account-keys set is the bank's *active* set, NOT an empty set.
+/// Constant intra-epoch (features only move at epoch boundaries).
+pub struct SanitizeParams {
+    /// `Bank::get_reserved_account_keys()` — the write-lock-demotion set.
+    pub reserved_account_keys: HashSet<Pubkey>,
+    /// `static_instruction_limit` gate (SIMD-0160): cap top-level instructions.
+    pub enable_static_instruction_limit: bool,
+    /// `limit_instruction_accounts` gate: cap accounts per instruction.
+    pub enable_instruction_accounts_limit: bool,
+}
+
 pub struct ReplayDriver {
     pub store: Arc<OverlayStore>,
     /// Behind a Mutex because the processor's internal (slot, epoch) is private
@@ -131,6 +155,12 @@ pub struct ReplayDriver {
     feature_set: FeatureSet,
     /// SVM-side view of the same features, for the execution environment.
     svm_feature_set: SVMFeatureSet,
+    /// Sanitize params (reserved keys + instruction-limit flags) from the real
+    /// feature set; passed to the feed's `RuntimeTransaction::try_create`.
+    sanitize: SanitizeParams,
+    /// Whether `require_static_nonce_account` is active — gates
+    /// `SVMMessage::get_durable_nonce` during nonce detection.
+    require_static_nonce: bool,
     epoch_schedule: EpochSchedule,
     /// Frozen total active stake for the snapshot's epoch (the manifest's
     /// `versioned_epoch_stakes` total). Feeds `TransactionProcessingEnvironment`
@@ -146,6 +176,13 @@ pub struct ReplayDriver {
     /// Parent's blockhash, used as the SlotHashes placeholder ONLY when bank-hash
     /// tracking is disabled (no real parent-hash chain to draw from).
     last_block: Mutex<Option<(Slot, Hash)>>,
+    /// Newest-first ring of the last `MAX_PROCESSING_AGE + 1` registered slot
+    /// blockhashes — agave's blockhash-queue validity window for the check
+    /// stage. The front is the parent slot's blockhash (== agave's
+    /// `last_blockhash()` during slot execution), used as the SVM environment
+    /// blockhash and the `next_durable_nonce` seed; membership classifies a tx
+    /// as normal-vs-durable-nonce. Updated at freeze (mode-independent).
+    recent_blockhashes: Mutex<VecDeque<Hash>>,
 }
 
 impl ReplayDriver {
@@ -163,6 +200,22 @@ impl ReplayDriver {
         // activate not-yet-live features and diverge execution from the cluster.
         let feature_set = features::active_feature_set(&store, slot);
         let svm_feature_set = feature_set.runtime_features();
+
+        // Sanitize params from the real feature set (agave bank.rs:5060-5099):
+        // empty reserved keys / hardcoded `true` flags would diverge sanitize.
+        let reserved_account_keys = {
+            let mut reserved = ReservedAccountKeys::default();
+            reserved.update_active_set(&feature_set);
+            reserved.active
+        };
+        let sanitize = SanitizeParams {
+            reserved_account_keys,
+            enable_static_instruction_limit: feature_set
+                .is_active(&static_instruction_limit::id()),
+            enable_instruction_accounts_limit: feature_set
+                .is_active(&limit_instruction_accounts::id()),
+        };
+        let require_static_nonce = feature_set.is_active(&require_static_nonce_account::id());
 
         let compute_budget = ComputeBudget::new_with_defaults(
             svm_feature_set.raise_cpi_nesting_limit_to_8,
@@ -199,6 +252,21 @@ impl ReplayDriver {
             .map(|s| s.ns_per_slot)
             // 400ms default if no manifest; only used for the (disabled) timestamp.
             .unwrap_or(400_000_000);
+        // Seed the nonce-detection recency window from the snapshot's
+        // recent_blockhashes account (newest-first). agave's check stage treats
+        // a tx as durable-nonce only when its recent_blockhash is NOT a valid
+        // recent blockhash; we reproduce that membership test against this
+        // window. agave's valid window is `age <= MAX_PROCESSING_AGE`
+        // (blockhash_queue.rs:108), i.e. the newest MAX_PROCESSING_AGE + 1
+        // hashes — one more than the 150-entry recent_blockhashes account
+        // exposes, so the oldest boundary hash is unavailable until the first
+        // replayed slot registers (a sub-1-in-151 boundary, snapshot-only).
+        let recent_blockhashes_account =
+            read_sysvar_account(&store, &sysvar::recent_blockhashes::id());
+        let recent_blockhashes = crate::sysvars::parse_recent_blockhash_window(
+            recent_blockhashes_account.data(),
+            MAX_PROCESSING_AGE + 1,
+        );
         let sysvars = SlotSysvars::new(
             clock,
             read_sysvar_account(&store, &sysvar::clock::id()),
@@ -206,7 +274,7 @@ impl ReplayDriver {
             read_sysvar_account(&store, &sysvar::slot_hashes::id()),
             read_sysvar::<SlotHistory>(&store, &sysvar::slot_history::id()),
             read_sysvar_account(&store, &sysvar::slot_history::id()),
-            read_sysvar_account(&store, &sysvar::recent_blockhashes::id()),
+            recent_blockhashes_account,
             epoch_schedule.clone(),
             ns_per_slot,
         );
@@ -233,6 +301,8 @@ impl ReplayDriver {
             fork_graph,
             feature_set,
             svm_feature_set,
+            sanitize,
+            require_static_nonce,
             epoch_schedule,
             epoch_total_stake,
             rent: solana_rent::Rent::default(),
@@ -240,7 +310,24 @@ impl ReplayDriver {
             sysvars: Mutex::new(sysvars),
             bankhash: Mutex::new(bankhash),
             last_block: Mutex::new(None),
+            recent_blockhashes: Mutex::new(recent_blockhashes),
         }
+    }
+
+    /// Sanitize parameters derived from the real active feature set (reserved
+    /// keys + instruction-limit flags), consumed by the feed's transaction
+    /// sanitization so it matches agave's replay sanitize call site.
+    pub fn sanitize_params(&self) -> &SanitizeParams {
+        &self.sanitize
+    }
+
+    /// Build an ALT loader for `slot` (== agave's `ancestors.max_slot()`),
+    /// snapshotting the current SlotHashes sysvar (synthesized by `prepare_slot`)
+    /// so the table activation/cooldown checks see the right slot state. Built
+    /// once per slot; the `Arc<SlotHashes>` makes per-tx clones cheap.
+    pub fn address_loader(&self, slot: Slot) -> StoreAddressLoader {
+        let slot_hashes = Arc::new(self.sysvars.lock().unwrap().slot_hashes_snapshot());
+        StoreAddressLoader::new(self.store.clone(), slot, slot_hashes)
     }
 
     pub fn current_slot(&self) -> Slot {
@@ -373,7 +460,6 @@ impl ReplayDriver {
         &self,
         slot: Slot,
         txs: &[SanitizedTransaction],
-        blockhash: Hash,
     ) -> Result<LoadAndExecuteSanitizedTransactionsOutput, OverlayError> {
         self.set_slot(slot);
         let cb = StoreCallback {
@@ -390,18 +476,35 @@ impl ReplayDriver {
             ..Default::default()
         };
 
+        // The execution blockhash is the PARENT slot's blockhash, held constant
+        // for the whole slot — exactly agave's `bank.last_blockhash()` during
+        // slot execution (the slot's own blockhash is registered only at the
+        // boundary tick, after all batches). It seeds durable-nonce derivation
+        // (`DurableNonce::from_blockhash`), so it must NOT be the per-entry hash.
+        // `recent_set` is the blockhash-queue validity window used to classify a
+        // tx as normal-vs-durable-nonce.
+        let (exec_blockhash, recent_set) = {
+            let window = self.recent_blockhashes.lock().unwrap();
+            let head = window.front().copied().unwrap_or_default();
+            let set: HashSet<Hash> = window.iter().copied().collect();
+            (head, set)
+        };
+        let next_durable_nonce = DurableNonce::from_blockhash(&exec_blockhash);
+
         // Real per-tx fee + compute-budget limits, so the payer is debited the
         // exact fee a validator charges (base signature fee + ceil priority fee)
         // and the loaded-accounts/CU budget gates execution identically. A
         // malformed compute-budget instruction set yields Err, dropping the tx
         // (not processed) exactly as agave's check does.
-        let check_results: Vec<TransactionCheckResult> =
-            txs.iter().map(|tx| self.check_result(tx)).collect();
+        let check_results: Vec<TransactionCheckResult> = txs
+            .iter()
+            .map(|tx| self.check_result(tx, &recent_set, &next_durable_nonce))
+            .collect();
 
         let output = {
             let processor = self.processor.lock().unwrap();
             let environment = TransactionProcessingEnvironment {
-                blockhash,
+                blockhash: exec_blockhash,
                 blockhash_lamports_per_signature: LAMPORTS_PER_SIGNATURE,
                 epoch_total_stake: self.epoch_total_stake,
                 feature_set: self.svm_feature_set,
@@ -421,9 +524,17 @@ impl ReplayDriver {
         Ok(output)
     }
 
-    /// Per-tx fee + compute-budget limits, byte-exact to agave's
-    /// `check_age_and_compute_budget_limits`.
-    fn check_result(&self, tx: &SanitizedTransaction) -> TransactionCheckResult {
+    /// Per-tx check stage, byte-exact to agave's
+    /// `check_age_and_compute_budget_limits` + `check_transaction_age`
+    /// (runtime/src/bank/check_transactions.rs): compute-budget/fee limits, then
+    /// blockhash-age classification into normal (nonce_address=None) vs
+    /// durable-nonce (nonce_address=Some), else `BlockhashNotFound`.
+    fn check_result(
+        &self,
+        tx: &SanitizedTransaction,
+        recent_set: &HashSet<Hash>,
+        next_durable_nonce: &DurableNonce,
+    ) -> TransactionCheckResult {
         let limits = ComputeBudgetInstructionDetails::try_from(tx.program_instructions_iter())
             .and_then(|details| {
                 details.sanitize_and_convert_to_compute_budget_limits(&self.feature_set)
@@ -442,7 +553,50 @@ impl ReplayDriver {
             fee_details,
             raise_cpi_limit,
         );
-        Ok(CheckedTransactionDetails::new(None, budget_and_limits))
+        let nonce_address = self.resolve_nonce(tx, recent_set, next_durable_nonce)?;
+        Ok(CheckedTransactionDetails::new(nonce_address, budget_and_limits))
+    }
+
+    /// Classify a tx by blockhash age, mirroring agave `check_transaction_age`:
+    /// `None` when its recent_blockhash is a valid recent blockhash (normal tx),
+    /// `Some(nonce_address)` when it's a verifiable durable-nonce tx, else
+    /// `Err(BlockhashNotFound)` (drop — matches agave dropping a stale tx).
+    fn resolve_nonce(
+        &self,
+        tx: &SanitizedTransaction,
+        recent_set: &HashSet<Hash>,
+        next_durable_nonce: &DurableNonce,
+    ) -> Result<Option<Pubkey>, TransactionError> {
+        if recent_set.contains(tx.recent_blockhash()) {
+            return Ok(None);
+        }
+        if let Some(nonce_address) = self.check_nonce_validity(tx, next_durable_nonce) {
+            return Ok(Some(nonce_address));
+        }
+        Err(TransactionError::BlockhashNotFound)
+    }
+
+    /// Port of agave `check_nonce_transaction_validity` + `load_message_nonce_data`
+    /// (check_transactions.rs:197-226): the tx is a valid durable-nonce tx iff its
+    /// stored nonce can still advance and the on-chain nonce account verifies
+    /// against the tx's recent_blockhash. Returns the nonce account address.
+    fn check_nonce_validity(
+        &self,
+        message: &SanitizedTransaction,
+        next_durable_nonce: &DurableNonce,
+    ) -> Option<Pubkey> {
+        let nonce_is_advanceable = message.recent_blockhash() != next_durable_nonce.as_hash();
+        if !nonce_is_advanceable {
+            return None;
+        }
+        // Disambiguate from SanitizedTransaction's 0-arg inherent method: the
+        // SVMMessage trait method is the one agave's check stage uses (it honors
+        // the `require_static_nonce_account` gate).
+        let nonce_address =
+            SVMMessage::get_durable_nonce(message, self.require_static_nonce)?;
+        let nonce_account = self.store.get(nonce_address).ok().flatten()?.account;
+        verify_nonce_account(&nonce_account, message.recent_blockhash())?;
+        Some(*nonce_address)
     }
 
     fn commit_results(
@@ -513,6 +667,16 @@ impl ReplayDriver {
         parent_slot: Slot,
         last_blockhash: Hash,
     ) -> Result<Option<Hash>, OverlayError> {
+        // Register this slot's blockhash into the recency window — agave does
+        // this at the boundary tick, after all batches. Mode-independent (the
+        // window drives nonce detection whether or not bank-hash tracking is on);
+        // the next slot then reads it as its parent's `last_blockhash`.
+        {
+            let mut window = self.recent_blockhashes.lock().unwrap();
+            window.push_front(last_blockhash);
+            window.truncate(MAX_PROCESSING_AGE + 1);
+        }
+
         // Snapshot the per-slot state we need (release the lock before overlay
         // reads / apply_writes, which re-acquires it).
         let (deposit, leader, signature_count, incinerator_touched, parent_hash) = {

@@ -184,6 +184,13 @@ impl SlotSysvars {
         ]
     }
 
+    /// A standalone copy of the live SlotHashes for ALT resolution. `SlotHashes`
+    /// is not `Clone`, so reconstruct it from its (already descending-sorted)
+    /// entries via `SlotHashes::new`.
+    pub fn slot_hashes_snapshot(&self) -> SlotHashes {
+        SlotHashes::new(self.slot_hashes.slot_hashes())
+    }
+
     /// Mirror of `Bank::update_clock` + `get_timestamp_estimate` (intra-epoch).
     fn update_clock(
         &mut self,
@@ -303,6 +310,17 @@ fn parse_recent_blockhashes(data: &[u8]) -> VecDeque<(Hash, u64)> {
         off += 40;
     }
     entries
+}
+
+/// Parse the RecentBlockhashes sysvar account into a newest-first ring of just
+/// the blockhashes (no lamports_per_signature), capped at `max`. Seeds the
+/// driver's nonce-detection recency window from the snapshot.
+pub(crate) fn parse_recent_blockhash_window(data: &[u8], max: usize) -> VecDeque<Hash> {
+    parse_recent_blockhashes(data)
+        .into_iter()
+        .take(max)
+        .map(|(hash, _lamports_per_signature)| hash)
+        .collect()
 }
 
 /// Serialize a newest-first ring back to agave's on-account byte layout (before
@@ -452,6 +470,33 @@ mod tests {
         assert_eq!(writes[1].1.data().len(), RECENT_BLOCKHASHES_LEN);
         let entries = parse_recent_blockhashes(writes[1].1.data());
         assert_eq!(entries.front(), Some(&(blockhash, LAMPORTS_PER_SIGNATURE)));
+    }
+
+    #[test]
+    fn recent_blockhash_window_takes_newest_capped() {
+        // Build a ring of 4 entries newest-first, then seed a window capped at 2.
+        let h0 = Hash::new_from_array([1u8; 32]);
+        let h1 = Hash::new_from_array([2u8; 32]);
+        let h2 = Hash::new_from_array([3u8; 32]);
+        let h3 = Hash::new_from_array([4u8; 32]);
+        let mut ring = VecDeque::new();
+        for h in [h0, h1, h2, h3] {
+            ring.push_back((h, LAMPORTS_PER_SIGNATURE));
+        }
+        let bytes = serialize_recent_blockhashes(&ring);
+
+        // cap 2 → only the two newest hashes, newest-first, no lps.
+        let window = parse_recent_blockhash_window(&bytes, 2);
+        assert_eq!(window, VecDeque::from(vec![h0, h1]));
+
+        // A larger cap returns all available entries.
+        let all = parse_recent_blockhash_window(&bytes, 151);
+        assert_eq!(all, VecDeque::from(vec![h0, h1, h2, h3]));
+
+        // Trailing zero padding (as on the real account) is ignored.
+        let mut padded = bytes.clone();
+        padded.resize(RECENT_BLOCKHASHES_LEN, 0);
+        assert_eq!(parse_recent_blockhash_window(&padded, 151), all);
     }
 
     #[test]

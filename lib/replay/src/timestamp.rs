@@ -1,8 +1,10 @@
 //! Stake-weighted timestamp estimate, ported verbatim from agave
 //! `runtime/src/stake_weighted_timestamp.rs` (v4.0.0-beta.7). Used to compute
 //! `Clock.unix_timestamp` exactly as a validator does, so the Clock sysvar
-//! account bytes — and therefore the bank hash — match. The port is byte-for-
-//! byte; agave's own unit tests are reproduced below to prove it.
+//! account bytes — and therefore the bank hash — match. The function body is a
+//! byte-for-byte port; a representative subset of agave's own unit tests is
+//! reproduced below (median, PoH drift bounding, and the u64-fix), each
+//! asserting the same values agave does.
 
 use solana_clock::{Slot, UnixTimestamp};
 use solana_pubkey::Pubkey;

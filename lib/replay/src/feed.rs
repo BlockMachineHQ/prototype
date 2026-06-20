@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{Builder, JoinHandle};
@@ -16,7 +16,7 @@ use solana_transaction::sanitized::{MessageHash, SanitizedTransaction};
 use thiserror::Error;
 
 use crate::alt::StoreAddressLoader;
-use crate::driver::ReplayDriver;
+use crate::driver::{ReplayDriver, SanitizeParams};
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
 
@@ -319,19 +319,23 @@ fn replay_slot(
         driver.record_block(slot, hash);
     }
 
+    // One ALT loader per slot: snapshots this slot's SlotHashes for the table
+    // activation/cooldown gating, shared cheaply (Arc) across every tx.
+    let address_loader = driver.address_loader(slot);
+    let sanitize = driver.sanitize_params();
+
     let mut votes = Vec::new();
     for entry in entries {
         if entry.transactions.is_empty() {
             continue;
         }
-        let blockhash = entry.hash;
-        let txs = sanitize_and_verify_entry(entry, driver, pool)?;
+        let txs = sanitize_and_verify_entry(entry, &address_loader, sanitize, pool)?;
         for tx in &txs {
             if let Some(pair) = oracle::vote_bank_hash(tx) {
                 votes.push(pair);
             }
         }
-        driver.execute(slot, &txs, blockhash)?;
+        driver.execute(slot, &txs)?;
     }
 
     // Freeze the slot: distribute fees, run incinerator, mark SlotHistory, then
@@ -352,12 +356,11 @@ fn replay_slot(
 
 fn sanitize_and_verify_entry(
     entry: Entry,
-    driver: &ReplayDriver,
+    address_loader: &StoreAddressLoader,
+    sanitize: &SanitizeParams,
     pool: &ThreadPool,
 ) -> Result<Vec<SanitizedTransaction>, ReplayFeedError> {
     let num_txs = entry.transactions.len();
-    let address_loader = StoreAddressLoader::new(driver.store.clone());
-    let reserved_account_keys = HashSet::<Pubkey>::new();
     let validated = entry::validate_and_hash_transactions(
         vec![entry],
         num_txs,
@@ -368,9 +371,9 @@ fn sanitize_and_verify_entry(
                 MessageHash::Compute,
                 None,
                 address_loader.clone(),
-                &reserved_account_keys,
-                true,
-                true,
+                &sanitize.reserved_account_keys,
+                sanitize.enable_static_instruction_limit,
+                sanitize.enable_instruction_accounts_limit,
             )
         },
     )?;
