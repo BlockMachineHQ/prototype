@@ -14,7 +14,7 @@ set -uo pipefail
 BM=/home/sol/.blockmachine
 LOG=/home/sol/bm-fresh.log
 GOSSIP_HOST=152.53.86.48:8001
-BRANCH="${1:-spike-shred-recv}"
+BRANCH="${1:-bankhash-retrofit}"
 
 cd /home/sol/prototype || exit 1
 
@@ -34,5 +34,5 @@ rm -rf "$BM"
 : > "$LOG"
 echo "FRESH_START $(date -u +%FT%TZ) branch=$BRANCH" >> "$LOG"
 tmux new-session -d -s bm-run -c /home/sol/prototype \
-  "env GOSSIP_HOST=$GOSSIP_HOST RUST_LOG=info,solana_vote_program=error ./target/release/bm 2>&1 | tee -a $LOG"
+  "env GOSSIP_HOST=$GOSSIP_HOST RUST_LOG=info,solana_metrics=warn,solana_gossip::cluster_info=warn,solana_vote_program=error ./target/release/bm 2>&1 | tee -a $LOG"
 echo "FRESH launched -> $LOG (re-downloading ~109 GB; expect ~20-30 min before replay)"
