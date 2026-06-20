@@ -13,7 +13,7 @@ LOG="/home/sol/${NAME}.log"
 # Quiet the very chatty vote-program replay artifacts ("dropped vote ... failed
 # to match hash") — expected noise for a no-consensus replay, ~90% of log volume.
 GOSSIP_HOST=152.53.86.48:8001
-RUST_LOG="info,solana_vote_program=error"
+RUST_LOG="info,solana_metrics=warn,solana_gossip::cluster_info=warn,solana_vote_program=error"
 
 cd /home/sol/prototype || exit 1
 
