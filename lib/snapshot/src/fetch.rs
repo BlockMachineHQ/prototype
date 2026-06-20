@@ -43,16 +43,18 @@ pub(super) fn run(
     filename: &str,
     dest: &Path,
     min_kbps: u64,
+    kind: &str,
 ) -> anyhow::Result<()> {
-    let ranked = probe_peers(agent, peers, filename, min_kbps);
+    let ranked = probe_peers(agent, peers, filename, min_kbps, kind);
     if ranked.is_empty() {
         anyhow::bail!(
-            "no peers passed {min_kbps} KB/s probe floor (out of {})",
+            "no peers passed {min_kbps} KB/s probe floor for {kind} snapshot (out of {})",
             peers.len()
         );
     }
 
     tracing::info!(
+        kind,
         kept = ranked.len(),
         total = peers.len(),
         "peers ranked by throughput",
@@ -63,15 +65,16 @@ pub(super) fn run(
 
     for (i, (pubkey, addr, kbps)) in ranked.iter().enumerate() {
         tracing::info!(
+            kind,
             peer = %pubkey,
             %addr,
-            probed_kbps = kbps,
+            probed_KBps = kbps,
             attempt = i + 1,
             of = ranked.len(),
             "starting download",
         );
         let url = format!("http://{}/{}", addr, filename);
-        match download_full(agent, &url, &tmp, min_kbps) {
+        match download_full(agent, &url, &tmp, min_kbps, kind) {
             Ok(()) => {
                 std::fs::rename(&tmp, dest)?;
                 return Ok(());
@@ -106,7 +109,7 @@ pub(super) fn run_pair(
         let full = thread::Builder::new()
             .name("bm-snap-fetch-full".into())
             .spawn_scoped(s, || {
-                run(&full_agent, peers, full_filename, full_dest, min_kbps)
+                run(&full_agent, peers, full_filename, full_dest, min_kbps, "full")
             })
             .expect("spawn full snapshot fetch worker");
         let incremental = thread::Builder::new()
@@ -118,6 +121,7 @@ pub(super) fn run_pair(
                     incremental_filename,
                     incremental_dest,
                     min_kbps,
+                    "incremental",
                 )
             })
             .expect("spawn incremental snapshot fetch worker");
@@ -153,6 +157,7 @@ fn probe_peers(
     peers: &[(Pubkey, SocketAddr)],
     filename: &str,
     min_kbps: u64,
+    kind: &str,
 ) -> Vec<(Pubkey, SocketAddr, u64)> {
     let (job_tx, job_rx) = crossbeam_channel::unbounded::<(Pubkey, SocketAddr, String)>();
     let (res_tx, res_rx) = crossbeam_channel::unbounded::<(Pubkey, SocketAddr, u64)>();
@@ -166,10 +171,10 @@ fn probe_peers(
                 .spawn_scoped(s, move || {
                     while let Ok((pubkey, addr, url)) = job_rx.recv() {
                         if let Some(kbps) = probe_one(agent, &url) {
-                            tracing::info!(peer = %pubkey, %addr, kbps, "probe ok");
+                            tracing::info!(kind, peer = %pubkey, %addr, KBps = kbps, "probe ok");
                             let _ = res_tx.send((pubkey, addr, kbps));
                         } else {
-                            tracing::warn!(peer = %pubkey, %addr, "probe failed");
+                            tracing::warn!(kind, peer = %pubkey, %addr, "probe failed");
                         }
                     }
                 })
@@ -188,7 +193,7 @@ fn probe_peers(
 
     results.retain(|&(pubkey, addr, kbps)| {
         if kbps < min_kbps {
-            tracing::info!(peer = %pubkey, %addr, kbps, floor = min_kbps, "below floor, dropping");
+            tracing::info!(kind, peer = %pubkey, %addr, KBps = kbps, floor_KBps = min_kbps, "below floor, dropping");
             false
         } else {
             true
@@ -223,7 +228,13 @@ fn probe_one(agent: &ureq::Agent, url: &str) -> Option<u64> {
     Some((bytes as f64 / secs / 1024.0) as u64)
 }
 
-fn download_full(agent: &ureq::Agent, url: &str, dest: &Path, min_kbps: u64) -> anyhow::Result<()> {
+fn download_full(
+    agent: &ureq::Agent,
+    url: &str,
+    dest: &Path,
+    min_kbps: u64,
+    kind: &str,
+) -> anyhow::Result<()> {
     let resp = agent.get(url).call()?;
     if resp.status() != 200 {
         anyhow::bail!("HTTP {} from {url}", resp.status());
@@ -237,7 +248,7 @@ fn download_full(agent: &ureq::Agent, url: &str, dest: &Path, min_kbps: u64) -> 
     let peer_len = resp
         .header("content-length")
         .and_then(|s| s.parse::<u64>().ok());
-    tracing::info!(content_length = ?peer_len, "download started");
+    tracing::info!(kind, content_length = ?peer_len, "download started");
 
     let mut reader = resp.into_reader();
     let mut file = OpenOptions::new()
@@ -272,11 +283,12 @@ fn download_full(agent: &ureq::Agent, url: &str, dest: &Path, min_kbps: u64) -> 
         }
 
         if last_log.elapsed() >= Duration::from_secs(2) {
-            let mbps = (written as f64) / started.elapsed().as_secs_f64() / 1_000_000.0;
+            let mb_per_s = (written as f64) / started.elapsed().as_secs_f64() / 1_000_000.0;
             let pct = peer_len.map(|len| format!("{:.1}%", (written as f64 / len as f64) * 100.0));
             tracing::info!(
+                kind,
                 pct = ?pct,
-                mbps = format!("{mbps:.2}"),
+                MBps = format!("{mb_per_s:.2}"),
                 written,
                 "progress",
             );

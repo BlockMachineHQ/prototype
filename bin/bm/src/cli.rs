@@ -56,7 +56,7 @@ pub struct CliArgs {
         long,
         env = "GOSSIP_PEER_DISCOVERY_TIMEOUT",
         help_heading = "Gossip",
-        default_value = "360",
+        default_value = "480",
         value_parser = parse_secs,
     )]
     pub peer_discovery_timeout: Duration,
@@ -66,7 +66,7 @@ pub struct CliArgs {
         long,
         env = "GOSSIP_TARGET_PEER_COUNT",
         help_heading = "Gossip",
-        default_value = "200"
+        default_value = "1000"
     )]
     pub peer_discovery_target: usize,
 
