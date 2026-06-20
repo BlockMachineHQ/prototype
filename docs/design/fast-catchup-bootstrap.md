@@ -2,12 +2,10 @@
 
 **Branch:** `spike-shred-recv`
 **Status:** PROPOSED (not yet built). The load-bearing assumptions are already
-**proven** by `bin/shred-probe` (see `docs/reports/2026-06-19-shred-probe.md`);
-this plan integrates that proven path into `bm`'s bootstrap and settles the one
-remaining open piece (repair as gap-fill — probe H5 was inconclusive).
-**Related:** `docs/design/reception-probe.md`, `docs/reports/2026-06-19-shred-probe.md`,
-`docs/reports/2026-06-19-handoff.md` (the download∥ingest overlap analysis this
-refines), `docs/reference/turbine-repair.md`.
+**proven** by `bin/shred-probe` (run 2026-06-19); this plan integrates that proven
+path into `bm`'s bootstrap and settles the one remaining open piece (repair as
+gap-fill — probe H5 was inconclusive). **Related:** `docs/design/reception-probe.md`,
+`docs/reference/turbine-repair.md`.
 
 ---
 
@@ -29,7 +27,7 @@ download-window shreds) instead of fighting it.
 
 ## 2. What's already proven (so we don't re-test it)
 
-From `bin/shred-probe` on the host, live mainnet (`docs/reports/2026-06-19-shred-probe.md`):
+From `bin/shred-probe` on the host, live mainnet (run 2026-06-19):
 
 - **H1 — an unstaked leaf receives live turbine: YES, lag 0**, keeps up with the
   tip (`recv_pps ≈ 4500–5000`, `recv_dropped=0`). Caveat: requires the host ufw
@@ -220,4 +218,4 @@ So fast catch-up is an enabler for verified-at-tip operation, not a detour.
   serve, and does `S` land close enough to `T0` for the seed gap to stay small?
 - Duplicate/conflict handling at the live tip (probe over-counted "conflicts"
   because it hashed the per-hop retransmitter signature; real dedup must hash only
-  the signed merkle-root portion — `docs/reports/2026-06-19-shred-probe.md` §integrity).
+  the signed merkle-root portion).

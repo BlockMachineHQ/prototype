@@ -7,20 +7,24 @@ sigverify → FEC decode → on-disk window), pulls the chain forward with UDP
 **repair**, and **replays** the resulting blocks through `solana-svm` — all in
 one process.
 
-One binary, `bm`: joins gossip, downloads + extracts a snapshot into
+The primary binary is `bm`: joins gossip, downloads + extracts a snapshot into
 `bm_store::AccountsStore`, builds a leader schedule, re-joins gossip for TVU
 ingest, binds TVU sockets, runs the verified shred → FEC → entries substrate,
 **repairs** missing shreds for forward catch-up, and **replays** completed slots
 through an SVM `ReplayDriver` (writes staged into an `OverlayStore` over the
-rocksdb base).
+rocksdb base). A second, observe-only binary `shred-probe` is a snapshot-free TVU
+shred-reception diagnostic (RPC-bootstrapped leader schedule, no replay — see
+Workspace layout).
 
 This is **not a validator**: no voting, no turbine retransmit, no RocksDB
 blockstore (the in-tree rocksdb is for accounts, not shreds), no snapshot
-production. It is **not yet a bit-faithful replayer** — see "Replay fidelity"
-below. The `wip` branch is adding an incremental lattice bank-hash
-to close that gap. There is no gRPC server today; the Yellowstone proto types
-still compile via `lib/wire` for an eventual streaming binary, but nothing serves
-them.
+production. It is **not yet a *validated* bit-faithful replayer** — see "Replay
+fidelity" below. The incremental lattice bank-hash has **landed** on `wip` (a
+per-slot bank hash from the accounts lattice + fee distribution + the real active
+`FeatureSet`, cross-checked for free by the vote oracle), but it is **not yet
+validated** against a host run. There is no gRPC server today; the Yellowstone
+proto types still compile via `lib/wire` for an eventual streaming binary, but
+nothing serves them.
 
 ## Build & run
 
@@ -78,6 +82,24 @@ bin/
                            approximation whose shuffle does NOT match the cluster
                            (shreds fail sigverify); last resort with no archive.
                            slot_pubkeys_for_range → SlotPubkeys (slot → leader id).
+
+  shred-probe/           Snapshot-free, observe-only TVU shred-reception
+                         diagnostic. Bootstraps the leader schedule from RPC
+                         (getSlotLeaders) and brackets the prefilter window around
+                         the live tip to confirm turbine reception + sigverify +
+                         FEC — without a snapshot or replay. NOT a validator/
+                         replayer.
+    src/main.rs            Wires gossip + receiver → prefilter → sigverify → observer
+                           (stops before decode); ctrl-c / --duration shutdown.
+    src/cli.rs             CliArgs (clap) — Gossip / TVU mirror bin/bm; adds RPC +
+                           leader-window groups for tip bracketing.
+    src/observer.rs        Verified-packet tabulator (the deliverable): shred shape,
+                           lag to tip, per-slot completion raw vs FEC-recovered.
+    src/rpc.rs             Hand-rolled JSON-RPC (ureq, no tokio/rpc-client): getSlot
+                           + getSlotLeaders + parallel reachability probe of peers.
+    src/tip_tracker.rs     Polls getSlot, slides the prefilter window to track the
+                           live tip + refreshes the leader map (vs bm's stale-snapshot
+                           anchor).
 
 lib/
   gossip/                Thin wrapper around solana_gossip ClusterInfo +
@@ -179,7 +201,8 @@ lib/
                            entries past max_hot_accounts (1M). get() reads
                            hot-then-base; stage_commit queues a slot's writes/deletes.
     src/driver.rs          ReplayDriver — a solana-svm TransactionBatchProcessor
-                           (SVMFeatureSet::all_enabled, builtins, SingleForkGraph).
+                           (the real active FeatureSet from features.rs — NOT
+                           all_enabled — builtins, SingleForkGraph).
                            execute(slot, txs, blockhash) → load_and_execute →
                            commit_results stages writable accounts of successful txs
                            into the overlay. prepare_slot(slot, parent) synthesizes
@@ -188,12 +211,17 @@ lib/
                            refreshes the SVM cache; epoch_total_stake is the
                            manifest's frozen total. The new_from advance is what
                            makes the bpf-loader deploy/upgrade path's
-                           assert_eq!(clock.slot, program_cache.slot()) pass.
+                           assert_eq!(clock.slot, program_cache.slot()) pass. When a
+                           BankHashSeed is supplied (from the manifest) it holds a
+                           BankHashState: each slot mixes modified accounts + fee
+                           distribution into the accounts-lattice accumulator and
+                           assembles a per-slot bank hash (bankhash.rs / fees.rs).
     src/sysvars.rs         SlotSysvars — per-slot Clock + SlotHashes +
                            recent_blockhashes synthesis, mirroring agave
                            Bank::prepare_for_block_execution. Clock slot/epoch exact
-                           from slot + EpochSchedule; unix_timestamp a slot-count
-                           estimate. SlotHashes seeded from the snapshot account,
+                           from slot + EpochSchedule; unix_timestamp the stake-
+                           weighted vote-timestamp estimate (timestamp.rs), monotonic-
+                           clamped. SlotHashes seeded from the snapshot account,
                            parent appended each slot. advance(...) returns the
                            sysvar accounts the driver stages.
     src/feed.rs            spawn_feed — consumes SlotComplete, buffers (slot →
@@ -208,6 +236,31 @@ lib/
     src/alt.rs             StoreAddressLoader — resolves v0 address-lookup-table
                            accounts from the overlay; a missing ALT yields
                            LookupTableAccountNotFound (a concrete divergence symptom).
+    src/bankhash.rs        Bank-hash computation, byte-identical to agave
+                           4.0.0-beta.7: at this version the bank hash IS the
+                           accounts lattice hash (no Merkle delta-hash). Homomorphic
+                           lattice → a single 2 KiB accumulator seeded once from the
+                           manifest's accounts_lt_hash; each modified account mixes
+                           its pre-image out + post-image in.
+    src/fees.rs            Per-slot fee distribution + incinerator, byte-exact to
+                           beta.7. The SVM debits payers during execution; this
+                           credits the leader (base fee minus 50% burn + full
+                           priority fee) and burns the incinerator at freeze time.
+    src/features.rs        active_feature_set — reconstructs the real FeatureSet
+                           live at the replay slot from the store's feature-gate
+                           accounts (mirrors Bank::compute_active_feature_set).
+                           Replaces all_enabled, which would change execution
+                           semantics vs the cluster.
+    src/timestamp.rs       Stake-weighted timestamp estimate, ported verbatim from
+                           agave stake_weighted_timestamp.rs — feeds sysvars.rs's
+                           Clock.unix_timestamp so the Clock account bytes (and thus
+                           the bank hash) match.
+    src/oracle.rs          Vote oracle — FREE bank-hash verification: every replayed
+                           vote tx carries the bank hash of the slot it votes on, so
+                           cluster (slot → attested hash) vs computed (slot → bm's
+                           hash) reconcile from the tx stream, no external RPC. Early
+                           slots mismatch until the modified-account set closes; first
+                           sustained MATCH is the fidelity signal.
 ```
 
 ## Runtime phases (`bin/bm/src/main.rs`)
@@ -237,14 +290,23 @@ lib/
 ## Replay fidelity
 
 Replay executes each slot against synthesized per-slot sysvars (Clock /
-SlotHashes / recent_blockhashes) + the real frozen `epoch_total_stake`, which
-removed the dominant frozen-`Clock.slot` divergence, and the processor's internal
-effective-slot advances per-slot via `new_from`. **Remaining gaps:**
-`Clock.unix_timestamp` is a slot-count estimate (not the stake-weighted vote
-estimate), and bank hashes are being added on `wip` — until that
-lands there is no bank-hash verification of replayed state (we only know replay
-runs without error). There is no fork tracking, vote-driven consensus, or
-commitment ladder; replay assumes the rooted chain reported by completed shreds.
+SlotHashes / recent_blockhashes) + the real frozen `epoch_total_stake` + the real
+active `FeatureSet` reconstructed from the store's feature-gate accounts (not
+`SVMFeatureSet::all_enabled`). `Clock.unix_timestamp` is the stake-weighted vote
+estimate (ported in `timestamp.rs`), and the processor's internal effective-slot
+advances per-slot via `new_from`. An **incremental lattice bank-hash has landed**
+on `wip`: each slot mixes its modified accounts plus fee distribution + the
+incinerator burn into a 2 KiB accounts-lattice accumulator seeded from the
+manifest's frozen `accounts_lt_hash`, and assembles a per-slot bank hash intended
+to be byte-identical to agave 4.0.0-beta.7. The `oracle` cross-checks those
+computed hashes for free against the bank hashes carried in replayed vote
+transactions — no external RPC.
+
+**Status: not yet validated.** A fresh host run is still needed to confirm the
+first sustained oracle MATCH; until then we know replay runs without error and
+the self-checks pass, but not that the computed state is bit-identical. There is
+no fork tracking, vote-driven consensus, or commitment ladder; replay assumes the
+rooted chain reported by completed shreds.
 
 ## Documentation map
 

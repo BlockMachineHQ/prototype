@@ -1,5 +1,5 @@
 target/
 
-# Run-artifact logs (tee'd bm output). Docs + scripts under docs/ ARE tracked;
-# the raw per-run logs are large (multi-MB/GB) and reproducible — keep them local.
+# Run-artifact logs (tee'd bm output): large, reproducible — keep them local,
+# never in git. Prose docs under docs/ are tracked; raw per-run logs are not.
 docs/reports/*.log

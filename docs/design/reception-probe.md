@@ -2,15 +2,15 @@
 
 **Branch:** `spike-shred-recv`
 **Status:** IMPLEMENTED + RUN 2026-06-19. `bin/shred-probe` builds, clippy-clean,
-unit tests pass, and ran live on the remote `snapshot` host. **Results:
-`docs/reports/2026-06-19-shred-probe.md`.** Headline: turbine reception works
+unit tests pass, and ran live on the remote `snapshot` host (results captured
+2026-06-19). Headline: turbine reception works
 (lag 0); RPC `getSlotLeaders` is a 100%-valid sigverify root; turbine-alone
 completion is 0% without FEC and ~74% **with FEC recovery** (added to the
 observer during the run — `recover()` per erasure batch). #1 ingest-redesign
 item: add FEC recovery to `lib/shred`. See "Implementation notes" below.
 **Related:** `docs/design/landing-store.md` (§4 early leader-schedule
-bootstrap, §5 tentative verification), `docs/reports/2026-06-18-status.md` (replay/
-repair state), and the prefilter-window discussion that motivated this spike.
+bootstrap, §5 tentative verification) and the prefilter-window discussion that
+motivated this spike.
 
 ### Implementation notes / deviations from this plan
 
@@ -392,7 +392,7 @@ but the manual path avoids feature unification across the workspace.)
 8. `tip_tracker.rs` — poll + slide window + refresh leaders + lag (§5).
 9. ctrl-c / `--duration` shutdown: flip exit flag, join threads (pattern from `bin/bm/src/main.rs:284-307`).
 10. (optional) `--enable-repair` → `bm_shred::repair::spawn` + a `ShredWindow` to compare H5.
-11. Run on the remote `snapshot` host (`docs/operations/runbook.md`) with a real `GOSSIP_HOST`; capture a metrics session and write findings to `docs/reports/`.
+11. Run on the remote `snapshot` host (see CLAUDE.md §"Running on the remote host") with a real `GOSSIP_HOST`; capture a metrics session and write up the findings.
 
 ---
 
@@ -432,7 +432,7 @@ Interpretation:
   first if reception looks dead.
 - **`GOSSIP_HOST` is effectively mandatory** (real public `ip:port`). Default
   `0.0.0.0:0` makes ContactInfo lack a gossip addr → `bind_tvu` errors
-  (`socket.rs:34`). Same as `bm`; see `docs/operations/runbook.md §4`.
+  (`socket.rs:34`). Same as `bm`; see CLAUDE.md §"Running on the remote host".
 - **No tokio.** Plain threads only; `solana-net-utils` sync helpers panic inside a
   runtime. `ureq` is deliberately blocking-no-tokio.
 - **No RPC-client crate.** `solana-client`/`solana-rpc-client` reintroduce tokio +
