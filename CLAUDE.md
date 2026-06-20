@@ -18,13 +18,13 @@ Workspace layout).
 
 This is **not a validator**: no voting, no turbine retransmit, no RocksDB
 blockstore (the in-tree rocksdb is for accounts, not shreds), no snapshot
-production. It is **not yet a *validated* bit-faithful replayer** — see "Replay
-fidelity" below. The incremental lattice bank-hash has **landed** on `wip` (a
-per-slot bank hash from the accounts lattice + fee distribution + the real active
-`FeatureSet`, cross-checked for free by the vote oracle), but it is **not yet
-validated** against a host run. There is no gRPC server today; the Yellowstone
-proto types still compile via `lib/wire` for an eventual streaming binary, but
-nothing serves them.
+production. The incremental lattice bank-hash has **landed** on `wip` (a per-slot
+bank hash from the accounts lattice + fee distribution + the real active
+`FeatureSet`, cross-checked for free by the vote oracle) and is now **validated
+against a mainnet host run**: 549+ consecutive post-snapshot slots reconciled with
+zero bank-hash mismatches — see "Replay fidelity" below. There is no gRPC server
+today; the Yellowstone proto types still compile via `lib/wire` for an eventual
+streaming binary, but nothing serves them.
 
 ## Build & run
 
@@ -100,6 +100,15 @@ bin/
     src/tip_tracker.rs     Polls getSlot, slides the prefilter window to track the
                            live tip + refreshes the leader map (vs bm's stale-snapshot
                            anchor).
+
+  store-lt-check/        Offline store diagnostic (no gossip/replay). Opens an
+                         extracted rocksdb store read-only + the incremental
+                         archive's manifest and cross-checks them: --meta-only
+                         (store vs manifest slot / bank hash / lt checksum), --get
+                         <pubkey> (one account record + its lt-hash),
+                         --blockhash-window (manifest blockhash_queue ages +
+                         --probe-hash membership), or a full lattice rescan. The
+                         tool that root-caused the replay-fidelity fixes.
 
 lib/
   gossip/                Thin wrapper around solana_gossip ClusterInfo +
@@ -313,13 +322,33 @@ transactions — no external RPC — and **halts replay on the first mismatch**,
 mirroring agave's refusal to proceed past a frozen bank that fails hash
 verification (see Fidelity discipline).
 
-**Status: not yet validated.** A fresh host run is still needed: bit-faithfulness
-is confirmed only when replay runs without the oracle halting (every reconciled
-slot matches). Until then we know replay executes and the self-checks pass, but
-not that the computed state is bit-identical — and with halt-on-mismatch a fresh
-run now stops at the first divergent slot, naming exactly where to look. There is
-no fork tracking, vote-driven consensus, or commitment ladder; replay assumes the
-rooted chain reported by completed shreds.
+**Status: validated against a mainnet host run.** From snapshot slot
+`427640926`, replay reconciled 549+ consecutive post-snapshot slots against the
+vote oracle with **zero mismatches** (`bankhash_matched` climbing,
+`bankhash_mismatched=0`, `cluster_only=0`). Getting the first slots bit-identical
+required four agave-parity fixes that are easy to get subtly wrong (each was a
+real divergence the oracle caught):
+
+- **Blockhash-validity window** is the manifest's 151-entry `blockhash_queue`
+  (every hash with `age <= MAX_PROCESSING_AGE`), NOT the deprecated 150-entry
+  `recent_blockhashes` sysvar — the sysvar drops the oldest valid hash, so the
+  first replayed slot wrongly rejects the txs referencing it (`driver.rs` seeds
+  from `BlockhashQueueSeed::valid_window`, `manifest.rs`).
+- **Precompiles must be recognized + verified in the SVM callback**
+  (`callback.rs` `is_precompile` / `process_precompile`); an empty
+  `InvokeContextCallback` silently turns every Ed25519 / Secp256k1 / Secp256r1
+  tx into a fees-only failure.
+- **SVM `TransactionProcessingConfig`** matches agave startup replay:
+  `check_program_deployment_slot` + `limit_to_load_programs`, and the deployment
+  environment keyed by `get_environments_for_epoch(slot + DELAY_VISIBILITY_SLOT_OFFSET)`.
+- **Builtin gating uses the full agave `FeatureSet`** (not the reduced
+  `SVMFeatureSet`), so feature-gated builtins (e.g. `ZkTokenProof`) register
+  exactly as on-cluster.
+
+`bin/store-lt-check` is the diagnostic that root-caused these (store meta,
+per-account lt-hash, `--blockhash-window` dump). There is still no fork tracking,
+vote-driven consensus, or commitment ladder; replay assumes the rooted chain
+reported by completed shreds.
 
 ## Fidelity discipline (non-negotiable)
 

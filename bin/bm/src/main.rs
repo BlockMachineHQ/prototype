@@ -11,7 +11,7 @@ use bm_gossip::GossipTable;
 use bm_snapshot::{AccountsStore, ManifestSeed};
 use clap::Parser;
 use solana_account::{Account, AccountSharedData};
-use solana_clock::{Clock, Slot};
+use solana_clock::{Clock, MAX_PROCESSING_AGE, Slot};
 use solana_epoch_schedule::EpochSchedule;
 use solana_leader_schedule::LeaderSchedule;
 use solana_pubkey::{Pubkey, pubkey};
@@ -30,8 +30,7 @@ const REPLAY_MAX_HOT_ACCOUNTS: usize = 1_000_000;
 // explicitly set a directive for it in RUST_LOG.
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
-    let mut filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let mut filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let vote_configured = std::env::var("RUST_LOG")
         .map(|v| v.contains("solana_vote_program"))
         .unwrap_or(false);
@@ -189,8 +188,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         });
 
-    let (schedule, stats) =
-        build_leader_schedule(store.as_ref(), manifest_seed.as_ref(), &clock, &epoch_schedule)?;
+    let (schedule, stats) = build_leader_schedule(
+        store.as_ref(),
+        manifest_seed.as_ref(),
+        &clock,
+        &epoch_schedule,
+    )?;
     tracing::info!(
         epoch = clock.epoch,
         slots_per_epoch = stats.slots_per_epoch,
@@ -255,10 +258,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let epoch_stakes: HashMap<Pubkey, (u64, ())> = manifest
             .epoch_vote_stakes
             .get(&clock.epoch)
-            .map(|votes| votes.iter().map(|(pk, stake, _)| (*pk, (*stake, ()))).collect())
+            .map(|votes| {
+                votes
+                    .iter()
+                    .map(|(pk, stake, _)| (*pk, (*stake, ())))
+                    .collect()
+            })
             .unwrap_or_default();
-        let leaders: HashMap<Slot, Pubkey> =
-            slot_pubkeys.iter().map(|(slot, leader)| (*slot, *leader)).collect();
+        let leaders: HashMap<Slot, Pubkey> = slot_pubkeys
+            .iter()
+            .map(|(slot, leader)| (*slot, *leader))
+            .collect();
         bm_replay::BankHashSeed {
             snapshot_slot: bank_slot,
             accounts_lt_hash: manifest.accounts_lt_hash.0,
@@ -269,6 +279,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             ns_per_slot: manifest.timing.ns_per_slot,
             epoch_stakes,
             leaders: Arc::new(leaders),
+            // The real 151-entry blockhash-validity window (age <=
+            // MAX_PROCESSING_AGE) from the manifest's blockhash_queue — NOT the
+            // truncated 150-entry recent_blockhashes sysvar.
+            recent_blockhashes: manifest.blockhash_queue.valid_window(MAX_PROCESSING_AGE),
         }
     });
     let bankhash_enabled = bankhash_seed.is_some();
@@ -394,10 +408,8 @@ fn build_leader_schedule(
     manifest_seed: Option<&ManifestSeed>,
     clock: &Clock,
     epoch_schedule: &EpochSchedule,
-) -> Result<
-    (LeaderSchedule, leaders::LeaderScheduleStats),
-    Box<dyn std::error::Error + Send + Sync>,
-> {
+) -> Result<(LeaderSchedule, leaders::LeaderScheduleStats), Box<dyn std::error::Error + Send + Sync>>
+{
     let slots_per_epoch = epoch_schedule.get_slots_in_epoch(clock.epoch);
 
     if let Some(manifest) = manifest_seed {
@@ -437,7 +449,12 @@ fn build_leader_schedule(
         vote = vote_accounts.len(),
         "building leader schedule from LIVE accounts (approximation — shreds may fail sigverify)",
     );
-    Ok(leaders::build(clock, epoch_schedule, &stake_accounts, &vote_accounts)?)
+    Ok(leaders::build(
+        clock,
+        epoch_schedule,
+        &stake_accounts,
+        &vote_accounts,
+    )?)
 }
 
 /// Drain an owner scan into a `Vec<(Pubkey, AccountSharedData)>` —

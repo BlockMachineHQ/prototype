@@ -8,8 +8,10 @@ bm-shred = { workspace = true }
 bm-store = { workspace = true }
 
 agave-feature-set = { workspace = true }
+agave-precompiles = { workspace = true }
 agave-reserved-account-keys = { workspace = true }
 agave-syscalls = { workspace = true }
+solana-precompile-error = { workspace = true }
 solana-feature-gate-interface = { workspace = true }
 solana-account = { workspace = true }
 solana-address-lookup-table-interface = { workspace = true }

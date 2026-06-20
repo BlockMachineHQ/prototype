@@ -247,6 +247,30 @@ fn parse_manifest_path(path: &Path) -> Option<Slot> {
     Some(slot)
 }
 
+impl BlockhashQueueSeed {
+    /// The blockhash-validity window agave's transaction-age check uses: every
+    /// queued hash with `age = last_hash_index - hash_index <= max_age`, ordered
+    /// newest-first (age 0 == `last_hash`).
+    ///
+    /// `max_age` is the TRANSACTION-recency bound (`MAX_PROCESSING_AGE`, 150 →
+    /// 151 hashes), NOT the queue's own retention `max_age` (300 → it physically
+    /// holds 301 hashes). agave validates txs against the queue with
+    /// `MAX_PROCESSING_AGE`, so only the newest 151 are valid. This is the real
+    /// window — the deprecated recent_blockhashes sysvar exposes only the newest
+    /// 150, missing the oldest valid (age-150) hash.
+    pub fn valid_window(&self, max_age: usize) -> Vec<Hash> {
+        let max_age = max_age as u64;
+        let mut entries: Vec<&BlockhashEntrySeed> = self
+            .hashes
+            .iter()
+            .filter(|e| self.last_hash_index.saturating_sub(e.hash_index) <= max_age)
+            .collect();
+        // Newest-first: highest hash_index (age 0) at the front.
+        entries.sort_by(|a, b| b.hash_index.cmp(&a.hash_index));
+        entries.into_iter().map(|e| e.hash).collect()
+    }
+}
+
 impl From<SnapshotBlockhashQueue> for BlockhashQueueSeed {
     fn from(queue: SnapshotBlockhashQueue) -> Self {
         let mut hashes: Vec<BlockhashEntrySeed> = queue

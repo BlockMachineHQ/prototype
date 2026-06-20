@@ -13,16 +13,17 @@ use agave_syscalls::{
 use solana_account::ReadableAccount;
 use solana_builtins::BUILTINS;
 use solana_clock::{Clock, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
-use solana_nonce::state::DurableNonce;
-use solana_nonce_account::verify_nonce_account;
 use solana_compute_budget::compute_budget::ComputeBudget;
 use solana_compute_budget_instruction::compute_budget_instruction_details::ComputeBudgetInstructionDetails;
 use solana_epoch_schedule::EpochSchedule;
 use solana_fee::{FeeFeatures, calculate_fee_details};
 use solana_fee_structure::FeeBudgetLimits;
 use solana_hash::Hash;
+use solana_nonce::state::DurableNonce;
+use solana_nonce_account::verify_nonce_account;
 use solana_program_runtime::loaded_programs::{
-    BlockRelation, ForkGraph, ProgramCacheEntry, ProgramRuntimeEnvironments,
+    BlockRelation, DELAY_VISIBILITY_SLOT_OFFSET, ForkGraph, ProgramCacheEntry,
+    ProgramRuntimeEnvironments,
 };
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::{incinerator, sysvar};
@@ -107,6 +108,13 @@ pub struct BankHashSeed {
     pub epoch_stakes: HashMap<Pubkey, (u64, ())>,
     /// Slot → leader identity pubkey (the fee-deposit recipient).
     pub leaders: Arc<HashMap<Slot, Pubkey>>,
+    /// The real blockhash-validity window from the manifest's `blockhash_queue`
+    /// (newest-first, `age <= MAX_PROCESSING_AGE` => 151 hashes). Seeds the
+    /// check-stage recency window. The deprecated recent_blockhashes sysvar only
+    /// exposes the newest 150, so it is missing the oldest valid (age-150) hash —
+    /// which wrongly rejects the handful of txs referencing it on the first
+    /// replayed slot. Must come from the queue, not the sysvar.
+    pub recent_blockhashes: Vec<Hash>,
 }
 
 /// Per-epoch + running state for bit-identical bank-hash tracking, present only
@@ -151,8 +159,10 @@ pub struct ReplayDriver {
     pub processor: Mutex<TransactionBatchProcessor<SingleForkGraph>>,
     pub fork_graph: SvmArc<SvmRwLock<SingleForkGraph>>,
     /// Real cluster feature set at the snapshot epoch (NOT `all_enabled`), used
-    /// for per-tx fee/compute-budget derivation. Constant intra-epoch.
-    feature_set: FeatureSet,
+    /// for per-tx fee/compute-budget derivation + precompile gating in the
+    /// callback. Constant intra-epoch. `Arc` so the per-slot `StoreCallback`
+    /// shares it without cloning the whole set.
+    feature_set: Arc<FeatureSet>,
     /// SVM-side view of the same features, for the execution environment.
     svm_feature_set: SVMFeatureSet,
     /// Sanitize params (reserved keys + instruction-limit flags) from the real
@@ -210,8 +220,7 @@ impl ReplayDriver {
         };
         let sanitize = SanitizeParams {
             reserved_account_keys,
-            enable_static_instruction_limit: feature_set
-                .is_active(&static_instruction_limit::id()),
+            enable_static_instruction_limit: feature_set.is_active(&static_instruction_limit::id()),
             enable_instruction_accounts_limit: feature_set
                 .is_active(&limit_instruction_accounts::id()),
         };
@@ -245,28 +254,37 @@ impl ReplayDriver {
         processor.environments = environments;
         processor.set_execution_cost(compute_budget.to_cost());
 
-        register_builtins(&processor, &svm_feature_set);
+        // Builtin program gates live in the full agave FeatureSet; SVMFeatureSet
+        // only carries runtime execution flags.
+        register_builtins(&processor, &feature_set);
 
         let ns_per_slot = seed
             .as_ref()
             .map(|s| s.ns_per_slot)
             // 400ms default if no manifest; only used for the (disabled) timestamp.
             .unwrap_or(400_000_000);
-        // Seed the nonce-detection recency window from the snapshot's
-        // recent_blockhashes account (newest-first). agave's check stage treats
-        // a tx as durable-nonce only when its recent_blockhash is NOT a valid
-        // recent blockhash; we reproduce that membership test against this
-        // window. agave's valid window is `age <= MAX_PROCESSING_AGE`
-        // (blockhash_queue.rs:108), i.e. the newest MAX_PROCESSING_AGE + 1
-        // hashes — one more than the 150-entry recent_blockhashes account
-        // exposes, so the oldest boundary hash is unavailable until the first
-        // replayed slot registers (a sub-1-in-151 boundary, snapshot-only).
+        // Seed the check-stage recency window. agave validates a tx's recent
+        // blockhash against the bank's `blockhash_queue` with `age <=
+        // MAX_PROCESSING_AGE` (blockhash_queue.rs:108) — the newest
+        // MAX_PROCESSING_AGE + 1 = 151 hashes. The deprecated recent_blockhashes
+        // SYSVAR exposes only the newest 150, so seeding from it drops the oldest
+        // valid (age-150) hash and wrongly rejects the txs referencing it on the
+        // first replayed slot (lost signatures + un-applied writes => bank-hash
+        // divergence). Seed from the manifest's full `blockhash_queue` window
+        // when a seed is present; fall back to the sysvar only with no manifest
+        // (bank-hash tracking off anyway). The account itself is still read for
+        // SlotSysvars (it rewrites that account each slot).
         let recent_blockhashes_account =
             read_sysvar_account(&store, &sysvar::recent_blockhashes::id());
-        let recent_blockhashes = crate::sysvars::parse_recent_blockhash_window(
-            recent_blockhashes_account.data(),
-            MAX_PROCESSING_AGE + 1,
-        );
+        let recent_blockhashes = match seed.as_ref() {
+            Some(s) if !s.recent_blockhashes.is_empty() => {
+                VecDeque::from(s.recent_blockhashes.clone())
+            }
+            _ => crate::sysvars::parse_recent_blockhash_window(
+                recent_blockhashes_account.data(),
+                MAX_PROCESSING_AGE + 1,
+            ),
+        };
         let sysvars = SlotSysvars::new(
             clock,
             read_sysvar_account(&store, &sysvar::clock::id()),
@@ -299,7 +317,7 @@ impl ReplayDriver {
             store,
             processor: Mutex::new(processor),
             fork_graph,
-            feature_set,
+            feature_set: Arc::new(feature_set),
             svm_feature_set,
             sanitize,
             require_static_nonce,
@@ -345,7 +363,10 @@ impl ReplayDriver {
         let guard = lock_recover(&self.bankhash);
         let bh = guard.as_ref()?;
         // The chain currently holds exactly the snapshot slot at construction.
-        bh.bank_hashes.iter().min_by_key(|(s, _)| **s).map(|(s, h)| (*s, *h))
+        bh.bank_hashes
+            .iter()
+            .min_by_key(|(s, _)| **s)
+            .map(|(s, h)| (*s, *h))
     }
 
     /// Frozen `(vote_pubkey → delegated_stake)` + total active stake for the
@@ -391,7 +412,11 @@ impl ReplayDriver {
 
     /// Build the bank-construction sysvar writes (SlotHashes + Clock), resetting
     /// the per-slot bank-hash counters in the process.
-    fn advance_sysvars(&self, slot: Slot, parent_slot: Slot) -> Vec<(Pubkey, solana_account::AccountSharedData)> {
+    fn advance_sysvars(
+        &self,
+        slot: Slot,
+        parent_slot: Slot,
+    ) -> Vec<(Pubkey, solana_account::AccountSharedData)> {
         let slots_per_epoch = self.epoch_schedule.slots_per_epoch;
         let mut bh_guard = lock_recover(&self.bankhash);
         let mut sysvars = self.sysvars.lock().unwrap();
@@ -450,6 +475,7 @@ impl ReplayDriver {
     pub fn refresh_sysvar_cache(&self) {
         let cb = StoreCallback {
             store: self.store.clone(),
+            feature_set: self.feature_set.clone(),
         };
         let processor = self.processor.lock().unwrap();
         processor.reset_sysvar_cache();
@@ -464,9 +490,14 @@ impl ReplayDriver {
         self.set_slot(slot);
         let cb = StoreCallback {
             store: self.store.clone(),
+            feature_set: self.feature_set.clone(),
         };
 
         let config = TransactionProcessingConfig {
+            // Agave's BankForks enables this during startup replay above the
+            // snapshot root; bm's single-fork replay is always in that mode.
+            check_program_deployment_slot: true,
+            limit_to_load_programs: true,
             recording_config: ExecutionRecordingConfig {
                 enable_log_recording: false,
                 enable_return_data_recording: false,
@@ -503,13 +534,17 @@ impl ReplayDriver {
 
         let output = {
             let processor = self.processor.lock().unwrap();
+            let effective_epoch_of_deployments = self
+                .epoch_schedule
+                .get_epoch(slot.saturating_add(DELAY_VISIBILITY_SLOT_OFFSET));
             let environment = TransactionProcessingEnvironment {
                 blockhash: exec_blockhash,
                 blockhash_lamports_per_signature: LAMPORTS_PER_SIGNATURE,
                 epoch_total_stake: self.epoch_total_stake,
                 feature_set: self.svm_feature_set,
                 program_runtime_environments_for_execution: processor.environments.clone(),
-                program_runtime_environments_for_deployment: processor.environments.clone(),
+                program_runtime_environments_for_deployment: processor
+                    .get_environments_for_epoch(effective_epoch_of_deployments),
                 rent: self.rent.clone(),
             };
             processor.load_and_execute_sanitized_transactions(
@@ -537,7 +572,7 @@ impl ReplayDriver {
     ) -> TransactionCheckResult {
         let limits = ComputeBudgetInstructionDetails::try_from(tx.program_instructions_iter())
             .and_then(|details| {
-                details.sanitize_and_convert_to_compute_budget_limits(&self.feature_set)
+                details.sanitize_and_convert_to_compute_budget_limits(&*self.feature_set)
             })?;
         let fee_budget = FeeBudgetLimits::from(limits);
         let fee_details = calculate_fee_details(
@@ -545,16 +580,21 @@ impl ReplayDriver {
             false,
             LAMPORTS_PER_SIGNATURE,
             fee_budget.prioritization_fee,
-            FeeFeatures::from(&self.feature_set),
+            FeeFeatures::from(&*self.feature_set),
         );
-        let raise_cpi_limit = self.feature_set.is_active(&raise_cpi_nesting_limit_to_8::id());
+        let raise_cpi_limit = self
+            .feature_set
+            .is_active(&raise_cpi_nesting_limit_to_8::id());
         let budget_and_limits = limits.get_compute_budget_and_limits(
             fee_budget.loaded_accounts_data_size_limit,
             fee_details,
             raise_cpi_limit,
         );
         let nonce_address = self.resolve_nonce(tx, recent_set, next_durable_nonce)?;
-        Ok(CheckedTransactionDetails::new(nonce_address, budget_and_limits))
+        Ok(CheckedTransactionDetails::new(
+            nonce_address,
+            budget_and_limits,
+        ))
     }
 
     /// Classify a tx by blockhash age, mirroring agave `check_transaction_age`:
@@ -592,8 +632,7 @@ impl ReplayDriver {
         // Disambiguate from SanitizedTransaction's 0-arg inherent method: the
         // SVMMessage trait method is the one agave's check stage uses (it honors
         // the `require_static_nonce_account` gate).
-        let nonce_address =
-            SVMMessage::get_durable_nonce(message, self.require_static_nonce)?;
+        let nonce_address = SVMMessage::get_durable_nonce(message, self.require_static_nonce)?;
         let nonce_account = self.store.get(nonce_address).ok().flatten()?.account;
         verify_nonce_account(&nonce_account, message.recent_blockhash())?;
         Some(*nonce_address)
@@ -690,7 +729,10 @@ impl ReplayDriver {
                 bh.leaders.get(&slot).copied(),
                 bh.signature_count,
                 bh.touched.contains(&incinerator::id()),
-                bh.bank_hashes.get(&parent_slot).copied().unwrap_or_default(),
+                bh.bank_hashes
+                    .get(&parent_slot)
+                    .copied()
+                    .unwrap_or_default(),
             )
         };
 
@@ -726,8 +768,12 @@ impl ReplayDriver {
         // The lattice now reflects the frozen account state; assemble the hash.
         let mut guard = lock_recover(&self.bankhash);
         let bh = guard.as_mut().expect("bank-hash state present");
-        let bank_hash =
-            bankhash::bank_hash(&parent_hash, signature_count, &last_blockhash, &bh.accumulator);
+        let bank_hash = bankhash::bank_hash(
+            &parent_hash,
+            signature_count,
+            &last_blockhash,
+            &bh.accumulator,
+        );
         bh.bank_hashes.insert(slot, bank_hash);
         bh.bank_hashes
             .retain(|chained, _| *chained + CHAIN_RETAIN >= slot);
@@ -793,7 +839,9 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // A panic mid-slot (caught by the feed's catch_unwind) can poison this lock;
     // the protected state is still structurally valid, so recover rather than
     // cascade a second panic that would kill the feed thread.
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Collect each staked vote account's live `(last_voted_slot, timestamp)` for
@@ -840,10 +888,7 @@ fn read_sysvar_account(store: &OverlayStore, id: &Pubkey) -> solana_account::Acc
 /// Deserialize a sysvar value from its snapshot account (default if absent).
 /// agave's stored sysvars are zero-padded past the live bytes, so this mirrors
 /// agave's own `from_account` (plain bincode, trailing bytes ignored).
-fn read_sysvar<T: serde::de::DeserializeOwned + Default>(
-    store: &OverlayStore,
-    id: &Pubkey,
-) -> T {
+fn read_sysvar<T: serde::de::DeserializeOwned + Default>(store: &OverlayStore, id: &Pubkey) -> T {
     use solana_account::ReadableAccount;
     store
         .get(id)
@@ -855,7 +900,7 @@ fn read_sysvar<T: serde::de::DeserializeOwned + Default>(
 
 fn register_builtins(
     processor: &TransactionBatchProcessor<SingleForkGraph>,
-    feature_set: &SVMFeatureSet,
+    feature_set: &FeatureSet,
 ) {
     for builtin in BUILTINS {
         if !is_builtin_enabled(builtin.enable_feature_id, feature_set) {
@@ -868,12 +913,6 @@ fn register_builtins(
     }
 }
 
-fn is_builtin_enabled(enable_feature_id: Option<Pubkey>, feature_set: &SVMFeatureSet) -> bool {
-    let Some(enable_feature_id) = enable_feature_id else {
-        return true;
-    };
-    if enable_feature_id == solana_sdk_ids::loader_v4::id() {
-        return feature_set.enable_loader_v4;
-    }
-    true
+fn is_builtin_enabled(enable_feature_id: Option<Pubkey>, feature_set: &FeatureSet) -> bool {
+    enable_feature_id.is_none_or(|feature_id| feature_set.is_active(&feature_id))
 }

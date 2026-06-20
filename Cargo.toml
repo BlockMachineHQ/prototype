@@ -105,6 +105,11 @@ solana-zk-elgamal-proof-program = "=4.0.0-beta.7"
 # Active reserved-account-keys set (write-lock demotion list), built from the
 # real FeatureSet so sanitize matches agave's `Bank::get_reserved_account_keys`.
 agave-reserved-account-keys = "=4.0.0-beta.7"
+# Precompile (Ed25519 / Secp256k1 / Secp256r1) recognition + verification, so the
+# replay callback mirrors agave `Bank::is_precompile` / `process_precompile`.
+# Versions match Cargo.lock's existing transitive resolution.
+agave-precompiles = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-precompile-error = "=3.0.0"
 
 # SDK shapes needed by the SVM replay glue. Pins match the versions already
 # present in Cargo.lock, avoiding new duplicate solana-* nodes.
