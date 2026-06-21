@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use ::metrics::{counter, gauge};
 use bincode::Options as _;
 use crossbeam_channel::Sender;
 use lazy_lru::LruCache;
@@ -33,6 +34,12 @@ use solana_signature::{SIGNATURE_BYTES, Signature};
 use solana_signer::Signer;
 
 use crate::{
+    metrics::{
+        REPAIR_COMPLETED, REPAIR_COMPLETION_DROPPED, REPAIR_HEARTBEAT, REPAIR_IN_FLIGHT,
+        REPAIR_INSERTED, REPAIR_NO_PEERS, REPAIR_NONCE_MISMATCHES, REPAIR_NONCE_MISSES,
+        REPAIR_PINGS, REPAIR_PONGS, REPAIR_REQUEST_ERRORS, REPAIR_REQUESTS, REPAIR_RESPONSES,
+        REPAIR_SIGVERIFY_FAILED, REPAIR_VERIFIED_PEERS, REPAIR_WINDOW_ERRORS,
+    },
     sigverify::SharedSlotPubkeys,
     window::{InsertResult, ShredWindow, SlotComplete, WindowError},
 };
@@ -217,6 +224,7 @@ struct RepairStats {
     inserted: u64,
     completed: u64,
     window_errors: u64,
+    completion_dropped: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -246,6 +254,7 @@ fn run(
         .expect("build repair sigverify thread pool");
 
     while !exit.load(Ordering::Relaxed) {
+        counter!(REPAIR_HEARTBEAT).increment(1);
         // Drain the socket into a batch, nonce-matching each response inline
         // (in_flight is single-threaded), then sigverify the whole batch in
         // parallel. The ed25519 verify was the serial cost on this thread;
@@ -317,6 +326,21 @@ fn run(
         if last_log.elapsed() >= LOG_CADENCE {
             verified.retain(|_, since| since.elapsed() < VERIFIED_TTL);
             cooldowns.retain(|_, last| last.elapsed() < REQUEST_COOLDOWN);
+            counter!(REPAIR_REQUESTS).increment(stats.requests_sent);
+            counter!(REPAIR_REQUEST_ERRORS).increment(stats.request_errors);
+            counter!(REPAIR_NO_PEERS).increment(stats.no_peers);
+            counter!(REPAIR_PINGS).increment(stats.pings);
+            counter!(REPAIR_PONGS).increment(stats.pongs);
+            counter!(REPAIR_RESPONSES).increment(stats.responses);
+            counter!(REPAIR_NONCE_MISSES).increment(stats.nonce_misses);
+            counter!(REPAIR_NONCE_MISMATCHES).increment(stats.nonce_mismatches);
+            counter!(REPAIR_SIGVERIFY_FAILED).increment(stats.sigverify_failed);
+            counter!(REPAIR_INSERTED).increment(stats.inserted);
+            counter!(REPAIR_COMPLETED).increment(stats.completed);
+            counter!(REPAIR_WINDOW_ERRORS).increment(stats.window_errors);
+            counter!(REPAIR_COMPLETION_DROPPED).increment(stats.completion_dropped);
+            gauge!(REPAIR_IN_FLIGHT).set(in_flight.len() as f64);
+            gauge!(REPAIR_VERIFIED_PEERS).set(verified.len() as f64);
             tracing::info!(
                 requests_sent = stats.requests_sent,
                 request_errors = stats.request_errors,
@@ -457,7 +481,9 @@ fn verify_and_insert_batch(
             Ok(InsertResult::Completed(complete)) => {
                 stats.inserted += 1;
                 stats.completed += 1;
-                let _ = complete_tx.try_send(complete);
+                if complete_tx.try_send(complete).is_err() {
+                    stats.completion_dropped += 1;
+                }
             }
             Ok(InsertResult::Duplicate | InsertResult::Ignored) => {}
             Err(WindowError::Io(e)) => {

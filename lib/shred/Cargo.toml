@@ -20,6 +20,7 @@ solana-streamer = { workspace = true }
 bincode = { workspace = true }
 crossbeam-channel = { workspace = true }
 lazy-lru = { workspace = true }
+metrics = { workspace = true }
 rand = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }

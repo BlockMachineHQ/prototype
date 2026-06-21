@@ -244,6 +244,18 @@ pub struct CliArgs {
         value_parser = parse_secs,
     )]
     pub tip_poll_interval: Duration,
+
+    // ---- Observability.
+    /// TCP bind for the Prometheus `/metrics` pull endpoint. Served by a
+    /// blocking std-only HTTP responder (no tokio). Exposes bm's internal
+    /// pipeline state only — no external-RPC-derived metrics.
+    #[arg(
+        long,
+        env = "BM_METRICS_BIND",
+        help_heading = "Observability",
+        default_value_t = parse_addr("0.0.0.0:9100").expect("default metrics bind must resolve"),
+    )]
+    pub metrics_bind: SocketAddr,
 }
 
 pub fn parse_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {

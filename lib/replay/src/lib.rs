@@ -7,6 +7,7 @@ pub mod driver;
 pub mod features;
 pub mod feed;
 pub mod fees;
+pub mod metrics;
 pub mod oracle;
 pub mod overlay;
 pub mod sysvars;

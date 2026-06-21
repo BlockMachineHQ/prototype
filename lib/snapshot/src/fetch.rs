@@ -31,6 +31,10 @@ use std::{
 
 use solana_pubkey::Pubkey;
 
+// `::metrics` is the facade crate; `crate::metrics` is our own names module.
+use crate::metrics::DOWNLOAD_PCT;
+use ::metrics::gauge;
+
 const PROBE_DURATION: Duration = Duration::from_secs(3);
 const PROBE_BYTES_CAP: u64 = 16 * 1024 * 1024;
 const PROBE_PARALLELISM: usize = 4;
@@ -291,7 +295,11 @@ fn download_full(
 
         if last_log.elapsed() >= Duration::from_secs(2) {
             let mb_per_s = (written as f64) / started.elapsed().as_secs_f64() / 1_000_000.0;
-            let pct = peer_len.map(|len| format!("{:.1}%", (written as f64 / len as f64) * 100.0));
+            let pct_val = peer_len.map(|len| (written as f64 / len as f64) * 100.0);
+            if let Some(p) = pct_val {
+                gauge!(DOWNLOAD_PCT, "kind" => kind.to_string()).set(p);
+            }
+            let pct = pct_val.map(|p| format!("{p:.1}%"));
             tracing::info!(
                 kind,
                 pct = ?pct,

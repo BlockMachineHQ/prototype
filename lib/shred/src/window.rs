@@ -95,6 +95,10 @@ struct WindowInner {
     segments: BTreeMap<u64, SegmentMeta>,
     slots: BTreeMap<Slot, SlotMeta>,
     total_segment_bytes: u64,
+    /// Cumulative data shreds reconstructed by FEC recovery (observability).
+    recovered_shreds: u64,
+    /// Cumulative slots dropped by the disk-cap guard (observability).
+    cap_evicted_slots: u64,
     rs_cache: ReedSolomonCache,
     /// Last time the disk-cap guard warned it could not evict without dropping
     /// the replay frontier — rate-limits that warning off the per-append hot path.
@@ -177,6 +181,8 @@ impl ShredWindow {
                 segments,
                 slots: BTreeMap::new(),
                 total_segment_bytes: 0,
+                recovered_shreds: 0,
+                cap_evicted_slots: 0,
                 rs_cache: ReedSolomonCache::default(),
                 last_cap_warn: None,
             })),
@@ -185,6 +191,57 @@ impl ShredWindow {
 
     pub fn root(&self) -> Slot {
         self.inner.lock().unwrap().root
+    }
+
+    /// On-disk size of the warm shred window (sum of live segment bytes).
+    pub fn disk_bytes(&self) -> u64 {
+        self.inner.lock().unwrap().total_segment_bytes
+    }
+
+    /// Cumulative data shreds reconstructed by FEC recovery.
+    pub fn recovered_total(&self) -> u64 {
+        self.inner.lock().unwrap().recovered_shreds
+    }
+
+    /// Cumulative slots dropped by the disk-cap guard.
+    pub fn cap_evicted_total(&self) -> u64 {
+        self.inner.lock().unwrap().cap_evicted_slots
+    }
+
+    /// Bytes the window is currently over its disk cap (0 if under cap or
+    /// uncapped). Nonzero means the frontier-safe guard is tolerating overage
+    /// because the lowest retained slot is still owed to replay.
+    pub fn cap_overage_bytes(&self) -> u64 {
+        let inner = self.inner.lock().unwrap();
+        if inner.disk_cap_bytes > 0 {
+            inner
+                .total_segment_bytes
+                .saturating_sub(inner.disk_cap_bytes)
+        } else {
+            0
+        }
+    }
+
+    /// Incomplete slots above the replay root — the repair backlog.
+    pub fn incomplete_slots(&self) -> u64 {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .slots
+            .iter()
+            .filter(|(slot, meta)| **slot > inner.root && !meta.is_complete())
+            .count() as u64
+    }
+
+    /// Highest tracked slot minus root — how far the on-disk window stretches.
+    pub fn span_slots(&self) -> u64 {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .slots
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(inner.root)
+            .saturating_sub(inner.root)
     }
 
     pub fn insert_payload(&self, payload: &[u8]) -> Result<InsertResult> {
@@ -548,6 +605,7 @@ impl WindowInner {
             }
         }
         if count > 0 {
+            self.recovered_shreds = self.recovered_shreds.saturating_add(count);
             tracing::debug!(
                 slot,
                 fec_set_index,
@@ -632,6 +690,7 @@ impl WindowInner {
             let Some(meta) = self.slots.remove(&slot) else {
                 break;
             };
+            self.cap_evicted_slots = self.cap_evicted_slots.saturating_add(1);
             let before = self.total_segment_bytes;
             let locations: Vec<_> = meta
                 .locations

@@ -19,6 +19,7 @@ bs58 = { workspace = true }
 bytemuck = { workspace = true }
 crossbeam-channel = { workspace = true }
 memmap2 = { workspace = true }
+metrics = { workspace = true }
 tar = { workspace = true }
 tracing = { workspace = true }
 ureq = { workspace = true }

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
+use ::metrics::{counter, gauge};
 use bm_shred::{ShredFilterState, ShredWindow, SlotComplete};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -17,6 +18,13 @@ use thiserror::Error;
 
 use crate::alt::StoreAddressLoader;
 use crate::driver::{ReplayDriver, SanitizeParams};
+use crate::metrics::{
+    BANKHASH_CLUSTER_ONLY, BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED,
+    BANKHASH_PENDING, OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_ERROR, OVERLAY_HOT_ACCOUNTS,
+    REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS, REPLAY_COMPLETED_SEEN, REPLAY_CURRENT_SLOT,
+    REPLAY_ENTRIES, REPLAY_HEARTBEAT, REPLAY_PARENT_STALL, REPLAY_SLOTS, REPLAY_STALE_SETS,
+    REPLAY_TRANSACTIONS,
+};
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
 
@@ -186,13 +194,20 @@ fn run(
     // with no gap replays immediately rather than stalling until the next signal.
     trim_slots(&mut slots, driver.current_slot(), &mut stats);
     if let Err(error) = replay_ready_slots(
-        &mut slots, &window, &driver, &filter, &pool, &mut stats, &mut oracle,
+        &mut slots,
+        &window,
+        &driver,
+        &filter,
+        &pool,
+        &mut stats,
+        &mut oracle,
     ) {
         tracing::error!(%error, "replay feed halted — fatal divergence");
         fatal_halt(&exit);
     }
 
     while !exit.load(Ordering::Relaxed) {
+        counter!(REPLAY_HEARTBEAT).increment(1);
         match rx.recv_timeout(RECV_TIMEOUT) {
             Ok(complete) => {
                 stats.completed_slots_seen += 1;
@@ -234,7 +249,7 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
-        maybe_log(&mut stats, &slots, driver.current_slot(), &oracle);
+        maybe_log(&mut stats, &slots, &driver, &oracle);
     }
 }
 
@@ -467,17 +482,39 @@ fn trim_slots(slots: &mut BTreeMap<Slot, Slot>, current_slot: Slot, stats: &mut 
 fn maybe_log(
     stats: &mut FeedStats,
     slots: &BTreeMap<Slot, Slot>,
-    current_slot: Slot,
+    driver: &ReplayDriver,
     oracle: &Oracle,
 ) {
     if stats.last_log.elapsed() < LOG_CADENCE {
         return;
     }
 
+    let current_slot = driver.current_slot();
     let next_replayable = slots
         .iter()
         .find_map(|(&slot, &parent_slot)| (parent_slot == current_slot).then_some(slot));
     let ostats = oracle.stats();
+
+    // Prometheus emission (cumulative counters via increment of the per-interval
+    // delta; sampled gauges via set). PromQL derives rate/throughput.
+    counter!(REPLAY_SLOTS).increment(stats.slots_replayed);
+    counter!(REPLAY_ENTRIES).increment(stats.entries_replayed);
+    counter!(REPLAY_TRANSACTIONS).increment(stats.transactions_replayed);
+    counter!(REPLAY_COMPLETED_SEEN).increment(stats.completed_slots_seen);
+    counter!(REPLAY_STALE_SETS).increment(stats.stale_sets);
+    counter!(REPLAY_BUFFERED_DROPPED).increment(stats.buffered_slots_dropped);
+    gauge!(REPLAY_CURRENT_SLOT).set(current_slot as f64);
+    gauge!(REPLAY_BUFFERED_SLOTS).set(slots.len() as f64);
+    gauge!(REPLAY_PARENT_STALL).set((next_replayable.is_none() && !slots.is_empty()) as u8 as f64);
+    counter!(BANKHASH_MATCHED).absolute(ostats.matched);
+    counter!(BANKHASH_MISMATCHED).absolute(ostats.mismatched);
+    counter!(BANKHASH_CLUSTER_ONLY).absolute(ostats.cluster_only);
+    counter!(BANKHASH_DISAGREEMENTS).absolute(ostats.cluster_disagreements);
+    gauge!(BANKHASH_PENDING).set(oracle.pending() as f64);
+    gauge!(OVERLAY_HOT_ACCOUNTS).set(driver.store.hot_len() as f64);
+    gauge!(OVERLAY_FLUSH_BACKLOG).set(driver.store.flush_backlog() as f64);
+    gauge!(OVERLAY_FLUSH_ERROR).set(driver.store.check_flush_error().is_err() as u8 as f64);
+
     tracing::info!(
         current_slot,
         buffered_slots = slots.len(),

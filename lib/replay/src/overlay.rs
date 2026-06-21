@@ -2,12 +2,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{Builder, JoinHandle};
 
+use ::metrics::counter;
 use bm_store::{AccountView, AccountWrite, AccountsStore, Result as StoreResult};
 use crossbeam_channel::{Receiver, Sender};
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount};
 use solana_clock::Slot;
 use solana_pubkey::Pubkey;
 use thiserror::Error;
+
+use crate::metrics::{OVERLAY_ACCOUNTS_WRITTEN, OVERLAY_SLOTS_COMMITTED};
 
 #[derive(Debug, Error)]
 pub enum OverlayError {
@@ -162,6 +165,12 @@ impl OverlayStore {
         self.inner.writes.read().unwrap().len()
     }
 
+    /// Pending slot commits queued for the flush worker. Grows when replay
+    /// stages writes faster than rocksdb `commit_slot` drains them.
+    pub fn flush_backlog(&self) -> usize {
+        self.flush_tx.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.hot_len() == 0
     }
@@ -201,6 +210,8 @@ fn flush_request(inner: &OverlayInner, request: FlushRequest) -> Result<()> {
         &writes,
         &request.deletes,
     )?;
+    counter!(OVERLAY_SLOTS_COMMITTED).increment(1);
+    counter!(OVERLAY_ACCOUNTS_WRITTEN).increment(request.writes.len() as u64);
     mark_durable_and_evict(inner, request.slot, &request.writes, &request.deletes);
     Ok(())
 }

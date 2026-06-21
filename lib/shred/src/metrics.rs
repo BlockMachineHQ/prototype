@@ -1,0 +1,180 @@
+//! TVU-substrate metric names + descriptions for the shred pipeline (receiver
+//! channel, prefilter, sigverify, decode, disk window, repair). The backend +
+//! `/metrics` server live in `bm-metrics`; emission happens via the `metrics`
+//! facade at each stage's existing periodic-log cadence.
+//!
+//! NB: this module is `crate::metrics`, which collides with the `metrics`
+//! facade crate name — sibling modules import the macros as
+//! `::metrics::{counter, gauge}` (leading `::`).
+
+use ::metrics::{describe_counter, describe_gauge};
+
+// ---- receiver -> prefilter channel ----
+pub const RECV_CHANNEL_DEPTH: &str = "bm_shred_recv_channel_depth";
+
+// ---- prefilter ----
+pub const PREFILTER_PACKETS: &str = "bm_prefilter_packets_total";
+pub const PREFILTER_DISCARDED: &str = "bm_prefilter_discarded_total";
+pub const PREFILTER_FORWARD_DROPPED: &str = "bm_prefilter_forward_dropped_total";
+pub const PREFILTER_DOWNSTREAM_DEPTH: &str = "bm_prefilter_downstream_depth";
+pub const PREFILTER_HEARTBEAT: &str = "bm_prefilter_heartbeat_total";
+
+// ---- sigverify ----
+pub const SIGVERIFY_PACKETS: &str = "bm_sigverify_packets_total";
+pub const SIGVERIFY_FAILED: &str = "bm_sigverify_failed_total";
+pub const SIGVERIFY_NO_LEADER: &str = "bm_sigverify_no_leader_total";
+pub const SIGVERIFY_ALREADY_DISCARDED: &str = "bm_sigverify_already_discarded_total";
+pub const SIGVERIFY_FORWARD_DROPPED: &str = "bm_sigverify_forward_dropped_total";
+pub const SIGVERIFY_DOWNSTREAM_DEPTH: &str = "bm_sigverify_downstream_depth";
+pub const SIGVERIFY_SLOT_PUBKEYS: &str = "bm_sigverify_slot_pubkeys";
+pub const SIGVERIFY_HEARTBEAT: &str = "bm_sigverify_heartbeat_total";
+
+// ---- decode ----
+pub const DECODE_INSERTED: &str = "bm_decode_inserted_total";
+pub const DECODE_COMPLETED: &str = "bm_decode_completed_total";
+pub const DECODE_IGNORED: &str = "bm_decode_ignored_total";
+pub const DECODE_PARSE_ERRORS: &str = "bm_decode_parse_errors_total";
+pub const DECODE_DUPLICATE: &str = "bm_decode_duplicate_total";
+pub const DECODE_COMPLETION_DROPPED: &str = "bm_decode_completion_dropped_total";
+pub const DECODE_COMPLETION_DEPTH: &str = "bm_decode_completion_depth";
+pub const DECODE_HEARTBEAT: &str = "bm_decode_heartbeat_total";
+
+// ---- disk window (emitted from decode's log cadence via accessors) ----
+pub const WINDOW_BYTES: &str = "bm_shred_window_bytes";
+pub const WINDOW_RECOVERED: &str = "bm_shred_window_recovered_total";
+pub const WINDOW_CAP_EVICTED: &str = "bm_shred_window_cap_evicted_total";
+pub const WINDOW_CAP_OVERAGE_BYTES: &str = "bm_shred_window_cap_overage_bytes";
+pub const WINDOW_INCOMPLETE_SLOTS: &str = "bm_shred_window_incomplete_slots";
+pub const WINDOW_SPAN_SLOTS: &str = "bm_shred_window_span_slots";
+
+// ---- repair ----
+pub const REPAIR_REQUESTS: &str = "bm_repair_requests_total";
+pub const REPAIR_REQUEST_ERRORS: &str = "bm_repair_request_errors_total";
+pub const REPAIR_NO_PEERS: &str = "bm_repair_no_peers_total";
+pub const REPAIR_PINGS: &str = "bm_repair_pings_total";
+pub const REPAIR_PONGS: &str = "bm_repair_pongs_total";
+pub const REPAIR_RESPONSES: &str = "bm_repair_responses_total";
+pub const REPAIR_NONCE_MISSES: &str = "bm_repair_nonce_misses_total";
+pub const REPAIR_NONCE_MISMATCHES: &str = "bm_repair_nonce_mismatches_total";
+pub const REPAIR_SIGVERIFY_FAILED: &str = "bm_repair_sigverify_failed_total";
+pub const REPAIR_INSERTED: &str = "bm_repair_inserted_total";
+pub const REPAIR_COMPLETED: &str = "bm_repair_completed_total";
+pub const REPAIR_WINDOW_ERRORS: &str = "bm_repair_window_errors_total";
+pub const REPAIR_COMPLETION_DROPPED: &str = "bm_repair_completion_dropped_total";
+pub const REPAIR_IN_FLIGHT: &str = "bm_repair_in_flight";
+pub const REPAIR_VERIFIED_PEERS: &str = "bm_repair_verified_peers";
+pub const REPAIR_HEARTBEAT: &str = "bm_repair_heartbeat_total";
+
+/// Register HELP/TYPE metadata for every shred metric. Call once, after the
+/// global recorder is installed.
+pub fn describe() {
+    describe_gauge!(
+        RECV_CHANNEL_DEPTH,
+        "Pending PacketBatches in the receiver->prefilter channel"
+    );
+
+    describe_counter!(PREFILTER_PACKETS, "Packets the prefilter inspected");
+    describe_counter!(PREFILTER_DISCARDED, "Packets the prefilter marked discard");
+    describe_counter!(
+        PREFILTER_FORWARD_DROPPED,
+        "Batches dropped forwarding prefilter->sigverify (channel full)"
+    );
+    describe_gauge!(
+        PREFILTER_DOWNSTREAM_DEPTH,
+        "Pending batches in the prefilter->sigverify channel"
+    );
+    describe_counter!(PREFILTER_HEARTBEAT, "Prefilter loop iterations (liveness)");
+
+    describe_counter!(SIGVERIFY_PACKETS, "Packets sigverify inspected");
+    describe_counter!(SIGVERIFY_FAILED, "Packets that failed shred sigverify");
+    describe_counter!(
+        SIGVERIFY_NO_LEADER,
+        "Packets discarded because the leader map was empty"
+    );
+    describe_counter!(
+        SIGVERIFY_ALREADY_DISCARDED,
+        "Packets already discarded upstream"
+    );
+    describe_counter!(
+        SIGVERIFY_FORWARD_DROPPED,
+        "Batches dropped forwarding sigverify->decode (channel full)"
+    );
+    describe_gauge!(
+        SIGVERIFY_DOWNSTREAM_DEPTH,
+        "Pending batches in the sigverify->decode channel"
+    );
+    describe_gauge!(SIGVERIFY_SLOT_PUBKEYS, "Size of the live slot->leader map");
+    describe_counter!(SIGVERIFY_HEARTBEAT, "Sigverify loop iterations (liveness)");
+
+    describe_counter!(
+        DECODE_INSERTED,
+        "Shreds inserted into the disk window via turbine decode"
+    );
+    describe_counter!(DECODE_COMPLETED, "Slots completed via turbine decode");
+    describe_counter!(DECODE_IGNORED, "Shreds ignored (below root) by decode");
+    describe_counter!(DECODE_PARSE_ERRORS, "Decode parse/window-insert errors");
+    describe_counter!(DECODE_DUPLICATE, "Duplicate shreds seen by decode");
+    describe_counter!(
+        DECODE_COMPLETION_DROPPED,
+        "SlotComplete signals dropped decode->replay (channel full)"
+    );
+    describe_gauge!(
+        DECODE_COMPLETION_DEPTH,
+        "Pending SlotComplete in the decode->replay channel"
+    );
+    describe_counter!(DECODE_HEARTBEAT, "Decode loop iterations (liveness)");
+
+    describe_gauge!(WINDOW_BYTES, "On-disk warm shred window size in bytes");
+    describe_counter!(
+        WINDOW_RECOVERED,
+        "Data shreds reconstructed by FEC recovery"
+    );
+    describe_counter!(WINDOW_CAP_EVICTED, "Slots evicted by the disk-cap guard");
+    describe_gauge!(
+        WINDOW_CAP_OVERAGE_BYTES,
+        "Bytes the window is over its disk cap (frontier-safe overage)"
+    );
+    describe_gauge!(
+        WINDOW_INCOMPLETE_SLOTS,
+        "Incomplete slots above root (repair backlog)"
+    );
+    describe_gauge!(
+        WINDOW_SPAN_SLOTS,
+        "Highest tracked slot minus root (window span)"
+    );
+
+    describe_counter!(REPAIR_REQUESTS, "Repair requests sent");
+    describe_counter!(
+        REPAIR_REQUEST_ERRORS,
+        "Repair request send/serialize errors"
+    );
+    describe_counter!(REPAIR_NO_PEERS, "Repair ticks with no usable peer");
+    describe_counter!(REPAIR_PINGS, "Repair ping challenges received");
+    describe_counter!(REPAIR_PONGS, "Repair pongs sent");
+    describe_counter!(REPAIR_RESPONSES, "Verified repair shred responses");
+    describe_counter!(
+        REPAIR_NONCE_MISSES,
+        "Repair responses with no matching in-flight nonce"
+    );
+    describe_counter!(
+        REPAIR_NONCE_MISMATCHES,
+        "Repair responses whose shred did not match the nonce"
+    );
+    describe_counter!(
+        REPAIR_SIGVERIFY_FAILED,
+        "Repair responses that failed sigverify"
+    );
+    describe_counter!(
+        REPAIR_INSERTED,
+        "Shreds inserted into the window via repair"
+    );
+    describe_counter!(REPAIR_COMPLETED, "Slots completed via repair");
+    describe_counter!(REPAIR_WINDOW_ERRORS, "Window insert errors during repair");
+    describe_counter!(
+        REPAIR_COMPLETION_DROPPED,
+        "SlotComplete signals dropped repair->replay (channel full)"
+    );
+    describe_gauge!(REPAIR_IN_FLIGHT, "In-flight repair requests");
+    describe_gauge!(REPAIR_VERIFIED_PEERS, "Pong-verified repair peers");
+    describe_counter!(REPAIR_HEARTBEAT, "Repair loop iterations (liveness)");
+}

@@ -7,10 +7,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ::metrics::{counter, gauge};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use solana_ledger::shred::layout;
 use solana_streamer::packet::PacketBatch;
 
+use crate::metrics::{
+    DECODE_COMPLETED, DECODE_COMPLETION_DEPTH, DECODE_COMPLETION_DROPPED, DECODE_DUPLICATE,
+    DECODE_HEARTBEAT, DECODE_IGNORED, DECODE_INSERTED, DECODE_PARSE_ERRORS, WINDOW_BYTES,
+    WINDOW_CAP_EVICTED, WINDOW_CAP_OVERAGE_BYTES, WINDOW_INCOMPLETE_SLOTS, WINDOW_RECOVERED,
+    WINDOW_SPAN_SLOTS,
+};
 use crate::window::{InsertResult, ShredWindow, SlotComplete};
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
@@ -47,6 +54,7 @@ struct DecoderStats {
     ignored: u64,
     parse_errors: u64,
     duplicate_shreds: u64,
+    completion_dropped: u64,
 }
 
 fn run(
@@ -59,6 +67,7 @@ fn run(
     let mut last_log = Instant::now();
 
     while !exit.load(Ordering::Relaxed) {
+        counter!(DECODE_HEARTBEAT).increment(1);
         let batch = match inbox.recv_timeout(RECV_TIMEOUT) {
             Ok(b) => b,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -81,7 +90,11 @@ fn run(
                 Ok(InsertResult::Completed(complete)) => {
                     stats.inserted += 1;
                     stats.completed += 1;
-                    let _ = downstream.try_send(complete);
+                    // A full downstream channel silently loses the completion —
+                    // replay never hears the slot is done. Count the drop.
+                    if downstream.try_send(complete).is_err() {
+                        stats.completion_dropped += 1;
+                    }
                 }
                 Err(error) => {
                     stats.parse_errors += 1;
@@ -91,6 +104,21 @@ fn run(
         }
 
         if last_log.elapsed() >= LOG_CADENCE {
+            counter!(DECODE_INSERTED).increment(stats.inserted);
+            counter!(DECODE_COMPLETED).increment(stats.completed);
+            counter!(DECODE_IGNORED).increment(stats.ignored);
+            counter!(DECODE_PARSE_ERRORS).increment(stats.parse_errors);
+            counter!(DECODE_DUPLICATE).increment(stats.duplicate_shreds);
+            counter!(DECODE_COMPLETION_DROPPED).increment(stats.completion_dropped);
+            gauge!(DECODE_COMPLETION_DEPTH).set(downstream.len() as f64);
+            // Disk-window family — sampled here (decode holds the window) so the
+            // per-shred hot path stays emit-free.
+            gauge!(WINDOW_BYTES).set(window.disk_bytes() as f64);
+            counter!(WINDOW_RECOVERED).absolute(window.recovered_total());
+            counter!(WINDOW_CAP_EVICTED).absolute(window.cap_evicted_total());
+            gauge!(WINDOW_CAP_OVERAGE_BYTES).set(window.cap_overage_bytes() as f64);
+            gauge!(WINDOW_INCOMPLETE_SLOTS).set(window.incomplete_slots() as f64);
+            gauge!(WINDOW_SPAN_SLOTS).set(window.span_slots() as f64);
             tracing::info!(
                 inserted = stats.inserted,
                 completed = stats.completed,

@@ -4,6 +4,7 @@ mod discover;
 mod fetch;
 pub mod manifest;
 mod merge;
+pub mod metrics;
 mod unpack;
 
 pub use bm_store::{AccountView, AccountsStore};

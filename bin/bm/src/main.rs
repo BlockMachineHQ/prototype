@@ -1,5 +1,6 @@
 mod cli;
 mod leaders;
+mod metrics;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -92,7 +93,19 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         leader_window_ahead,
         leader_refresh_interval,
         tip_poll_interval,
+        metrics_bind,
     } = cli::CliArgs::parse();
+
+    // Install the metrics recorder + /metrics server first so every phase is
+    // observable from the start. Held in scope for the life of the process; its
+    // Drop stops the HTTP thread. Register HELP/TYPE for every instrumented
+    // crate after the recorder lands (descriptions before install are dropped).
+    let _metrics = bm_metrics::install(metrics_bind)?;
+    metrics::describe();
+    bm_snapshot::metrics::describe();
+    bm_shred::metrics::describe();
+    bm_replay::metrics::describe();
+    metrics::set_phase(metrics::Phase::Idle);
 
     let extract_dir = ledger_dir.join("extracted");
     let shreds_dir = shreds_dir.unwrap_or_else(|| ledger_dir.join("shreds"));
@@ -132,12 +145,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             archives = archive_paths.len(),
             "matching snapshot archive pair present; skipping gossip + download",
         );
+        metrics::set_phase(metrics::Phase::Unpack);
         (
             bm_snapshot::unpack(&archive_paths, &extract_dir, &owner_filter)?,
             None,
         )
     } else {
         drop(probe);
+        metrics::set_phase(metrics::Phase::DiscoverSpool);
         tracing::info!(?entrypoints, "joining gossip for snapshot discovery");
 
         let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host, None)?;
@@ -175,6 +190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             exit.clone(),
         )?;
 
+        metrics::set_phase(metrics::Phase::Download);
         let archive_paths = bm_snapshot::fetch(
             snapshot_pair,
             &snapshot_archives_dir,
@@ -189,6 +205,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "snapshot pair ready",
         );
 
+        metrics::set_phase(metrics::Phase::Unpack);
         let store = bm_snapshot::unpack(&archive_paths, &extract_dir, &owner_filter)?;
         (store, Some(spool))
     };
@@ -196,6 +213,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let store = Arc::new(store);
     let bank_slot = store.bank_slot();
     tracing::info!(bank_slot, accounts = store.len(), "snapshot store ready",);
+
+    // The store is up, so the download (if any) is complete — pin the progress
+    // gauges at 100 (covers the reuse / local-archive paths where fetch never
+    // ran), publish the landed bank slot, and advance the phase.
+    ::metrics::gauge!(bm_snapshot::metrics::DOWNLOAD_PCT, "kind" => "full").set(100.0);
+    ::metrics::gauge!(bm_snapshot::metrics::DOWNLOAD_PCT, "kind" => "incremental").set(100.0);
+    metrics::set_bank_slot(bank_slot);
+    metrics::set_phase(metrics::Phase::InitReplay);
 
     // ---- Phase 2: leader schedule, direct from the in-process store.
     //
@@ -369,6 +394,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         BTreeMap<Slot, Slot>,
     ) = match spool {
         Some(spool) => {
+            metrics::set_phase(metrics::Phase::Handoff);
             tracing::info!(
                 snapshot_slot = spool.snapshot_slot,
                 bank_slot,
@@ -400,9 +426,16 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 tracing::warn!(?e, "spool collector join failed; replaying without seed");
                 BTreeMap::new()
             });
+            metrics::set_seed_slots(seed.len() as u64);
             tracing::info!(seeded_slots = seed.len(), "spool seed harvested");
 
-            (spool.gossip_table, stage, spool.window, spool.decoded_rx, seed)
+            (
+                spool.gossip_table,
+                stage,
+                spool.window,
+                spool.decoded_rx,
+                seed,
+            )
         }
         None => {
             tracing::info!("phase 4: re-joining gossip for TVU ingest");
@@ -412,8 +445,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             gossip_table.print_peers();
 
             tracing::info!("phase 5: starting TVU shred ingest");
-            let shred_window =
-                ShredWindow::open(&shreds_dir, shred_disk_cap_bytes, bank_slot)?;
+            let shred_window = ShredWindow::open(&shreds_dir, shred_disk_cap_bytes, bank_slot)?;
             let (stage, decoded_rx) = bm_shred::spawn(
                 &gossip_table,
                 tvu_port_range,
@@ -425,7 +457,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             stage.slot_pubkeys.replace(slot_pubkeys);
             stage.filter.set_root(bank_slot);
             stage.filter.set_max_slot(bank_slot.saturating_add(1024));
-            (gossip_table, stage, shred_window, decoded_rx, BTreeMap::new())
+            (
+                gossip_table,
+                stage,
+                shred_window,
+                decoded_rx,
+                BTreeMap::new(),
+            )
         }
     };
 
@@ -447,6 +485,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         seed,
         exit.clone(),
     ));
+    metrics::set_phase(metrics::Phase::Replay);
     if repair_enabled {
         let cluster_info = Arc::clone(&*gossip_table);
         let repair_thread = bm_shred::repair::spawn(

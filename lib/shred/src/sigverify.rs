@@ -24,11 +24,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ::metrics::{counter, gauge};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use lazy_lru::LruCache;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_ledger::sigverify_shreds::{LruCache as SigverifyLru, SlotPubkeys, verify_shreds};
 use solana_streamer::packet::PacketBatch;
+
+use crate::metrics::{
+    SIGVERIFY_ALREADY_DISCARDED, SIGVERIFY_DOWNSTREAM_DEPTH, SIGVERIFY_FAILED,
+    SIGVERIFY_FORWARD_DROPPED, SIGVERIFY_HEARTBEAT, SIGVERIFY_NO_LEADER, SIGVERIFY_PACKETS,
+    SIGVERIFY_SLOT_PUBKEYS,
+};
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const LOG_CADENCE: Duration = Duration::from_secs(5);
@@ -120,8 +127,10 @@ fn run(
     let mut window_failed: u64 = 0;
     let mut window_already_discarded: u64 = 0;
     let mut window_no_leader: u64 = 0;
+    let mut window_forward_dropped: u64 = 0;
 
     while !exit.load(Ordering::Relaxed) {
+        counter!(SIGVERIFY_HEARTBEAT).increment(1);
         let mut batch = match inbox.recv_timeout(RECV_TIMEOUT) {
             Ok(b) => b,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -142,7 +151,9 @@ fn run(
             }
             // Still forward — the next stage may want the metrics, and a
             // dropped batch hides the upstream throughput.
-            let _ = downstream.try_send(batch);
+            if downstream.try_send(batch).is_err() {
+                window_forward_dropped += 1;
+            }
             continue;
         }
 
@@ -166,6 +177,13 @@ fn run(
         }
 
         if last_log.elapsed() >= LOG_CADENCE {
+            counter!(SIGVERIFY_PACKETS).increment(window_packets);
+            counter!(SIGVERIFY_FAILED).increment(window_failed);
+            counter!(SIGVERIFY_NO_LEADER).increment(window_no_leader);
+            counter!(SIGVERIFY_ALREADY_DISCARDED).increment(window_already_discarded);
+            counter!(SIGVERIFY_FORWARD_DROPPED).increment(window_forward_dropped);
+            gauge!(SIGVERIFY_DOWNSTREAM_DEPTH).set(downstream.len() as f64);
+            gauge!(SIGVERIFY_SLOT_PUBKEYS).set(leaders.len() as f64);
             tracing::info!(
                 packets = window_packets,
                 already_discarded = window_already_discarded,
@@ -181,12 +199,15 @@ fn run(
             window_failed = 0;
             window_already_discarded = 0;
             window_no_leader = 0;
+            window_forward_dropped = 0;
             last_log = Instant::now();
         }
 
         // Best-effort forward — the FEC decode stage hasn't landed yet, so
         // the placeholder downstream is the drain in `shred::mod`. Drop on
         // full; sigverify is the expensive step, no point queueing further.
-        let _ = downstream.try_send(batch);
+        if downstream.try_send(batch).is_err() {
+            window_forward_dropped += 1;
+        }
     }
 }

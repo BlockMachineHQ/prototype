@@ -6,6 +6,7 @@ package.edition = "2024"
 
 [workspace.dependencies]
 bm-gossip = { path = "lib/gossip" }
+bm-metrics = { path = "lib/metrics" }
 bm-shred = { path = "lib/shred" }
 bm-snapshot = { path = "lib/snapshot" }
 # Persistent KV store for accounts (rocksdb-backed). Owns the on-disk
@@ -29,6 +30,13 @@ bm-wire = { path = "lib/wire" }
 dotenvy = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Metrics facade only. We deliberately do NOT pull metrics-exporter-prometheus:
+# its default features drag in hyper + tokio + rustls for the pull listener,
+# which would reintroduce an async runtime in a threads-only process. Instead
+# bm-metrics hand-rolls a `metrics::Recorder` over an atomic registry plus a
+# blocking std-only HTTP `/metrics` responder. Instrumentation stays standard
+# (counter!/gauge! macros), only collection + serving is ours.
+metrics = "0.24"
 
 # Base58-decoding pubkey strings (snapshot discovery hash filenames).
 # Already in tree transitively via solana-pubkey; pinning to that version

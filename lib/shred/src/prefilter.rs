@@ -7,10 +7,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ::metrics::{counter, gauge};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use solana_clock::Slot;
 use solana_ledger::shred::{ShredFetchStats, should_discard_shred};
 use solana_streamer::packet::{PacketBatch, PacketRefMut};
+
+use crate::metrics::{
+    PREFILTER_DISCARDED, PREFILTER_DOWNSTREAM_DEPTH, PREFILTER_FORWARD_DROPPED,
+    PREFILTER_HEARTBEAT, PREFILTER_PACKETS, RECV_CHANNEL_DEPTH,
+};
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const STATS_CADENCE: Duration = Duration::from_secs(2);
@@ -105,8 +111,10 @@ fn run(
     let mut last_log = Instant::now();
     let mut window_total: u64 = 0;
     let mut window_discarded: u64 = 0;
+    let mut window_forward_dropped: u64 = 0;
 
     while !exit.load(Ordering::Relaxed) {
+        counter!(PREFILTER_HEARTBEAT).increment(1);
         let mut batch = match inbox.recv_timeout(RECV_TIMEOUT) {
             Ok(b) => b,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -151,6 +159,11 @@ fn run(
         drop(local);
 
         if last_log.elapsed() >= Duration::from_secs(5) {
+            counter!(PREFILTER_PACKETS).increment(window_total);
+            counter!(PREFILTER_DISCARDED).increment(window_discarded);
+            counter!(PREFILTER_FORWARD_DROPPED).increment(window_forward_dropped);
+            gauge!(RECV_CHANNEL_DEPTH).set(inbox.len() as f64);
+            gauge!(PREFILTER_DOWNSTREAM_DEPTH).set(downstream.len() as f64);
             tracing::info!(
                 packets = window_total,
                 discarded = window_discarded,
@@ -159,14 +172,15 @@ fn run(
             );
             window_total = 0;
             window_discarded = 0;
+            window_forward_dropped = 0;
             last_log = Instant::now();
         }
 
-        // Best-effort forward. Sigverify (M4) hasn't landed yet — for now
-        // `downstream` is only drained by the trivial counter in main.rs, so
-        // try_send-with-evict semantics aren't worth porting until then.
+        // Best-effort forward — drop on full so a slow sigverify can't apply
+        // backpressure to the kernel receive buffer. A dropped batch is a
+        // bottleneck signal, so count it.
         if downstream.try_send(batch).is_err() {
-            // Drop on full / disconnected; counted via `window_*` already.
+            window_forward_dropped += 1;
         }
     }
 }

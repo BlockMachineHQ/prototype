@@ -8,6 +8,7 @@ use solana_ledger::shred::ShredFetchStats;
 use solana_net_utils::PortRange;
 
 pub mod decode;
+pub mod metrics;
 pub mod prefilter;
 pub mod receiver;
 pub mod repair;

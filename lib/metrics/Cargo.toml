@@ -1,0 +1,10 @@
+[package]
+name = "bm-metrics"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# Facade only. The recorder + Prometheus exposition + pull server are
+# hand-rolled in this crate (see lib.rs) so we never link hyper/tokio.
+metrics = { workspace = true }
+tracing = { workspace = true }

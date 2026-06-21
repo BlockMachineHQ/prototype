@@ -62,6 +62,48 @@ ContactInfo lack a gossip addr → phase 5 errors. Pass a real public `ip:port`
     GOSSIP_HOST=152.53.86.48:8001 cargo run -p bm --release
   ```
 
+## Observability
+
+`bm` exposes a Prometheus pull endpoint at `--metrics-bind` (env
+`BM_METRICS_BIND`, default `0.0.0.0:9100`, path `/metrics`), served by the
+`bm-metrics` crate — a hand-rolled `metrics`-facade `Recorder` over an atomic
+registry + a blocking std-only HTTP responder (no hyper/tokio; see the
+`metrics/` crate). Stages emit via `counter!`/`gauge!` at their existing
+periodic-log cadences (no per-shred/per-account hot-path emits); cumulative
+counters are emitted by incrementing the per-interval delta, so rate/throughput
+are PromQL-derived (`rate(bm_replay_slots_total)` etc.).
+
+`bm` publishes **only its own internal state** — health, usage, and bottleneck
+pointers, never an external measurement:
+
+- **bootstrap** — `bm_phase` (0 idle → 6 replay), `bm_download_pct{kind}`,
+  `bm_bank_slot`, `bm_spool_seed_slots`.
+- **ingest stages** — per-stage `bm_prefilter_*` / `bm_sigverify_*` /
+  `bm_decode_*` packet/discard counters, the **silent channel-drop** counters
+  (`*_forward_dropped_total`, `bm_decode_completion_dropped_total`,
+  `bm_repair_completion_dropped_total`), channel-depth gauges, and per-stage
+  `*_heartbeat_total` liveness.
+- **disk window** — `bm_shred_window_bytes`, `_recovered_total` (FEC),
+  `_cap_evicted_total` / `_cap_overage_bytes`, `_incomplete_slots`,
+  `_span_slots`.
+- **repair** — full `bm_repair_*` effectiveness (requests/responses/inserted/
+  completed/no_peers/verified_peers; PromQL derives hit-rate).
+- **replay** — `bm_replay_current_slot`, `_buffered_slots`, `_parent_stall`,
+  `_slots_total`, `_transactions_total`, `_completed_seen_total` (ingest rate vs
+  replay rate is the internal "are we keeping up" signal), `_buffered_dropped_total`.
+- **bank hash** — `bm_bankhash_matched_total` / `_mismatched_total` (must stay 0)
+  / `_cluster_only_total` / `_cluster_disagreements_total` / `_pending`.
+- **overlay/store** — `bm_overlay_hot_accounts`, `_flush_backlog` (replay
+  outrunning rocksdb), `_flush_error`, `_slots_committed_total`,
+  `_accounts_written_total`.
+
+Deliberately **out of scope** for `bm`: tip / tip-lag / ETA and account-state
+verification. Those require trusting an external `getSlot` (a possibly-lagging
+source) and belong to a separate measure binary that consumes `bm`'s production
+over the (future) gRPC stream — `bm` itself takes no external-RPC dependency in
+steady state (the spool-phase `getSlotLeaders` bootstrap is the only RPC, and it
+ends at hand-off).
+
 ## Workspace layout
 
 ```
@@ -114,6 +156,18 @@ lib/
   gossip/                Thin wrapper around solana_gossip ClusterInfo +
                          GossipService. GossipTable::connect / wait_for_peers /
                          shutdown / print_peers. Deref<Target = Arc<ClusterInfo>>.
+
+  metrics/               Metrics backend for the `metrics` facade. NO tokio.
+    src/lib.rs             install(addr) -> MetricsServer: sets the global
+                           recorder + spawns the /metrics server. Recorder = a
+                           `metrics::Recorder` over an atomic registry
+                           (Counter/Gauge/Histogram as Arc<AtomicU64>) + a
+                           hand-rolled Prometheus exposition encoder. We do NOT
+                           use metrics-exporter-prometheus (its default features
+                           drag in hyper+tokio for the pull listener).
+    src/server.rs          Blocking std-only HTTP /metrics responder (nonblocking
+                           accept polled vs a shutdown flag, HTTP/1.0). Drop joins
+                           the thread; shutdown_handle folds into ctrl-c.
 
   snapshot/              Snapshot acquisition — discover, fetch, unpack into a
                          bm-store rocksdb. bm is the only consumer.

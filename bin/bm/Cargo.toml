@@ -14,6 +14,7 @@ edition.workspace = true
 
 [dependencies]
 bm-gossip = { workspace = true }
+bm-metrics = { workspace = true }
 bm-replay = { workspace = true }
 bm-shred = { workspace = true }
 bm-snapshot = { workspace = true }
@@ -46,6 +47,7 @@ bincode = { workspace = true }
 clap = { workspace = true }
 # Decode → feed/collector SlotComplete channel handed across the spool hand-off.
 crossbeam-channel = { workspace = true }
+metrics = { workspace = true }
 ctrlc = { workspace = true }
 dotenvy = { workspace = true }
 thiserror = { workspace = true }
