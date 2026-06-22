@@ -18,13 +18,23 @@ Workspace layout).
 
 This is **not a validator**: no voting, no turbine retransmit, no RocksDB
 blockstore (the in-tree rocksdb is for accounts, not shreds), no snapshot
-production. The incremental lattice bank-hash has **landed** on `wip` (a per-slot
-bank hash from the accounts lattice + fee distribution + the real active
-`FeatureSet`, cross-checked for free by the vote oracle) and is now **validated
-against a mainnet host run**: 549+ consecutive post-snapshot slots reconciled with
-zero bank-hash mismatches — see "Replay fidelity" below. There is no gRPC server
-today; the Yellowstone proto types still compile via `lib/wire` for an eventual
-streaming binary, but nothing serves them.
+production, no fork choice. The incremental lattice bank-hash has **landed** (a
+per-slot bank hash from the accounts lattice + fee distribution + the real active
+`FeatureSet`, cross-checked for free by the vote oracle) and is **validated
+against a mainnet host run**: every oracle-reconciled slot matches the cluster
+with zero bank-hash mismatches — see "Replay fidelity" below.
+
+Three further capabilities have since landed on `investigate-replay-catchup`
+(see `docs/design/catchup-throughput.md`): **resumable replay** (a restart
+resumes from a persisted lattice checkpoint in ~9 s vs a ~17 min re-extract);
+**dependency-level parallel replay** (a per-slot account-conflict schedule lifts
+execute parallelism ~2× → ~3.5× — bounded near the ~4× hot-account-chain ceiling
+measured in Front C); and **repair decoupling** (pool-scaled budget +
+probe-first discovery + request redundancy + a deep frontier window). Together
+they take replay from ~1.0 to a steady **~2.1–2.3 slots/s ≈ the cluster's
+production rate**, all with `mismatched=0`. There is no gRPC server today; the
+Yellowstone proto types still compile via `lib/wire` for an eventual streaming
+binary, but nothing serves them.
 
 ## Build & run
 

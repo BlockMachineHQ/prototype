@@ -1,107 +1,110 @@
-# BlockMachine
+# BlockMachine — `bm` substrate prototype
 
-**Agave-correct Solana account state on a small machine — fed by shreds, verified by bank hash.**
+A Rust workspace prototype that turns a Solana snapshot + live shred stream into
+**bit-faithful replayed account state** on commodity hardware. In one process it
+downloads a snapshot into a persistent rocksdb `AccountsStore`, builds the leader
+schedule from the snapshot's frozen epoch stakes, ingests shreds (gossip → receive
+→ prefilter → sigverify → FEC decode → on-disk window), pulls the chain forward
+with UDP **repair**, and **replays** completed slots through `solana-svm` —
+computing a per-slot bank hash that is cross-checked, for free, against the bank
+hashes carried in replayed vote transactions.
 
-BlockMachine is an open-source Solana replay client that executes every transaction with the
-real Solana SVM and emits account updates that match mainnet bit-for-bit. It is built to plug
-directly into [Jito ShredStream](https://docs.jito.wtf/), materialize state at the speed of shred
-reception, and run in ~32GB of RAM instead of the hundreds of GB a full validator needs.
-
-No validator. No 1TB box. Just the account-state firehose you actually wanted, on commodity hardware.
-
----
-
-## Why
-
-Getting complete, correct account state out of Solana today means running a full validator/RPC node
-with a Geyser plugin — expensive, heavy, and hard to colocate. Teams already ingesting shreds for
-speed still have to stand up that fat node *just* to turn blocks into usable state.
-
-BlockMachine is the missing piece: point your shred stream at it, get Agave-correct account updates
-out the other side. Because the box is small, you can run many of them, tightly colocated across the
-leader schedule.
-
-## How it works
-
-```
-  Shred stream  ──▶  Deshred + reassemble  ──▶  Solana SVM execution  ──▶  Account updates
-  (turbine/repair                                      │                    (processed / confirmed)
-   today; ShredStream                                  ▼
-   is the target)                               Bank hash check
-                                               (matches mainnet)
-```
-
-- **Executes every transaction.** State is a chained computation — you cannot execute a partial set
-  and get the right answer. BlockMachine runs the full slot through `solana-svm`, then emits a
-  filtered slice for the programs you care about.
-- **Bank-hash verified (the correctness gate, landing next).** Every replayed slot's bank hash gets
-  checked against the network; a match is a near-cryptographic guarantee that every account (address,
-  data, lamports, owner, executable) is identical to what the validator wrote. Today the substrate
-  executes each slot against synthesized per-slot sysvars and runs end-to-end on real mainnet blocks;
-  bank-hash computation + verification is the next milestone (see [Status](#status)).
-- **Two commitment levels.** `processed` on execution; `confirmed` once the vote lands. Confirmed is
-  gated on consensus — BlockMachine adds near-zero overhead on top of the unavoidable vote wait, and
-  never emits confirmed before votes exist.
-- **Disk-backed state, hot cache in RAM.** Accounts for your configured program set stay resident;
-  the cold long tail is served from a sharded RocksDB store. Full-slot execution always happens
-  regardless of what's cached, so correctness never depends on the cache.
+It is **not a validator**: no voting, no turbine retransmit, no shred blockstore,
+no snapshot production, no fork choice. It assumes the rooted chain reported by
+completed shreds and replays it.
 
 ## Status
 
-> ⚠️ **Early / in active development.** Not production-ready. APIs and config will change.
+Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
+`427640926`/`428093711`:
 
-| Component                     | State                |
-| ----------------------------- | -------------------- |
-| Snapshot / AppendVec loading  | ✅ Done              |
-| Shred ingestion + FEC recovery| 🔬 In testing        |
-| Replay + SVM execution        | 🚧 In progress       |
-| Bank-hash verification        | 🗺️ Planned           |
-| Fork handling / reorg         | 🗺️ Planned           |
-| gRPC / output streaming       | 🗺️ Planned           |
+- **Fidelity**: every oracle-reconciled slot matches the cluster bank hash —
+  `bm_bankhash_mismatched_total = 0` across all runs. A reconciled mismatch is
+  fatal (the feed halts like agave's `freeze_and_verify_bank_hash`).
+- **Replay throughput**: steady **~2.1–2.3 slots/s** (≈ the cluster's production
+  rate) via a dependency-level parallel scheduler — up from ~1.0 slots/s with the
+  prior serial grouping.
+- **Repair**: decoupled and self-throttling; sustains forward catch-up well above
+  the prior fixed-budget ceiling.
+- **Resumable**: a restart resumes from a persisted lattice checkpoint in **~9 s**
+  (vs a ~17 min re-extract or full re-replay).
 
-Today the prototype downloads a mainnet snapshot into a persistent RocksDB account store, builds the
-leader schedule from the snapshot's frozen epoch stakes, ingests shreds over TVU (turbine + UDP
-repair, with FEC recovery), and replays completed slots through `solana-svm`. ShredStream as the
-front-end, bank-hash verification, and the streaming output are the next steps.
+The remaining ceiling and the path past it (intra-slot async DAG; cross-slot
+speculative execution) are analysed in
+[`docs/design/catchup-throughput.md`](docs/design/catchup-throughput.md).
 
-## Hardware
+## Build & run
 
-Targets **32GB RAM / 12 vCPU** as the design point. The real driver is the size of the hot account
-set you pin in memory — a larger configured program set may want 64GB. Cold accounts live on disk.
+```sh
+cargo build
 
-> **Soak finding (2026-06-20):** the first end-to-end mainnet run of the parallel-spool bootstrap on
-> this design point booted clean and replayed 8398 slots with **zero bank-hash mismatches**, but
-> sustained real-time catch-up is currently **account-load / disk-bound** (full-state replay at
-> ~0.57 slots/s vs the ~2.5 needed, with a 167GB store on a 31GB box). Numbers, root cause, and fix
-> directions: [`docs/reports/2026-06-20-parallel-spool-soak.md`](docs/reports/2026-06-20-parallel-spool-soak.md).
-
-## Who it's for
-
-- **DEX aggregators / RFQ routers** — broad, fresh, correct pool state across many programs without a node.
-- **Market makers already on ShredStream** — confirmed account state without running a validator alongside the shred feed.
-- **Indexers & data teams** — Agave-correct state at a fraction of the hardware footprint.
-
-Not aimed at wallets/consumer dApps that just want a managed RPC endpoint.
-
-## Building
-
-```bash
-git clone https://github.com/BlockMachineHQ/prototype blockmachine
-cd blockmachine
-cargo build --release
+# download + extract a mainnet snapshot, then ingest + repair + replay.
+# GOSSIP_HOST must be a real public ip:port (the self-advertised ContactInfo
+# needs a gossip addr, else phase 5 errors).
+GOSSIP_HOST=<public_ip>:8001 RUST_LOG=info cargo run -p bm --release
 ```
 
-Module map, engineering rules, and the run/validate/benchmark playbook live in
-[`CLAUDE.md`](CLAUDE.md) and [`docs/`](docs/).
+`bm` defaults `--identity` to `~/.config/solana/id.json` and `--entrypoints` to
+mainnet-beta; ledger/snapshot dirs default under `~/.blockmachine`. Flags live in
+`bin/bm/src/cli.rs` (grouped **Gossip** / **Snapshot** / **TVU** in `--help`).
 
-*(Configuration, shred-source setup, and program-filter docs coming as the replay path stabilizes.)*
+**Reuse is implicit.** If `<ledger_dir>/extracted/db/` holds a populated store, `bm`
+skips gossip + download + unpack and reopens it — resuming replay from the
+persisted checkpoint when one exists.
 
-## License
+For long mainnet soaks, run under `tmux` and filter the noisy targets:
 
-TBD.
+```sh
+env RUST_LOG=info,solana_metrics=warn,solana_gossip::cluster_info=warn \
+  GOSSIP_HOST=<public_ip>:8001 cargo run -p bm --release
+```
 
----
+## Observability
 
-*Built by [Aniket Prajapati](https://aniketprajapati.me) — previously founding engineer on
-[Lite-RPC](https://github.com/blockworks-foundation/lite-rpc) (Solana Foundation–seeded; lean Rust
-infra replacing 256GB validators for TX forwarding).*
+`bm` serves a Prometheus pull endpoint at `--metrics-bind` (env `BM_METRICS_BIND`,
+default `0.0.0.0:9100`, path `/metrics`) via the hand-rolled, tokio-free
+`bm-metrics` crate. Key signals: `bm_phase`, `bm_replay_slots_per_sec`,
+`bm_replay_lag_slots`, `bm_bankhash_matched_total` / `_mismatched_total` (must
+stay 0), `bm_repair_*` effectiveness, and the per-stage replay profile. See the
+**Observability** section of [`CLAUDE.md`](CLAUDE.md) for the full catalogue.
+
+## Workspace layout
+
+```
+bin/bm/             single substrate binary (straight-line phases, thread-based)
+bin/shred-probe/    snapshot-free TVU shred-reception diagnostic
+bin/store-lt-check/ offline store/manifest cross-check diagnostic
+lib/gossip/         ClusterInfo + GossipService wrapper
+lib/snapshot/       discover / fetch / unpack a snapshot into the store
+lib/store/          persistent rocksdb AccountsStore (+ resume checkpoint)
+lib/shred/          TVU substrate + FEC + repair + on-disk shred window
+lib/replay/         solana-svm replay, bank hash, fees, sysvars, vote oracle
+lib/metrics/        Prometheus recorder + std-only HTTP responder
+lib/wire/           Yellowstone protobuf types (no runtime server yet)
+```
+
+See [`CLAUDE.md`](CLAUDE.md) for the exhaustive per-module map and the runtime
+phases.
+
+## Documentation
+
+- [`CLAUDE.md`](CLAUDE.md) — architecture, module map, runtime phases, replay
+  fidelity, and the non-negotiable fidelity discipline.
+- `docs/architecture/` — how `bm` is built today (`store.md`, `replay-index.md`).
+- `docs/design/` — design proposals + reasoning, including
+  [`multicore-replay.md`](docs/design/multicore-replay.md),
+  [`resumable-replay-checkpoint.md`](docs/design/resumable-replay-checkpoint.md),
+  and [`catchup-throughput.md`](docs/design/catchup-throughput.md) (the most
+  recent bottleneck-chasing session + future proposals).
+- `docs/reference/` — external Solana/agave background.
+
+## Fidelity discipline
+
+`bm` aims to be a **bit-faithful** agave replayer. Protocol-touching code is a
+verbatim port of agave (constants, order of operations, byte layout), cross-
+referenced to agave `file:line`. On any divergence — a bank-hash mismatch, an
+un-replayable slot, an SVM panic — the feed **hard-halts** rather than logging and
+continuing. No placeholder/default values are fed to the SVM; a missing real value
+is a hard error, not a guess. See the **Fidelity discipline** section of
+[`CLAUDE.md`](CLAUDE.md).
+</content>
