@@ -89,7 +89,7 @@ const VERIFIED_POOL_TARGET: usize = 4096;
 /// of known-incomplete slots is always available to fill the send budget — a
 /// greedy lowest-first loop would otherwise spend the whole budget on the bottom
 /// few slots and never discover what lies ahead. See `ShredWindow::repair_targets`.
-const FRONTIER_PROBE_SLOTS: usize = 128;
+const FRONTIER_PROBE_SLOTS: usize = 512;
 const REQUEST_COOLDOWN: Duration = Duration::from_millis(500);
 // Bound in_flight (and retry a lost request promptly): at high send rates a 20 s
 // expiry let in_flight balloon into the 10⁴–10⁵ range, and the per-tick `retain`
