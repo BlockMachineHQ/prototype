@@ -1018,8 +1018,8 @@
     },
     {
       "type": "timeseries",
-      "title": "Replay frontier (current slot)",
-      "description": "bm_replay_current_slot \u2014 the slot bm has replayed up to.",
+      "title": "Replay frontier vs gossip tip",
+      "description": "bm_replay_current_slot overlaid with bm_tip_slot, the stake-weighted gossip-vote tip proxy. The tip is passive gossip state, not external RPC, and trails the leader frontier by validator vote latency.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1081,13 +1081,33 @@
           "expr": "max(bm_replay_current_slot{instance=~\"$instance\"})",
           "legendFormat": "current_slot",
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max(bm_tip_slot{instance=~\"$instance\"})",
+          "legendFormat": "gossip_tip",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max(bm_bank_slot{instance=~\"$instance\"})",
+          "legendFormat": "snapshot_bank_slot",
+          "refId": "C"
         }
       ]
     },
     {
       "type": "timeseries",
-      "title": "Ingest vs replay rate (slots/s)",
-      "description": "completed_seen = SlotComplete arrival rate (ingest); slots = replay rate. Sustained ingest > replay means bm is falling behind.",
+      "title": "Catch-up rate (slots/s)",
+      "description": "Smoothed in-process replay rate vs gossip-tip advance rate. Replay must stay above tip rate to close lag; completed_seen is the ingest completion arrival rate.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1147,8 +1167,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(bm_replay_completed_seen_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "ingest (completed_seen)",
+          "expr": "max(bm_replay_slots_per_sec{instance=~\"$instance\"})",
+          "legendFormat": "replay EMA",
           "refId": "A"
         },
         {
@@ -1157,16 +1177,36 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(bm_replay_slots_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "replay (slots)",
+          "expr": "max(bm_tip_slots_per_sec{instance=~\"$instance\"})",
+          "legendFormat": "tip EMA",
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(bm_replay_completed_seen_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "ingest completed_seen/s",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(bm_replay_slots_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "replay counter/s",
+          "refId": "D"
         }
       ]
     },
     {
       "type": "timeseries",
-      "title": "Buffered slots (reorder backlog)",
-      "description": "bm_replay_buffered_slots \u2014 slots received but waiting for parent-contiguous replay. Growing = replay behind ingest.",
+      "title": "Lag & buffered backlog",
+      "description": "bm_replay_lag_slots is the distance from replay frontier to the gossip-vote tip proxy. bm_replay_buffered_slots is the parent-contiguous replay backlog.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1230,9 +1270,19 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max(bm_replay_buffered_slots{instance=~\"$instance\"})",
-          "legendFormat": "buffered",
+          "expr": "max(bm_replay_lag_slots{instance=~\"$instance\"})",
+          "legendFormat": "lag_to_tip_slots",
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max(bm_replay_buffered_slots{instance=~\"$instance\"})",
+          "legendFormat": "buffered_slots",
+          "refId": "B"
         }
       ]
     },
@@ -1341,8 +1391,8 @@
     },
     {
       "type": "timeseries",
-      "title": "Stale sets & buffered-dropped",
-      "description": "bm_replay_stale_sets_total (completions for already-replayed slots) and bm_replay_buffered_dropped_total (reorder hints dropped past cap \u2014 replay permanently behind).",
+      "title": "Catch-up ETA / progress / support",
+      "description": "ETA, progress from snapshot bank slot to gossip tip, latched catch-up time, and stake support behind bm_tip_slot. ETA is +Inf while replay is not gaining on the tip.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1376,21 +1426,68 @@
               }
             ]
           },
-          "unit": "count:events/s"
+          "unit": "none"
         },
         "overrides": [
           {
             "matcher": {
               "id": "byName",
-              "options": "buffered_dropped/s"
+              "options": "eta seconds"
             },
             "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
               {
                 "id": "color",
                 "value": {
                   "mode": "fixed",
-                  "fixedColor": "red"
+                  "fixedColor": "orange"
                 }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "caught up seconds"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "progress %"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "tip support stake %"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
               }
             ]
           }
@@ -1417,8 +1514,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(bm_replay_stale_sets_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "stale_sets/s",
+          "expr": "max(bm_catchup_eta_seconds{instance=~\"$instance\"})",
+          "legendFormat": "eta seconds",
           "refId": "A"
         },
         {
@@ -1427,9 +1524,39 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(bm_replay_buffered_dropped_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "buffered_dropped/s",
+          "expr": "max(bm_catchup_progress_ratio{instance=~\"$instance\"}) * 100",
+          "legendFormat": "progress %",
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max(bm_catchup_seconds{instance=~\"$instance\"})",
+          "legendFormat": "caught up seconds",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max(bm_tip_support_stake_fraction{instance=~\"$instance\"}) * 100",
+          "legendFormat": "tip support stake %",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max(bm_tip_support_voters{instance=~\"$instance\"})",
+          "legendFormat": "tip support voters",
+          "refId": "E"
         }
       ]
     },

@@ -73,8 +73,12 @@ periodic-log cadences (no per-shred/per-account hot-path emits); cumulative
 counters are emitted by incrementing the per-interval delta, so rate/throughput
 are PromQL-derived (`rate(bm_replay_slots_total)` etc.).
 
-`bm` publishes **only its own internal state** — health, usage, and bottleneck
-pointers, never an external measurement:
+`bm` publishes its own internal state — health, usage, bottleneck pointers, and a
+gossip-native live-tip proxy. The tip proxy is not an external RPC measurement:
+the steady-state sampler only reads vote transactions already present in the
+in-process gossip CRDS table, stake-weights them by the frozen epoch vote-account
+stakes, and emits a monotone frontier estimate. It sends no RPC requests and does
+not poll peers.
 
 - **bootstrap** — `bm_phase` (0 idle → 6 replay), `bm_download_pct{kind}`,
   `bm_bank_slot`, `bm_spool_seed_slots`.
@@ -89,20 +93,25 @@ pointers, never an external measurement:
 - **repair** — full `bm_repair_*` effectiveness (requests/responses/inserted/
   completed/no_peers/verified_peers; PromQL derives hit-rate).
 - **replay** — `bm_replay_current_slot`, `_buffered_slots`, `_parent_stall`,
+  `_lag_slots` (against the gossip-vote tip proxy), `_slots_per_sec`,
   `_slots_total`, `_transactions_total`, `_completed_seen_total` (ingest rate vs
-  replay rate is the internal "are we keeping up" signal), `_buffered_dropped_total`.
+  replay rate is the internal "are we keeping up" signal), `_buffered_dropped_total`,
+  plus catch-up gauges `bm_catchup_eta_seconds`, `_progress_ratio`, and
+  `_seconds` (latched once replay first reaches the caught-up lag threshold).
+- **tip proxy** — `bm_tip_slot` (stake-weighted recent gossip votes; expected to
+  trail the leader frontier by validator vote latency), `_recent_voters`,
+  `_support_voters`, `_support_stake_fraction`, and `bm_tip_slots_per_sec`.
 - **bank hash** — `bm_bankhash_matched_total` / `_mismatched_total` (must stay 0)
   / `_cluster_only_total` / `_cluster_disagreements_total` / `_pending`.
 - **overlay/store** — `bm_overlay_hot_accounts`, `_flush_backlog` (replay
   outrunning rocksdb), `_flush_error`, `_slots_committed_total`,
   `_accounts_written_total`.
 
-Deliberately **out of scope** for `bm`: tip / tip-lag / ETA and account-state
-verification. Those require trusting an external `getSlot` (a possibly-lagging
-source) and belong to a separate measure binary that consumes `bm`'s production
-over the (future) gRPC stream — `bm` itself takes no external-RPC dependency in
-steady state (the spool-phase `getSlotLeaders` bootstrap is the only RPC, and it
-ends at hand-off).
+Deliberately **out of scope** for `bm`: account-state verification and any
+external-RPC definition of tip / lag / ETA. `bm` takes no external-RPC dependency
+in steady state; the spool-phase `getSlotLeaders` bootstrap is the only RPC, and
+it ends at hand-off. Steady-state catch-up observability uses only gossip votes
+that are already flowing through the process.
 
 ## Workspace layout
 

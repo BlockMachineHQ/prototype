@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,10 +20,11 @@ use crate::alt::StoreAddressLoader;
 use crate::driver::{ReplayDriver, SanitizeParams};
 use crate::metrics::{
     BANKHASH_CLUSTER_ONLY, BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED,
-    BANKHASH_PENDING, OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_ERROR, OVERLAY_HOT_ACCOUNTS,
-    REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS, REPLAY_COMPLETED_SEEN, REPLAY_CURRENT_SLOT,
-    REPLAY_ENTRIES, REPLAY_HEARTBEAT, REPLAY_PARENT_STALL, REPLAY_SLOTS, REPLAY_STALE_SETS,
-    REPLAY_TRANSACTIONS,
+    BANKHASH_PENDING, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO, CATCHUP_SECONDS,
+    OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_ERROR, OVERLAY_HOT_ACCOUNTS, REPLAY_BUFFERED_DROPPED,
+    REPLAY_BUFFERED_SLOTS, REPLAY_COMPLETED_SEEN, REPLAY_CURRENT_SLOT, REPLAY_ENTRIES,
+    REPLAY_HEARTBEAT, REPLAY_LAG_SLOTS, REPLAY_PARENT_STALL, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC,
+    REPLAY_STALE_SETS, REPLAY_TRANSACTIONS, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -39,6 +40,8 @@ const LOG_CADENCE: Duration = Duration::from_secs(10);
 /// separate go/no-go failure) would exceed it.
 const MAX_BUFFERED_SLOTS: usize = 8192;
 const REPLAY_VERIFY_THREADS: usize = 4;
+const RATE_EMA_ALPHA: f64 = 0.3;
+const CAUGHT_UP_LAG_SLOTS: Slot = 50;
 
 #[derive(Debug, Error)]
 enum ReplayFeedError {
@@ -91,10 +94,11 @@ struct FeedStats {
     transactions_replayed: u64,
     buffered_slots_dropped: u64,
     last_log: Instant,
+    catchup: CatchupStats,
 }
 
-impl Default for FeedStats {
-    fn default() -> Self {
+impl FeedStats {
+    fn new(initial_slot: Slot) -> Self {
         Self {
             completed_slots_seen: 0,
             stale_sets: 0,
@@ -103,6 +107,29 @@ impl Default for FeedStats {
             transactions_replayed: 0,
             buffered_slots_dropped: 0,
             last_log: Instant::now(),
+            catchup: CatchupStats::new(initial_slot),
+        }
+    }
+}
+
+struct CatchupStats {
+    initial_slot: Slot,
+    start: Instant,
+    last_tip_slot: Slot,
+    replay_slots_per_sec: Option<f64>,
+    tip_slots_per_sec: Option<f64>,
+    caught_up: bool,
+}
+
+impl CatchupStats {
+    fn new(initial_slot: Slot) -> Self {
+        Self {
+            initial_slot,
+            start: Instant::now(),
+            last_tip_slot: 0,
+            replay_slots_per_sec: None,
+            tip_slots_per_sec: None,
+            caught_up: false,
         }
     }
 }
@@ -148,11 +175,12 @@ pub fn spawn_feed(
     driver: ReplayDriver,
     filter: ShredFilterState,
     initial: BTreeMap<Slot, Slot>,
+    tip: Arc<AtomicU64>,
     exit: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     Builder::new()
         .name("bmReplayFeed".into())
-        .spawn(move || run(rx, window, driver, filter, initial, exit))
+        .spawn(move || run(rx, window, driver, filter, initial, tip, exit))
         .expect("spawn replay feed")
 }
 
@@ -162,6 +190,7 @@ fn run(
     driver: ReplayDriver,
     filter: ShredFilterState,
     initial: BTreeMap<Slot, Slot>,
+    tip: Arc<AtomicU64>,
     exit: Arc<AtomicBool>,
 ) {
     let pool = ThreadPoolBuilder::new()
@@ -173,7 +202,7 @@ fn run(
     // slot the window completed while the snapshot downloaded. Empty on a plain
     // (serial) start.
     let mut slots: BTreeMap<Slot, Slot> = initial;
-    let mut stats = FeedStats::default();
+    let mut stats = FeedStats::new(driver.current_slot());
 
     // Vote oracle: cluster-attested bank hashes vs bm's computed ones, weighted
     // by the frozen epoch stakes so a slot reconciles only once vote accounts
@@ -249,7 +278,7 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
-        maybe_log(&mut stats, &slots, &driver, &oracle);
+        maybe_log(&mut stats, &slots, &driver, &oracle, &tip);
     }
 }
 
@@ -484,16 +513,81 @@ fn maybe_log(
     slots: &BTreeMap<Slot, Slot>,
     driver: &ReplayDriver,
     oracle: &Oracle,
+    tip: &AtomicU64,
 ) {
     if stats.last_log.elapsed() < LOG_CADENCE {
         return;
     }
 
+    let interval = stats.last_log.elapsed();
+    let interval_secs = interval.as_secs_f64().max(f64::EPSILON);
     let current_slot = driver.current_slot();
+    let tip_slot = tip.load(Ordering::Relaxed);
     let next_replayable = slots
         .iter()
         .find_map(|(&slot, &parent_slot)| (parent_slot == current_slot).then_some(slot));
     let ostats = oracle.stats();
+
+    let replay_rate = update_ema(
+        &mut stats.catchup.replay_slots_per_sec,
+        stats.slots_replayed as f64 / interval_secs,
+    );
+    let tip_delta = if tip_slot == 0 || stats.catchup.last_tip_slot == 0 {
+        0
+    } else {
+        tip_slot.saturating_sub(stats.catchup.last_tip_slot)
+    };
+    let tip_rate = update_ema(
+        &mut stats.catchup.tip_slots_per_sec,
+        tip_delta as f64 / interval_secs,
+    );
+    stats.catchup.last_tip_slot = tip_slot;
+
+    let mut lag_slots = None;
+    let mut eta_seconds = None;
+    let mut progress_ratio = None;
+    if tip_slot > 0 {
+        let lag = tip_slot.saturating_sub(current_slot);
+        let denom = tip_slot.saturating_sub(stats.catchup.initial_slot);
+        let progress = if denom == 0 {
+            1.0
+        } else {
+            let advanced = current_slot
+                .saturating_sub(stats.catchup.initial_slot)
+                .min(denom);
+            advanced as f64 / denom as f64
+        };
+        let closing_rate = replay_rate - tip_rate;
+        let eta = if lag == 0 {
+            0.0
+        } else if closing_rate > 0.0 {
+            lag as f64 / closing_rate
+        } else {
+            f64::INFINITY
+        };
+
+        gauge!(REPLAY_LAG_SLOTS).set(lag as f64);
+        gauge!(CATCHUP_PROGRESS_RATIO).set(progress);
+        gauge!(CATCHUP_ETA_SECONDS).set(eta);
+
+        if !stats.catchup.caught_up && lag <= CAUGHT_UP_LAG_SLOTS {
+            stats.catchup.caught_up = true;
+            let seconds = stats.catchup.start.elapsed().as_secs_f64();
+            gauge!(CATCHUP_SECONDS).set(seconds);
+            tracing::info!(
+                current_slot,
+                tip_slot,
+                lag,
+                catchup_seconds = seconds,
+                caught_up_lag_slots = CAUGHT_UP_LAG_SLOTS,
+                "replay caught the gossip-vote tip proxy",
+            );
+        }
+
+        lag_slots = Some(lag);
+        eta_seconds = Some(eta);
+        progress_ratio = Some(progress);
+    }
 
     // Prometheus emission (cumulative counters via increment of the per-interval
     // delta; sampled gauges via set). PromQL derives rate/throughput.
@@ -505,6 +599,8 @@ fn maybe_log(
     counter!(REPLAY_BUFFERED_DROPPED).increment(stats.buffered_slots_dropped);
     gauge!(REPLAY_CURRENT_SLOT).set(current_slot as f64);
     gauge!(REPLAY_BUFFERED_SLOTS).set(slots.len() as f64);
+    gauge!(REPLAY_SLOTS_PER_SEC).set(replay_rate);
+    gauge!(TIP_SLOTS_PER_SEC).set(tip_rate);
     // A genuine stall is *no forward progress over the whole interval*, not the
     // instantaneous "nothing ready right now" state. During normal repair-gated
     // catch-up the feed drains every ready slot then blocks on `recv`, so at any
@@ -535,6 +631,12 @@ fn maybe_log(
         entries_replayed = stats.entries_replayed,
         transactions_replayed = stats.transactions_replayed,
         buffered_slots_dropped = stats.buffered_slots_dropped,
+        tip_slot,
+        replay_lag_slots = lag_slots,
+        replay_slots_per_sec = replay_rate,
+        tip_slots_per_sec = tip_rate,
+        catchup_eta_seconds = eta_seconds,
+        catchup_progress_ratio = progress_ratio,
         bankhash_matched = ostats.matched,
         bankhash_mismatched = ostats.mismatched,
         bankhash_cluster_only = ostats.cluster_only,
@@ -549,4 +651,18 @@ fn maybe_log(
     stats.transactions_replayed = 0;
     stats.buffered_slots_dropped = 0;
     stats.last_log = Instant::now();
+}
+
+fn update_ema(slot: &mut Option<f64>, sample: f64) -> f64 {
+    match *slot {
+        Some(prev) => {
+            let next = prev + RATE_EMA_ALPHA * (sample - prev);
+            *slot = Some(next);
+            next
+        }
+        None => {
+            *slot = Some(sample);
+            sample
+        }
+    }
 }

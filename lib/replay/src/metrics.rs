@@ -13,6 +13,12 @@ use ::metrics::{describe_counter, describe_gauge};
 pub const REPLAY_CURRENT_SLOT: &str = "bm_replay_current_slot";
 pub const REPLAY_BUFFERED_SLOTS: &str = "bm_replay_buffered_slots";
 pub const REPLAY_PARENT_STALL: &str = "bm_replay_parent_stall";
+pub const REPLAY_LAG_SLOTS: &str = "bm_replay_lag_slots";
+pub const REPLAY_SLOTS_PER_SEC: &str = "bm_replay_slots_per_sec";
+pub const TIP_SLOTS_PER_SEC: &str = "bm_tip_slots_per_sec";
+pub const CATCHUP_ETA_SECONDS: &str = "bm_catchup_eta_seconds";
+pub const CATCHUP_PROGRESS_RATIO: &str = "bm_catchup_progress_ratio";
+pub const CATCHUP_SECONDS: &str = "bm_catchup_seconds";
 pub const REPLAY_SLOTS: &str = "bm_replay_slots_total";
 pub const REPLAY_ENTRIES: &str = "bm_replay_entries_total";
 pub const REPLAY_TRANSACTIONS: &str = "bm_replay_transactions_total";
@@ -49,6 +55,30 @@ pub fn describe() {
     describe_gauge!(
         REPLAY_PARENT_STALL,
         "1 if replay made no forward progress over the last interval while buffered slots wait on a missing parent (a real repair-gated wedge, not normal catch-up)"
+    );
+    describe_gauge!(
+        REPLAY_LAG_SLOTS,
+        "Slots between bm's replay frontier and the gossip-vote tip proxy"
+    );
+    describe_gauge!(
+        REPLAY_SLOTS_PER_SEC,
+        "Smoothed replay throughput in slots/second, computed in-process at the replay log cadence"
+    );
+    describe_gauge!(
+        TIP_SLOTS_PER_SEC,
+        "Smoothed gossip-vote tip advance rate in slots/second"
+    );
+    describe_gauge!(
+        CATCHUP_ETA_SECONDS,
+        "Estimated seconds until replay catches the gossip-vote tip proxy; +Inf when replay is not gaining"
+    );
+    describe_gauge!(
+        CATCHUP_PROGRESS_RATIO,
+        "Replay progress from snapshot slot to gossip-vote tip proxy, clamped to [0, 1]"
+    );
+    describe_gauge!(
+        CATCHUP_SECONDS,
+        "Wall-clock seconds from replay-feed start until first reaching the caught-up lag threshold"
     );
     describe_counter!(REPLAY_SLOTS, "Slots replayed");
     describe_counter!(REPLAY_ENTRIES, "Entries replayed");

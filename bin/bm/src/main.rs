@@ -1,6 +1,7 @@
 mod cli;
 mod leaders;
 mod metrics;
+mod tip;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -477,12 +478,31 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "TVU shred ingest running; ctrl-c to stop",
     );
 
+    let (tip_stakes, tip_total_stake) = match driver.epoch_stake_weights() {
+        Some(weights) => weights,
+        None => {
+            tracing::warn!(
+                "no frozen stake map available for gossip tip sampler; falling back to unweighted vote quorum"
+            );
+            (HashMap::new(), 0)
+        }
+    };
+    let tip_slot = Arc::new(AtomicU64::new(0));
+    stage.attach_thread(tip::spawn(
+        Arc::clone(&*gossip_table),
+        tip_stakes,
+        tip_total_stake,
+        tip_slot.clone(),
+        exit.clone(),
+    ));
+
     stage.attach_thread(bm_replay::spawn_feed(
         decoded_rx,
         shred_window.clone(),
         driver,
         stage.filter.clone(),
         seed,
+        tip_slot,
         exit.clone(),
     ));
     metrics::set_phase(metrics::Phase::Replay);

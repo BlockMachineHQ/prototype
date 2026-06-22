@@ -1098,6 +1098,7 @@ dependencies = [
  "solana-account",
  "solana-clock",
  "solana-epoch-schedule",
+ "solana-gossip",
  "solana-keypair",
  "solana-leader-schedule",
  "solana-ledger",
