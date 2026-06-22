@@ -321,5 +321,11 @@ fn download_full(
             );
         }
     }
+
+    // The periodic progress emit fires on a 2s tick, so the terminal sample
+    // lands wherever the last tick happened (e.g. 90.9%) and the gauge freezes
+    // below 100. Pin it to 100 now that the download is complete and validated.
+    gauge!(DOWNLOAD_PCT, "kind" => kind.to_string()).set(100.0);
+
     Ok(())
 }
