@@ -69,6 +69,12 @@ front-end, bank-hash verification, and the streaming output are the next steps.
 Targets **32GB RAM / 12 vCPU** as the design point. The real driver is the size of the hot account
 set you pin in memory — a larger configured program set may want 64GB. Cold accounts live on disk.
 
+> **Soak finding (2026-06-20):** the first end-to-end mainnet run of the parallel-spool bootstrap on
+> this design point booted clean and replayed 8398 slots with **zero bank-hash mismatches**, but
+> sustained real-time catch-up is currently **account-load / disk-bound** (full-state replay at
+> ~0.57 slots/s vs the ~2.5 needed, with a 167GB store on a 31GB box). Numbers, root cause, and fix
+> directions: [`docs/reports/2026-06-20-parallel-spool-soak.md`](docs/reports/2026-06-20-parallel-spool-soak.md).
+
 ## Who it's for
 
 - **DEX aggregators / RFQ routers** — broad, fresh, correct pool state across many programs without a node.
