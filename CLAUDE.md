@@ -461,7 +461,10 @@ Prose docs live under `docs/`:
 - **`docs/design/`** — proposals + reasoning behind the architecture:
   `incremental-snapshot.md`, `landing-store.md`, `shred-spool.md`,
   `shred-storage.md`, `reception-probe.md`, `egress-shaping.md`,
-  `fast-catchup-bootstrap.md`.
+  `fast-catchup-bootstrap.md`, `multicore-replay.md`,
+  `resumable-replay-checkpoint.md`, `catchup-throughput.md` (the
+  bottleneck-chasing session: repair decoupling, the replay dependency-level
+  scheduler, the ~4× intra-slot parallelism ceiling, and the B1/B2 proposals).
 - **`docs/reference/`** — external Solana/agave background (not bm-specific):
   `agave-memory.md`, `poh.md`, `turbine-repair.md`.
 
