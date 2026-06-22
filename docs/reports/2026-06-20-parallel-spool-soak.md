@@ -149,4 +149,5 @@ plumbing (turbine-clip + repair-gap fixes) is worth hardening.
 - `~/bm-run.log` — full run log (UTC).
 - `~/bm-metrics.tsv` — 60 s metric samples (local/CEST timestamps).
 - `~/bm-measure.sh`, `~/bm-sampler.sh`, `~/bm-slottime.sh` — the measurement
-  scripts (mirrored in `scripts/`).
+  scripts (log-scrapers from before the Prometheus `/metrics` endpoint landed;
+  superseded by it and no longer kept in-tree).
