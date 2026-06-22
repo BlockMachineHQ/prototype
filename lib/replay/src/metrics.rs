@@ -48,7 +48,7 @@ pub fn describe() {
     );
     describe_gauge!(
         REPLAY_PARENT_STALL,
-        "1 if replay is blocked on a missing parent slot while the buffer is non-empty"
+        "1 if replay made no forward progress over the last interval while buffered slots wait on a missing parent (a real repair-gated wedge, not normal catch-up)"
     );
     describe_counter!(REPLAY_SLOTS, "Slots replayed");
     describe_counter!(REPLAY_ENTRIES, "Entries replayed");

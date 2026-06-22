@@ -255,7 +255,7 @@
     {
       "type": "stat",
       "title": "Replay parent stall",
-      "description": "1 if replay is blocked on a missing parent slot while the buffer is non-empty. Shows 'bootstrap' until the replay stage starts emitting (phase < 6).",
+      "description": "1 if replay made NO forward progress over the last interval while buffered slots wait on a missing parent — a real repair-gated wedge, not normal catch-up (which drains the backlog while momentarily showing nothing ready). Shows 'bootstrap' until the replay stage starts emitting (phase < 6).",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
       "gridPos": { "h": 4, "w": 4, "x": 14, "y": 1 },
       "id": 6,

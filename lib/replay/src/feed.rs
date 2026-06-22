@@ -505,7 +505,17 @@ fn maybe_log(
     counter!(REPLAY_BUFFERED_DROPPED).increment(stats.buffered_slots_dropped);
     gauge!(REPLAY_CURRENT_SLOT).set(current_slot as f64);
     gauge!(REPLAY_BUFFERED_SLOTS).set(slots.len() as f64);
-    gauge!(REPLAY_PARENT_STALL).set((next_replayable.is_none() && !slots.is_empty()) as u8 as f64);
+    // A genuine stall is *no forward progress over the whole interval*, not the
+    // instantaneous "nothing ready right now" state. During normal repair-gated
+    // catch-up the feed drains every ready slot then blocks on `recv`, so at any
+    // emission instant `next_replayable` is almost always None while the buffer
+    // still holds thousands of slots ahead of the seed gap — that is healthy, not
+    // stalled. Only flag when the buffer is non-empty, nothing is replayable, AND
+    // zero slots replayed since the last emission: the frontier slot the chain
+    // waits on is genuinely not being delivered (repair wedged / no source).
+    let parent_stalled =
+        next_replayable.is_none() && !slots.is_empty() && stats.slots_replayed == 0;
+    gauge!(REPLAY_PARENT_STALL).set(parent_stalled as u8 as f64);
     counter!(BANKHASH_MATCHED).absolute(ostats.matched);
     counter!(BANKHASH_MISMATCHED).absolute(ostats.mismatched);
     counter!(BANKHASH_CLUSTER_ONLY).absolute(ostats.cluster_only);
