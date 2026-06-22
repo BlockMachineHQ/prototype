@@ -242,16 +242,6 @@ pub struct ReplayDriver {
     /// blockhash and the `next_durable_nonce` seed; membership classifies a tx
     /// as normal-vs-durable-nonce. Updated at freeze (mode-independent).
     recent_blockhashes: Mutex<VecDeque<Hash>>,
-    /// Per-vote-account cache for the stake-weighted Clock timestamp estimate:
-    /// `vote_pubkey -> (data_fingerprint, last_vote_slot, last_timestamp)`.
-    /// `gather_recent_timestamps` re-parses a vote account's `last_timestamp`
-    /// only when its store bytes change (fingerprint differs), instead of
-    /// deserializing the full vote state of every epoch-stake vote account
-    /// (~2000 on mainnet) every slot — which was the dominant `prepare_slot`
-    /// cost (~100 ms/slot). Mutex for interior mutability under `&self`; the
-    /// feed calls `prepare_slot` serially. The estimate is byte-identical to the
-    /// full re-parse (same parse, skipped only when the bytes are unchanged).
-    vote_ts_cache: Mutex<HashMap<Pubkey, (u64, Slot, UnixTimestamp)>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -476,7 +466,6 @@ impl ReplayDriver {
             bankhash: Mutex::new(bankhash),
             last_block: Mutex::new(None),
             recent_blockhashes: Mutex::new(recent_blockhashes),
-            vote_ts_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -586,7 +575,8 @@ impl ReplayDriver {
                         Hash::default()
                     }
                 };
-                let recent = self.gather_recent_timestamps(&bh.epoch_stakes, slot, slots_per_epoch);
+                let recent =
+                    gather_recent_timestamps(&self.store, &bh.epoch_stakes, slot, slots_per_epoch);
                 sysvars.advance(
                     slot,
                     parent_slot,
@@ -1126,68 +1116,29 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// the stake-weighted Clock estimate. Iterating the frozen staked set (rather
 /// than every live vote account) is byte-identical to agave: an unstaked vote
 /// account contributes zero weight and cannot move the stake-weighted median.
-/// FNV-1a over the account's lamports + data — a cheap fingerprint that changes
-/// whenever a vote account's bytes change (i.e. a new vote/timestamp landed), so
-/// `gather_recent_timestamps` can skip re-parsing the vote state of unchanged
-/// accounts. Collisions are astronomically unlikely and, if one ever occurred,
-/// the resulting Clock divergence would be caught by the bank-hash oracle.
-fn vote_account_fingerprint(account: &solana_account::AccountSharedData) -> u64 {
-    use solana_account::ReadableAccount;
-    let mut hash = 0xcbf29ce484222325u64;
-    let mut fold = |bytes: &[u8]| {
-        for &b in bytes {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x100000001b3);
+fn gather_recent_timestamps(
+    store: &OverlayStore,
+    epoch_stakes: &HashMap<Pubkey, (u64, ())>,
+    slot: Slot,
+    slots_per_epoch: u64,
+) -> HashMap<Pubkey, (Slot, UnixTimestamp)> {
+    let mut recent = HashMap::with_capacity(epoch_stakes.len());
+    for vote_pubkey in epoch_stakes.keys() {
+        let Ok(Some(overlay)) = store.get(vote_pubkey) else {
+            continue;
+        };
+        let Ok(vote_account) = VoteAccount::try_from(overlay.account) else {
+            continue;
+        };
+        let last = vote_account.vote_state_view().last_timestamp();
+        let Some(slot_delta) = slot.checked_sub(last.slot) else {
+            continue;
+        };
+        if slot_delta <= slots_per_epoch {
+            recent.insert(*vote_pubkey, (last.slot, last.timestamp));
         }
-    };
-    fold(&account.lamports().to_le_bytes());
-    fold(account.data());
-    hash
-}
-
-impl ReplayDriver {
-    /// Stake-weighted Clock timestamp inputs: each epoch-stake vote account's
-    /// most recent `(vote_slot, timestamp)` whose vote is within one epoch of
-    /// `slot`. Byte-identical to a full per-slot re-parse, but caches the parsed
-    /// `last_timestamp` keyed by a data fingerprint so only vote accounts whose
-    /// store bytes changed since the previous slot are deserialized again.
-    fn gather_recent_timestamps(
-        &self,
-        epoch_stakes: &HashMap<Pubkey, (u64, ())>,
-        slot: Slot,
-        slots_per_epoch: u64,
-    ) -> HashMap<Pubkey, (Slot, UnixTimestamp)> {
-        let mut cache = self.vote_ts_cache.lock().unwrap();
-        let mut recent = HashMap::with_capacity(epoch_stakes.len());
-        for vote_pubkey in epoch_stakes.keys() {
-            let Ok(Some(overlay)) = self.store.get(vote_pubkey) else {
-                cache.remove(vote_pubkey);
-                continue;
-            };
-            let fingerprint = vote_account_fingerprint(&overlay.account);
-            let (last_slot, last_timestamp) = match cache.get(vote_pubkey) {
-                Some(&(cached_fp, last_slot, last_ts)) if cached_fp == fingerprint => {
-                    (last_slot, last_ts)
-                }
-                _ => {
-                    let Ok(vote_account) = VoteAccount::try_from(overlay.account) else {
-                        cache.remove(vote_pubkey);
-                        continue;
-                    };
-                    let last = vote_account.vote_state_view().last_timestamp();
-                    cache.insert(*vote_pubkey, (fingerprint, last.slot, last.timestamp));
-                    (last.slot, last.timestamp)
-                }
-            };
-            let Some(slot_delta) = slot.checked_sub(last_slot) else {
-                continue;
-            };
-            if slot_delta <= slots_per_epoch {
-                recent.insert(*vote_pubkey, (last_slot, last_timestamp));
-            }
-        }
-        recent
     }
+    recent
 }
 
 /// Read a sysvar account from the store as a template. Clock is guaranteed to
