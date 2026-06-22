@@ -19,7 +19,7 @@ use thiserror::Error;
 
 use crate::alt::StoreAddressLoader;
 use crate::driver::{EntryExec, ReplayDriver, SanitizeParams};
-use crate::locks::{EntryLocks, GroupLocks, LockError};
+use crate::locks::{EntryLocks, LockError, schedule_levels};
 use crate::metrics::{
     BANKHASH_CLUSTER_ONLY, BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED,
     BANKHASH_PENDING, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO, CATCHUP_SECONDS,
@@ -537,16 +537,12 @@ fn replay_slot(
     // by the SVM, so the intra-entry conflict guard must not reject it.
     let relax_intrabatch_locks = driver.relax_intrabatch_locks();
 
-    // Mirror agave's `process_entries`: accumulate mutually non-conflicting
-    // entries into a group, execute the group in parallel on `exec_pool`, then
-    // commit it in entry order. A conflicting entry flushes the current group
-    // first. Every entry in a group reads the overlay's PRE-GROUP state — safe
-    // because a group's writable sets are disjoint, so no entry observes
-    // another's writes; the bank hash is unchanged because the lattice mix is
-    // commutative over disjoint accounts.
+    // Phase 1 — sanitize every entry, scan its votes for the oracle, and derive
+    // its account-lock set (under SIMD-83 intra-entry conflicts are legal and
+    // unioned; pre-SIMD-83 they hard-error as a dead block).
     let mut votes = Vec::new();
-    let mut group_txs: Vec<Vec<SanitizedTransaction>> = Vec::new();
-    let mut group_locks = GroupLocks::new();
+    let mut entry_txs: Vec<Vec<SanitizedTransaction>> = Vec::new();
+    let mut entry_locks: Vec<EntryLocks> = Vec::new();
     for entry in entries {
         if entry.transactions.is_empty() {
             continue;
@@ -563,28 +559,29 @@ fn replay_slot(
             }
         }
         profile.vote_scan_ns = profile.vote_scan_ns.saturating_add(elapsed_ns(vote_start));
-
-        // Derive this entry's lock set (under SIMD-83 intra-entry conflicts are
-        // legal and unioned; pre-SIMD-83 they hard-error as a dead block); flush
-        // the accumulated group if this entry can't join it.
-        let entry_locks = EntryLocks::from_entry(&txs, relax_intrabatch_locks)?;
-        if !group_txs.is_empty() && group_locks.conflicts(&entry_locks) {
-            execute_and_commit_group(
-                slot,
-                driver,
-                &exec_env,
-                exec_pool,
-                std::mem::take(&mut group_txs),
-                &mut profile,
-            )?;
-            group_locks.clear();
-        }
-        group_txs.push(txs);
-        group_locks.merge(entry_locks);
+        entry_locks.push(EntryLocks::from_entry(&txs, relax_intrabatch_locks)?);
+        entry_txs.push(txs);
     }
-    // Flush the final group.
-    if !group_txs.is_empty() {
-        execute_and_commit_group(slot, driver, &exec_env, exec_pool, group_txs, &mut profile)?;
+
+    // Phase 2 — schedule entries into dependency levels. Entries sharing an
+    // account where one writes land on different levels in slot order; entries on
+    // the same level touch disjoint writable sets. Executing a level's entries in
+    // parallel on `exec_pool` and committing them in any order therefore
+    // reproduces the exact slot-ordered final state (the bank hash is over final
+    // account values, schedule-independent), while exposing all the parallelism a
+    // consecutive-run grouping left on the floor — independent entries that merely
+    // straddle a conflict now run together. Levels execute in order; level L reads
+    // the overlay state committed by levels < L (its only dependencies).
+    let levels = schedule_levels(&entry_locks);
+    let level_count = levels.iter().copied().max().map(|m| m + 1).unwrap_or(0);
+    let mut buckets: Vec<Vec<Vec<SanitizedTransaction>>> = vec![Vec::new(); level_count];
+    for (txs, &level) in entry_txs.into_iter().zip(levels.iter()) {
+        buckets[level].push(txs);
+    }
+    for level_txs in buckets {
+        if !level_txs.is_empty() {
+            execute_and_commit_group(slot, driver, &exec_env, exec_pool, level_txs, &mut profile)?;
+        }
     }
 
     // Freeze the slot: distribute fees, run incinerator, mark SlotHistory, then

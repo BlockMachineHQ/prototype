@@ -15,7 +15,7 @@
 //! reserved-account-keys demotion (the sanitize call passes
 //! `SanitizeParams::reserved_account_keys`), so no demotion is recomputed here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use solana_pubkey::Pubkey;
 use solana_transaction::sanitized::SanitizedTransaction;
@@ -89,41 +89,73 @@ impl EntryLocks {
     }
 }
 
-/// The accumulated lock set of the entries already admitted into the current
-/// group.
-#[derive(Default)]
-pub struct GroupLocks {
-    writes: HashSet<Pubkey>,
-    reads: HashSet<Pubkey>,
-}
+/// Assign each entry a dependency *level* for parallel replay scheduling.
+///
+/// `levels[i]` is the earliest parallel step at which entry `i` may execute:
+/// `1 + max(level)` over every earlier entry it conflicts with (an account one
+/// writes and the other touches — read/write, write/write, write/read), or `0`
+/// if it conflicts with no earlier entry. Entries that share an account are
+/// therefore always placed on *different* levels in slot order, so executing a
+/// level's entries concurrently — and committing them in any order — reproduces
+/// the exact slot-ordered state agave computes (the bank hash is over final
+/// account values, independent of the parallel schedule). Two entries on the
+/// SAME level provably touch disjoint writable sets (any writer-sharing pair
+/// would differ by ≥1 level), which is exactly the invariant
+/// `execute_and_commit_group` relies on.
+///
+/// This is the data-flow analogue of agave's three hazards (RAW/WAW/WAR):
+///   - RAW: a reader depends on the last writer of each account it reads.
+///   - WAW: a writer depends on the last writer of each account it writes.
+///   - WAR: a writer depends on the latest reader of each account it writes.
+/// vs the previous consecutive-run grouping (which broke a group at the first
+/// conflict regardless of slot-wide independence), levels expose the full
+/// available parallelism: throughput is bounded by the critical path, not by how
+/// often any two adjacent entries happen to collide.
+pub fn schedule_levels(entries: &[EntryLocks]) -> Vec<usize> {
+    // Per account: level of the last entry that wrote it, and the highest level
+    // among readers since that write. `+1`-encoded (0 = none) so a writer/reader
+    // at level 0 still forces a dependent to level ≥ 1.
+    let mut last_write: HashMap<Pubkey, usize> = HashMap::new();
+    let mut last_read: HashMap<Pubkey, usize> = HashMap::new();
+    let mut levels = Vec::with_capacity(entries.len());
 
-impl GroupLocks {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    for locks in entries {
+        let mut level = 0usize;
+        // Writer hazards: WAW (last writer) + WAR (latest reader since that write).
+        for w in &locks.writes {
+            if let Some(&l) = last_write.get(w) {
+                level = level.max(l + 1);
+            }
+            if let Some(&l) = last_read.get(w) {
+                level = level.max(l + 1);
+            }
+        }
+        // Reader hazards: RAW (last writer). A key in both sets is a write here.
+        for r in &locks.reads {
+            if locks.writes.contains(r) {
+                continue;
+            }
+            if let Some(&l) = last_write.get(r) {
+                level = level.max(l + 1);
+            }
+        }
 
-    /// True if `entry` cannot join the current group: any of its writable keys
-    /// is already locked (read or write) by the group, or any of its readonly
-    /// keys is already write-locked by the group.
-    pub fn conflicts(&self, entry: &EntryLocks) -> bool {
-        entry
-            .writes
-            .iter()
-            .any(|key| self.writes.contains(key) || self.reads.contains(key))
-            || entry.reads.iter().any(|key| self.writes.contains(key))
+        // Publish this entry's accesses at its level. A write supersedes earlier
+        // readers (their WAR hazard is now resolved), so reset the read tracker.
+        for w in &locks.writes {
+            last_write.insert(*w, level);
+            last_read.remove(w);
+        }
+        for r in &locks.reads {
+            if locks.writes.contains(r) {
+                continue;
+            }
+            let slot = last_read.entry(*r).or_insert(level);
+            *slot = (*slot).max(level);
+        }
+        levels.push(level);
     }
-
-    /// Admit `entry` into the group, merging its lock set in.
-    pub fn merge(&mut self, entry: EntryLocks) {
-        self.writes.extend(entry.writes);
-        self.reads.extend(entry.reads);
-    }
-
-    /// Reset for the next group after a flush.
-    pub fn clear(&mut self) {
-        self.writes.clear();
-        self.reads.clear();
-    }
+    levels
 }
 
 #[cfg(test)]
@@ -148,42 +180,37 @@ mod tests {
     }
 
     #[test]
-    fn write_write_conflict_detected() {
+    fn write_write_conflict_serializes_levels() {
+        // Two entries spending the SAME payer (write/write on the payer) must land
+        // on consecutive levels: the second depends on the first.
         let payer = Keypair::new();
-        let to = Pubkey::new_unique();
-        let a = EntryLocks::from_entry(&[transfer(&payer, &to)], false).unwrap();
+        let a = EntryLocks::from_entry(&[transfer(&payer, &Pubkey::new_unique())], false).unwrap();
         let b = EntryLocks::from_entry(&[transfer(&payer, &Pubkey::new_unique())], false).unwrap();
-        let mut group = GroupLocks::new();
-        group.merge(a);
-        // `b` writes the same payer account → conflict.
-        assert!(group.conflicts(&b));
+        assert_eq!(schedule_levels(&[a, b]), vec![0, 1]);
     }
 
     #[test]
-    fn disjoint_entries_do_not_conflict() {
-        let to = Pubkey::new_unique();
-        let a = EntryLocks::from_entry(&[transfer(&Keypair::new(), &to)], false).unwrap();
-        let b = EntryLocks::from_entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())], false)
-            .unwrap();
-        let mut group = GroupLocks::new();
-        group.merge(a);
-        // Different payers + recipients; only the shared read-only system program
-        // id overlaps, which is read-read (no conflict).
-        assert!(!group.conflicts(&b));
-        group.merge(b);
-    }
-
-    #[test]
-    fn readonly_shared_is_not_a_conflict() {
-        // Two transfers with distinct payers/recipients share only the read-only
-        // system program; merging both must not report a conflict.
+    fn disjoint_entries_share_a_level() {
+        // Distinct payers/recipients: only the read-only system program overlaps
+        // (read/read, no hazard), so both run on level 0.
         let a = EntryLocks::from_entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())], false)
             .unwrap();
         let b = EntryLocks::from_entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())], false)
             .unwrap();
-        let mut group = GroupLocks::new();
-        group.merge(a);
-        assert!(!group.conflicts(&b));
+        assert_eq!(schedule_levels(&[a, b]), vec![0, 0]);
+    }
+
+    #[test]
+    fn independent_entries_between_a_conflict_stay_parallel() {
+        // Entry 0 and entry 2 share a payer (must serialize: levels 0 and 1).
+        // Entry 1 is independent of both → it can run at level 0 alongside entry 0,
+        // which a consecutive-run grouping (flush-on-first-conflict) could not do.
+        let shared = Keypair::new();
+        let e0 = EntryLocks::from_entry(&[transfer(&shared, &Pubkey::new_unique())], false).unwrap();
+        let e1 = EntryLocks::from_entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())], false)
+            .unwrap();
+        let e2 = EntryLocks::from_entry(&[transfer(&shared, &Pubkey::new_unique())], false).unwrap();
+        assert_eq!(schedule_levels(&[e0, e1, e2]), vec![0, 0, 1]);
     }
 
     #[test]
@@ -200,20 +227,17 @@ mod tests {
     }
 
     #[test]
-    fn intra_entry_conflict_allowed_with_simd83() {
-        // Same self-conflicting entry, but with SIMD-83 active: legal, no error,
-        // and the unioned lock set contains the shared payer (so a later entry
-        // touching it is still kept out of the parallel group).
+    fn intra_entry_conflict_allowed_with_simd83_then_serializes() {
+        // Self-conflicting entry is legal under SIMD-83; the shared payer still
+        // lands in its lock set, so a later entry touching it serializes (level 1).
         let payer = Keypair::new();
         let txs = [
             transfer(&payer, &Pubkey::new_unique()),
             transfer(&payer, &Pubkey::new_unique()),
         ];
-        let locks = EntryLocks::from_entry(&txs, true).expect("simd83 allows intra-entry conflict");
-        let other = EntryLocks::from_entry(&[transfer(&payer, &Pubkey::new_unique())], true)
+        let a = EntryLocks::from_entry(&txs, true).expect("simd83 allows intra-entry conflict");
+        let b = EntryLocks::from_entry(&[transfer(&payer, &Pubkey::new_unique())], true)
             .expect("simd83 allows");
-        let mut group = GroupLocks::new();
-        group.merge(locks);
-        assert!(group.conflicts(&other));
+        assert_eq!(schedule_levels(&[a, b]), vec![0, 1]);
     }
 }
