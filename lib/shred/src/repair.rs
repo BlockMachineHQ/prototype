@@ -67,21 +67,26 @@ const REPAIR_RECV_TIMEOUT: Duration = Duration::from_millis(20);
 const PER_PEER_REQUESTS_PER_TICK: f64 = 0.6;
 const MIN_REQUESTS_PER_TICK: usize = 64;
 const MAX_REQUESTS_PER_TICK: usize = 2048;
-const MAX_REPAIR_TARGET_SLOTS: usize = 256;
-const MAX_MISSING_PER_SLOT: usize = 64;
+const MAX_REPAIR_TARGET_SLOTS: usize = 1024;
+const MAX_MISSING_PER_SLOT: usize = 128;
 /// Keep exploring unverified peers until the verified pool reaches this size, so
 /// load spreads thinly (each peer throttles us if hit too hard). More verified
 /// peers = higher sustainable total request rate = faster catch-up. Mainnet has
 /// thousands of repair-capable peers; the pool plateaus at whatever is reachable.
 const VERIFIED_POOL_TARGET: usize = 4096;
 /// Number of unknown slots above root to proactively probe each tick so repair
-/// can bootstrap an empty window and drive forward catch-up. See
-/// `ShredWindow::repair_targets`.
-const FRONTIER_PROBE_SLOTS: usize = 32;
+/// can bootstrap an empty window and drive forward catch-up. Discovery probes are
+/// sent BEFORE data-shred requests (see `send_repair_requests`) so a deep backlog
+/// of known-incomplete slots is always available to fill the send budget — a
+/// greedy lowest-first loop would otherwise spend the whole budget on the bottom
+/// few slots and never discover what lies ahead. See `ShredWindow::repair_targets`.
+const FRONTIER_PROBE_SLOTS: usize = 128;
 const REQUEST_COOLDOWN: Duration = Duration::from_millis(500);
-// Lenient enough to not drop a slow (throttled-peer) response as a nonce_miss,
-// but short enough to bound in_flight at moderate request rates.
-const REQUEST_EXPIRATION: Duration = Duration::from_secs(20);
+// Bound in_flight (and retry a lost request promptly): at high send rates a 20 s
+// expiry let in_flight balloon into the 10⁴–10⁵ range, and the per-tick `retain`
+// scan over it became thread overhead. Mainnet repair RTT is sub-second; 4 s
+// still tolerates a slow (throttled) peer without prematurely dropping it.
+const REQUEST_EXPIRATION: Duration = Duration::from_secs(4);
 /// How long a peer stays "verified" after it pongs our handshake. Verified peers
 /// serve repair requests directly; unverified ones ping-challenge (and drop) the
 /// first request, so we route to verified peers whenever we have any.
@@ -577,6 +582,13 @@ fn send_repair_requests(
         .clamp(MIN_REQUESTS_PER_TICK, MAX_REQUESTS_PER_TICK);
 
     let mut sent = 0usize;
+
+    // Pass 1 — discovery probes FIRST. A `HighestWindowIndex` probe is one cheap
+    // request that reveals a slot's `last_index`, promoting it from "unknown" to
+    // "known-incomplete" so its data shreds become requestable next tick. Sending
+    // these before the (greedy, lowest-first) data requests guarantees the
+    // known-incomplete backlog keeps growing deep enough to saturate the budget;
+    // otherwise the budget drains on the bottom few slots and discovery stalls.
     for target in &targets {
         if sent >= requests_per_tick {
             break;
@@ -588,22 +600,20 @@ fn send_repair_requests(
                 index,
             };
             if try_send_request(
-                socket,
-                identity,
-                in_flight,
-                cooldowns,
-                &pools,
-                peer_cursor,
-                stats,
-                now,
-                key,
+                socket, identity, in_flight, cooldowns, &pools, peer_cursor, stats, now, key,
             ) {
                 sent += 1;
             }
         }
+    }
+
+    // Pass 2 — missing data shreds, lowest-slot-first (targets are ascending), so
+    // the remaining budget concentrates on completing the slots closest to the
+    // replay frontier and root advances as fast as possible.
+    'data: for target in &targets {
         for &index in &target.missing {
             if sent >= requests_per_tick {
-                break;
+                break 'data;
             }
             let key = RequestKey {
                 kind: RequestKind::Window,
@@ -611,15 +621,7 @@ fn send_repair_requests(
                 index: u64::from(index),
             };
             if try_send_request(
-                socket,
-                identity,
-                in_flight,
-                cooldowns,
-                &pools,
-                peer_cursor,
-                stats,
-                now,
-                key,
+                socket, identity, in_flight, cooldowns, &pools, peer_cursor, stats, now, key,
             ) {
                 sent += 1;
             }
