@@ -45,7 +45,7 @@ const LOG_CADENCE: Duration = Duration::from_secs(10);
 /// with margin; only a replay that falls permanently behind real-time (a
 /// separate go/no-go failure) would exceed it.
 const MAX_BUFFERED_SLOTS: usize = 8192;
-const REPLAY_VERIFY_THREADS: usize = 4;
+const REPLAY_VERIFY_THREADS: usize = 8;
 /// Cores held back from the auto-sized `bmReplayExec` pool for gossip / shred
 /// ingest / repair / the verify pool, so parallel execution doesn't starve them.
 const REPLAY_EXEC_RESERVE_THREADS: usize = 2;
