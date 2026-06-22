@@ -719,6 +719,9 @@ fn maybe_log(
     let next_replayable = slots
         .iter()
         .find_map(|(&slot, &parent_slot)| (parent_slot == current_slot).then_some(slot));
+    // DEBUG: lowest buffered slot + its parent, to diagnose a parent-contiguity
+    // stall (does the chain's connector to current_slot exist in the buffer?).
+    let lowest_buffered = slots.iter().next().map(|(&s, &p)| (s, p));
     let ostats = oracle.stats();
 
     let replay_rate = update_ema(
@@ -833,6 +836,7 @@ fn maybe_log(
         current_slot,
         buffered_slots = slots.len(),
         next_replayable,
+        lowest_buffered = ?lowest_buffered,
         completed_slots_seen = stats.completed_slots_seen,
         stale_sets = stats.stale_sets,
         slots_replayed = stats.slots_replayed,
