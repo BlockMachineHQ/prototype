@@ -109,6 +109,7 @@ struct SlotProfile {
     execute_ns: u64,
     execute_check_ns: u64,
     execute_svm_ns: u64,
+    critical_path_svm_ns: u64,
     execute_commit_ns: u64,
     commit_collect_ns: u64,
     apply_writes_ns: u64,
@@ -130,6 +131,9 @@ impl SlotProfile {
         self.execute_ns = self.execute_ns.saturating_add(other.execute_ns);
         self.execute_check_ns = self.execute_check_ns.saturating_add(other.execute_check_ns);
         self.execute_svm_ns = self.execute_svm_ns.saturating_add(other.execute_svm_ns);
+        self.critical_path_svm_ns = self
+            .critical_path_svm_ns
+            .saturating_add(other.critical_path_svm_ns);
         self.execute_commit_ns = self
             .execute_commit_ns
             .saturating_add(other.execute_commit_ns);
@@ -632,11 +636,19 @@ fn execute_and_commit_group(
         group.push(result?);
     }
     profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(execute_start));
+    // Front-C instrumentation: the per-level critical path is the SLOWEST entry
+    // in the level (the others overlap it on the pool). Summed across levels it
+    // is the execute time a perfect (infinite-core, no-barrier) scheduler would
+    // approach, so execute_svm_ns / critical_path_ns is the parallelism CEILING
+    // available to a better scheduler vs the ~3.6x the level-barrier scheme gets.
+    let mut level_max_svm = 0u64;
     for entry in &group {
         profile.execute_check_ns = profile.execute_check_ns.saturating_add(entry.check_ns);
         profile.execute_svm_ns = profile.execute_svm_ns.saturating_add(entry.svm_ns);
         profile.commit_collect_ns = profile.commit_collect_ns.saturating_add(entry.collect_ns);
+        level_max_svm = level_max_svm.max(entry.svm_ns);
     }
+    profile.critical_path_svm_ns = profile.critical_path_svm_ns.saturating_add(level_max_svm);
     profile.execute_batches = profile.execute_batches.saturating_add(entry_count);
 
     let commit_start = Instant::now();
@@ -848,6 +860,9 @@ fn maybe_log(
         execute_ms = ns_to_ms(stats.profile.execute_ns),
         execute_check_ms = ns_to_ms(stats.profile.execute_check_ns),
         execute_svm_ms = ns_to_ms(stats.profile.execute_svm_ns),
+        critical_path_svm_ms = ns_to_ms(stats.profile.critical_path_svm_ns),
+        parallelism_ceiling = (stats.profile.execute_svm_ns as f64
+            / (stats.profile.critical_path_svm_ns.max(1) as f64)),
         execute_commit_ms = ns_to_ms(stats.profile.execute_commit_ns),
         commit_collect_ms = ns_to_ms(stats.profile.commit_collect_ns),
         apply_writes_ms = ns_to_ms(stats.profile.apply_writes_ns),
