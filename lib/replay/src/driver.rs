@@ -1122,23 +1122,23 @@ fn gather_recent_timestamps(
     slot: Slot,
     slots_per_epoch: u64,
 ) -> HashMap<Pubkey, (Slot, UnixTimestamp)> {
-    let mut recent = HashMap::with_capacity(epoch_stakes.len());
-    for vote_pubkey in epoch_stakes.keys() {
-        let Ok(Some(overlay)) = store.get(vote_pubkey) else {
-            continue;
-        };
-        let Ok(vote_account) = VoteAccount::try_from(overlay.account) else {
-            continue;
-        };
-        let last = vote_account.vote_state_view().last_timestamp();
-        let Some(slot_delta) = slot.checked_sub(last.slot) else {
-            continue;
-        };
-        if slot_delta <= slots_per_epoch {
-            recent.insert(*vote_pubkey, (last.slot, last.timestamp));
-        }
-    }
-    recent
+    // Parse every epoch-stake vote account's last vote timestamp in parallel.
+    // This runs in the per-slot serial `prepare_slot` phase (no group execution
+    // in flight, so the rayon global pool is free) and was ~100 ms/slot of serial
+    // overhead at mainnet's ~2k vote accounts. Each item is an independent
+    // overlay read + pure parse, so par_iter is byte-identical to the serial loop
+    // — the collected map is order-independent.
+    use rayon::prelude::*;
+    epoch_stakes
+        .par_iter()
+        .filter_map(|(vote_pubkey, _)| {
+            let overlay = store.get(vote_pubkey).ok()??;
+            let vote_account = VoteAccount::try_from(overlay.account).ok()?;
+            let last = vote_account.vote_state_view().last_timestamp();
+            let slot_delta = slot.checked_sub(last.slot)?;
+            (slot_delta <= slots_per_epoch).then_some((*vote_pubkey, (last.slot, last.timestamp)))
+        })
+        .collect()
 }
 
 /// Read a sysvar account from the store as a template. Clock is guaranteed to
