@@ -57,18 +57,23 @@ const REPAIR_RECV_TIMEOUT: Duration = Duration::from_millis(20);
 // Duplicate suppression rides on the cooldown + the window's own missing-index
 // tracking, so we do NOT scan in_flight per request.
 //
-// 128/tick over ~200 verified peers @ 100 ms ticks is ~6 req/s per peer — under
-// the ~10/s throttle onset observed on the host, ~2× the prior 64/tick rate.
-// The earlier 160/tick stall was the per-request gossip-CRDS rescan (now hoisted
-// to once per tick, see `build_peer_pools`), not the send rate itself; the exact
-// ceiling still wants live validation on the bench host.
-const REQUESTS_PER_TICK: usize = 128;
-const MAX_REPAIR_TARGET_SLOTS: usize = 128;
-const MAX_MISSING_PER_SLOT: usize = 32;
+// The per-tick send budget therefore *scales with the verified pool*: each
+// verified peer gets PER_PEER_REQUESTS_PER_TICK requests/tick (~6 req/s/peer at
+// 100 ms ticks, under the ~10/s throttle onset observed on the host), clamped to
+// [MIN, MAX]. A fixed 128/tick capped catch-up at ~1.9 slots/s (≈658 shreds/slot
+// ÷ 1280 req/s); scaling to a few thousand verified peers lifts the ceiling into
+// the 10–15 slots/s range needed to claw back a multi-10k-slot snapshot gap. The
+// MAX bound guards the single repair thread's recv+insert path.
+const PER_PEER_REQUESTS_PER_TICK: f64 = 0.6;
+const MIN_REQUESTS_PER_TICK: usize = 64;
+const MAX_REQUESTS_PER_TICK: usize = 2048;
+const MAX_REPAIR_TARGET_SLOTS: usize = 256;
+const MAX_MISSING_PER_SLOT: usize = 64;
 /// Keep exploring unverified peers until the verified pool reaches this size, so
 /// load spreads thinly (each peer throttles us if hit too hard). More verified
-/// peers = higher sustainable total request rate = faster catch-up.
-const VERIFIED_POOL_TARGET: usize = 192;
+/// peers = higher sustainable total request rate = faster catch-up. Mainnet has
+/// thousands of repair-capable peers; the pool plateaus at whatever is reachable.
+const VERIFIED_POOL_TARGET: usize = 4096;
 /// Number of unknown slots above root to proactively probe each tick so repair
 /// can bootstrap an empty window and drive forward catch-up. See
 /// `ShredWindow::repair_targets`.
@@ -565,9 +570,15 @@ fn send_repair_requests(
         return;
     }
 
+    // Scale the per-tick send budget with the verified pool so per-peer load
+    // stays under the throttle onset regardless of pool size. While the pool is
+    // still small (bootstrap), MIN keeps exploration flowing to grow it.
+    let requests_per_tick = ((pools.verified.len() as f64 * PER_PEER_REQUESTS_PER_TICK) as usize)
+        .clamp(MIN_REQUESTS_PER_TICK, MAX_REQUESTS_PER_TICK);
+
     let mut sent = 0usize;
     for target in &targets {
-        if sent >= REQUESTS_PER_TICK {
+        if sent >= requests_per_tick {
             break;
         }
         if let Some(index) = target.highest_request_index {
@@ -591,7 +602,7 @@ fn send_repair_requests(
             }
         }
         for &index in &target.missing {
-            if sent >= REQUESTS_PER_TICK {
+            if sent >= requests_per_tick {
                 break;
             }
             let key = RequestKey {
