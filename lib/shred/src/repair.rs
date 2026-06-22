@@ -67,6 +67,15 @@ const REPAIR_RECV_TIMEOUT: Duration = Duration::from_millis(20);
 const PER_PEER_REQUESTS_PER_TICK: f64 = 0.6;
 const MIN_REQUESTS_PER_TICK: usize = 64;
 const MAX_REQUESTS_PER_TICK: usize = 2048;
+/// Send each missing DATA shred to this many distinct peers per attempt (first
+/// response wins). Slot completion is gated by its slowest "tail" shreds — the
+/// last few missing, served by peers that are slow or have pruned an hours-old
+/// slot. Repair runs far under its per-tick budget (cooldown/unique-key bound,
+/// not budget bound) with thousands of idle verified peers, so spending that
+/// headroom on redundant requests cuts tail latency → slots complete sooner →
+/// repair builds a lead/buffer ahead of replay instead of completing lock-step.
+/// Applied to data only; one discovery probe per slot is enough.
+const REQUEST_REDUNDANCY: usize = 3;
 const MAX_REPAIR_TARGET_SLOTS: usize = 1024;
 const MAX_MISSING_PER_SLOT: usize = 128;
 /// Keep exploring unverified peers until the verified pool reaches this size, so
@@ -599,17 +608,16 @@ fn send_repair_requests(
                 slot: target.slot,
                 index,
             };
-            if try_send_request(
-                socket, identity, in_flight, cooldowns, &pools, peer_cursor, stats, now, key,
-            ) {
-                sent += 1;
-            }
+            sent += try_send_request(
+                socket, identity, in_flight, cooldowns, &pools, peer_cursor, stats, now, key, 1,
+            );
         }
     }
 
     // Pass 2 — missing data shreds, lowest-slot-first (targets are ascending), so
     // the remaining budget concentrates on completing the slots closest to the
-    // replay frontier and root advances as fast as possible.
+    // replay frontier and root advances as fast as possible. Each shred goes to
+    // REQUEST_REDUNDANCY peers to beat tail-shred latency (we have idle budget).
     'data: for target in &targets {
         for &index in &target.missing {
             if sent >= requests_per_tick {
@@ -620,15 +628,28 @@ fn send_repair_requests(
                 slot: target.slot,
                 index: u64::from(index),
             };
-            if try_send_request(
-                socket, identity, in_flight, cooldowns, &pools, peer_cursor, stats, now, key,
-            ) {
-                sent += 1;
-            }
+            sent += try_send_request(
+                socket,
+                identity,
+                in_flight,
+                cooldowns,
+                &pools,
+                peer_cursor,
+                stats,
+                now,
+                key,
+                REQUEST_REDUNDANCY,
+            );
         }
     }
 }
 
+/// Send `key` to up to `redundancy` distinct peers (round-robined), each with a
+/// fresh nonce so every response nonce-matches. Returns the number of datagrams
+/// actually sent. The first response to land inserts the shred; later duplicates
+/// are dropped cheaply by the window. Cooldown is stamped once for the key (so it
+/// is not re-fanned-out for REQUEST_COOLDOWN), independent of how many peers we
+/// reached this attempt.
 #[allow(clippy::too_many_arguments)]
 fn try_send_request(
     socket: &UdpSocket,
@@ -640,48 +661,56 @@ fn try_send_request(
     stats: &mut RepairStats,
     now: Instant,
     key: RequestKey,
-) -> bool {
+    redundancy: usize,
+) -> usize {
     if cooldowns
         .get(&key)
         .is_some_and(|last| now.duration_since(*last) < REQUEST_COOLDOWN)
     {
-        return false;
+        return 0;
     }
 
-    let Some((peer_id, addr)) = select_from_pools(pools, peer_cursor) else {
-        stats.no_peers += 1;
-        return false;
-    };
-    let nonce = fresh_nonce(in_flight);
-    let request = repair_request(key, identity, peer_id, nonce);
-    let bytes = match repair_proto_to_bytes(&request, identity) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            stats.request_errors += 1;
-            tracing::debug!(%e, "repair request serialize failed");
-            return false;
-        }
-    };
-    match socket.send_to(&bytes, addr) {
-        Ok(_) => {
-            in_flight.insert(
-                nonce,
-                InflightRequest {
-                    key,
-                    peer: addr,
-                    expires: now + REQUEST_EXPIRATION,
-                },
-            );
-            cooldowns.insert(key, now);
-            stats.requests_sent += 1;
-            true
-        }
-        Err(e) => {
-            stats.request_errors += 1;
-            tracing::debug!(%e, %addr, "repair request send failed");
-            false
+    let mut sent = 0usize;
+    for _ in 0..redundancy.max(1) {
+        let Some((peer_id, addr)) = select_from_pools(pools, peer_cursor) else {
+            if sent == 0 {
+                stats.no_peers += 1;
+            }
+            break;
+        };
+        let nonce = fresh_nonce(in_flight);
+        let request = repair_request(key, identity, peer_id, nonce);
+        let bytes = match repair_proto_to_bytes(&request, identity) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                stats.request_errors += 1;
+                tracing::debug!(%e, "repair request serialize failed");
+                continue;
+            }
+        };
+        match socket.send_to(&bytes, addr) {
+            Ok(_) => {
+                in_flight.insert(
+                    nonce,
+                    InflightRequest {
+                        key,
+                        peer: addr,
+                        expires: now + REQUEST_EXPIRATION,
+                    },
+                );
+                stats.requests_sent += 1;
+                sent += 1;
+            }
+            Err(e) => {
+                stats.request_errors += 1;
+                tracing::debug!(%e, %addr, "repair request send failed");
+            }
         }
     }
+    if sent > 0 {
+        cooldowns.insert(key, now);
+    }
+    sent
 }
 
 fn record_repair_targets(targets: &[RepairTarget], stats: &mut RepairStats) {
