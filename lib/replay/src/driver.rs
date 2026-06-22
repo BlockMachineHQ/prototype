@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use agave_feature_set::{
     FeatureSet, limit_instruction_accounts, raise_cpi_nesting_limit_to_8,
-    require_static_nonce_account, static_instruction_limit,
+    relax_intrabatch_account_locks, require_static_nonce_account, static_instruction_limit,
 };
 use agave_reserved_account_keys::ReservedAccountKeys;
 use agave_syscalls::{
@@ -621,11 +621,18 @@ impl ReplayDriver {
         processor.fill_missing_sysvar_cache_entries(&cb);
     }
 
-    /// Execute one entry and commit it immediately — the single-entry path that
-    /// keeps the feed's per-entry call site unchanged. Equivalent to running
-    /// `execute_entry` then `commit_group` over a one-element group; the
-    /// group-accumulate / parallel-execute / ordered-commit loop is built on the
-    /// two halves directly.
+    /// Whether SIMD-83 (`relax_intrabatch_account_locks`) is active at this
+    /// replay slot. When active, two transactions in the SAME entry may
+    /// read/write or write/write the same account (agave
+    /// `accounts.rs::lock_accounts` skips the intra-batch `AccountInUse` check),
+    /// and the SVM sequences them in order via its in-batch `AccountLoader`
+    /// cache. The feed's intra-entry conflict guard must therefore not reject
+    /// such entries when this is on.
+    pub(crate) fn relax_intrabatch_locks(&self) -> bool {
+        self.feature_set
+            .is_active(&relax_intrabatch_account_locks::id())
+    }
+
     /// Snapshot the slot's execution constants once, to share across a group's
     /// parallel `execute_entry` calls. The blockhash window only changes at slot
     /// freeze, so this is stable for the whole slot's execution.

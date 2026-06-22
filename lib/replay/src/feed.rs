@@ -532,6 +532,10 @@ fn replay_slot(
     // Per-slot execution constants (parent blockhash + validity window), snapshot
     // once and shared by reference across the group's parallel executors.
     let exec_env = driver.slot_exec_env();
+    // SIMD-83 gate is per-FeatureSet (stable across the slot): when active an
+    // entry may legally write the same account from two transactions, sequenced
+    // by the SVM, so the intra-entry conflict guard must not reject it.
+    let relax_intrabatch_locks = driver.relax_intrabatch_locks();
 
     // Mirror agave's `process_entries`: accumulate mutually non-conflicting
     // entries into a group, execute the group in parallel on `exec_pool`, then
@@ -560,9 +564,10 @@ fn replay_slot(
         }
         profile.vote_scan_ns = profile.vote_scan_ns.saturating_add(elapsed_ns(vote_start));
 
-        // Derive this entry's lock set (hard-errors on an intra-entry conflict);
-        // flush the accumulated group if this entry can't join it.
-        let entry_locks = EntryLocks::from_entry(&txs)?;
+        // Derive this entry's lock set (under SIMD-83 intra-entry conflicts are
+        // legal and unioned; pre-SIMD-83 they hard-error as a dead block); flush
+        // the accumulated group if this entry can't join it.
+        let entry_locks = EntryLocks::from_entry(&txs, relax_intrabatch_locks)?;
         if !group_txs.is_empty() && group_locks.conflicts(&entry_locks) {
             execute_and_commit_group(
                 slot,

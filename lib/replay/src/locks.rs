@@ -24,38 +24,57 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum LockError {
     /// Two transactions within the SAME entry conflict on an account (one writes
-    /// it, another touches it). A valid PoH entry's transactions are mutually
-    /// non-conflicting by construction, so this is a dead block — agave rejects
-    /// it, and bm hard-errors rather than guessing an execution order.
+    /// it, another touches it) while SIMD-83 (`relax_intrabatch_account_locks`)
+    /// is INACTIVE. Pre-SIMD-83, a valid PoH entry's transactions are mutually
+    /// non-conflicting by construction, so this is a dead block — agave's
+    /// `queue_batches_with_lock_retry` returns the lock error and the block is
+    /// marked dead. With SIMD-83 active this is legal and never raised.
     #[error("intra-entry account lock conflict on {pubkey} (dead block)")]
     SelfConflict { pubkey: Pubkey },
 }
 
 /// One entry's combined account-lock set, built with intra-entry conflict
 /// detection.
+#[derive(Debug)]
 pub struct EntryLocks {
     writes: HashSet<Pubkey>,
     reads: HashSet<Pubkey>,
 }
 
 impl EntryLocks {
-    /// Derive an entry's lock set from its sanitized transactions, erroring on an
-    /// intra-entry conflict. Transaction account keys are unique within a single
-    /// message, so a conflict can only arise *across* the entry's transactions.
-    pub fn from_entry(txs: &[SanitizedTransaction]) -> Result<Self, LockError> {
+    /// Derive an entry's combined lock set from its sanitized transactions.
+    ///
+    /// `relax_intrabatch_locks` mirrors agave's SIMD-83 feature gate
+    /// (`relax_intrabatch_account_locks`). When it is **inactive**, two
+    /// transactions in the same entry touching the same account (write/write or
+    /// write/read) is a self-conflict — a dead block in agave — so we error.
+    /// When it is **active**, such intra-entry conflicts are legal (the SVM
+    /// sequences the transactions in order), so we never error and simply union
+    /// the touched accounts. The unioned set is still exactly what the
+    /// cross-entry group guard needs to keep parallel groups write-disjoint.
+    ///
+    /// Transaction account keys are unique within a single message, so a
+    /// conflict can only arise *across* the entry's transactions.
+    pub fn from_entry(
+        txs: &[SanitizedTransaction],
+        relax_intrabatch_locks: bool,
+    ) -> Result<Self, LockError> {
         let mut writes: HashSet<Pubkey> = HashSet::new();
         let mut reads: HashSet<Pubkey> = HashSet::new();
         for tx in txs {
             let message = tx.message();
-            // Check this transaction's keys against the accumulated set first, so
-            // two reads of the same account across transactions don't false-fire.
-            for (index, key) in message.account_keys().iter().enumerate() {
-                if message.is_writable(index) {
-                    if writes.contains(key) || reads.contains(key) {
+            // Pre-SIMD-83 only: reject an intra-entry conflict. Checked before
+            // inserting this tx's keys so two reads of the same account across
+            // transactions don't false-fire.
+            if !relax_intrabatch_locks {
+                for (index, key) in message.account_keys().iter().enumerate() {
+                    if message.is_writable(index) {
+                        if writes.contains(key) || reads.contains(key) {
+                            return Err(LockError::SelfConflict { pubkey: *key });
+                        }
+                    } else if writes.contains(key) {
                         return Err(LockError::SelfConflict { pubkey: *key });
                     }
-                } else if writes.contains(key) {
-                    return Err(LockError::SelfConflict { pubkey: *key });
                 }
             }
             for (index, key) in message.account_keys().iter().enumerate() {
@@ -132,8 +151,8 @@ mod tests {
     fn write_write_conflict_detected() {
         let payer = Keypair::new();
         let to = Pubkey::new_unique();
-        let a = EntryLocks::from_entry(&[transfer(&payer, &to)]).unwrap();
-        let b = EntryLocks::from_entry(&[transfer(&payer, &Pubkey::new_unique())]).unwrap();
+        let a = EntryLocks::from_entry(&[transfer(&payer, &to)], false).unwrap();
+        let b = EntryLocks::from_entry(&[transfer(&payer, &Pubkey::new_unique())], false).unwrap();
         let mut group = GroupLocks::new();
         group.merge(a);
         // `b` writes the same payer account → conflict.
@@ -143,9 +162,9 @@ mod tests {
     #[test]
     fn disjoint_entries_do_not_conflict() {
         let to = Pubkey::new_unique();
-        let a = EntryLocks::from_entry(&[transfer(&Keypair::new(), &to)]).unwrap();
-        let b =
-            EntryLocks::from_entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())]).unwrap();
+        let a = EntryLocks::from_entry(&[transfer(&Keypair::new(), &to)], false).unwrap();
+        let b = EntryLocks::from_entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())], false)
+            .unwrap();
         let mut group = GroupLocks::new();
         group.merge(a);
         // Different payers + recipients; only the shared read-only system program
@@ -158,12 +177,43 @@ mod tests {
     fn readonly_shared_is_not_a_conflict() {
         // Two transfers with distinct payers/recipients share only the read-only
         // system program; merging both must not report a conflict.
-        let a =
-            EntryLocks::from_entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())]).unwrap();
-        let b =
-            EntryLocks::from_entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())]).unwrap();
+        let a = EntryLocks::from_entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())], false)
+            .unwrap();
+        let b = EntryLocks::from_entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())], false)
+            .unwrap();
         let mut group = GroupLocks::new();
         group.merge(a);
         assert!(!group.conflicts(&b));
+    }
+
+    #[test]
+    fn intra_entry_conflict_errors_without_simd83() {
+        // Two transfers from the SAME payer in one entry both write the payer.
+        // Pre-SIMD-83 this is a self-conflicting (dead) entry → hard error.
+        let payer = Keypair::new();
+        let txs = [
+            transfer(&payer, &Pubkey::new_unique()),
+            transfer(&payer, &Pubkey::new_unique()),
+        ];
+        let err = EntryLocks::from_entry(&txs, false).unwrap_err();
+        assert!(matches!(err, LockError::SelfConflict { .. }));
+    }
+
+    #[test]
+    fn intra_entry_conflict_allowed_with_simd83() {
+        // Same self-conflicting entry, but with SIMD-83 active: legal, no error,
+        // and the unioned lock set contains the shared payer (so a later entry
+        // touching it is still kept out of the parallel group).
+        let payer = Keypair::new();
+        let txs = [
+            transfer(&payer, &Pubkey::new_unique()),
+            transfer(&payer, &Pubkey::new_unique()),
+        ];
+        let locks = EntryLocks::from_entry(&txs, true).expect("simd83 allows intra-entry conflict");
+        let other = EntryLocks::from_entry(&[transfer(&payer, &Pubkey::new_unique())], true)
+            .expect("simd83 allows");
+        let mut group = GroupLocks::new();
+        group.merge(locks);
+        assert!(group.conflicts(&other));
     }
 }
