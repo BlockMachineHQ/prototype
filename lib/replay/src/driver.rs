@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
 use agave_feature_set::{
@@ -18,7 +18,7 @@ use solana_compute_budget::compute_budget::ComputeBudget;
 use solana_compute_budget_instruction::compute_budget_instruction_details::ComputeBudgetInstructionDetails;
 use solana_epoch_schedule::EpochSchedule;
 use solana_fee::{FeeFeatures, calculate_fee_details};
-use solana_fee_structure::FeeBudgetLimits;
+use solana_fee_structure::{FeeBudgetLimits, FeeDetails};
 use solana_hash::Hash;
 use solana_nonce::state::DurableNonce;
 use solana_nonce_account::verify_nonce_account;
@@ -34,8 +34,8 @@ use solana_svm::{
     account_loader::{CheckedTransactionDetails, TransactionCheckResult},
     transaction_processing_result::ProcessedTransaction,
     transaction_processor::{
-        ExecutionRecordingConfig, LoadAndExecuteSanitizedTransactionsOutput,
-        TransactionBatchProcessor, TransactionProcessingConfig, TransactionProcessingEnvironment,
+        ExecutionRecordingConfig, TransactionBatchProcessor, TransactionProcessingConfig,
+        TransactionProcessingEnvironment,
     },
 };
 use solana_svm_feature_set::SVMFeatureSet;
@@ -118,6 +118,51 @@ pub struct BankHashSeed {
     pub recent_blockhashes: Vec<Hash>,
 }
 
+/// Reconstructs a forward driver from a persisted resume checkpoint. The
+/// lattice/chain/window come from the store's checkpoint blobs (written
+/// atomically with the accounts at the resume slot); epoch stakes, leaders, and
+/// `ns_per_slot` still come from the kept manifest (valid within the resume's
+/// single epoch). No `self_check` runs — it validates the manifest snapshot
+/// seed, which is irrelevant when seeding from a persisted checkpoint.
+pub struct ResumeSeed {
+    /// The durable checkpoint slot (== store `bank_slot`); replay resumes at its
+    /// first child.
+    pub resume_slot: Slot,
+    /// Persisted lattice accumulator (2048 little-endian bytes).
+    pub accounts_lt_hash_bytes: Vec<u8>,
+    /// Persisted serialized parent-hash chain (`HashMap<Slot, Hash>`).
+    pub bank_hashes_bytes: Vec<u8>,
+    /// Persisted serialized blockhash-validity window (`VecDeque<Hash>`).
+    pub recent_blockhashes_bytes: Vec<u8>,
+    /// `ns_per_slot` from the manifest's bank timing.
+    pub ns_per_slot: u128,
+    /// Frozen per-epoch vote stake weighting, keyed by vote pubkey.
+    pub epoch_stakes: HashMap<Pubkey, (u64, ())>,
+    /// Slot → leader identity pubkey (the fee-deposit recipient).
+    pub leaders: Arc<HashMap<Slot, Pubkey>>,
+}
+
+/// How the driver seeds its bank-hash machinery at construction. The manifest
+/// variant is boxed because `BankHashSeed` embeds a 2 KiB lattice array.
+pub enum DriverSeed {
+    /// No manifest archive — replay without bank-hash tracking. Not resumable.
+    None,
+    /// Pristine extract: seed lattice/chain/window from the snapshot manifest.
+    Manifest(Box<BankHashSeed>),
+    /// Resume from a persisted checkpoint at the store's forward `bank_slot`.
+    Resume(Box<ResumeSeed>),
+}
+
+impl DriverSeed {
+    fn ns_per_slot(&self) -> Option<u128> {
+        match self {
+            DriverSeed::None => None,
+            DriverSeed::Manifest(seed) => Some(seed.ns_per_slot),
+            DriverSeed::Resume(resume) => Some(resume.ns_per_slot),
+        }
+    }
+}
+
 /// Per-epoch + running state for bit-identical bank-hash tracking, present only
 /// when a `BankHashSeed` was supplied.
 struct BankHashState {
@@ -153,11 +198,14 @@ pub struct SanitizeParams {
 
 pub struct ReplayDriver {
     pub store: Arc<OverlayStore>,
-    /// Behind a Mutex because the processor's internal (slot, epoch) is private
-    /// and only advanceable by replacing the whole processor via `new_from`
-    /// (see `prepare_slot`), which needs `&self` interior mutability. The replay
-    /// feed is single-threaded, so there is no contention.
-    pub processor: Mutex<TransactionBatchProcessor<SingleForkGraph>>,
+    /// Behind an `RwLock` so a group of entries can execute concurrently under a
+    /// shared read lock (the global program cache is itself an internal
+    /// `RwLock`, exactly as agave shares it across `par_iter`). The write lock is
+    /// taken only by `prepare_slot`'s `new_from` swap — the processor's internal
+    /// (slot, epoch) is private and only advanceable by replacing the whole
+    /// processor (keeping the program cache via `Arc`). That swap runs before any
+    /// of the slot's entries execute, so it never overlaps a group execute.
+    pub processor: RwLock<TransactionBatchProcessor<SingleForkGraph>>,
     pub fork_graph: SvmArc<SvmRwLock<SingleForkGraph>>,
     /// Real cluster feature set at the snapshot epoch (NOT `all_enabled`), used
     /// for per-tx fee/compute-budget derivation + precompile gating in the
@@ -208,16 +256,45 @@ pub struct ReplayExecuteProfile {
 }
 
 #[derive(Clone, Copy, Default)]
-struct CommitProfile {
-    collect_ns: u64,
-    apply: ApplyWritesProfile,
+pub(crate) struct ApplyWritesProfile {
+    pub(crate) ns: u64,
+    pub(crate) calls: u64,
+    pub(crate) staged_writes: u64,
 }
 
-#[derive(Clone, Copy, Default)]
-struct ApplyWritesProfile {
-    ns: u64,
-    calls: u64,
-    staged_writes: u64,
+/// What one entry's execution produced, returned by `execute_entry` for the
+/// caller to commit in order. It holds no borrow of the driver's shared mutable
+/// state (no bank-hash accumulator, no overlay staging), so a group of mutually
+/// non-conflicting entries can be produced concurrently and committed afterwards
+/// — the structural basis for multicore replay.
+pub(crate) struct EntryExec {
+    /// Net writable-account post-states (success) / rollback accounts (failure),
+    /// deduped per pubkey in entry order (last writable tx wins, matching the
+    /// previous `commit_results` collection).
+    writes: Vec<(Pubkey, solana_account::AccountSharedData)>,
+    /// Sum of transaction signatures over PROCESSED txs (folded into the bank
+    /// hash's signature count).
+    signature_count: u64,
+    /// Summed fee details over PROCESSED txs (leader credit + burn at freeze).
+    fee: FeeDetails,
+    pub(crate) check_ns: u64,
+    pub(crate) svm_ns: u64,
+    pub(crate) collect_ns: u64,
+}
+
+/// Per-slot execution constants, computed once and shared (by reference) across
+/// a group's parallel `execute_entry` calls. Hoisting these out of the per-entry
+/// path removes a `recent_blockhashes` mutex lock + 151-entry `HashSet` clone
+/// from every entry on every core — pure contention/work the slot doesn't vary.
+pub(crate) struct SlotExecEnv {
+    /// The PARENT slot's blockhash (agave's `bank.last_blockhash()` during slot
+    /// execution); held constant for the whole slot.
+    exec_blockhash: Hash,
+    /// The blockhash-queue validity window, used to classify a tx as
+    /// normal-vs-durable-nonce.
+    recent_set: HashSet<Hash>,
+    /// `DurableNonce::from_blockhash(exec_blockhash)`, the nonce-advance seed.
+    next_durable_nonce: DurableNonce,
 }
 
 impl ReplayDriver {
@@ -226,7 +303,7 @@ impl ReplayDriver {
         clock: Clock,
         epoch_schedule: EpochSchedule,
         epoch_total_stake: u64,
-        seed: Option<BankHashSeed>,
+        seed: DriverSeed,
     ) -> Self {
         let slot = clock.slot;
         let epoch = clock.epoch;
@@ -284,8 +361,7 @@ impl ReplayDriver {
         register_builtins(&processor, &feature_set);
 
         let ns_per_slot = seed
-            .as_ref()
-            .map(|s| s.ns_per_slot)
+            .ns_per_slot()
             // 400ms default if no manifest; only used for the (disabled) timestamp.
             .unwrap_or(400_000_000);
         // Seed the check-stage recency window. agave validates a tx's recent
@@ -301,9 +377,14 @@ impl ReplayDriver {
         // SlotSysvars (it rewrites that account each slot).
         let recent_blockhashes_account =
             read_sysvar_account(&store, &sysvar::recent_blockhashes::id());
-        let recent_blockhashes = match seed.as_ref() {
-            Some(s) if !s.recent_blockhashes.is_empty() => {
+        let recent_blockhashes = match &seed {
+            DriverSeed::Manifest(s) if !s.recent_blockhashes.is_empty() => {
                 VecDeque::from(s.recent_blockhashes.clone())
+            }
+            // Resume: the exact window as of the checkpoint slot, byte-restored.
+            DriverSeed::Resume(resume) => {
+                bincode::deserialize::<VecDeque<Hash>>(&resume.recent_blockhashes_bytes)
+                    .expect("deserialize recent-blockhash window from checkpoint")
             }
             _ => crate::sysvars::parse_recent_blockhash_window(
                 recent_blockhashes_account.data(),
@@ -322,25 +403,56 @@ impl ReplayDriver {
             ns_per_slot,
         );
 
-        let bankhash = seed.map(|seed| {
-            let accumulator = AccountsLtHash::from_seed(seed.accounts_lt_hash);
-            self_check(&accumulator, &seed);
-            let mut bank_hashes = HashMap::new();
-            bank_hashes.insert(seed.snapshot_slot, seed.bank_hash);
-            BankHashState {
-                accumulator,
-                bank_hashes,
-                epoch_stakes: seed.epoch_stakes,
-                leaders: seed.leaders,
-                fee_collector: FeeCollector::default(),
-                signature_count: 0,
-                touched: HashSet::new(),
+        let bankhash = match seed {
+            DriverSeed::None => None,
+            DriverSeed::Manifest(seed) => {
+                let seed = *seed;
+                let accumulator = AccountsLtHash::from_seed(seed.accounts_lt_hash);
+                self_check(&accumulator, &seed);
+                let mut bank_hashes = HashMap::new();
+                bank_hashes.insert(seed.snapshot_slot, seed.bank_hash);
+                Some(BankHashState {
+                    accumulator,
+                    bank_hashes,
+                    epoch_stakes: seed.epoch_stakes,
+                    leaders: seed.leaders,
+                    fee_collector: FeeCollector::default(),
+                    signature_count: 0,
+                    touched: HashSet::new(),
+                })
             }
-        });
+            DriverSeed::Resume(resume) => {
+                let resume = *resume;
+                // The store's Clock account (slot == checkpoint slot) drives
+                // `slot`/`epoch` above; assert the checkpoint agrees so a
+                // mismatched pairing fails loud rather than diverging.
+                assert_eq!(
+                    slot, resume.resume_slot,
+                    "resume clock slot must match the persisted checkpoint slot"
+                );
+                let accumulator = AccountsLtHash::from_bytes(&resume.accounts_lt_hash_bytes);
+                let bank_hashes: HashMap<Slot, Hash> =
+                    bincode::deserialize(&resume.bank_hashes_bytes)
+                        .expect("deserialize bank-hash chain from checkpoint");
+                assert!(
+                    bank_hashes.contains_key(&resume.resume_slot),
+                    "resumed chain must contain the checkpoint slot's hash"
+                );
+                Some(BankHashState {
+                    accumulator,
+                    bank_hashes,
+                    epoch_stakes: resume.epoch_stakes,
+                    leaders: resume.leaders,
+                    fee_collector: FeeCollector::default(),
+                    signature_count: 0,
+                    touched: HashSet::new(),
+                })
+            }
+        };
 
         Self {
             store,
-            processor: Mutex::new(processor),
+            processor: RwLock::new(processor),
             fork_graph,
             feature_set: Arc::new(feature_set),
             svm_feature_set,
@@ -381,16 +493,18 @@ impl ReplayDriver {
         self.slot.store(slot, Ordering::Relaxed);
     }
 
-    /// The snapshot slot's manifest bank hash (if bank-hash tracking is on), so
-    /// the feed can seed its oracle and cross-check the manifest hash against
-    /// cluster votes for the snapshot slot.
-    pub fn snapshot_bank_hash(&self) -> Option<(Slot, Hash)> {
+    /// The bank hash at the chain head (highest chained slot) when bank-hash
+    /// tracking is on, so the feed seeds its oracle from the slot replay resumes
+    /// at. On a pristine start the chain holds exactly the snapshot slot, so the
+    /// head IS the snapshot slot + its manifest hash; on resume it is the
+    /// checkpoint slot + its persisted hash. Cluster votes (which lag, near the
+    /// tip) cross-check against this head.
+    pub fn chain_head(&self) -> Option<(Slot, Hash)> {
         let guard = lock_recover(&self.bankhash);
         let bh = guard.as_ref()?;
-        // The chain currently holds exactly the snapshot slot at construction.
         bh.bank_hashes
             .iter()
-            .min_by_key(|(s, _)| **s)
+            .max_by_key(|(s, _)| **s)
             .map(|(s, h)| (*s, *h))
     }
 
@@ -427,7 +541,7 @@ impl ReplayDriver {
         // panics, and the program cache's effective-slot gating stays frozen.
         let epoch = self.epoch_schedule.get_epoch(slot);
         {
-            let mut guard = self.processor.lock().unwrap();
+            let mut guard = self.processor.write().unwrap();
             let advanced = guard.new_from(slot, epoch);
             *guard = advanced;
         }
@@ -502,9 +616,37 @@ impl ReplayDriver {
             store: self.store.clone(),
             feature_set: self.feature_set.clone(),
         };
-        let processor = self.processor.lock().unwrap();
+        let processor = self.processor.read().unwrap();
         processor.reset_sysvar_cache();
         processor.fill_missing_sysvar_cache_entries(&cb);
+    }
+
+    /// Execute one entry and commit it immediately — the single-entry path that
+    /// keeps the feed's per-entry call site unchanged. Equivalent to running
+    /// `execute_entry` then `commit_group` over a one-element group; the
+    /// group-accumulate / parallel-execute / ordered-commit loop is built on the
+    /// two halves directly.
+    /// Snapshot the slot's execution constants once, to share across a group's
+    /// parallel `execute_entry` calls. The blockhash window only changes at slot
+    /// freeze, so this is stable for the whole slot's execution.
+    pub(crate) fn slot_exec_env(&self) -> SlotExecEnv {
+        // The execution blockhash is the PARENT slot's blockhash, held constant
+        // for the whole slot — exactly agave's `bank.last_blockhash()` during
+        // slot execution (the slot's own blockhash is registered only at the
+        // boundary tick, after all batches). It seeds durable-nonce derivation
+        // (`DurableNonce::from_blockhash`), so it must NOT be the per-entry hash.
+        let (exec_blockhash, recent_set) = {
+            let window = self.recent_blockhashes.lock().unwrap();
+            let head = window.front().copied().unwrap_or_default();
+            let set: HashSet<Hash> = window.iter().copied().collect();
+            (head, set)
+        };
+        let next_durable_nonce = DurableNonce::from_blockhash(&exec_blockhash);
+        SlotExecEnv {
+            exec_blockhash,
+            recent_set,
+            next_durable_nonce,
+        }
     }
 
     pub fn execute(
@@ -512,6 +654,38 @@ impl ReplayDriver {
         slot: Slot,
         txs: &[SanitizedTransaction],
     ) -> Result<ReplayExecuteProfile, OverlayError> {
+        let env = self.slot_exec_env();
+        let entry = self.execute_entry(&env, slot, txs)?;
+        let check_ns = entry.check_ns;
+        let svm_ns = entry.svm_ns;
+        let commit_collect_ns = entry.collect_ns;
+
+        let commit_start = Instant::now();
+        let apply = self.commit_group(slot, vec![entry])?;
+        let commit_ns = elapsed_ns(commit_start);
+        Ok(ReplayExecuteProfile {
+            check_ns,
+            svm_ns,
+            commit_ns,
+            commit_collect_ns,
+            apply_writes_ns: apply.ns,
+            apply_writes_calls: apply.calls,
+            staged_writes: apply.staged_writes,
+        })
+    }
+
+    /// Execute one entry's transactions and collect the result, WITHOUT touching
+    /// the bank-hash accumulator or staging to the overlay. `&self`-only and
+    /// free of driver-shared mutation, so a group of mutually non-conflicting
+    /// entries can be executed concurrently (the SVM call takes a processor read
+    /// lock; account reads come from the overlay's pre-group state, which is safe
+    /// because the group's writable sets are disjoint).
+    pub(crate) fn execute_entry(
+        &self,
+        env: &SlotExecEnv,
+        slot: Slot,
+        txs: &[SanitizedTransaction],
+    ) -> Result<EntryExec, OverlayError> {
         self.set_slot(slot);
         let cb = StoreCallback {
             store: self.store.clone(),
@@ -532,21 +706,6 @@ impl ReplayDriver {
             ..Default::default()
         };
 
-        // The execution blockhash is the PARENT slot's blockhash, held constant
-        // for the whole slot — exactly agave's `bank.last_blockhash()` during
-        // slot execution (the slot's own blockhash is registered only at the
-        // boundary tick, after all batches). It seeds durable-nonce derivation
-        // (`DurableNonce::from_blockhash`), so it must NOT be the per-entry hash.
-        // `recent_set` is the blockhash-queue validity window used to classify a
-        // tx as normal-vs-durable-nonce.
-        let (exec_blockhash, recent_set) = {
-            let window = self.recent_blockhashes.lock().unwrap();
-            let head = window.front().copied().unwrap_or_default();
-            let set: HashSet<Hash> = window.iter().copied().collect();
-            (head, set)
-        };
-        let next_durable_nonce = DurableNonce::from_blockhash(&exec_blockhash);
-
         // Real per-tx fee + compute-budget limits, so the payer is debited the
         // exact fee a validator charges (base signature fee + ceil priority fee)
         // and the loaded-accounts/CU budget gates execution identically. A
@@ -555,18 +714,18 @@ impl ReplayDriver {
         let check_start = Instant::now();
         let check_results: Vec<TransactionCheckResult> = txs
             .iter()
-            .map(|tx| self.check_result(tx, &recent_set, &next_durable_nonce))
+            .map(|tx| self.check_result(tx, &env.recent_set, &env.next_durable_nonce))
             .collect();
         let check_ns = elapsed_ns(check_start);
 
         let svm_start = Instant::now();
         let output = {
-            let processor = self.processor.lock().unwrap();
+            let processor = self.processor.read().unwrap();
             let effective_epoch_of_deployments = self
                 .epoch_schedule
                 .get_epoch(slot.saturating_add(DELAY_VISIBILITY_SLOT_OFFSET));
             let environment = TransactionProcessingEnvironment {
-                blockhash: exec_blockhash,
+                blockhash: env.exec_blockhash,
                 blockhash_lamports_per_signature: LAMPORTS_PER_SIGNATURE,
                 epoch_total_stake: self.epoch_total_stake,
                 feature_set: self.svm_feature_set,
@@ -585,18 +744,94 @@ impl ReplayDriver {
         };
         let svm_ns = elapsed_ns(svm_start);
 
-        let commit_start = Instant::now();
-        let commit = self.commit_results(slot, txs, &output)?;
-        let commit_ns = elapsed_ns(commit_start);
-        Ok(ReplayExecuteProfile {
+        // Collect signature count + fees + writes over PROCESSED transactions
+        // (agave keys this on `Ok` results — executed plus fees-only, both
+        // fee-paying). signature_count uses only transaction signatures
+        // (precompile sigs excluded), matching `hash_internal_state`. Writes
+        // dedup per pubkey in tx order (last writable wins). No shared-state
+        // mutation here — folding into the bank hash + staging happens in
+        // `commit_group`.
+        let collect_start = Instant::now();
+        let mut signature_count: u64 = 0;
+        let mut transaction_fee: u64 = 0;
+        let mut prioritization_fee: u64 = 0;
+        let mut writes: HashMap<Pubkey, solana_account::AccountSharedData> = HashMap::new();
+        for (tx, result) in txs.iter().zip(output.processing_results.iter()) {
+            let Ok(processed) = result else {
+                continue;
+            };
+            signature_count = signature_count.saturating_add(tx.num_transaction_signatures());
+            let fee_details = processed.fee_details();
+            transaction_fee = transaction_fee.saturating_add(fee_details.transaction_fee());
+            prioritization_fee =
+                prioritization_fee.saturating_add(fee_details.prioritization_fee());
+            match processed {
+                ProcessedTransaction::Executed(executed) => {
+                    if executed.was_successful() {
+                        for (index, (pubkey, account)) in
+                            executed.loaded_transaction.accounts.iter().enumerate()
+                        {
+                            if tx.is_writable(index) {
+                                writes.insert(*pubkey, account.clone());
+                            }
+                        }
+                    } else {
+                        for (pubkey, account) in
+                            executed.loaded_transaction.rollback_accounts.iter()
+                        {
+                            writes.insert(*pubkey, account.clone());
+                        }
+                    }
+                }
+                ProcessedTransaction::FeesOnly(fees_only) => {
+                    for (pubkey, account) in fees_only.rollback_accounts.iter() {
+                        writes.insert(*pubkey, account.clone());
+                    }
+                }
+            }
+        }
+        let collect_ns = elapsed_ns(collect_start);
+
+        Ok(EntryExec {
+            writes: writes.into_iter().collect(),
+            signature_count,
+            fee: FeeDetails::new(transaction_fee, prioritization_fee),
             check_ns,
             svm_ns,
-            commit_ns,
-            commit_collect_ns: commit.collect_ns,
-            apply_writes_ns: commit.apply.ns,
-            apply_writes_calls: commit.apply.calls,
-            staged_writes: commit.apply.staged_writes,
+            collect_ns,
         })
+    }
+
+    /// Commit a group of already-executed entries in entry order: fold each
+    /// entry's signature count + fees into the bank-hash state, then apply its
+    /// writes (lattice mix + overlay stage). Sequential by construction — the
+    /// deterministic ordered counterpart to the parallel `execute_entry`. Within
+    /// a group the entries' writable sets are disjoint, so folding all
+    /// counters first then applying all writes is equivalent to interleaving
+    /// (pure-additive counters; per-account-disjoint lattice mix).
+    pub(crate) fn commit_group(
+        &self,
+        slot: Slot,
+        group: Vec<EntryExec>,
+    ) -> Result<ApplyWritesProfile, OverlayError> {
+        {
+            let mut guard = lock_recover(&self.bankhash);
+            if let Some(bh) = guard.as_mut() {
+                for entry in &group {
+                    bh.signature_count = bh.signature_count.saturating_add(entry.signature_count);
+                    bh.fee_collector.accumulate(&entry.fee);
+                }
+            }
+        }
+
+        let mut profile = ApplyWritesProfile::default();
+        for entry in group {
+            let applied = self.apply_writes(slot, entry.writes)?;
+            profile.ns = profile.ns.saturating_add(applied.ns);
+            profile.calls = profile.calls.saturating_add(applied.calls);
+            profile.staged_writes = profile.staged_writes.saturating_add(applied.staged_writes);
+        }
+        Ok(profile)
     }
 
     /// Per-tx check stage, byte-exact to agave's
@@ -678,68 +913,6 @@ impl ReplayDriver {
         Some(*nonce_address)
     }
 
-    fn commit_results(
-        &self,
-        slot: Slot,
-        txs: &[SanitizedTransaction],
-        output: &LoadAndExecuteSanitizedTransactionsOutput,
-    ) -> Result<CommitProfile, OverlayError> {
-        let collect_start = Instant::now();
-        // Accumulate the slot's signature count + collected fees over PROCESSED
-        // transactions (agave keys this on `Ok` results — executed plus
-        // fees-only, both fee-paying). signature_count uses only transaction
-        // signatures (precompile sigs excluded), matching `hash_internal_state`.
-        {
-            let mut guard = lock_recover(&self.bankhash);
-            if let Some(bh) = guard.as_mut() {
-                for (tx, result) in txs.iter().zip(output.processing_results.iter()) {
-                    if let Ok(processed) = result {
-                        bh.signature_count = bh
-                            .signature_count
-                            .saturating_add(tx.num_transaction_signatures());
-                        bh.fee_collector.accumulate(&processed.fee_details());
-                    }
-                }
-            }
-        }
-
-        let mut writes = HashMap::new();
-        for (tx, result) in txs.iter().zip(output.processing_results.iter()) {
-            let Ok(processed) = result else {
-                continue;
-            };
-            match processed {
-                ProcessedTransaction::Executed(executed) => {
-                    if executed.was_successful() {
-                        for (index, (pubkey, account)) in
-                            executed.loaded_transaction.accounts.iter().enumerate()
-                        {
-                            if tx.is_writable(index) {
-                                writes.insert(*pubkey, account.clone());
-                            }
-                        }
-                    } else {
-                        for (pubkey, account) in
-                            executed.loaded_transaction.rollback_accounts.iter()
-                        {
-                            writes.insert(*pubkey, account.clone());
-                        }
-                    }
-                }
-                ProcessedTransaction::FeesOnly(fees_only) => {
-                    for (pubkey, account) in fees_only.rollback_accounts.iter() {
-                        writes.insert(*pubkey, account.clone());
-                    }
-                }
-            }
-        }
-
-        let writes = writes.into_iter().collect();
-        let collect_ns = elapsed_ns(collect_start);
-        let apply = self.apply_writes(slot, writes)?;
-        Ok(CommitProfile { collect_ns, apply })
-    }
-
     /// Distribute the slot's fees, run the incinerator, mark the slot in
     /// SlotHistory, then compute + chain the bank hash. Returns the computed
     /// hash (the feed compares it against the vote oracle), or `None` when
@@ -765,6 +938,13 @@ impl ReplayDriver {
         let (deposit, leader, signature_count, incinerator_touched, parent_hash) = {
             let guard = lock_recover(&self.bankhash);
             let Some(bh) = guard.as_ref() else {
+                // No bank-hash tracking, but the slot still staged sysvar +
+                // tx writes that must be sealed into their single durable
+                // commit (the boundary advances even with no fee distribution).
+                // No checkpoint: a store without bank-hash tracking is not
+                // resumable, by design.
+                drop(guard);
+                self.store.seal_slot(slot, None)?;
                 return Ok(None);
             };
             let (deposit, _burn) = bh.fee_collector.deposit_and_burn();
@@ -821,6 +1001,32 @@ impl ReplayDriver {
         bh.bank_hashes.insert(slot, bank_hash);
         bh.bank_hashes
             .retain(|chained, _| *chained + CHAIN_RETAIN >= slot);
+
+        // Capture the resume checkpoint from the now-frozen slot state: the
+        // lattice accumulator, the parent-hash chain, and (below) the blockhash
+        // window. Serialization of these bounded in-memory structures is
+        // effectively infallible; a failure here is a bug, so fail loud.
+        let lt_hash = bh.accumulator.to_bytes().to_vec();
+        let bank_hashes = bincode::serialize(&bh.bank_hashes).expect("serialize bank-hash chain");
+        drop(guard);
+
+        // Read the window blob without holding the bank-hash lock (separate
+        // mutex; never nest the two).
+        let recent_blockhashes = {
+            let window = self.recent_blockhashes.lock().unwrap();
+            bincode::serialize(&*window).expect("serialize recent-blockhash window")
+        };
+
+        // Seal the slot's accumulated writes + the checkpoint into one atomic
+        // durable commit (resume-safe: accounts(K) and checkpoint(K) together).
+        self.store.seal_slot(
+            slot,
+            Some(bm_store::Checkpoint {
+                lt_hash,
+                bank_hashes,
+                recent_blockhashes,
+            }),
+        )?;
         Ok(Some(bank_hash))
     }
 

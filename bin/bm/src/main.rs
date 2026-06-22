@@ -88,6 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         no_repair,
         repair_port,
         repair_validators,
+        replay_exec_threads,
         rpc_peers,
         rpc_quorum,
         leader_window_behind,
@@ -263,36 +264,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         });
 
-    // Fidelity guard (CLAUDE.md "fail loud"): the bank-hash seed below (lattice
-    // accumulator + parent-hash chain) is only valid at the snapshot's frozen
-    // `bank_slot`. Replay mutates the rocksdb store IN PLACE and advances its
-    // `bank_slot` meta per committed slot, but the lattice/chain are in-memory
-    // only and are NOT persisted. So a store that a previous run already replayed
-    // forward (reuse gate fires on any `bank_slot != 0`) would be paired with a
-    // stale snapshot-slot seed — the accumulator base no longer matches the
-    // store's account state, and the manifest hash gets misfiled under the
-    // advanced slot, poisoning the vote oracle into a fatal mismatch on the very
-    // first slot. Refuse rather than silently diverge: a forward store is not a
-    // resumable checkpoint. Clear `<extract_dir>/db` to re-extract a pristine
-    // store from the local archive (no re-download). Only reuse-with-archive is
-    // affected; reuse-without-archive leaves `bankhash_seed = None` and degrades
-    // safely (no computed hashes to reconcile).
-    if let Some(manifest) = manifest_seed.as_ref() {
-        if manifest.bank_slot != bank_slot {
-            return Err(format!(
-                "extracted store is at slot {bank_slot} but the snapshot manifest froze at slot {} \
-                 — this store was already replayed forward by a previous run and cannot be reused \
-                 with the manifest bank-hash seed (replay would diverge on the first slot). The \
-                 bank-hash lattice + parent-hash chain are not persisted, so a forward store is not \
-                 a resumable checkpoint. Clear {}/db to re-extract a pristine store from the local \
-                 snapshot archive (no re-download).",
-                manifest.bank_slot,
-                extract_dir.display(),
-            )
-            .into());
-        }
-    }
-
+    // A forward store paired with a stale manifest seed would diverge on the
+    // first slot, so the driver-seed decision below (Phase 3) chooses between
+    // RESUME (persisted checkpoint), PRISTINE (fresh manifest seed), and a
+    // fail-fast for any forward store with no valid checkpoint. The leader
+    // schedule itself is fine to (re)build from the manifest's frozen epoch
+    // stakes whether we resume or start fresh (single-epoch resume).
     let (schedule, stats) = build_leader_schedule(
         store.as_ref(),
         manifest_seed.as_ref(),
@@ -356,48 +333,81 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let overlay_store = Arc::new(overlay_store);
     let epoch_total_stake = u64::try_from(stats.total_effective_stake).unwrap_or(u64::MAX);
 
-    // Bank-hash retrofit seed: derived from the same manifest, plus the slot→
-    // leader map (fee-deposit recipient) and the epoch's frozen vote stakes
-    // (stake-weighted timestamp). `None` → driver replays without bank hashes.
-    let bankhash_seed = manifest_seed.as_ref().map(|manifest| {
-        let epoch_stakes: HashMap<Pubkey, (u64, ())> = manifest
-            .epoch_vote_stakes
-            .get(&clock.epoch)
-            .map(|votes| {
-                votes
-                    .iter()
-                    .map(|(pk, stake, _)| (*pk, (*stake, ())))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let leaders: HashMap<Slot, Pubkey> = slot_pubkeys
+    // Slot → leader identity map (fee-deposit recipient), shared by both the
+    // resume and pristine seeds.
+    let leaders: Arc<HashMap<Slot, Pubkey>> = Arc::new(
+        slot_pubkeys
             .iter()
             .map(|(slot, leader)| (*slot, *leader))
-            .collect();
-        bm_replay::BankHashSeed {
-            snapshot_slot: bank_slot,
-            accounts_lt_hash: manifest.accounts_lt_hash.0,
-            bank_hash: manifest.bank_hash,
-            parent_hash: manifest.parent_hash,
-            signature_count: manifest.signature_count,
-            last_blockhash: manifest.blockhash_queue.last_hash.unwrap_or_default(),
-            ns_per_slot: manifest.timing.ns_per_slot,
-            epoch_stakes,
-            leaders: Arc::new(leaders),
-            // The real 151-entry blockhash-validity window (age <=
-            // MAX_PROCESSING_AGE) from the manifest's blockhash_queue — NOT the
-            // truncated 150-entry recent_blockhashes sysvar.
-            recent_blockhashes: manifest.blockhash_queue.valid_window(MAX_PROCESSING_AGE),
+            .collect(),
+    );
+
+    // Driver-seed decision: RESUME from a persisted checkpoint, fresh from the
+    // manifest (PRISTINE), or no bank-hash tracking. A checkpointing replay
+    // writes the checkpoint atomically with each slot's accounts, so a forward
+    // store has `checkpoint_slot == bank_slot` (guaranteed by `open`); paired
+    // with the kept manifest (epoch stakes + leaders, valid in this epoch) we
+    // resume in seconds — no re-extract, no re-replay.
+    let resume_ready = store.checkpoint_slot() == Some(bank_slot)
+        && store.lt_hash_blob().is_some()
+        && store.bank_hashes_blob().is_some()
+        && store.recent_blockhashes_blob().is_some();
+
+    let driver_seed = match manifest_seed.as_ref() {
+        Some(manifest) if resume_ready => {
+            tracing::info!(
+                resume_slot = bank_slot,
+                "resuming replay from persisted checkpoint (no re-extract)",
+            );
+            bm_replay::DriverSeed::Resume(Box::new(bm_replay::ResumeSeed {
+                resume_slot: bank_slot,
+                accounts_lt_hash_bytes: store.lt_hash_blob().expect("checked present"),
+                bank_hashes_bytes: store.bank_hashes_blob().expect("checked present"),
+                recent_blockhashes_bytes: store.recent_blockhashes_blob().expect("checked present"),
+                ns_per_slot: manifest.timing.ns_per_slot,
+                epoch_stakes: manifest_epoch_stakes(manifest, clock.epoch),
+                leaders: leaders.clone(),
+            }))
         }
-    });
-    let bankhash_enabled = bankhash_seed.is_some();
+        Some(manifest) if manifest.bank_slot == bank_slot => {
+            bm_replay::DriverSeed::Manifest(Box::new(bm_replay::BankHashSeed {
+                snapshot_slot: bank_slot,
+                accounts_lt_hash: manifest.accounts_lt_hash.0,
+                bank_hash: manifest.bank_hash,
+                parent_hash: manifest.parent_hash,
+                signature_count: manifest.signature_count,
+                last_blockhash: manifest.blockhash_queue.last_hash.unwrap_or_default(),
+                ns_per_slot: manifest.timing.ns_per_slot,
+                epoch_stakes: manifest_epoch_stakes(manifest, clock.epoch),
+                leaders: leaders.clone(),
+                // The real 151-entry blockhash-validity window (age <=
+                // MAX_PROCESSING_AGE) from the manifest's blockhash_queue — NOT
+                // the truncated 150-entry recent_blockhashes sysvar.
+                recent_blockhashes: manifest.blockhash_queue.valid_window(MAX_PROCESSING_AGE),
+            }))
+        }
+        Some(manifest) => {
+            return Err(format!(
+                "extracted store is at slot {bank_slot} but the snapshot manifest froze at slot \
+                 {} and no valid resume checkpoint exists at {bank_slot} — refusing to pair a \
+                 forward store with a stale manifest seed (replay would diverge on the first \
+                 slot). Clear {}/db to re-extract a pristine store from the local snapshot archive \
+                 (no re-download).",
+                manifest.bank_slot,
+                extract_dir.display(),
+            )
+            .into());
+        }
+        None => bm_replay::DriverSeed::None,
+    };
+    let bankhash_enabled = !matches!(driver_seed, bm_replay::DriverSeed::None);
 
     let driver = bm_replay::ReplayDriver::new(
         overlay_store.clone(),
         clock.clone(),
         epoch_schedule.clone(),
         epoch_total_stake,
-        bankhash_seed,
+        driver_seed,
     );
     driver.refresh_sysvar_cache();
     tracing::info!(
@@ -534,6 +544,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         seed,
         tip_slot,
         exit.clone(),
+        replay_exec_threads,
     ));
     metrics::set_phase(metrics::Phase::Replay);
     if repair_enabled {
@@ -573,6 +584,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     exit.store(true, Ordering::Relaxed);
+    // Order matters for resume determinism. `stage.join()` joins the replay feed
+    // thread, which owns the driver and thus the last `Arc<OverlayStore>` (main
+    // dropped its clone above). The feed only ever exits on a fully-sealed slot
+    // boundary, so when it returns the driver drops, dropping the flush-channel
+    // sender; the flush worker then drains every queued (already-sealed) slot —
+    // including the latest — before its `recv` reports disconnect. Joining the
+    // flush worker AFTER the feed therefore guarantees the latest sealed slot is
+    // durable on a clean exit, so a restart resumes from it.
     stage.join();
     if let Err(e) = overlay_flush.join() {
         tracing::warn!(?e, "replay flush worker join failed");
@@ -712,6 +731,22 @@ fn start_spool(
         collector_stop,
         snapshot_slot,
     })
+}
+
+/// The frozen `(vote_pubkey → (delegated_stake, ()))` map for `epoch` from the
+/// manifest, shared by the pristine and resume driver seeds (stake-weighted
+/// timestamp + oracle weighting). Empty when the manifest lacks this epoch.
+fn manifest_epoch_stakes(manifest: &ManifestSeed, epoch: u64) -> HashMap<Pubkey, (u64, ())> {
+    manifest
+        .epoch_vote_stakes
+        .get(&epoch)
+        .map(|votes| {
+            votes
+                .iter()
+                .map(|(pk, stake, _)| (*pk, (*stake, ())))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Build the leader schedule for `clock.epoch`, preferring the cluster's frozen

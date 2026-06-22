@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use ::metrics::{counter, gauge};
 use bm_shred::{ShredFilterState, ShredWindow, SlotComplete};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
+use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_clock::Slot;
 use solana_entry::entry::{self, Entry, EntryType};
@@ -17,18 +18,19 @@ use solana_transaction::sanitized::{MessageHash, SanitizedTransaction};
 use thiserror::Error;
 
 use crate::alt::StoreAddressLoader;
-use crate::driver::{ReplayDriver, SanitizeParams};
+use crate::driver::{EntryExec, ReplayDriver, SanitizeParams};
+use crate::locks::{EntryLocks, GroupLocks, LockError};
 use crate::metrics::{
     BANKHASH_CLUSTER_ONLY, BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED,
     BANKHASH_PENDING, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO, CATCHUP_SECONDS,
     OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_ERROR, OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS,
     REPLAY_APPLY_WRITES_NS, REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS,
     REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN, REPLAY_CURRENT_SLOT, REPLAY_ENTRIES,
-    REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS, REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS,
-    REPLAY_EXECUTE_SVM_NS, REPLAY_FINALIZE_SLOT_NS, REPLAY_HEARTBEAT, REPLAY_LAG_SLOTS,
-    REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SLOTS,
-    REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_TAKE_SLOT_NS,
-    REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, TIP_SLOTS_PER_SEC,
+    REPLAY_EXEC_GROUPS, REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS, REPLAY_EXECUTE_COMMIT_NS,
+    REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS, REPLAY_FINALIZE_SLOT_NS, REPLAY_HEARTBEAT,
+    REPLAY_LAG_SLOTS, REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS,
+    REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS,
+    REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -44,6 +46,9 @@ const LOG_CADENCE: Duration = Duration::from_secs(10);
 /// separate go/no-go failure) would exceed it.
 const MAX_BUFFERED_SLOTS: usize = 8192;
 const REPLAY_VERIFY_THREADS: usize = 4;
+/// Cores held back from the auto-sized `bmReplayExec` pool for gossip / shred
+/// ingest / repair / the verify pool, so parallel execution doesn't starve them.
+const REPLAY_EXEC_RESERVE_THREADS: usize = 2;
 const RATE_EMA_ALPHA: f64 = 0.3;
 const CAUGHT_UP_LAG_SLOTS: Slot = 50;
 
@@ -70,6 +75,10 @@ enum ReplayFeedError {
     },
     #[error(transparent)]
     Transaction(#[from] solana_transaction_error::TransactionError),
+    /// An entry's transactions conflict among themselves (a dead block). Fatal,
+    /// matching the fidelity discipline: bm does not guess an execution order.
+    #[error(transparent)]
+    Locks(#[from] LockError),
     #[error(transparent)]
     Overlay(#[from] OverlayError),
     #[error(transparent)]
@@ -105,6 +114,7 @@ struct SlotProfile {
     apply_writes_ns: u64,
     finalize_slot_ns: u64,
     execute_batches: u64,
+    exec_groups: u64,
     apply_writes_calls: u64,
     staged_writes: u64,
 }
@@ -129,6 +139,7 @@ impl SlotProfile {
         self.apply_writes_ns = self.apply_writes_ns.saturating_add(other.apply_writes_ns);
         self.finalize_slot_ns = self.finalize_slot_ns.saturating_add(other.finalize_slot_ns);
         self.execute_batches = self.execute_batches.saturating_add(other.execute_batches);
+        self.exec_groups = self.exec_groups.saturating_add(other.exec_groups);
         self.apply_writes_calls = self
             .apply_writes_calls
             .saturating_add(other.apply_writes_calls);
@@ -221,6 +232,7 @@ pub fn spawn_spool_collector(
         .expect("spawn spool collector")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_feed(
     rx: Receiver<SlotComplete>,
     window: ShredWindow,
@@ -229,13 +241,15 @@ pub fn spawn_feed(
     initial: BTreeMap<Slot, Slot>,
     tip: Arc<AtomicU64>,
     exit: Arc<AtomicBool>,
+    exec_threads: usize,
 ) -> JoinHandle<()> {
     Builder::new()
         .name("bmReplayFeed".into())
-        .spawn(move || run(rx, window, driver, filter, initial, tip, exit))
+        .spawn(move || run(rx, window, driver, filter, initial, tip, exit, exec_threads))
         .expect("spawn replay feed")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     rx: Receiver<SlotComplete>,
     window: ShredWindow,
@@ -244,12 +258,34 @@ fn run(
     initial: BTreeMap<Slot, Slot>,
     tip: Arc<AtomicU64>,
     exit: Arc<AtomicBool>,
+    exec_threads: usize,
 ) {
     let pool = ThreadPoolBuilder::new()
         .num_threads(REPLAY_VERIFY_THREADS)
         .thread_name(|i| format!("bmReplayVerify{i:02}"))
         .build()
         .expect("build replay verification thread pool");
+    // Parallel SVM execution pool: a non-conflicting entry group is executed
+    // across these threads, then committed in entry order. Auto-size to the box
+    // minus a small reserve for gossip/ingest/repair when the operator doesn't
+    // pin it explicitly.
+    let exec_thread_count = if exec_threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(REPLAY_EXEC_RESERVE_THREADS))
+            .unwrap_or(1)
+            .max(1)
+    } else {
+        exec_threads
+    };
+    let exec_pool = ThreadPoolBuilder::new()
+        .num_threads(exec_thread_count)
+        .thread_name(|i| format!("bmReplayExec{i:02}"))
+        .build()
+        .expect("build replay execution thread pool");
+    tracing::info!(
+        exec_threads = exec_thread_count,
+        "replay execution pool ready"
+    );
     // Seeded from the spool collector at the parallel-bootstrap hand-off: every
     // slot the window completed while the snapshot downloaded. Empty on a plain
     // (serial) start.
@@ -264,7 +300,7 @@ fn run(
     // cluster votes (which lag, referencing recent slots) cross-check it too.
     let (stakes, total_stake) = driver.epoch_stake_weights().unwrap_or_default();
     let mut oracle = Oracle::new(driver.current_slot(), stakes, total_stake);
-    if let Some((slot, hash)) = driver.snapshot_bank_hash() {
+    if let Some((slot, hash)) = driver.chain_head() {
         oracle.observe_computed(slot, hash);
     }
 
@@ -280,6 +316,7 @@ fn run(
         &driver,
         &filter,
         &pool,
+        &exec_pool,
         &mut stats,
         &mut oracle,
     ) {
@@ -319,6 +356,7 @@ fn run(
                     &driver,
                     &filter,
                     &pool,
+                    &exec_pool,
                     &mut stats,
                     &mut oracle,
                 ) {
@@ -356,6 +394,7 @@ fn replay_ready_slots(
     driver: &ReplayDriver,
     filter: &ShredFilterState,
     pool: &ThreadPool,
+    exec_pool: &ThreadPool,
     stats: &mut FeedStats,
     oracle: &mut Oracle,
 ) -> Result<(), ReplayFeedError> {
@@ -389,7 +428,7 @@ fn replay_ready_slots(
         // bank-hash lock recovers from poison, and commit_results never runs on a
         // panicking tx, so the unwind leaves no half-applied slot.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            replay_slot(slot, parent, entries, driver, pool, take_slot_ns)
+            replay_slot(slot, parent, entries, driver, pool, exec_pool, take_slot_ns)
         }))
         .map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })??;
 
@@ -462,6 +501,7 @@ fn replay_slot(
     entries: Vec<Entry>,
     driver: &ReplayDriver,
     pool: &ThreadPool,
+    exec_pool: &ThreadPool,
     take_slot_ns: u64,
 ) -> Result<SlotOutcome, ReplayFeedError> {
     let mut profile = SlotProfile {
@@ -489,8 +529,20 @@ fn replay_slot(
     // activation/cooldown gating, shared cheaply (Arc) across every tx.
     let address_loader = driver.address_loader(slot);
     let sanitize = driver.sanitize_params();
+    // Per-slot execution constants (parent blockhash + validity window), snapshot
+    // once and shared by reference across the group's parallel executors.
+    let exec_env = driver.slot_exec_env();
 
+    // Mirror agave's `process_entries`: accumulate mutually non-conflicting
+    // entries into a group, execute the group in parallel on `exec_pool`, then
+    // commit it in entry order. A conflicting entry flushes the current group
+    // first. Every entry in a group reads the overlay's PRE-GROUP state — safe
+    // because a group's writable sets are disjoint, so no entry observes
+    // another's writes; the bank hash is unchanged because the lattice mix is
+    // commutative over disjoint accounts.
     let mut votes = Vec::new();
+    let mut group_txs: Vec<Vec<SanitizedTransaction>> = Vec::new();
+    let mut group_locks = GroupLocks::new();
     for entry in entries {
         if entry.transactions.is_empty() {
             continue;
@@ -507,23 +559,27 @@ fn replay_slot(
             }
         }
         profile.vote_scan_ns = profile.vote_scan_ns.saturating_add(elapsed_ns(vote_start));
-        let execute_start = Instant::now();
-        let execute = driver.execute(slot, &txs)?;
-        profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(execute_start));
-        profile.execute_check_ns = profile.execute_check_ns.saturating_add(execute.check_ns);
-        profile.execute_svm_ns = profile.execute_svm_ns.saturating_add(execute.svm_ns);
-        profile.execute_commit_ns = profile.execute_commit_ns.saturating_add(execute.commit_ns);
-        profile.commit_collect_ns = profile
-            .commit_collect_ns
-            .saturating_add(execute.commit_collect_ns);
-        profile.apply_writes_ns = profile
-            .apply_writes_ns
-            .saturating_add(execute.apply_writes_ns);
-        profile.apply_writes_calls = profile
-            .apply_writes_calls
-            .saturating_add(execute.apply_writes_calls);
-        profile.staged_writes = profile.staged_writes.saturating_add(execute.staged_writes);
-        profile.execute_batches = profile.execute_batches.saturating_add(1);
+
+        // Derive this entry's lock set (hard-errors on an intra-entry conflict);
+        // flush the accumulated group if this entry can't join it.
+        let entry_locks = EntryLocks::from_entry(&txs)?;
+        if !group_txs.is_empty() && group_locks.conflicts(&entry_locks) {
+            execute_and_commit_group(
+                slot,
+                driver,
+                &exec_env,
+                exec_pool,
+                std::mem::take(&mut group_txs),
+                &mut profile,
+            )?;
+            group_locks.clear();
+        }
+        group_txs.push(txs);
+        group_locks.merge(entry_locks);
+    }
+    // Flush the final group.
+    if !group_txs.is_empty() {
+        execute_and_commit_group(slot, driver, &exec_env, exec_pool, group_txs, &mut profile)?;
     }
 
     // Freeze the slot: distribute fees, run incinerator, mark SlotHistory, then
@@ -543,6 +599,54 @@ fn replay_slot(
         computed_hash,
         votes,
     })
+}
+
+/// Execute one accumulated group's entries in parallel on `exec_pool`, then
+/// commit them in entry order. The group's entries touch disjoint writable sets
+/// (enforced by [`GroupLocks`]), so concurrent execution against the shared
+/// pre-group overlay state yields byte-identical results to sequential
+/// execution. The first error in entry order propagates (hard-halt parity with
+/// agave's `first_err`).
+fn execute_and_commit_group(
+    slot: Slot,
+    driver: &ReplayDriver,
+    exec_env: &crate::driver::SlotExecEnv,
+    exec_pool: &ThreadPool,
+    group_txs: Vec<Vec<SanitizedTransaction>>,
+    profile: &mut SlotProfile,
+) -> Result<(), ReplayFeedError> {
+    let entry_count = group_txs.len() as u64;
+    let execute_start = Instant::now();
+    // par_iter preserves input order, so collecting keeps entry order for both
+    // the first-error scan and the ordered commit.
+    let results: Vec<Result<EntryExec, OverlayError>> = exec_pool.install(|| {
+        group_txs
+            .par_iter()
+            .map(|txs| driver.execute_entry(exec_env, slot, txs))
+            .collect()
+    });
+    let mut group = Vec::with_capacity(results.len());
+    for result in results {
+        group.push(result?);
+    }
+    profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(execute_start));
+    for entry in &group {
+        profile.execute_check_ns = profile.execute_check_ns.saturating_add(entry.check_ns);
+        profile.execute_svm_ns = profile.execute_svm_ns.saturating_add(entry.svm_ns);
+        profile.commit_collect_ns = profile.commit_collect_ns.saturating_add(entry.collect_ns);
+    }
+    profile.execute_batches = profile.execute_batches.saturating_add(entry_count);
+
+    let commit_start = Instant::now();
+    let applied = driver.commit_group(slot, group)?;
+    profile.execute_commit_ns = profile
+        .execute_commit_ns
+        .saturating_add(elapsed_ns(commit_start));
+    profile.apply_writes_ns = profile.apply_writes_ns.saturating_add(applied.ns);
+    profile.apply_writes_calls = profile.apply_writes_calls.saturating_add(applied.calls);
+    profile.staged_writes = profile.staged_writes.saturating_add(applied.staged_writes);
+    profile.exec_groups = profile.exec_groups.saturating_add(1);
+    Ok(())
 }
 
 fn sanitize_and_verify_entry(
@@ -696,6 +800,7 @@ fn maybe_log(
     counter!(REPLAY_APPLY_WRITES_NS).increment(stats.profile.apply_writes_ns);
     counter!(REPLAY_FINALIZE_SLOT_NS).increment(stats.profile.finalize_slot_ns);
     counter!(REPLAY_EXECUTE_BATCHES).increment(stats.profile.execute_batches);
+    counter!(REPLAY_EXEC_GROUPS).increment(stats.profile.exec_groups);
     counter!(REPLAY_APPLY_WRITES_CALLS).increment(stats.profile.apply_writes_calls);
     counter!(REPLAY_STAGED_WRITES).increment(stats.profile.staged_writes);
     gauge!(REPLAY_CURRENT_SLOT).set(current_slot as f64);
@@ -732,6 +837,7 @@ fn maybe_log(
         entries_replayed = stats.entries_replayed,
         transactions_replayed = stats.transactions_replayed,
         execute_batches = stats.profile.execute_batches,
+        exec_groups = stats.profile.exec_groups,
         staged_writes = stats.profile.staged_writes,
         take_slot_ms = ns_to_ms(stats.profile.take_slot_ns),
         prepare_slot_ms = ns_to_ms(stats.profile.prepare_slot_ns),

@@ -38,6 +38,7 @@ pub const REPLAY_COMMIT_COLLECT_NS: &str = "bm_replay_commit_collect_ns_total";
 pub const REPLAY_APPLY_WRITES_NS: &str = "bm_replay_apply_writes_ns_total";
 pub const REPLAY_FINALIZE_SLOT_NS: &str = "bm_replay_finalize_slot_ns_total";
 pub const REPLAY_EXECUTE_BATCHES: &str = "bm_replay_execute_batches_total";
+pub const REPLAY_EXEC_GROUPS: &str = "bm_replay_exec_groups_total";
 pub const REPLAY_APPLY_WRITES_CALLS: &str = "bm_replay_apply_writes_calls_total";
 pub const REPLAY_STAGED_WRITES: &str = "bm_replay_staged_writes_total";
 
@@ -152,6 +153,10 @@ pub fn describe() {
         "Nanoseconds spent finalizing slot fees/sysvars and computing bank hash"
     );
     describe_counter!(REPLAY_EXECUTE_BATCHES, "Entry batches executed by SVM");
+    describe_counter!(
+        REPLAY_EXEC_GROUPS,
+        "Non-conflicting entry groups committed (PromQL: batches/groups = avg group size)"
+    );
     describe_counter!(
         REPLAY_APPLY_WRITES_CALLS,
         "ReplayDriver apply_writes calls that staged at least one account"

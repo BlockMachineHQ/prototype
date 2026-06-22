@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{Builder, JoinHandle};
 
 use ::metrics::counter;
-use bm_store::{AccountView, AccountWrite, AccountsStore, Result as StoreResult};
+use bm_store::{AccountView, AccountWrite, AccountsStore, Checkpoint, Result as StoreResult};
 use crossbeam_channel::{Receiver, Sender};
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount};
 use solana_clock::Slot;
@@ -45,13 +45,39 @@ struct OverlayInner {
     indexed_owners: Vec<Pubkey>,
     max_hot_accounts: usize,
     writes: RwLock<HashMap<Pubkey, HotEntry>>,
+    /// The current (un-sealed) slot's net write-set, accumulated across every
+    /// `stage_commit` (prepare-sysvars + per-entry commits + finalize fees) and
+    /// drained into a single `FlushRequest` by `seal_slot`. Slot-granular
+    /// durability is what keeps the durable `bank_slot` on a full-slot boundary
+    /// (a resume-safety invariant) and collapses the ~hundreds of per-entry
+    /// commits to one `commit_slot` per slot. Only the single feed thread
+    /// touches it.
+    pending: Mutex<PendingSlot>,
     flush_error: Mutex<Option<String>>,
+}
+
+/// Net write-set buffered for the current slot until `seal_slot`. Keyed by
+/// pubkey so repeated writes to the same account within a slot telescope to the
+/// final value (last-write-wins), matching the single per-slot `commit_slot`.
+#[derive(Default)]
+struct PendingSlot {
+    slot: Option<Slot>,
+    actions: HashMap<Pubkey, PendingAction>,
+}
+
+enum PendingAction {
+    Write(AccountSharedData),
+    Delete,
 }
 
 struct FlushRequest {
     slot: Slot,
     writes: Vec<(Pubkey, AccountSharedData)>,
     deletes: Vec<Pubkey>,
+    /// Resume checkpoint committed in the same `commit_slot` `WriteBatch` as the
+    /// slot's accounts. `None` only when bank-hash tracking is off (no manifest
+    /// seed) — such a store is not resumable, by design.
+    checkpoint: Option<Checkpoint>,
 }
 
 #[derive(Clone)]
@@ -72,6 +98,7 @@ impl OverlayStore {
             indexed_owners,
             max_hot_accounts,
             writes: RwLock::new(HashMap::new()),
+            pending: Mutex::new(PendingSlot::default()),
             flush_error: Mutex::new(None),
         });
         let worker_inner = inner.clone();
@@ -100,6 +127,11 @@ impl OverlayStore {
             .map(|view| view.map(|view| account_from_view(view, self.inner.base.bank_slot())))
     }
 
+    /// Stage a batch of account changes for `slot` into the hot map
+    /// **synchronously** (so intra-slot read-after-write across entries is
+    /// immediate) and record them in the per-slot pending buffer. Durability is
+    /// deferred to `seal_slot`: nothing is sent to the flush worker here, so a
+    /// slot lands as exactly one atomic `commit_slot`.
     pub fn stage_commit(
         &self,
         slot: Slot,
@@ -108,48 +140,87 @@ impl OverlayStore {
     ) -> Result<()> {
         self.check_flush_error()?;
 
-        let mut flush_writes = Vec::with_capacity(writes.len());
-        let mut flush_deletes = deletes;
-        {
-            let mut hot = self.inner.writes.write().unwrap();
-            for pubkey in &flush_deletes {
+        let mut pending = self.inner.pending.lock().unwrap();
+        match pending.slot {
+            None => pending.slot = Some(slot),
+            // The feed replays one slot at a time and seals it before preparing
+            // the next, so every stage between two seals is for the same slot.
+            Some(current) => debug_assert_eq!(
+                current, slot,
+                "stage_commit for slot {slot} while slot {current} is unsealed"
+            ),
+        }
+
+        let mut hot = self.inner.writes.write().unwrap();
+        for pubkey in deletes {
+            hot.insert(
+                pubkey,
+                HotEntry::Deleted {
+                    slot,
+                    durable: false,
+                },
+            );
+            pending.actions.insert(pubkey, PendingAction::Delete);
+        }
+        for (pubkey, account) in writes {
+            if account.lamports() == 0 {
                 hot.insert(
-                    *pubkey,
+                    pubkey,
                     HotEntry::Deleted {
                         slot,
                         durable: false,
                     },
                 );
+                pending.actions.insert(pubkey, PendingAction::Delete);
+                continue;
             }
-            for (pubkey, account) in writes {
-                if account.lamports() == 0 {
-                    hot.insert(
-                        pubkey,
-                        HotEntry::Deleted {
-                            slot,
-                            durable: false,
-                        },
-                    );
-                    flush_deletes.push(pubkey);
-                    continue;
-                }
-                hot.insert(
-                    pubkey,
-                    HotEntry::Account(OverlayAccount {
-                        account: account.clone(),
-                        slot,
-                        durable: false,
-                    }),
-                );
-                flush_writes.push((pubkey, account));
+            hot.insert(
+                pubkey,
+                HotEntry::Account(OverlayAccount {
+                    account: account.clone(),
+                    slot,
+                    durable: false,
+                }),
+            );
+            pending
+                .actions
+                .insert(pubkey, PendingAction::Write(account));
+        }
+        Ok(())
+    }
+
+    /// Drain the slot's accumulated writes into a single `FlushRequest` —
+    /// carrying the resume `checkpoint` in the same atomic `commit_slot` — and
+    /// hand it to the flush worker. Always sends (even with no account changes)
+    /// so the durable `bank_slot`/`checkpoint_slot` advance to a full-slot
+    /// boundary. The flush is fire-and-forget; the worker marks the slot's hot
+    /// entries durable + evicts once the batch is committed.
+    pub fn seal_slot(&self, slot: Slot, checkpoint: Option<Checkpoint>) -> Result<()> {
+        self.check_flush_error()?;
+
+        let mut pending = self.inner.pending.lock().unwrap();
+        debug_assert!(
+            pending.slot.is_none() || pending.slot == Some(slot),
+            "seal_slot({slot}) but pending slot is {:?}",
+            pending.slot
+        );
+        let mut writes = Vec::with_capacity(pending.actions.len());
+        let mut deletes = Vec::new();
+        for (pubkey, action) in pending.actions.drain() {
+            match action {
+                PendingAction::Write(account) => writes.push((pubkey, account)),
+                PendingAction::Delete => deletes.push(pubkey),
             }
         }
+        pending.slot = None;
+        drop(pending);
 
         self.flush_tx
             .send(FlushRequest {
                 slot,
-                writes: flush_writes,
-                deletes: flush_deletes,
+                writes,
+                deletes,
+                checkpoint,
             })
             .map_err(|_| OverlayError::FlushStopped)
     }
@@ -209,6 +280,7 @@ fn flush_request(inner: &OverlayInner, request: FlushRequest) -> Result<()> {
         &inner.indexed_owners,
         &writes,
         &request.deletes,
+        request.checkpoint.as_ref(),
     )?;
     counter!(OVERLAY_SLOTS_COMMITTED).increment(1);
     counter!(OVERLAY_ACCOUNTS_WRITTEN).increment(request.writes.len() as u64);
@@ -295,20 +367,64 @@ mod tests {
                 data: b"old",
             }],
             &[],
+            None,
         )
         .unwrap();
 
         let (overlay, rx) = overlay_without_worker(base.clone());
         overlay.stage_commit(2, Vec::new(), vec![pubkey]).unwrap();
 
+        // Staged synchronously into the hot map: the base is hidden immediately,
+        // but nothing is flushed until the slot is sealed.
         assert!(overlay.get(&pubkey).unwrap().is_none());
         assert!(base.get(&pubkey).unwrap().is_some());
+        assert!(rx.try_recv().is_err(), "no flush before seal");
 
+        overlay.seal_slot(2, None).unwrap();
         let request = rx.try_recv().unwrap();
         flush_request(overlay.inner.as_ref(), request).unwrap();
 
         assert!(overlay.is_empty());
         assert!(base.get(&pubkey).unwrap().is_none());
+
+        drop(overlay);
+        drop(rx);
+        drop(base);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn seal_emits_one_flush_per_slot_with_telescoped_writes() {
+        let dir = temp_store_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let owner = Pubkey::new_unique();
+        let pk = Pubkey::new_unique();
+
+        let (overlay, rx) = overlay_without_worker(base.clone());
+        // Several stage_commits within one slot (mirroring prepare + per-entry
+        // + finalize). The same account is written twice — only the final value
+        // should reach the single flush.
+        let mut early = AccountSharedData::new(10, 0, &owner);
+        early.set_data_from_slice(b"early");
+        let mut late = AccountSharedData::new(20, 0, &owner);
+        late.set_data_from_slice(b"late");
+        overlay
+            .stage_commit(5, vec![(pk, early)], Vec::new())
+            .unwrap();
+        overlay
+            .stage_commit(5, vec![(pk, late.clone())], Vec::new())
+            .unwrap();
+
+        assert!(rx.try_recv().is_err(), "no flush before seal");
+        overlay.seal_slot(5, None).unwrap();
+
+        let request = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err(), "exactly one flush per slot");
+        assert_eq!(request.slot, 5);
+        assert_eq!(request.writes.len(), 1, "telescoped to one net write");
+        assert_eq!(request.writes[0].0, pk);
+        assert_eq!(request.writes[0].1.lamports(), 20);
+        assert!(request.deletes.is_empty());
 
         drop(overlay);
         drop(rx);
@@ -323,6 +439,7 @@ mod tests {
             indexed_owners: Vec::new(),
             max_hot_accounts: 1024,
             writes: RwLock::new(HashMap::new()),
+            pending: Mutex::new(PendingSlot::default()),
             flush_error: Mutex::new(None),
         });
         (OverlayStore { inner, flush_tx }, flush_rx)

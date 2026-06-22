@@ -170,6 +170,7 @@ mod tests {
                 data: &data,
             }],
             &[],
+            None,
         )
         .unwrap();
         let (overlay, _worker) = OverlayStore::spawn(base, Vec::new(), 1024);

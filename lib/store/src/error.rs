@@ -12,6 +12,14 @@ pub enum StoreError {
     Malformed { cf: &'static str, reason: String },
     #[error("schema version mismatch: on-disk {found}, expected {expected}")]
     SchemaMismatch { found: u32, expected: u32 },
+    #[error(
+        "torn checkpoint: durable bank_slot {bank_slot} != checkpoint_slot {checkpoint_slot} \
+         (the accounts + checkpoint must commit in one batch)"
+    )]
+    TornCheckpoint {
+        bank_slot: u64,
+        checkpoint_slot: u64,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;

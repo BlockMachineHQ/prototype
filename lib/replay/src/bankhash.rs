@@ -72,6 +72,29 @@ impl AccountsLtHash {
         bytes
     }
 
+    /// Serialize the accumulator for the resume checkpoint — the same 2048-byte
+    /// little-endian form `lt_bytes` produces. Round-trips with `from_bytes`.
+    pub fn to_bytes(&self) -> [u8; LtHash::NUM_ELEMENTS * 2] {
+        self.lt_bytes()
+    }
+
+    /// Reconstruct the accumulator from a persisted checkpoint blob (the inverse
+    /// of `to_bytes`). Panics on a wrong-length blob — a corrupt checkpoint is a
+    /// hard error, not something to silently default past (fidelity discipline).
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        assert_eq!(
+            bytes.len(),
+            LtHash::NUM_ELEMENTS * 2,
+            "lt_hash checkpoint blob must be {} bytes",
+            LtHash::NUM_ELEMENTS * 2
+        );
+        let mut seed = [0u16; LtHash::NUM_ELEMENTS];
+        for (i, v) in seed.iter_mut().enumerate() {
+            *v = u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
+        }
+        Self(LtHash(seed))
+    }
+
     /// blake3 checksum of the lattice hash (mainly for logging / parity with
     /// agave's `accounts_lt_hash checksum` line).
     pub fn checksum(&self) -> [u8; 32] {
@@ -161,6 +184,24 @@ mod tests {
         two_step.apply(&pk, Some(&a), None);
         two_step.apply(&pk, None, Some(&b));
         assert_eq!(one_step.checksum(), two_step.checksum());
+    }
+
+    #[test]
+    fn lt_hash_bytes_round_trip() {
+        // A non-trivial accumulator (seed + an account mix) must survive
+        // to_bytes → from_bytes byte-identically, so a resumed driver reproduces
+        // the same bank hashes as an uninterrupted run.
+        let mut acc = AccountsLtHash::from_seed([0xABCDu16; LtHash::NUM_ELEMENTS]);
+        let pk = Pubkey::new_unique();
+        let mut a = AccountSharedData::default();
+        a.set_lamports(123);
+        a.set_data_from_slice(&[9, 8, 7, 6]);
+        acc.apply(&pk, None, Some(&a));
+
+        let bytes = acc.to_bytes();
+        let restored = AccountsLtHash::from_bytes(&bytes);
+        assert_eq!(acc.checksum(), restored.checksum());
+        assert_eq!(bytes, restored.to_bytes());
     }
 
     #[test]

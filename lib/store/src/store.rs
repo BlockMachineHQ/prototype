@@ -25,11 +25,23 @@ pub(crate) const CF_META: &str = "meta";
 pub(crate) const META_BANK_SLOT: &[u8] = b"bank_slot";
 pub(crate) const META_LEN: &[u8] = b"len";
 pub(crate) const META_VERSION: &[u8] = b"version";
+/// Resume-checkpoint meta keys (schema v3). `checkpoint_slot` mirrors
+/// `bank_slot` whenever a checkpoint is written, so a torn write is detectable
+/// at open. The three blobs are opaque to the store; `bm_replay` owns their
+/// encoding (lattice accumulator, parent-hash chain, blockhash-validity window).
+pub(crate) const META_CHECKPOINT_SLOT: &[u8] = b"checkpoint_slot";
+pub(crate) const META_LT_HASH: &[u8] = b"lt_hash";
+pub(crate) const META_BANK_HASHES: &[u8] = b"bank_hashes";
+pub(crate) const META_RECENT_BLOCKHASHES: &[u8] = b"recent_blockhashes";
 
 /// Bumped on any incompatible change to the on-disk layout (CF set, key
 /// encoding, record format). Open() errors out on mismatch — bm-store is
 /// a derived artifact; rebuild rather than migrate.
-pub(crate) const SCHEMA_VERSION: u32 = 2;
+///
+/// v2 → v3: added the resume-checkpoint meta keys (`checkpoint_slot`, `lt_hash`,
+/// `bank_hashes`, `recent_blockhashes`). Forces one re-extract from the local
+/// archive; after that, restarts resume from the persisted checkpoint.
+pub(crate) const SCHEMA_VERSION: u32 = 3;
 
 /// Owner-index keys are owner[32] ‖ pubkey[32]; the owner prefix is what
 /// `scan_by_owner` iterates over.
@@ -54,6 +66,17 @@ pub struct AccountWrite<'a> {
     pub owner: Pubkey,
     pub executable: bool,
     pub data: &'a [u8],
+}
+
+/// Bank-hash resume checkpoint, persisted atomically with a slot's accounts in
+/// the same `commit_slot` `WriteBatch`. The blobs are opaque to the store —
+/// `bm_replay` encodes the lattice accumulator (`lt_hash`), the serialized
+/// parent-hash chain (`bank_hashes`), and the serialized blockhash-validity
+/// window (`recent_blockhashes`).
+pub struct Checkpoint {
+    pub lt_hash: Vec<u8>,
+    pub bank_hashes: Vec<u8>,
+    pub recent_blockhashes: Vec<u8>,
 }
 
 pub struct AccountsStore {
@@ -109,7 +132,23 @@ impl AccountsStore {
             }
         }
 
-        Ok(Self { db })
+        let store = Self { db };
+
+        // Torn-store guard: a persisted checkpoint must sit exactly at the
+        // durable bank_slot, since `commit_slot` writes both in the same atomic
+        // WriteBatch. A mismatch means a checkpoint landed without (or ahead of)
+        // its accounts — refuse rather than resume onto inconsistent state.
+        if let Some(checkpoint_slot) = store.checkpoint_slot() {
+            let bank_slot = store.bank_slot();
+            if checkpoint_slot != bank_slot {
+                return Err(StoreError::TornCheckpoint {
+                    bank_slot,
+                    checkpoint_slot,
+                });
+            }
+        }
+
+        Ok(store)
     }
 
     pub fn bank_slot(&self) -> Slot {
@@ -266,12 +305,19 @@ impl AccountsStore {
     /// `indexed_owners` scopes the secondary index maintenance. Empty means
     /// index every owner; bin/bm will pass `[stake, vote]` to keep the index
     /// skinny while still supporting rewards and leader-schedule scans.
+    ///
+    /// `checkpoint`, when present, is written into the **same** `WriteBatch` as
+    /// the accounts + `bank_slot`, so the resume checkpoint and the account
+    /// state it describes are always durable together (all-or-nothing). The
+    /// `checkpoint_slot` meta key is set to `bank_slot` so a torn write is
+    /// detectable at open.
     pub fn commit_slot(
         &self,
         bank_slot: Slot,
         indexed_owners: &[Pubkey],
         writes: &[AccountWrite<'_>],
         deletes: &[Pubkey],
+        checkpoint: Option<&Checkpoint>,
     ) -> Result<()> {
         let accounts_cf = self
             .db
@@ -356,8 +402,53 @@ impl AccountsStore {
 
         batch.put_cf(&meta_cf, META_BANK_SLOT, bank_slot.to_le_bytes());
         batch.put_cf(&meta_cf, META_LEN, len.to_le_bytes());
+        if let Some(checkpoint) = checkpoint {
+            batch.put_cf(&meta_cf, META_CHECKPOINT_SLOT, bank_slot.to_le_bytes());
+            batch.put_cf(&meta_cf, META_LT_HASH, &checkpoint.lt_hash);
+            batch.put_cf(&meta_cf, META_BANK_HASHES, &checkpoint.bank_hashes);
+            batch.put_cf(
+                &meta_cf,
+                META_RECENT_BLOCKHASHES,
+                &checkpoint.recent_blockhashes,
+            );
+        }
         self.db.write(batch)?;
         Ok(())
+    }
+
+    /// The durable resume checkpoint's slot, or `None` if no checkpoint was ever
+    /// written. Equals `bank_slot` for any store written by a checkpointing
+    /// replay (asserted at open).
+    pub fn checkpoint_slot(&self) -> Option<Slot> {
+        self.read_meta_u64(META_CHECKPOINT_SLOT)
+    }
+
+    /// Persisted lattice-accumulator bytes from the last checkpoint.
+    pub fn lt_hash_blob(&self) -> Option<Vec<u8>> {
+        self.read_meta_blob(META_LT_HASH)
+    }
+
+    /// Persisted serialized parent-hash chain from the last checkpoint.
+    pub fn bank_hashes_blob(&self) -> Option<Vec<u8>> {
+        self.read_meta_blob(META_BANK_HASHES)
+    }
+
+    /// Persisted serialized blockhash-validity window from the last checkpoint.
+    pub fn recent_blockhashes_blob(&self) -> Option<Vec<u8>> {
+        self.read_meta_blob(META_RECENT_BLOCKHASHES)
+    }
+
+    /// Read an opaque meta blob. `None` when absent; a rocksdb read error is
+    /// logged and swallowed to `None` (open() already validated the schema).
+    fn read_meta_blob(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let meta_cf = self.db.cf_handle(CF_META)?;
+        match self.db.get_cf(&meta_cf, key) {
+            Ok(blob) => blob,
+            Err(e) => {
+                tracing::warn!(?e, key = %String::from_utf8_lossy(key), "meta blob read failed");
+                None
+            }
+        }
     }
 
     /// Internal helper. None for "not present"; missing CF / malformed
@@ -652,6 +743,7 @@ mod tests {
                     },
                 ],
                 &[],
+                None,
             )
             .unwrap();
 
@@ -677,6 +769,7 @@ mod tests {
                     data: b"gamma",
                 }],
                 &[pk_b],
+                None,
             )
             .unwrap();
 
@@ -690,5 +783,50 @@ mod tests {
         assert_eq!(view.data, b"gamma");
         assert_eq!(store.scan_by_owner(&owner_a, |_| true).unwrap(), 0);
         assert_eq!(store.scan_by_owner(&owner_b, |_| true).unwrap(), 1);
+    }
+
+    #[test]
+    fn checkpoint_commits_atomically_and_survives_reopen() {
+        let dir = tempdir().unwrap();
+        let owner = Pubkey::new_unique();
+        let pk = Pubkey::new_unique();
+        let checkpoint = Checkpoint {
+            lt_hash: vec![7u8; 2048],
+            bank_hashes: b"chain-blob".to_vec(),
+            recent_blockhashes: b"window-blob".to_vec(),
+        };
+        {
+            let store = AccountsStore::open(dir.path()).unwrap();
+            assert_eq!(store.checkpoint_slot(), None);
+            store
+                .commit_slot(
+                    42,
+                    &[owner],
+                    &[AccountWrite {
+                        pubkey: pk,
+                        lamports: 100,
+                        rent_epoch: 1,
+                        owner,
+                        executable: false,
+                        data: b"data",
+                    }],
+                    &[],
+                    Some(&checkpoint),
+                )
+                .unwrap();
+            assert_eq!(store.checkpoint_slot(), Some(42));
+        }
+
+        // Reopen: checkpoint_slot == bank_slot (no torn-store error) and the
+        // blobs round-trip byte-identically.
+        let store = AccountsStore::open(dir.path()).unwrap();
+        assert_eq!(store.bank_slot(), 42);
+        assert_eq!(store.checkpoint_slot(), Some(42));
+        assert_eq!(store.lt_hash_blob().unwrap(), checkpoint.lt_hash);
+        assert_eq!(store.bank_hashes_blob().unwrap(), checkpoint.bank_hashes);
+        assert_eq!(
+            store.recent_blockhashes_blob().unwrap(),
+            checkpoint.recent_blockhashes
+        );
     }
 }

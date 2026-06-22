@@ -198,6 +198,18 @@ pub struct CliArgs {
     )]
     pub repair_validators: Vec<Pubkey>,
 
+    /// Worker threads for the parallel SVM replay-execution pool (`bmReplayExec`).
+    /// 0 = auto (available parallelism minus a small reserve for gossip/ingest).
+    /// Each non-conflicting entry group is executed across this pool, then
+    /// committed in entry order.
+    #[arg(
+        long,
+        env = "REPLAY_EXEC_THREADS",
+        help_heading = "TVU",
+        default_value_t = 0
+    )]
+    pub replay_exec_threads: usize,
+
     // ---- Spool bootstrap (parallel snapshot+TVU). On the network-fetch path,
     //      TVU spools live turbine to disk while the snapshot downloads; the
     //      leader schedule for that phase comes from RPC `getSlotLeaders`

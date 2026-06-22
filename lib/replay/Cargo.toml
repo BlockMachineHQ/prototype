@@ -69,3 +69,7 @@ metrics = { workspace = true }
 rayon = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+solana-keypair = { workspace = true }
+solana-signer = { workspace = true }
