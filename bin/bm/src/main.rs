@@ -263,6 +263,36 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         });
 
+    // Fidelity guard (CLAUDE.md "fail loud"): the bank-hash seed below (lattice
+    // accumulator + parent-hash chain) is only valid at the snapshot's frozen
+    // `bank_slot`. Replay mutates the rocksdb store IN PLACE and advances its
+    // `bank_slot` meta per committed slot, but the lattice/chain are in-memory
+    // only and are NOT persisted. So a store that a previous run already replayed
+    // forward (reuse gate fires on any `bank_slot != 0`) would be paired with a
+    // stale snapshot-slot seed — the accumulator base no longer matches the
+    // store's account state, and the manifest hash gets misfiled under the
+    // advanced slot, poisoning the vote oracle into a fatal mismatch on the very
+    // first slot. Refuse rather than silently diverge: a forward store is not a
+    // resumable checkpoint. Clear `<extract_dir>/db` to re-extract a pristine
+    // store from the local archive (no re-download). Only reuse-with-archive is
+    // affected; reuse-without-archive leaves `bankhash_seed = None` and degrades
+    // safely (no computed hashes to reconcile).
+    if let Some(manifest) = manifest_seed.as_ref() {
+        if manifest.bank_slot != bank_slot {
+            return Err(format!(
+                "extracted store is at slot {bank_slot} but the snapshot manifest froze at slot {} \
+                 — this store was already replayed forward by a previous run and cannot be reused \
+                 with the manifest bank-hash seed (replay would diverge on the first slot). The \
+                 bank-hash lattice + parent-hash chain are not persisted, so a forward store is not \
+                 a resumable checkpoint. Clear {}/db to re-extract a pristine store from the local \
+                 snapshot archive (no re-download).",
+                manifest.bank_slot,
+                extract_dir.display(),
+            )
+            .into());
+        }
+    }
+
     let (schedule, stats) = build_leader_schedule(
         store.as_ref(),
         manifest_seed.as_ref(),

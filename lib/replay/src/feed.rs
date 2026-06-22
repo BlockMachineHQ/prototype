@@ -21,10 +21,14 @@ use crate::driver::{ReplayDriver, SanitizeParams};
 use crate::metrics::{
     BANKHASH_CLUSTER_ONLY, BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED,
     BANKHASH_PENDING, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO, CATCHUP_SECONDS,
-    OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_ERROR, OVERLAY_HOT_ACCOUNTS, REPLAY_BUFFERED_DROPPED,
-    REPLAY_BUFFERED_SLOTS, REPLAY_COMPLETED_SEEN, REPLAY_CURRENT_SLOT, REPLAY_ENTRIES,
-    REPLAY_HEARTBEAT, REPLAY_LAG_SLOTS, REPLAY_PARENT_STALL, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC,
-    REPLAY_STALE_SETS, REPLAY_TRANSACTIONS, TIP_SLOTS_PER_SEC,
+    OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_ERROR, OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS,
+    REPLAY_APPLY_WRITES_NS, REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS,
+    REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN, REPLAY_CURRENT_SLOT, REPLAY_ENTRIES,
+    REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS, REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS,
+    REPLAY_EXECUTE_SVM_NS, REPLAY_FINALIZE_SLOT_NS, REPLAY_HEARTBEAT, REPLAY_LAG_SLOTS,
+    REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SLOTS,
+    REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_TAKE_SLOT_NS,
+    REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -78,12 +82,58 @@ enum ReplayFeedError {
 struct SlotOutcome {
     entry_count: u64,
     tx_count: u64,
+    profile: SlotProfile,
     /// bm's computed bank hash for this slot (None if bank-hash tracking is off
     /// or the slot had no blockhash to finalize against).
     computed_hash: Option<Hash>,
     /// `(vote_account, voted_slot, attested_bank_hash)` harvested from this
     /// slot's vote txs. The vote account is the oracle's stake-weight key.
     votes: Vec<(Pubkey, Slot, Hash)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SlotProfile {
+    take_slot_ns: u64,
+    prepare_slot_ns: u64,
+    sanitize_verify_ns: u64,
+    vote_scan_ns: u64,
+    execute_ns: u64,
+    execute_check_ns: u64,
+    execute_svm_ns: u64,
+    execute_commit_ns: u64,
+    commit_collect_ns: u64,
+    apply_writes_ns: u64,
+    finalize_slot_ns: u64,
+    execute_batches: u64,
+    apply_writes_calls: u64,
+    staged_writes: u64,
+}
+
+impl SlotProfile {
+    fn add(&mut self, other: SlotProfile) {
+        self.take_slot_ns = self.take_slot_ns.saturating_add(other.take_slot_ns);
+        self.prepare_slot_ns = self.prepare_slot_ns.saturating_add(other.prepare_slot_ns);
+        self.sanitize_verify_ns = self
+            .sanitize_verify_ns
+            .saturating_add(other.sanitize_verify_ns);
+        self.vote_scan_ns = self.vote_scan_ns.saturating_add(other.vote_scan_ns);
+        self.execute_ns = self.execute_ns.saturating_add(other.execute_ns);
+        self.execute_check_ns = self.execute_check_ns.saturating_add(other.execute_check_ns);
+        self.execute_svm_ns = self.execute_svm_ns.saturating_add(other.execute_svm_ns);
+        self.execute_commit_ns = self
+            .execute_commit_ns
+            .saturating_add(other.execute_commit_ns);
+        self.commit_collect_ns = self
+            .commit_collect_ns
+            .saturating_add(other.commit_collect_ns);
+        self.apply_writes_ns = self.apply_writes_ns.saturating_add(other.apply_writes_ns);
+        self.finalize_slot_ns = self.finalize_slot_ns.saturating_add(other.finalize_slot_ns);
+        self.execute_batches = self.execute_batches.saturating_add(other.execute_batches);
+        self.apply_writes_calls = self
+            .apply_writes_calls
+            .saturating_add(other.apply_writes_calls);
+        self.staged_writes = self.staged_writes.saturating_add(other.staged_writes);
+    }
 }
 
 struct FeedStats {
@@ -93,6 +143,7 @@ struct FeedStats {
     entries_replayed: u64,
     transactions_replayed: u64,
     buffered_slots_dropped: u64,
+    profile: SlotProfile,
     last_log: Instant,
     catchup: CatchupStats,
 }
@@ -106,6 +157,7 @@ impl FeedStats {
             entries_replayed: 0,
             transactions_replayed: 0,
             buffered_slots_dropped: 0,
+            profile: SlotProfile::default(),
             last_log: Instant::now(),
             catchup: CatchupStats::new(initial_slot),
         }
@@ -321,9 +373,11 @@ fn replay_ready_slots(
         };
 
         slots.remove(&slot).expect("ready slot exists");
+        let take_slot_start = Instant::now();
         let (_, entries) = window
             .take_slot(slot)?
             .ok_or(ReplayFeedError::MissingCompletedSlot { slot })?;
+        let take_slot_ns = elapsed_ns(take_slot_start);
         // Fidelity discipline (CLAUDE.md): a slot that does not replay to the
         // protocol-correct result is a HARD HALT, not a skip — pressing past it
         // (an unresolvable ALT, an execution divergence) builds every later slot
@@ -335,13 +389,14 @@ fn replay_ready_slots(
         // bank-hash lock recovers from poison, and commit_results never runs on a
         // panicking tx, so the unwind leaves no half-applied slot.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            replay_slot(slot, parent, entries, driver, pool)
+            replay_slot(slot, parent, entries, driver, pool, take_slot_ns)
         }))
         .map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })??;
 
         stats.slots_replayed += 1;
         stats.entries_replayed += outcome.entry_count;
         stats.transactions_replayed += outcome.tx_count;
+        stats.profile.add(outcome.profile);
         tracing::info!(
             slot,
             entries = outcome.entry_count,
@@ -407,7 +462,12 @@ fn replay_slot(
     entries: Vec<Entry>,
     driver: &ReplayDriver,
     pool: &ThreadPool,
+    take_slot_ns: u64,
 ) -> Result<SlotOutcome, ReplayFeedError> {
+    let mut profile = SlotProfile {
+        take_slot_ns,
+        ..SlotProfile::default()
+    };
     let entry_count = entries.len() as u64;
     let tx_count = entries
         .iter()
@@ -418,7 +478,9 @@ fn replay_slot(
     // its blockhash for the next child — recorded even if execution below fails,
     // so a skipped slot still contributes its slot number to SlotHashes.
     let block_hash = entries.last().map(|entry| entry.hash);
+    let prepare_start = Instant::now();
     driver.prepare_slot(slot, parent_slot)?;
+    profile.prepare_slot_ns = elapsed_ns(prepare_start);
     if let Some(hash) = block_hash {
         driver.record_block(slot, hash);
     }
@@ -433,26 +495,51 @@ fn replay_slot(
         if entry.transactions.is_empty() {
             continue;
         }
+        let sanitize_start = Instant::now();
         let txs = sanitize_and_verify_entry(entry, &address_loader, sanitize, pool)?;
+        profile.sanitize_verify_ns = profile
+            .sanitize_verify_ns
+            .saturating_add(elapsed_ns(sanitize_start));
+        let vote_start = Instant::now();
         for tx in &txs {
             if let Some(pair) = oracle::vote_bank_hash(tx) {
                 votes.push(pair);
             }
         }
-        driver.execute(slot, &txs)?;
+        profile.vote_scan_ns = profile.vote_scan_ns.saturating_add(elapsed_ns(vote_start));
+        let execute_start = Instant::now();
+        let execute = driver.execute(slot, &txs)?;
+        profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(execute_start));
+        profile.execute_check_ns = profile.execute_check_ns.saturating_add(execute.check_ns);
+        profile.execute_svm_ns = profile.execute_svm_ns.saturating_add(execute.svm_ns);
+        profile.execute_commit_ns = profile.execute_commit_ns.saturating_add(execute.commit_ns);
+        profile.commit_collect_ns = profile
+            .commit_collect_ns
+            .saturating_add(execute.commit_collect_ns);
+        profile.apply_writes_ns = profile
+            .apply_writes_ns
+            .saturating_add(execute.apply_writes_ns);
+        profile.apply_writes_calls = profile
+            .apply_writes_calls
+            .saturating_add(execute.apply_writes_calls);
+        profile.staged_writes = profile.staged_writes.saturating_add(execute.staged_writes);
+        profile.execute_batches = profile.execute_batches.saturating_add(1);
     }
 
     // Freeze the slot: distribute fees, run incinerator, mark SlotHistory, then
     // compute + chain the bank hash. `block_hash` is the slot's last entry hash
     // (== agave's `last_blockhash`).
+    let finalize_start = Instant::now();
     let computed_hash = match block_hash {
         Some(last_blockhash) => driver.finalize_slot(slot, parent_slot, last_blockhash)?,
         None => None,
     };
+    profile.finalize_slot_ns = elapsed_ns(finalize_start);
 
     Ok(SlotOutcome {
         entry_count,
         tx_count,
+        profile,
         computed_hash,
         votes,
     })
@@ -597,6 +684,20 @@ fn maybe_log(
     counter!(REPLAY_COMPLETED_SEEN).increment(stats.completed_slots_seen);
     counter!(REPLAY_STALE_SETS).increment(stats.stale_sets);
     counter!(REPLAY_BUFFERED_DROPPED).increment(stats.buffered_slots_dropped);
+    counter!(REPLAY_TAKE_SLOT_NS).increment(stats.profile.take_slot_ns);
+    counter!(REPLAY_PREPARE_SLOT_NS).increment(stats.profile.prepare_slot_ns);
+    counter!(REPLAY_SANITIZE_VERIFY_NS).increment(stats.profile.sanitize_verify_ns);
+    counter!(REPLAY_VOTE_SCAN_NS).increment(stats.profile.vote_scan_ns);
+    counter!(REPLAY_EXECUTE_NS).increment(stats.profile.execute_ns);
+    counter!(REPLAY_EXECUTE_CHECK_NS).increment(stats.profile.execute_check_ns);
+    counter!(REPLAY_EXECUTE_SVM_NS).increment(stats.profile.execute_svm_ns);
+    counter!(REPLAY_EXECUTE_COMMIT_NS).increment(stats.profile.execute_commit_ns);
+    counter!(REPLAY_COMMIT_COLLECT_NS).increment(stats.profile.commit_collect_ns);
+    counter!(REPLAY_APPLY_WRITES_NS).increment(stats.profile.apply_writes_ns);
+    counter!(REPLAY_FINALIZE_SLOT_NS).increment(stats.profile.finalize_slot_ns);
+    counter!(REPLAY_EXECUTE_BATCHES).increment(stats.profile.execute_batches);
+    counter!(REPLAY_APPLY_WRITES_CALLS).increment(stats.profile.apply_writes_calls);
+    counter!(REPLAY_STAGED_WRITES).increment(stats.profile.staged_writes);
     gauge!(REPLAY_CURRENT_SLOT).set(current_slot as f64);
     gauge!(REPLAY_BUFFERED_SLOTS).set(slots.len() as f64);
     gauge!(REPLAY_SLOTS_PER_SEC).set(replay_rate);
@@ -630,6 +731,19 @@ fn maybe_log(
         slots_replayed = stats.slots_replayed,
         entries_replayed = stats.entries_replayed,
         transactions_replayed = stats.transactions_replayed,
+        execute_batches = stats.profile.execute_batches,
+        staged_writes = stats.profile.staged_writes,
+        take_slot_ms = ns_to_ms(stats.profile.take_slot_ns),
+        prepare_slot_ms = ns_to_ms(stats.profile.prepare_slot_ns),
+        sanitize_verify_ms = ns_to_ms(stats.profile.sanitize_verify_ns),
+        vote_scan_ms = ns_to_ms(stats.profile.vote_scan_ns),
+        execute_ms = ns_to_ms(stats.profile.execute_ns),
+        execute_check_ms = ns_to_ms(stats.profile.execute_check_ns),
+        execute_svm_ms = ns_to_ms(stats.profile.execute_svm_ns),
+        execute_commit_ms = ns_to_ms(stats.profile.execute_commit_ns),
+        commit_collect_ms = ns_to_ms(stats.profile.commit_collect_ns),
+        apply_writes_ms = ns_to_ms(stats.profile.apply_writes_ns),
+        finalize_slot_ms = ns_to_ms(stats.profile.finalize_slot_ns),
         buffered_slots_dropped = stats.buffered_slots_dropped,
         tip_slot,
         replay_lag_slots = lag_slots,
@@ -650,7 +764,16 @@ fn maybe_log(
     stats.entries_replayed = 0;
     stats.transactions_replayed = 0;
     stats.buffered_slots_dropped = 0;
+    stats.profile = SlotProfile::default();
     stats.last_log = Instant::now();
+}
+
+fn elapsed_ns(start: Instant) -> u64 {
+    start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+fn ns_to_ms(ns: u64) -> f64 {
+    ns as f64 / 1_000_000.0
 }
 
 fn update_ema(slot: &mut Option<f64>, sample: f64) -> f64 {

@@ -64,6 +64,15 @@ pub const REPAIR_COMPLETION_DROPPED: &str = "bm_repair_completion_dropped_total"
 pub const REPAIR_IN_FLIGHT: &str = "bm_repair_in_flight";
 pub const REPAIR_VERIFIED_PEERS: &str = "bm_repair_verified_peers";
 pub const REPAIR_HEARTBEAT: &str = "bm_repair_heartbeat_total";
+pub const REPAIR_TARGET_SLOTS: &str = "bm_repair_target_slots_total";
+pub const REPAIR_TARGET_UNKNOWN_SLOTS: &str = "bm_repair_target_unknown_slots_total";
+pub const REPAIR_TARGET_MISSING_SHREDS: &str = "bm_repair_target_missing_shreds_total";
+pub const REPAIR_TARGET_HIGHEST_REQUESTS: &str = "bm_repair_target_highest_requests_total";
+pub const REPAIR_LAST_TARGET_SLOTS: &str = "bm_repair_last_target_slots";
+pub const REPAIR_LAST_TARGET_UNKNOWN_SLOTS: &str = "bm_repair_last_target_unknown_slots";
+pub const REPAIR_LAST_TARGET_MISSING_SHREDS: &str = "bm_repair_last_target_missing_shreds";
+pub const REPAIR_LAST_TARGET_FIRST_SLOT: &str = "bm_repair_last_target_first_slot";
+pub const REPAIR_LAST_TARGET_LAST_SLOT: &str = "bm_repair_last_target_last_slot";
 
 /// Register HELP/TYPE metadata for every shred metric. Call once, after the
 /// global recorder is installed.
@@ -177,4 +186,40 @@ pub fn describe() {
     describe_gauge!(REPAIR_IN_FLIGHT, "In-flight repair requests");
     describe_gauge!(REPAIR_VERIFIED_PEERS, "Pong-verified repair peers");
     describe_counter!(REPAIR_HEARTBEAT, "Repair loop iterations (liveness)");
+    describe_counter!(
+        REPAIR_TARGET_SLOTS,
+        "Repair target slots selected across repair ticks"
+    );
+    describe_counter!(
+        REPAIR_TARGET_UNKNOWN_SLOTS,
+        "Unknown frontier-probe slots selected as repair targets"
+    );
+    describe_counter!(
+        REPAIR_TARGET_MISSING_SHREDS,
+        "Missing WindowIndex shreds selected as repair targets"
+    );
+    describe_counter!(
+        REPAIR_TARGET_HIGHEST_REQUESTS,
+        "HighestWindowIndex repair requests selected from targets"
+    );
+    describe_gauge!(
+        REPAIR_LAST_TARGET_SLOTS,
+        "Repair target slot count on the latest repair tick"
+    );
+    describe_gauge!(
+        REPAIR_LAST_TARGET_UNKNOWN_SLOTS,
+        "Unknown frontier-probe slot count on the latest repair tick"
+    );
+    describe_gauge!(
+        REPAIR_LAST_TARGET_MISSING_SHREDS,
+        "Missing WindowIndex shred count on the latest repair tick"
+    );
+    describe_gauge!(
+        REPAIR_LAST_TARGET_FIRST_SLOT,
+        "Lowest repair target slot on the latest repair tick"
+    );
+    describe_gauge!(
+        REPAIR_LAST_TARGET_LAST_SLOT,
+        "Highest repair target slot on the latest repair tick"
+    );
 }

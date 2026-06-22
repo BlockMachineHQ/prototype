@@ -26,6 +26,20 @@ pub const REPLAY_COMPLETED_SEEN: &str = "bm_replay_completed_seen_total";
 pub const REPLAY_STALE_SETS: &str = "bm_replay_stale_sets_total";
 pub const REPLAY_BUFFERED_DROPPED: &str = "bm_replay_buffered_dropped_total";
 pub const REPLAY_HEARTBEAT: &str = "bm_replay_heartbeat_total";
+pub const REPLAY_TAKE_SLOT_NS: &str = "bm_replay_take_slot_ns_total";
+pub const REPLAY_PREPARE_SLOT_NS: &str = "bm_replay_prepare_slot_ns_total";
+pub const REPLAY_SANITIZE_VERIFY_NS: &str = "bm_replay_sanitize_verify_ns_total";
+pub const REPLAY_VOTE_SCAN_NS: &str = "bm_replay_vote_scan_ns_total";
+pub const REPLAY_EXECUTE_NS: &str = "bm_replay_execute_ns_total";
+pub const REPLAY_EXECUTE_CHECK_NS: &str = "bm_replay_execute_check_ns_total";
+pub const REPLAY_EXECUTE_SVM_NS: &str = "bm_replay_execute_svm_ns_total";
+pub const REPLAY_EXECUTE_COMMIT_NS: &str = "bm_replay_execute_commit_ns_total";
+pub const REPLAY_COMMIT_COLLECT_NS: &str = "bm_replay_commit_collect_ns_total";
+pub const REPLAY_APPLY_WRITES_NS: &str = "bm_replay_apply_writes_ns_total";
+pub const REPLAY_FINALIZE_SLOT_NS: &str = "bm_replay_finalize_slot_ns_total";
+pub const REPLAY_EXECUTE_BATCHES: &str = "bm_replay_execute_batches_total";
+pub const REPLAY_APPLY_WRITES_CALLS: &str = "bm_replay_apply_writes_calls_total";
+pub const REPLAY_STAGED_WRITES: &str = "bm_replay_staged_writes_total";
 
 // ---- vote oracle (bank-hash reconciliation) ----
 pub const BANKHASH_MATCHED: &str = "bm_bankhash_matched_total";
@@ -93,6 +107,59 @@ pub fn describe() {
         "Buffered reorder hints dropped past the cap (replay permanently behind)"
     );
     describe_counter!(REPLAY_HEARTBEAT, "Replay feed loop iterations (liveness)");
+    describe_counter!(
+        REPLAY_TAKE_SLOT_NS,
+        "Nanoseconds spent taking and decoding completed slots from the shred window"
+    );
+    describe_counter!(
+        REPLAY_PREPARE_SLOT_NS,
+        "Nanoseconds spent preparing per-slot sysvars and SVM slot state"
+    );
+    describe_counter!(
+        REPLAY_SANITIZE_VERIFY_NS,
+        "Nanoseconds spent sanitizing entries and verifying transaction signatures"
+    );
+    describe_counter!(
+        REPLAY_VOTE_SCAN_NS,
+        "Nanoseconds spent harvesting bank-hash votes from sanitized transactions"
+    );
+    describe_counter!(
+        REPLAY_EXECUTE_NS,
+        "Nanoseconds spent in ReplayDriver::execute across all entry batches"
+    );
+    describe_counter!(
+        REPLAY_EXECUTE_CHECK_NS,
+        "Nanoseconds spent building SVM transaction check results"
+    );
+    describe_counter!(
+        REPLAY_EXECUTE_SVM_NS,
+        "Nanoseconds spent inside SVM load_and_execute_sanitized_transactions"
+    );
+    describe_counter!(
+        REPLAY_EXECUTE_COMMIT_NS,
+        "Nanoseconds spent committing SVM processing results into the overlay"
+    );
+    describe_counter!(
+        REPLAY_COMMIT_COLLECT_NS,
+        "Nanoseconds spent collecting writable account outputs from SVM results"
+    );
+    describe_counter!(
+        REPLAY_APPLY_WRITES_NS,
+        "Nanoseconds spent applying staged account writes to bankhash + overlay"
+    );
+    describe_counter!(
+        REPLAY_FINALIZE_SLOT_NS,
+        "Nanoseconds spent finalizing slot fees/sysvars and computing bank hash"
+    );
+    describe_counter!(REPLAY_EXECUTE_BATCHES, "Entry batches executed by SVM");
+    describe_counter!(
+        REPLAY_APPLY_WRITES_CALLS,
+        "ReplayDriver apply_writes calls that staged at least one account"
+    );
+    describe_counter!(
+        REPLAY_STAGED_WRITES,
+        "Account writes staged into the replay overlay before durable flush"
+    );
 
     describe_counter!(
         BANKHASH_MATCHED,

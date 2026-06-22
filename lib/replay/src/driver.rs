@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use agave_feature_set::{
     FeatureSet, limit_instruction_accounts, raise_cpi_nesting_limit_to_8,
@@ -193,6 +194,30 @@ pub struct ReplayDriver {
     /// blockhash and the `next_durable_nonce` seed; membership classifies a tx
     /// as normal-vs-durable-nonce. Updated at freeze (mode-independent).
     recent_blockhashes: Mutex<VecDeque<Hash>>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ReplayExecuteProfile {
+    pub check_ns: u64,
+    pub svm_ns: u64,
+    pub commit_ns: u64,
+    pub commit_collect_ns: u64,
+    pub apply_writes_ns: u64,
+    pub apply_writes_calls: u64,
+    pub staged_writes: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CommitProfile {
+    collect_ns: u64,
+    apply: ApplyWritesProfile,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ApplyWritesProfile {
+    ns: u64,
+    calls: u64,
+    staged_writes: u64,
 }
 
 impl ReplayDriver {
@@ -486,7 +511,7 @@ impl ReplayDriver {
         &self,
         slot: Slot,
         txs: &[SanitizedTransaction],
-    ) -> Result<LoadAndExecuteSanitizedTransactionsOutput, OverlayError> {
+    ) -> Result<ReplayExecuteProfile, OverlayError> {
         self.set_slot(slot);
         let cb = StoreCallback {
             store: self.store.clone(),
@@ -527,11 +552,14 @@ impl ReplayDriver {
         // and the loaded-accounts/CU budget gates execution identically. A
         // malformed compute-budget instruction set yields Err, dropping the tx
         // (not processed) exactly as agave's check does.
+        let check_start = Instant::now();
         let check_results: Vec<TransactionCheckResult> = txs
             .iter()
             .map(|tx| self.check_result(tx, &recent_set, &next_durable_nonce))
             .collect();
+        let check_ns = elapsed_ns(check_start);
 
+        let svm_start = Instant::now();
         let output = {
             let processor = self.processor.lock().unwrap();
             let effective_epoch_of_deployments = self
@@ -555,8 +583,20 @@ impl ReplayDriver {
                 &config,
             )
         };
-        self.commit_results(slot, txs, &output)?;
-        Ok(output)
+        let svm_ns = elapsed_ns(svm_start);
+
+        let commit_start = Instant::now();
+        let commit = self.commit_results(slot, txs, &output)?;
+        let commit_ns = elapsed_ns(commit_start);
+        Ok(ReplayExecuteProfile {
+            check_ns,
+            svm_ns,
+            commit_ns,
+            commit_collect_ns: commit.collect_ns,
+            apply_writes_ns: commit.apply.ns,
+            apply_writes_calls: commit.apply.calls,
+            staged_writes: commit.apply.staged_writes,
+        })
     }
 
     /// Per-tx check stage, byte-exact to agave's
@@ -643,7 +683,8 @@ impl ReplayDriver {
         slot: Slot,
         txs: &[SanitizedTransaction],
         output: &LoadAndExecuteSanitizedTransactionsOutput,
-    ) -> Result<(), OverlayError> {
+    ) -> Result<CommitProfile, OverlayError> {
+        let collect_start = Instant::now();
         // Accumulate the slot's signature count + collected fees over PROCESSED
         // transactions (agave keys this on `Ok` results — executed plus
         // fees-only, both fee-paying). signature_count uses only transaction
@@ -693,7 +734,10 @@ impl ReplayDriver {
             }
         }
 
-        self.apply_writes(slot, writes.into_iter().collect())
+        let writes = writes.into_iter().collect();
+        let collect_ns = elapsed_ns(collect_start);
+        let apply = self.apply_writes(slot, writes)?;
+        Ok(CommitProfile { collect_ns, apply })
     }
 
     /// Distribute the slot's fees, run the incinerator, mark the slot in
@@ -763,7 +807,7 @@ impl ReplayDriver {
                 .finalize(slot, last_blockhash, &self.rent),
         );
 
-        self.apply_writes(slot, writes)?;
+        let _ = self.apply_writes(slot, writes)?;
 
         // The lattice now reflects the frozen account state; assemble the hash.
         let mut guard = lock_recover(&self.bankhash);
@@ -790,10 +834,12 @@ impl ReplayDriver {
         &self,
         slot: Slot,
         writes: Vec<(Pubkey, solana_account::AccountSharedData)>,
-    ) -> Result<(), OverlayError> {
+    ) -> Result<ApplyWritesProfile, OverlayError> {
         if writes.is_empty() {
-            return Ok(());
+            return Ok(ApplyWritesProfile::default());
         }
+        let start = Instant::now();
+        let staged_writes = writes.len() as u64;
         {
             let mut guard = lock_recover(&self.bankhash);
             if let Some(bh) = guard.as_mut() {
@@ -804,8 +850,17 @@ impl ReplayDriver {
                 }
             }
         }
-        self.store.stage_commit(slot, writes, Vec::new())
+        self.store.stage_commit(slot, writes, Vec::new())?;
+        Ok(ApplyWritesProfile {
+            ns: elapsed_ns(start),
+            calls: 1,
+            staged_writes,
+        })
     }
+}
+
+fn elapsed_ns(start: Instant) -> u64 {
+    start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
 /// Recompute the snapshot bank's OWN hash from the manifest seed and confirm it

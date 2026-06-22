@@ -36,12 +36,16 @@ use solana_signer::Signer;
 use crate::{
     metrics::{
         REPAIR_COMPLETED, REPAIR_COMPLETION_DROPPED, REPAIR_HEARTBEAT, REPAIR_IN_FLIGHT,
-        REPAIR_INSERTED, REPAIR_NO_PEERS, REPAIR_NONCE_MISMATCHES, REPAIR_NONCE_MISSES,
-        REPAIR_PINGS, REPAIR_PONGS, REPAIR_REQUEST_ERRORS, REPAIR_REQUESTS, REPAIR_RESPONSES,
-        REPAIR_SIGVERIFY_FAILED, REPAIR_VERIFIED_PEERS, REPAIR_WINDOW_ERRORS,
+        REPAIR_INSERTED, REPAIR_LAST_TARGET_FIRST_SLOT, REPAIR_LAST_TARGET_LAST_SLOT,
+        REPAIR_LAST_TARGET_MISSING_SHREDS, REPAIR_LAST_TARGET_SLOTS,
+        REPAIR_LAST_TARGET_UNKNOWN_SLOTS, REPAIR_NO_PEERS, REPAIR_NONCE_MISMATCHES,
+        REPAIR_NONCE_MISSES, REPAIR_PINGS, REPAIR_PONGS, REPAIR_REQUEST_ERRORS, REPAIR_REQUESTS,
+        REPAIR_RESPONSES, REPAIR_SIGVERIFY_FAILED, REPAIR_TARGET_HIGHEST_REQUESTS,
+        REPAIR_TARGET_MISSING_SHREDS, REPAIR_TARGET_SLOTS, REPAIR_TARGET_UNKNOWN_SLOTS,
+        REPAIR_VERIFIED_PEERS, REPAIR_WINDOW_ERRORS,
     },
     sigverify::SharedSlotPubkeys,
-    window::{InsertResult, ShredWindow, SlotComplete, WindowError},
+    window::{InsertResult, RepairTarget, ShredWindow, SlotComplete, WindowError},
 };
 
 const REPAIR_TICK: Duration = Duration::from_millis(100);
@@ -225,6 +229,15 @@ struct RepairStats {
     completed: u64,
     window_errors: u64,
     completion_dropped: u64,
+    target_slots: u64,
+    target_unknown_slots: u64,
+    target_missing_shreds: u64,
+    target_highest_requests: u64,
+    last_target_slots: u64,
+    last_target_unknown_slots: u64,
+    last_target_missing_shreds: u64,
+    last_target_first_slot: Slot,
+    last_target_last_slot: Slot,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -339,8 +352,17 @@ fn run(
             counter!(REPAIR_COMPLETED).increment(stats.completed);
             counter!(REPAIR_WINDOW_ERRORS).increment(stats.window_errors);
             counter!(REPAIR_COMPLETION_DROPPED).increment(stats.completion_dropped);
+            counter!(REPAIR_TARGET_SLOTS).increment(stats.target_slots);
+            counter!(REPAIR_TARGET_UNKNOWN_SLOTS).increment(stats.target_unknown_slots);
+            counter!(REPAIR_TARGET_MISSING_SHREDS).increment(stats.target_missing_shreds);
+            counter!(REPAIR_TARGET_HIGHEST_REQUESTS).increment(stats.target_highest_requests);
             gauge!(REPAIR_IN_FLIGHT).set(in_flight.len() as f64);
             gauge!(REPAIR_VERIFIED_PEERS).set(verified.len() as f64);
+            gauge!(REPAIR_LAST_TARGET_SLOTS).set(stats.last_target_slots as f64);
+            gauge!(REPAIR_LAST_TARGET_UNKNOWN_SLOTS).set(stats.last_target_unknown_slots as f64);
+            gauge!(REPAIR_LAST_TARGET_MISSING_SHREDS).set(stats.last_target_missing_shreds as f64);
+            gauge!(REPAIR_LAST_TARGET_FIRST_SLOT).set(stats.last_target_first_slot as f64);
+            gauge!(REPAIR_LAST_TARGET_LAST_SLOT).set(stats.last_target_last_slot as f64);
             tracing::info!(
                 requests_sent = stats.requests_sent,
                 request_errors = stats.request_errors,
@@ -356,6 +378,15 @@ fn run(
                 window_errors = stats.window_errors,
                 in_flight = in_flight.len(),
                 verified_peers = verified.len(),
+                target_slots = stats.target_slots,
+                target_unknown_slots = stats.target_unknown_slots,
+                target_missing_shreds = stats.target_missing_shreds,
+                target_highest_requests = stats.target_highest_requests,
+                last_target_slots = stats.last_target_slots,
+                last_target_unknown_slots = stats.last_target_unknown_slots,
+                last_target_missing_shreds = stats.last_target_missing_shreds,
+                last_target_first_slot = stats.last_target_first_slot,
+                last_target_last_slot = stats.last_target_last_slot,
                 "repair window"
             );
             stats = RepairStats::default();
@@ -517,6 +548,7 @@ fn send_repair_requests(
         MAX_MISSING_PER_SLOT,
         FRONTIER_PROBE_SLOTS,
     );
+    record_repair_targets(&targets, stats);
     let Some(first) = targets.first() else {
         return;
     };
@@ -637,6 +669,38 @@ fn try_send_request(
             false
         }
     }
+}
+
+fn record_repair_targets(targets: &[RepairTarget], stats: &mut RepairStats) {
+    let target_slots = targets.len() as u64;
+    let target_unknown_slots = targets
+        .iter()
+        .filter(|target| target.highest_request_index == Some(0) && target.missing.is_empty())
+        .count() as u64;
+    let target_missing_shreds = targets
+        .iter()
+        .map(|target| target.missing.len() as u64)
+        .sum::<u64>();
+    let target_highest_requests = targets
+        .iter()
+        .filter(|target| target.highest_request_index.is_some())
+        .count() as u64;
+
+    stats.target_slots = stats.target_slots.saturating_add(target_slots);
+    stats.target_unknown_slots = stats
+        .target_unknown_slots
+        .saturating_add(target_unknown_slots);
+    stats.target_missing_shreds = stats
+        .target_missing_shreds
+        .saturating_add(target_missing_shreds);
+    stats.target_highest_requests = stats
+        .target_highest_requests
+        .saturating_add(target_highest_requests);
+    stats.last_target_slots = target_slots;
+    stats.last_target_unknown_slots = target_unknown_slots;
+    stats.last_target_missing_shreds = target_missing_shreds;
+    stats.last_target_first_slot = targets.first().map(|target| target.slot).unwrap_or(0);
+    stats.last_target_last_slot = targets.last().map(|target| target.slot).unwrap_or(0);
 }
 
 /// Per-tick snapshot of the repair peer set, partitioned by pong-verification so
