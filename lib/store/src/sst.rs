@@ -19,12 +19,11 @@ use rocksdb::SstFileWriter;
 use crate::encode;
 use crate::error::Result;
 
-/// One handful per CF, returned by the build phase and consumed by
+/// The account SSTs returned by the build phase and consumed by
 /// `AccountsStore::bulk_load`. `total_accounts` is summed from the
 /// account-shard counts so meta `len` can be written authoritatively.
 pub struct SstHandles {
     pub accounts: Vec<PathBuf>,
-    pub owner: Vec<PathBuf>,
     pub total_accounts: u64,
 }
 
@@ -38,14 +37,6 @@ pub struct AccountEmit<'a> {
     pub owner: [u8; 32],
     pub executable: bool,
     pub data: &'a [u8],
-}
-
-/// Per-record input to `build_owner_shard_sst`. The 64-byte key is
-/// `owner ‖ pubkey`; we accept the parts separately to avoid an extra
-/// concat at the call site.
-pub struct OwnerEmit {
-    pub owner: [u8; 32],
-    pub pubkey: [u8; 32],
 }
 
 /// Emit one accounts SST for `shard` at `scratch_dir/accounts_<shard>.sst`.
@@ -81,27 +72,6 @@ where
     Ok((path, count))
 }
 
-/// Emit one owner-index SST for `shard` at `scratch_dir/owner_<shard>.sst`.
-/// `sorted` must be ascending by the concatenated `(owner, pubkey)` key.
-pub fn build_owner_shard_sst<I>(scratch_dir: &Path, shard: u8, sorted: I) -> Result<PathBuf>
-where
-    I: IntoIterator<Item = OwnerEmit>,
-{
-    let path = scratch_dir.join(format!("owner_{:03}.sst", shard));
-    let opts = crate::store::cf_opts_owner();
-    let mut writer = SstFileWriter::create(&opts);
-    writer.open(&path)?;
-
-    let mut key = [0u8; 64];
-    for emit in sorted {
-        key[..32].copy_from_slice(&emit.owner);
-        key[32..].copy_from_slice(&emit.pubkey);
-        writer.put(key, [])?;
-    }
-    writer.finish()?;
-    Ok(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,21 +97,5 @@ mod tests {
         let (path, count) = build_account_shard_sst(dir.path(), 0, emits).unwrap();
         assert!(path.exists());
         assert_eq!(count, 100);
-    }
-
-    #[test]
-    fn build_owner_shard_emits_sst() {
-        let dir = tempdir().unwrap();
-        let mut emits: Vec<OwnerEmit> = Vec::new();
-        for i in 0..50u32 {
-            let mut owner = [0u8; 32];
-            owner[..4].copy_from_slice(&i.to_be_bytes());
-            emits.push(OwnerEmit {
-                owner,
-                pubkey: [0; 32],
-            });
-        }
-        let path = build_owner_shard_sst(dir.path(), 0, emits).unwrap();
-        assert!(path.exists());
     }
 }

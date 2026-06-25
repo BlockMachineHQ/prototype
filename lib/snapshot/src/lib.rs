@@ -202,18 +202,7 @@ pub fn fetch(
 /// shard and emits per-shard SSTs (`extract_dir/sst/`). Finally,
 /// `AccountsStore::bulk_load` ingests the SSTs into the rocksdb at
 /// `extract_dir/db/` and stamps `meta.bank_slot`.
-///
-/// `owner_filter` scopes the owner_index CF: only accounts whose
-/// `owner` is in the set get an owner_index entry. Empty filter = index
-/// every owner (full general scan support, ~30-50 GiB on mainnet).
-/// Targeted filter = ~MB-scale index for known consumers (bin/bm passes
-/// `[stake::id(), vote::id()]` for its leader-schedule bootstrap).
-/// Calling `scan_by_owner` with an owner not in the filter returns 0.
-pub fn unpack(
-    archive_paths: &[PathBuf],
-    extract_dir: &Path,
-    owner_filter: &[Pubkey],
-) -> anyhow::Result<AccountsStore> {
+pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<AccountsStore> {
     anyhow::ensure!(
         !archive_paths.is_empty(),
         "at least one snapshot archive is required"
@@ -254,7 +243,7 @@ pub fn unpack(
         .map_err(|_| anyhow::anyhow!("scatter writer panicked"))??;
 
     let sst_dir = extract_dir.join("sst");
-    let handles = merge::finalize(extract_dir, &sst_dir, owner_filter)?;
+    let handles = merge::finalize(extract_dir, &sst_dir)?;
     tracing::info!(
         accounts = handles.total_accounts,
         bank_slot,

@@ -160,7 +160,6 @@ mod tests {
         let base = Arc::new(AccountsStore::open(&dir).unwrap());
         base.commit_slot(
             1,
-            &[],
             &[AccountWrite {
                 pubkey: key,
                 lamports: 1,
@@ -173,7 +172,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (overlay, _worker) = OverlayStore::spawn(base, Vec::new(), 1024);
+        let (overlay, _worker) = OverlayStore::spawn(base, 1024);
         let overlay = Arc::new(overlay);
         let loader = StoreAddressLoader::new(
             overlay.clone(),

@@ -1,6 +1,6 @@
-//! `AccountsStore` — rocksdb facade. Three column families: `accounts`
-//! (pubkey → AccountRecord), `owner_index` (owner‖pubkey → ε for prefix
-//! scans), `meta` (small literal keys like `bank_slot`, `len`, `version`).
+//! `AccountsStore` — rocksdb facade. Two column families: `accounts`
+//! (pubkey → AccountRecord) and `meta` (small literal keys like `bank_slot`,
+//! `len`, `version`).
 //!
 //! Built by `bulk_load` from a snapshot, then advanced by replay commits.
 
@@ -8,8 +8,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rocksdb::{
-    BlockBasedOptions, ColumnFamilyDescriptor, DB, DBCompressionType, Direction,
-    IngestExternalFileOptions, IteratorMode, Options, SliceTransform, WriteBatch,
+    BlockBasedOptions, ColumnFamilyDescriptor, DB, DBCompressionType, IngestExternalFileOptions,
+    Options, WriteBatch,
 };
 use solana_clock::Slot;
 use solana_pubkey::Pubkey;
@@ -19,7 +19,6 @@ use crate::error::{Result, StoreError};
 use crate::sst::SstHandles;
 
 pub(crate) const CF_ACCOUNTS: &str = "accounts";
-pub(crate) const CF_OWNER: &str = "owner_index";
 pub(crate) const CF_META: &str = "meta";
 
 pub(crate) const META_BANK_SLOT: &[u8] = b"bank_slot";
@@ -39,13 +38,10 @@ pub(crate) const META_RECENT_BLOCKHASHES: &[u8] = b"recent_blockhashes";
 /// a derived artifact; rebuild rather than migrate.
 ///
 /// v2 → v3: added the resume-checkpoint meta keys (`checkpoint_slot`, `lt_hash`,
-/// `bank_hashes`, `recent_blockhashes`). Forces one re-extract from the local
-/// archive; after that, restarts resume from the persisted checkpoint.
-pub(crate) const SCHEMA_VERSION: u32 = 3;
-
-/// Owner-index keys are owner[32] ‖ pubkey[32]; the owner prefix is what
-/// `scan_by_owner` iterates over.
-const OWNER_PREFIX_LEN: usize = 32;
+/// `bank_hashes`, `recent_blockhashes`).
+/// v3 → v4: dropped the `owner_index` CF (only the removed live-account leader
+/// fallback scanned it). Forces one re-extract from the local archive.
+pub(crate) const SCHEMA_VERSION: u32 = 4;
 
 /// Zero-copy on the wire, owned in-process. Future replay hot-path may
 /// switch to a borrowed PinnableSlice variant; defer that until a caller
@@ -107,7 +103,6 @@ impl AccountsStore {
 
         let cfs = vec![
             ColumnFamilyDescriptor::new(CF_ACCOUNTS, cf_opts_accounts()),
-            ColumnFamilyDescriptor::new(CF_OWNER, cf_opts_owner()),
             ColumnFamilyDescriptor::new(CF_META, cf_opts_meta()),
         ];
         let db = DB::open_cf_descriptors(&db_opts, dir, cfs)?;
@@ -187,81 +182,9 @@ impl AccountsStore {
         }))
     }
 
-    /// Owner scan via callback. Yields every account whose
-    /// `(owner ‖ pubkey)` key sits in the owner_index CF, in
-    /// `(owner, pubkey)` order. The callback returns `false` to stop
-    /// early. Returns the count emitted.
-    ///
-    /// What gets indexed is the bulk_load caller's decision —
-    /// `bm_snapshot::unpack` accepts an `owner_filter` that scopes the
-    /// owner_index to only the owners a binary actually consumes (full
-    /// index by default; scoped to `{stake, vote}` by bin/bm). Calling
-    /// scan_by_owner with an owner not in that set returns 0.
-    ///
-    /// Replay commits maintain owner-index entries for the owners passed to
-    /// `commit_slot`; callers should not scan owners outside that set.
-    pub fn scan_by_owner<F>(&self, owner: &Pubkey, mut f: F) -> Result<u64>
-    where
-        F: FnMut(AccountView) -> bool,
-    {
-        let owner_cf = self
-            .db
-            .cf_handle(CF_OWNER)
-            .ok_or(StoreError::MissingCf(CF_OWNER))?;
-        let accounts_cf = self
-            .db
-            .cf_handle(CF_ACCOUNTS)
-            .ok_or(StoreError::MissingCf(CF_ACCOUNTS))?;
-
-        let prefix = owner.as_array();
-        let iter = self
-            .db
-            .iterator_cf(&owner_cf, IteratorMode::From(prefix, Direction::Forward));
-
-        let mut emitted: u64 = 0;
-        for item in iter {
-            let (key, _) = item?;
-            if key.len() != 64 {
-                tracing::warn!(len = key.len(), "owner_index key not 64 bytes");
-                continue;
-            }
-            if &key[..32] != prefix.as_slice() {
-                break;
-            }
-            let account_bytes: [u8; 32] = key[32..64].try_into().expect("len-checked");
-
-            let bytes = self
-                .db
-                .get_cf(&accounts_cf, account_bytes)?
-                .ok_or_else(|| StoreError::Malformed {
-                    cf: CF_ACCOUNTS,
-                    reason: "owner_index references missing account".into(),
-                })?;
-            let view = encode::read_record(&bytes).map_err(|reason| StoreError::Malformed {
-                cf: CF_ACCOUNTS,
-                reason: reason.into(),
-            })?;
-            let pubkey = Pubkey::new_from_array(account_bytes);
-            let av = AccountView {
-                pubkey,
-                lamports: view.lamports,
-                rent_epoch: view.rent_epoch,
-                owner: Pubkey::new_from_array(view.owner),
-                executable: view.executable,
-                data: view.data.to_vec(),
-            };
-            emitted += 1;
-            if !f(av) {
-                break;
-            }
-        }
-        Ok(emitted)
-    }
-
     /// Bulk-load a freshly-built `SstHandles` into the store. Ingests
-    /// the accounts SSTs into `accounts` CF and owner SSTs into
-    /// `owner_index` CF, then writes meta `bank_slot` + authoritative
-    /// `len`.
+    /// the accounts SSTs into the `accounts` CF, then writes meta `bank_slot` +
+    /// authoritative `len`.
     ///
     /// `move_files=true` — the source SSTs are unlinked after ingest.
     /// Scratch dir cleanup is the caller's concern (rocksdb leaves it
@@ -271,10 +194,6 @@ impl AccountsStore {
             .db
             .cf_handle(CF_ACCOUNTS)
             .ok_or(StoreError::MissingCf(CF_ACCOUNTS))?;
-        let owner_cf = self
-            .db
-            .cf_handle(CF_OWNER)
-            .ok_or(StoreError::MissingCf(CF_OWNER))?;
         let meta_cf = self
             .db
             .cf_handle(CF_META)
@@ -288,10 +207,6 @@ impl AccountsStore {
             self.db
                 .ingest_external_file_cf_opts(&accounts_cf, &ingest_opts, handles.accounts)?;
         }
-        if !handles.owner.is_empty() {
-            self.db
-                .ingest_external_file_cf_opts(&owner_cf, &ingest_opts, handles.owner)?;
-        }
 
         let mut batch = WriteBatch::default();
         batch.put_cf(&meta_cf, META_BANK_SLOT, bank_slot.to_le_bytes());
@@ -302,10 +217,6 @@ impl AccountsStore {
 
     /// Atomically apply one rooted replay commit.
     ///
-    /// `indexed_owners` scopes the secondary index maintenance. Empty means
-    /// index every owner; bin/bm will pass `[stake, vote]` to keep the index
-    /// skinny while still supporting rewards and leader-schedule scans.
-    ///
     /// `checkpoint`, when present, is written into the **same** `WriteBatch` as
     /// the accounts + `bank_slot`, so the resume checkpoint and the account
     /// state it describes are always durable together (all-or-nothing). The
@@ -314,7 +225,6 @@ impl AccountsStore {
     pub fn commit_slot(
         &self,
         bank_slot: Slot,
-        indexed_owners: &[Pubkey],
         writes: &[AccountWrite<'_>],
         deletes: &[Pubkey],
         checkpoint: Option<&Checkpoint>,
@@ -323,10 +233,6 @@ impl AccountsStore {
             .db
             .cf_handle(CF_ACCOUNTS)
             .ok_or(StoreError::MissingCf(CF_ACCOUNTS))?;
-        let owner_cf = self
-            .db
-            .cf_handle(CF_OWNER)
-            .ok_or(StoreError::MissingCf(CF_OWNER))?;
         let meta_cf = self
             .db
             .cf_handle(CF_META)
@@ -338,56 +244,25 @@ impl AccountsStore {
         let mut encoded = Vec::new();
 
         for pubkey in deletes {
-            if let Some(old_bytes) = self.db.get_cf(&accounts_cf, pubkey.as_array())? {
-                let old =
-                    encode::read_record(&old_bytes).map_err(|reason| StoreError::Malformed {
-                        cf: CF_ACCOUNTS,
-                        reason: reason.into(),
-                    })?;
-                let old_owner = Pubkey::new_from_array(old.owner);
+            if self.db.get_cf(&accounts_cf, pubkey.as_array())?.is_some() {
                 batch.delete_cf(&accounts_cf, pubkey.as_array());
-                if owner_is_indexed(&old_owner, indexed_owners) {
-                    batch.delete_cf(&owner_cf, owner_key(&old_owner, pubkey));
-                }
                 len = len.saturating_sub(1);
             }
         }
 
         for write in writes {
-            let old_owner = match self.db.get_cf(&accounts_cf, write.pubkey.as_array())? {
-                Some(old_bytes) => {
-                    let old = encode::read_record(&old_bytes).map_err(|reason| {
-                        StoreError::Malformed {
-                            cf: CF_ACCOUNTS,
-                            reason: reason.into(),
-                        }
-                    })?;
-                    Some(Pubkey::new_from_array(old.owner))
-                }
-                None => None,
-            };
+            let existed = self.db.get_cf(&accounts_cf, write.pubkey.as_array())?.is_some();
 
             if write.lamports == 0 {
-                if let Some(old_owner) = old_owner {
+                if existed {
                     batch.delete_cf(&accounts_cf, write.pubkey.as_array());
-                    if owner_is_indexed(&old_owner, indexed_owners) {
-                        batch.delete_cf(&owner_cf, owner_key(&old_owner, &write.pubkey));
-                    }
                     len = len.saturating_sub(1);
                 }
                 continue;
             }
 
-            if let Some(old_owner) = old_owner {
-                if old_owner != write.owner && owner_is_indexed(&old_owner, indexed_owners) {
-                    batch.delete_cf(&owner_cf, owner_key(&old_owner, &write.pubkey));
-                }
-            } else {
+            if !existed {
                 len = len.saturating_add(1);
-            }
-
-            if owner_is_indexed(&write.owner, indexed_owners) {
-                batch.put_cf(&owner_cf, owner_key(&write.owner, &write.pubkey), []);
             }
 
             encode::write_record(
@@ -494,24 +369,6 @@ pub(crate) fn cf_opts_accounts() -> Options {
     opts
 }
 
-pub(crate) fn cf_opts_owner() -> Options {
-    let mut opts = Options::default();
-    opts.set_compression_type(DBCompressionType::Lz4);
-
-    // Owner-keyed prefix scans drive scan_by_owner. The 32-byte owner is
-    // the first half of every (owner, pubkey) key; tell rocksdb so prefix
-    // bloom filters + prefix-aware iterators work.
-    opts.set_prefix_extractor(SliceTransform::create_fixed_prefix(OWNER_PREFIX_LEN));
-
-    let mut block = BlockBasedOptions::default();
-    block.set_bloom_filter(10.0, false);
-    // whole_key_filtering=false: we never point-query a (owner, pubkey)
-    // pair, only owner prefixes. Saves bloom RAM and per-key CPU.
-    block.set_whole_key_filtering(false);
-    opts.set_block_based_table_factory(&block);
-    opts
-}
-
 fn cf_opts_meta() -> Options {
     // Meta CF is a handful of small keys; defaults are fine, no bloom.
     Options::default()
@@ -527,17 +384,6 @@ fn parse_u32_le(bytes: &[u8], cf: &'static str, what: &'static str) -> Result<u3
     let mut buf = [0u8; 4];
     buf.copy_from_slice(bytes);
     Ok(u32::from_le_bytes(buf))
-}
-
-fn owner_is_indexed(owner: &Pubkey, indexed_owners: &[Pubkey]) -> bool {
-    indexed_owners.is_empty() || indexed_owners.iter().any(|candidate| candidate == owner)
-}
-
-fn owner_key(owner: &Pubkey, pubkey: &Pubkey) -> [u8; 64] {
-    let mut key = [0u8; 64];
-    key[..32].copy_from_slice(owner.as_array());
-    key[32..].copy_from_slice(pubkey.as_array());
-    key
 }
 
 fn num_cpus() -> i32 {
@@ -603,7 +449,7 @@ mod tests {
 
     #[test]
     fn bulk_load_round_trip_via_ssts() {
-        use crate::sst::{AccountEmit, OwnerEmit, SstHandles};
+        use crate::sst::{AccountEmit, SstHandles};
         use std::collections::BTreeMap;
 
         let scratch = tempdir().unwrap();
@@ -664,26 +510,10 @@ mod tests {
             total_accounts += n;
         }
 
-        // Bucket by owner-shard = owner[0].
-        let mut owner_shards: BTreeMap<u8, Vec<OwnerEmit>> = BTreeMap::new();
-        for s in &all {
-            owner_shards.entry(s.owner[0]).or_default().push(OwnerEmit {
-                owner: s.owner,
-                pubkey: s.pubkey,
-            });
-        }
-        let mut owner_ssts = Vec::new();
-        for (shard, mut group) in owner_shards {
-            group.sort_by(|a, b| a.owner.cmp(&b.owner).then_with(|| a.pubkey.cmp(&b.pubkey)));
-            let path = crate::sst::build_owner_shard_sst(scratch.path(), shard, group).unwrap();
-            owner_ssts.push(path);
-        }
-
         // Ingest.
         let store = AccountsStore::open(db_dir.path()).unwrap();
         let handles = SstHandles {
             accounts: accounts_ssts,
-            owner: owner_ssts,
             total_accounts,
         };
         store.bulk_load(handles, 99_999).unwrap();
@@ -701,18 +531,10 @@ mod tests {
             assert_eq!(view.executable, s.executable);
             assert_eq!(view.data, s.data);
         }
-
-        // Per-owner count == sum of indices we put in.
-        for owner_bytes in &owners {
-            let owner_pk = Pubkey::new_from_array(*owner_bytes);
-            let expected = all.iter().filter(|s| s.owner == *owner_bytes).count() as u64;
-            let count = store.scan_by_owner(&owner_pk, |_| true).unwrap();
-            assert_eq!(count, expected, "owner {:?}", owner_bytes);
-        }
     }
 
     #[test]
-    fn commit_slot_writes_deletes_and_maintains_owner_index() {
+    fn commit_slot_writes_and_deletes() {
         let dir = tempdir().unwrap();
         let store = AccountsStore::open(dir.path()).unwrap();
         let owner_a = Pubkey::new_unique();
@@ -720,11 +542,9 @@ mod tests {
         let pk_a = Pubkey::new_unique();
         let pk_b = Pubkey::new_unique();
 
-        let indexed = [owner_a, owner_b];
         store
             .commit_slot(
                 10,
-                &indexed,
                 &[
                     AccountWrite {
                         pubkey: pk_a,
@@ -755,12 +575,10 @@ mod tests {
         assert_eq!(view_b.rent_epoch, 2);
         assert_eq!(view_b.owner, owner_a);
         assert_eq!(view_b.data, b"beta");
-        assert_eq!(store.scan_by_owner(&owner_a, |_| true).unwrap(), 2);
 
         store
             .commit_slot(
                 11,
-                &indexed,
                 &[AccountWrite {
                     pubkey: pk_a,
                     lamports: 300,
@@ -782,8 +600,6 @@ mod tests {
         assert_eq!(view.rent_epoch, 3);
         assert_eq!(view.owner, owner_b);
         assert_eq!(view.data, b"gamma");
-        assert_eq!(store.scan_by_owner(&owner_a, |_| true).unwrap(), 0);
-        assert_eq!(store.scan_by_owner(&owner_b, |_| true).unwrap(), 1);
     }
 
     #[test]
@@ -802,7 +618,6 @@ mod tests {
             store
                 .commit_slot(
                     42,
-                    &[owner],
                     &[AccountWrite {
                         pubkey: pk,
                         lamports: 100,

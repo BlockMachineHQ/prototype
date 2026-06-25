@@ -59,14 +59,6 @@ pub struct DiskMetadata {
 }
 const _: () = assert!(std::mem::size_of::<DiskMetadata>() == 72);
 
-#[repr(C, align(8))]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub struct OwnerIndexEntry {
-    pub owner: [u8; 32],
-    pub account: [u8; 32],
-}
-const _: () = assert!(std::mem::size_of::<OwnerIndexEntry>() == 64);
-
 /// Transient row written to `shard_X.row.tmp`. The sort key tuple
 /// `(slot, av_id, av_offset)` lets the merge pass dedup last-write-wins
 /// across multiple append-vecs that stored the same pubkey.
@@ -86,9 +78,6 @@ pub fn data_path(base: &Path, shard: usize) -> std::path::PathBuf {
 }
 pub fn row_tmp_path(base: &Path, shard: usize) -> std::path::PathBuf {
     base.join(format!("shard_{:03}.row.tmp", shard))
-}
-pub fn owner_tmp_path(base: &Path, shard: usize) -> std::path::PathBuf {
-    base.join(format!("shard_{:03}.owner.tmp", shard))
 }
 
 /// Phase A writer. Owns `2 * SHARD_COUNT` BufWriter file handles and a

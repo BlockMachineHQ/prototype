@@ -42,7 +42,6 @@ pub struct OverlayFlushWorker {
 
 struct OverlayInner {
     base: Arc<AccountsStore>,
-    indexed_owners: Vec<Pubkey>,
     max_hot_accounts: usize,
     writes: RwLock<HashMap<Pubkey, HotEntry>>,
     /// The current (un-sealed) slot's net write-set, accumulated across every
@@ -87,15 +86,10 @@ enum HotEntry {
 }
 
 impl OverlayStore {
-    pub fn spawn(
-        base: Arc<AccountsStore>,
-        indexed_owners: Vec<Pubkey>,
-        max_hot_accounts: usize,
-    ) -> (Self, OverlayFlushWorker) {
+    pub fn spawn(base: Arc<AccountsStore>, max_hot_accounts: usize) -> (Self, OverlayFlushWorker) {
         let (flush_tx, flush_rx) = crossbeam_channel::unbounded();
         let inner = Arc::new(OverlayInner {
             base,
-            indexed_owners,
             max_hot_accounts,
             writes: RwLock::new(HashMap::new()),
             pending: Mutex::new(PendingSlot::default()),
@@ -264,7 +258,6 @@ fn flush_request(inner: &OverlayInner, request: FlushRequest) -> Result<()> {
         .collect();
     inner.base.commit_slot(
         request.slot,
-        &inner.indexed_owners,
         &writes,
         &request.deletes,
         request.checkpoint.as_ref(),
@@ -344,7 +337,6 @@ mod tests {
         let pubkey = Pubkey::new_unique();
         base.commit_slot(
             1,
-            &[],
             &[AccountWrite {
                 pubkey,
                 lamports: 10,
@@ -422,7 +414,6 @@ mod tests {
         let (flush_tx, flush_rx) = crossbeam_channel::unbounded();
         let inner = Arc::new(OverlayInner {
             base,
-            indexed_owners: Vec::new(),
             max_hot_accounts: 1024,
             writes: RwLock::new(HashMap::new()),
             pending: Mutex::new(PendingSlot::default()),

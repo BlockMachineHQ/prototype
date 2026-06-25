@@ -21,7 +21,6 @@ use solana_epoch_schedule::EpochSchedule;
 use solana_leader_schedule::LeaderSchedule;
 use solana_net_utils::PortRange;
 use solana_pubkey::{Pubkey, pubkey};
-use solana_sdk_ids::{stake, vote};
 
 /// `SysvarC1ock11111111111111111111111111111111`
 const CLOCK_ID: Pubkey = pubkey!("SysvarC1ock11111111111111111111111111111111");
@@ -123,13 +122,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // threads observe the same flag.
     let exit = Arc::new(AtomicBool::new(false));
 
-    // Only the leader-schedule bootstrap needs scan_by_owner today, and
-    // it asks for stake + vote. Indexing every owner would cost ~50 GiB
-    // of owner_index on mainnet for zero benefit. See
-    // `bm_snapshot::unpack` for the empty-filter (full-index) escape
-    // hatch.
-    let owner_filter: [Pubkey; 2] = [stake::id(), vote::id()];
-
     // ---- Phase 1: snapshot acquisition (reuse / unpack / fetch+unpack).
     //
     // Probe: if an existing rocksdb store at extract_dir/db/ already has
@@ -154,7 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         );
         metrics::set_phase(metrics::Phase::Unpack);
         (
-            bm_snapshot::unpack(&archive_paths, &extract_dir, &owner_filter)?,
+            bm_snapshot::unpack(&archive_paths, &extract_dir)?,
             None,
         )
     } else {
@@ -221,7 +213,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         );
 
         metrics::set_phase(metrics::Phase::Unpack);
-        let store = bm_snapshot::unpack(&archive_paths, &extract_dir, &owner_filter)?;
+        let store = bm_snapshot::unpack(&archive_paths, &extract_dir)?;
         (store, Some(spool))
     };
 
@@ -328,11 +320,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // reconnects so ingest can start immediately once the TVU sockets are
     // advertised.
     tracing::info!("phase 3: initializing replay driver");
-    let (overlay_store, overlay_flush) = bm_replay::OverlayStore::spawn(
-        store.clone(),
-        owner_filter.to_vec(),
-        REPLAY_MAX_HOT_ACCOUNTS,
-    );
+    let (overlay_store, overlay_flush) =
+        bm_replay::OverlayStore::spawn(store.clone(), REPLAY_MAX_HOT_ACCOUNTS);
     let overlay_store = Arc::new(overlay_store);
     let epoch_total_stake = u64::try_from(stats.total_effective_stake).unwrap_or(u64::MAX);
 

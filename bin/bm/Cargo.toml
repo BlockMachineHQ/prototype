@@ -18,21 +18,20 @@ bm-metrics = { workspace = true }
 bm-replay = { workspace = true }
 bm-shred = { workspace = true }
 bm-snapshot = { workspace = true }
-bm-store = { workspace = true }
 # RPC getSlotLeaders bootstrap + tip tracker for the parallel snapshot+spool
 # bootstrap (leader schedule for the download window, before the manifest lands).
 bm-rpc = { workspace = true }
 
-# AccountSharedData is what leaders::build consumes after we materialise
-# stake/vote owner scans from bm_store::AccountView. Clock + EpochSchedule
-# are bincode-deserialized straight from the sysvar account bodies.
+# AccountSharedData is what the leader schedule consumes (the manifest's frozen
+# vote accounts). Clock + EpochSchedule are bincode-deserialized straight from
+# the sysvar account bodies.
 solana-account = { workspace = true }
 solana-clock = { workspace = true }
 solana-epoch-schedule = { workspace = true }
 solana-gossip = { workspace = true }
 solana-keypair = { workspace = true }
-# Leader schedule construction (Spike #12). Built directly from raw stake
-# + vote accounts; no Bank / LeaderScheduleCache.
+# Leader schedule construction (Spike #12) from the manifest's frozen epoch
+# stakes; no Bank / LeaderScheduleCache.
 solana-leader-schedule = { workspace = true }
 # Re-exports `sigverify_shreds::SlotPubkeys` and the rest of the shred
 # crypto surface that `bm-shred` consumes.
@@ -40,8 +39,6 @@ solana-ledger = { workspace = true }
 solana-net-utils = { workspace = true }
 solana-nohash-hasher = { workspace = true }
 solana-pubkey = { workspace = true }
-solana-sdk-ids = { workspace = true }
-solana-stake-interface = { workspace = true }
 solana-vote = { workspace = true }
 
 bincode = { workspace = true }
