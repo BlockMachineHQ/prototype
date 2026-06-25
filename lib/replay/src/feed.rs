@@ -51,6 +51,16 @@ const REPLAY_VERIFY_THREADS: usize = 4;
 const REPLAY_EXEC_RESERVE_THREADS: usize = 2;
 const RATE_EMA_ALPHA: f64 = 0.3;
 const CAUGHT_UP_LAG_SLOTS: Slot = 50;
+/// How long the replay frontier may stand still — while the buffer still holds
+/// slots ahead of it — before the feed treats it as wedged rather than a normal
+/// repair-gated pause. During healthy catch-up the frontier advances every slot,
+/// so it never approaches this; only a slot the chain can never obtain (a
+/// non-canonical fork that dead-ended, or shreds aged out of repair) holds it.
+/// Generous so a merely slow-to-repair real slot isn't misjudged.
+const STALL_WEDGE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Rate-limit for the "stalled on an unobtainable slot" warning (the non-fork
+/// case, where repair might still recover the slot, so we warn but don't halt).
+const WEDGE_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
 enum ReplayFeedError {
@@ -329,6 +339,15 @@ fn run(
         fatal_halt(&exit);
     }
 
+    // Wedge detection: track when the frontier last advanced. If it stands still
+    // for STALL_WEDGE_TIMEOUT while the buffer still holds slots, replay is stuck
+    // on a slot it can never obtain — fatal if it's a non-canonical fork (bm has
+    // no fork choice and already committed a dead branch), a rate-limited warning
+    // otherwise (repair may still land the slot).
+    let mut last_advance_slot = driver.current_slot();
+    let mut last_advance_at = Instant::now();
+    let mut last_wedge_warn: Option<Instant> = None;
+
     while !exit.load(Ordering::Relaxed) {
         counter!(REPLAY_HEARTBEAT).increment(1);
         match rx.recv_timeout(RECV_TIMEOUT) {
@@ -375,7 +394,62 @@ fn run(
         }
 
         maybe_log(&mut stats, &slots, &driver, &oracle, &tip);
+
+        // Wedge check. Reset the clock whenever the frontier advances; otherwise,
+        // once it has been still past the timeout with a non-empty buffer, decide:
+        // a buffered slot ABOVE the frontier whose parent is BELOW it proves the
+        // chain forked below us and we followed the other (dead-ended) branch —
+        // halt; anything else is an unobtainable frontier slot — warn and keep
+        // trying.
+        let current = driver.current_slot();
+        if current != last_advance_slot {
+            last_advance_slot = current;
+            last_advance_at = Instant::now();
+            last_wedge_warn = None;
+        } else if !slots.is_empty() && last_advance_at.elapsed() >= STALL_WEDGE_TIMEOUT {
+            if let Some((sibling, fork_parent)) = detect_fork(&slots, current) {
+                tracing::error!(
+                    current_slot = current,
+                    stalled_secs = last_advance_at.elapsed().as_secs(),
+                    buffered_slots = slots.len(),
+                    fork_parent,
+                    canonical_sibling = sibling,
+                    "replay wedged on a NON-CANONICAL FORK: no progress past slot {current} for \
+                     {}s. Buffered slot {sibling} forks from {fork_parent} (below the frontier), \
+                     so the chain diverged at {fork_parent} and this replay followed a minority \
+                     branch the cluster skipped + abandoned. bm has no fork choice and already \
+                     committed the dead branch's state, so it cannot recover in place. Halting \
+                     rather than spinning in the void.",
+                    last_advance_at.elapsed().as_secs(),
+                );
+                fatal_halt(&exit);
+            } else if last_wedge_warn.is_none_or(|t| t.elapsed() >= WEDGE_WARN_INTERVAL) {
+                tracing::warn!(
+                    current_slot = current,
+                    stalled_secs = last_advance_at.elapsed().as_secs(),
+                    buffered_slots = slots.len(),
+                    "replay stalled: no progress past slot {current} for {}s with {} slots \
+                     buffered — the next chain slot has not been received and repair has not \
+                     landed it (may have aged out). Still trying.",
+                    last_advance_at.elapsed().as_secs(),
+                    slots.len(),
+                );
+                last_wedge_warn = Some(Instant::now());
+            }
+        }
     }
+}
+
+/// Wedge signature of a non-canonical fork: a buffered slot numbered ABOVE the
+/// frontier whose parent is BELOW it. That means the chain forked at that parent
+/// and this replay followed the other branch (which then dead-ended at the
+/// frontier); the buffered slot is the sibling branch that continues. Returns
+/// `(sibling_slot, fork_parent)`.
+fn detect_fork(slots: &BTreeMap<Slot, Slot>, current_slot: Slot) -> Option<(Slot, Slot)> {
+    slots
+        .iter()
+        .find(|&(&slot, &parent)| slot > current_slot && parent < current_slot)
+        .map(|(&slot, &parent)| (slot, parent))
 }
 
 /// Terminate the whole process on a fatal replay divergence. Mirrors agave:
@@ -924,5 +998,43 @@ fn update_ema(slot: &mut Option<f64>, sample: f64) -> f64 {
             *slot = Some(sample);
             sample
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_fork_flags_a_dead_branch_wedge() {
+        // Frontier stuck at 955 (followed the minority branch 952→953→954→955).
+        // The canonical sibling 957 forks from 952, which is below the frontier.
+        let mut slots = BTreeMap::new();
+        slots.insert(957, 952); // canonical child of 952, numbered above the frontier
+        slots.insert(958, 957);
+        slots.insert(960, 958);
+        assert_eq!(detect_fork(&slots, 955), Some((957, 952)));
+    }
+
+    #[test]
+    fn detect_fork_ignores_a_healthy_forward_buffer() {
+        // Frontier at 955; every buffered slot descends from the frontier or
+        // higher (normal catch-up backlog) — no slot forks from below it.
+        let mut slots = BTreeMap::new();
+        slots.insert(956, 955);
+        slots.insert(957, 956);
+        slots.insert(958, 957);
+        assert_eq!(detect_fork(&slots, 955), None);
+    }
+
+    #[test]
+    fn detect_fork_ignores_a_buffered_dead_fork_below_the_frontier() {
+        // A minority sibling that is itself BELOW the frontier (e.g. bm already
+        // moved past the fork point on the canonical branch) is not a wedge — it
+        // is just stale buffer, trimmed elsewhere. detect_fork only fires for a
+        // sibling numbered ABOVE the frontier (the chain continuing past us).
+        let mut slots = BTreeMap::new();
+        slots.insert(953, 952); // below frontier 955
+        assert_eq!(detect_fork(&slots, 955), None);
     }
 }
