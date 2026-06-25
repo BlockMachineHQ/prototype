@@ -175,6 +175,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             window.clone(),
             slot_pubkeys.clone(),
             complete_tx,
+            // Observe-only probe: no replay, no fork choice — blind frontier probe.
+            None,
             exit.clone(),
         )?;
         handles.push(repair_handle);

@@ -299,6 +299,38 @@ impl ShredWindow {
         Ok(Some((parent_slot, entries)))
     }
 
+    /// Decode a COMPLETE slot's entries WITHOUT consuming it — the slot's shreds
+    /// stay on disk and in the window for the real `take_slot` at replay. Used to
+    /// harvest vote transactions from blocks buffered AHEAD of the replay frontier
+    /// (fork-choice confirmation), at the cost of a second deshred of those slots.
+    /// Returns `None` when the slot is absent or not yet complete — there are no
+    /// votes to harvest from it yet.
+    pub fn peek_entries(&self, slot: Slot) -> Result<Option<Vec<Entry>>> {
+        let (completed_data_indexes, locations, segments_dir) = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.writer.flush()?;
+            let Some(meta) = inner.slots.get(&slot) else {
+                return Ok(None);
+            };
+            if !meta.is_complete() {
+                return Ok(None);
+            }
+            let locations: Vec<_> = meta
+                .locations
+                .iter()
+                .map(|(&index, &loc)| (index, loc))
+                .collect();
+            (
+                meta.completed_data_indexes.clone(),
+                locations,
+                inner.segments_dir.clone(),
+            )
+        };
+        let payloads = read_payloads(&segments_dir, &locations)?;
+        let entries = decode_slot_entries(slot, payloads, &completed_data_indexes)?;
+        Ok(Some(entries))
+    }
+
     pub fn prune_below(&self, root: Slot) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
         inner.root = root;
@@ -316,43 +348,74 @@ impl ShredWindow {
         Ok(())
     }
 
+    /// `confirmed_chain` is the fork-choice confirmed chain from root upward
+    /// (`[root, c1, c2, …]`, consecutive entries parent/child). It is the ONLY
+    /// thing that justifies treating a slot as skipped: the interior of every
+    /// confirmed edge is provably absent on the canonical fork, so those slots are
+    /// excluded from repair, and forward probing starts above the confirmed tip
+    /// instead of root+1 — this is what stops repair endlessly chasing
+    /// cluster-skipped slots. Pass an empty slice (bootstrap, no fork choice) to
+    /// get the legacy root-anchored blind probe.
     pub fn repair_targets(
         &self,
         max_slots: usize,
         max_missing_per_slot: usize,
         frontier_probe: usize,
+        confirmed_chain: &[Slot],
     ) -> Vec<RepairTarget> {
         let inner = self.inner.lock().unwrap();
+
+        // Provably-skipped interior of the confirmed chain + the confirmed tip
+        // (the floor for forward probing). Below the tip the canonical chain is
+        // settled, so nothing there needs probing and the gaps must not be chased.
+        let confirmed_tip = confirmed_chain
+            .last()
+            .copied()
+            .unwrap_or(inner.root)
+            .max(inner.root);
+        let mut skipped: BTreeSet<Slot> = BTreeSet::new();
+        for pair in confirmed_chain.windows(2) {
+            for gap in (pair[0].saturating_add(1))..pair[1] {
+                skipped.insert(gap);
+            }
+        }
+
         let mut wanted: BTreeSet<Slot> = inner
             .slots
             .iter()
-            .filter_map(|(&slot, meta)| (!meta.is_complete() && slot > inner.root).then_some(slot))
+            .filter_map(|(&slot, meta)| {
+                (!meta.is_complete() && slot > inner.root && !skipped.contains(&slot))
+                    .then_some(slot)
+            })
             .collect();
 
         for meta in inner.slots.values() {
-            if let Some(parent_slot) = meta.parent_slot {
-                if parent_slot > inner.root {
-                    match inner.slots.get(&parent_slot) {
-                        Some(parent) if parent.is_complete() => {}
-                        _ => {
-                            wanted.insert(parent_slot);
-                        }
+            if let Some(parent_slot) = meta.parent_slot
+                && parent_slot > inner.root
+                && !skipped.contains(&parent_slot)
+            {
+                match inner.slots.get(&parent_slot) {
+                    Some(parent) if parent.is_complete() => {}
+                    _ => {
+                        wanted.insert(parent_slot);
                     }
                 }
             }
         }
 
         // Frontier probe: proactively target the next `frontier_probe` *unknown*
-        // slots just above root. Without this an empty window never bootstraps —
-        // `repair_targets` would only ever expand slots we already hold a shred
-        // for, but on a fresh snapshot nothing seeds the window (live turbine is
-        // out of the prefilter range), so replay can never advance past the
-        // snapshot slot. These slots hit the `else` arm below → a
+        // slots just above the confirmed tip. Without this an empty window never
+        // bootstraps — `repair_targets` would only ever expand slots we already
+        // hold a shred for, but on a fresh snapshot nothing seeds the window (live
+        // turbine is out of the prefilter range), so replay can never advance past
+        // the snapshot slot. These slots hit the `else` arm below → a
         // HighestWindowIndex(slot, 0) probe; responders reveal which slots exist
         // (mainnet skips some), and the real next slot's parent pointer lets the
-        // replay feed step over any skipped numbers. The probe window slides
-        // forward automatically as replay advances root (`prune_below`).
-        let mut slot = inner.root.saturating_add(1);
+        // replay feed step over any skipped numbers. Anchoring at the confirmed
+        // tip (not root) means once the canonical chain confirms past a skipped
+        // run, the probe marches forward instead of re-probing the dead gap every
+        // tick. The window slides forward automatically as replay advances root.
+        let mut slot = confirmed_tip.saturating_add(1);
         let mut probed = 0usize;
         let mut scanned = 0usize;
         let max_scan = frontier_probe.saturating_mul(4);
@@ -1022,11 +1085,11 @@ mod tests {
         let window = ShredWindow::open(&dir, 1024 * 1024, 100).unwrap();
 
         // Without a probe an empty window has nothing to repair → no bootstrap.
-        assert!(window.repair_targets(128, 16, 0).is_empty());
+        assert!(window.repair_targets(128, 16, 0, &[]).is_empty());
 
         // With a probe, the next N unknown slots above root become targets, each
         // a HighestWindowIndex(slot, 0) request to discover whether it exists.
-        let targets = window.repair_targets(128, 16, 4);
+        let targets = window.repair_targets(128, 16, 4, &[]);
         let slots: Vec<_> = targets.iter().map(|target| target.slot).collect();
         assert_eq!(slots, vec![101, 102, 103, 104]);
         assert!(
@@ -1037,11 +1100,27 @@ mod tests {
 
         // max_slots still caps the total fan-out.
         let capped: Vec<_> = window
-            .repair_targets(2, 16, 4)
+            .repair_targets(2, 16, 4, &[])
             .iter()
             .map(|target| target.slot)
             .collect();
         assert_eq!(capped, vec![101, 102]);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repair_targets_skip_confirmed_gaps_and_probe_above_tip() {
+        let dir = temp_dir();
+        // Root 100; the confirmed chain has stepped 100 → 105 (101-104 skipped).
+        let window = ShredWindow::open(&dir, 1024 * 1024, 100).unwrap();
+        let confirmed = [100u64, 105];
+
+        // Probe targets the next unknown slots ABOVE the confirmed tip (105),
+        // never re-probing the skipped 101-104.
+        let targets = window.repair_targets(128, 16, 4, &confirmed);
+        let slots: Vec<_> = targets.iter().map(|target| target.slot).collect();
+        assert_eq!(slots, vec![106, 107, 108, 109]);
 
         fs::remove_dir_all(dir).unwrap();
     }

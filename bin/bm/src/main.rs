@@ -4,14 +4,14 @@ mod metrics;
 mod tip;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use bm_gossip::GossipTable;
-use bm_shred::{ShredStage, ShredWindow, SlotComplete};
+use bm_shred::{ForkChoice, ShredStage, ShredWindow, SlotComplete};
 use bm_snapshot::{AccountsStore, ManifestSeed};
 use clap::Parser;
 use crossbeam_channel::Receiver;
@@ -567,6 +567,24 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         exit.clone(),
     ));
 
+    // Vote-driven fork choice, shared between the replay feed (which inserts
+    // completed slots, harvests confirming votes, and gates commit on
+    // confirmation) and steady-state repair (which steers requests at the
+    // confirmed chain instead of chasing skipped slots). Only built when stake
+    // data is present — without it nothing can confirm, so the feed falls back to
+    // legacy lowest-child selection and repair to the blind frontier probe.
+    let fork_choice: Option<Arc<Mutex<ForkChoice>>> = if bankhash_enabled {
+        driver
+            .epoch_stake_weights()
+            .map(|(stakes, total)| Arc::new(Mutex::new(ForkChoice::new(bank_slot, stakes, total))))
+    } else {
+        None
+    };
+    tracing::info!(
+        fork_choice_enabled = fork_choice.is_some(),
+        "fork choice ready",
+    );
+
     stage.attach_thread(bm_replay::spawn_feed(
         decoded_rx,
         shred_window.clone(),
@@ -574,6 +592,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         stage.filter.clone(),
         seed,
         tip_slot,
+        fork_choice.clone(),
         exit.clone(),
         replay_exec_threads,
     ));
@@ -591,6 +610,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             shred_window.clone(),
             stage.slot_pubkeys.clone(),
             stage.completion_sender(),
+            fork_choice.clone(),
             exit.clone(),
         )?;
         stage.attach_thread(repair_thread);
@@ -815,6 +835,10 @@ fn start_spool(
             window.clone(),
             stage.slot_pubkeys.clone(),
             stage.completion_sender(),
+            // No fork choice during the download: replay is idle, there are no
+            // votes to confirm against, and the blind frontier probe is exactly
+            // what's needed to discover + backfill the whole [snapshot, tip] gap.
+            None,
             repair_stop.clone(),
         )?;
         tracing::info!(

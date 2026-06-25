@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ::metrics::{counter, gauge};
-use bm_shred::{ShredFilterState, ShredWindow, SlotComplete};
+use bm_shred::{ForkChoice, ShredFilterState, ShredWindow, SlotComplete};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -23,20 +23,28 @@ use crate::locks::{EntryLocks, LockError, schedule_levels};
 use crate::metrics::{
     BANKHASH_CLUSTER_ONLY, BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED,
     BANKHASH_PENDING, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO, CATCHUP_SECONDS,
-    OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_ERROR, OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS,
-    REPLAY_APPLY_WRITES_NS, REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS,
-    REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN, REPLAY_CURRENT_SLOT, REPLAY_ENTRIES,
-    REPLAY_EXEC_GROUPS, REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS, REPLAY_EXECUTE_COMMIT_NS,
-    REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS, REPLAY_FINALIZE_SLOT_NS, REPLAY_HEARTBEAT,
-    REPLAY_LAG_SLOTS, REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS,
-    REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS,
-    REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, TIP_SLOTS_PER_SEC,
+    FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_TRACKED_SLOTS, OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_ERROR,
+    OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS, REPLAY_APPLY_WRITES_NS,
+    REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS, REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN,
+    REPLAY_CURRENT_SLOT, REPLAY_ENTRIES, REPLAY_EXEC_GROUPS, REPLAY_EXECUTE_BATCHES,
+    REPLAY_EXECUTE_CHECK_NS, REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS,
+    REPLAY_FINALIZE_SLOT_NS, REPLAY_GATE_WAITING, REPLAY_HEARTBEAT, REPLAY_LAG_SLOTS,
+    REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SLOTS,
+    REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_TAKE_SLOT_NS,
+    REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const LOG_CADENCE: Duration = Duration::from_secs(10);
+/// How many completed slots above the frontier to peek for confirming votes each
+/// selection pass. A vote for slot S lands in its descendants S+1…S+~30, so to
+/// confirm the frontier's next child the harvest must reach a few tens of slots
+/// past it; 128 covers that with margin (incl. multi-slot skip runs) while
+/// bounding the per-pass peek scan. Each completed slot is peeked at most once
+/// (tracked in `harvested`), so this caps confirmation *latency*, not total cost.
+const HARVEST_WINDOW: Slot = 128;
 /// Max (slot → parent) reorder hints buffered ahead of the replay frontier.
 /// Sized to hold a full parallel-bootstrap spool: replay starts at the snapshot
 /// slot `S` and must buffer every completed slot up to the live tip
@@ -254,12 +262,25 @@ pub fn spawn_feed(
     filter: ShredFilterState,
     initial: BTreeMap<Slot, Slot>,
     tip: Arc<AtomicU64>,
+    fork_choice: Option<Arc<Mutex<ForkChoice>>>,
     exit: Arc<AtomicBool>,
     exec_threads: usize,
 ) -> JoinHandle<()> {
     Builder::new()
         .name("bmReplayFeed".into())
-        .spawn(move || run(rx, window, driver, filter, initial, tip, exit, exec_threads))
+        .spawn(move || {
+            run(
+                rx,
+                window,
+                driver,
+                filter,
+                initial,
+                tip,
+                fork_choice,
+                exit,
+                exec_threads,
+            )
+        })
         .expect("spawn replay feed")
 }
 
@@ -271,6 +292,7 @@ fn run(
     filter: ShredFilterState,
     initial: BTreeMap<Slot, Slot>,
     tip: Arc<AtomicU64>,
+    fork_choice: Option<Arc<Mutex<ForkChoice>>>,
     exit: Arc<AtomicBool>,
     exec_threads: usize,
 ) {
@@ -318,6 +340,21 @@ fn run(
         oracle.observe_computed(slot, hash);
     }
 
+    // Vote-driven fork choice (when present): replay only commits a child of the
+    // frontier once cluster votes duplicate-confirm it, so bm never follows a
+    // dead/abandoned branch. Seed it with the spool's (slot → parent) edges so the
+    // tree is whole before the first selection. Absent (`None`) when bank-hash /
+    // stake data is unavailable — then there is nothing to confirm against and the
+    // feed falls back to legacy lowest-child selection.
+    if let Some(fc) = &fork_choice {
+        let mut guard = fc.lock().unwrap();
+        for (&slot, &parent) in &slots {
+            guard.insert(slot, parent);
+        }
+    }
+    // Completed slots already peeked for votes (peek each at most once).
+    let mut harvested: HashSet<Slot> = HashSet::new();
+
     // Drop any seeded slots at/below the snapshot slot + cap the buffer, then
     // replay whatever is already parent-contiguous from the snapshot slot before
     // blocking on the live stream. With a spool seed nothing is usually ready yet
@@ -333,17 +370,20 @@ fn run(
         &exec_pool,
         &mut stats,
         &mut oracle,
+        fork_choice.as_deref(),
+        &mut harvested,
         &tip,
     ) {
         tracing::error!(%error, "replay feed halted — fatal divergence");
         fatal_halt(&exit);
     }
 
-    // Wedge detection: track when the frontier last advanced. If it stands still
-    // for STALL_WEDGE_TIMEOUT while the buffer still holds slots, replay is stuck
-    // on a slot it can never obtain — fatal if it's a non-canonical fork (bm has
-    // no fork choice and already committed a dead branch), a rate-limited warning
-    // otherwise (repair may still land the slot).
+    // Wedge detection: track when the frontier last advanced. The meaning of a
+    // stall depends on whether fork choice is active. WITHOUT it (legacy mode) a
+    // stall past STALL_WEDGE_TIMEOUT with a buffered fork signature is fatal — bm
+    // committed a dead branch and cannot recover. WITH it, replay legitimately
+    // *waits* at the frontier for confirmation, so a stall is benign (waiting for
+    // votes or for repair to land the confirmed child) and only warned, never fatal.
     let mut last_advance_slot = driver.current_slot();
     let mut last_advance_at = Instant::now();
     let mut last_wedge_warn: Option<Instant> = None;
@@ -371,6 +411,9 @@ fn run(
                     }
                 } else {
                     slots.insert(slot, complete.parent_slot);
+                    if let Some(fc) = &fork_choice {
+                        fc.lock().unwrap().insert(slot, complete.parent_slot);
+                    }
                 }
 
                 trim_slots(&mut slots, driver.current_slot(), &mut stats);
@@ -383,6 +426,8 @@ fn run(
                     &exec_pool,
                     &mut stats,
                     &mut oracle,
+                    fork_choice.as_deref(),
+                    &mut harvested,
                     &tip,
                 ) {
                     tracing::error!(%error, "replay feed halted — fatal divergence");
@@ -393,21 +438,49 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
-        maybe_log(&mut stats, &slots, &driver, &oracle, &tip);
+        maybe_log(
+            &mut stats,
+            &slots,
+            &driver,
+            &oracle,
+            fork_choice.as_deref(),
+            &tip,
+        );
 
         // Wedge check. Reset the clock whenever the frontier advances; otherwise,
-        // once it has been still past the timeout with a non-empty buffer, decide:
-        // a buffered slot ABOVE the frontier whose parent is BELOW it proves the
-        // chain forked below us and we followed the other (dead-ended) branch —
-        // halt; anything else is an unobtainable frontier slot — warn and keep
-        // trying.
+        // once it has been still past the timeout with a non-empty buffer, react.
         let current = driver.current_slot();
         if current != last_advance_slot {
             last_advance_slot = current;
             last_advance_at = Instant::now();
             last_wedge_warn = None;
         } else if !slots.is_empty() && last_advance_at.elapsed() >= STALL_WEDGE_TIMEOUT {
-            if let Some((sibling, fork_parent)) = detect_fork(&slots, current) {
+            if fork_choice.is_some() {
+                // With fork choice, standing still at the frontier is the EXPECTED
+                // behavior while waiting for the canonical child to duplicate-
+                // confirm (or for repair to land its block) — bm deliberately
+                // refuses to commit an unconfirmed child it cannot roll back. A
+                // buffered slot forking from below the frontier is just an
+                // abandoned minority branch we correctly did not follow, NOT a
+                // wedge. So never halt here; only warn for visibility.
+                if last_wedge_warn.is_none_or(|t| t.elapsed() >= WEDGE_WARN_INTERVAL) {
+                    tracing::warn!(
+                        current_slot = current,
+                        stalled_secs = last_advance_at.elapsed().as_secs(),
+                        buffered_slots = slots.len(),
+                        "replay paused at frontier {current} for {}s: no child has duplicate-\
+                         confirmed yet (waiting on cluster votes and/or repair of the confirmed \
+                         child's block). Benign with fork choice; still making confirmation \
+                         progress as votes arrive.",
+                        last_advance_at.elapsed().as_secs(),
+                    );
+                    last_wedge_warn = Some(Instant::now());
+                }
+            } else if let Some((sibling, fork_parent)) = detect_fork(&slots, current) {
+                // Legacy (no fork choice): a buffered slot ABOVE the frontier whose
+                // parent is BELOW it proves the chain forked below us and we
+                // followed the other (dead-ended) branch — fatal, bm already
+                // committed the dead branch and cannot recover in place.
                 tracing::error!(
                     current_slot = current,
                     stalled_secs = last_advance_at.elapsed().as_secs(),
@@ -477,18 +550,19 @@ fn replay_ready_slots(
     exec_pool: &ThreadPool,
     stats: &mut FeedStats,
     oracle: &mut Oracle,
+    fork_choice: Option<&Mutex<ForkChoice>>,
+    harvested: &mut HashSet<Slot>,
     tip: &AtomicU64,
 ) -> Result<(), ReplayFeedError> {
     loop {
         let parent = driver.current_slot();
-        let mut ready_slot = None;
-        for (&slot, &parent_slot) in slots.iter() {
-            if parent_slot == parent {
-                ready_slot = Some(slot);
-                break;
-            }
+        // Confirmation-gated path: harvest the confirming votes that live in
+        // buffered descendant blocks before deciding, so the canonical child can
+        // cross 52% and be selected this pass.
+        if let Some(fc) = fork_choice {
+            harvest_votes(parent, window, slots, fc, harvested);
         }
-        let Some(slot) = ready_slot else {
+        let Some(slot) = select_next(fork_choice, slots, parent) else {
             return Ok(());
         };
 
@@ -531,6 +605,10 @@ fn replay_ready_slots(
         filter.set_max_slot(slot.saturating_add(1024));
         window.prune_below(slot)?;
         oracle.prune_below(slot);
+        if let Some(fc) = fork_choice {
+            fc.lock().unwrap().set_root(slot);
+        }
+        harvested.retain(|s| *s > slot);
 
         // Emit periodic metrics from inside the replay loop, not just the outer
         // recv loop. A parallel-bootstrap hand-off seeds thousands of contiguous
@@ -541,7 +619,79 @@ fn replay_ready_slots(
         // to LOG_CADENCE, so calling it per slot is cheap (an early return) yet
         // keeps the dashboard live throughout catch-up.
         counter!(REPLAY_HEARTBEAT).increment(1);
-        maybe_log(stats, slots, driver, oracle, tip);
+        maybe_log(stats, slots, driver, oracle, fork_choice, tip);
+    }
+}
+
+/// Choose the next slot to commit from the frontier `parent`.
+///
+/// WITH fork choice: the duplicate-confirmed child whose block is buffered, or
+/// `None` to wait. bm cannot roll back a commit, so it commits ONLY a confirmed
+/// child — even a lone, uncontested child waits for 52%, because "the dead child
+/// usually arrives first" and an unconfirmed lone child may be an abandoned
+/// branch. A child confirmed by votes but not yet received (not in `slots`) also
+/// waits — for repair to land its block.
+///
+/// WITHOUT fork choice (no stake data to confirm against): the lowest buffered
+/// child of the frontier, in legacy parent-contiguous order.
+fn select_next(
+    fork_choice: Option<&Mutex<ForkChoice>>,
+    slots: &BTreeMap<Slot, Slot>,
+    parent: Slot,
+) -> Option<Slot> {
+    match fork_choice {
+        Some(fc) => {
+            let child = fc.lock().unwrap().confirmed_child(parent)?;
+            slots.contains_key(&child).then_some(child)
+        }
+        None => slots
+            .iter()
+            .find_map(|(&slot, &parent_slot)| (parent_slot == parent).then_some(slot)),
+    }
+}
+
+/// Peek completed buffered blocks in `(frontier, frontier + HARVEST_WINDOW]` and
+/// fold their vote transactions into fork choice, so the canonical child of the
+/// frontier can duplicate-confirm before bm commits it. Each completed slot is
+/// peeked at most once (`harvested`), giving the accepted ~2× deshred of those
+/// slots — cheap vs execution, and bounded to the window. Vote extraction is
+/// ALT-free (votes carry their account in static keys), so peeking a slot bm has
+/// not yet prepared sysvars/ALTs for is safe. The window lock is released by
+/// `peek_entries` before fork choice is locked, so the two locks never nest.
+fn harvest_votes(
+    frontier: Slot,
+    window: &ShredWindow,
+    slots: &BTreeMap<Slot, Slot>,
+    fork_choice: &Mutex<ForkChoice>,
+    harvested: &mut HashSet<Slot>,
+) {
+    let hi = frontier.saturating_add(HARVEST_WINDOW);
+    let pending: Vec<Slot> = slots
+        .range(frontier.saturating_add(1)..=hi)
+        .map(|(&slot, _)| slot)
+        .filter(|slot| !harvested.contains(slot))
+        .collect();
+    for slot in pending {
+        match window.peek_entries(slot) {
+            Ok(Some(entries)) => {
+                let mut fc = fork_choice.lock().unwrap();
+                for entry in &entries {
+                    for tx in &entry.transactions {
+                        if let Some((voter, voted_slot, hash)) = oracle::vote_bank_hash_versioned(tx)
+                        {
+                            fc.add_vote(voter, voted_slot, hash);
+                        }
+                    }
+                }
+                drop(fc);
+                harvested.insert(slot);
+            }
+            // Not complete yet (or just pruned) — retry on a later pass.
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(slot, %error, "vote-harvest peek failed");
+            }
+        }
     }
 }
 
@@ -795,8 +945,16 @@ fn sanitize_and_verify_entry(
 
 fn trim_slots(slots: &mut BTreeMap<Slot, Slot>, current_slot: Slot, stats: &mut FeedStats) {
     slots.retain(|slot, _| *slot > current_slot);
+    // On overflow drop the HIGHEST (furthest-ahead) slots, never the lowest.
+    // Under confirmation gating the feed holds completed slots above the frontier
+    // longer while their child confirms; the lowest of those is exactly the next
+    // fork candidate replay is waiting on, so `pop_first` would strand the
+    // frontier. The highest buffered slots are the least urgent (replay reaches
+    // them last) and are cheaply re-obtained from turbine/repair if the backlog
+    // ever recovers. A buffer this deep means replay has fallen catastrophically
+    // behind real time — a separate go/no-go failure.
     while slots.len() > MAX_BUFFERED_SLOTS {
-        slots.pop_first();
+        slots.pop_last();
         stats.buffered_slots_dropped += 1;
     }
 }
@@ -806,6 +964,7 @@ fn maybe_log(
     slots: &BTreeMap<Slot, Slot>,
     driver: &ReplayDriver,
     oracle: &Oracle,
+    fork_choice: Option<&Mutex<ForkChoice>>,
     tip: &AtomicU64,
 ) {
     if stats.last_log.elapsed() < LOG_CADENCE {
@@ -820,6 +979,25 @@ fn maybe_log(
         .iter()
         .find_map(|(&slot, &parent_slot)| (parent_slot == current_slot).then_some(slot));
     let ostats = oracle.stats();
+
+    // Fork-choice state (when active): the confirmed canonical tip, tree size, and
+    // whether replay is holding for confirmation. `gate_waiting` is the benign
+    // confirmation pause — distinct from `parent_stall`, which flags a missing
+    // block. A confirmed child of the frontier that bm has not yet committed means
+    // it is about to; no confirmed child while the buffer is non-empty means the
+    // gate is waiting on votes/repair.
+    let (fc_confirmed_tip, fc_tracked, gate_waiting) = match fork_choice {
+        Some(fc) => {
+            let guard = fc.lock().unwrap();
+            let waiting = guard.confirmed_child(current_slot).is_none() && !slots.is_empty();
+            (
+                Some(guard.confirmed_tip()),
+                Some(guard.tracked_slots()),
+                waiting,
+            )
+        }
+        None => (None, None, false),
+    };
 
     let replay_rate = update_ema(
         &mut stats.catchup.replay_slots_per_sec,
@@ -920,6 +1098,13 @@ fn maybe_log(
     let parent_stalled =
         next_replayable.is_none() && !slots.is_empty() && stats.slots_replayed == 0;
     gauge!(REPLAY_PARENT_STALL).set(parent_stalled as u8 as f64);
+    gauge!(REPLAY_GATE_WAITING).set(gate_waiting as u8 as f64);
+    if let Some(confirmed_tip) = fc_confirmed_tip {
+        gauge!(FORKCHOICE_CONFIRMED_TIP).set(confirmed_tip as f64);
+    }
+    if let Some(tracked) = fc_tracked {
+        gauge!(FORKCHOICE_TRACKED_SLOTS).set(tracked as f64);
+    }
     counter!(BANKHASH_MATCHED).absolute(ostats.matched);
     counter!(BANKHASH_MISMATCHED).absolute(ostats.mismatched);
     counter!(BANKHASH_CLUSTER_ONLY).absolute(ostats.cluster_only);
@@ -1036,5 +1221,77 @@ mod tests {
         let mut slots = BTreeMap::new();
         slots.insert(953, 952); // below frontier 955
         assert_eq!(detect_fork(&slots, 955), None);
+    }
+
+    use std::collections::HashMap;
+
+    use solana_hash::Hash;
+    use solana_pubkey::Pubkey;
+
+    fn stakes_10() -> (HashMap<Pubkey, u64>, u64) {
+        let mut m = HashMap::new();
+        for i in 0..10u8 {
+            m.insert(Pubkey::new_from_array([i; 32]), 10);
+        }
+        (m, 100)
+    }
+    fn confirm(fc: &Mutex<ForkChoice>, slot: Slot, voters: u8) {
+        let mut g = fc.lock().unwrap();
+        for i in 0..voters {
+            g.add_vote(Pubkey::new_from_array([i; 32]), slot, Hash::new_from_array([1; 32]));
+        }
+    }
+
+    #[test]
+    fn legacy_select_next_takes_lowest_child() {
+        // No fork choice → lowest buffered child of the frontier, contiguous order.
+        let mut slots = BTreeMap::new();
+        slots.insert(101, 100);
+        slots.insert(102, 100); // sibling; lower (101) must win
+        slots.insert(103, 101);
+        assert_eq!(select_next(None, &slots, 100), Some(101));
+        // Nothing descends from 104 → wait.
+        assert_eq!(select_next(None, &slots, 104), None);
+    }
+
+    #[test]
+    fn gated_select_next_waits_until_confirmed() {
+        let (stakes, total) = stakes_10();
+        let fc = Mutex::new(ForkChoice::new(100, stakes, total));
+        let mut slots = BTreeMap::new();
+        slots.insert(101, 100);
+        fc.lock().unwrap().insert(101, 100);
+        // Buffered but unconfirmed → the gate holds (a lone child is NOT enough).
+        assert_eq!(select_next(Some(&fc), &slots, 100), None);
+        confirm(&fc, 101, 6); // 60 stake > 52
+        assert_eq!(select_next(Some(&fc), &slots, 100), Some(101));
+    }
+
+    #[test]
+    fn gated_select_next_skips_dead_branch_for_canonical_sibling() {
+        // The wedge scenario: frontier 952; bm buffered a dead child 953 and the
+        // canonical 957 (which skipped 954-956). Votes confirm only 957, so the
+        // gate selects 957 and never the lower dead 953.
+        let (stakes, total) = stakes_10();
+        let fc = Mutex::new(ForkChoice::new(952, stakes, total));
+        let mut slots = BTreeMap::new();
+        for (slot, parent) in [(953u64, 952u64), (957, 952)] {
+            slots.insert(slot, parent);
+            fc.lock().unwrap().insert(slot, parent);
+        }
+        confirm(&fc, 957, 6);
+        assert_eq!(select_next(Some(&fc), &slots, 952), Some(957));
+    }
+
+    #[test]
+    fn gated_select_next_waits_for_confirmed_block_to_arrive() {
+        // A child can confirm from votes before its own block is received; the gate
+        // must still wait (we cannot replay a block we do not have).
+        let (stakes, total) = stakes_10();
+        let fc = Mutex::new(ForkChoice::new(100, stakes, total));
+        let slots = BTreeMap::new(); // 101's block not buffered yet
+        fc.lock().unwrap().insert(101, 100);
+        confirm(&fc, 101, 6);
+        assert_eq!(select_next(Some(&fc), &slots, 100), None);
     }
 }

@@ -42,6 +42,11 @@ pub const REPLAY_EXEC_GROUPS: &str = "bm_replay_exec_groups_total";
 pub const REPLAY_APPLY_WRITES_CALLS: &str = "bm_replay_apply_writes_calls_total";
 pub const REPLAY_STAGED_WRITES: &str = "bm_replay_staged_writes_total";
 
+// ---- vote-driven fork choice (confirmation-gated selection) ----
+pub const FORKCHOICE_CONFIRMED_TIP: &str = "bm_forkchoice_confirmed_tip";
+pub const FORKCHOICE_TRACKED_SLOTS: &str = "bm_forkchoice_tracked_slots";
+pub const REPLAY_GATE_WAITING: &str = "bm_replay_gate_waiting";
+
 // ---- vote oracle (bank-hash reconciliation) ----
 pub const BANKHASH_MATCHED: &str = "bm_bankhash_matched_total";
 pub const BANKHASH_MISMATCHED: &str = "bm_bankhash_mismatched_total";
@@ -164,6 +169,19 @@ pub fn describe() {
     describe_counter!(
         REPLAY_STAGED_WRITES,
         "Account writes staged into the replay overlay before durable flush"
+    );
+
+    describe_gauge!(
+        FORKCHOICE_CONFIRMED_TIP,
+        "Highest slot the cluster has duplicate-confirmed (52% stake) on the canonical chain from the replay frontier"
+    );
+    describe_gauge!(
+        FORKCHOICE_TRACKED_SLOTS,
+        "Slots tracked in the fork-choice tree (completed blocks above the frontier)"
+    );
+    describe_gauge!(
+        REPLAY_GATE_WAITING,
+        "1 when replay is holding at the frontier because no child has duplicate-confirmed yet (benign confirmation wait, not a wedge)"
     );
 
     describe_counter!(

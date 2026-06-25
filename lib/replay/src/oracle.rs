@@ -32,8 +32,10 @@ use std::collections::{HashMap, HashSet};
 
 use solana_clock::Slot;
 use solana_hash::Hash;
+use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
 use solana_svm_transaction::svm_transaction::SVMTransaction;
+use solana_transaction::{Transaction, versioned::VersionedTransaction};
 use solana_vote::vote_parser;
 
 /// agave `replay_stage::SWITCH_FORK_THRESHOLD` (`core/src/consensus.rs`).
@@ -57,6 +59,43 @@ const DUPLICATE_THRESHOLD: f64 = 1.0 - SWITCH_FORK_THRESHOLD - DUPLICATE_LIVENES
 pub fn vote_bank_hash(tx: &impl SVMTransaction) -> Option<(Pubkey, Slot, Hash)> {
     let (vote_account, vote, _switch_proof, _signature) =
         vote_parser::parse_sanitized_vote_transaction(tx)?;
+    let (slot, hash) = vote.last_voted_slot_hash()?;
+    Some((vote_account, slot, hash))
+}
+
+/// Same `(vote_account, last_voted_slot, attested_bank_hash)` triple as
+/// [`vote_bank_hash`], but extracted from a RAW `VersionedTransaction` read out of
+/// a block buffered AHEAD of the replay frontier — WITHOUT sanitizing or
+/// resolving address-lookup tables. This is what lets fork choice harvest the
+/// confirming votes for a slot before bm has replayed (and thus prepared the
+/// per-slot ALT state for) that region.
+///
+/// It is safe to skip ALT resolution because a vote transaction always carries
+/// the vote program and the vote account in its STATIC account keys — votes never
+/// route the vote account through a lookup table. We pre-filter on the static
+/// program id, then hand the legacy form to agave's own `parse_vote_transaction`.
+/// v0 vote transactions do not occur in practice (validators send legacy votes),
+/// so we skip them rather than fabricate an ALT context; a missed v0 vote can
+/// only *delay* a confirmation, never corrupt one.
+pub fn vote_bank_hash_versioned(tx: &VersionedTransaction) -> Option<(Pubkey, Slot, Hash)> {
+    let message = &tx.message;
+    // Cheap static-key pre-filter: is the first instruction to the vote program?
+    let instruction = message.instructions().first()?;
+    let program_id = message
+        .static_account_keys()
+        .get(usize::from(instruction.program_id_index))?;
+    if !solana_sdk_ids::vote::check_id(program_id) {
+        return None;
+    }
+    let VersionedMessage::Legacy(legacy_message) = message else {
+        return None;
+    };
+    let legacy = Transaction {
+        signatures: tx.signatures.clone(),
+        message: legacy_message.clone(),
+    };
+    let (vote_account, vote, _switch_proof, _signature) =
+        vote_parser::parse_vote_transaction(&legacy)?;
     let (slot, hash) = vote.last_voted_slot_hash()?;
     Some((vote_account, slot, hash))
 }

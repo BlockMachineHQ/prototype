@@ -8,6 +8,7 @@ use solana_ledger::shred::ShredFetchStats;
 use solana_net_utils::PortRange;
 
 pub mod decode;
+pub mod fork_choice;
 pub mod metrics;
 pub mod prefilter;
 pub mod receiver;
@@ -16,6 +17,7 @@ pub mod sigverify;
 pub mod socket;
 pub mod window;
 
+pub use fork_choice::ForkChoice;
 pub use prefilter::ShredFilterState;
 pub use sigverify::SharedSlotPubkeys;
 pub use window::{ShredWindow, SlotComplete, WindowError};

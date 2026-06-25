@@ -3,7 +3,7 @@ use std::{
     hash::{Hash as StdHash, Hasher},
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{Builder, JoinHandle},
@@ -44,6 +44,7 @@ use crate::{
         REPAIR_TARGET_MISSING_SHREDS, REPAIR_TARGET_SLOTS, REPAIR_TARGET_UNKNOWN_SLOTS,
         REPAIR_VERIFIED_PEERS, REPAIR_WINDOW_ERRORS,
     },
+    fork_choice::ForkChoice,
     sigverify::SharedSlotPubkeys,
     window::{InsertResult, RepairTarget, ShredWindow, SlotComplete, WindowError},
 };
@@ -171,6 +172,7 @@ impl RepairConfig {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     config: RepairConfig,
     cluster_info: Arc<ClusterInfo>,
@@ -178,6 +180,7 @@ pub fn spawn(
     window: ShredWindow,
     slot_pubkeys: SharedSlotPubkeys,
     complete_tx: Sender<SlotComplete>,
+    fork_choice: Option<Arc<Mutex<ForkChoice>>>,
     exit: Arc<AtomicBool>,
 ) -> std::io::Result<JoinHandle<()>> {
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port);
@@ -199,6 +202,7 @@ pub fn spawn(
                 window,
                 slot_pubkeys,
                 complete_tx,
+                fork_choice,
                 cache,
                 exit,
             )
@@ -319,6 +323,7 @@ fn run(
     window: ShredWindow,
     slot_pubkeys: SharedSlotPubkeys,
     complete_tx: Sender<SlotComplete>,
+    fork_choice: Option<Arc<Mutex<ForkChoice>>>,
     cache: Arc<RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>>,
     exit: Arc<AtomicBool>,
 ) {
@@ -396,6 +401,7 @@ fn run(
                 &cluster_info,
                 &identity,
                 &window,
+                fork_choice.as_deref(),
                 &mut in_flight,
                 &mut cooldowns,
                 &verified,
@@ -606,6 +612,7 @@ fn send_repair_requests(
     cluster_info: &ClusterInfo,
     identity: &Keypair,
     window: &ShredWindow,
+    fork_choice: Option<&Mutex<ForkChoice>>,
     in_flight: &mut HashMap<Nonce, InflightRequest>,
     cooldowns: &mut HashMap<RequestKey, Instant>,
     verified: &HashMap<SocketAddr, Instant>,
@@ -613,10 +620,20 @@ fn send_repair_requests(
     stats: &mut RepairStats,
     now: Instant,
 ) {
+    // Snapshot the confirmed canonical chain (lock fork choice briefly, clone a
+    // small Vec, release) so `repair_targets` can skip cluster-skipped gaps and
+    // anchor forward probing above the confirmed tip — instead of re-probing every
+    // skipped slot number forever. The two locks never nest: we drop fork choice
+    // before `repair_targets` takes the window lock. Empty when fork choice is
+    // absent (bootstrap repair), preserving the legacy root-anchored blind probe.
+    let confirmed_chain = fork_choice
+        .map(|fc| fc.lock().unwrap().confirmed_chain_from_root())
+        .unwrap_or_default();
     let targets = window.repair_targets(
         config.max_target_slots,
         MAX_MISSING_PER_SLOT,
         config.frontier_probe_slots,
+        &confirmed_chain,
     );
     record_repair_targets(&targets, stats);
     let Some(first) = targets.first() else {
