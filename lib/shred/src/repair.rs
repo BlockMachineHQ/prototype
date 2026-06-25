@@ -76,20 +76,25 @@ const MAX_REQUESTS_PER_TICK: usize = 2048;
 /// repair builds a lead/buffer ahead of replay instead of completing lock-step.
 /// Applied to data only; one discovery probe per slot is enough.
 const REQUEST_REDUNDANCY: usize = 3;
-const MAX_REPAIR_TARGET_SLOTS: usize = 1024;
+/// Steady-state default for the repair target-slot cap.
+const DEFAULT_MAX_REPAIR_TARGET_SLOTS: usize = 1024;
+/// Steady-state default number of unknown slots above root to proactively probe
+/// each tick so repair can bootstrap an empty window and drive forward catch-up.
+/// Discovery probes are sent BEFORE data-shred requests (see
+/// `send_repair_requests`) so a deep backlog of known-incomplete slots is always
+/// available to fill the send budget — a greedy lowest-first loop would otherwise
+/// spend the whole budget on the bottom few slots and never discover what lies
+/// ahead. See `ShredWindow::repair_targets`. Bootstrap backfill overrides this
+/// (see [`RepairConfig::bootstrap`]) to a much deeper frontier so the probe marches
+/// from the snapshot slot across the whole `[S, tip]` gap rather than stalling
+/// ~`frontier_probe*4` above the pinned root (window.rs caps the probe scan there).
+const DEFAULT_FRONTIER_PROBE_SLOTS: usize = 512;
 const MAX_MISSING_PER_SLOT: usize = 128;
 /// Keep exploring unverified peers until the verified pool reaches this size, so
 /// load spreads thinly (each peer throttles us if hit too hard). More verified
 /// peers = higher sustainable total request rate = faster catch-up. Mainnet has
 /// thousands of repair-capable peers; the pool plateaus at whatever is reachable.
 const VERIFIED_POOL_TARGET: usize = 4096;
-/// Number of unknown slots above root to proactively probe each tick so repair
-/// can bootstrap an empty window and drive forward catch-up. Discovery probes are
-/// sent BEFORE data-shred requests (see `send_repair_requests`) so a deep backlog
-/// of known-incomplete slots is always available to fill the send budget — a
-/// greedy lowest-first loop would otherwise spend the whole budget on the bottom
-/// few slots and never discover what lies ahead. See `ShredWindow::repair_targets`.
-const FRONTIER_PROBE_SLOTS: usize = 512;
 const REQUEST_COOLDOWN: Duration = Duration::from_millis(500);
 // Bound in_flight (and retry a lost request promptly): at high send rates a 20 s
 // expiry let in_flight balloon into the 10⁴–10⁵ range, and the per-tick `retain`
@@ -118,6 +123,52 @@ const SIGVERIFY_CACHE_CAPACITY: usize = 8 * 1024;
 pub struct RepairConfig {
     pub port: u16,
     pub validators: Vec<Pubkey>,
+    /// How many unknown slots above root the frontier probe may discover per tick.
+    /// Steady-state uses [`DEFAULT_FRONTIER_PROBE_SLOTS`]; bootstrap backfill sets
+    /// this deep enough to span the whole `[S, tip]` gap.
+    pub frontier_probe_slots: usize,
+    /// Cap on repair target slots returned per tick (`window.repair_targets`).
+    pub max_target_slots: usize,
+    /// Optional hard cap on requests sent per tick, overriding the pool-scaled
+    /// budget's upper bound. `None` = full-tilt (pool-scaled up to
+    /// [`MAX_REQUESTS_PER_TICK`]). Set during bootstrap as a throttle valve so
+    /// repair's NIC/CPU draw can be dialed down if it starves the snapshot
+    /// download/unpack — the critical path that gates replay even starting.
+    pub max_requests_per_tick: Option<usize>,
+}
+
+impl RepairConfig {
+    /// Steady-state repair (post-hand-off / reuse path): the tuned catch-up
+    /// defaults from the throughput work.
+    pub fn steady_state(port: u16, validators: Vec<Pubkey>) -> Self {
+        Self {
+            port,
+            validators,
+            frontier_probe_slots: DEFAULT_FRONTIER_PROBE_SLOTS,
+            max_target_slots: DEFAULT_MAX_REPAIR_TARGET_SLOTS,
+            max_requests_per_tick: None,
+        }
+    }
+
+    /// Bootstrap backfill repair (runs during the snapshot download): a deep
+    /// frontier so the probe marches the whole `[S, tip]` gap, plus an optional
+    /// per-tick request cap to protect the download/unpack critical path.
+    pub fn bootstrap(
+        port: u16,
+        validators: Vec<Pubkey>,
+        frontier_probe_slots: usize,
+        max_requests_per_tick: Option<usize>,
+    ) -> Self {
+        Self {
+            port,
+            validators,
+            frontier_probe_slots,
+            // The target cap must be at least as deep as the probe, or
+            // `repair_targets` would truncate the discovered frontier.
+            max_target_slots: frontier_probe_slots.max(DEFAULT_MAX_REPAIR_TARGET_SLOTS),
+            max_requests_per_tick,
+        }
+    }
 }
 
 pub fn spawn(
@@ -563,9 +614,9 @@ fn send_repair_requests(
     now: Instant,
 ) {
     let targets = window.repair_targets(
-        MAX_REPAIR_TARGET_SLOTS,
+        config.max_target_slots,
         MAX_MISSING_PER_SLOT,
-        FRONTIER_PROBE_SLOTS,
+        config.frontier_probe_slots,
     );
     record_repair_targets(&targets, stats);
     let Some(first) = targets.first() else {
@@ -586,9 +637,16 @@ fn send_repair_requests(
 
     // Scale the per-tick send budget with the verified pool so per-peer load
     // stays under the throttle onset regardless of pool size. While the pool is
-    // still small (bootstrap), MIN keeps exploration flowing to grow it.
+    // still small (bootstrap), MIN keeps exploration flowing to grow it. An
+    // explicit `max_requests_per_tick` (bootstrap throttle valve) overrides the
+    // pool-scaled upper bound; clamp the lower bound under it so a tiny cap is
+    // fully honored rather than panicking the clamp (min > max).
+    let budget_cap = config
+        .max_requests_per_tick
+        .unwrap_or(MAX_REQUESTS_PER_TICK);
+    let budget_floor = MIN_REQUESTS_PER_TICK.min(budget_cap);
     let requests_per_tick = ((pools.verified.len() as f64 * PER_PEER_REQUESTS_PER_TICK) as usize)
-        .clamp(MIN_REQUESTS_PER_TICK, MAX_REQUESTS_PER_TICK);
+        .clamp(budget_floor, budget_cap);
 
     let mut sent = 0usize;
 

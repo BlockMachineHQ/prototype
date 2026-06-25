@@ -232,6 +232,20 @@ impl ShredWindow {
             .count() as u64
     }
 
+    /// Complete slots above the replay root — the replay-ready backlog. During
+    /// the bootstrap spool (root pinned at the snapshot slot, replay not yet
+    /// running) this is how much of the `[S, tip]` gap repair has already made
+    /// replayable; it should climb toward the live span as backfill closes the
+    /// gap, which is the bootstrap go/no-go signal.
+    pub fn complete_slots_above_root(&self) -> u64 {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .slots
+            .iter()
+            .filter(|(slot, meta)| **slot > inner.root && meta.is_complete())
+            .count() as u64
+    }
+
     /// Highest tracked slot minus root — how far the on-disk window stretches.
     pub fn span_slots(&self) -> u64 {
         let inner = self.inner.lock().unwrap();

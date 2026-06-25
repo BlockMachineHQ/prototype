@@ -45,6 +45,7 @@ pub const WINDOW_RECOVERED: &str = "bm_shred_window_recovered_total";
 pub const WINDOW_CAP_EVICTED: &str = "bm_shred_window_cap_evicted_total";
 pub const WINDOW_CAP_OVERAGE_BYTES: &str = "bm_shred_window_cap_overage_bytes";
 pub const WINDOW_INCOMPLETE_SLOTS: &str = "bm_shred_window_incomplete_slots";
+pub const WINDOW_COMPLETE_SLOTS: &str = "bm_shred_window_complete_slots";
 pub const WINDOW_SPAN_SLOTS: &str = "bm_shred_window_span_slots";
 
 // ---- repair ----
@@ -146,6 +147,10 @@ pub fn describe() {
     describe_gauge!(
         WINDOW_INCOMPLETE_SLOTS,
         "Incomplete slots above root (repair backlog)"
+    );
+    describe_gauge!(
+        WINDOW_COMPLETE_SLOTS,
+        "Complete slots above root (replay-ready backlog; bootstrap gap-closure signal)"
     );
     describe_gauge!(
         WINDOW_SPAN_SLOTS,

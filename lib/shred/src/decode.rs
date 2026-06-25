@@ -15,8 +15,8 @@ use solana_streamer::packet::PacketBatch;
 use crate::metrics::{
     DECODE_COMPLETED, DECODE_COMPLETION_DEPTH, DECODE_COMPLETION_DROPPED, DECODE_DUPLICATE,
     DECODE_HEARTBEAT, DECODE_IGNORED, DECODE_INSERTED, DECODE_PARSE_ERRORS, WINDOW_BYTES,
-    WINDOW_CAP_EVICTED, WINDOW_CAP_OVERAGE_BYTES, WINDOW_INCOMPLETE_SLOTS, WINDOW_RECOVERED,
-    WINDOW_SPAN_SLOTS,
+    WINDOW_CAP_EVICTED, WINDOW_CAP_OVERAGE_BYTES, WINDOW_COMPLETE_SLOTS, WINDOW_INCOMPLETE_SLOTS,
+    WINDOW_RECOVERED, WINDOW_SPAN_SLOTS,
 };
 use crate::window::{InsertResult, ShredWindow, SlotComplete};
 
@@ -118,6 +118,7 @@ fn run(
             counter!(WINDOW_CAP_EVICTED).absolute(window.cap_evicted_total());
             gauge!(WINDOW_CAP_OVERAGE_BYTES).set(window.cap_overage_bytes() as f64);
             gauge!(WINDOW_INCOMPLETE_SLOTS).set(window.incomplete_slots() as f64);
+            gauge!(WINDOW_COMPLETE_SLOTS).set(window.complete_slots_above_root() as f64);
             gauge!(WINDOW_SPAN_SLOTS).set(window.span_slots() as f64);
             tracing::info!(
                 inserted = stats.inserted,

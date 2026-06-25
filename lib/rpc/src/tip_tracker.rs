@@ -34,6 +34,13 @@ pub struct Params {
     /// `[lo, hi)` already covered by the map the caller built at startup, so the
     /// tracker doesn't immediately re-fetch the same window.
     pub initial_covered: (Slot, Slot),
+    /// Hard lower bound for leader-map coverage, regardless of how far the tip
+    /// slides ahead. The bootstrap path sets this to the snapshot slot `S` so the
+    /// map covers the whole `[S, tip]` backfill range — bootstrap repair
+    /// sigverifies responses against this same map, so a tip-centered map would
+    /// reject every shred below the live band. `None` keeps the legacy
+    /// tip-centered behavior (observe-only probes, no backfill below the band).
+    pub floor: Option<Slot>,
 }
 
 pub fn spawn(
@@ -89,8 +96,16 @@ fn run(
         }
 
         // Fetch a band wider than the prefilter window so coverage outlasts many
-        // ticks of window slide — otherwise we'd re-fetch every second.
-        let fetch_lo = root.saturating_sub(LEADER_COVERAGE_MARGIN);
+        // ticks of window slide — otherwise we'd re-fetch every second. When a
+        // `floor` is set (bootstrap backfill), pin the lower bound at it so the
+        // map always covers the whole `[floor, tip]` gap that repair is filling,
+        // not just the live band; `getSlotLeaders` chunks past its 5000-per-call
+        // cap, so a multi-thousand-slot span is a handful of extra calls.
+        let band_lo = root.saturating_sub(LEADER_COVERAGE_MARGIN);
+        let fetch_lo = match params.floor {
+            Some(floor) => floor.min(band_lo),
+            None => band_lo,
+        };
         let fetch_hi = max_slot.saturating_add(LEADER_COVERAGE_MARGIN);
         let len = fetch_hi.saturating_sub(fetch_lo).saturating_add(1);
         match rpc.build_slot_pubkeys(fetch_lo, len, params.quorum) {

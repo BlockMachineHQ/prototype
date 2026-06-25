@@ -153,6 +153,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             poll_interval: tip_poll_interval,
             refresh_interval: leader_refresh_interval,
             initial_covered: (root, max_slot.saturating_add(1)),
+            // Observe-only probe: keep the legacy tip-centered band (no backfill
+            // below the live window).
+            floor: None,
         },
         exit.clone(),
     ));
@@ -166,10 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let (complete_tx, complete_rx) = crossbeam_channel::unbounded::<SlotComplete>();
         let cluster_info = Arc::clone(&*gossip_table);
         let repair_handle = bm_shred::repair::spawn(
-            bm_shred::repair::RepairConfig {
-                port: repair_port,
-                validators: Vec::new(),
-            },
+            bm_shred::repair::RepairConfig::steady_state(repair_port, Vec::new()),
             cluster_info,
             identity.clone(),
             window.clone(),
