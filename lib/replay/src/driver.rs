@@ -142,11 +142,11 @@ pub struct ResumeSeed {
     pub leaders: Arc<HashMap<Slot, Pubkey>>,
 }
 
-/// How the driver seeds its bank-hash machinery at construction. The manifest
-/// variant is boxed because `BankHashSeed` embeds a 2 KiB lattice array.
+/// How the driver seeds its bank-hash machinery at construction. A manifest is
+/// mandatory — bm is a confirmed-commitment replayer, so there is always a frozen
+/// lattice/stake seed to chain from. The manifest variant is boxed because
+/// `BankHashSeed` embeds a 2 KiB lattice array.
 pub enum DriverSeed {
-    /// No manifest archive — replay without bank-hash tracking. Not resumable.
-    None,
     /// Pristine extract: seed lattice/chain/window from the snapshot manifest.
     Manifest(Box<BankHashSeed>),
     /// Resume from a persisted checkpoint at the store's forward `bank_slot`.
@@ -154,17 +154,15 @@ pub enum DriverSeed {
 }
 
 impl DriverSeed {
-    fn ns_per_slot(&self) -> Option<u128> {
+    fn ns_per_slot(&self) -> u128 {
         match self {
-            DriverSeed::None => None,
-            DriverSeed::Manifest(seed) => Some(seed.ns_per_slot),
-            DriverSeed::Resume(resume) => Some(resume.ns_per_slot),
+            DriverSeed::Manifest(seed) => seed.ns_per_slot,
+            DriverSeed::Resume(resume) => resume.ns_per_slot,
         }
     }
 }
 
-/// Per-epoch + running state for bit-identical bank-hash tracking, present only
-/// when a `BankHashSeed` was supplied.
+/// Per-epoch + running state for bit-identical bank-hash tracking.
 struct BankHashState {
     /// Cumulative accounts lattice hash, mixed incrementally each slot.
     accumulator: AccountsLtHash,
@@ -230,11 +228,8 @@ pub struct ReplayDriver {
     /// Running per-slot sysvars (Clock, SlotHashes, SlotHistory). Behind a Mutex
     /// only for interior mutability under `&self`; the feed is single-threaded.
     sysvars: Mutex<SlotSysvars>,
-    /// Bank-hash machinery; `None` when no manifest seed was available.
-    bankhash: Mutex<Option<BankHashState>>,
-    /// Parent's blockhash, used as the SlotHashes placeholder ONLY when bank-hash
-    /// tracking is disabled (no real parent-hash chain to draw from).
-    last_block: Mutex<Option<(Slot, Hash)>>,
+    /// Bank-hash machinery, seeded from the manifest/checkpoint at construction.
+    bankhash: Mutex<BankHashState>,
     /// Newest-first ring of the last `MAX_PROCESSING_AGE + 1` registered slot
     /// blockhashes — agave's blockhash-queue validity window for the check
     /// stage. The front is the parent slot's blockhash (== agave's
@@ -349,10 +344,7 @@ impl ReplayDriver {
         // only carries runtime execution flags.
         register_builtins(&processor, &feature_set);
 
-        let ns_per_slot = seed
-            .ns_per_slot()
-            // 400ms default if no manifest; only used for the (disabled) timestamp.
-            .unwrap_or(400_000_000);
+        let ns_per_slot = seed.ns_per_slot();
         // Seed the check-stage recency window. agave validates a tx's recent
         // blockhash against the bank's `blockhash_queue` with `age <=
         // MAX_PROCESSING_AGE` (blockhash_queue.rs:108) — the newest
@@ -361,9 +353,10 @@ impl ReplayDriver {
         // valid (age-150) hash and wrongly rejects the txs referencing it on the
         // first replayed slot (lost signatures + un-applied writes => bank-hash
         // divergence). Seed from the manifest's full `blockhash_queue` window
-        // when a seed is present; fall back to the sysvar only with no manifest
-        // (bank-hash tracking off anyway). The account itself is still read for
-        // SlotSysvars (it rewrites that account each slot).
+        // (pristine) or the byte-restored checkpoint window (resume). The account
+        // itself is still read for SlotSysvars (it rewrites it each slot). The
+        // `_` arm only fires on an abnormal empty manifest window; it parses the
+        // 151-newest from the sysvar account as a last resort.
         let recent_blockhashes_account =
             read_sysvar_account(&store, &sysvar::recent_blockhashes::id());
         let recent_blockhashes = match &seed {
@@ -393,14 +386,13 @@ impl ReplayDriver {
         );
 
         let bankhash = match seed {
-            DriverSeed::None => None,
             DriverSeed::Manifest(seed) => {
                 let seed = *seed;
                 let accumulator = AccountsLtHash::from_seed(seed.accounts_lt_hash);
                 self_check(&accumulator, &seed);
                 let mut bank_hashes = HashMap::new();
                 bank_hashes.insert(seed.snapshot_slot, seed.bank_hash);
-                Some(BankHashState {
+                BankHashState {
                     accumulator,
                     bank_hashes,
                     epoch_stakes: seed.epoch_stakes,
@@ -408,7 +400,7 @@ impl ReplayDriver {
                     fee_collector: FeeCollector::default(),
                     signature_count: 0,
                     touched: HashSet::new(),
-                })
+                }
             }
             DriverSeed::Resume(resume) => {
                 let resume = *resume;
@@ -427,7 +419,7 @@ impl ReplayDriver {
                     bank_hashes.contains_key(&resume.resume_slot),
                     "resumed chain must contain the checkpoint slot's hash"
                 );
-                Some(BankHashState {
+                BankHashState {
                     accumulator,
                     bank_hashes,
                     epoch_stakes: resume.epoch_stakes,
@@ -435,7 +427,7 @@ impl ReplayDriver {
                     fee_collector: FeeCollector::default(),
                     signature_count: 0,
                     touched: HashSet::new(),
-                })
+                }
             }
         };
 
@@ -453,7 +445,6 @@ impl ReplayDriver {
             slot: AtomicU64::new(slot),
             sysvars: Mutex::new(sysvars),
             bankhash: Mutex::new(bankhash),
-            last_block: Mutex::new(None),
             recent_blockhashes: Mutex::new(recent_blockhashes),
         }
     }
@@ -482,36 +473,33 @@ impl ReplayDriver {
         self.slot.store(slot, Ordering::Relaxed);
     }
 
-    /// The bank hash at the chain head (highest chained slot) when bank-hash
-    /// tracking is on, so the feed seeds its oracle from the slot replay resumes
-    /// at. On a pristine start the chain holds exactly the snapshot slot, so the
-    /// head IS the snapshot slot + its manifest hash; on resume it is the
-    /// checkpoint slot + its persisted hash. Cluster votes (which lag, near the
-    /// tip) cross-check against this head.
-    pub fn chain_head(&self) -> Option<(Slot, Hash)> {
-        let guard = lock_recover(&self.bankhash);
-        let bh = guard.as_ref()?;
+    /// The bank hash at the chain head (highest chained slot), so the feed seeds
+    /// its oracle from the slot replay resumes at. On a pristine start the chain
+    /// holds exactly the snapshot slot, so the head IS the snapshot slot + its
+    /// manifest hash; on resume it is the checkpoint slot + its persisted hash.
+    /// Cluster votes (which lag, near the tip) cross-check against this head.
+    pub fn chain_head(&self) -> (Slot, Hash) {
+        let bh = lock_recover(&self.bankhash);
         bh.bank_hashes
             .iter()
             .max_by_key(|(s, _)| **s)
             .map(|(s, h)| (*s, *h))
+            .expect("bank-hash chain is seeded with at least the snapshot/checkpoint slot")
     }
 
     /// Frozen `(vote_pubkey → delegated_stake)` + total active stake for the
-    /// snapshot epoch, feeding the oracle's stake-weighted DUPLICATE_THRESHOLD
-    /// check. `None` when bank-hash tracking is disabled (no manifest seed) —
-    /// then there are no computed hashes to reconcile against anyway. The total
-    /// is the manifest's frozen `epoch_total_stake`, the same denominator agave
-    /// uses for duplicate confirmation.
-    pub fn epoch_stake_weights(&self) -> Option<(HashMap<Pubkey, u64>, u64)> {
-        let guard = lock_recover(&self.bankhash);
-        let bh = guard.as_ref()?;
+    /// snapshot epoch, feeding the oracle's + fork choice's stake-weighted
+    /// DUPLICATE_THRESHOLD check. The total is the manifest's frozen
+    /// `epoch_total_stake`, the same denominator agave uses for duplicate
+    /// confirmation.
+    pub fn epoch_stake_weights(&self) -> (HashMap<Pubkey, u64>, u64) {
+        let bh = lock_recover(&self.bankhash);
         let weights = bh
             .epoch_stakes
             .iter()
             .map(|(vote_pubkey, (stake, _))| (*vote_pubkey, *stake))
             .collect();
-        Some((weights, self.epoch_total_stake))
+        (weights, self.epoch_total_stake)
     }
 
     /// Synthesize the per-slot sysvars for `slot`, mix them into the lattice,
@@ -546,58 +534,30 @@ impl ReplayDriver {
         parent_slot: Slot,
     ) -> Vec<(Pubkey, solana_account::AccountSharedData)> {
         let slots_per_epoch = self.epoch_schedule.slots_per_epoch;
-        let mut bh_guard = lock_recover(&self.bankhash);
+        let mut bh = lock_recover(&self.bankhash);
         let mut sysvars = self.sysvars.lock().unwrap();
-        match bh_guard.as_mut() {
-            Some(bh) => {
-                bh.fee_collector.reset();
-                bh.signature_count = 0;
-                bh.touched.clear();
-                let parent_hash = match bh.bank_hashes.get(&parent_slot) {
-                    Some(hash) => *hash,
-                    None => {
-                        tracing::warn!(
-                            slot,
-                            parent_slot,
-                            "parent bank hash absent from chain (skipped slot?); bank hash will diverge from here"
-                        );
-                        Hash::default()
-                    }
-                };
-                let recent =
-                    gather_recent_timestamps(&self.store, &bh.epoch_stakes, slot, slots_per_epoch);
-                sysvars.advance(
-                    slot,
-                    parent_slot,
-                    parent_hash,
-                    &recent,
-                    &bh.epoch_stakes,
-                    &self.rent,
-                )
-            }
-            None => {
-                let parent_hash = match *self.last_block.lock().unwrap() {
-                    Some((recorded, hash)) if recorded == parent_slot => hash,
-                    _ => Hash::default(),
-                };
-                let empty_recent: HashMap<Pubkey, (Slot, UnixTimestamp)> = HashMap::new();
-                let empty_stakes: HashMap<Pubkey, (u64, ())> = HashMap::new();
-                sysvars.advance(
-                    slot,
-                    parent_slot,
-                    parent_hash,
-                    &empty_recent,
-                    &empty_stakes,
-                    &self.rent,
-                )
-            }
-        }
-    }
-
-    /// Record a replayed slot's blockhash; only consulted as the SlotHashes
-    /// placeholder when bank-hash tracking is disabled.
-    pub fn record_block(&self, slot: Slot, blockhash: Hash) {
-        *self.last_block.lock().unwrap() = Some((slot, blockhash));
+        bh.fee_collector.reset();
+        bh.signature_count = 0;
+        bh.touched.clear();
+        // The parent is the replay frontier, which fork choice only advances onto
+        // a confirmed child — so its hash is always in the chain. An absent parent
+        // is a logic bug, not a recoverable case (fidelity: assert, don't default).
+        let parent_hash = *bh.bank_hashes.get(&parent_slot).unwrap_or_else(|| {
+            panic!(
+                "parent bank hash for slot {parent_slot} absent from chain while replaying \
+                 {slot}; fork choice should only commit a child of the frontier"
+            )
+        });
+        let recent =
+            gather_recent_timestamps(&self.store, &bh.epoch_stakes, slot, slots_per_epoch);
+        sysvars.advance(
+            slot,
+            parent_slot,
+            parent_hash,
+            &recent,
+            &bh.epoch_stakes,
+            &self.rent,
+        )
     }
 
     pub fn refresh_sysvar_cache(&self) {
@@ -786,12 +746,10 @@ impl ReplayDriver {
         group: Vec<EntryExec>,
     ) -> Result<ApplyWritesProfile, OverlayError> {
         {
-            let mut guard = lock_recover(&self.bankhash);
-            if let Some(bh) = guard.as_mut() {
-                for entry in &group {
-                    bh.signature_count = bh.signature_count.saturating_add(entry.signature_count);
-                    bh.fee_collector.accumulate(&entry.fee);
-                }
+            let mut bh = lock_recover(&self.bankhash);
+            for entry in &group {
+                bh.signature_count = bh.signature_count.saturating_add(entry.signature_count);
+                bh.fee_collector.accumulate(&entry.fee);
             }
         }
 
@@ -885,19 +843,17 @@ impl ReplayDriver {
     }
 
     /// Distribute the slot's fees, run the incinerator, mark the slot in
-    /// SlotHistory, then compute + chain the bank hash. Returns the computed
-    /// hash (the feed compares it against the vote oracle), or `None` when
-    /// bank-hash tracking is disabled.
+    /// SlotHistory, then compute + chain the bank hash. Returns the computed hash
+    /// (the feed compares it against the vote oracle).
     pub fn finalize_slot(
         &self,
         slot: Slot,
         parent_slot: Slot,
         last_blockhash: Hash,
-    ) -> Result<Option<Hash>, OverlayError> {
+    ) -> Result<Hash, OverlayError> {
         // Register this slot's blockhash into the recency window — agave does
-        // this at the boundary tick, after all batches. Mode-independent (the
-        // window drives nonce detection whether or not bank-hash tracking is on);
-        // the next slot then reads it as its parent's `last_blockhash`.
+        // this at the boundary tick, after all batches; the next slot then reads
+        // it as its parent's `last_blockhash`.
         {
             let mut window = self.recent_blockhashes.lock().unwrap();
             window.push_front(last_blockhash);
@@ -907,27 +863,19 @@ impl ReplayDriver {
         // Snapshot the per-slot state we need (release the lock before overlay
         // reads / apply_writes, which re-acquires it).
         let (deposit, leader, signature_count, incinerator_touched, parent_hash) = {
-            let guard = lock_recover(&self.bankhash);
-            let Some(bh) = guard.as_ref() else {
-                // No bank-hash tracking, but the slot still staged sysvar +
-                // tx writes that must be sealed into their single durable
-                // commit (the boundary advances even with no fee distribution).
-                // No checkpoint: a store without bank-hash tracking is not
-                // resumable, by design.
-                drop(guard);
-                self.store.seal_slot(slot, None)?;
-                return Ok(None);
-            };
+            let bh = lock_recover(&self.bankhash);
             let (deposit, _burn) = bh.fee_collector.deposit_and_burn();
             (
                 deposit,
                 bh.leaders.get(&slot).copied(),
                 bh.signature_count,
                 bh.touched.contains(&incinerator::id()),
-                bh.bank_hashes
-                    .get(&parent_slot)
-                    .copied()
-                    .unwrap_or_default(),
+                *bh.bank_hashes.get(&parent_slot).unwrap_or_else(|| {
+                    panic!(
+                        "parent bank hash for slot {parent_slot} absent from chain while \
+                         finalizing {slot}"
+                    )
+                }),
             )
         };
 
@@ -962,7 +910,7 @@ impl ReplayDriver {
 
         // The lattice now reflects the frozen account state; assemble the hash.
         let mut guard = lock_recover(&self.bankhash);
-        let bh = guard.as_mut().expect("bank-hash state present");
+        let bh = &mut *guard;
         let bank_hash = bankhash::bank_hash(
             &parent_hash,
             signature_count,
@@ -998,7 +946,7 @@ impl ReplayDriver {
                 recent_blockhashes,
             }),
         )?;
-        Ok(Some(bank_hash))
+        Ok(bank_hash)
     }
 
     /// The single chokepoint for staged account writes: read each account's
@@ -1018,13 +966,11 @@ impl ReplayDriver {
         let start = Instant::now();
         let staged_writes = writes.len() as u64;
         {
-            let mut guard = lock_recover(&self.bankhash);
-            if let Some(bh) = guard.as_mut() {
-                for (pubkey, new) in &writes {
-                    let old = self.store.get(pubkey)?.map(|overlay| overlay.account);
-                    bh.accumulator.apply(pubkey, old.as_ref(), Some(new));
-                    bh.touched.insert(*pubkey);
-                }
+            let mut bh = lock_recover(&self.bankhash);
+            for (pubkey, new) in &writes {
+                let old = self.store.get(pubkey)?.map(|overlay| overlay.account);
+                bh.accumulator.apply(pubkey, old.as_ref(), Some(new));
+                bh.touched.insert(*pubkey);
             }
         }
         self.store.stage_commit(slot, writes)?;

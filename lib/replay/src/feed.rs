@@ -262,7 +262,7 @@ pub fn spawn_feed(
     filter: ShredFilterState,
     initial: BTreeMap<Slot, Slot>,
     tip: Arc<AtomicU64>,
-    fork_choice: Option<Arc<Mutex<ForkChoice>>>,
+    fork_choice: Arc<Mutex<ForkChoice>>,
     exit: Arc<AtomicBool>,
     exec_threads: usize,
 ) -> JoinHandle<()> {
@@ -292,7 +292,7 @@ fn run(
     filter: ShredFilterState,
     initial: BTreeMap<Slot, Slot>,
     tip: Arc<AtomicU64>,
-    fork_choice: Option<Arc<Mutex<ForkChoice>>>,
+    fork_choice: Arc<Mutex<ForkChoice>>,
     exit: Arc<AtomicBool>,
     exec_threads: usize,
 ) {
@@ -334,20 +334,17 @@ fn run(
     // first vote seen. The floor is the snapshot slot — votes for earlier slots
     // are irrelevant. Seed it with the snapshot slot's manifest hash so the first
     // cluster votes (which lag, referencing recent slots) cross-check it too.
-    let (stakes, total_stake) = driver.epoch_stake_weights().unwrap_or_default();
+    let (stakes, total_stake) = driver.epoch_stake_weights();
     let mut oracle = Oracle::new(driver.current_slot(), stakes, total_stake);
-    if let Some((slot, hash)) = driver.chain_head() {
-        oracle.observe_computed(slot, hash);
-    }
+    let (head_slot, head_hash) = driver.chain_head();
+    oracle.observe_computed(head_slot, head_hash);
 
-    // Vote-driven fork choice (when present): replay only commits a child of the
-    // frontier once cluster votes duplicate-confirm it, so bm never follows a
-    // dead/abandoned branch. Seed it with the spool's (slot → parent) edges so the
-    // tree is whole before the first selection. Absent (`None`) when bank-hash /
-    // stake data is unavailable — then there is nothing to confirm against and the
-    // feed falls back to legacy lowest-child selection.
-    if let Some(fc) = &fork_choice {
-        let mut guard = fc.lock().unwrap();
+    // Vote-driven fork choice: replay only commits a child of the frontier once
+    // cluster votes duplicate-confirm it, so bm never follows a dead/abandoned
+    // branch. Seed it with the spool's (slot → parent) edges so the tree is whole
+    // before the first selection.
+    {
+        let mut guard = fork_choice.lock().unwrap();
         for (&slot, &parent) in &slots {
             guard.insert(slot, parent);
         }
@@ -370,7 +367,7 @@ fn run(
         &exec_pool,
         &mut stats,
         &mut oracle,
-        fork_choice.as_deref(),
+        &fork_choice,
         &mut harvested,
         &tip,
     ) {
@@ -378,12 +375,11 @@ fn run(
         fatal_halt(&exit);
     }
 
-    // Wedge detection: track when the frontier last advanced. The meaning of a
-    // stall depends on whether fork choice is active. WITHOUT it (legacy mode) a
-    // stall past STALL_WEDGE_TIMEOUT with a buffered fork signature is fatal — bm
-    // committed a dead branch and cannot recover. WITH it, replay legitimately
-    // *waits* at the frontier for confirmation, so a stall is benign (waiting for
-    // votes or for repair to land the confirmed child) and only warned, never fatal.
+    // Wedge detection: track when the frontier last advanced. Under fork choice,
+    // standing still at the frontier is EXPECTED while waiting for the canonical
+    // child to duplicate-confirm (or for repair to land its block) — bm refuses to
+    // commit an unconfirmed child it cannot roll back. So a stall is benign and
+    // only warned for visibility, never fatal.
     let mut last_advance_slot = driver.current_slot();
     let mut last_advance_at = Instant::now();
     let mut last_wedge_warn: Option<Instant> = None;
@@ -411,9 +407,7 @@ fn run(
                     }
                 } else {
                     slots.insert(slot, complete.parent_slot);
-                    if let Some(fc) = &fork_choice {
-                        fc.lock().unwrap().insert(slot, complete.parent_slot);
-                    }
+                    fork_choice.lock().unwrap().insert(slot, complete.parent_slot);
                 }
 
                 trim_slots(&mut slots, driver.current_slot(), &mut stats);
@@ -426,7 +420,7 @@ fn run(
                     &exec_pool,
                     &mut stats,
                     &mut oracle,
-                    fork_choice.as_deref(),
+                    &fork_choice,
                     &mut harvested,
                     &tip,
                 ) {
@@ -438,14 +432,7 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
-        maybe_log(
-            &mut stats,
-            &slots,
-            &driver,
-            &oracle,
-            fork_choice.as_deref(),
-            &tip,
-        );
+        maybe_log(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
 
         // Wedge check. Reset the clock whenever the frontier advances; otherwise,
         // once it has been still past the timeout with a non-empty buffer, react.
@@ -454,75 +441,26 @@ fn run(
             last_advance_slot = current;
             last_advance_at = Instant::now();
             last_wedge_warn = None;
-        } else if !slots.is_empty() && last_advance_at.elapsed() >= STALL_WEDGE_TIMEOUT {
-            if fork_choice.is_some() {
-                // With fork choice, standing still at the frontier is the EXPECTED
-                // behavior while waiting for the canonical child to duplicate-
-                // confirm (or for repair to land its block) — bm deliberately
-                // refuses to commit an unconfirmed child it cannot roll back. A
-                // buffered slot forking from below the frontier is just an
-                // abandoned minority branch we correctly did not follow, NOT a
-                // wedge. So never halt here; only warn for visibility.
-                if last_wedge_warn.is_none_or(|t| t.elapsed() >= WEDGE_WARN_INTERVAL) {
-                    tracing::warn!(
-                        current_slot = current,
-                        stalled_secs = last_advance_at.elapsed().as_secs(),
-                        buffered_slots = slots.len(),
-                        "replay paused at frontier {current} for {}s: no child has duplicate-\
-                         confirmed yet (waiting on cluster votes and/or repair of the confirmed \
-                         child's block). Benign with fork choice; still making confirmation \
-                         progress as votes arrive.",
-                        last_advance_at.elapsed().as_secs(),
-                    );
-                    last_wedge_warn = Some(Instant::now());
-                }
-            } else if let Some((sibling, fork_parent)) = detect_fork(&slots, current) {
-                // Legacy (no fork choice): a buffered slot ABOVE the frontier whose
-                // parent is BELOW it proves the chain forked below us and we
-                // followed the other (dead-ended) branch — fatal, bm already
-                // committed the dead branch and cannot recover in place.
-                tracing::error!(
-                    current_slot = current,
-                    stalled_secs = last_advance_at.elapsed().as_secs(),
-                    buffered_slots = slots.len(),
-                    fork_parent,
-                    canonical_sibling = sibling,
-                    "replay wedged on a NON-CANONICAL FORK: no progress past slot {current} for \
-                     {}s. Buffered slot {sibling} forks from {fork_parent} (below the frontier), \
-                     so the chain diverged at {fork_parent} and this replay followed a minority \
-                     branch the cluster skipped + abandoned. bm has no fork choice and already \
-                     committed the dead branch's state, so it cannot recover in place. Halting \
-                     rather than spinning in the void.",
-                    last_advance_at.elapsed().as_secs(),
-                );
-                fatal_halt(&exit);
-            } else if last_wedge_warn.is_none_or(|t| t.elapsed() >= WEDGE_WARN_INTERVAL) {
-                tracing::warn!(
-                    current_slot = current,
-                    stalled_secs = last_advance_at.elapsed().as_secs(),
-                    buffered_slots = slots.len(),
-                    "replay stalled: no progress past slot {current} for {}s with {} slots \
-                     buffered — the next chain slot has not been received and repair has not \
-                     landed it (may have aged out). Still trying.",
-                    last_advance_at.elapsed().as_secs(),
-                    slots.len(),
-                );
-                last_wedge_warn = Some(Instant::now());
-            }
+        } else if !slots.is_empty()
+            && last_advance_at.elapsed() >= STALL_WEDGE_TIMEOUT
+            && last_wedge_warn.is_none_or(|t| t.elapsed() >= WEDGE_WARN_INTERVAL)
+        {
+            // A buffered slot forking from below the frontier is just an abandoned
+            // minority branch fork choice correctly did not follow, NOT a wedge.
+            // bm waits for the canonical child to duplicate-confirm (or for repair
+            // to land its block); warn for visibility but never halt.
+            tracing::warn!(
+                current_slot = current,
+                stalled_secs = last_advance_at.elapsed().as_secs(),
+                buffered_slots = slots.len(),
+                "replay paused at frontier {current} for {}s: no child has duplicate-confirmed \
+                 yet (waiting on cluster votes and/or repair of the confirmed child's block). \
+                 Benign; still making confirmation progress as votes arrive.",
+                last_advance_at.elapsed().as_secs(),
+            );
+            last_wedge_warn = Some(Instant::now());
         }
     }
-}
-
-/// Wedge signature of a non-canonical fork: a buffered slot numbered ABOVE the
-/// frontier whose parent is BELOW it. That means the chain forked at that parent
-/// and this replay followed the other branch (which then dead-ended at the
-/// frontier); the buffered slot is the sibling branch that continues. Returns
-/// `(sibling_slot, fork_parent)`.
-fn detect_fork(slots: &BTreeMap<Slot, Slot>, current_slot: Slot) -> Option<(Slot, Slot)> {
-    slots
-        .iter()
-        .find(|&(&slot, &parent)| slot > current_slot && parent < current_slot)
-        .map(|(&slot, &parent)| (slot, parent))
 }
 
 /// Terminate the whole process on a fatal replay divergence. Mirrors agave:
@@ -550,18 +488,16 @@ fn replay_ready_slots(
     exec_pool: &ThreadPool,
     stats: &mut FeedStats,
     oracle: &mut Oracle,
-    fork_choice: Option<&Mutex<ForkChoice>>,
+    fork_choice: &Mutex<ForkChoice>,
     harvested: &mut HashSet<Slot>,
     tip: &AtomicU64,
 ) -> Result<(), ReplayFeedError> {
     loop {
         let parent = driver.current_slot();
-        // Confirmation-gated path: harvest the confirming votes that live in
-        // buffered descendant blocks before deciding, so the canonical child can
-        // cross 52% and be selected this pass.
-        if let Some(fc) = fork_choice {
-            harvest_votes(parent, window, slots, fc, harvested);
-        }
+        // Confirmation-gated: harvest the confirming votes that live in buffered
+        // descendant blocks before deciding, so the canonical child can cross 52%
+        // and be selected this pass.
+        harvest_votes(parent, window, slots, fork_choice, harvested);
         let Some(slot) = select_next(fork_choice, slots, parent) else {
             return Ok(());
         };
@@ -605,9 +541,7 @@ fn replay_ready_slots(
         filter.set_max_slot(slot.saturating_add(1024));
         window.prune_below(slot)?;
         oracle.prune_below(slot);
-        if let Some(fc) = fork_choice {
-            fc.lock().unwrap().set_root(slot);
-        }
+        fork_choice.lock().unwrap().set_root(slot);
         harvested.retain(|s| *s > slot);
 
         // Emit periodic metrics from inside the replay loop, not just the outer
@@ -623,31 +557,19 @@ fn replay_ready_slots(
     }
 }
 
-/// Choose the next slot to commit from the frontier `parent`.
-///
-/// WITH fork choice: the duplicate-confirmed child whose block is buffered, or
-/// `None` to wait. bm cannot roll back a commit, so it commits ONLY a confirmed
-/// child — even a lone, uncontested child waits for 52%, because "the dead child
-/// usually arrives first" and an unconfirmed lone child may be an abandoned
-/// branch. A child confirmed by votes but not yet received (not in `slots`) also
-/// waits — for repair to land its block.
-///
-/// WITHOUT fork choice (no stake data to confirm against): the lowest buffered
-/// child of the frontier, in legacy parent-contiguous order.
+/// Choose the next slot to commit from the frontier `parent`: the duplicate-
+/// confirmed child whose block is buffered, or `None` to wait. bm cannot roll
+/// back a commit, so it commits ONLY a confirmed child — even a lone, uncontested
+/// child waits for 52%, because "the dead child usually arrives first" and an
+/// unconfirmed lone child may be an abandoned branch. A child confirmed by votes
+/// but not yet received (not in `slots`) also waits — for repair to land its block.
 fn select_next(
-    fork_choice: Option<&Mutex<ForkChoice>>,
+    fork_choice: &Mutex<ForkChoice>,
     slots: &BTreeMap<Slot, Slot>,
     parent: Slot,
 ) -> Option<Slot> {
-    match fork_choice {
-        Some(fc) => {
-            let child = fc.lock().unwrap().confirmed_child(parent)?;
-            slots.contains_key(&child).then_some(child)
-        }
-        None => slots
-            .iter()
-            .find_map(|(&slot, &parent_slot)| (parent_slot == parent).then_some(slot)),
-    }
+    let child = fork_choice.lock().unwrap().confirmed_child(parent)?;
+    slots.contains_key(&child).then_some(child)
 }
 
 /// Peek completed buffered blocks in `(frontier, frontier + HARVEST_WINDOW]` and
@@ -756,16 +678,11 @@ fn replay_slot(
         .map(|entry| entry.transactions.len() as u64)
         .sum::<u64>();
     // The slot's blockhash is its final entry hash. Synthesize the per-slot
-    // sysvars (Clock/SlotHashes) for this slot BEFORE executing it, then record
-    // its blockhash for the next child — recorded even if execution below fails,
-    // so a skipped slot still contributes its slot number to SlotHashes.
+    // sysvars (Clock/SlotHashes) for this slot BEFORE executing it.
     let block_hash = entries.last().map(|entry| entry.hash);
     let prepare_start = Instant::now();
     driver.prepare_slot(slot, parent_slot)?;
     profile.prepare_slot_ns = elapsed_ns(prepare_start);
-    if let Some(hash) = block_hash {
-        driver.record_block(slot, hash);
-    }
 
     // One ALT loader per slot: snapshots this slot's SlotHashes for the table
     // activation/cooldown gating, shared cheaply (Arc) across every tx.
@@ -831,7 +748,7 @@ fn replay_slot(
     // (== agave's `last_blockhash`).
     let finalize_start = Instant::now();
     let computed_hash = match block_hash {
-        Some(last_blockhash) => driver.finalize_slot(slot, parent_slot, last_blockhash)?,
+        Some(last_blockhash) => Some(driver.finalize_slot(slot, parent_slot, last_blockhash)?),
         None => None,
     };
     profile.finalize_slot_ns = elapsed_ns(finalize_start);
@@ -964,7 +881,7 @@ fn maybe_log(
     slots: &BTreeMap<Slot, Slot>,
     driver: &ReplayDriver,
     oracle: &Oracle,
-    fork_choice: Option<&Mutex<ForkChoice>>,
+    fork_choice: &Mutex<ForkChoice>,
     tip: &AtomicU64,
 ) {
     if stats.last_log.elapsed() < LOG_CADENCE {
@@ -980,23 +897,16 @@ fn maybe_log(
         .find_map(|(&slot, &parent_slot)| (parent_slot == current_slot).then_some(slot));
     let ostats = oracle.stats();
 
-    // Fork-choice state (when active): the confirmed canonical tip, tree size, and
-    // whether replay is holding for confirmation. `gate_waiting` is the benign
+    // Fork-choice state: the confirmed canonical tip, tree size, and whether
+    // replay is holding for confirmation. `gate_waiting` is the benign
     // confirmation pause — distinct from `parent_stall`, which flags a missing
     // block. A confirmed child of the frontier that bm has not yet committed means
     // it is about to; no confirmed child while the buffer is non-empty means the
     // gate is waiting on votes/repair.
-    let (fc_confirmed_tip, fc_tracked, gate_waiting) = match fork_choice {
-        Some(fc) => {
-            let guard = fc.lock().unwrap();
-            let waiting = guard.confirmed_child(current_slot).is_none() && !slots.is_empty();
-            (
-                Some(guard.confirmed_tip()),
-                Some(guard.tracked_slots()),
-                waiting,
-            )
-        }
-        None => (None, None, false),
+    let (fc_confirmed_tip, fc_tracked, gate_waiting) = {
+        let guard = fork_choice.lock().unwrap();
+        let waiting = guard.confirmed_child(current_slot).is_none() && !slots.is_empty();
+        (guard.confirmed_tip(), guard.tracked_slots(), waiting)
     };
 
     let replay_rate = update_ema(
@@ -1099,12 +1009,8 @@ fn maybe_log(
         next_replayable.is_none() && !slots.is_empty() && stats.slots_replayed == 0;
     gauge!(REPLAY_PARENT_STALL).set(parent_stalled as u8 as f64);
     gauge!(REPLAY_GATE_WAITING).set(gate_waiting as u8 as f64);
-    if let Some(confirmed_tip) = fc_confirmed_tip {
-        gauge!(FORKCHOICE_CONFIRMED_TIP).set(confirmed_tip as f64);
-    }
-    if let Some(tracked) = fc_tracked {
-        gauge!(FORKCHOICE_TRACKED_SLOTS).set(tracked as f64);
-    }
+    gauge!(FORKCHOICE_CONFIRMED_TIP).set(fc_confirmed_tip as f64);
+    gauge!(FORKCHOICE_TRACKED_SLOTS).set(fc_tracked as f64);
     counter!(BANKHASH_MATCHED).absolute(ostats.matched);
     counter!(BANKHASH_MISMATCHED).absolute(ostats.mismatched);
     counter!(BANKHASH_CLUSTER_ONLY).absolute(ostats.cluster_only);
@@ -1190,39 +1096,6 @@ fn update_ema(slot: &mut Option<f64>, sample: f64) -> f64 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn detect_fork_flags_a_dead_branch_wedge() {
-        // Frontier stuck at 955 (followed the minority branch 952→953→954→955).
-        // The canonical sibling 957 forks from 952, which is below the frontier.
-        let mut slots = BTreeMap::new();
-        slots.insert(957, 952); // canonical child of 952, numbered above the frontier
-        slots.insert(958, 957);
-        slots.insert(960, 958);
-        assert_eq!(detect_fork(&slots, 955), Some((957, 952)));
-    }
-
-    #[test]
-    fn detect_fork_ignores_a_healthy_forward_buffer() {
-        // Frontier at 955; every buffered slot descends from the frontier or
-        // higher (normal catch-up backlog) — no slot forks from below it.
-        let mut slots = BTreeMap::new();
-        slots.insert(956, 955);
-        slots.insert(957, 956);
-        slots.insert(958, 957);
-        assert_eq!(detect_fork(&slots, 955), None);
-    }
-
-    #[test]
-    fn detect_fork_ignores_a_buffered_dead_fork_below_the_frontier() {
-        // A minority sibling that is itself BELOW the frontier (e.g. bm already
-        // moved past the fork point on the canonical branch) is not a wedge — it
-        // is just stale buffer, trimmed elsewhere. detect_fork only fires for a
-        // sibling numbered ABOVE the frontier (the chain continuing past us).
-        let mut slots = BTreeMap::new();
-        slots.insert(953, 952); // below frontier 955
-        assert_eq!(detect_fork(&slots, 955), None);
-    }
-
     use std::collections::HashMap;
 
     use solana_hash::Hash;
@@ -1243,18 +1116,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_select_next_takes_lowest_child() {
-        // No fork choice → lowest buffered child of the frontier, contiguous order.
-        let mut slots = BTreeMap::new();
-        slots.insert(101, 100);
-        slots.insert(102, 100); // sibling; lower (101) must win
-        slots.insert(103, 101);
-        assert_eq!(select_next(None, &slots, 100), Some(101));
-        // Nothing descends from 104 → wait.
-        assert_eq!(select_next(None, &slots, 104), None);
-    }
-
-    #[test]
     fn gated_select_next_waits_until_confirmed() {
         let (stakes, total) = stakes_10();
         let fc = Mutex::new(ForkChoice::new(100, stakes, total));
@@ -1262,9 +1123,9 @@ mod tests {
         slots.insert(101, 100);
         fc.lock().unwrap().insert(101, 100);
         // Buffered but unconfirmed → the gate holds (a lone child is NOT enough).
-        assert_eq!(select_next(Some(&fc), &slots, 100), None);
+        assert_eq!(select_next(&fc, &slots, 100), None);
         confirm(&fc, 101, 6); // 60 stake > 52
-        assert_eq!(select_next(Some(&fc), &slots, 100), Some(101));
+        assert_eq!(select_next(&fc, &slots, 100), Some(101));
     }
 
     #[test]
@@ -1280,7 +1141,7 @@ mod tests {
             fc.lock().unwrap().insert(slot, parent);
         }
         confirm(&fc, 957, 6);
-        assert_eq!(select_next(Some(&fc), &slots, 952), Some(957));
+        assert_eq!(select_next(&fc, &slots, 952), Some(957));
     }
 
     #[test]
@@ -1292,6 +1153,6 @@ mod tests {
         let slots = BTreeMap::new(); // 101's block not buffered yet
         fc.lock().unwrap().insert(101, 100);
         confirm(&fc, 101, 6);
-        assert_eq!(select_next(Some(&fc), &slots, 100), None);
+        assert_eq!(select_next(&fc, &slots, 100), None);
     }
 }

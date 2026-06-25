@@ -15,7 +15,7 @@ use bm_shred::{ForkChoice, ShredStage, ShredWindow, SlotComplete};
 use bm_snapshot::{AccountsStore, ManifestSeed};
 use clap::Parser;
 use crossbeam_channel::Receiver;
-use solana_account::{Account, AccountSharedData};
+
 use solana_clock::{Clock, MAX_PROCESSING_AGE, Slot};
 use solana_epoch_schedule::EpochSchedule;
 use solana_leader_schedule::LeaderSchedule;
@@ -261,21 +261,24 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
 
     // Parse the snapshot manifest once: it carries both the cluster's frozen
-    // epoch stakes (the correct leader schedule) AND the bank-hash retrofit seed
-    // (lattice hash, bank/parent hash, timing). Absent only when the store was
-    // reused without a local archive — then both degrade gracefully (live-stake
-    // leader approximation; bank-hash tracking off).
-    let manifest_seed: Option<ManifestSeed> = bm_snapshot::find_archive(&snapshot_archives_dir)
-        .and_then(|paths| {
-            let manifest_path = paths.last().expect("find_archive returns a non-empty pair");
-            match bm_snapshot::parse_manifest_seed(manifest_path) {
-                Ok(seed) => Some(seed),
-                Err(e) => {
-                    tracing::warn!(%e, "manifest parse failed; frozen leader schedule + bank-hash tracking unavailable");
-                    None
-                }
-            }
-        });
+    // epoch stakes (the correct leader schedule) AND the bank-hash seed (lattice
+    // hash, bank/parent hash, timing). bm is a confirmed-commitment replayer, so
+    // the manifest is MANDATORY — without the frozen stakes the leader schedule
+    // would not match the cluster (shreds fail sigverify) and there would be no
+    // seed to verify bank hashes or run fork choice against. The local archive
+    // must therefore stay alongside the extracted store (it is not re-downloaded).
+    let manifest_seed: ManifestSeed = {
+        let paths = bm_snapshot::find_archive(&snapshot_archives_dir).ok_or_else(|| {
+            format!(
+                "no local snapshot archive found in {} — bm requires the manifest (frozen epoch \
+                 stakes + bank-hash seed); keep the snapshot archive alongside the extracted store",
+                snapshot_archives_dir.display(),
+            )
+        })?;
+        let manifest_path = paths.last().expect("find_archive returns a non-empty pair");
+        bm_snapshot::parse_manifest_seed(manifest_path)
+            .map_err(|e| format!("parse manifest {}: {e}", manifest_path.display()))?
+    };
 
     // A forward store paired with a stale manifest seed would diverge on the
     // first slot, so the driver-seed decision below (Phase 3) chooses between
@@ -283,12 +286,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // fail-fast for any forward store with no valid checkpoint. The leader
     // schedule itself is fine to (re)build from the manifest's frozen epoch
     // stakes whether we resume or start fresh (single-epoch resume).
-    let (schedule, stats) = build_leader_schedule(
-        store.as_ref(),
-        manifest_seed.as_ref(),
-        &clock,
-        &epoch_schedule,
-    )?;
+    let (schedule, stats) = build_leader_schedule(&manifest_seed, &clock, &epoch_schedule)?;
     tracing::info!(
         epoch = clock.epoch,
         slots_per_epoch = stats.slots_per_epoch,
@@ -358,54 +356,54 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         && store.bank_hashes_blob().is_some()
         && store.recent_blockhashes_blob().is_some();
 
-    let driver_seed = match manifest_seed.as_ref() {
-        Some(manifest) if resume_ready => {
-            tracing::info!(
-                resume_slot = bank_slot,
-                "resuming replay from persisted checkpoint (no re-extract)",
-            );
-            bm_replay::DriverSeed::Resume(Box::new(bm_replay::ResumeSeed {
-                resume_slot: bank_slot,
-                accounts_lt_hash_bytes: store.lt_hash_blob().expect("checked present"),
-                bank_hashes_bytes: store.bank_hashes_blob().expect("checked present"),
-                recent_blockhashes_bytes: store.recent_blockhashes_blob().expect("checked present"),
-                ns_per_slot: manifest.timing.ns_per_slot,
-                epoch_stakes: manifest_epoch_stakes(manifest, clock.epoch),
-                leaders: leaders.clone(),
-            }))
-        }
-        Some(manifest) if manifest.bank_slot == bank_slot => {
-            bm_replay::DriverSeed::Manifest(Box::new(bm_replay::BankHashSeed {
-                snapshot_slot: bank_slot,
-                accounts_lt_hash: manifest.accounts_lt_hash.0,
-                bank_hash: manifest.bank_hash,
-                parent_hash: manifest.parent_hash,
-                signature_count: manifest.signature_count,
-                last_blockhash: manifest.blockhash_queue.last_hash.unwrap_or_default(),
-                ns_per_slot: manifest.timing.ns_per_slot,
-                epoch_stakes: manifest_epoch_stakes(manifest, clock.epoch),
-                leaders: leaders.clone(),
-                // The real 151-entry blockhash-validity window (age <=
-                // MAX_PROCESSING_AGE) from the manifest's blockhash_queue — NOT
-                // the truncated 150-entry recent_blockhashes sysvar.
-                recent_blockhashes: manifest.blockhash_queue.valid_window(MAX_PROCESSING_AGE),
-            }))
-        }
-        Some(manifest) => {
-            return Err(format!(
-                "extracted store is at slot {bank_slot} but the snapshot manifest froze at slot \
-                 {} and no valid resume checkpoint exists at {bank_slot} — refusing to pair a \
-                 forward store with a stale manifest seed (replay would diverge on the first \
-                 slot). Clear {}/db to re-extract a pristine store from the local snapshot archive \
-                 (no re-download).",
-                manifest.bank_slot,
-                extract_dir.display(),
+    let driver_seed = if resume_ready {
+        tracing::info!(
+            resume_slot = bank_slot,
+            "resuming replay from persisted checkpoint (no re-extract)",
+        );
+        bm_replay::DriverSeed::Resume(Box::new(bm_replay::ResumeSeed {
+            resume_slot: bank_slot,
+            accounts_lt_hash_bytes: store.lt_hash_blob().expect("checked present"),
+            bank_hashes_bytes: store.bank_hashes_blob().expect("checked present"),
+            recent_blockhashes_bytes: store.recent_blockhashes_blob().expect("checked present"),
+            ns_per_slot: manifest_seed.timing.ns_per_slot,
+            epoch_stakes: manifest_epoch_stakes(&manifest_seed, clock.epoch),
+            leaders: leaders.clone(),
+        }))
+    } else if manifest_seed.bank_slot == bank_slot {
+        let last_blockhash = manifest_seed.blockhash_queue.last_hash.ok_or_else(|| {
+            format!(
+                "manifest at slot {bank_slot} has no last_hash in its blockhash_queue — cannot \
+                 seed the bank-hash chain"
             )
-            .into());
-        }
-        None => bm_replay::DriverSeed::None,
+        })?;
+        bm_replay::DriverSeed::Manifest(Box::new(bm_replay::BankHashSeed {
+            snapshot_slot: bank_slot,
+            accounts_lt_hash: manifest_seed.accounts_lt_hash.0,
+            bank_hash: manifest_seed.bank_hash,
+            parent_hash: manifest_seed.parent_hash,
+            signature_count: manifest_seed.signature_count,
+            last_blockhash,
+            ns_per_slot: manifest_seed.timing.ns_per_slot,
+            epoch_stakes: manifest_epoch_stakes(&manifest_seed, clock.epoch),
+            leaders: leaders.clone(),
+            // The real 151-entry blockhash-validity window (age <=
+            // MAX_PROCESSING_AGE) from the manifest's blockhash_queue — NOT
+            // the truncated 150-entry recent_blockhashes sysvar.
+            recent_blockhashes: manifest_seed.blockhash_queue.valid_window(MAX_PROCESSING_AGE),
+        }))
+    } else {
+        return Err(format!(
+            "extracted store is at slot {bank_slot} but the snapshot manifest froze at slot \
+             {} and no valid resume checkpoint exists at {bank_slot} — refusing to pair a \
+             forward store with a stale manifest seed (replay would diverge on the first \
+             slot). Clear {}/db to re-extract a pristine store from the local snapshot archive \
+             (no re-download).",
+            manifest_seed.bank_slot,
+            extract_dir.display(),
+        )
+        .into());
     };
-    let bankhash_enabled = !matches!(driver_seed, bm_replay::DriverSeed::None);
 
     let driver = bm_replay::ReplayDriver::new(
         overlay_store.clone(),
@@ -420,7 +418,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         epoch = clock.epoch,
         epoch_total_stake,
         max_hot_accounts = REPLAY_MAX_HOT_ACCOUNTS,
-        bankhash_enabled,
         "replay driver ready",
     );
 
@@ -539,15 +536,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "TVU shred ingest running; ctrl-c to stop",
     );
 
-    let (tip_stakes, tip_total_stake) = match driver.epoch_stake_weights() {
-        Some(weights) => weights,
-        None => {
-            tracing::warn!(
-                "no frozen stake map available for gossip tip sampler; falling back to unweighted vote quorum"
-            );
-            (HashMap::new(), 0)
-        }
-    };
+    let (tip_stakes, tip_total_stake) = driver.epoch_stake_weights();
     let tip_slot = Arc::new(AtomicU64::new(0));
     stage.attach_thread(tip::spawn(
         Arc::clone(&*gossip_table),
@@ -560,20 +549,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Vote-driven fork choice, shared between the replay feed (which inserts
     // completed slots, harvests confirming votes, and gates commit on
     // confirmation) and steady-state repair (which steers requests at the
-    // confirmed chain instead of chasing skipped slots). Only built when stake
-    // data is present — without it nothing can confirm, so the feed falls back to
-    // legacy lowest-child selection and repair to the blind frontier probe.
-    let fork_choice: Option<Arc<Mutex<ForkChoice>>> = if bankhash_enabled {
-        driver
-            .epoch_stake_weights()
-            .map(|(stakes, total)| Arc::new(Mutex::new(ForkChoice::new(bank_slot, stakes, total))))
-    } else {
-        None
-    };
-    tracing::info!(
-        fork_choice_enabled = fork_choice.is_some(),
-        "fork choice ready",
-    );
+    // confirmed chain instead of chasing skipped slots).
+    let (fc_stakes, fc_total_stake) = driver.epoch_stake_weights();
+    let fork_choice = Arc::new(Mutex::new(ForkChoice::new(
+        bank_slot,
+        fc_stakes,
+        fc_total_stake,
+    )));
+    tracing::info!("fork choice ready");
 
     stage.attach_thread(bm_replay::spawn_feed(
         decoded_rx,
@@ -600,7 +583,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             shred_window.clone(),
             stage.slot_pubkeys.clone(),
             stage.completion_sender(),
-            fork_choice.clone(),
+            Some(fork_choice.clone()),
             exit.clone(),
         )?;
         stage.attach_thread(repair_thread);
@@ -873,88 +856,37 @@ fn manifest_epoch_stakes(manifest: &ManifestSeed, epoch: u64) -> HashMap<Pubkey,
         .unwrap_or_default()
 }
 
-/// Build the leader schedule for `clock.epoch`, preferring the cluster's frozen
-/// epoch stakes from the snapshot manifest. Rebuilding the stake-weighted
-/// shuffle from *live* accounts yields a different schedule whose shreds all
-/// fail sigverify, so the live-accounts path (which also scans the store) is a
-/// last resort used only when no local archive/manifest is available.
+/// Build the leader schedule for `clock.epoch` from the cluster's frozen epoch
+/// stakes in the snapshot manifest — the exact distribution the cluster used, so
+/// the schedule matches and shreds verify. A missing epoch in the manifest is a
+/// hard error (there is no correct fallback: a live-stake rebuild yields a
+/// different shuffle whose shreds all fail sigverify).
 fn build_leader_schedule(
-    store: &AccountsStore,
-    manifest_seed: Option<&ManifestSeed>,
+    manifest_seed: &ManifestSeed,
     clock: &Clock,
     epoch_schedule: &EpochSchedule,
 ) -> Result<(LeaderSchedule, leaders::LeaderScheduleStats), Box<dyn std::error::Error + Send + Sync>>
 {
     let slots_per_epoch = epoch_schedule.get_slots_in_epoch(clock.epoch);
 
-    if let Some(manifest) = manifest_seed {
-        match manifest.epoch_vote_stakes.get(&clock.epoch) {
-            Some(vote_stakes) => {
-                tracing::info!(
-                    epoch = clock.epoch,
-                    vote_accounts = vote_stakes.len(),
-                    "leader schedule from snapshot epoch-stakes",
-                );
-                return Ok(leaders::build_from_epoch_stakes(
-                    clock.epoch,
-                    slots_per_epoch,
-                    vote_stakes,
-                )?);
-            }
-            None => {
-                let mut have: Vec<u64> = manifest.epoch_vote_stakes.keys().copied().collect();
-                have.sort_unstable();
-                tracing::warn!(
-                    epoch = clock.epoch,
-                    ?have,
-                    "manifest has no epoch-stakes for current epoch; falling back",
-                );
-            }
-        }
-    } else {
-        tracing::warn!("no manifest seed for epoch-stakes; falling back to live accounts");
-    }
-
-    // Fallback: live-accounts approximation. Wrong schedule → shreds fail
-    // sigverify; only useful when the archive has been deleted.
-    let stake_accounts = scan_to_account_shared(store, &stake::id())?;
-    let vote_accounts = scan_to_account_shared(store, &vote::id())?;
-    tracing::warn!(
-        stake = stake_accounts.len(),
-        vote = vote_accounts.len(),
-        "building leader schedule from LIVE accounts (approximation — shreds may fail sigverify)",
+    let Some(vote_stakes) = manifest_seed.epoch_vote_stakes.get(&clock.epoch) else {
+        let mut have: Vec<u64> = manifest_seed.epoch_vote_stakes.keys().copied().collect();
+        have.sort_unstable();
+        return Err(format!(
+            "snapshot manifest has no frozen epoch-stakes for the current epoch {} (has {:?}) — \
+             cannot build a cluster-matching leader schedule",
+            clock.epoch, have,
+        )
+        .into());
+    };
+    tracing::info!(
+        epoch = clock.epoch,
+        vote_accounts = vote_stakes.len(),
+        "leader schedule from snapshot epoch-stakes",
     );
-    Ok(leaders::build(
-        clock,
-        epoch_schedule,
-        &stake_accounts,
-        &vote_accounts,
+    Ok(leaders::build_from_epoch_stakes(
+        clock.epoch,
+        slots_per_epoch,
+        vote_stakes,
     )?)
-}
-
-/// Drain an owner scan into a `Vec<(Pubkey, AccountSharedData)>` —
-/// materialised because [`leaders::build`] (and
-/// `solana_vote::VoteAccount::try_from`) consume `AccountSharedData`.
-/// Building via `Account { .. }.into()` moves `view.data` (the `From`
-/// impl wraps it in `Arc::new`); the alternative path
-/// `AccountSharedData::new + set_data_from_slice` clones, costing
-/// ~1.5M extra allocations on bootstrap.
-fn scan_to_account_shared(
-    store: &AccountsStore,
-    owner: &Pubkey,
-) -> Result<Vec<(Pubkey, AccountSharedData)>, Box<dyn std::error::Error + Send + Sync>> {
-    let mut accounts: Vec<(Pubkey, AccountSharedData)> = Vec::new();
-    store.scan_by_owner(owner, |view| {
-        let shared: AccountSharedData = Account {
-            lamports: view.lamports,
-            data: view.data,
-            owner: view.owner,
-            executable: view.executable,
-            rent_epoch: view.rent_epoch,
-        }
-        .into();
-        accounts.push((view.pubkey, shared));
-        true
-    })?;
-    Ok(accounts)
 }
