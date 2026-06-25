@@ -8,7 +8,7 @@ use std::{
 };
 
 use ::metrics::{counter, gauge};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use solana_ledger::shred::layout;
 use solana_streamer::packet::PacketBatch;
 
@@ -34,7 +34,11 @@ pub fn spawn(
     window: ShredWindow,
     exit: Arc<AtomicBool>,
 ) -> ShredDecode {
-    let (downstream_tx, downstream) = bounded::<SlotComplete>(8192);
+    // Unbounded: a `SlotComplete` is 16 bytes and losing one is fatal under fork
+    // choice (the feed would never harvest votes for or select that slot), so the
+    // completion stream must never drop. The window itself is disk-capped, so this
+    // queue can't grow the on-disk footprint; only tiny tuples buffer here.
+    let (downstream_tx, downstream) = unbounded::<SlotComplete>();
     let thread_tx = downstream_tx.clone();
     let thread = Builder::new()
         .name("solBlockMShredDec".into())
@@ -90,9 +94,10 @@ fn run(
                 Ok(InsertResult::Completed(complete)) => {
                     stats.inserted += 1;
                     stats.completed += 1;
-                    // A full downstream channel silently loses the completion —
-                    // replay never hears the slot is done. Count the drop.
-                    if downstream.try_send(complete).is_err() {
+                    // Unbounded send: only errors once every receiver has dropped
+                    // (process shutdown). Counted so the metric still surfaces a
+                    // genuinely disconnected feed.
+                    if downstream.send(complete).is_err() {
                         stats.completion_dropped += 1;
                     }
                 }

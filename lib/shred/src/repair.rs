@@ -550,7 +550,7 @@ fn verify_and_insert_batch(
     if pending.is_empty() {
         return;
     }
-    let leaders = slot_pubkeys.snapshot_clone();
+    let leaders = slot_pubkeys.snapshot();
     let verdicts: Vec<bool> = pool.install(|| {
         pending
             .par_iter()
@@ -573,7 +573,9 @@ fn verify_and_insert_batch(
             Ok(InsertResult::Completed(complete)) => {
                 stats.inserted += 1;
                 stats.completed += 1;
-                if complete_tx.try_send(complete).is_err() {
+                // Unbounded completion channel: errors only on receiver
+                // disconnect (shutdown), never a silent drop under load.
+                if complete_tx.send(complete).is_err() {
                     stats.completion_dropped += 1;
                 }
             }

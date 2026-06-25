@@ -1044,6 +1044,10 @@ fn elapsed_ns(start: Instant) -> u64 {
 /// matches the manifest's recorded `bank_hash`. A MATCH proves the bank-hash
 /// formula, the per-account lattice preimage, and the seed parsing are all
 /// byte-exact against known-good cluster data — independent of replay fidelity.
+///
+/// A MISMATCH means every computed hash this run produces is untrustworthy, so it
+/// is a hard fail (fidelity discipline: assert invariants, never press past a
+/// known divergence). This runs once at construction, before any slot replays.
 fn self_check(accumulator: &AccountsLtHash, seed: &BankHashSeed) {
     let recomputed = bankhash::bank_hash(
         &seed.parent_hash,
@@ -1051,20 +1055,18 @@ fn self_check(accumulator: &AccountsLtHash, seed: &BankHashSeed) {
         &seed.last_blockhash,
         accumulator,
     );
-    if recomputed == seed.bank_hash {
-        tracing::info!(
-            slot = seed.snapshot_slot,
-            bank_hash = %seed.bank_hash,
-            "bank-hash self-check PASSED (formula + lattice seed verified against manifest)"
-        );
-    } else {
-        tracing::error!(
-            slot = seed.snapshot_slot,
-            recomputed = %recomputed,
-            manifest = %seed.bank_hash,
-            "bank-hash self-check FAILED — formula/seed wrong; computed hashes will not match cluster"
-        );
-    }
+    assert_eq!(
+        recomputed, seed.bank_hash,
+        "bank-hash self-check FAILED at slot {}: recomputed {recomputed} != manifest {} — the \
+         bank-hash formula, lattice preimage, or seed parsing is wrong, so no computed hash this \
+         run would match the cluster",
+        seed.snapshot_slot, seed.bank_hash,
+    );
+    tracing::info!(
+        slot = seed.snapshot_slot,
+        bank_hash = %seed.bank_hash,
+        "bank-hash self-check PASSED (formula + lattice seed verified against manifest)"
+    );
 }
 
 fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

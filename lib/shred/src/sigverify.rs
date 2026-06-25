@@ -50,23 +50,27 @@ const SIGVERIFY_POOL_THREADS: usize = 4;
 /// Shared, swappable map of `slot -> leader identity pubkey` consumed by
 /// `verify_shreds`. The leader schedule is built once per epoch (Spike #12);
 /// the refresher periodically re-fills this map for the active slot window.
+///
+/// The map is held inside an `Arc` so `snapshot()` is O(1) — it clones only the
+/// pointer, not the (epoch-sized) map. `replace` swaps in a fresh `Arc`, leaving
+/// any in-flight snapshot valid.
 #[derive(Clone, Default)]
 pub struct SharedSlotPubkeys {
-    inner: Arc<RwLock<SlotPubkeys>>,
+    inner: Arc<RwLock<Arc<SlotPubkeys>>>,
 }
 
 impl SharedSlotPubkeys {
     pub fn new(initial: SlotPubkeys) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(initial)),
+            inner: Arc::new(RwLock::new(Arc::new(initial))),
         }
     }
 
     pub fn replace(&self, next: SlotPubkeys) {
-        *self.inner.write().unwrap() = next;
+        *self.inner.write().unwrap() = Arc::new(next);
     }
 
-    pub fn snapshot_clone(&self) -> SlotPubkeys {
+    pub fn snapshot(&self) -> Arc<SlotPubkeys> {
         self.inner.read().unwrap().clone()
     }
 
@@ -137,7 +141,7 @@ fn run(
         // the leader-schedule refresher hasn't filled the map yet, the shred
         // window has fully advanced past it, etc. Mark everything discard so
         // downstream stages don't process unverified data.
-        let leaders = slot_pubkeys.snapshot_clone();
+        let leaders = slot_pubkeys.snapshot();
         if leaders.is_empty() {
             for mut pkt in batch.iter_mut() {
                 if !pkt.meta().discard() {
