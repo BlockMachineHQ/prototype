@@ -442,10 +442,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // the prefilter at the snapshot slot, and harvest the collector's seed.
     // Otherwise (reuse / local archive) nothing overlapped the (absent) download:
     // connect gossip + start TVU cold, with an empty seed.
-    // Set when the bootstrap repair thread (started during the download) was
-    // carried into the stage's join set at hand-off, so phase 5 below does NOT
-    // start a second repair thread on the network-fetch path.
-    let mut bootstrap_repair_running = false;
     let (gossip_table, mut stage, shred_window, decoded_rx, seed): (
         GossipTable,
         ShredStage,
@@ -474,19 +470,25 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 tracing::warn!(?e, "tip tracker join failed");
             }
 
-            let mut stage = spool.stage;
+            let stage = spool.stage;
             stage.slot_pubkeys.replace(slot_pubkeys);
             stage.filter.set_root(bank_slot);
             stage.filter.set_max_slot(bank_slot.saturating_add(1024));
 
-            // Carry the bootstrap repair thread straight into steady state — it
-            // already shares the window + completion channel and reads the leader
-            // map (just swapped to the frozen manifest schedule) per batch, so it
-            // keeps backfilling without a restart or a cold verified-peer pool.
+            // Retire the bootstrap repair thread. Its deep-frontier, full-tilt
+            // config is right for the download phase (replay idle) but oversubscribes
+            // a busy box once the replay exec pool starts — on a 12-core host it
+            // starved replay to ~1.1 slots/s vs the ~2.2 a steady-state-tuned repair
+            // sustains. The dense window it built is already banked (harvested into
+            // the seed below); phase 5 starts a fresh repair tuned to coexist with
+            // replay, whose verified-peer pool rewarms in ~2 min — hidden under the
+            // multi-minute seed burst before replay needs any repaired slot.
             if let Some(repair) = spool.repair {
-                stage.attach_thread(repair);
-                bootstrap_repair_running = true;
-                tracing::info!("carried bootstrap repair thread into steady-state replay");
+                spool.repair_stop.store(true, Ordering::Relaxed);
+                if let Err(e) = repair.join() {
+                    tracing::warn!(?e, "bootstrap repair join failed");
+                }
+                tracing::info!("retired bootstrap repair; steady-state repair starts at phase 5");
             }
 
             // Stop the collector and take the seed (every slot the window
@@ -576,11 +578,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         replay_exec_threads,
     ));
     metrics::set_phase(metrics::Phase::Replay);
-    // Start steady-state repair only on the cold path (reuse / local archive). On
-    // the network-fetch path bootstrap repair is already running and was folded
-    // into the stage above, so starting a second thread would double-bind the
-    // repair socket + duplicate every request.
-    if repair_enabled && !bootstrap_repair_running {
+    // Steady-state repair for the catch-up + live phase. On the network-fetch path
+    // the bootstrap repair was retired at hand-off, so this is the single repair
+    // thread that coexists with replay (tuned frontier/budget, not the bootstrap
+    // full-tilt config). On the cold reuse/local-archive path it is the only repair.
+    if repair_enabled {
         let cluster_info = Arc::clone(&*gossip_table);
         let repair_thread = bm_shred::repair::spawn(
             bm_shred::repair::RepairConfig::steady_state(repair_port, repair_validators),
@@ -648,11 +650,14 @@ struct Spool {
     collector: JoinHandle<BTreeMap<Slot, Slot>>,
     collector_stop: Arc<AtomicBool>,
     /// Bootstrap repair thread (backfilling the `[snapshot_slot, tip]` gap while
-    /// the snapshot downloads), `None` when `--no-bootstrap-repair`. Unlike the
-    /// tip tracker + collector this is NOT retired at hand-off — it keeps running
-    /// (driven by the global `exit`) and is folded into the stage's join set, so
-    /// the warm verified-peer pool carries straight into steady-state repair.
+    /// the snapshot downloads), `None` when `--no-bootstrap-repair`. Retired at
+    /// hand-off (via `repair_stop`): its deep-frontier, full-tilt config is right
+    /// while replay is idle but oversubscribes CPU once the replay exec pool
+    /// starts, so steady-state replay gets a freshly-spawned, tuned repair instead.
     repair: Option<JoinHandle<()>>,
+    /// Dedicated stop flag for the bootstrap repair thread (separate from the
+    /// global `exit`) so the hand-off can retire just that thread.
+    repair_stop: Arc<AtomicBool>,
     snapshot_slot: Slot,
 }
 
@@ -786,10 +791,16 @@ fn start_spool(
     let collector = bm_replay::spawn_spool_collector(decoded_rx.clone(), collector_stop.clone());
 
     // Bootstrap repair: backfill the [snapshot_slot, tip] gap into the warm window
-    // while the snapshot downloads. Shares the window + (now S-floored) leader map
-    // + decode completion channel with the live spool, and is driven by the global
-    // `exit` so it survives hand-off into steady-state replay — its warm
-    // verified-peer pool carries straight over (no cold ramp when replay starts).
+    // while the snapshot downloads. Shares the window + (S-floored) leader map +
+    // decode completion channel with the live spool. Driven by its OWN `repair_stop`
+    // flag (not the global `exit`) so the hand-off can retire just this thread: its
+    // deep-frontier full-tilt config is right while replay is idle (only the
+    // download/unpack contend) but oversubscribes CPU once the replay exec pool
+    // starts, so steady-state replay gets a freshly-tuned repair instead. There is
+    // no graceful shutdown during the download phase (the ctrl-c handler is not
+    // installed until post-hand-off; SIGINT kills the process), so this thread does
+    // not need to observe the global `exit`.
+    let repair_stop = Arc::new(AtomicBool::new(false));
     let repair = if bootstrap_repair.enabled {
         let config = bm_shred::repair::RepairConfig::bootstrap(
             bootstrap_repair.port,
@@ -804,7 +815,7 @@ fn start_spool(
             window.clone(),
             stage.slot_pubkeys.clone(),
             stage.completion_sender(),
-            exit.clone(),
+            repair_stop.clone(),
         )?;
         tracing::info!(
             snapshot_slot,
@@ -827,6 +838,7 @@ fn start_spool(
         collector,
         collector_stop,
         repair,
+        repair_stop,
         snapshot_slot,
     })
 }
