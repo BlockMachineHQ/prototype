@@ -18,11 +18,16 @@ Workspace layout).
 
 This is **not a validator**: no voting, no turbine retransmit, no RocksDB
 blockstore (the in-tree rocksdb is for accounts, not shreds), no snapshot
-production, no fork choice. The incremental lattice bank-hash has **landed** (a
-per-slot bank hash from the accounts lattice + fee distribution + the real active
-`FeatureSet`, cross-checked for free by the vote oracle) and is **validated
-against a mainnet host run**: every oracle-reconciled slot matches the cluster
-with zero bank-hash mismatches — see "Replay fidelity" below.
+production. It IS a **confirmed-commitment linear replayer**: vote-driven
+confirmation-gated fork choice (a slot-keyed `HeaviestSubtreeForkChoice` minus
+Tower, in `lib/shred/src/fork_choice.rs`) commits only the cluster-confirmed
+canonical chain, never a dead/abandoned branch. The incremental lattice bank-hash
+has **landed** (a per-slot bank hash from the accounts lattice + fee distribution
++ the real active `FeatureSet`, cross-checked for free by the vote oracle) and is
+**validated against a mainnet host run**: every oracle-reconciled slot matches the
+cluster with zero bank-hash mismatches — see "Replay fidelity" below. A snapshot
+**manifest is mandatory** (frozen epoch stakes + bank-hash seed) — there is no
+no-manifest fallback mode.
 
 Three further capabilities have since landed on `investigate-replay-catchup`
 (see `docs/design/catchup-throughput.md`): **resumable replay** (a restart
@@ -135,13 +140,9 @@ bin/
                            Defaults: ~/.blockmachine/{snapshots,ledger}, TVU port
                            range 8000-10000, 8 sockets, shreds dir <ledger>/shreds,
                            8 GiB shred disk cap, repair ON.
-    src/leaders.rs         build_from_epoch_stakes (primary): vote-keyed
-                           LeaderSchedule from the manifest's exact frozen
-                           (vote, stake, vote_account) distribution → matches the
-                           cluster, shreds verify. build (fallback): rebuild from
-                           live stake/vote accounts — a warmup/cooldown
-                           approximation whose shuffle does NOT match the cluster
-                           (shreds fail sigverify); last resort with no archive.
+    src/leaders.rs         build_from_epoch_stakes: vote-keyed LeaderSchedule from
+                           the manifest's exact frozen (vote, stake, vote_account)
+                           distribution → matches the cluster, shreds verify.
                            slot_pubkeys_for_range → SlotPubkeys (slot → leader id).
 
   shred-probe/           Snapshot-free, observe-only TVU shred-reception
@@ -190,9 +191,8 @@ lib/
 
   snapshot/              Snapshot acquisition — discover, fetch, unpack into a
                          bm-store rocksdb. bm is the only consumer.
-                         unpack(archive, extract_dir, owner_filter) scopes the
-                         owner_index CF: bin/bm passes [stake, vote], keeping the
-                         index at ~MB scale vs ~50 GiB for full indexing.
+                         unpack(archive, extract_dir) builds the account SSTs and
+                         bulk-loads them.
     src/discover.rs        Gossip-discovered RPC peers, parallel HEAD probes for
                            /snapshot.tar.bz2, parse redirect filename → (slot, hash).
     src/fetch.rs           Single-source HTTP download. Throughput-probe peers,
@@ -207,23 +207,20 @@ lib/
                            data across 256 per-shard files keyed by pubkey[0].
     src/merge.rs           Phase B: sort+dedup each shard's Rows by
                            (pubkey, slot DESC, av_id DESC, av_offset DESC) → per-
-                           shard account SST; scatter (owner, pubkey) entries
-                           filtered by owner_filter. Phase C: par_sort owner.tmp →
-                           owner-shard SST. 8-way rayon.
+                           shard account SST. 8-way rayon.
     src/lib.rs             discover / find_archive / fetch / unpack / open_store.
 
   store/                 Persistent rocksdb account KV. Bulk-built by ingest, then
-                         mutated slot-by-slot by replay. Three CFs: accounts
-                         (pubkey → 48-byte header + data), owner_index
-                         (owner ‖ pubkey → ε, prefix-scanned), meta (bank_slot /
-                         len / version).
-    src/store.rs           AccountsStore facade. get / scan_by_owner; bulk_load
-                           (ingest account + owner SSTs at the LSM bottom, write
-                           meta); commit_slot(slot, indexed_owners, writes, deletes)
-                           — the per-slot write path used by the replay flush worker.
-    src/sst.rs             build_account_shard_sst / build_owner_shard_sst — one
-                           SST per shard, non-overlapping by construction (Phase A's
-                           256-way scatter), so ingest lands at the LSM bottom.
+                         mutated slot-by-slot by replay. Two CFs: accounts
+                         (pubkey → 48-byte header + data) and meta (bank_slot /
+                         len / version / resume-checkpoint blobs).
+    src/store.rs           AccountsStore facade. get; bulk_load (ingest account
+                           SSTs at the LSM bottom, write meta); commit_slot(slot,
+                           writes, deletes, checkpoint) — the per-slot write path
+                           used by the replay flush worker.
+    src/sst.rs             build_account_shard_sst — one SST per shard, non-
+                           overlapping by construction (Phase A's 256-way scatter),
+                           so ingest lands at the LSM bottom.
     src/encode.rs          48-byte AccountRecord header (lamports / owner /
                            executable / pad / data_len) + variable data tail.
     src/error.rs           StoreError: Db / Io / MissingCf / Malformed / SchemaMismatch.
@@ -271,6 +268,17 @@ lib/
                            request). Responses sigverified → window → SlotComplete.
                            Drives forward catch-up when live turbine is out of the
                            prefilter's [root, root+1024] window.
+    src/fork_choice.rs     ForkChoice — slot-keyed HeaviestSubtreeForkChoice minus
+                           Tower: latest-vote subtree weight (subtract-on-change,
+                           lower-slot tiebreak) + a 52% duplicate-confirmation tally.
+                           Shared Arc<Mutex<>> between the replay feed (inserts
+                           slots, feeds votes, reads confirmed_child) and repair
+                           (snapshots the confirmed chain to skip cluster-skipped
+                           gaps). Lives here so both share it without a dep cycle.
+    src/vote_tally.rs      VoteStakeTracker (SlotConfirm + threshold_stake) — the
+                           per-(slot,hash) distinct-voter 52% tally, shared by
+                           fork_choice AND bm_replay::oracle so the confirmation
+                           logic is defined once.
     src/lib.rs             spawn wires receiver → prefilter → sigverify → decode.
                            ShredStage::join + attach_thread fold the replay feed and
                            repair threads into the join set.
@@ -281,23 +289,25 @@ lib/
                            the rocksdb base + a bmReplayFlush worker that drains
                            staged writes via commit_slot and evicts durable hot
                            entries past max_hot_accounts (1M). get() reads
-                           hot-then-base; stage_commit queues a slot's writes/deletes.
+                           hot-then-base; stage_commit queues a slot's writes (a
+                           zero-lamport write is a delete).
     src/driver.rs          ReplayDriver — a solana-svm TransactionBatchProcessor
                            (the real active FeatureSet from features.rs — NOT
                            all_enabled — builtins, SingleForkGraph).
-                           execute(slot, txs, blockhash) → load_and_execute →
-                           commit_results stages writable accounts of successful txs
-                           into the overlay. prepare_slot(slot, parent) synthesizes
+                           execute_entry(env, slot, txs) → load_and_execute collects
+                           writable accounts of successful txs; commit_group folds
+                           them into the lattice + stages them into the overlay in
+                           entry order. prepare_slot(slot, parent) synthesizes
                            per-slot sysvars (sysvars.rs), advances the processor's
                            internal (slot, epoch) via new_from (behind a Mutex), and
                            refreshes the SVM cache; epoch_total_stake is the
                            manifest's frozen total. The new_from advance is what
                            makes the bpf-loader deploy/upgrade path's
-                           assert_eq!(clock.slot, program_cache.slot()) pass. When a
-                           BankHashSeed is supplied (from the manifest) it holds a
-                           BankHashState: each slot mixes modified accounts + fee
-                           distribution into the accounts-lattice accumulator and
-                           assembles a per-slot bank hash (bankhash.rs / fees.rs).
+                           assert_eq!(clock.slot, program_cache.slot()) pass. It
+                           always holds a BankHashState (manifest is mandatory): each
+                           slot mixes modified accounts + fee distribution into the
+                           accounts-lattice accumulator and assembles a per-slot bank
+                           hash (bankhash.rs / fees.rs).
     src/sysvars.rs         SlotSysvars — per-slot Clock + SlotHashes +
                            recent_blockhashes synthesis, mirroring agave
                            Bank::prepare_for_block_execution. Clock slot/epoch exact
@@ -307,12 +317,16 @@ lib/
                            parent appended each slot. advance(...) returns the
                            sysvar accounts the driver stages.
     src/feed.rs            spawn_feed — consumes SlotComplete, buffers (slot →
-                           parent), replays in strict parent-contiguous order:
-                           take_slot → sanitize_and_verify_entry (resolves ALTs via
-                           alt.rs) → driver.execute, then advances current_slot,
-                           bumps prefilter root/max_slot, prunes the window. A slot
-                           that fails to replay is logged + SKIPPED (not fatal);
-                           structural (window/overlay/flush) errors propagate.
+                           parent), and commits ONLY the fork-choice confirmed child
+                           of the frontier (harvest_votes peeks buffered descendant
+                           blocks for the confirming votes; select_next gates on 52%
+                           duplicate-confirmation). For the chosen slot: take_slot →
+                           sanitize_and_verify_entry (resolves ALTs via alt.rs) →
+                           driver.execute_entry/commit_group → finalize_slot, then
+                           advances current_slot, bumps prefilter root/max_slot,
+                           prunes the window + fork choice. A slot that fails to
+                           replay is FATAL (hard halt), not a skip — see Fidelity
+                           discipline.
     src/callback.rs        StoreCallback — TransactionProcessingCallback loading
                            accounts from the overlay for the SVM.
     src/alt.rs             StoreAddressLoader — resolves v0 address-lookup-table
@@ -419,9 +433,12 @@ real divergence the oracle caught):
   exactly as on-cluster.
 
 `bin/store-lt-check` is the diagnostic that root-caused these (store meta,
-per-account lt-hash, `--blockhash-window` dump). There is still no fork tracking,
-vote-driven consensus, or commitment ladder; replay assumes the rooted chain
-reported by completed shreds.
+per-account lt-hash, `--blockhash-window` dump). Replay now follows **vote-driven
+confirmation-gated fork choice** (`lib/shred/src/fork_choice.rs`): it commits a
+child of the frontier only once cluster votes (harvested from buffered descendant
+blocks) duplicate-confirm it at agave's 52% `DUPLICATE_THRESHOLD`, so it skips
+dead/abandoned branches and cluster-skipped slots by construction. There is still
+no full commitment ladder; replay emits `confirmed`-commitment state.
 
 ## Fidelity discipline (non-negotiable)
 
