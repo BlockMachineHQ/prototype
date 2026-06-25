@@ -44,11 +44,6 @@ impl MetricsServer {
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
-
-    /// Shared flag the caller can flip from its own ctrl-c handler.
-    pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
-        self.shutdown.clone()
-    }
 }
 
 impl Drop for MetricsServer {

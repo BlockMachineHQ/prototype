@@ -110,10 +110,6 @@ impl OverlayStore {
         (Self { inner, flush_tx }, OverlayFlushWorker { thread })
     }
 
-    pub fn base(&self) -> &Arc<AccountsStore> {
-        &self.inner.base
-    }
-
     pub fn get(&self, pubkey: &Pubkey) -> StoreResult<Option<OverlayAccount>> {
         if let Some(entry) = self.inner.writes.read().unwrap().get(pubkey).cloned() {
             return Ok(match entry {
@@ -127,16 +123,16 @@ impl OverlayStore {
             .map(|view| view.map(|view| account_from_view(view, self.inner.base.bank_slot())))
     }
 
-    /// Stage a batch of account changes for `slot` into the hot map
+    /// Stage a batch of account writes for `slot` into the hot map
     /// **synchronously** (so intra-slot read-after-write across entries is
     /// immediate) and record them in the per-slot pending buffer. Durability is
     /// deferred to `seal_slot`: nothing is sent to the flush worker here, so a
-    /// slot lands as exactly one atomic `commit_slot`.
+    /// slot lands as exactly one atomic `commit_slot`. A zero-lamport write is a
+    /// delete (the only way an account is removed during replay).
     pub fn stage_commit(
         &self,
         slot: Slot,
         writes: Vec<(Pubkey, AccountSharedData)>,
-        deletes: Vec<Pubkey>,
     ) -> Result<()> {
         self.check_flush_error()?;
 
@@ -152,16 +148,6 @@ impl OverlayStore {
         }
 
         let mut hot = self.inner.writes.write().unwrap();
-        for pubkey in deletes {
-            hot.insert(
-                pubkey,
-                HotEntry::Deleted {
-                    slot,
-                    durable: false,
-                },
-            );
-            pending.actions.insert(pubkey, PendingAction::Delete);
-        }
         for (pubkey, account) in writes {
             if account.lamports() == 0 {
                 hot.insert(
@@ -242,6 +228,7 @@ impl OverlayStore {
         self.flush_tx.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.hot_len() == 0
     }
@@ -372,7 +359,10 @@ mod tests {
         .unwrap();
 
         let (overlay, rx) = overlay_without_worker(base.clone());
-        overlay.stage_commit(2, Vec::new(), vec![pubkey]).unwrap();
+        // A zero-lamport write is the delete path.
+        overlay
+            .stage_commit(2, vec![(pubkey, AccountSharedData::new(0, 0, &owner))])
+            .unwrap();
 
         // Staged synchronously into the hot map: the base is hidden immediately,
         // but nothing is flushed until the slot is sealed.
@@ -408,12 +398,8 @@ mod tests {
         early.set_data_from_slice(b"early");
         let mut late = AccountSharedData::new(20, 0, &owner);
         late.set_data_from_slice(b"late");
-        overlay
-            .stage_commit(5, vec![(pk, early)], Vec::new())
-            .unwrap();
-        overlay
-            .stage_commit(5, vec![(pk, late.clone())], Vec::new())
-            .unwrap();
+        overlay.stage_commit(5, vec![(pk, early)]).unwrap();
+        overlay.stage_commit(5, vec![(pk, late.clone())]).unwrap();
 
         assert!(rx.try_recv().is_err(), "no flush before seal");
         overlay.seal_slot(5, None).unwrap();

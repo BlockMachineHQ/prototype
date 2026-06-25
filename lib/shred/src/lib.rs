@@ -1,10 +1,9 @@
 use std::{
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, atomic::AtomicBool},
     thread::JoinHandle,
 };
 
 use solana_gossip::cluster_info::ClusterInfo;
-use solana_ledger::shred::ShredFetchStats;
 use solana_net_utils::PortRange;
 
 pub mod decode;
@@ -30,18 +29,17 @@ pub use solana_ledger::sigverify_shreds::SlotPubkeys;
 pub struct ShredStage {
     pub advertised: std::net::SocketAddr,
     pub filter: ShredFilterState,
-    pub stats: Arc<Mutex<ShredFetchStats>>,
     pub slot_pubkeys: SharedSlotPubkeys,
     completion_tx: crossbeam_channel::Sender<SlotComplete>,
     threads: Vec<JoinHandle<()>>,
 }
 
-/// Spawn the shred substrate. Returns the stage handle and the decoded-FEC-set
-/// receiver — `main` decides what consumes it (a placeholder drain pre-snapshot,
-/// the SVM-feed stage post-snapshot once the [`crate::replay::ReplayDriver`]
-/// exists). Splitting it out avoids holding a Receiver inside ShredStage when
-/// we know `crossbeam_channel::Receiver` is mpmc and wouldn't survive being
-/// cloned across both consumers.
+/// Spawn the shred substrate. Returns the stage handle and the decoded
+/// `SlotComplete` receiver — `main` decides what consumes it (the spool
+/// collector during the bootstrap download, the SVM-feed stage once the
+/// `ReplayDriver` exists). Splitting it out avoids holding a Receiver inside
+/// ShredStage when we know `crossbeam_channel::Receiver` is mpmc and wouldn't
+/// survive being cloned across both consumers.
 pub fn spawn(
     cluster_info: &ClusterInfo,
     port_range: PortRange,
@@ -73,7 +71,6 @@ pub fn spawn(
     let stage = ShredStage {
         advertised: bound.advertised,
         filter,
-        stats: pre.stats,
         slot_pubkeys,
         completion_tx: dec.downstream_tx,
         threads,
@@ -93,8 +90,8 @@ impl ShredStage {
     }
 
     /// Append a thread's join handle to the stage. Used by `main` to fold the
-    /// SVM-feed thread (or, pre-snapshot, the placeholder drain) into the
-    /// stage's join set so a single `ShredStage::join` cleans everything up.
+    /// SVM-feed thread (or the spool collector) into the stage's join set so a
+    /// single `ShredStage::join` cleans everything up.
     pub fn attach_thread(&mut self, handle: JoinHandle<()>) {
         self.threads.push(handle);
     }
@@ -102,29 +99,4 @@ impl ShredStage {
     pub fn completion_sender(&self) -> crossbeam_channel::Sender<SlotComplete> {
         self.completion_tx.clone()
     }
-}
-
-/// Placeholder consumer used pre-snapshot. Drains the decode output so the
-/// bounded channel doesn't back up while we wait for the snapshot+driver to
-/// come up; once the SVM-feed takes over, this thread is replaced.
-pub fn spawn_drain(rx: crossbeam_channel::Receiver<SlotComplete>) -> JoinHandle<()> {
-    std::thread::Builder::new()
-        .name("solBlockMShredDrn".into())
-        .spawn(move || {
-            let mut last_log = std::time::Instant::now();
-            let mut slots: u64 = 0;
-            while let Ok(complete) = rx.recv() {
-                slots += 1;
-                if last_log.elapsed() >= std::time::Duration::from_secs(10) {
-                    tracing::info!(
-                        slots,
-                        last_slot = complete.slot,
-                        "shred drain (pre-snapshot, no driver yet)",
-                    );
-                    last_log = std::time::Instant::now();
-                    slots = 0;
-                }
-            }
-        })
-        .expect("spawn shred drain")
 }

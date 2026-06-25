@@ -131,7 +131,7 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_EXECUTE_NS,
-        "Nanoseconds spent in ReplayDriver::execute across all entry batches"
+        "Nanoseconds spent executing entry batches across all replayed slots"
     );
     describe_counter!(
         REPLAY_EXECUTE_CHECK_NS,

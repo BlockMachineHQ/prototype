@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    hash::{Hash as StdHash, Hasher},
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     sync::{
         Arc, Mutex, RwLock,
@@ -189,7 +188,7 @@ pub fn spawn(
     let local_addr = socket.local_addr()?;
     tracing::info!(%local_addr, "repair socket bound");
 
-    let cache = Arc::new(RwLock::new(SigverifyLru::new(SIGVERIFY_CACHE_CAPACITY)));
+    let cache = RwLock::new(SigverifyLru::new(SIGVERIFY_CACHE_CAPACITY));
 
     Builder::new()
         .name("bmRepair".into())
@@ -261,25 +260,11 @@ enum RequestKind {
     Highest,
 }
 
-#[derive(Clone, Copy, Debug, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct RequestKey {
     kind: RequestKind,
     slot: Slot,
     index: u64,
-}
-
-impl PartialEq for RequestKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.kind == other.kind && self.slot == other.slot && self.index == other.index
-    }
-}
-
-impl StdHash for RequestKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.kind.hash(state);
-        self.slot.hash(state);
-        self.index.hash(state);
-    }
 }
 
 struct InflightRequest {
@@ -324,7 +309,7 @@ fn run(
     slot_pubkeys: SharedSlotPubkeys,
     complete_tx: Sender<SlotComplete>,
     fork_choice: Option<Arc<Mutex<ForkChoice>>>,
-    cache: Arc<RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>>,
+    cache: RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
     exit: Arc<AtomicBool>,
 ) {
     let mut in_flight = HashMap::<Nonce, InflightRequest>::new();

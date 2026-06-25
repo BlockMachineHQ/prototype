@@ -85,7 +85,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         shreds_dir,
         shred_disk_cap_bytes,
         repair,
-        no_repair,
         repair_port,
         repair_validators,
         replay_exec_threads,
@@ -96,7 +95,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         leader_refresh_interval,
         tip_poll_interval,
         bootstrap_repair,
-        no_bootstrap_repair,
         bootstrap_repair_frontier,
         bootstrap_repair_max_requests,
         metrics_bind,
@@ -115,10 +113,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let extract_dir = ledger_dir.join("extracted");
     let shreds_dir = shreds_dir.unwrap_or_else(|| ledger_dir.join("shreds"));
-    let repair_enabled = repair && !no_repair;
+    let repair_enabled = repair;
     // Bootstrap repair backfills the [snapshot_slot, tip] gap during the download
-    // (network-fetch path only). AND-gated by the master --repair switch.
-    let bootstrap_repair_enabled = repair_enabled && bootstrap_repair && !no_bootstrap_repair;
+    // (network-fetch path only). AND-gated by the master repair switch.
+    let bootstrap_repair_enabled = repair_enabled && bootstrap_repair;
 
     // Shared shutdown flag — created up front so the parallel-bootstrap spool
     // threads (started during the snapshot download) and the post-store replay
@@ -327,14 +325,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         epoch_end,
         "SlotPubkeys map ready",
     );
-
-    // DIAG: dump our computed leader for the first few post-snapshot slots so it
-    // can be cross-checked against `getSlotLeaders`. Cheap; remove once the
-    // leader-schedule correctness question is settled.
-    for off in [1u64, 4, 8] {
-        let s = bank_slot.saturating_add(off);
-        tracing::info!(slot = s, leader = ?slot_pubkeys.get(&s), "DIAG leader-for-slot");
-    }
 
     // ---- Phase 3: replay driver. This is initialized before TVU gossip
     // reconnects so ingest can start immediately once the TVU sockets are

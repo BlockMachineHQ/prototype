@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread::{Builder, JoinHandle},
@@ -68,7 +68,6 @@ impl ShredFilterState {
 
 pub struct ShredPrefilter {
     pub downstream: Receiver<PacketBatch>,
-    pub stats: Arc<Mutex<ShredFetchStats>>,
     pub thread: JoinHandle<()>,
 }
 
@@ -86,28 +85,24 @@ pub fn spawn(
     exit: Arc<AtomicBool>,
 ) -> ShredPrefilter {
     let (downstream_tx, downstream) = bounded::<PacketBatch>(8192);
-    let stats = Arc::new(Mutex::new(ShredFetchStats::default()));
 
-    let thread_stats = stats.clone();
     let thread = Builder::new()
         .name("solBlockMShredPre".into())
-        .spawn(move || run(inbox, downstream_tx, state, thread_stats, exit))
+        .spawn(move || run(inbox, downstream_tx, state, exit))
         .expect("spawn shred prefilter");
 
-    ShredPrefilter {
-        downstream,
-        stats,
-        thread,
-    }
+    ShredPrefilter { downstream, thread }
 }
 
 fn run(
     inbox: Receiver<PacketBatch>,
     downstream: Sender<PacketBatch>,
     state: ShredFilterState,
-    stats: Arc<Mutex<ShredFetchStats>>,
     exit: Arc<AtomicBool>,
 ) {
+    // Single-threaded stage: the agave `ShredFetchStats` accumulator lives here
+    // (no sharing, so no lock) and self-submits to solana_metrics on its cadence.
+    let mut fetch_stats = ShredFetchStats::default();
     let mut last_log = Instant::now();
     let mut window_total: u64 = 0;
     let mut window_discarded: u64 = 0;
@@ -127,7 +122,6 @@ fn run(
         // backwards.
         let max_slot = max_slot.max(root.saturating_add(1));
 
-        let mut local = stats.lock().unwrap();
         let mut batch_kept = 0usize;
         for mut pkt in batch.iter_mut() {
             window_total += 1;
@@ -139,7 +133,7 @@ fn run(
                     shred_version,
                     |_| false,
                     |_| false,
-                    &mut local,
+                    &mut fetch_stats,
                 ),
                 PacketRefMut::Bytes(p) => should_discard_shred(
                     &**p,
@@ -148,7 +142,7 @@ fn run(
                     shred_version,
                     |_| false,
                     |_| false,
-                    &mut local,
+                    &mut fetch_stats,
                 ),
             };
             if discard {
@@ -158,8 +152,7 @@ fn run(
                 batch_kept += 1;
             }
         }
-        local.maybe_submit("blockmachine_shred_prefilter", STATS_CADENCE);
-        drop(local);
+        fetch_stats.maybe_submit("blockmachine_shred_prefilter", STATS_CADENCE);
 
         if last_log.elapsed() >= Duration::from_secs(5) {
             counter!(PREFILTER_PACKETS).increment(window_total);

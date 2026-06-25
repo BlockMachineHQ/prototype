@@ -245,17 +245,6 @@ pub struct ReplayDriver {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct ReplayExecuteProfile {
-    pub check_ns: u64,
-    pub svm_ns: u64,
-    pub commit_ns: u64,
-    pub commit_collect_ns: u64,
-    pub apply_writes_ns: u64,
-    pub apply_writes_calls: u64,
-    pub staged_writes: u64,
-}
-
-#[derive(Clone, Copy, Default)]
 pub(crate) struct ApplyWritesProfile {
     pub(crate) ns: u64,
     pub(crate) calls: u64,
@@ -656,31 +645,6 @@ impl ReplayDriver {
         }
     }
 
-    pub fn execute(
-        &self,
-        slot: Slot,
-        txs: &[SanitizedTransaction],
-    ) -> Result<ReplayExecuteProfile, OverlayError> {
-        let env = self.slot_exec_env();
-        let entry = self.execute_entry(&env, slot, txs)?;
-        let check_ns = entry.check_ns;
-        let svm_ns = entry.svm_ns;
-        let commit_collect_ns = entry.collect_ns;
-
-        let commit_start = Instant::now();
-        let apply = self.commit_group(slot, vec![entry])?;
-        let commit_ns = elapsed_ns(commit_start);
-        Ok(ReplayExecuteProfile {
-            check_ns,
-            svm_ns,
-            commit_ns,
-            commit_collect_ns,
-            apply_writes_ns: apply.ns,
-            apply_writes_calls: apply.calls,
-            staged_writes: apply.staged_writes,
-        })
-    }
-
     /// Execute one entry's transactions and collect the result, WITHOUT touching
     /// the bank-hash accumulator or staging to the overlay. `&self`-only and
     /// free of driver-shared mutation, so a group of mutually non-conflicting
@@ -1063,7 +1027,7 @@ impl ReplayDriver {
                 }
             }
         }
-        self.store.stage_commit(slot, writes, Vec::new())?;
+        self.store.stage_commit(slot, writes)?;
         Ok(ApplyWritesProfile {
             ns: elapsed_ns(start),
             calls: 1,

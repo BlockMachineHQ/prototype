@@ -50,14 +50,13 @@ pub struct OwnerEmit {
 
 /// Emit one accounts SST for `shard` at `scratch_dir/accounts_<shard>.sst`.
 /// Returns (path, record_count). `sorted` must be ascending by pubkey.
-pub fn build_account_shard_sst<I>(
+pub fn build_account_shard_sst<'a, I>(
     scratch_dir: &Path,
     shard: u8,
     sorted: I,
 ) -> Result<(PathBuf, u64)>
 where
-    I: IntoIterator,
-    I::Item: AccountSource,
+    I: IntoIterator<Item = AccountEmit<'a>>,
 {
     let path = scratch_dir.join(format!("accounts_{:03}.sst", shard));
     let opts = crate::store::cf_opts_accounts();
@@ -66,8 +65,7 @@ where
 
     let mut buf: Vec<u8> = Vec::with_capacity(256);
     let mut count: u64 = 0;
-    for src in sorted {
-        let emit = src.as_emit();
+    for emit in sorted {
         encode::write_record(
             &mut buf,
             emit.lamports,
@@ -102,38 +100,6 @@ where
     }
     writer.finish()?;
     Ok(path)
-}
-
-/// Adapter so callers can either pass `AccountEmit<'a>` (lifetime'd) or
-/// a borrow of one without the lifetimes leaking into the trait bound.
-pub trait AccountSource {
-    fn as_emit(&self) -> AccountEmit<'_>;
-}
-
-impl<'a> AccountSource for AccountEmit<'a> {
-    fn as_emit(&self) -> AccountEmit<'_> {
-        AccountEmit {
-            pubkey: self.pubkey,
-            lamports: self.lamports,
-            rent_epoch: self.rent_epoch,
-            owner: self.owner,
-            executable: self.executable,
-            data: self.data,
-        }
-    }
-}
-
-impl<'a> AccountSource for &AccountEmit<'a> {
-    fn as_emit(&self) -> AccountEmit<'_> {
-        AccountEmit {
-            pubkey: self.pubkey,
-            lamports: self.lamports,
-            rent_epoch: self.rent_epoch,
-            owner: self.owner,
-            executable: self.executable,
-            data: self.data,
-        }
-    }
 }
 
 #[cfg(test)]

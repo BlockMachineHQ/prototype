@@ -14,8 +14,5 @@ mod sst;
 mod store;
 
 pub use error::{Result, StoreError};
-pub use sst::{
-    AccountEmit, AccountSource, OwnerEmit, SstHandles, build_account_shard_sst,
-    build_owner_shard_sst,
-};
+pub use sst::{AccountEmit, OwnerEmit, SstHandles, build_account_shard_sst, build_owner_shard_sst};
 pub use store::{AccountView, AccountWrite, AccountsStore, Checkpoint};

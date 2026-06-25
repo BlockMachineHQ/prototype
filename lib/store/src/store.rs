@@ -334,6 +334,8 @@ impl AccountsStore {
 
         let mut len = self.len();
         let mut batch = WriteBatch::default();
+        // Reused across writes; `encode::write_record` clears it each call.
+        let mut encoded = Vec::new();
 
         for pubkey in deletes {
             if let Some(old_bytes) = self.db.get_cf(&accounts_cf, pubkey.as_array())? {
@@ -388,7 +390,6 @@ impl AccountsStore {
                 batch.put_cf(&owner_cf, owner_key(&write.owner, &write.pubkey), []);
             }
 
-            let mut encoded = Vec::new();
             encode::write_record(
                 &mut encoded,
                 write.lamports,

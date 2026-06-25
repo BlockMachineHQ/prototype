@@ -50,10 +50,6 @@ impl FeeCollector {
             .saturating_add(fee_details.prioritization_fee());
     }
 
-    pub fn total_transaction_fee(&self) -> u64 {
-        self.transaction_fee.saturating_add(self.priority_fee)
-    }
-
     /// `(deposit, burn)` for this slot's fees. `deposit` is what the leader is
     /// credited (before the rent/owner guards); `burn` is the always-burned
     /// half of the base fee.

@@ -126,8 +126,6 @@ struct SlotMeta {
     /// Reed-Solomon recovery of missing data shreds; resolved sets free their
     /// buffers but the (small) bookkeeping is retained to drop late duplicates.
     batches: BTreeMap<u32, FecBatch>,
-    bytes: u64,
-    last_seen: Instant,
     completion_sent: bool,
 }
 
@@ -142,7 +140,10 @@ struct FecBatch {
     /// Number of data shreds in the set — learned from a coding shred's header
     /// or from the `data_complete` data shred, whichever arrives first.
     num_data: Option<u32>,
-    data_indexes: BTreeSet<u32>,
+    /// Count of distinct data shreds buffered for this set (received indexes are
+    /// deduped by `SlotMeta::received` before they reach here, so a plain counter
+    /// matches the old `BTreeSet` length).
+    data_count: u32,
     coding_indexes: BTreeSet<u32>,
     /// Received payloads (data + coding) held for `recover`; cleared on resolve.
     buffered: Vec<Vec<u8>>,
@@ -516,8 +517,6 @@ impl WindowInner {
             completed_data_indexes: BTreeSet::new(),
             locations: BTreeMap::new(),
             batches: BTreeMap::new(),
-            bytes: 0,
-            last_seen: Instant::now(),
             completion_sent: false,
         })
     }
@@ -562,12 +561,10 @@ impl WindowInner {
 
         let location = self.append_payload(slot, index, flags, payload)?;
         let meta = self.ensure_slot(slot);
-        meta.last_seen = Instant::now();
         if meta.parent_slot.is_none() {
             meta.parent_slot = Some(parent_slot);
         }
         meta.highest_seen = meta.highest_seen.max(index);
-        meta.bytes = meta.bytes.saturating_add(u64::from(location.len));
         meta.received.insert(index);
         meta.locations.insert(index, location);
         if flags.contains(ShredFlags::DATA_COMPLETE_SHRED) {
@@ -582,7 +579,7 @@ impl WindowInner {
         // needs nor re-grows a buffer.
         let batch = meta.batches.entry(fec_set_index).or_default();
         if !batch.resolved {
-            batch.data_indexes.insert(index);
+            batch.data_count = batch.data_count.saturating_add(1);
             batch.buffered.push(payload.to_vec());
             if flags.contains(ShredFlags::DATA_COMPLETE_SHRED) {
                 batch.num_data = Some(index.saturating_sub(fec_set_index).saturating_add(1));
@@ -602,7 +599,6 @@ impl WindowInner {
     ) -> Result<RecordStatus> {
         let num_data = coding_num_data(payload);
         let meta = self.ensure_slot(slot);
-        meta.last_seen = Instant::now();
         let batch = meta.batches.entry(fec_set_index).or_default();
         if batch.resolved {
             return Ok(RecordStatus::Ignored);
@@ -635,7 +631,7 @@ impl WindowInner {
             let Some(num_data) = batch.num_data else {
                 return Ok(());
             };
-            let have_data = batch.data_indexes.len() as u32;
+            let have_data = batch.data_count;
             if have_data >= num_data {
                 // Every data shred already in hand — nothing to recover; free RAM.
                 batch.resolved = true;

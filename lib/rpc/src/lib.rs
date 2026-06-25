@@ -226,9 +226,9 @@ fn post<T: serde::de::DeserializeOwned>(agent: &ureq::Agent, url: &str, body: St
 
 #[derive(Deserialize)]
 struct RpcResponse<T> {
-    #[serde(default = "none")]
+    // A missing `result`/`error` key deserializes to `None` (serde treats absent
+    // `Option` fields as `None`), so no explicit default is needed.
     result: Option<T>,
-    #[serde(default)]
     error: Option<RpcError>,
 }
 
@@ -236,10 +236,6 @@ struct RpcResponse<T> {
 struct RpcError {
     code: i64,
     message: String,
-}
-
-fn none<T>() -> Option<T> {
-    None
 }
 
 fn parse_leaders(raw: &[String]) -> Result<Vec<Pubkey>> {

@@ -176,13 +176,13 @@ pub struct CliArgs {
     )]
     pub shred_disk_cap_bytes: u64,
 
-    /// Enable best-effort UDP repair.
-    #[arg(long, help_heading = "TVU", default_value_t = true)]
+    /// Disable best-effort UDP repair (repair is on by default).
+    #[arg(
+        long = "no-repair",
+        action = clap::ArgAction::SetFalse,
+        help_heading = "TVU",
+    )]
     pub repair: bool,
-
-    /// Disable best-effort UDP repair.
-    #[arg(long, help_heading = "TVU", default_value_t = false)]
-    pub no_repair: bool,
 
     /// Local UDP port for repair requests/responses (0 = OS-assigned).
     #[arg(long, env = "REPAIR_PORT", help_heading = "TVU", default_value_t = 0)]
@@ -257,17 +257,18 @@ pub struct CliArgs {
     )]
     pub tip_poll_interval: Duration,
 
-    /// Run UDP repair during the snapshot download/unpack (network-fetch path),
-    /// backfilling the `[snapshot_slot, tip]` gap into the warm window so replay
-    /// starts caught-up instead of repair-bound. Extends the spool leader map down
-    /// to the snapshot slot so repaired shreds sigverify. AND-gated by `--repair`.
-    #[arg(long, help_heading = "Spool", default_value_t = true)]
-    pub bootstrap_repair: bool,
-
     /// Disable bootstrap-phase repair (keep only the live-turbine spool during the
     /// download; the `[snapshot_slot, tip]` gap is then repaired after hand-off).
-    #[arg(long, help_heading = "Spool", default_value_t = false)]
-    pub no_bootstrap_repair: bool,
+    /// Bootstrap repair is on by default and AND-gated by `--no-repair`. When on it
+    /// backfills the `[snapshot_slot, tip]` gap into the warm window so replay
+    /// starts caught-up instead of repair-bound, extending the spool leader map
+    /// down to the snapshot slot so repaired shreds sigverify.
+    #[arg(
+        long = "no-bootstrap-repair",
+        action = clap::ArgAction::SetFalse,
+        help_heading = "Spool",
+    )]
+    pub bootstrap_repair: bool,
 
     /// Frontier-probe depth for bootstrap repair: how many slots above the
     /// snapshot slot the probe may discover per tick. Must be deep enough to span

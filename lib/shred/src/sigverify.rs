@@ -86,14 +86,12 @@ pub fn spawn(
     exit: Arc<AtomicBool>,
 ) -> ShredSigverify {
     let (downstream_tx, downstream) = bounded::<PacketBatch>(8192);
-    let pool = Arc::new(
-        ThreadPoolBuilder::new()
-            .num_threads(SIGVERIFY_POOL_THREADS)
-            .thread_name(|i| format!("solBlockMShredSv{i:02}"))
-            .build()
-            .expect("build sigverify thread pool"),
-    );
-    let cache = Arc::new(RwLock::new(SigverifyLru::new(SIGVERIFY_CACHE_CAPACITY)));
+    let pool = ThreadPoolBuilder::new()
+        .num_threads(SIGVERIFY_POOL_THREADS)
+        .thread_name(|i| format!("solBlockMShredSv{i:02}"))
+        .build()
+        .expect("build sigverify thread pool");
+    let cache = RwLock::new(SigverifyLru::new(SIGVERIFY_CACHE_CAPACITY));
 
     let thread = Builder::new()
         .name("solBlockMShredSv".into())
@@ -107,17 +105,15 @@ fn run(
     inbox: Receiver<PacketBatch>,
     downstream: Sender<PacketBatch>,
     slot_pubkeys: SharedSlotPubkeys,
-    pool: Arc<ThreadPool>,
-    cache: Arc<
-        RwLock<
-            LruCache<
-                (
-                    solana_signature::Signature,
-                    solana_pubkey::Pubkey,
-                    solana_hash::Hash,
-                ),
-                (),
-            >,
+    pool: ThreadPool,
+    cache: RwLock<
+        LruCache<
+            (
+                solana_signature::Signature,
+                solana_pubkey::Pubkey,
+                solana_hash::Hash,
+            ),
+            (),
         >,
     >,
     exit: Arc<AtomicBool>,
