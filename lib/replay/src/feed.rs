@@ -323,6 +323,7 @@ fn run(
         &exec_pool,
         &mut stats,
         &mut oracle,
+        &tip,
     ) {
         tracing::error!(%error, "replay feed halted — fatal divergence");
         fatal_halt(&exit);
@@ -363,6 +364,7 @@ fn run(
                     &exec_pool,
                     &mut stats,
                     &mut oracle,
+                    &tip,
                 ) {
                     tracing::error!(%error, "replay feed halted — fatal divergence");
                     fatal_halt(&exit);
@@ -401,6 +403,7 @@ fn replay_ready_slots(
     exec_pool: &ThreadPool,
     stats: &mut FeedStats,
     oracle: &mut Oracle,
+    tip: &AtomicU64,
 ) -> Result<(), ReplayFeedError> {
     loop {
         let parent = driver.current_slot();
@@ -454,6 +457,17 @@ fn replay_ready_slots(
         filter.set_max_slot(slot.saturating_add(1024));
         window.prune_below(slot)?;
         oracle.prune_below(slot);
+
+        // Emit periodic metrics from inside the replay loop, not just the outer
+        // recv loop. A parallel-bootstrap hand-off seeds thousands of contiguous
+        // slots, so this function replays a long uninterrupted burst before the
+        // outer loop's `maybe_log` ever runs again — leaving every replay / oracle
+        // / overlay panel (including the bank-hash matched/mismatched fidelity
+        // signal) at "No data" for the whole burst. `maybe_log` self-rate-limits
+        // to LOG_CADENCE, so calling it per slot is cheap (an early return) yet
+        // keeps the dashboard live throughout catch-up.
+        counter!(REPLAY_HEARTBEAT).increment(1);
+        maybe_log(stats, slots, driver, oracle, tip);
     }
 }
 

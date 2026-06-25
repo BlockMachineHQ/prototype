@@ -128,6 +128,7 @@ fn run(
         let max_slot = max_slot.max(root.saturating_add(1));
 
         let mut local = stats.lock().unwrap();
+        let mut batch_kept = 0usize;
         for mut pkt in batch.iter_mut() {
             window_total += 1;
             let discard = match &pkt {
@@ -153,6 +154,8 @@ fn run(
             if discard {
                 window_discarded += 1;
                 pkt.meta_mut().set_discard(true);
+            } else {
+                batch_kept += 1;
             }
         }
         local.maybe_submit("blockmachine_shred_prefilter", STATS_CADENCE);
@@ -176,9 +179,21 @@ fn run(
             last_log = Instant::now();
         }
 
+        // Skip batches with nothing in-window: every packet was discarded (during
+        // catch-up the live tip runs thousands of slots ahead of the replay window,
+        // so whole turbine batches fall outside [root, max_slot]). Both sigverify
+        // and decode skip discarded packets, so forwarding such a batch does no
+        // downstream work — it only burns a channel slot and, when the channel is
+        // full, inflates the forward-drop counter into a scary-but-benign number.
+        // Dropping it here also frees the sigverify/decode threads (and the CPU the
+        // replay exec pool wants) from iterating empty batches. No in-window shred
+        // is ever lost: a mixed batch (batch_kept > 0) is still forwarded intact.
+        if batch_kept == 0 {
+            continue;
+        }
         // Best-effort forward — drop on full so a slow sigverify can't apply
-        // backpressure to the kernel receive buffer. A dropped batch is a
-        // bottleneck signal, so count it.
+        // backpressure to the kernel receive buffer. A dropped batch that DID carry
+        // in-window shreds is a real bottleneck signal, so count it.
         if downstream.try_send(batch).is_err() {
             window_forward_dropped += 1;
         }
