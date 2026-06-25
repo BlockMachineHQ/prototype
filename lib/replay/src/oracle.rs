@@ -30,6 +30,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use bm_shred::vote_tally::{SlotConfirm, threshold_stake};
 use solana_clock::Slot;
 use solana_hash::Hash;
 use solana_message::VersionedMessage;
@@ -37,15 +38,6 @@ use solana_pubkey::Pubkey;
 use solana_svm_transaction::svm_transaction::SVMTransaction;
 use solana_transaction::{Transaction, versioned::VersionedTransaction};
 use solana_vote::vote_parser;
-
-/// agave `replay_stage::SWITCH_FORK_THRESHOLD` (`core/src/consensus.rs`).
-const SWITCH_FORK_THRESHOLD: f64 = 0.38;
-/// agave `replay_stage::DUPLICATE_LIVENESS_THRESHOLD` (`core/src/replay_stage.rs`).
-const DUPLICATE_LIVENESS_THRESHOLD: f64 = 0.1;
-/// agave `replay_stage::DUPLICATE_THRESHOLD` — the stake fraction at which a
-/// `(slot, hash)` is duplicate-confirmed (= 0.52). Defined byte-for-byte as
-/// agave does, from the two constants above (`core/src/replay_stage.rs:115`).
-const DUPLICATE_THRESHOLD: f64 = 1.0 - SWITCH_FORK_THRESHOLD - DUPLICATE_LIVENESS_THRESHOLD;
 
 /// The `(vote_account, last_voted_slot, attested_bank_hash)` a vote transaction
 /// carries, or `None` for a non-vote transaction (or a vote-program accounting
@@ -112,25 +104,9 @@ pub struct OracleStats {
     pub cluster_disagreements: u64,
 }
 
-/// Per-`(slot, hash)` distinct-voter stake tally — agave's `VoteStakeTracker`
-/// (`core/src/consensus/vote_stake_tracker.rs`): a voter counts once, and its
-/// delegated stake adds to the running total only on first sight.
-#[derive(Default)]
-struct HashTally {
-    voted: HashSet<Pubkey>,
-    stake: u64,
-}
-
-/// All candidate hashes attested for one slot, plus the hash that first crossed
-/// `DUPLICATE_THRESHOLD` (set once — the cluster's confirmed hash for the slot).
-#[derive(Default)]
-struct SlotVotes {
-    tallies: HashMap<Hash, HashTally>,
-    confirmed: Option<Hash>,
-}
-
 pub struct Oracle {
-    cluster: HashMap<Slot, SlotVotes>,
+    /// Per-slot distinct-voter stake tally (the shared `VoteStakeTracker`).
+    cluster: HashMap<Slot, SlotConfirm>,
     computed: HashMap<Slot, Hash>,
     reconciled: HashSet<Slot>,
     stats: OracleStats,
@@ -175,7 +151,7 @@ impl Oracle {
             stats: OracleStats::default(),
             floor,
             stakes,
-            threshold_stake: (total_stake as f64 * DUPLICATE_THRESHOLD) as u64,
+            threshold_stake: threshold_stake(total_stake),
         }
     }
 
@@ -206,26 +182,20 @@ impl Oracle {
         let stake = self.stakes.get(&voter).copied().unwrap_or(0);
         let threshold = self.threshold_stake;
 
-        let votes = self.cluster.entry(slot).or_default();
-        let already_confirmed = votes.confirmed.is_some();
-        let new_candidate_hash = !votes.tallies.is_empty() && !votes.tallies.contains_key(&hash);
-        let tally = votes.tallies.entry(hash).or_default();
-        let counted = tally.voted.insert(voter);
-        if counted {
-            tally.stake = tally.stake.saturating_add(stake);
-        }
-        // agave: `old_stake <= threshold_stake && threshold_stake < new_stake`
-        // — newly crossing, strictly greater. > 52% is a strict majority, so the
-        // first hash to cross is uniquely the cluster's confirmed hash.
-        let crossed = !already_confirmed && counted && tally.stake > threshold;
-        if crossed {
-            votes.confirmed = Some(hash);
-        }
+        // Fold the vote into the shared per-slot tally. `newly_confirmed` is
+        // agave's strict-greater crossing (> 52% is a strict majority, so the
+        // first hash to cross is uniquely the cluster's confirmed hash);
+        // `new_candidate_hash` flags a slot accruing votes for >1 distinct hash.
+        let outcome = self
+            .cluster
+            .entry(slot)
+            .or_default()
+            .add(voter, hash, stake, threshold);
 
-        if new_candidate_hash {
+        if outcome.new_candidate_hash {
             self.stats.cluster_disagreements += 1;
         }
-        if crossed {
+        if outcome.newly_confirmed {
             self.try_reconcile(slot)
         } else {
             None
@@ -237,7 +207,7 @@ impl Oracle {
             return None;
         }
         let computed = *self.computed.get(&slot)?;
-        let cluster = self.cluster.get(&slot).and_then(|v| v.confirmed)?;
+        let cluster = self.cluster.get(&slot).and_then(|v| v.confirmed())?;
         self.reconciled.insert(slot);
         if computed == cluster {
             self.stats.matched += 1;
@@ -260,7 +230,7 @@ impl Oracle {
             return;
         }
         for (slot, votes) in self.cluster.iter() {
-            if *slot < root && votes.confirmed.is_some() && !self.reconciled.contains(slot) {
+            if *slot < root && votes.confirmed().is_some() && !self.reconciled.contains(slot) {
                 self.stats.cluster_only += 1;
             }
         }
@@ -286,7 +256,7 @@ impl Oracle {
         let cluster_pending = self
             .cluster
             .iter()
-            .filter(|(slot, votes)| votes.confirmed.is_some() && !self.reconciled.contains(slot))
+            .filter(|(slot, votes)| votes.confirmed().is_some() && !self.reconciled.contains(slot))
             .count();
         computed_pending + cluster_pending
     }

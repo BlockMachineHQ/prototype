@@ -35,32 +35,7 @@ use solana_clock::Slot;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 
-/// agave `consensus::SWITCH_FORK_THRESHOLD`.
-const SWITCH_FORK_THRESHOLD: f64 = 0.38;
-/// agave `replay_stage::DUPLICATE_LIVENESS_THRESHOLD`.
-const DUPLICATE_LIVENESS_THRESHOLD: f64 = 0.1;
-/// agave `replay_stage::DUPLICATE_THRESHOLD` (= 0.52), defined from the two
-/// constants above exactly as agave does (`core/src/replay_stage.rs:115`). A
-/// `const_assert!(DUPLICATE_THRESHOLD > 0.5)` in agave guarantees at most one
-/// version of a slot — and thus one child of a parent — can ever cross it.
-const DUPLICATE_THRESHOLD: f64 = 1.0 - SWITCH_FORK_THRESHOLD - DUPLICATE_LIVENESS_THRESHOLD;
-
-/// Per-`(slot, hash)` distinct-voter stake tally — agave's `VoteStakeTracker`
-/// (`core/src/consensus/vote_stake_tracker.rs`): a voter counts once, its
-/// delegated stake adds to the running total only on first sight.
-#[derive(Default)]
-struct HashTally {
-    voted: HashSet<Pubkey>,
-    stake: u64,
-}
-
-/// All candidate hashes attested for one slot, plus the hash that first crossed
-/// `DUPLICATE_THRESHOLD` (set once — the cluster's confirmed hash for the slot).
-#[derive(Default)]
-struct SlotConfirm {
-    tallies: HashMap<Hash, HashTally>,
-    confirmed: Option<Hash>,
-}
+use crate::vote_tally::{SlotConfirm, threshold_stake};
 
 pub struct ForkChoice {
     /// Replay frontier: the last committed (confirmed) slot. Votes/edges at or
@@ -109,7 +84,7 @@ impl ForkChoice {
             subtree: HashMap::new(),
             confirm: HashMap::new(),
             stakes,
-            threshold_stake: (total_stake as f64 * DUPLICATE_THRESHOLD) as u64,
+            threshold_stake: threshold_stake(total_stake),
         }
     }
 
@@ -149,19 +124,11 @@ impl ForkChoice {
         let stake = self.stakes.get(&voter).copied().unwrap_or(0);
         let threshold = self.threshold_stake;
 
-        // 1. Confirmation: distinct-voter stake per (slot, hash), monotone. agave
-        // `VoteStakeTracker::add_vote_pubkey`: count once, cross strictly-greater.
-        {
-            let sc = self.confirm.entry(slot).or_default();
-            let already = sc.confirmed.is_some();
-            let tally = sc.tallies.entry(hash).or_default();
-            if tally.voted.insert(voter) {
-                tally.stake = tally.stake.saturating_add(stake);
-                if !already && tally.stake > threshold {
-                    sc.confirmed = Some(hash);
-                }
-            }
-        }
+        // 1. Confirmation: distinct-voter stake per (slot, hash), monotone.
+        self.confirm
+            .entry(slot)
+            .or_default()
+            .add(voter, hash, stake, threshold);
 
         // 2. Subtree weight: latest-vote-only with subtract-on-change. Unstaked
         // voters can't move the subtree, so skip them entirely.
@@ -211,7 +178,7 @@ impl ForkChoice {
             || self
                 .confirm
                 .get(&slot)
-                .is_some_and(|c| c.confirmed.is_some())
+                .is_some_and(|c| c.confirmed().is_some())
     }
 
     /// The chain of confirmed slots from root upward, following `confirmed_child`.
