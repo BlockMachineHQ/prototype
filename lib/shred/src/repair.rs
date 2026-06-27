@@ -39,9 +39,10 @@ use crate::{
         REPAIR_LAST_TARGET_MISSING_SHREDS, REPAIR_LAST_TARGET_SLOTS,
         REPAIR_LAST_TARGET_UNKNOWN_SLOTS, REPAIR_NO_PEERS, REPAIR_NONCE_MISMATCHES,
         REPAIR_NONCE_MISSES, REPAIR_PINGS, REPAIR_PONGS, REPAIR_REQUEST_ERRORS, REPAIR_REQUESTS,
+        REPAIR_REQUESTS_EXPIRED, REPAIR_REQUESTS_PER_TICK_BUDGET, REPAIR_REQUESTS_SENT_PER_TICK,
         REPAIR_RESPONSES, REPAIR_SIGVERIFY_FAILED, REPAIR_TARGET_HIGHEST_REQUESTS,
         REPAIR_TARGET_MISSING_SHREDS, REPAIR_TARGET_SLOTS, REPAIR_TARGET_UNKNOWN_SLOTS,
-        REPAIR_VERIFIED_PEERS, REPAIR_WINDOW_ERRORS,
+        REPAIR_CANDIDATE_PEERS, REPAIR_UNVERIFIED_PEERS, REPAIR_VERIFIED_PEERS, REPAIR_WINDOW_ERRORS,
     },
     fork_choice::ForkChoice,
     sigverify::SharedSlotPubkeys,
@@ -302,6 +303,11 @@ struct RepairStats {
     last_target_missing_shreds: u64,
     last_target_first_slot: Slot,
     last_target_last_slot: Slot,
+    requests_expired: u64,
+    last_requests_budget: u64,
+    last_requests_sent: u64,
+    last_unverified_peers: u64,
+    last_candidate_peers: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -384,7 +390,7 @@ fn run(
 
         let now = Instant::now();
         if now.duration_since(last_tick) >= REPAIR_TICK {
-            expire_requests(&mut in_flight, now);
+            expire_requests(&mut in_flight, &mut stats, now);
             send_repair_requests(
                 &socket,
                 &config,
@@ -429,6 +435,11 @@ fn run(
             gauge!(REPAIR_LAST_TARGET_MISSING_SHREDS).set(stats.last_target_missing_shreds as f64);
             gauge!(REPAIR_LAST_TARGET_FIRST_SLOT).set(stats.last_target_first_slot as f64);
             gauge!(REPAIR_LAST_TARGET_LAST_SLOT).set(stats.last_target_last_slot as f64);
+            counter!(REPAIR_REQUESTS_EXPIRED).increment(stats.requests_expired);
+            gauge!(REPAIR_REQUESTS_PER_TICK_BUDGET).set(stats.last_requests_budget as f64);
+            gauge!(REPAIR_REQUESTS_SENT_PER_TICK).set(stats.last_requests_sent as f64);
+            gauge!(REPAIR_UNVERIFIED_PEERS).set(stats.last_unverified_peers as f64);
+            gauge!(REPAIR_CANDIDATE_PEERS).set(stats.last_candidate_peers as f64);
             tracing::info!(
                 requests_sent = stats.requests_sent,
                 request_errors = stats.request_errors,
@@ -453,6 +464,11 @@ fn run(
                 last_target_missing_shreds = stats.last_target_missing_shreds,
                 last_target_first_slot = stats.last_target_first_slot,
                 last_target_last_slot = stats.last_target_last_slot,
+                requests_expired = stats.requests_expired,
+                requests_budget = stats.last_requests_budget,
+                requests_sent_tick = stats.last_requests_sent,
+                unverified_peers = stats.last_unverified_peers,
+                candidate_peers = stats.last_candidate_peers,
                 "repair window"
             );
             stats = RepairStats::default();
@@ -716,6 +732,13 @@ fn send_repair_requests(
             );
         }
     }
+
+    // Per-tick budget/effort + peer-pool composition, so the dashboard can tell
+    // whether gap-fill is budget-, peer-, or cooldown-bound.
+    stats.last_requests_budget = requests_per_tick as u64;
+    stats.last_requests_sent = sent as u64;
+    stats.last_unverified_peers = pools.unverified.len() as u64;
+    stats.last_candidate_peers = (pools.verified.len() + pools.unverified.len()) as u64;
 }
 
 /// Send `key` to up to `redundancy` distinct peers (round-robined), each with a
@@ -953,8 +976,16 @@ fn fresh_nonce(in_flight: &HashMap<Nonce, InflightRequest>) -> Nonce {
     rand::random::<Nonce>()
 }
 
-fn expire_requests(in_flight: &mut HashMap<Nonce, InflightRequest>, now: Instant) {
+fn expire_requests(
+    in_flight: &mut HashMap<Nonce, InflightRequest>,
+    stats: &mut RepairStats,
+    now: Instant,
+) {
+    let before = in_flight.len();
     in_flight.retain(|_, request| now < request.expires);
+    stats.requests_expired = stats
+        .requests_expired
+        .saturating_add((before - in_flight.len()) as u64);
 }
 
 fn unix_timestamp_ms() -> u64 {

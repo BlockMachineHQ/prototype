@@ -11,6 +11,9 @@ use ::metrics::{describe_counter, describe_gauge};
 
 // ---- receiver -> prefilter channel ----
 pub const RECV_CHANNEL_DEPTH: &str = "bm_shred_recv_channel_depth";
+/// Packets the receiver evicted under channel-full backpressure (bridged from
+/// solana_streamer's StreamerReceiveStats; previously InfluxDB-only).
+pub const RECEIVE_DROPPED: &str = "bm_shred_receive_dropped_total";
 
 // ---- prefilter ----
 pub const PREFILTER_PACKETS: &str = "bm_prefilter_packets_total";
@@ -18,6 +21,15 @@ pub const PREFILTER_DISCARDED: &str = "bm_prefilter_discarded_total";
 pub const PREFILTER_FORWARD_DROPPED: &str = "bm_prefilter_forward_dropped_total";
 pub const PREFILTER_DOWNSTREAM_DEPTH: &str = "bm_prefilter_downstream_depth";
 pub const PREFILTER_HEARTBEAT: &str = "bm_prefilter_heartbeat_total";
+/// Highest shred slot the prefilter has SEEN (pre-window-clamp). Under Jito
+/// ingress this is the true live mainnet tip; lag = this - replay frontier, and
+/// direct live-shred consumption begins once that lag drops below the 1024-slot
+/// prefilter window.
+pub const INGEST_LIVE_TIP_SLOT: &str = "bm_ingest_live_tip_slot";
+/// Shreds discarded for being ABOVE the prefilter window (slot > max_slot) — the
+/// wasted live-tip ingest during deep catch-up (repair, not the live stream,
+/// must close the gap).
+pub const PREFILTER_SLOT_ABOVE_WINDOW: &str = "bm_prefilter_slot_above_window_total";
 
 // ---- sigverify ----
 pub const SIGVERIFY_PACKETS: &str = "bm_sigverify_packets_total";
@@ -74,6 +86,16 @@ pub const REPAIR_LAST_TARGET_UNKNOWN_SLOTS: &str = "bm_repair_last_target_unknow
 pub const REPAIR_LAST_TARGET_MISSING_SHREDS: &str = "bm_repair_last_target_missing_shreds";
 pub const REPAIR_LAST_TARGET_FIRST_SLOT: &str = "bm_repair_last_target_first_slot";
 pub const REPAIR_LAST_TARGET_LAST_SLOT: &str = "bm_repair_last_target_last_slot";
+/// In-flight repair requests that timed out unanswered (4s nonce expiry) — a
+/// direct repair-effectiveness loss, distinct from nonce_misses (answered late).
+pub const REPAIR_REQUESTS_EXPIRED: &str = "bm_repair_requests_expired_total";
+/// Per-tick send budget vs requests actually sent. budget≈sent ⇒ budget-bound;
+/// sent≪budget ⇒ peer/cooldown-bound (the diagnosis for slow gap-fill).
+pub const REPAIR_REQUESTS_PER_TICK_BUDGET: &str = "bm_repair_requests_per_tick_budget";
+pub const REPAIR_REQUESTS_SENT_PER_TICK: &str = "bm_repair_requests_sent_per_tick";
+/// Per-tick repair peer pool composition (verified count is `bm_repair_verified_peers`).
+pub const REPAIR_UNVERIFIED_PEERS: &str = "bm_repair_unverified_peers";
+pub const REPAIR_CANDIDATE_PEERS: &str = "bm_repair_candidate_peers";
 
 /// Register HELP/TYPE metadata for every shred metric. Call once, after the
 /// global recorder is installed.
@@ -81,6 +103,10 @@ pub fn describe() {
     describe_gauge!(
         RECV_CHANNEL_DEPTH,
         "Pending PacketBatches in the receiver->prefilter channel"
+    );
+    describe_counter!(
+        RECEIVE_DROPPED,
+        "Packets the receiver evicted under channel-full backpressure"
     );
 
     describe_counter!(PREFILTER_PACKETS, "Packets the prefilter inspected");
@@ -94,6 +120,14 @@ pub fn describe() {
         "Pending batches in the prefilter->sigverify channel"
     );
     describe_counter!(PREFILTER_HEARTBEAT, "Prefilter loop iterations (liveness)");
+    describe_gauge!(
+        INGEST_LIVE_TIP_SLOT,
+        "Highest shred slot the prefilter has seen (true live mainnet tip under Jito ingress); lag = this - replay frontier"
+    );
+    describe_counter!(
+        PREFILTER_SLOT_ABOVE_WINDOW,
+        "Shreds discarded for being above the prefilter window (wasted live-tip ingest during catch-up)"
+    );
 
     describe_counter!(SIGVERIFY_PACKETS, "Packets sigverify inspected");
     describe_counter!(SIGVERIFY_FAILED, "Packets that failed shred sigverify");
@@ -226,5 +260,25 @@ pub fn describe() {
     describe_gauge!(
         REPAIR_LAST_TARGET_LAST_SLOT,
         "Highest repair target slot on the latest repair tick"
+    );
+    describe_counter!(
+        REPAIR_REQUESTS_EXPIRED,
+        "In-flight repair requests that timed out unanswered (nonce expiry)"
+    );
+    describe_gauge!(
+        REPAIR_REQUESTS_PER_TICK_BUDGET,
+        "Per-tick repair send budget (pool-scaled); vs sent shows if repair is budget-bound"
+    );
+    describe_gauge!(
+        REPAIR_REQUESTS_SENT_PER_TICK,
+        "Repair requests actually sent on the latest tick"
+    );
+    describe_gauge!(
+        REPAIR_UNVERIFIED_PEERS,
+        "Unverified repair peers in the latest tick's pool"
+    );
+    describe_gauge!(
+        REPAIR_CANDIDATE_PEERS,
+        "Total repair-capable peers (verified + unverified) in the latest tick's pool"
     );
 }

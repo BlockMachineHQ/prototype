@@ -23,13 +23,16 @@ use crate::locks::{EntryLocks, LockError, schedule_levels};
 use crate::metrics::{
     BANKHASH_CLUSTER_ONLY, BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED,
     BANKHASH_PENDING, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO, CATCHUP_SECONDS,
-    FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_TRACKED_SLOTS, OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_ERROR,
+    FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE, FORKCHOICE_HEAVIEST_TIP,
+    FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS, OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_ERROR,
     OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS, REPLAY_APPLY_WRITES_NS,
     REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS, REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN,
-    REPLAY_CURRENT_SLOT, REPLAY_ENTRIES, REPLAY_EXEC_GROUPS, REPLAY_EXECUTE_BATCHES,
-    REPLAY_EXECUTE_CHECK_NS, REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS,
-    REPLAY_FINALIZE_SLOT_NS, REPLAY_GATE_WAITING, REPLAY_HEARTBEAT, REPLAY_LAG_SLOTS,
-    REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SLOTS,
+    REPLAY_CRITICAL_PATH_SVM_NS, REPLAY_CURRENT_SLOT, REPLAY_ENTRIES, REPLAY_EXEC_GROUPS,
+    REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS,
+    REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS, REPLAY_FINALIZE_SLOT_NS,
+    REPLAY_FIRST_GAP_ABOVE_FRONTIER, REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING,
+    REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT, REPLAY_LAG_SLOTS, REPLAY_PARENT_STALL,
+    REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SCHEDULE_LEVELS, REPLAY_SLOTS,
     REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_TAKE_SLOT_NS,
     REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, TIP_SLOTS_PER_SEC,
 };
@@ -136,6 +139,9 @@ struct SlotProfile {
     exec_groups: u64,
     apply_writes_calls: u64,
     staged_writes: u64,
+    /// Dependency levels the parallel scheduler produced for the slot (more
+    /// levels = more serialization points = less achievable parallelism).
+    schedule_levels: u64,
 }
 
 impl SlotProfile {
@@ -166,6 +172,7 @@ impl SlotProfile {
             .apply_writes_calls
             .saturating_add(other.apply_writes_calls);
         self.staged_writes = self.staged_writes.saturating_add(other.staged_writes);
+        self.schedule_levels = self.schedule_levels.saturating_add(other.schedule_levels);
     }
 }
 
@@ -179,6 +186,13 @@ struct FeedStats {
     profile: SlotProfile,
     last_log: Instant,
     catchup: CatchupStats,
+    /// Frontier-advance tracker (single source of truth, shared by the periodic
+    /// `frontier_stall_seconds` metric AND the run-loop wedge check). Updated the
+    /// instant the frontier advances in `replay_ready_slots`; NOT reset per log
+    /// interval. A long elapsed here is a benign confirmation wait, or — near
+    /// `STALL_WEDGE_TIMEOUT` — a genuine wedge.
+    last_advance_slot: Slot,
+    last_advance_at: Instant,
 }
 
 impl FeedStats {
@@ -193,6 +207,8 @@ impl FeedStats {
             profile: SlotProfile::default(),
             last_log: Instant::now(),
             catchup: CatchupStats::new(initial_slot),
+            last_advance_slot: initial_slot,
+            last_advance_at: Instant::now(),
         }
     }
 }
@@ -318,6 +334,9 @@ fn run(
         .thread_name(|i| format!("bmReplayExec{i:02}"))
         .build()
         .expect("build replay execution thread pool");
+    // Emit once: a gauge persists in the registry, so a single set is enough for
+    // PromQL to derive exec-pool utilization as rate(execute_ns)/(threads*1e9).
+    gauge!(REPLAY_EXEC_POOL_THREADS).set(exec_thread_count as f64);
     tracing::info!(
         exec_threads = exec_thread_count,
         "replay execution pool ready"
@@ -375,13 +394,14 @@ fn run(
         fatal_halt(&exit);
     }
 
-    // Wedge detection: track when the frontier last advanced. Under fork choice,
+    // Wedge detection: the frontier's last-advance time lives in `stats` (updated
+    // in `replay_ready_slots`, the one place it advances). Under fork choice,
     // standing still at the frontier is EXPECTED while waiting for the canonical
     // child to duplicate-confirm (or for repair to land its block) — bm refuses to
     // commit an unconfirmed child it cannot roll back. So a stall is benign and
-    // only warned for visibility, never fatal.
-    let mut last_advance_slot = driver.current_slot();
-    let mut last_advance_at = Instant::now();
+    // only warned for visibility, never fatal. `wedge_seen_slot` is local
+    // bookkeeping just to reset the warn rate-limiter when the frontier moves.
+    let mut wedge_seen_slot = driver.current_slot();
     let mut last_wedge_warn: Option<Instant> = None;
 
     while !exit.load(Ordering::Relaxed) {
@@ -434,15 +454,16 @@ fn run(
 
         maybe_log(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
 
-        // Wedge check. Reset the clock whenever the frontier advances; otherwise,
-        // once it has been still past the timeout with a non-empty buffer, react.
+        // Wedge check. Reset the warn rate-limiter whenever the frontier advances;
+        // otherwise, once it has been still past the timeout with a non-empty
+        // buffer, react. Stall timing comes from `stats.last_advance_at` (the
+        // single source updated in `replay_ready_slots`).
         let current = driver.current_slot();
-        if current != last_advance_slot {
-            last_advance_slot = current;
-            last_advance_at = Instant::now();
+        if current != wedge_seen_slot {
+            wedge_seen_slot = current;
             last_wedge_warn = None;
         } else if !slots.is_empty()
-            && last_advance_at.elapsed() >= STALL_WEDGE_TIMEOUT
+            && stats.last_advance_at.elapsed() >= STALL_WEDGE_TIMEOUT
             && last_wedge_warn.is_none_or(|t| t.elapsed() >= WEDGE_WARN_INTERVAL)
         {
             // A buffered slot forking from below the frontier is just an abandoned
@@ -503,7 +524,7 @@ fn run(
 
             tracing::warn!(
                 current_slot = current,
-                stalled_secs = last_advance_at.elapsed().as_secs(),
+                stalled_secs = stats.last_advance_at.elapsed().as_secs(),
                 buffered_slots = slots.len(),
                 confirmed_tip,
                 buffered_in_window,
@@ -589,6 +610,10 @@ fn replay_ready_slots(
         reconcile_oracle(slot, &outcome, oracle)?;
 
         driver.set_slot(slot);
+        // Frontier advanced: stamp the single-source advance tracker (drives both
+        // the stall metric and the run-loop wedge check).
+        stats.last_advance_slot = slot;
+        stats.last_advance_at = Instant::now();
         driver.store.check_flush_error()?;
         filter.set_root(slot);
         filter.set_max_slot(slot.saturating_add(1024));
@@ -805,6 +830,7 @@ fn replay_slot(
     // the overlay state committed by levels < L (its only dependencies).
     let levels = schedule_levels(&entry_locks);
     let level_count = levels.iter().copied().max().map(|m| m + 1).unwrap_or(0);
+    profile.schedule_levels = profile.schedule_levels.saturating_add(level_count as u64);
     let mut buckets: Vec<Vec<Vec<SanitizedTransaction>>> = vec![Vec::new(); level_count];
     for (txs, &level) in entry_txs.into_iter().zip(levels.iter()) {
         buckets[level].push(txs);
@@ -974,12 +1000,46 @@ fn maybe_log(
     // confirmation pause — distinct from `parent_stall`, which flags a missing
     // block. A confirmed child of the frontier that bm has not yet committed means
     // it is about to; no confirmed child while the buffer is non-empty means the
-    // gate is waiting on votes/repair.
-    let (fc_confirmed_tip, fc_tracked, gate_waiting) = {
+    // gate is waiting on votes/repair. The heaviest-child stake vs threshold shows
+    // how close the gate is to releasing; heaviest_tip - confirmed_tip is the
+    // confirmation lead. All read once under a single brief lock (cheap O(tree
+    // depth) walks at the 10s cadence, not per slot).
+    let (
+        fc_confirmed_tip,
+        fc_tracked,
+        gate_waiting,
+        fc_heaviest_tip,
+        fc_threshold,
+        fc_heaviest_child_stake,
+    ) = {
         let guard = fork_choice.lock().unwrap();
         let waiting = guard.confirmed_child(current_slot).is_none() && !slots.is_empty();
-        (guard.confirmed_tip(), guard.tracked_slots(), waiting)
+        let heaviest_child_stake = guard
+            .child_weights(current_slot)
+            .into_iter()
+            .map(|(_, stake, _)| stake)
+            .max()
+            .unwrap_or(0);
+        (
+            guard.confirmed_tip(),
+            guard.tracked_slots(),
+            waiting,
+            guard.heaviest_tip(),
+            guard.threshold(),
+            heaviest_child_stake,
+        )
     };
+
+    // Confirmation coverage above the frontier: how many of the next
+    // HARVEST_WINDOW slots (whose vote txs confirm the frontier's child) are
+    // buffered, and the first still-missing one — exactly what repair must land to
+    // confirm the child (0 = no gap).
+    let harvest_hi = current_slot.saturating_add(HARVEST_WINDOW);
+    let harvest_window_buffered = slots.range(current_slot.saturating_add(1)..=harvest_hi).count();
+    let first_gap_above_frontier = (current_slot.saturating_add(1)..=harvest_hi)
+        .find(|s| !slots.contains_key(s))
+        .unwrap_or(0);
+    let frontier_stall_seconds = stats.last_advance_at.elapsed().as_secs_f64();
 
     let replay_rate = update_ema(
         &mut stats.catchup.replay_slots_per_sec,
@@ -1065,6 +1125,8 @@ fn maybe_log(
     counter!(REPLAY_EXEC_GROUPS).increment(stats.profile.exec_groups);
     counter!(REPLAY_APPLY_WRITES_CALLS).increment(stats.profile.apply_writes_calls);
     counter!(REPLAY_STAGED_WRITES).increment(stats.profile.staged_writes);
+    counter!(REPLAY_CRITICAL_PATH_SVM_NS).increment(stats.profile.critical_path_svm_ns);
+    counter!(REPLAY_SCHEDULE_LEVELS).increment(stats.profile.schedule_levels);
     gauge!(REPLAY_CURRENT_SLOT).set(current_slot as f64);
     gauge!(REPLAY_BUFFERED_SLOTS).set(slots.len() as f64);
     gauge!(REPLAY_SLOTS_PER_SEC).set(replay_rate);
@@ -1083,6 +1145,12 @@ fn maybe_log(
     gauge!(REPLAY_GATE_WAITING).set(gate_waiting as u8 as f64);
     gauge!(FORKCHOICE_CONFIRMED_TIP).set(fc_confirmed_tip as f64);
     gauge!(FORKCHOICE_TRACKED_SLOTS).set(fc_tracked as f64);
+    gauge!(FORKCHOICE_HEAVIEST_TIP).set(fc_heaviest_tip as f64);
+    gauge!(FORKCHOICE_THRESHOLD_STAKE).set(fc_threshold as f64);
+    gauge!(FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE).set(fc_heaviest_child_stake as f64);
+    gauge!(REPLAY_HARVEST_WINDOW_BUFFERED).set(harvest_window_buffered as f64);
+    gauge!(REPLAY_FIRST_GAP_ABOVE_FRONTIER).set(first_gap_above_frontier as f64);
+    gauge!(REPLAY_FRONTIER_STALL_SECONDS).set(frontier_stall_seconds);
     counter!(BANKHASH_MATCHED).absolute(ostats.matched);
     counter!(BANKHASH_MISMATCHED).absolute(ostats.mismatched);
     counter!(BANKHASH_CLUSTER_ONLY).absolute(ostats.cluster_only);
@@ -1119,9 +1187,16 @@ fn maybe_log(
         apply_writes_ms = ns_to_ms(stats.profile.apply_writes_ns),
         finalize_slot_ms = ns_to_ms(stats.profile.finalize_slot_ns),
         buffered_slots_dropped = stats.buffered_slots_dropped,
+        schedule_levels = stats.profile.schedule_levels,
         tip_slot,
         forkchoice_confirmed_tip = fc_confirmed_tip,
+        forkchoice_heaviest_tip = fc_heaviest_tip,
         gate_waiting,
+        heaviest_child_stake = fc_heaviest_child_stake,
+        threshold_stake = fc_threshold,
+        harvest_window_buffered,
+        first_gap_above_frontier,
+        frontier_stall_secs = frontier_stall_seconds,
         replay_lag_slots = lag_slots,
         replay_slots_per_sec = replay_rate,
         tip_slots_per_sec = tip_rate,

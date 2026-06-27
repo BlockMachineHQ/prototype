@@ -41,11 +41,26 @@ pub const REPLAY_EXECUTE_BATCHES: &str = "bm_replay_execute_batches_total";
 pub const REPLAY_EXEC_GROUPS: &str = "bm_replay_exec_groups_total";
 pub const REPLAY_APPLY_WRITES_CALLS: &str = "bm_replay_apply_writes_calls_total";
 pub const REPLAY_STAGED_WRITES: &str = "bm_replay_staged_writes_total";
+// Execution-parallelism bottleneck (the catch-up throughput ceiling). The
+// critical path is the floor a perfect scheduler approaches, so PromQL derives
+// the achievable ceiling as rate(execute_svm_ns)/rate(critical_path_svm_ns).
+pub const REPLAY_CRITICAL_PATH_SVM_NS: &str = "bm_replay_critical_path_svm_ns_total";
+pub const REPLAY_SCHEDULE_LEVELS: &str = "bm_replay_schedule_levels_total";
+pub const REPLAY_EXEC_POOL_THREADS: &str = "bm_replay_exec_pool_threads";
 
 // ---- vote-driven fork choice (confirmation-gated selection) ----
 pub const FORKCHOICE_CONFIRMED_TIP: &str = "bm_forkchoice_confirmed_tip";
 pub const FORKCHOICE_TRACKED_SLOTS: &str = "bm_forkchoice_tracked_slots";
 pub const REPLAY_GATE_WAITING: &str = "bm_replay_gate_waiting";
+// Gate-progress diagnostics — why the frontier is (or isn't) releasing. Sampled
+// every cadence (not only on the 180s wedge warning).
+pub const FORKCHOICE_HEAVIEST_TIP: &str = "bm_forkchoice_heaviest_tip";
+pub const FORKCHOICE_THRESHOLD_STAKE: &str = "bm_forkchoice_threshold_stake";
+pub const FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE: &str =
+    "bm_forkchoice_heaviest_child_subtree_stake";
+pub const REPLAY_HARVEST_WINDOW_BUFFERED: &str = "bm_replay_harvest_window_buffered";
+pub const REPLAY_FIRST_GAP_ABOVE_FRONTIER: &str = "bm_replay_first_gap_above_frontier";
+pub const REPLAY_FRONTIER_STALL_SECONDS: &str = "bm_replay_frontier_stall_seconds";
 
 // ---- vote oracle (bank-hash reconciliation) ----
 pub const BANKHASH_MATCHED: &str = "bm_bankhash_matched_total";
@@ -170,6 +185,18 @@ pub fn describe() {
         REPLAY_STAGED_WRITES,
         "Account writes staged into the replay overlay before durable flush"
     );
+    describe_counter!(
+        REPLAY_CRITICAL_PATH_SVM_NS,
+        "Nanoseconds on the per-level SVM critical path (slowest entry per level, summed); the execute floor a perfect scheduler approaches. Ceiling = rate(execute_svm_ns)/rate(critical_path_svm_ns)"
+    );
+    describe_counter!(
+        REPLAY_SCHEDULE_LEVELS,
+        "Dependency levels the parallel scheduler produced (summed across slots); more levels per slot = more serialization, less parallelism"
+    );
+    describe_gauge!(
+        REPLAY_EXEC_POOL_THREADS,
+        "Threads in the parallel SVM execution pool (utilization = rate(execute_ns)/(threads*1e9))"
+    );
 
     describe_gauge!(
         FORKCHOICE_CONFIRMED_TIP,
@@ -182,6 +209,30 @@ pub fn describe() {
     describe_gauge!(
         REPLAY_GATE_WAITING,
         "1 when replay is holding at the frontier because no child has duplicate-confirmed yet (benign confirmation wait, not a wedge)"
+    );
+    describe_gauge!(
+        FORKCHOICE_HEAVIEST_TIP,
+        "Highest slot on the heaviest (most-voted) chain from root; heaviest_tip - confirmed_tip is the confirmation lead"
+    );
+    describe_gauge!(
+        FORKCHOICE_THRESHOLD_STAKE,
+        "Confirmation cutoff stake (total_active_stake * 0.52); a child confirms once its subtree stake exceeds this"
+    );
+    describe_gauge!(
+        FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE,
+        "Subtree-voted stake of the frontier's heaviest child; vs threshold_stake shows how close the gate is to releasing"
+    );
+    describe_gauge!(
+        REPLAY_HARVEST_WINDOW_BUFFERED,
+        "Completed descendant blocks buffered in (frontier, frontier+HARVEST_WINDOW] that carry the votes confirming the frontier's child"
+    );
+    describe_gauge!(
+        REPLAY_FIRST_GAP_ABOVE_FRONTIER,
+        "First missing slot above the frontier within the harvest window (what repair must land to confirm the child); 0 = no gap"
+    );
+    describe_gauge!(
+        REPLAY_FRONTIER_STALL_SECONDS,
+        "Seconds since the replay frontier last advanced (benign during confirmation waits; a wedge near STALL_WEDGE_TIMEOUT=180s)"
     );
 
     describe_counter!(
@@ -202,7 +253,7 @@ pub fn describe() {
     );
     describe_gauge!(
         BANKHASH_PENDING,
-        "Slots awaiting their computed/cluster counterpart"
+        "Slots awaiting their computed/cluster counterpart. ~1 in steady state is HEALTHY: the freshest computed slot whose >=52% confirming votes (carried in later blocks) have not been replayed yet; it reconciles a beat later. Concerning only if it grows unbounded (votes never arriving) or sits at 0 during replay (oracle inert)"
     );
 
     describe_gauge!(

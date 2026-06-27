@@ -58,7 +58,7 @@ pub fn spawn(
 
     let recv = receiver::spawn(&bound.sockets, exit.clone());
     let filter = ShredFilterState::new(cluster_info.my_shred_version());
-    let pre = prefilter::spawn(recv.batches, filter.clone(), exit.clone());
+    let pre = prefilter::spawn(recv.batches, recv.stats, filter.clone(), exit.clone());
 
     let slot_pubkeys = SharedSlotPubkeys::default();
     let sv = sigverify::spawn(pre.downstream, slot_pubkeys.clone(), exit.clone());

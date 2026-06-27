@@ -122,7 +122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let filter = ShredFilterState::new(gossip_table.my_shred_version());
     filter.set_root(root);
     filter.set_max_slot(max_slot);
-    let pre = bm_shred::prefilter::spawn(recv.batches, filter.clone(), exit.clone());
+    let pre = bm_shred::prefilter::spawn(recv.batches, recv.stats.clone(), filter.clone(), exit.clone());
     let slot_pubkeys = SharedSlotPubkeys::new(initial_map);
     let sv = bm_shred::sigverify::spawn(pre.downstream, slot_pubkeys.clone(), exit.clone());
     let dec = bm_shred::decode::spawn(sv.downstream, window.clone(), exit.clone());

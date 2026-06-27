@@ -10,12 +10,14 @@ use std::{
 use ::metrics::{counter, gauge};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use solana_clock::Slot;
-use solana_ledger::shred::{ShredFetchStats, should_discard_shred};
+use solana_ledger::shred::{ShredFetchStats, layout, should_discard_shred};
 use solana_streamer::packet::{PacketBatch, PacketRefMut};
+use solana_streamer::streamer::StreamerReceiveStats;
 
 use crate::metrics::{
-    PREFILTER_DISCARDED, PREFILTER_DOWNSTREAM_DEPTH, PREFILTER_FORWARD_DROPPED,
-    PREFILTER_HEARTBEAT, PREFILTER_PACKETS, RECV_CHANNEL_DEPTH,
+    INGEST_LIVE_TIP_SLOT, PREFILTER_DISCARDED, PREFILTER_DOWNSTREAM_DEPTH, PREFILTER_FORWARD_DROPPED,
+    PREFILTER_HEARTBEAT, PREFILTER_PACKETS, PREFILTER_SLOT_ABOVE_WINDOW, RECEIVE_DROPPED,
+    RECV_CHANNEL_DEPTH,
 };
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
@@ -81,6 +83,7 @@ pub struct ShredPrefilter {
 /// good shreds in the same recvmmsg burst keep flowing.
 pub fn spawn(
     inbox: Receiver<PacketBatch>,
+    recv_stats: Arc<StreamerReceiveStats>,
     state: ShredFilterState,
     exit: Arc<AtomicBool>,
 ) -> ShredPrefilter {
@@ -88,7 +91,7 @@ pub fn spawn(
 
     let thread = Builder::new()
         .name("solBlockMShredPre".into())
-        .spawn(move || run(inbox, downstream_tx, state, exit))
+        .spawn(move || run(inbox, recv_stats, downstream_tx, state, exit))
         .expect("spawn shred prefilter");
 
     ShredPrefilter { downstream, thread }
@@ -96,6 +99,7 @@ pub fn spawn(
 
 fn run(
     inbox: Receiver<PacketBatch>,
+    recv_stats: Arc<StreamerReceiveStats>,
     downstream: Sender<PacketBatch>,
     state: ShredFilterState,
     exit: Arc<AtomicBool>,
@@ -107,6 +111,11 @@ fn run(
     let mut window_total: u64 = 0;
     let mut window_discarded: u64 = 0;
     let mut window_forward_dropped: u64 = 0;
+    // Live-tip + wasted-ingest accounting. `max_seen_slot` is monotone (the live
+    // mainnet frontier under Jito); `window_above` is the per-interval count of
+    // shreds discarded for running ahead of the replay window.
+    let mut max_seen_slot: u64 = 0;
+    let mut window_above: u64 = 0;
 
     while !exit.load(Ordering::Relaxed) {
         counter!(PREFILTER_HEARTBEAT).increment(1);
@@ -125,6 +134,26 @@ fn run(
         let mut batch_kept = 0usize;
         for mut pkt in batch.iter_mut() {
             window_total += 1;
+            // Cheapest possible live-tip capture: read the version (agave
+            // shred::wire layout, fixed offset 77..79 — `get_version` is
+            // pub(super), so the bytes are inlined) and slot (`layout::get_slot`,
+            // offset 65..73) straight off the raw datagram — no shred-variant
+            // parse, no allocation, no per-packet metric emit (emitted at the 5s
+            // cadence below). The version gate drops foreign/garbage packets so
+            // they can't poison the monotone live-tip max. We must read even
+            // soon-to-be-discarded packets: during catch-up the live tip runs far
+            // above [root, max_slot], so the ABOVE-window discards ARE the tip.
+            if let Some(data) = pkt.as_ref().data(..) {
+                let version = data.get(77..79).map(|b| u16::from_le_bytes([b[0], b[1]]));
+                if version == Some(shred_version) {
+                    if let Some(slot) = layout::get_slot(data) {
+                        max_seen_slot = max_seen_slot.max(slot);
+                        if slot > max_slot {
+                            window_above += 1;
+                        }
+                    }
+                }
+            }
             let discard = match &pkt {
                 PacketRefMut::Packet(p) => should_discard_shred(
                     &**p,
@@ -158,17 +187,28 @@ fn run(
             counter!(PREFILTER_PACKETS).increment(window_total);
             counter!(PREFILTER_DISCARDED).increment(window_discarded);
             counter!(PREFILTER_FORWARD_DROPPED).increment(window_forward_dropped);
+            counter!(PREFILTER_SLOT_ABOVE_WINDOW).increment(window_above);
             gauge!(RECV_CHANNEL_DEPTH).set(inbox.len() as f64);
             gauge!(PREFILTER_DOWNSTREAM_DEPTH).set(downstream.len() as f64);
+            // Live mainnet tip (set only once we've seen a real shred) + the
+            // receiver's evicted-packet total bridged from solana_streamer.
+            if max_seen_slot > 0 {
+                gauge!(INGEST_LIVE_TIP_SLOT).set(max_seen_slot as f64);
+            }
+            counter!(RECEIVE_DROPPED)
+                .absolute(recv_stats.num_packets_dropped.load(Ordering::Relaxed) as u64);
             tracing::info!(
                 packets = window_total,
                 discarded = window_discarded,
+                above_window = window_above,
+                live_tip_slot = max_seen_slot,
                 kept = window_total.saturating_sub(window_discarded),
                 "shred prefilter window"
             );
             window_total = 0;
             window_discarded = 0;
             window_forward_dropped = 0;
+            window_above = 0;
             last_log = Instant::now();
         }
 
