@@ -449,14 +449,67 @@ fn run(
             // minority branch fork choice correctly did not follow, NOT a wedge.
             // bm waits for the canonical child to duplicate-confirm (or for repair
             // to land its block); warn for visibility but never halt.
+            //
+            // Classify the pause precisely — the prior message lumped together two
+            // very different states. Lock fork choice briefly to read the gate's
+            // view (heaviest child + its subtree weight vs threshold).
+            let (confirmed_child, heaviest, threshold, confirmed_tip) = {
+                let fc = fork_choice.lock().unwrap();
+                let heaviest = fc
+                    .child_weights(current)
+                    .into_iter()
+                    .max_by_key(|(_, weight, _)| *weight);
+                (
+                    fc.confirmed_child(current),
+                    heaviest,
+                    fc.threshold(),
+                    fc.confirmed_tip(),
+                )
+            };
+            // Descendant coverage: how many of the next HARVEST_WINDOW slots (whose
+            // vote txs confirm the frontier's child) are buffered, and the first
+            // still-missing one — i.e. what repair must still land for confirmation.
+            let hi = current.saturating_add(HARVEST_WINDOW);
+            let buffered_in_window = slots.range(current.saturating_add(1)..=hi).count();
+            let first_gap = (current.saturating_add(1)..=hi).find(|s| !slots.contains_key(s));
+
+            // The two states the old log conflated:
+            //   * a confirmed child whose BLOCK is not yet repaired (waiting on the
+            //     child's own shreds), vs
+            //   * a child whose block IS on disk but whose SUBTREE has not reached
+            //     52% — confirming it needs its DESCENDANT vote-blocks, which are
+            //     still being repaired (the dominant large-gap catch-up case).
+            let reason = match confirmed_child {
+                Some(child) if slots.contains_key(&child) => format!(
+                    "confirmed child {child} is on disk — execute backlog, should advance shortly"
+                ),
+                Some(child) => format!(
+                    "waiting on REPAIR of confirmed child {child}'s block (votes confirmed it; \
+                     its shreds are not yet on disk)"
+                ),
+                None => match heaviest {
+                    Some((child, weight, _)) => format!(
+                        "child {child} on_disk={} but UNCONFIRMED (subtree_stake {weight} / \
+                         threshold {threshold}, {:.2}x): confirming it needs 52% of stake to vote \
+                         in its subtree, and its descendant vote-blocks are still being repaired",
+                        slots.contains_key(&child),
+                        weight as f64 / threshold.max(1) as f64,
+                    ),
+                    None => "no child block of the frontier received yet — waiting on repair of \
+                             the next block"
+                        .to_string(),
+                },
+            };
+
             tracing::warn!(
                 current_slot = current,
                 stalled_secs = last_advance_at.elapsed().as_secs(),
                 buffered_slots = slots.len(),
-                "replay paused at frontier {current} for {}s: no child has duplicate-confirmed \
-                 yet (waiting on cluster votes and/or repair of the confirmed child's block). \
-                 Benign; still making confirmation progress as votes arrive.",
-                last_advance_at.elapsed().as_secs(),
+                confirmed_tip,
+                buffered_in_window,
+                first_gap_above_frontier = ?first_gap,
+                "replay paused at frontier {current}: {reason}. Benign; bm commits only a \
+                 duplicate-confirmed child it cannot roll back."
             );
             last_wedge_warn = Some(Instant::now());
         }
@@ -1067,6 +1120,8 @@ fn maybe_log(
         finalize_slot_ms = ns_to_ms(stats.profile.finalize_slot_ns),
         buffered_slots_dropped = stats.buffered_slots_dropped,
         tip_slot,
+        forkchoice_confirmed_tip = fc_confirmed_tip,
+        gate_waiting,
         replay_lag_slots = lag_slots,
         replay_slots_per_sec = replay_rate,
         tip_slots_per_sec = tip_rate,
