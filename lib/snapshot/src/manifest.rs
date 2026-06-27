@@ -266,7 +266,7 @@ impl BlockhashQueueSeed {
             .filter(|e| self.last_hash_index.saturating_sub(e.hash_index) <= max_age)
             .collect();
         // Newest-first: highest hash_index (age 0) at the front.
-        entries.sort_by(|a, b| b.hash_index.cmp(&a.hash_index));
+        entries.sort_by_key(|b| std::cmp::Reverse(b.hash_index));
         entries.into_iter().map(|e| e.hash).collect()
     }
 }
@@ -325,6 +325,10 @@ impl<'de> Deserialize<'de> for AccountsLtHashSeed {
     }
 }
 
+// The `Snapshot*` types below mirror agave's serialized bank-manifest layout
+// field-for-field. bincode is positional, so every field must be present in
+// order even when bm never reads it — the unread fields are layout padding, not
+// deletable dead code (hence the `#[allow(dead_code)]` on each).
 #[allow(dead_code)]
 #[derive(Deserialize)]
 struct SnapshotBank {

@@ -77,6 +77,10 @@ impl SharedSlotPubkeys {
     pub fn len(&self) -> usize {
         self.inner.read().unwrap().len()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.read().unwrap().is_empty()
+    }
 }
 
 pub struct ShredSigverify {

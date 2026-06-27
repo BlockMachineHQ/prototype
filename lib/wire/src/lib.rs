@@ -5,6 +5,9 @@
 pub mod pb {
     /// Yellowstone geyser surface. `tonic::include_proto!` resolves
     /// generated files in `OUT_DIR` (set by `build.rs`).
+    // prost-generated code: the `UpdateOneof` variants differ in size by design
+    // (boxing them is the generator's call, not ours).
+    #[allow(clippy::large_enum_variant)]
     pub mod geyser {
         tonic::include_proto!("geyser");
     }

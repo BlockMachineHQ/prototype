@@ -170,12 +170,12 @@ fn run(
             // above [root, max_slot], so the ABOVE-window discards ARE the tip.
             if let Some(data) = pkt.as_ref().data(..) {
                 let version = data.get(77..79).map(|b| u16::from_le_bytes([b[0], b[1]]));
-                if version == Some(shred_version) {
-                    if let Some(slot) = layout::get_slot(data) {
-                        max_seen_slot = max_seen_slot.max(slot);
-                        if slot > max_slot {
-                            m_above_window.increment(1);
-                        }
+                if version == Some(shred_version)
+                    && let Some(slot) = layout::get_slot(data)
+                {
+                    max_seen_slot = max_seen_slot.max(slot);
+                    if slot > max_slot {
+                        m_above_window.increment(1);
                     }
                 }
             }

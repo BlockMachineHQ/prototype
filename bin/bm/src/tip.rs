@@ -141,7 +141,7 @@ fn estimate_tip(
         .iter()
         .map(|(vote_pubkey, tip)| (tip.slot, stakes.get(vote_pubkey).copied().unwrap_or(0)))
         .collect();
-    rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
 
     let weighted = total_stake > 0 && !stakes.is_empty();
     let threshold_stake = ((total_stake as f64 * TIP_STAKE_FRACTION) as u64).max(1);

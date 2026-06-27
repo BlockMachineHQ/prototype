@@ -276,10 +276,10 @@ fn mark_durable_and_evict(
 ) {
     let mut hot = inner.writes.write().unwrap();
     for (pubkey, _) in writes {
-        if let Some(HotEntry::Account(account)) = hot.get_mut(pubkey) {
-            if account.slot == slot {
-                account.durable = true;
-            }
+        if let Some(HotEntry::Account(account)) = hot.get_mut(pubkey)
+            && account.slot == slot
+        {
+            account.durable = true;
         }
     }
     for pubkey in deletes {

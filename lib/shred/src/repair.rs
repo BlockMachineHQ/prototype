@@ -215,6 +215,10 @@ pub fn spawn(
         .map_err(|e| std::io::Error::other(format!("spawn repair: {e}")))
 }
 
+// Mirrors agave's `RepairProtocol`. bincode encodes the variant discriminant by
+// position, so every variant — including the `Legacy*` ones bm never sends —
+// must stay in order for the discriminants of the variants we do send (Pong,
+// WindowIndex, HighestWindowIndex) to match the cluster wire format.
 #[derive(Debug, Deserialize, Serialize)]
 #[allow(dead_code)]
 enum RepairProtocol {
@@ -493,41 +497,39 @@ fn prepare_response(
     bytes: &[u8],
     from_addr: SocketAddr,
 ) -> Option<Packet> {
-    if bytes.len() == REPAIR_RESPONSE_SERIALIZED_PING_BYTES {
-        if let Ok(RepairResponse::Ping(ping)) = bincode::options()
+    if bytes.len() == REPAIR_RESPONSE_SERIALIZED_PING_BYTES
+        && let Ok(RepairResponse::Ping(ping)) = bincode::options()
             .with_limit(bytes.len() as u64)
             .with_fixint_encoding()
             .reject_trailing_bytes()
             .deserialize::<RepairResponse>(bytes)
-        {
-            if ping.verify() {
-                stats.pings += 1;
-                let pong = RepairProtocol::Pong(Pong::new(&ping, identity));
-                match bincode::serialize(&pong) {
-                    Ok(pong) => match socket.send_to(&pong, from_addr) {
-                        Ok(_) => stats.pongs += 1,
-                        Err(e) => tracing::debug!(%e, %from_addr, "repair pong send failed"),
-                    },
-                    Err(e) => tracing::debug!(%e, "repair pong serialize failed"),
-                }
-                // The peer dropped the request that triggered this ping. Mark it
-                // verified (future requests are served directly) and re-queue the
-                // in-flight requests we sent it so the next tick re-sends them —
-                // now preferentially to a verified peer.
-                verified.insert(from_addr, Instant::now());
-                let stale: Vec<Nonce> = in_flight
-                    .iter()
-                    .filter(|(_, request)| request.peer == from_addr)
-                    .map(|(&nonce, _)| nonce)
-                    .collect();
-                for nonce in stale {
-                    if let Some(request) = in_flight.remove(&nonce) {
-                        cooldowns.remove(&request.key);
-                    }
-                }
-                return None;
+        && ping.verify()
+    {
+        stats.pings += 1;
+        let pong = RepairProtocol::Pong(Pong::new(&ping, identity));
+        match bincode::serialize(&pong) {
+            Ok(pong) => match socket.send_to(&pong, from_addr) {
+                Ok(_) => stats.pongs += 1,
+                Err(e) => tracing::debug!(%e, %from_addr, "repair pong send failed"),
+            },
+            Err(e) => tracing::debug!(%e, "repair pong serialize failed"),
+        }
+        // The peer dropped the request that triggered this ping. Mark it
+        // verified (future requests are served directly) and re-queue the
+        // in-flight requests we sent it so the next tick re-sends them —
+        // now preferentially to a verified peer.
+        verified.insert(from_addr, Instant::now());
+        let stale: Vec<Nonce> = in_flight
+            .iter()
+            .filter(|(_, request)| request.peer == from_addr)
+            .map(|(&nonce, _)| nonce)
+            .collect();
+        for nonce in stale {
+            if let Some(request) = in_flight.remove(&nonce) {
+                cooldowns.remove(&request.key);
             }
         }
+        return None;
     }
 
     let mut packet = Packet::default();
@@ -900,7 +902,7 @@ fn build_peer_pools(
 /// total request rate thinly enough that no single peer throttles us.
 fn select_from_pools(pools: &PeerPools, cursor: &mut usize) -> Option<(Pubkey, SocketAddr)> {
     let explore = pools.verified.is_empty()
-        || (pools.verified.len() < VERIFIED_POOL_TARGET && *cursor % 4 == 0);
+        || (pools.verified.len() < VERIFIED_POOL_TARGET && (*cursor).is_multiple_of(4));
     if explore && !pools.unverified.is_empty() {
         let peer = pools.unverified[*cursor % pools.unverified.len()];
         *cursor = cursor.saturating_add(1);

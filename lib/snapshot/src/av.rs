@@ -2,10 +2,10 @@
 //! shard layout keyed by `pubkey[0]`.
 //!
 //! Each append-vec arrives over a channel as `(slot, av_id, bytes)`. We
-//! walk it account-by-account using the agave on-disk layout (48B StoredMeta
-//! + 56B AccountMeta with u64 trailing padding + 32B legacy AccountHash =
-//! 136B fixed overhead, then `data_len` payload bytes, then u64-aligned to
-//! the next entry). For each account:
+//! walk it account-by-account using the agave on-disk layout (48B StoredMeta +
+//! 56B AccountMeta with u64 trailing padding + 32B legacy AccountHash = 136B
+//! fixed overhead, then `data_len` payload bytes, then u64-aligned to the next
+//! entry). For each account:
 //!
 //! * append the raw data bytes to `shard_X.data` (the final data file —
 //!   parse-order is fine; the meta file stores explicit `blob_offset` so

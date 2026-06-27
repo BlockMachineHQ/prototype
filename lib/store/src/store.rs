@@ -495,7 +495,7 @@ mod tests {
         let mut accounts_ssts = Vec::new();
         let mut total_accounts = 0u64;
         for (shard, mut group) in account_shards {
-            group.sort_by(|a, b| a.pubkey.cmp(&b.pubkey));
+            group.sort_by_key(|a| a.pubkey);
             let emits = group.iter().map(|s| AccountEmit {
                 pubkey: s.pubkey,
                 lamports: s.lamports,

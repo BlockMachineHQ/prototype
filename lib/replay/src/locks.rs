@@ -107,6 +107,7 @@ impl EntryLocks {
 ///   - RAW: a reader depends on the last writer of each account it reads.
 ///   - WAW: a writer depends on the last writer of each account it writes.
 ///   - WAR: a writer depends on the latest reader of each account it writes.
+///
 /// vs the previous consecutive-run grouping (which broke a group at the first
 /// conflict regardless of slot-wide independence), levels expose the full
 /// available parallelism: throughput is bounded by the critical path, not by how

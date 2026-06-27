@@ -314,12 +314,12 @@ fn download_full(
 
     // Validate against the ACTUAL response's declared length, if any. Without
     // a Content-Length the body just terminates at EOF and we trust that.
-    if let Some(len) = peer_len {
-        if written != len {
-            anyhow::bail!(
-                "short read from peer: got {written} of {len} bytes (peer's own Content-Length)"
-            );
-        }
+    if let Some(len) = peer_len
+        && written != len
+    {
+        anyhow::bail!(
+            "short read from peer: got {written} of {len} bytes (peer's own Content-Length)"
+        );
     }
 
     // The periodic progress emit fires on a 2s tick, so the terminal sample

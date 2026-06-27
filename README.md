@@ -94,6 +94,7 @@ bin/shred-probe/    snapshot-free TVU shred-reception diagnostic
 bin/fork-probe/     snapshot-free, replay-free fork-choice diagnostic
 bin/store-lt-check/ offline store/manifest cross-check diagnostic
 lib/gossip/         ClusterInfo + GossipService wrapper
+lib/rpc/            hand-rolled JSON-RPC client + tip tracker (bootstrap only)
 lib/snapshot/       discover / fetch / unpack a snapshot into the store
 lib/store/          persistent rocksdb AccountsStore (+ resume checkpoint)
 lib/shred/          TVU substrate + FEC + repair + on-disk shred window

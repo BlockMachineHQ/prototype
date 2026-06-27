@@ -382,18 +382,13 @@ mod tests {
         (sysvars, epoch_schedule, seed_slot)
     }
 
-    fn no_timestamps() -> (
-        HashMap<Pubkey, (Slot, UnixTimestamp)>,
-        HashMap<Pubkey, (u64, ())>,
-    ) {
-        (HashMap::new(), HashMap::new())
-    }
-
     #[test]
     fn advance_writes_exact_clock_fields_and_padded_slot_hashes() {
         let (mut sysvars, epoch_schedule, seed_slot) = seed();
         let rent = Rent::default();
-        let (recent, stakes) = no_timestamps();
+        // Empty timestamp/stake maps: types inferred from `advance` below.
+        let recent = HashMap::new();
+        let stakes = HashMap::new();
         let slot = seed_slot + 100;
         let parent_hash = Hash::new_unique();
         let writes = sysvars.advance(slot, slot - 1, parent_hash, &recent, &stakes, &rent);

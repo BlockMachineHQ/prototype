@@ -776,7 +776,7 @@ impl ReplayDriver {
     ) -> TransactionCheckResult {
         let limits = ComputeBudgetInstructionDetails::try_from(tx.program_instructions_iter())
             .and_then(|details| {
-                details.sanitize_and_convert_to_compute_budget_limits(&*self.feature_set)
+                details.sanitize_and_convert_to_compute_budget_limits(&self.feature_set)
             })?;
         let fee_budget = FeeBudgetLimits::from(limits);
         let fee_details = calculate_fee_details(

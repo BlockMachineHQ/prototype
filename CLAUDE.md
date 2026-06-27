@@ -191,24 +191,27 @@ bin/
                            the manifest's exact frozen (vote, stake, vote_account)
                            distribution → matches the cluster, shreds verify.
                            slot_pubkeys_for_range → SlotPubkeys (slot → leader id).
+    src/tip.rs             Gossip-vote tip proxy: reads vote txs already in the CRDS
+                           table, stake-weights them by frozen epoch vote stakes, and
+                           emits a monotone live-tip frontier estimate (no RPC, no
+                           polling) for the replay lag/ETA gauges.
+    src/metrics.rs         bm-binary-level metric names + the coarse bm_phase gauge
+                           (the landed bank slot, spool seed, tip proxy); per-stage
+                           families live in their crates' own metrics modules.
 
   shred-probe/           Snapshot-free, observe-only TVU shred-reception
                          diagnostic. Bootstraps the leader schedule from RPC
-                         (getSlotLeaders) and brackets the prefilter window around
-                         the live tip to confirm turbine reception + sigverify +
-                         FEC — without a snapshot or replay. NOT a validator/
-                         replayer.
+                         (getSlotLeaders, via bm_rpc) and brackets the prefilter
+                         window around the live tip to confirm turbine reception +
+                         sigverify + FEC — without a snapshot or replay. NOT a
+                         validator/replayer.
     src/main.rs            Wires gossip + receiver → prefilter → sigverify → observer
-                           (stops before decode); ctrl-c / --duration shutdown.
+                           (stops before decode); ctrl-c / --duration shutdown. RPC
+                           + tip tracking come from bm_rpc (lib/rpc).
     src/cli.rs             CliArgs (clap) — Gossip / TVU mirror bin/bm; adds RPC +
                            leader-window groups for tip bracketing.
     src/observer.rs        Verified-packet tabulator (the deliverable): shred shape,
                            lag to tip, per-slot completion raw vs FEC-recovered.
-    src/rpc.rs             Hand-rolled JSON-RPC (ureq, no tokio/rpc-client): getSlot
-                           + getSlotLeaders + parallel reachability probe of peers.
-    src/tip_tracker.rs     Polls getSlot, slides the prefilter window to track the
-                           live tip + refreshes the leader map (vs bm's stale-snapshot
-                           anchor).
 
   fork-probe/            Snapshot-free, replay-free fork-choice diagnostic. Ingests
                          the live shred stream (turbine OR the Jito loopback,
@@ -242,6 +245,19 @@ lib/
   gossip/                Thin wrapper around solana_gossip ClusterInfo +
                          GossipService. GossipTable::connect / wait_for_peers /
                          shutdown / print_peers. Deref<Target = Arc<ClusterInfo>>.
+
+  rpc/                   Hand-rolled JSON-RPC client (ureq, no tokio/rpc-client),
+                         shared by bin/bm's spool bootstrap, shred-probe, and
+                         fork-probe. The only RPC bm takes, and only at bootstrap.
+    src/lib.rs             Rpc: getSlot (live tip) + getSlotLeaders (exact slot →
+                           leader-identity SlotPubkeys, a legitimate sigverify root) +
+                           parallel reachability probe (retain_reachable) of the
+                           ~300 gossip-advertised, mostly-firewalled RPC addresses.
+    src/tip_tracker.rs     Polls getSlot on a cadence, slides the prefilter window to
+                           bracket the live tip, refreshes the leader map when the
+                           window leaves its covered range; publishes the tip into a
+                           caller-supplied Arc<AtomicU64> (vs anchoring to a stale
+                           snapshot slot).
 
   metrics/               Metrics backend for the `metrics` facade. NO tokio.
     src/lib.rs             install(addr) -> MetricsServer: sets the global
@@ -364,6 +380,10 @@ lib/
                            SlotConfirm tally itself is used by the oracle for
                            per-(slot,hash) cluster-hash reconciliation — the cutoff
                            is defined once here.
+    src/metrics.rs         TVU-substrate metric names + descriptions (receiver
+                           channel, prefilter, sigverify, decode, disk window,
+                           repair); emitted via the `metrics` facade at each stage's
+                           existing periodic-log cadence (backend in bm-metrics).
     src/lib.rs             spawn wires receiver → prefilter → sigverify → decode.
                            ShredStage::join + attach_thread fold the replay feed and
                            repair threads into the join set.
@@ -415,6 +435,12 @@ lib/
                            prunes the window + fork choice. A slot that fails to
                            replay is FATAL (hard halt), not a skip — see Fidelity
                            discipline.
+    src/locks.rs           Account-lock conflict detection for the feed's group-
+                           parallel replay — ports agave try_lock_accounts (a tx
+                           that WRITES an account conflicts with any other touching
+                           it; two reads never conflict) to entry granularity, so a
+                           group's entries touch disjoint writable sets and execute
+                           in parallel yet commit in entry order (multicore-replay.md).
     src/callback.rs        StoreCallback — TransactionProcessingCallback loading
                            accounts from the overlay for the SVM.
     src/alt.rs             StoreAddressLoader — resolves v0 address-lookup-table
@@ -454,6 +480,10 @@ lib/
                            freeze_and_verify_bank_hash and exits the process non-zero
                            (see Fidelity discipline). A clean run is one where every
                            reconciled slot matches.
+    src/metrics.rs         Replay-pipeline metric names + descriptions (feed frontier,
+                           vote oracle, overlay write path); emitted via the `metrics`
+                           facade at the feed + flush worker cadences (backend in
+                           bm-metrics).
 ```
 
 ## Runtime phases (`bin/bm/src/main.rs`)

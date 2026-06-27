@@ -82,7 +82,7 @@ fn main() -> Result<()> {
         println!("last_hash={:?}", q.last_hash);
         const MAX_PROCESSING_AGE: u64 = 150;
         let mut entries: Vec<_> = q.hashes.iter().collect();
-        entries.sort_by(|a, b| b.hash_index.cmp(&a.hash_index));
+        entries.sort_by_key(|b| std::cmp::Reverse(b.hash_index));
         let mut window_count = 0u64;
         for e in &entries {
             let age = q.last_hash_index.saturating_sub(e.hash_index);
@@ -90,13 +90,13 @@ fn main() -> Result<()> {
             if in_window {
                 window_count += 1;
             }
-            if let Some(probe) = probe_hash {
-                if e.hash == probe {
-                    println!(
-                        "PROBE hash={} age={} hash_index={} in_window={}",
-                        e.hash, age, e.hash_index, in_window
-                    );
-                }
+            if let Some(probe) = probe_hash
+                && e.hash == probe
+            {
+                println!(
+                    "PROBE hash={} age={} hash_index={} in_window={}",
+                    e.hash, age, e.hash_index, in_window
+                );
             }
         }
         println!("valid_window_entries(age<=150)={window_count}");
@@ -117,8 +117,8 @@ fn main() -> Result<()> {
         .with_context(|| format!("open rocksdb {}", db_dir.display()))?;
     let meta_cf = db.cf_handle(CF_META).context("missing meta CF")?;
 
-    let store_slot = read_meta_u64(&db, &meta_cf, META_BANK_SLOT)?.unwrap_or(0);
-    let store_len = read_meta_u64(&db, &meta_cf, META_LEN)?.unwrap_or(0);
+    let store_slot = read_meta_u64(&db, meta_cf, META_BANK_SLOT)?.unwrap_or(0);
+    let store_len = read_meta_u64(&db, meta_cf, META_LEN)?.unwrap_or(0);
 
     if let Some(pubkey) = get_key {
         let accounts_cf = db.cf_handle(CF_ACCOUNTS).context("missing accounts CF")?;
