@@ -2,7 +2,10 @@
 
 **Subject:** architecture for a temporary shred spool that absorbs verified TVU shreds while replay or another consumer is not ready to read them at line rate.
 
-**Status:** proposal, no code yet. This document is the implementation guide for the first `bm_shred` storage stage.
+**Status:** SUPERSEDED / NOT BUILT — preserved as history. The FIFO spool
+described here was not implemented; the shipped path is decode →
+`lib/shred/src/window.rs` (`ShredWindow`). Vote-driven fork choice has since
+landed (the "no fork-choice database" framing below is stale).
 
 **Scope:** `lib/shred` and `bin/bm`. The spool sits between sigverify and FEC decode. It is not a replacement for agave blockstore and does not introduce a permanent ledger database.
 

@@ -1,7 +1,12 @@
 # Catch-up throughput: investigation + future proposals
 
-Status as of this session (branch `investigate-replay-catchup`, 12-core Nuremberg
-host, mainnet, snapshot slot 428093711, gossip-vote tip ≈ 2.4 slots/s):
+> **Status: LANDED** (merged to `wip`). The "What landed this session" changes
+> below shipped; the B1/B2 items remain future proposals. Vote-driven fork choice
+> has **also since landed** (always-on), which supersedes the "no fork choice by
+> design" framing in the resume-stall note below.
+
+Status as of this session (12-core Nuremberg host, mainnet, snapshot slot
+428093711, gossip-vote tip ≈ 2.4 slots/s):
 
 - **Repair**: 0.87 → decoupled, works a 1024-slot window, completes at replay's
   pace with headroom (transient bursts to ~5.2 slots/s).
@@ -168,8 +173,10 @@ a **fork sibling** (its canonical child's parent is an *earlier* slot, not the
 checkpoint), repair re-fetches the competing fork and no completed slot ever
 connects to `current_slot` → permanent parent-stall. Observed once at checkpoint
 428104586 (debug log: `lowest_buffered=(428104587, parent 428104585)` vs
-`current_slot=428104586`). bm has no fork choice by design, so this is a real
-gap. `mismatched` stays 0 throughout (no fidelity violation) — it just wedges.
+`current_slot=428104586`). This was a real gap at the time (bm had no fork choice
+then). The vote-driven fork choice that has since landed addresses it — replay
+commits only the confirmed child of the frontier and persists checkpoints along
+the confirmed chain. `mismatched` stays 0 throughout (no fidelity violation).
 
 Possible fixes (not yet implemented):
 - On a sustained parent-stall, advance `current_slot` to the lowest buffered

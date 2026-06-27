@@ -1,5 +1,11 @@
 # Multicore replay
 
+> **Status: LANDED** (merged to `wip`). The dependency-level parallel scheduler
+> shipped (`97609ac`), lifting execute parallelism ~2× → ~3.5× and replay to a
+> steady ~2.1–2.3 slots/s. See `catchup-throughput.md` and CLAUDE.md "Replay
+> fidelity". The `0.57 slots/s` figure below is the **pre-landing** baseline this
+> design started from, preserved as the design record.
+
 ## Problem
 
 Replay cannot keep up with the cluster. On the Nuremberg host (12 cores), from a

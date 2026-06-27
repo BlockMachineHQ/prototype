@@ -1,9 +1,11 @@
 # Plan: `shred-probe` — a TVU shred-reception diagnostic binary
 
 **Branch:** `spike-shred-recv`
-**Status:** IMPLEMENTED + RUN 2026-06-19. `bin/shred-probe` builds, clippy-clean,
-unit tests pass, and ran live on the remote `snapshot` host (results captured
-2026-06-19). Headline: turbine reception works
+**Status:** IMPLEMENTED + RUN 2026-06-19 (merged). `bin/shred-probe` builds,
+clippy-clean, unit tests pass, and ran live on the remote `snapshot` host (results
+captured 2026-06-19). A sibling `bin/fork-probe` (snapshot-free, replay-free
+fork-choice diagnostic, supports `--ingress jito`) has since landed. Headline:
+turbine reception works
 (lag 0); RPC `getSlotLeaders` is a 100%-valid sigverify root; turbine-alone
 completion is 0% without FEC and ~74% **with FEC recovery** (added to the
 observer during the run — `recover()` per erasure batch). #1 ingest-redesign

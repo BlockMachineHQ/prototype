@@ -2,7 +2,12 @@
 
 **Subject:** what indexes a replay stage actually needs from a shred store, expressed as pseudo-code over the read path. This is the requirement that motivated the landing-store / sharding discussion — but pinned down to the *minimum* replay touches, so we don't rebuild more of Agave's Blockstore than replay needs.
 
-**Status:** design note. Pseudo-code is illustrative, distilled from Agave 4.x (`agave/ledger/src/blockstore.rs`, `blockstore_meta.rs`, `core/src/replay_stage.rs`). File:line citations are to the local agave checkout.
+**Status:** design note (still useful as the index-requirements rationale). The
+indexes it distills were implemented in `lib/shred/src/window.rs` (`ShredWindow`);
+fork choice and rooting — listed below as "a later milestone" — have since landed
+(always-on, `lib/shred/src/fork_choice.rs`). Pseudo-code is illustrative, distilled
+from Agave 4.x (`agave/ledger/src/blockstore.rs`, `blockstore_meta.rs`,
+`core/src/replay_stage.rs`). File:line citations are to the local agave checkout.
 
 **Related:** `docs/design/landing-store.md` (§8 index model, §19 Agave comparison). `docs/reference/turbine-repair.md` (shred/FEC/replay concepts).
 
@@ -227,7 +232,7 @@ ShredCode / ErasureMeta     -> only FEC recovery feeds (A)/(B); not the entry re
 Index (per-slot bitvecs)    -> insert/repair accelerator; consumed+completed cover replay
 MerkleRootMeta              -> duplicate detection input, not the read
 DuplicateSlots / DeadSlots  -> gate readiness (is_dead/is_duplicate flags), not the read
-Orphans / Root / BankHash   -> fork choice + rooting (a later milestone)
+Orphans / Root / BankHash   -> fork choice + rooting (has since landed)
 TransactionStatus / AddressSignatures / Rewards / Blocktime / PerfSamples / BlockHeight
                             -> RPC + history; never replay
 ```

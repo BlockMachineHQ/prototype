@@ -4,6 +4,12 @@
 
 **Scope:** mainnet steady-state. Numbers are order-of-magnitude. Cites are against the agave tree at `/Users/aniket/Projects/Solana/agave` (release-tracking branch); file:line will drift across releases but the structural costs are stable.
 
+> **Stale bm-specific framing (preserved):** this note predates the consolidation
+> into a single `bm` binary — the `bm-desh` / `bm-snap` / "future bm-replay" names
+> no longer exist, and the shipped replayer is a **full linear replayer** over an
+> `OverlayStore`/rocksdb base, not the watched-tx-filtered "Mode B" model in §12–13.
+> The agave-side RAM analysis (the substance of this doc) is unaffected.
+
 ## TL;DR
 
 | Configuration | RAM | Why |

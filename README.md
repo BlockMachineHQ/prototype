@@ -10,8 +10,12 @@ computing a per-slot bank hash that is cross-checked, for free, against the bank
 hashes carried in replayed vote transactions.
 
 It is **not a validator**: no voting, no turbine retransmit, no shred blockstore,
-no snapshot production, no fork choice. It assumes the rooted chain reported by
-completed shreds and replays it.
+no snapshot production. It **is** a confirmed-commitment linear replayer:
+vote-driven, confirmation-gated **fork choice** (a slot-keyed
+`HeaviestSubtreeForkChoice` minus Tower) commits only the cluster-confirmed
+canonical chain, skipping dead/abandoned branches and cluster-skipped slots by
+construction. Shreds arrive over turbine (gossip-advertised TVU) or, optionally,
+a **Jito ShredStream** loopback (`--ingress jito`).
 
 ## Status
 
@@ -21,6 +25,10 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
 - **Fidelity**: every oracle-reconciled slot matches the cluster bank hash —
   `bm_bankhash_mismatched_total = 0` across all runs. A reconciled mismatch is
   fatal (the feed halts like agave's `freeze_and_verify_bank_hash`).
+- **Fork choice**: vote-driven, confirmation-gated selection commits only the
+  cluster-confirmed canonical child of the frontier (agave's 52%
+  `DUPLICATE_THRESHOLD`), so dead/abandoned branches and cluster-skipped slots are
+  never replayed.
 - **Replay throughput**: steady **~2.1–2.3 slots/s** (≈ the cluster's production
   rate) via a dependency-level parallel scheduler — up from ~1.0 slots/s with the
   prior serial grouping.
@@ -59,6 +67,12 @@ env RUST_LOG=info,solana_metrics=warn,solana_gossip::cluster_info=warn \
   GOSSIP_HOST=<public_ip>:8001 cargo run -p bm --release
 ```
 
+**Ingress.** By default `bm` ingests turbine shreds on gossip-advertised TVU
+sockets. Alternatively, `--ingress jito --jito-bind 127.0.0.1:8001` consumes a
+**Jito ShredStream** loopback (a `jito-shredstream-proxy` forwarding mainnet
+shreds to that port); gossip stays up for repair peers + `shred_version`. See the
+**Jito ShredStream ingress** section of [`CLAUDE.md`](CLAUDE.md).
+
 ## Observability
 
 `bm` serves a Prometheus pull endpoint at `--metrics-bind` (env `BM_METRICS_BIND`,
@@ -73,6 +87,7 @@ stay 0), `bm_repair_*` effectiveness, and the per-stage replay profile. See the
 ```
 bin/bm/             single substrate binary (straight-line phases, thread-based)
 bin/shred-probe/    snapshot-free TVU shred-reception diagnostic
+bin/fork-probe/     snapshot-free, replay-free fork-choice diagnostic
 bin/store-lt-check/ offline store/manifest cross-check diagnostic
 lib/gossip/         ClusterInfo + GossipService wrapper
 lib/snapshot/       discover / fetch / unpack a snapshot into the store
@@ -90,7 +105,7 @@ phases.
 
 - [`CLAUDE.md`](CLAUDE.md) — architecture, module map, runtime phases, replay
   fidelity, and the non-negotiable fidelity discipline.
-- `docs/architecture/` — how `bm` is built today (`store.md`, `replay-index.md`).
+- `docs/architecture/` — how `bm` is built today (`replay-index.md`).
 - `docs/design/` — design proposals + reasoning, including
   [`multicore-replay.md`](docs/design/multicore-replay.md),
   [`resumable-replay-checkpoint.md`](docs/design/resumable-replay-checkpoint.md),

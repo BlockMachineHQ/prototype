@@ -1,11 +1,13 @@
 # Plan: parallel bootstrap — spool turbine during snapshot download for fast catch-up
 
 **Branch:** `spike-shred-recv`
-**Status:** PROPOSED (not yet built). The load-bearing assumptions are already
-**proven** by `bin/shred-probe` (run 2026-06-19); this plan integrates that proven
-path into `bm`'s bootstrap and settles the one remaining open piece (repair as
-gap-fill — probe H5 was inconclusive). **Related:** `docs/design/reception-probe.md`,
-`docs/reference/turbine-repair.md`.
+**Status:** PARTIALLY LANDED — preserved as history. Turbine spool-during-download
+and repair gap-fill shipped; the catch-up work (`docs/design/catchup-throughput.md`)
+later raised replay to a steady ~2.1–2.3 slots/s, superseding the "never converges"
+baseline below. A **Jito ShredStream** loopback (`--ingress jito`) is now an
+ingress alternative to turbine spooling, and vote-driven fork choice has since
+landed (the "bm has no vote-weighted fork choice" note in §9 is stale).
+**Related:** `docs/design/reception-probe.md`, `docs/reference/turbine-repair.md`.
 
 ---
 
@@ -194,11 +196,14 @@ When the store is ready at `S`:
 
 ## 9. Fork-detection note
 
-Modest, secondary. bm has no vote-weighted fork choice — it assumes the rooted
-chain reported by completed shreds. Early reception lets us observe the
+> **Stale (when written, bm had no fork choice).** Vote-driven, vote-weighted
+> fork choice has since landed (always-on); bm now commits only the confirmed
+> canonical child of the frontier. The note below predates that.
+
+Modest, secondary. Early reception lets us observe the
 **parent linkage** (`SlotMeta.parent_slot`, `window.rs`) sooner, so the canonical
-chain to replay is known a bit earlier, but this is not true fork choice. Don't
-over-invest; treat it as a free side effect, not a feature.
+chain to replay is known a bit earlier. Don't over-invest; treat it as a free
+side effect, not a feature.
 
 ## 10. Synergy with the bit-identical retrofit
 

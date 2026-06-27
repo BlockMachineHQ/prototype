@@ -1,9 +1,10 @@
 # Vote-driven fork choice
 
-Status: **implemented** (branch `fork-choice-confirmed-replay`, off
-`vote-driven-fork-choice`). The original design + research below is preserved;
-the "Implementation as landed" section at the end records what was actually built
-and where it deviated from this plan.
+Status: **implemented and merged to `wip`** — now the always-on default
+(landed on `fork-choice-confirmed-replay`, off `vote-driven-fork-choice`; later
+consolidated into `lib/shred/src/fork_choice.rs`). The original design + research
+below is preserved; the "Implementation as landed" section at the end records
+what was actually built and where it deviated from this plan.
 
 Branch history: `vote-driven-fork-choice` carried only the wedge-detection
 backstop (commit `f70b218`); the fork-choice work landed on

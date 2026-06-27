@@ -2,7 +2,10 @@
 
 **Subject:** open design discussion for capturing TVU shreds during snapshot bootstrap, storing them in-process, and feeding future replay without depending on an external time-series database or Agave Blockstore.
 
-**Status:** design discussion, no code yet. This is intentionally not a closed spec. It records the current direction, contradictions in that direction, and what is likely to hurt later.
+**Status:** SUPERSEDED design discussion — preserved as history. The landing
+store was implemented as `lib/shred/src/window.rs` (`ShredWindow`, slot-indexed
+disk segments), and vote-driven fork choice has since landed (always-on). Claims
+below that fork choice is "deferred" are stale.
 
 **Related:** `docs/design/shred-spool.md` describes a simpler FIFO spool. `docs/design/shred-storage.md` argues that replay needs a slot-indexed landing store rather than FIFO segment handoff. `docs/reference/turbine-repair.md` explains the Turbine, shred, FEC, repair, and replay concepts behind these decisions.
 
@@ -660,7 +663,7 @@ Comparison:
 | Read model | Ready ranges plus store reads | Slot entries, slot meta, subscriptions |
 | FEC recovery | Should happen in store | Happens during blockstore insertion |
 | Repair | Planned as gap filler | Integrated repair services |
-| Forks | Parent metadata planned, fork choice deferred | Full replay/fork machinery |
+| Forks | Parent metadata + vote-driven fork choice (landed) | Full replay/fork machinery |
 | Duplicates | Detect conflicts, with full policy deferred | Duplicate/dead-slot handling and proofs |
 | Restart | Rebuild in-memory index from segments or checkpoints | Durable blockstore metadata |
 | Pruning | Root-based logical prune plus later compaction | Rooted cleanup over ledger database |

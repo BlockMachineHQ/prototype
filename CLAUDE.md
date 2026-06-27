@@ -29,7 +29,7 @@ cluster with zero bank-hash mismatches — see "Replay fidelity" below. A snapsh
 **manifest is mandatory** (frozen epoch stakes + bank-hash seed) — there is no
 no-manifest fallback mode.
 
-Three further capabilities have since landed on `investigate-replay-catchup`
+Three further capabilities have since landed
 (see `docs/design/catchup-throughput.md`): **resumable replay** (a restart
 resumes from a persisted lattice checkpoint in ~9 s vs a ~17 min re-extract);
 **dependency-level parallel replay** (a per-slot account-conflict schedule lifts
@@ -411,9 +411,9 @@ lib/
    the store (gossip + download + unpack skipped). Else if `find_archive` returns
    a local `snapshot-*.tar.zst`, unpack it. Else: `GossipTable::connect`,
    `wait_for_peers`, `discover` (parallel RPC probes for the consensus
-   `(slot, hash)`), `shutdown()` gossip **before** the long download (the gossip
-   subsystem leaks ~140 MB/min of RSS on mainnet), then `fetch` + `unpack`. End
-   state: `Arc<AccountsStore>`.
+   `(slot, hash)`), `shutdown()` gossip **before** the long download (to bound the
+   gossip subsystem's RSS growth over the multi-minute download), then `fetch` +
+   `unpack`. End state: `Arc<AccountsStore>`.
 2. **Leader schedule.** Deserialize Clock + EpochSchedule from the store;
    `build_leader_schedule` parses the incremental archive's manifest for the
    frozen epoch stakes → `build_from_epoch_stakes` → a `SlotPubkeys` map that
@@ -436,8 +436,8 @@ SlotHashes / recent_blockhashes) + the real frozen `epoch_total_stake` + the rea
 active `FeatureSet` reconstructed from the store's feature-gate accounts (not
 `SVMFeatureSet::all_enabled`). `Clock.unix_timestamp` is the stake-weighted vote
 estimate (ported in `timestamp.rs`), and the processor's internal effective-slot
-advances per-slot via `new_from`. An **incremental lattice bank-hash has landed**
-on `wip`: each slot mixes its modified accounts plus fee distribution + the
+advances per-slot via `new_from`. An **incremental lattice bank-hash has landed**:
+each slot mixes its modified accounts plus fee distribution + the
 incinerator burn into a 2 KiB accounts-lattice accumulator seeded from the
 manifest's frozen `accounts_lt_hash`, and assembles a per-slot bank hash intended
 to be byte-identical to agave 4.0.0-beta.7. The `oracle` cross-checks those
@@ -446,10 +446,12 @@ transactions — no external RPC — and **halts replay on the first mismatch**,
 mirroring agave's refusal to proceed past a frozen bank that fails hash
 verification (see Fidelity discipline).
 
-**Status: validated against a mainnet host run.** From snapshot slot
-`427640926`, replay reconciled 549+ consecutive post-snapshot slots against the
-vote oracle with **zero mismatches** (`bankhash_matched` climbing,
-`bankhash_mismatched=0`, `cluster_only=0`). Getting the first slots bit-identical
+**Status: validated against mainnet host runs.** From mainnet snapshot slots
+(e.g. `427640926` / `428093711`), replay has reconciled thousands of consecutive
+post-snapshot slots against the vote oracle with **zero mismatches**
+(`bankhash_matched` climbing, `bankhash_mismatched=0`, `cluster_only=0`) — 8398
+consecutive slots in the 2026-06-20 soak (see
+`docs/reports/2026-06-20-parallel-spool-soak.md`). Getting the first slots bit-identical
 required four agave-parity fixes that are easy to get subtly wrong (each was a
 real divergence the oracle caught):
 
@@ -520,10 +522,9 @@ bar is *exact reproduction* — never "close enough":
 Prose docs live under `docs/`:
 
 - **`docs/architecture/`** — how `bm` is built today.
-  - `store.md` — columnar rocksdb `AccountsStore` (`lib/snapshot` + `lib/store`).
   - `replay-index.md` — index requirements that shaped the store/replay path.
 - **`docs/design/`** — proposals + reasoning behind the architecture:
-  `incremental-snapshot.md`, `landing-store.md`, `shred-spool.md`,
+  `landing-store.md`, `shred-spool.md`,
   `shred-storage.md`, `reception-probe.md`, `egress-shaping.md`,
   `fast-catchup-bootstrap.md`, `multicore-replay.md`,
   `resumable-replay-checkpoint.md`, `catchup-throughput.md` (the

@@ -2,7 +2,10 @@
 
 **Subject:** comparison of storage shapes for verified TVU shreds while BlockMachine moves from a smoke-test decoder toward a replay-capable substrate.
 
-**Status:** design note, no code yet. This document compares storage shapes and should be read before implementing `docs/design/shred-spool.md` as-is.
+**Status:** SUPERSEDED design note — preserved as history. Verified shreds land
+in `lib/shred/src/window.rs` (`ShredWindow`, slot-indexed disk segments), and
+vote-driven fork choice has since landed (the "Full fork-choice support: no"
+matrix row below is stale).
 
 **Scope:** future `lib/shred` storage stage, possible future `lib/ledger` or `bm_ledger`, and the `bin/bm` TVU/replay handoff.
 
