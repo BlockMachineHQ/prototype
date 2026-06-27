@@ -2493,6 +2493,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
+name = "fork-probe"
+version = "0.1.0"
+dependencies = [
+ "bm-gossip",
+ "bm-rpc",
+ "bm-shred",
+ "clap 4.6.1",
+ "crossbeam-channel",
+ "ctrlc",
+ "dotenvy",
+ "solana-clock",
+ "solana-entry",
+ "solana-hash 4.2.0",
+ "solana-keypair",
+ "solana-message",
+ "solana-net-utils",
+ "solana-pubkey 4.1.0",
+ "solana-sdk-ids",
+ "solana-transaction",
+ "solana-vote",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "form_urlencoded"
 version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
