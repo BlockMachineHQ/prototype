@@ -29,21 +29,22 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
   cluster-confirmed canonical child of the frontier (agave's 52%
   `DUPLICATE_THRESHOLD`), so dead/abandoned branches and cluster-skipped slots are
   never replayed.
-- **Replay throughput**: steady **~2.1–2.3 slots/s** at small lag (≈ the cluster's
-  production rate) via a dependency-level parallel scheduler — up from ~1.0 slots/s
-  with the prior serial grouping. This is *steady-state tracking*, where the live
-  stream feeds the replay frontier; bootstrap-closing a large cold-start gap (a slow
-  download+unpack leaving the snapshot thousands of slots behind the tip) is a
-  separate, harder regime bounded by old-slot repair throughput and may not converge.
+- **Replay throughput**: **~3.45 slots/s** (host-measured, 12 cores), *above* the
+  cluster's ~2.5/s production rate — so a large cold-start gap now **closes**. The
+  decisive win was W2, a base read cache (agave's `ReadOnlyAccountsCache`): account
+  loads were 87% of SVM execute time, and an 88%-hit cache cut that to ~22%, lifting
+  replay from ~0.8 → ~3.45 slots/s (atop the dependency-level parallel scheduler),
+  all with `mismatched=0`.
 - **Repair**: decoupled and pool-scaled (per-tick budget grows with the verified-peer
   pool); a deep-frontier bootstrap config backfills `[snapshot, tip]` during the
   download, a shallow steady-state config coexists with replay.
 - **Resumable**: a restart resumes from a persisted lattice checkpoint in **~9 s**
   (vs a ~17 min re-extract or full re-replay).
 
-The remaining ceiling and the agave-faithful path past it (lattice-once-at-freeze,
-a base read cache, overlapped verification, agave's unified scheduler, and a
-cross-slot pipeline) are analysed in
+W1 (lattice-once-at-freeze) + W2 (base read cache) have landed and are
+host-validated; the remaining ceiling and the agave-faithful path to 5 slots/s
+(overlapped verification, agave's unified scheduler, and a cross-slot pipeline)
+are analysed in
 [`docs/design/agave-parity-throughput.md`](docs/design/agave-parity-throughput.md).
 
 ## Build & run

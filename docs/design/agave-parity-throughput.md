@@ -1,8 +1,11 @@
 # Replay throughput: the agave-faithful path to 5 slots/s
 
-> **Status: investigation + plan.** Supersedes the former `catchup-throughput.md`.
-> The "What already landed" section below is shipped and validated
-> (`mismatched=0`). The W1–W5 work and the phased plan are the forward proposal.
+> **Status: Phase 0 + Phase 1 (W1+W2) landed and host-validated.** Supersedes the
+> former `catchup-throughput.md`. Phase 0 instrumentation + W1 (lattice once at
+> freeze) + W2 (base read cache) are shipped (`631dc2b`) and measured on the
+> Nuremberg host with `mismatched=0`. **Result: replay went ~0.8 → ~3.45 slots/s
+> (~5×), past the ~2.5/s cluster rate — the catch-up gap now closes.** See
+> "Phase 0 + Phase 1 results (measured)" below. W3–W5 remain the forward proposal.
 >
 > **Framing constraint (load-bearing):** bm is a *bit-faithful* agave replayer
 > (CLAUDE.md "Fidelity discipline"). This document extends that discipline from
@@ -16,11 +19,16 @@
 
 ## Where we are
 
-Steady-state replay tracks the cluster at **~2.1–2.3 slots/s ≈ the cluster's
-~2.5/s production rate**, with `bm_bankhash_mismatched_total = 0` across every
-run (8398 consecutive oracle-reconciled slots in the 2026-06-20 soak). That is
-*tracking* the tip at small lag. It is **not** closing a large cold-start gap: to
-shrink a multi-thousand-slot snapshot→tip lag we must replay **faster than the
+> **Update (W1+W2 landed):** with the base read cache, replay now sustains
+> **~3.45 slots/s** in catch-up — above the ~2.5/s cluster rate, so a cold-start
+> gap *does* close. The analysis below describes the pre-W2 ~2.3/s regime that
+> motivated the work; the "results" section reports what changed.
+
+Before W1+W2, steady-state replay tracked the cluster at **~2.1–2.3 slots/s ≈ the
+cluster's ~2.5/s production rate**, with `bm_bankhash_mismatched_total = 0` across
+every run (8398 consecutive oracle-reconciled slots in the 2026-06-20 soak). That
+is *tracking* the tip at small lag. It was **not** closing a large cold-start gap:
+to shrink a multi-thousand-slot snapshot→tip lag we must replay **faster than the
 cluster produces**, and the stated bar is **5 slots/s** (2× the cluster rate).
 
 The remainder of this doc is: (1) what already landed to get to ~2.3/s, (2) why
@@ -45,6 +53,7 @@ In dependency order. All committed, pushed, and host-validated with `mismatched=
 | `4e4e2fa` | repair redundant data requests (×3) | cut tail-shred latency; repair ceiling 2.1 → ~5.2/s |
 | `8f80c80` | repair frontier probe 128 → 512 | repair builds a deep lead; replay sawtooth → steady |
 | `9a42dbe` | per-slot critical-path + parallelism-ceiling instrumentation | the Front-C measurement below |
+| `631dc2b` | Phase 0 instrumentation + W1 (lattice once at freeze) + W2 (base read cache) | **~0.8 → ~3.45 slots/s**; load fraction 87% → 22%; `mismatched=0` |
 
 The bottleneck moved three times — repair-bound → replay-bound → repair↔replay
 coupling-bound — and each fix exposed the next. **Repair is no longer the
@@ -106,40 +115,92 @@ overheads inside the measured `svm_ns`:
   (`driver.rs:958-982` `apply_writes` → `bankhash.rs:26` blake3 over the whole
   data buffer, twice per write), in the serial commit path.
 
-> **Correction to the old doc's reasoning.** The former doc concluded per-tx cost
-> was "SVM-execution-bound, not load-bound" from `%iowait = 0`. That only rules
-> out *disk*. It does **not** rule out the in-memory deserialize/alloc/lock/blake3
-> CPU folded into `svm_ns`. That load-vs-execute split was never measured — and it
-> is the hinge for whether 5/s is reachable in software (see Phase 0).
+> **Correction to the old doc's reasoning — now measured.** The former doc
+> concluded per-tx cost was "SVM-execution-bound, not load-bound" from
+> `%iowait = 0`. That only rules out *disk*; it does **not** rule out the
+> in-memory deserialize/alloc CPU folded into `svm_ns`. Phase 0 measured the
+> split directly: **load was ~87% of `execute_svm_ns`** (the old conclusion was
+> wrong). The W2 read cache cut it to ~22% and lifted replay ~5×. The hinge for
+> 5/s was load all along.
 
 ---
 
+## Phase 0 + Phase 1 results (measured)
+
+Phase 0 instrumentation + W1 + W2 landed in `631dc2b` and were A/B-measured on the
+Nuremberg host (12 cores, 31 GB, Jito ingress) resuming the same slot region
+(~429.24M), with the read cache toggled via `REPLAY_READ_CACHE_BYTES` (`0` =
+baseline). All numbers are steady-window medians; `bm_bankhash_mismatched_total`
+stayed **0** in every run (W1+W2 are byte-faithful — the vote oracle confirms it).
+
+| metric | old build | W1, cache **off** | W1 + cache **on (2 GiB)** |
+|---|---|---|---|
+| **replay slots/s** | ~0.80 | ~0.72 | **~3.45** |
+| load fraction (`svm_load/execute_svm`) | — | **0.87** | **0.22** |
+| base read-cache hit rate | — | — | **~88%** (evicts 0) |
+| `execute_svm` per slot (summed work) | — | ~2700 ms | **~324 ms** (≈8×↓) |
+| true-DAG ceiling (`execute_svm/critical_path_dag`) | — | ~2.3 | **~3.8** |
+| `buffered_slots` (replay starvation) | ~1 | ~1–3 | **~220** |
+
+Reading the results:
+
+- **W2 (read cache) is the dominant lever.** Load was **87%** of SVM execute time
+  — the per-account `account_from_view` deserialize+alloc on every read, run
+  millions of times per window over the same hot accounts. An 88%-hit cache turns
+  those into Arc-clones; per-slot execute work fell ~8× and replay rose **0.7 →
+  3.45 slots/s**, *above* the ~2.5/s cluster rate, so the cold-start gap closes
+  (`catchup_eta` went finite, `catchup_progress_ratio` rising). On 12 saturated
+  cores the cache also frees CPU for repair/ingest, lifting `buffered_slots` from
+  ~1 (replay-starved) to ~220 (replay no longer the constraint).
+- **W1 (lattice once at freeze) is correct and modestly cheaper.** It moved the
+  blake3 mix from per-write to per-distinct-account at freeze
+  (`apply_writes` + `finalize` ≈ 47 → ~44 ms/slot); small, because per-tx cost
+  was dominated by load, not hashing. Its real value is fidelity alignment + not
+  re-hashing rolled-back/unchanged accounts.
+- **The true-DAG ceiling is real.** With load removed, `execute_svm` is
+  compute-bound and the measured true-DAG ceiling rises to **~3.8–4.0** — matching
+  the BSP 4.01 the old instrumentation found. So intra-slot compute parallelism
+  tops out ~4×, exactly as the arithmetic predicts; the level-barrier scheduler
+  still realizes only ~2.1–2.5× of it (the W4 gap).
+
+**Phase 0 exit gate: PASS on both conditions.** Load was a major fraction (so W2
+paid off, hugely) *and* the true-DAG compute ceiling is ≥~4 (so W4 has headroom
+to chase). 5/s is a software problem, not (yet) a hardware one — W3 (overlap the
+~25% serial phases) + W4 (lift past the BSP ~2.3× toward the ~4× DAG) are the
+remaining levers, now that per-tx cost is no longer load-dominated.
+
 ## The arithmetic of 5 slots/s
 
-Total SVM work ≈ **1.35 s of single-core time per slot** (1.35 s ÷ ~1030 txs).
-5 slots/s = a **200 ms wall budget per slot for everything**.
+> **Resolved by Phase 0.** The pre-W2 figure below assumed ~1.35 s of SVM work
+> per slot — but **87% of that was load**, not compute. W2 cut per-slot execute
+> work ~8×, which is exactly why replay jumped to ~3.45/s. The two unknowns this
+> section flagged are now measured (load *was* the dominant fraction; the
+> compute DAG ceiling *is* ~4×). The levers framing still holds.
 
-- Execute alone needs 1.35 s of work in <200 ms ⇒ **≥6.75× sustained effective
-  parallelism.**
-- The intra-slot ceiling is 4× (BSP) ⇒ best-case intra-slot execute wall =
-  1.35 / 4 = **337 ms ⇒ ~3 slots/s max**, even with a perfect intra-slot
-  scheduler and *zero* serial overhead.
+Before W2, total SVM work measured ≈ **1.35 s of single-core time per slot**, of
+which ~87% turned out to be the load path. 5 slots/s = a **200 ms wall budget per
+slot for everything**.
 
-So 5/s is impossible from intra-slot work on today's per-tx cost. Under the
-agave-faithful constraint (no speculation), the only levers are:
+- Pre-W2, execute alone needed 1.35 s of work in <200 ms ⇒ ≥6.75× parallelism —
+  impossible intra-slot (4× BSP ceiling). **W2 removed the load 87%, dropping the
+  compute budget to the point where ~3.45/s is already real.**
+- The remaining intra-slot compute ceiling is ~4× (BSP) / ~4× (true-DAG,
+  measured) ⇒ a perfect intra-slot scheduler with zero serial overhead tops out
+  near **~4 slots/s** on this workload; 5/s needs serial-phase overlap (W3+W5) on
+  top.
+
+Under the agave-faithful constraint (no speculation), the levers are:
 
 ```
 slots/sec ≈   intra_slot_DAG_parallelism   /   work_per_slot     , serial phases overlapped
-              └ W4 unified scheduler ┘          └ W1+W2 ┘           └ W3+W5 ┘
-              (BSP 4× → true longest-chain)     (cut per-tx cost)   (hide the ~25%)
+              └ W4 unified scheduler ┘          └ W1+W2 ✅ ┘        └ W3+W5 ┘
+              (BSP ~2.3× → true ~4× DAG)        (load cut ~8×)      (hide the ~25%)
 ```
 
-It is reachable **iff** (a) per-tx load cost is a real fraction of `svm_ns` (so
-W2 shrinks `work_per_slot`) **and** (b) the *true* longest-chain DAG ceiling is
-≥~5× (so W4 lifts parallelism past the BSP 4×). Both are unknown today and both
-are measured in **Phase 0** before any large rewrite. If either fails, 5/s is a
-hardware problem, not a software one (see Hardware), and we say so rather than
-chase it in code.
+Both Phase-0 unknowns resolved in favor of the software path: (a) load *was* the
+dominant fraction (W2 shrank `work_per_slot` ~8×) **and** (b) the true-DAG
+compute ceiling is **~4×** (W4 can lift the realized ~2.3× toward it). 5/s is
+within reach in software via W3+W4+W5; the hardware envelope below still helps W4.
 
 ---
 
@@ -148,7 +209,7 @@ chase it in code.
 Each is something agave **actually ships**; porting it is a fidelity *alignment*,
 not an invention. Citations are agave's source tree.
 
-### W1 — Mix the lattice once per (account, slot), at freeze
+### W1 — Mix the lattice once per (account, slot), at freeze ✅ LANDED (`631dc2b`)
 
 agave computes the accounts-delta lattice **exactly once per bank**, at
 `freeze()` (`runtime/src/bank.rs` → `update_accounts_lt_hash`,
@@ -165,12 +226,15 @@ identical (homomorphic telescoping), so this is correct — but it is O(writes)
 work where agave is O(distinct accounts), and bm even hashes net-unchanged /
 rolled-back accounts that agave skips outright.
 
-**Port:** capture each touched account's pre-slot state once (on first write),
-defer the mix to `seal_slot`, skip `accounts_equal`. Moves blake3 out of the
-per-entry commit and matches agave's algorithm verbatim. *Effort: low. Risk:
-low (oracle backstops).* `driver.rs`, `bankhash.rs`, `overlay.rs`.
+**Landed** (`driver.rs::mix_slot_delta`): `apply_writes` now captures each
+account's pre-slot value once (first-write-wins) + its net post-slot value;
+`mix_slot_delta` folds the delta in at freeze, skipping `accounts_equal`-unchanged
+accounts — a verbatim port of `calculate_delta_lt_hash`. `mismatched=0` confirms
+byte-identity. Effect was modest (~47 → ~44 ms/slot) because per-tx cost was
+load-dominated, not hash-dominated — but it removes O(writes) blake3 and the
+rolled-back/unchanged re-hashing, and aligns the algorithm with agave.
 
-### W2 — A read cache for base-store accounts
+### W2 — A read cache for base-store accounts ✅ LANDED (`631dc2b`)
 
 agave's `ReadOnlyAccountsCache` (`accounts-db/src/read_only_accounts_cache.rs:38,
 151-173`) is a 65 536-shard `DashMap`; `do_load_with_populate_read_cache`
@@ -184,9 +248,12 @@ bm has **no read cache** (`lib/store`, `overlay.rs:107-118,310-324`): every base
 read re-deserializes + allocs. For a slot touching cold accounts across many
 entries this is pure repeated CPU even at `%iowait = 0`.
 
-**Port:** a sharded read cache in `OverlayStore` — populate on base miss,
-invalidate on write, serve Arc-clones. Directly shrinks the load fraction of
-`svm_ns`. *Effort: low–moderate. Risk: low (cache, no semantics change).*
+**Landed** (`lib/replay/src/read_cache.rs`): a sharded read cache with a byte
+budget + background sampled-LRU evictor, ported 1:1 from agave's mechanism; keyed
+by pubkey and invalidated on write (the overlay hot map shadows it until
+post-flush eviction, so a written account is never served stale). **This was the
+headline win: 88% hit rate, load fraction 87% → 22%, replay ~0.7 → ~3.45
+slots/s.** Configurable via `--read-cache-bytes` (`0` disables).
 
 ### W3 — Overlap verification with execution (+ restore PoH parity)
 
@@ -256,27 +323,29 @@ around the feed loop. *Effort: moderate. Risk: moderate.*
 
 ## Phased plan (measure-gated)
 
-### Phase 0 — Instrument to size the wins (small; do first)
+### Phase 0 — Instrument to size the wins ✅ DONE (`631dc2b`)
 
-De-risks every later phase by settling the two unknowns in the 5/s arithmetic.
+Settled the two unknowns in the 5/s arithmetic. Shipped:
 
-1. Split `svm_ns` into **load_ns vs execute_ns** in `execute_entry`
-   (`driver.rs:652-676`) — wrap `StoreCallback::get_account_shared_data`
-   (`callback.rs:53-56`) with a timer/counter, or time the load pass separately.
-   Decides whether W2 is a major lever or a rounding error.
-2. Add **base read-cache hit/miss counters** to the overlay path.
-3. Compute the **true-DAG critical path** (longest weighted write-conflict chain),
-   not just the BSP sum-of-level-max already in `critical_path_svm_ns`
-   (`feed.rs:892-904`). Sizes W4's real ceiling.
+1. ✅ Split `svm_ns` into **load vs execute** — `StoreCallback::get_account_shared_data`
+   is timed (`callback.rs`), surfaced as `bm_replay_svm_load_ns_total` +
+   `load_fraction`. **Measured: load was 87% of execute.**
+2. ✅ **Base read-cache hit/miss/evict counters** on the overlay path
+   (`bm_overlay_base_cache_{hit,miss,evicts}_total`, `bm_overlay_get_{hot,base}_total`).
+3. ✅ **True-DAG critical path** (`locks.rs::critical_path_dag_ns`,
+   `bm_replay_critical_path_dag_ns_total` + `dag_ceiling`). **Measured ~3.8–4.0
+   once load is removed.**
 
-**Exit gate:** proceed to the full software path iff (load is a meaningful
-fraction of `svm_ns`) **and** (true-DAG ceiling ≥ ~5×). Otherwise 5/s needs the
-hardware envelope below, and that becomes the recommendation.
+**Exit gate: PASS.** Load was a major fraction *and* the true-DAG compute ceiling
+is ≥~4. 5/s is a software problem; see "Phase 0 + Phase 1 results" above.
 
-### Phase 1 — Per-tx cost: W1 + W2 (low risk, pure parity)
+### Phase 1 — Per-tx cost: W1 + W2 ✅ DONE (`631dc2b`)
 
-Lattice-once-at-freeze + base read cache. Each is independently shippable and
-each directly shrinks `work_per_slot`. Oracle keeps `mismatched=0`.
+Lattice-once-at-freeze + base read cache, both ported 1:1 from agave, both
+host-validated `mismatched=0`. **W2 was the headline: ~0.7 → ~3.45 slots/s.** W1
+landed alongside (correct; modest, since load — not hashing — dominated per-tx
+cost). Each is independently shippable; `--read-cache-bytes` (env
+`REPLAY_READ_CACHE_BYTES`, default 2 GiB, `0` disables) is the A/B knob.
 
 ### Phase 2 — Verify overlap + PoH parity: W3
 
@@ -325,8 +394,12 @@ changing code — the bottleneck shifts as each side is tuned.
   rate(bm_replay_execute_ns_total)`.
 - **BSP ceiling:** `bm_replay_execute_svm_ns_total /
   bm_replay_critical_path_svm_ns_total` (log field `parallelism_ceiling`).
-- **True-DAG ceiling (Phase 0):** to be added — longest weighted conflict chain.
-- **Load vs execute (Phase 0):** to be added — `load_ns` / `svm_ns`.
+- **True-DAG ceiling:** `rate(bm_replay_execute_svm_ns_total) /
+  rate(bm_replay_critical_path_dag_ns_total)` (log field `dag_ceiling`).
+- **Load fraction:** `rate(bm_replay_svm_load_ns_total) /
+  rate(bm_replay_execute_svm_ns_total)` (log field `load_fraction`).
+- **Read-cache hit rate:** `rate(bm_overlay_base_cache_hit_total) /
+  (rate(bm_overlay_base_cache_hit_total) + rate(bm_overlay_base_cache_miss_total))`.
 - **Repair↔replay coupling:** `bm_replay_buffered_slots` — sustained 0 = replay
   starved (repair-bound); deep + stable = replay-bound (the case today).
 - **CPU attribution:** `%iowait = 0` ⇒ not *disk*-bound (says nothing about

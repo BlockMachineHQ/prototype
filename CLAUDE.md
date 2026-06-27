@@ -24,17 +24,21 @@ mode.
 Also landed (see `docs/design/agave-parity-throughput.md`): **resumable replay**
 (~9 s restart from a lattice checkpoint vs ~17 min re-extract), **dependency-level
 parallel replay** (execute parallelism ~2× → ~3.5×, near the ~4× hot-account-chain
-ceiling), and **repair decoupling** (pool-scaled budget + probe-first discovery +
-request redundancy + deep frontier). Replay is a steady **~2.1–2.3 slots/s ≈ the
-cluster's production rate** at small lag, all with `mismatched=0`.
+ceiling), **repair decoupling** (pool-scaled budget + probe-first discovery +
+request redundancy + deep frontier), and **W1+W2 of the agave-parity throughput
+plan** — lattice-once-at-freeze (`calculate_delta_lt_hash` port) + a base read
+cache (`ReadOnlyAccountsCache` port, `lib/replay/src/read_cache.rs`). The read
+cache was decisive: account loads were **87% of SVM execute time**, and an 88%-hit
+cache cut that to ~22% and lifted replay **~0.8 → ~3.45 slots/s** (host-measured,
+12 cores), all with `mismatched=0`.
 
-That rate is **steady-state tracking** (the live shred stream feeds the replay
-frontier). Bootstrap-closing a *large* cold-start gap is a distinct, harder regime
-bounded by old-slot repair throughput (≈1–1.6 slots/s) and may not converge — bm
-tracks the tip at small lag; it does not bootstrap-close an arbitrary gap. The
-parallel-bootstrap spool exists to keep the hand-off gap small. There is no gRPC
-server today; the Yellowstone proto types still compile via `lib/wire` for an
-eventual streaming binary, but nothing serves them.
+At ~3.45 slots/s replay now runs **above** the cluster's ~2.5/s production rate, so
+it **closes** a cold-start gap (not just tracks the tip). This was previously a
+harder regime bounded by old-slot repair throughput; freeing CPU from the load
+path also lets repair deliver faster. Remaining throughput levers (W3 overlap
+verify, W4 unified scheduler, W5 cross-slot pipeline) are in the design doc. There
+is no gRPC server today; the Yellowstone proto types still compile via `lib/wire`
+for an eventual streaming binary, but nothing serves them.
 
 ## Build & run
 
