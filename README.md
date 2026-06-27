@@ -29,12 +29,17 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
   cluster-confirmed canonical child of the frontier (agave's 52%
   `DUPLICATE_THRESHOLD`), so dead/abandoned branches and cluster-skipped slots are
   never replayed.
-- **Replay throughput**: **~3.45 slots/s** (host-measured, 12 cores), *above* the
-  cluster's ~2.5/s production rate — so a large cold-start gap now **closes**. The
-  decisive win was W2, a base read cache (agave's `ReadOnlyAccountsCache`): account
-  loads were 87% of SVM execute time, and an 88%-hit cache cut that to ~22%, lifting
-  replay from ~0.8 → ~3.45 slots/s (atop the dependency-level parallel scheduler),
-  all with `mismatched=0`.
+- **Replay throughput**: **~3.45 slots/s** (host-measured, 12 cores, in a
+  lighter-traffic region) — *above* the cluster's ~2.5/s production rate, so a
+  cold-start gap closes there. It is **congestion-dependent**: a 2026-06-27
+  cold-start in a congested stretch (~1300–2600 tx/slot) held at ~2.25 slots/s ≈
+  **0.95×** cluster, so the gap held rather than closed
+  ([`docs/reports/2026-06-27-jito-ingress-catchup.md`](docs/reports/2026-06-27-jito-ingress-catchup.md)).
+  What *is* unconditional is the catch-up plumbing — repair takes over from the
+  spool seed cleanly, no hard stall. The decisive throughput win was W2, a base read
+  cache (agave's `ReadOnlyAccountsCache`): account loads were 87% of SVM execute
+  time, and an 88%-hit cache cut that to ~22%, lifting replay from ~0.8 → ~3.45
+  slots/s (atop the dependency-level parallel scheduler), all with `mismatched=0`.
 - **Repair**: decoupled and pool-scaled (per-tick budget grows with the verified-peer
   pool); a deep-frontier bootstrap config backfills `[snapshot, tip]` during the
   download, a shallow steady-state config coexists with replay.

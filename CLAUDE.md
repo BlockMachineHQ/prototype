@@ -32,13 +32,19 @@ cache was decisive: account loads were **87% of SVM execute time**, and an 88%-h
 cache cut that to ~22% and lifted replay **~0.8 → ~3.45 slots/s** (host-measured,
 12 cores), all with `mismatched=0`.
 
-At ~3.45 slots/s replay now runs **above** the cluster's ~2.5/s production rate, so
-it **closes** a cold-start gap (not just tracks the tip). This was previously a
-harder regime bounded by old-slot repair throughput; freeing CPU from the load
-path also lets repair deliver faster. Remaining throughput levers (W3 overlap
-verify, W4 unified scheduler, W5 cross-slot pipeline) are in the design doc. There
-is no gRPC server today; the Yellowstone proto types still compile via `lib/wire`
-for an eventual streaming binary, but nothing serves them.
+At ~3.45 slots/s (measured in a lighter-traffic region, ~half the tx/slot) replay
+runs **above** the cluster's ~2.5/s production rate and **closes** a cold-start gap.
+But throughput is **congestion-dependent**: a 2026-06-27 cold-start over Jito
+ingress (`docs/reports/2026-06-27-jito-ingress-catchup.md`) landed in a congested
+stretch (~1300–2600 tx/slot) and replay tracked at ~2.25 slots/s ≈ **0.95×** cluster
+— the gap held rather than closed. What *is* now unconditional is the catch-up
+**plumbing**: repair takes over from the spool seed cleanly and the frontier
+advances past it without the hard stall the 2026-06-20 soak hit. The residual bound
+is the dependency-level execute path on congested slots (~2.0× of a 2.5–4× DAG
+ceiling, ~6/12 cores busy), which the remaining throughput levers (W3 overlap
+verify, W4 unified scheduler, W5 cross-slot pipeline) target — see the design doc.
+There is no gRPC server today; the Yellowstone proto types still compile via
+`lib/wire` for an eventual streaming binary, but nothing serves them.
 
 ## Build & run
 

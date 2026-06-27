@@ -4,8 +4,12 @@
 > former `catchup-throughput.md`. Phase 0 instrumentation + W1 (lattice once at
 > freeze) + W2 (base read cache) are shipped (`631dc2b`) and measured on the
 > Nuremberg host with `mismatched=0`. **Result: replay went ~0.8 → ~3.45 slots/s
-> (~5×), past the ~2.5/s cluster rate — the catch-up gap now closes.** See
-> "Phase 0 + Phase 1 results (measured)" below. W3–W5 remain the forward proposal.
+> (~5×), past the ~2.5/s cluster rate — the catch-up gap closes in lighter-traffic
+> regions.** It is congestion-dependent: a 2026-06-27 congested cold-start
+> (~1300–2600 tx/slot, `docs/reports/2026-06-27-jito-ingress-catchup.md`) held at
+> ~2.25 slots/s ≈ 0.95× cluster, so the gap held rather than closed. See "Phase 0 +
+> Phase 1 results (measured)" and "Congestion dependence" below. W3–W5 remain the
+> forward proposal.
 >
 > **Framing constraint (load-bearing):** bm is a *bit-faithful* agave replayer
 > (CLAUDE.md "Fidelity discipline"). This document extends that discipline from
@@ -19,10 +23,12 @@
 
 ## Where we are
 
-> **Update (W1+W2 landed):** with the base read cache, replay now sustains
-> **~3.45 slots/s** in catch-up — above the ~2.5/s cluster rate, so a cold-start
-> gap *does* close. The analysis below describes the pre-W2 ~2.3/s regime that
-> motivated the work; the "results" section reports what changed.
+> **Update (W1+W2 landed):** with the base read cache, replay sustains
+> **~3.45 slots/s** in lighter-traffic catch-up — above the ~2.5/s cluster rate, so
+> a cold-start gap closes there. It is congestion-dependent (a 2026-06-27 congested
+> run held at ~2.25 slots/s ≈ 0.95× cluster — see "Congestion dependence" below).
+> The analysis below describes the pre-W2 ~2.3/s regime that motivated the work; the
+> "results" section reports what changed.
 
 Before W1+W2, steady-state replay tracked the cluster at **~2.1–2.3 slots/s ≈ the
 cluster's ~2.5/s production rate**, with `bm_bankhash_mismatched_total = 0` across
@@ -148,8 +154,10 @@ Reading the results:
   — the per-account `account_from_view` deserialize+alloc on every read, run
   millions of times per window over the same hot accounts. An 88%-hit cache turns
   those into Arc-clones; per-slot execute work fell ~8× and replay rose **0.7 →
-  3.45 slots/s**, *above* the ~2.5/s cluster rate, so the cold-start gap closes
-  (`catchup_eta` went finite, `catchup_progress_ratio` rising). On 12 saturated
+  3.45 slots/s** (lighter-traffic region), *above* the ~2.5/s cluster rate, so the
+  cold-start gap closes there (`catchup_eta` went finite, `catchup_progress_ratio`
+  rising; a congested region holds at ~0.95× — see "Congestion dependence"). On 12
+  saturated
   cores the cache also frees CPU for repair/ingest, lifting `buffered_slots` from
   ~1 (replay-starved) to ~220 (replay no longer the constraint).
 - **W1 (lattice once at freeze) is correct and modestly cheaper.** It moved the
@@ -168,6 +176,27 @@ paid off, hugely) *and* the true-DAG compute ceiling is ≥~4 (so W4 has headroo
 to chase). 5/s is a software problem, not (yet) a hardware one — W3 (overlap the
 ~25% serial phases) + W4 (lift past the BSP ~2.3× toward the ~4× DAG) are the
 remaining levers, now that per-tx cost is no longer load-dominated.
+
+## Congestion dependence (2026-06-27 host run)
+
+The ~3.45 slots/s headline was measured in a **lighter-traffic** region (~half the
+tx/slot). A 2026-06-27 cold-start over Jito ingress
+(`docs/reports/2026-06-27-jito-ingress-catchup.md`) landed in a **congested**
+stretch (~1300–2600 tx/slot) and replay held at **~2.25 slots/s ≈ 0.95× cluster**,
+so the lag held (~7600 slots) rather than closed — `catchup_eta = inf`. So "the
+cold-start gap closes" is true in lighter traffic and **false** in congested
+traffic, on this 12-core box. Two things that run *did* settle, unconditionally:
+
+- **The catch-up plumbing holds.** Repair took over from the spool seed cleanly and
+  the frontier advanced past it with `mismatched=0` (5469 slots) — the
+  repair-gap/peer-decay **hard stall** of 2026-06-20 did **not** recur.
+- **The bound is the dependency-level execute path, not disk or repair.** On a
+  congested 16-slot window: execute realized only **~2.0×** of a 2.5–4.0× DAG
+  ceiling, `base_cache_hit` 85.8%, `load_fraction` 0.18–0.29, and only **~6/12 cores
+  busy**. Serial `take_slot` (deshred ~131 ms/slot) + `sanitize_verify`
+  (~200 ms/slot combined) that does **not** overlap execute is the residual tax —
+  exactly what W3 (overlap the serial phases) + W4 (realize the DAG ceiling) + W5
+  (cross-slot pipeline) target. Congested-region convergence is the unmet bar.
 
 ## The arithmetic of 5 slots/s
 

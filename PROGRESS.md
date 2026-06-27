@@ -11,9 +11,12 @@ state** of the work, so a fresh session starts here. For *how it is built* read
 `bm` is a **confirmed-commitment linear replayer**: from a mainnet snapshot + a
 live shred stream (turbine or Jito ShredStream), it replays slots **bit-faithfully**
 to agave 4.0.0-beta.7 (`bm_bankhash_mismatched_total = 0`) under **vote-driven
-subtree-weight fork choice**. With the W2 base read cache it now replays at
-**~3.45–3.7 slots/s — above the ~2.5/s cluster rate — so it actively closes a
-cold-start gap**, not just tracks the tip.
+subtree-weight fork choice**. With the W2 base read cache it replays at
+**~3.45 slots/s in lighter-traffic regions** — above the ~2.5/s cluster rate, so a
+cold-start gap closes there. Throughput is **congestion-dependent**, though: a
+2026-06-27 congested cold-start (~1300–2600 tx/slot) tracked at **~2.25 slots/s ≈
+0.95× cluster**, the gap holding rather than closing. What *is* unconditional now is
+the catch-up plumbing — repair takes over from the spool seed cleanly, no hard stall.
 
 ## Landed (done + validated)
 
@@ -41,7 +44,8 @@ cold-start gap**, not just tracks the tip.
 - [x] **W2 — base read cache** (`lib/replay/src/read_cache.rs`) — agave
       `ReadOnlyAccountsCache` port (sharded, byte-budget, sampled-LRU evictor),
       invalidate-on-write. **88% hit; load fraction 87% → 22%; replay ~0.8 → ~3.45
-      slots/s, above the 2.5/s tip → catch-up gap closes.** `--read-cache-bytes`.
+      slots/s, above the 2.5/s tip in lighter traffic (congestion-dependent).**
+      `--read-cache-bytes`.
 - [x] **Phase 0 throughput instrumentation** — `load_fraction`, `dag_ceiling`
       (true-DAG critical path), overlay hot/base + cache hit/miss/evict counters.
 - [x] **Repair decoupling** — pool-scaled per-tick budget, request redundancy,
@@ -58,19 +62,30 @@ cold-start gap**, not just tracks the tip.
       frontier now self-classifies: child-block-missing (repair) vs
       child-on-disk-but-descendant-votes-not-yet-harvested (confirmation). The
       periodic feed line carries `forkchoice_confirmed_tip` + `gate_waiting`.
-- [x] **Catch-up throughput WON** (`631dc2b`, host A/B on `ssh snapshot`, 12
+- [x] **First Jito-ingress cold-start, end-to-end** (2026-06-27,
+      `docs/reports/2026-06-27-jito-ingress-catchup.md`). From a fully wiped state:
+      clean bootstrap, **5469 slots `mismatched=0`**, and — unlike 2026-06-20 — **no
+      hard stall** (repair took over from the spool seed cleanly, the frontier
+      advanced past it). But it landed in a **congested region** (~1300–2600 tx/slot)
+      and replay held at **~2.25 slots/s ≈ 0.95× cluster** — the gap held, not closed.
+      Net: catch-up *plumbing* is solved; *convergence* is congestion-dependent, still
+      bounded by the dependency-level execute path (~2.0× of a 2.5–4× DAG ceiling,
+      ~6/12 cores busy) → W3/W4/W5.
+- [x] **Catch-up throughput lifted ~5×** (`631dc2b`, host A/B on `ssh snapshot`, 12
       cores). Phase 0 found account loads were **87% of SVM execute time** (the old
       "not load-bound" read was wrong). The W2 read cache (88% hit) cut that to
-      ~22% and lifted replay **~0.8 → ~3.45 slots/s** — above the ~2.5/s tip, so a
-      ~21k-slot gap now **closes** (lag falling, `catchup_eta` finite). On 12
+      ~22% and lifted replay **~0.8 → ~3.45 slots/s** — above the ~2.5/s tip in a
+      lighter-traffic region, so the gap closes *there* (`catchup_eta` finite). On 12
       saturated cores the cache also frees CPU for repair (`buffered_slots` 1 →
       ~240). `mismatched=0` throughout. This resolves the prior W6b finding —
       catch-up was load-bound, not (only) repair-bound.
 
 ## Open decisions (next)
 
-Catch-up convergence is solved. The remaining target is the **5 slots/s** stretch
-goal (`docs/design/agave-parity-throughput.md`); per-tx cost is no longer
+Catch-up *plumbing* is solved (no stall); *convergence* is congestion-dependent —
+the 2026-06-27 congested run held at ~0.95× cluster. The remaining target is the
+**5 slots/s** stretch goal (`docs/design/agave-parity-throughput.md`), so replay
+clears cluster pace even in congested regions; per-tx cost is no longer
 load-dominated, and the true-DAG compute ceiling measures **~4×** while the
 level-barrier scheduler realizes only ~2.3×. The remaining agave-parity levers:
 
