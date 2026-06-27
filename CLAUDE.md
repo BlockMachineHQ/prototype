@@ -128,9 +128,12 @@ counters, silent channel-drop `*_dropped_total`, channel-depth gauges, `*_heartb
 `_incomplete_slots`); **repair** (`repair_*` effectiveness); **replay**
 (`replay_current_slot`, `_buffered_slots`, `_parent_stall`, `_lag_slots`,
 `_slots_per_sec`, `_slots_total`, `_completed_seen_total`, catch-up `catchup_*`
-gauges); **tip proxy** (`tip_slot`, `_support_stake_fraction`, `tip_slots_per_sec`);
-**bank hash** (`bankhash_matched_total`/`_mismatched_total` must stay 0/`_cluster_only_total`);
-**overlay** (`overlay_hot_accounts`, `_flush_backlog`, `_slots_committed_total`).
+gauges; throughput `_svm_load_ns_total` + `_critical_path_dag_ns_total` →
+`load_fraction`/`dag_ceiling`); **tip proxy** (`tip_slot`, `_support_stake_fraction`,
+`tip_slots_per_sec`); **bank hash** (`bankhash_matched_total`/`_mismatched_total`
+must stay 0/`_cluster_only_total`); **overlay** (`overlay_hot_accounts`,
+`_flush_backlog`, `_slots_committed_total`, read-path `_get_hot/_get_base_total` +
+`_base_cache_hit/_miss/_evicts_total`).
 
 Deliberately **out of scope**: account-state verification and any external-RPC
 definition of tip/lag/ETA. The spool-phase `getSlotLeaders` bootstrap is the only
@@ -187,11 +190,16 @@ lib/
                          by fork_choice's gate AND bm_replay::oracle. Cutoff defined once here.
   replay/              SVM replay over the snapshot store. Drives solana-svm directly (no litesvm). See "Replay fidelity".
     src/overlay.rs       OverlayStore — hot in-memory write buffer over the rocksdb base + a bmReplayFlush worker.
-                         get() reads hot-then-base; stage_commit queues a slot (zero-lamport write = delete).
+                         get() reads hot-then-W2-cache-then-base; stage_commit queues a slot (zero-lamport write =
+                         delete) and invalidates the read cache for each written pubkey.
+    src/read_cache.rs    W2 base read cache — agave ReadOnlyAccountsCache port (sharded map + byte budget +
+                         background sampled-LRU evictor). Keyed by pubkey, invalidated on write (hot map shadows it).
+                         Serves Arc-clones, not re-deserializes. --read-cache-bytes (0 disables). 88% hit on mainnet.
     src/driver.rs        ReplayDriver — a solana-svm TransactionBatchProcessor (real active FeatureSet, NOT
-                         all_enabled). execute_entry → load_and_execute; commit_group folds into the lattice +
-                         stages to overlay in entry order. prepare_slot synthesizes sysvars + advances the
-                         processor's (slot,epoch) via new_from (makes the bpf-loader slot assert pass).
+                         all_enabled). execute_entry → load_and_execute; commit_group stages to overlay in entry
+                         order + captures each account's pre/post state. mix_slot_delta folds the accounts-delta
+                         lattice ONCE at freeze (W1, agave calculate_delta_lt_hash). prepare_slot synthesizes
+                         sysvars + advances the processor's (slot,epoch) via new_from (bpf-loader slot assert).
     src/sysvars.rs       SlotSysvars — per-slot Clock/SlotHashes/recent_blockhashes, mirroring agave prepare_for_block_execution.
     src/feed.rs          spawn_feed — consumes SlotComplete, buffers (slot→parent), commits ONLY the fork-choice
                          confirmed child of the frontier (harvest_votes peeks descendant blocks; select_next gates

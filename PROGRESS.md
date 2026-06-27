@@ -11,8 +11,9 @@ state** of the work, so a fresh session starts here. For *how it is built* read
 `bm` is a **confirmed-commitment linear replayer**: from a mainnet snapshot + a
 live shred stream (turbine or Jito ShredStream), it replays slots **bit-faithfully**
 to agave 4.0.0-beta.7 (`bm_bankhash_mismatched_total = 0`) under **vote-driven
-subtree-weight fork choice**. It **tracks the live tip at small lag**; it does
-**not** bootstrap-close a large cold-start gap.
+subtree-weight fork choice**. With the W2 base read cache it now replays at
+**~3.45–3.7 slots/s — above the ~2.5/s cluster rate — so it actively closes a
+cold-start gap**, not just tracks the tip.
 
 ## Landed (done + validated)
 
@@ -35,6 +36,14 @@ subtree-weight fork choice**. It **tracks the live tip at small lag**; it does
 - [x] **Resumable replay** — restart resumes from a lattice checkpoint in ~9 s.
 - [x] **Dependency-level parallel replay** — per-slot conflict schedule lifts
       execute parallelism ~2× → ~3.5×.
+- [x] **W1 — lattice once at freeze** (`driver.rs::mix_slot_delta`) — verbatim
+      `calculate_delta_lt_hash` port; O(distinct accounts) not O(writes). `mismatched=0`.
+- [x] **W2 — base read cache** (`lib/replay/src/read_cache.rs`) — agave
+      `ReadOnlyAccountsCache` port (sharded, byte-budget, sampled-LRU evictor),
+      invalidate-on-write. **88% hit; load fraction 87% → 22%; replay ~0.8 → ~3.45
+      slots/s, above the 2.5/s tip → catch-up gap closes.** `--read-cache-bytes`.
+- [x] **Phase 0 throughput instrumentation** — `load_fraction`, `dag_ceiling`
+      (true-DAG critical path), overlay hot/base + cache hit/miss/evict counters.
 - [x] **Repair decoupling** — pool-scaled per-tick budget, request redundancy,
       probe-first discovery; bootstrap (deep-frontier) vs steady-state configs.
 - [x] **Jito ShredStream ingress** — `--ingress jito --jito-bind 127.0.0.1:8001`.
@@ -49,25 +58,29 @@ subtree-weight fork choice**. It **tracks the live tip at small lag**; it does
       frontier now self-classifies: child-block-missing (repair) vs
       child-on-disk-but-descendant-votes-not-yet-harvested (confirmation). The
       periodic feed line carries `forkchoice_confirmed_tip` + `gate_waiting`.
-- [~] **W6b live soak** (`bm --ingress jito` on `ssh snapshot`) — fidelity
-      re-validated (`mismatched=0`), but a ~5–7k-slot cold-start gap (27-min
-      download+unpack) did **not** close: catch-up is **old-slot-repair-bound**
-      (~1–1.6 slots/s, below the ~2.5/s tip), so lag diverges. Confirmation is
-      *not* the bottleneck (`gate_waiting=false`, `confirmed_tip` runs ahead).
+- [x] **Catch-up throughput WON** (`631dc2b`, host A/B on `ssh snapshot`, 12
+      cores). Phase 0 found account loads were **87% of SVM execute time** (the old
+      "not load-bound" read was wrong). The W2 read cache (88% hit) cut that to
+      ~22% and lifted replay **~0.8 → ~3.45 slots/s** — above the ~2.5/s tip, so a
+      ~21k-slot gap now **closes** (lag falling, `catchup_eta` finite). On 12
+      saturated cores the cache also frees CPU for repair (`buffered_slots` 1 →
+      ~240). `mismatched=0` throughout. This resolves the prior W6b finding —
+      catch-up was load-bound, not (only) repair-bound.
 
 ## Open decisions (next)
 
-The replayer tracks the tip at small lag but cannot bootstrap-close a
-multi-thousand-slot gap. Pick a direction:
+Catch-up convergence is solved. The remaining target is the **5 slots/s** stretch
+goal (`docs/design/agave-parity-throughput.md`); per-tx cost is no longer
+load-dominated, and the true-DAG compute ceiling measures **~4×** while the
+level-barrier scheduler realizes only ~2.3×. The remaining agave-parity levers:
 
-1. **Shrink the handoff gap** — keep `[snapshot, tip]` small so the live Jito
-   stream feeds the frontier directly (no old-slot backfill). Matches "reach the
-   confirmed tip with minimal friction." Needs faster unpack / spool convergence.
-2. **Attack catch-up throughput** — profile the old-slot repair-completion ceiling
-   (peer serving, 4 s nonce expiry, tail-shred redundancy) and the execute ceiling,
-   to exceed 2.5/s during catch-up. Real R&D; may be unwinnable for huge gaps.
-3. **Accept the limit** — fidelity on consolidated `wip` + Jito is proven; treat
-   large-gap bootstrap as a documented constraint and move to the next feature.
+1. **W3 — overlap verify + restore PoH parity** — spawn sig/PoH verify async
+   alongside execute (agave `confirm_slot_entries`); hides the ~11% serial
+   sanitize prefix and closes the missing entry-hash check. *Moderate.*
+2. **W4 — unified scheduler** — continuous-dataflow dispatch (no level barriers)
+   to lift realized parallelism from ~2.3× toward the ~4× DAG ceiling. *High; the
+   2× lever.* Mind the handler-count caveat on 12 cores.
+3. **W5 — cross-slot pipeline** — overlap the non-execute stages across slots.
 
 Deferred: a shred-derived tip metric (today the tip is a gossip-vote stake-weighted
 proxy).
