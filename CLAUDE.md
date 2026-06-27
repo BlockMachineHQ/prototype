@@ -67,8 +67,32 @@ ContactInfo lack a gossip addr → phase 5 errors. Pass a real public `ip:port`
 (public IP `152.53.86.48`), Debian, **fish** shell. Advertise gossip on port
 `8001`, i.e. `GOSSIP_HOST=152.53.86.48:8001`.
 
-- **Run long sessions under `tmux`** — the snapshot download + replay soak runs for
-  hours; detach so an SSH drop doesn't kill the run.
+**ALWAYS run every remote process inside a named `tmux` session** (never a bare
+background job). The operator watches live via `tmux attach -t <name>`, and only
+the persistent tmux server's children survive an SSH disconnect — a plain
+`nohup`/`setsid` daemon started over SSH gets reaped by systemd-logind
+`KillUserProcesses` the moment the launching connection closes. The agent must
+work around the quirks below, not fight them:
+
+- **`ssh snapshot '<cmd>'` runs `<cmd>` in fish, not bash.** Wrap every
+  bash-syntax command: `ssh snapshot "bash -lc '<cmd>'"`. Bare `$`, `^`,
+  `2>&1`, `grep -vE "^$"` etc. break under fish (`Expected a variable name…`).
+- **Launch a persistent process with one clean detached session** and nothing
+  else in the command:
+  `ssh snapshot 'tmux new-session -d -s <name> "bash /tmp/<script>.sh"'`
+  (the bare-fish form is fine here — `tmux new-session …` is valid fish). This
+  attaches to the already-running tmux server (sessions persist; proven).
+- **Never put a bash redirect (`> log 2>&1`) in the tmux command string** —
+  tmux runs the session command through the user's **fish** default-shell, which
+  chokes on it and the session dies instantly. Put any redirect *inside* the
+  bash script (its `#!/bin/bash` shebang is honored when run as `bash script`),
+  or let output flow to the pane and read it with `tmux capture-pane -pt <name>`.
+- **Check state in a SEPARATE ssh connection** (a fresh `ssh snapshot "bash -lc
+  'pgrep -af … ; tmux capture-pane -pt <name> | tail'"`), never in the launching
+  command — a command that spawns a long-lived process can hold the SSH channel
+  open and return no output.
+- **`scp` launch scripts** rather than fighting nested ssh→bash→tmux→fish
+  quoting: write `/tmp/start-*.sh` locally, `scp` them over, run via tmux.
 - **Always run with quiet logs** — a no-consensus replay otherwise spews GBs of
   per-vote WARNs. Filter the noisy targets via `RUST_LOG`:
 
@@ -76,6 +100,19 @@ ContactInfo lack a gossip addr → phase 5 errors. Pass a real public `ip:port`
   env RUST_LOG=info,solana_metrics=warn,solana_gossip::cluster_info=warn \
     GOSSIP_HOST=152.53.86.48:8001 cargo run -p bm --release
   ```
+
+### Jito ShredStream ingress (the `--ingress jito` path)
+
+A Jito proxy lives at `/home/sol/shredstream-proxy/target/release/jito-shredstream-proxy`
+and forwards raw mainnet shreds to **`127.0.0.1:8001`** (its `--dest-ip-ports`).
+Run it (in its own tmux session) and point a consumer at the loopback:
+
+- `bm --ingress jito --jito-bind 127.0.0.1:8001` binds that loopback port and
+  does **not** advertise TVU; gossip stays up for repair peers + `shred_version`.
+- **Because the proxy uses `8001`, gossip must use a different port** alongside
+  it: `GOSSIP_HOST=152.53.86.48:8002`.
+- `bin/fork-probe` (snapshot-free, replay-free fork-choice diagnostic) consumes
+  the same loopback stream for fast fork-choice R&D — see Workspace layout.
 
 ## Observability
 
