@@ -108,17 +108,43 @@ fn run(
     // (no sharing, so no lock) and self-submits to solana_metrics on its cadence.
     let mut fetch_stats = ShredFetchStats::default();
     let mut last_log = Instant::now();
-    let mut window_total: u64 = 0;
-    let mut window_discarded: u64 = 0;
-    let mut window_forward_dropped: u64 = 0;
-    // Live-tip + wasted-ingest accounting. `max_seen_slot` is monotone (the live
-    // mainnet frontier under Jito); `window_above` is the per-interval count of
-    // shreds discarded for running ahead of the replay window.
+
+    // Hoist metric handles once (the registry lookup happens here, not per
+    // packet); per-event pushes are then a single uncontended atomic — this
+    // thread is the only writer. Counters are pushed AT the event; gauges (which
+    // sample current state) are set at the cadence tick below, which runs even on
+    // a starved iteration.
+    let hb = counter!(PREFILTER_HEARTBEAT);
+    let m_packets = counter!(PREFILTER_PACKETS);
+    let m_discarded = counter!(PREFILTER_DISCARDED);
+    let m_above_window = counter!(PREFILTER_SLOT_ABOVE_WINDOW);
+    let m_forward_dropped = counter!(PREFILTER_FORWARD_DROPPED);
+    let m_receive_dropped = counter!(RECEIVE_DROPPED);
+    let g_recv_depth = gauge!(RECV_CHANNEL_DEPTH);
+    let g_downstream_depth = gauge!(PREFILTER_DOWNSTREAM_DEPTH);
+    let g_live_tip = gauge!(INGEST_LIVE_TIP_SLOT);
+
+    // Monotone highest shred slot seen = the live mainnet tip under Jito. Kept
+    // across iterations and published to its gauge at the cadence.
     let mut max_seen_slot: u64 = 0;
-    let mut window_above: u64 = 0;
 
     while !exit.load(Ordering::Relaxed) {
-        counter!(PREFILTER_HEARTBEAT).increment(1);
+        hb.increment(1);
+
+        // Sample gauges every cadence from a guaranteed tick (runs even when the
+        // receive times out, so the live-tip + depth gauges never go stale).
+        if last_log.elapsed() >= Duration::from_secs(5) {
+            g_recv_depth.set(inbox.len() as f64);
+            g_downstream_depth.set(downstream.len() as f64);
+            if max_seen_slot > 0 {
+                g_live_tip.set(max_seen_slot as f64);
+            }
+            m_receive_dropped
+                .absolute(recv_stats.num_packets_dropped.load(Ordering::Relaxed) as u64);
+            tracing::info!(live_tip_slot = max_seen_slot, "shred prefilter window");
+            last_log = Instant::now();
+        }
+
         let mut batch = match inbox.recv_timeout(RECV_TIMEOUT) {
             Ok(b) => b,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -133,14 +159,13 @@ fn run(
 
         let mut batch_kept = 0usize;
         for mut pkt in batch.iter_mut() {
-            window_total += 1;
+            m_packets.increment(1);
             // Cheapest possible live-tip capture: read the version (agave
             // shred::wire layout, fixed offset 77..79 — `get_version` is
             // pub(super), so the bytes are inlined) and slot (`layout::get_slot`,
             // offset 65..73) straight off the raw datagram — no shred-variant
-            // parse, no allocation, no per-packet metric emit (emitted at the 5s
-            // cadence below). The version gate drops foreign/garbage packets so
-            // they can't poison the monotone live-tip max. We must read even
+            // parse, no allocation. The version gate drops foreign/garbage packets
+            // so they can't poison the monotone live-tip max. We must read even
             // soon-to-be-discarded packets: during catch-up the live tip runs far
             // above [root, max_slot], so the ABOVE-window discards ARE the tip.
             if let Some(data) = pkt.as_ref().data(..) {
@@ -149,7 +174,7 @@ fn run(
                     if let Some(slot) = layout::get_slot(data) {
                         max_seen_slot = max_seen_slot.max(slot);
                         if slot > max_slot {
-                            window_above += 1;
+                            m_above_window.increment(1);
                         }
                     }
                 }
@@ -175,42 +200,13 @@ fn run(
                 ),
             };
             if discard {
-                window_discarded += 1;
+                m_discarded.increment(1);
                 pkt.meta_mut().set_discard(true);
             } else {
                 batch_kept += 1;
             }
         }
         fetch_stats.maybe_submit("blockmachine_shred_prefilter", STATS_CADENCE);
-
-        if last_log.elapsed() >= Duration::from_secs(5) {
-            counter!(PREFILTER_PACKETS).increment(window_total);
-            counter!(PREFILTER_DISCARDED).increment(window_discarded);
-            counter!(PREFILTER_FORWARD_DROPPED).increment(window_forward_dropped);
-            counter!(PREFILTER_SLOT_ABOVE_WINDOW).increment(window_above);
-            gauge!(RECV_CHANNEL_DEPTH).set(inbox.len() as f64);
-            gauge!(PREFILTER_DOWNSTREAM_DEPTH).set(downstream.len() as f64);
-            // Live mainnet tip (set only once we've seen a real shred) + the
-            // receiver's evicted-packet total bridged from solana_streamer.
-            if max_seen_slot > 0 {
-                gauge!(INGEST_LIVE_TIP_SLOT).set(max_seen_slot as f64);
-            }
-            counter!(RECEIVE_DROPPED)
-                .absolute(recv_stats.num_packets_dropped.load(Ordering::Relaxed) as u64);
-            tracing::info!(
-                packets = window_total,
-                discarded = window_discarded,
-                above_window = window_above,
-                live_tip_slot = max_seen_slot,
-                kept = window_total.saturating_sub(window_discarded),
-                "shred prefilter window"
-            );
-            window_total = 0;
-            window_discarded = 0;
-            window_forward_dropped = 0;
-            window_above = 0;
-            last_log = Instant::now();
-        }
 
         // Skip batches with nothing in-window: every packet was discarded (during
         // catch-up the live tip runs thousands of slots ahead of the replay window,
@@ -228,7 +224,7 @@ fn run(
         // backpressure to the kernel receive buffer. A dropped batch that DID carry
         // in-window shreds is a real bottleneck signal, so count it.
         if downstream.try_send(batch).is_err() {
-            window_forward_dropped += 1;
+            m_forward_dropped.increment(1);
         }
     }
 }

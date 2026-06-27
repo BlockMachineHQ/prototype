@@ -51,27 +51,64 @@ pub fn spawn(
     }
 }
 
-#[derive(Default)]
-struct DecoderStats {
-    inserted: u64,
-    completed: u64,
-    ignored: u64,
-    parse_errors: u64,
-    duplicate_shreds: u64,
-    completion_dropped: u64,
-}
-
 fn run(
     inbox: Receiver<PacketBatch>,
     window: ShredWindow,
     downstream: Sender<SlotComplete>,
     exit: Arc<AtomicBool>,
 ) {
-    let mut stats = DecoderStats::default();
+    // Resolve every metric handle ONCE here. The expensive part of the `metrics`
+    // facade is handle resolution (a registry mutex + hashmap lookup in
+    // bm-metrics); pushing to an already-resolved handle is a single uncontended
+    // atomic. So we hoist the handles and push counters AT the event — no
+    // accumulator struct, no reset, and a counter can never be "skipped" by the
+    // recv-timeout `continue`. Each counter is written only by this thread, so
+    // there is no cross-thread contention. Window-state gauges are sampled at a
+    // top-of-loop cadence that ticks even when this stage is starved of batches
+    // (during catch-up REPAIR fills the window directly, not decode).
+    let hb = counter!(DECODE_HEARTBEAT);
+    let m_inserted = counter!(DECODE_INSERTED);
+    let m_completed = counter!(DECODE_COMPLETED);
+    let m_ignored = counter!(DECODE_IGNORED);
+    let m_parse_errors = counter!(DECODE_PARSE_ERRORS);
+    let m_duplicate = counter!(DECODE_DUPLICATE);
+    let m_completion_dropped = counter!(DECODE_COMPLETION_DROPPED);
+    let g_completion_depth = gauge!(DECODE_COMPLETION_DEPTH);
+    let g_window_bytes = gauge!(WINDOW_BYTES);
+    let m_window_recovered = counter!(WINDOW_RECOVERED);
+    let m_window_cap_evicted = counter!(WINDOW_CAP_EVICTED);
+    let g_window_cap_overage = gauge!(WINDOW_CAP_OVERAGE_BYTES);
+    let g_window_incomplete = gauge!(WINDOW_INCOMPLETE_SLOTS);
+    let g_window_complete = gauge!(WINDOW_COMPLETE_SLOTS);
+    let g_window_span = gauge!(WINDOW_SPAN_SLOTS);
+
     let mut last_log = Instant::now();
 
     while !exit.load(Ordering::Relaxed) {
-        counter!(DECODE_HEARTBEAT).increment(1);
+        hb.increment(1);
+
+        // Sample window-state gauges every cadence from a guaranteed tick (runs
+        // even with no batch — repair fills the window during catch-up while
+        // decode is starved). The cumulative window totals use `absolute`.
+        if last_log.elapsed() >= LOG_CADENCE {
+            g_completion_depth.set(downstream.len() as f64);
+            g_window_bytes.set(window.disk_bytes() as f64);
+            m_window_recovered.absolute(window.recovered_total());
+            m_window_cap_evicted.absolute(window.cap_evicted_total());
+            g_window_cap_overage.set(window.cap_overage_bytes() as f64);
+            g_window_incomplete.set(window.incomplete_slots() as f64);
+            g_window_complete.set(window.complete_slots_above_root() as f64);
+            g_window_span.set(window.span_slots() as f64);
+            tracing::info!(
+                window_bytes = window.disk_bytes(),
+                incomplete_slots = window.incomplete_slots(),
+                complete_slots = window.complete_slots_above_root(),
+                span_slots = window.span_slots(),
+                "shred disk window"
+            );
+            last_log = Instant::now();
+        }
+
         let batch = match inbox.recv_timeout(RECV_TIMEOUT) {
             Ok(b) => b,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -83,58 +120,29 @@ fn run(
                 continue;
             }
             let Some(payload) = layout::get_shred(pkt) else {
-                stats.parse_errors += 1;
+                m_parse_errors.increment(1);
                 continue;
             };
 
             match window.insert_payload(payload) {
-                Ok(InsertResult::Ignored) => stats.ignored += 1,
-                Ok(InsertResult::Duplicate) => stats.duplicate_shreds += 1,
-                Ok(InsertResult::Inserted) => stats.inserted += 1,
+                Ok(InsertResult::Ignored) => m_ignored.increment(1),
+                Ok(InsertResult::Duplicate) => m_duplicate.increment(1),
+                Ok(InsertResult::Inserted) => m_inserted.increment(1),
                 Ok(InsertResult::Completed(complete)) => {
-                    stats.inserted += 1;
-                    stats.completed += 1;
+                    m_inserted.increment(1);
+                    m_completed.increment(1);
                     // Unbounded send: only errors once every receiver has dropped
                     // (process shutdown). Counted so the metric still surfaces a
                     // genuinely disconnected feed.
                     if downstream.send(complete).is_err() {
-                        stats.completion_dropped += 1;
+                        m_completion_dropped.increment(1);
                     }
                 }
                 Err(error) => {
-                    stats.parse_errors += 1;
+                    m_parse_errors.increment(1);
                     tracing::debug!(%error, "shred window insert failed");
                 }
             }
-        }
-
-        if last_log.elapsed() >= LOG_CADENCE {
-            counter!(DECODE_INSERTED).increment(stats.inserted);
-            counter!(DECODE_COMPLETED).increment(stats.completed);
-            counter!(DECODE_IGNORED).increment(stats.ignored);
-            counter!(DECODE_PARSE_ERRORS).increment(stats.parse_errors);
-            counter!(DECODE_DUPLICATE).increment(stats.duplicate_shreds);
-            counter!(DECODE_COMPLETION_DROPPED).increment(stats.completion_dropped);
-            gauge!(DECODE_COMPLETION_DEPTH).set(downstream.len() as f64);
-            // Disk-window family — sampled here (decode holds the window) so the
-            // per-shred hot path stays emit-free.
-            gauge!(WINDOW_BYTES).set(window.disk_bytes() as f64);
-            counter!(WINDOW_RECOVERED).absolute(window.recovered_total());
-            counter!(WINDOW_CAP_EVICTED).absolute(window.cap_evicted_total());
-            gauge!(WINDOW_CAP_OVERAGE_BYTES).set(window.cap_overage_bytes() as f64);
-            gauge!(WINDOW_INCOMPLETE_SLOTS).set(window.incomplete_slots() as f64);
-            gauge!(WINDOW_COMPLETE_SLOTS).set(window.complete_slots_above_root() as f64);
-            gauge!(WINDOW_SPAN_SLOTS).set(window.span_slots() as f64);
-            tracing::info!(
-                inserted = stats.inserted,
-                completed = stats.completed,
-                ignored = stats.ignored,
-                parse_errors = stats.parse_errors,
-                duplicate_shreds = stats.duplicate_shreds,
-                "shred disk window"
-            );
-            stats = DecoderStats::default();
-            last_log = Instant::now();
         }
     }
 }

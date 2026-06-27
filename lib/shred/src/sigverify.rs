@@ -123,36 +123,53 @@ fn run(
     exit: Arc<AtomicBool>,
 ) {
     let mut last_log = Instant::now();
-    let mut window_packets: u64 = 0;
-    let mut window_failed: u64 = 0;
-    let mut window_already_discarded: u64 = 0;
-    let mut window_no_leader: u64 = 0;
-    let mut window_forward_dropped: u64 = 0;
+
+    // Hoist metric handles once (registry lookup here, not per packet); per-event
+    // pushes are a single uncontended atomic (this thread is the only writer).
+    // Counters pushed AT the event; the leader-map + depth gauges sampled at the
+    // cadence tick, which runs even on a starved iteration.
+    let hb = counter!(SIGVERIFY_HEARTBEAT);
+    let m_packets = counter!(SIGVERIFY_PACKETS);
+    let m_failed = counter!(SIGVERIFY_FAILED);
+    let m_no_leader = counter!(SIGVERIFY_NO_LEADER);
+    let m_already_discarded = counter!(SIGVERIFY_ALREADY_DISCARDED);
+    let m_forward_dropped = counter!(SIGVERIFY_FORWARD_DROPPED);
+    let g_downstream_depth = gauge!(SIGVERIFY_DOWNSTREAM_DEPTH);
+    let g_slot_pubkeys = gauge!(SIGVERIFY_SLOT_PUBKEYS);
 
     while !exit.load(Ordering::Relaxed) {
-        counter!(SIGVERIFY_HEARTBEAT).increment(1);
+        hb.increment(1);
+        // Snapshot the leader map up front (O(1) — clones only the Arc) so the
+        // cadence sample can publish its size even on a starved iteration.
+        let leaders = slot_pubkeys.snapshot();
+
+        if last_log.elapsed() >= LOG_CADENCE {
+            g_downstream_depth.set(downstream.len() as f64);
+            g_slot_pubkeys.set(leaders.len() as f64);
+            tracing::info!(slot_pubkeys_size = leaders.len(), "shred sigverify window");
+            last_log = Instant::now();
+        }
+
         let mut batch = match inbox.recv_timeout(RECV_TIMEOUT) {
             Ok(b) => b,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
 
-        // Skip the rayon roundtrip when sigverify can't possibly succeed —
-        // the leader-schedule refresher hasn't filled the map yet, the shred
-        // window has fully advanced past it, etc. Mark everything discard so
-        // downstream stages don't process unverified data.
-        let leaders = slot_pubkeys.snapshot();
+        // Skip the rayon roundtrip when sigverify can't possibly succeed — the
+        // leader-schedule refresher hasn't filled the map yet, the shred window
+        // has fully advanced past it, etc. Mark everything discard so downstream
+        // stages don't process unverified data, but still forward so the next
+        // stage sees throughput.
         if leaders.is_empty() {
             for mut pkt in batch.iter_mut() {
                 if !pkt.meta().discard() {
-                    window_no_leader += 1;
+                    m_no_leader.increment(1);
                     pkt.meta_mut().set_discard(true);
                 }
             }
-            // Still forward — the next stage may want the metrics, and a
-            // dropped batch hides the upstream throughput.
             if downstream.try_send(batch).is_err() {
-                window_forward_dropped += 1;
+                m_forward_dropped.increment(1);
             }
             continue;
         }
@@ -164,50 +181,22 @@ fn run(
         let verdicts: &[u8] = results.first().map(|v| v.as_slice()).unwrap_or(&[]);
 
         for (i, mut pkt) in batch.iter_mut().enumerate() {
-            window_packets += 1;
+            m_packets.increment(1);
             if pkt.meta().discard() {
-                window_already_discarded += 1;
+                m_already_discarded.increment(1);
                 continue;
             }
             let passed = verdicts.get(i).copied().unwrap_or(0) == 1;
             if !passed {
-                window_failed += 1;
+                m_failed.increment(1);
                 pkt.meta_mut().set_discard(true);
             }
         }
 
-        if last_log.elapsed() >= LOG_CADENCE {
-            counter!(SIGVERIFY_PACKETS).increment(window_packets);
-            counter!(SIGVERIFY_FAILED).increment(window_failed);
-            counter!(SIGVERIFY_NO_LEADER).increment(window_no_leader);
-            counter!(SIGVERIFY_ALREADY_DISCARDED).increment(window_already_discarded);
-            counter!(SIGVERIFY_FORWARD_DROPPED).increment(window_forward_dropped);
-            gauge!(SIGVERIFY_DOWNSTREAM_DEPTH).set(downstream.len() as f64);
-            gauge!(SIGVERIFY_SLOT_PUBKEYS).set(leaders.len() as f64);
-            tracing::info!(
-                packets = window_packets,
-                already_discarded = window_already_discarded,
-                no_leader = window_no_leader,
-                sigverify_failed = window_failed,
-                kept = window_packets
-                    .saturating_sub(window_already_discarded)
-                    .saturating_sub(window_failed),
-                slot_pubkeys_size = leaders.len(),
-                "shred sigverify window"
-            );
-            window_packets = 0;
-            window_failed = 0;
-            window_already_discarded = 0;
-            window_no_leader = 0;
-            window_forward_dropped = 0;
-            last_log = Instant::now();
-        }
-
-        // Best-effort forward — the FEC decode stage hasn't landed yet, so
-        // the placeholder downstream is the drain in `shred::mod`. Drop on
-        // full; sigverify is the expensive step, no point queueing further.
+        // Best-effort forward — drop on full; sigverify is the expensive step, no
+        // point queueing further.
         if downstream.try_send(batch).is_err() {
-            window_forward_dropped += 1;
+            m_forward_dropped.increment(1);
         }
     }
 }
