@@ -1,0 +1,38 @@
+[package]
+name = "fork-probe"
+version.workspace = true
+edition.workspace = true
+
+# Snapshot-free, replay-free fork-choice diagnostic. Ingests shreds (turbine or
+# a local Jito ShredStream proxy), builds the slot->parent tree + per-slot
+# completion, harvests block-landed votes, and runs the SAME vote-driven fork
+# choice bm uses (bm_shred::fork_choice) to track the stake-weighted confirmed
+# tip and surface competing forks — WITHOUT a snapshot store, SVM, or replay.
+# Stakes come from getVoteAccounts (the live proxy for frozen epoch stakes).
+# NOT a validator, NOT a replayer — observe-only, for fast fork-choice R&D.
+
+[dependencies]
+bm-gossip = { workspace = true }
+bm-shred  = { workspace = true }
+# RPC client + tip tracker (getSlot / getSlotLeaders / getVoteAccounts).
+bm-rpc    = { workspace = true }
+
+solana-keypair   = { workspace = true }
+solana-pubkey    = { workspace = true }
+solana-clock     = { workspace = true }
+solana-net-utils = { workspace = true }   # PortRange
+
+# Vote extraction from deshredded entries (no SVM/store/ALT — static-key parse).
+solana-entry       = { workspace = true } # Entry::transactions
+solana-hash        = { workspace = true }
+solana-message     = { workspace = true } # VersionedMessage
+solana-sdk-ids     = { workspace = true } # vote::check_id
+solana-transaction = { workspace = true } # Transaction / VersionedTransaction
+solana-vote        = { workspace = true } # vote_parser
+
+clap               = { workspace = true }
+crossbeam-channel  = { workspace = true }
+ctrlc              = { workspace = true }
+dotenvy            = { workspace = true }
+tracing            = { workspace = true }
+tracing-subscriber = { workspace = true }

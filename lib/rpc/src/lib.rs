@@ -108,6 +108,39 @@ impl Rpc {
         Err(last_err.unwrap_or_else(|| "no RPC endpoints configured".into()))
     }
 
+    /// `getVoteAccounts` → `(vote_pubkey → activated_stake, total_active_stake)`
+    /// across both current and delinquent vote accounts. This is the live-cluster
+    /// proxy for the snapshot manifest's frozen epoch vote stakes — stake only
+    /// changes at epoch boundaries, so within an epoch it matches what fork choice
+    /// would weight votes by. Used by the snapshot-free fork-probe to apply the
+    /// real 52% duplicate-confirmation threshold; tries endpoints in order.
+    pub fn get_vote_accounts(&self) -> Result<(HashMap<Pubkey, u64>, u64)> {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"getVoteAccounts","params":[{"commitment":"finalized"}]}"#;
+        let mut last_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+        for url in &self.endpoints {
+            match post::<VoteAccounts>(&self.agent, url, body.to_string()) {
+                Ok(accounts) => {
+                    let mut stakes: HashMap<Pubkey, u64> = HashMap::new();
+                    let mut total = 0u64;
+                    for acct in accounts.current.iter().chain(accounts.delinquent.iter()) {
+                        match acct.vote_pubkey.parse::<Pubkey>() {
+                            Ok(pk) => {
+                                total = total.saturating_add(acct.activated_stake);
+                                stakes.insert(pk, acct.activated_stake);
+                            }
+                            Err(e) => {
+                                tracing::warn!(vote_pubkey = %acct.vote_pubkey, %e, "skip vote account")
+                            }
+                        }
+                    }
+                    return Ok((stakes, total));
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| "no RPC endpoints configured".into()))
+    }
+
     /// Build a `SlotPubkeys` map for `[start, start + len)` by cross-checking up
     /// to `quorum` *reachable* endpoints (iterating past dead ones) and taking
     /// the per-slot majority leader. Disagreements are counted (a finding in
@@ -236,6 +269,23 @@ struct RpcResponse<T> {
 struct RpcError {
     code: i64,
     message: String,
+}
+
+/// `getVoteAccounts` result: vote accounts split into actively-voting `current`
+/// and `delinquent`. Both hold real activated stake for the epoch, so fork-choice
+/// weighting must sum across both.
+#[derive(Deserialize)]
+struct VoteAccounts {
+    current: Vec<VoteAccountInfo>,
+    delinquent: Vec<VoteAccountInfo>,
+}
+
+#[derive(Deserialize)]
+struct VoteAccountInfo {
+    #[serde(rename = "votePubkey")]
+    vote_pubkey: String,
+    #[serde(rename = "activatedStake")]
+    activated_stake: u64,
 }
 
 fn parse_leaders(raw: &[String]) -> Result<Vec<Pubkey>> {
