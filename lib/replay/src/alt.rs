@@ -172,7 +172,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (overlay, _worker) = OverlayStore::spawn(base, 1024);
+        let (overlay, _worker) = OverlayStore::spawn(base, 1024, 0);
         let overlay = Arc::new(overlay);
         let loader = StoreAddressLoader::new(
             overlay.clone(),

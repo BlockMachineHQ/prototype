@@ -88,6 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         repair_port,
         repair_validators,
         replay_exec_threads,
+        read_cache_bytes,
         rpc_peers,
         rpc_quorum,
         leader_window_behind,
@@ -335,7 +336,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // advertised.
     tracing::info!("phase 3: initializing replay driver");
     let (overlay_store, overlay_flush) =
-        bm_replay::OverlayStore::spawn(store.clone(), REPLAY_MAX_HOT_ACCOUNTS);
+        bm_replay::OverlayStore::spawn(store.clone(), REPLAY_MAX_HOT_ACCOUNTS, read_cache_bytes);
     let overlay_store = Arc::new(overlay_store);
     let epoch_total_stake = u64::try_from(stats.total_effective_stake).unwrap_or(u64::MAX);
 
@@ -421,6 +422,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         epoch = clock.epoch,
         epoch_total_stake,
         max_hot_accounts = REPLAY_MAX_HOT_ACCOUNTS,
+        read_cache_bytes,
         "replay driver ready",
     );
 

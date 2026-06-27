@@ -45,6 +45,16 @@ pub const REPLAY_STAGED_WRITES: &str = "bm_replay_staged_writes_total";
 // critical path is the floor a perfect scheduler approaches, so PromQL derives
 // the achievable ceiling as rate(execute_svm_ns)/rate(critical_path_svm_ns).
 pub const REPLAY_CRITICAL_PATH_SVM_NS: &str = "bm_replay_critical_path_svm_ns_total";
+// Phase 0 (agave-parity-throughput.md): the true-DAG critical path (longest
+// weighted write-conflict chain) is the execute floor a continuous-dataflow
+// scheduler (W4) approaches. True-DAG ceiling =
+// rate(execute_svm_ns)/rate(critical_path_dag_ns) — >= the BSP ceiling above.
+pub const REPLAY_CRITICAL_PATH_DAG_NS: &str = "bm_replay_critical_path_dag_ns_total";
+// Phase 0: load fraction of SVM execution. rate(svm_load_ns)/rate(execute_svm_ns)
+// is the share of execute time spent in the store load path — the hinge for
+// whether the W2 read cache is a major lever or a rounding error.
+pub const REPLAY_SVM_LOAD_NS: &str = "bm_replay_svm_load_ns_total";
+pub const REPLAY_SVM_LOAD_COUNT: &str = "bm_replay_svm_load_count_total";
 pub const REPLAY_SCHEDULE_LEVELS: &str = "bm_replay_schedule_levels_total";
 pub const REPLAY_EXEC_POOL_THREADS: &str = "bm_replay_exec_pool_threads";
 
@@ -75,6 +85,15 @@ pub const OVERLAY_FLUSH_BACKLOG: &str = "bm_overlay_flush_backlog";
 pub const OVERLAY_FLUSH_ERROR: &str = "bm_overlay_flush_error";
 pub const OVERLAY_SLOTS_COMMITTED: &str = "bm_overlay_slots_committed_total";
 pub const OVERLAY_ACCOUNTS_WRITTEN: &str = "bm_overlay_accounts_written_total";
+// ---- overlay read path (Phase 0 hot-vs-base split + W2 read-cache effect) ----
+// get_hot: served from the current slot's hot write buffer. get_base: fell
+// through to the base store. base_cache_hit/miss: of the base reads, how many
+// the W2 read cache served (hit) vs went to rocksdb + re-deserialize (miss).
+pub const OVERLAY_GET_HOT: &str = "bm_overlay_get_hot_total";
+pub const OVERLAY_GET_BASE: &str = "bm_overlay_get_base_total";
+pub const OVERLAY_BASE_CACHE_HIT: &str = "bm_overlay_base_cache_hit_total";
+pub const OVERLAY_BASE_CACHE_MISS: &str = "bm_overlay_base_cache_miss_total";
+pub const OVERLAY_BASE_CACHE_EVICTS: &str = "bm_overlay_base_cache_evicts_total";
 
 /// Register HELP/TYPE metadata for every replay metric. Call once, after the
 /// global recorder is installed.
@@ -190,6 +209,18 @@ pub fn describe() {
         "Nanoseconds on the per-level SVM critical path (slowest entry per level, summed); the execute floor a perfect scheduler approaches. Ceiling = rate(execute_svm_ns)/rate(critical_path_svm_ns)"
     );
     describe_counter!(
+        REPLAY_CRITICAL_PATH_DAG_NS,
+        "Nanoseconds on the true-DAG critical path (longest weighted write-conflict chain); the execute floor a continuous-dataflow scheduler (W4) approaches. True-DAG ceiling = rate(execute_svm_ns)/rate(critical_path_dag_ns), >= the BSP ceiling"
+    );
+    describe_counter!(
+        REPLAY_SVM_LOAD_NS,
+        "Nanoseconds within execute_svm_ns spent in the store load path (SVM callback OverlayStore::get). Load fraction = rate(svm_load_ns)/rate(execute_svm_ns) sizes the W2 read cache"
+    );
+    describe_counter!(
+        REPLAY_SVM_LOAD_COUNT,
+        "Account loads serviced through the SVM callback (PromQL: svm_load_ns/svm_load_count = avg load latency)"
+    );
+    describe_counter!(
         REPLAY_SCHEDULE_LEVELS,
         "Dependency levels the parallel scheduler produced (summed across slots); more levels per slot = more serialization, less parallelism"
     );
@@ -275,5 +306,25 @@ pub fn describe() {
     describe_counter!(
         OVERLAY_ACCOUNTS_WRITTEN,
         "Account writes committed to the rocksdb base"
+    );
+    describe_counter!(
+        OVERLAY_GET_HOT,
+        "Overlay reads served from the current slot's hot write buffer"
+    );
+    describe_counter!(
+        OVERLAY_GET_BASE,
+        "Overlay reads that fell through to the base store (read-cache candidates)"
+    );
+    describe_counter!(
+        OVERLAY_BASE_CACHE_HIT,
+        "Base reads served by the W2 read cache (Arc-clone, no re-deserialize)"
+    );
+    describe_counter!(
+        OVERLAY_BASE_CACHE_MISS,
+        "Base reads that missed the W2 read cache (rocksdb read + deserialize)"
+    );
+    describe_counter!(
+        OVERLAY_BASE_CACHE_EVICTS,
+        "Entries evicted from the W2 read cache by the sampled-LRU evictor"
     );
 }

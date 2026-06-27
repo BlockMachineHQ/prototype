@@ -66,6 +66,7 @@ blake3 = { workspace = true }
 serde = { workspace = true }
 crossbeam-channel = { workspace = true }
 metrics = { workspace = true }
+rand = { workspace = true }
 rayon = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

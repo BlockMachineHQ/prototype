@@ -13,6 +13,7 @@ mod features;
 mod fees;
 mod locks;
 mod oracle;
+mod read_cache;
 mod sysvars;
 mod timestamp;
 

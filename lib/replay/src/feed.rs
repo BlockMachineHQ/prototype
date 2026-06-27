@@ -19,22 +19,25 @@ use thiserror::Error;
 
 use crate::alt::StoreAddressLoader;
 use crate::driver::{EntryExec, ReplayDriver, SanitizeParams};
-use crate::locks::{EntryLocks, LockError, schedule_levels};
+use crate::locks::{EntryLocks, LockError, critical_path_dag_ns, schedule_levels};
 use crate::metrics::{
     BANKHASH_CLUSTER_ONLY, BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED,
     BANKHASH_PENDING, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO, CATCHUP_SECONDS,
     FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE, FORKCHOICE_HEAVIEST_TIP,
-    FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS, OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_ERROR,
-    OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS, REPLAY_APPLY_WRITES_NS,
+    FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS, OVERLAY_BASE_CACHE_HIT,
+    OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_MISS, OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_ERROR,
+    OVERLAY_GET_BASE, OVERLAY_GET_HOT, OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS,
+    REPLAY_APPLY_WRITES_NS,
     REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS, REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN,
-    REPLAY_CRITICAL_PATH_SVM_NS, REPLAY_CURRENT_SLOT, REPLAY_ENTRIES, REPLAY_EXEC_GROUPS,
-    REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS,
+    REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_CRITICAL_PATH_SVM_NS, REPLAY_CURRENT_SLOT, REPLAY_ENTRIES,
+    REPLAY_EXEC_GROUPS, REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS,
     REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS, REPLAY_FINALIZE_SLOT_NS,
     REPLAY_FIRST_GAP_ABOVE_FRONTIER, REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING,
     REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT, REPLAY_LAG_SLOTS, REPLAY_PARENT_STALL,
     REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SCHEDULE_LEVELS, REPLAY_SLOTS,
-    REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_TAKE_SLOT_NS,
-    REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, TIP_SLOTS_PER_SEC,
+    REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT,
+    REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS,
+    TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -130,7 +133,19 @@ struct SlotProfile {
     execute_ns: u64,
     execute_check_ns: u64,
     execute_svm_ns: u64,
+    /// Phase 0: nanoseconds of `execute_svm_ns` spent in the store load path
+    /// (the SVM callback's `OverlayStore::get`), and the load count. Load
+    /// fraction = svm_load_ns / execute_svm_ns sizes the W2 read cache.
+    svm_load_ns: u64,
+    svm_load_count: u64,
     critical_path_svm_ns: u64,
+    /// Phase 0: the true-DAG critical path — the longest weighted (svm_ns)
+    /// write-conflict chain through the slot. This is the floor a continuous
+    /// dataflow scheduler (agave's unified scheduler, W4) approaches, vs the
+    /// bulk-synchronous `critical_path_svm_ns` (sum of per-level maxima) the
+    /// level-barrier scheme is bounded by. True-DAG ceiling =
+    /// execute_svm_ns / critical_path_dag_ns.
+    critical_path_dag_ns: u64,
     execute_commit_ns: u64,
     commit_collect_ns: u64,
     apply_writes_ns: u64,
@@ -155,9 +170,14 @@ impl SlotProfile {
         self.execute_ns = self.execute_ns.saturating_add(other.execute_ns);
         self.execute_check_ns = self.execute_check_ns.saturating_add(other.execute_check_ns);
         self.execute_svm_ns = self.execute_svm_ns.saturating_add(other.execute_svm_ns);
+        self.svm_load_ns = self.svm_load_ns.saturating_add(other.svm_load_ns);
+        self.svm_load_count = self.svm_load_count.saturating_add(other.svm_load_count);
         self.critical_path_svm_ns = self
             .critical_path_svm_ns
             .saturating_add(other.critical_path_svm_ns);
+        self.critical_path_dag_ns = self
+            .critical_path_dag_ns
+            .saturating_add(other.critical_path_dag_ns);
         self.execute_commit_ns = self
             .execute_commit_ns
             .saturating_add(other.execute_commit_ns);
@@ -831,15 +851,27 @@ fn replay_slot(
     let levels = schedule_levels(&entry_locks);
     let level_count = levels.iter().copied().max().map(|m| m + 1).unwrap_or(0);
     profile.schedule_levels = profile.schedule_levels.saturating_add(level_count as u64);
-    let mut buckets: Vec<Vec<Vec<SanitizedTransaction>>> = vec![Vec::new(); level_count];
-    for (txs, &level) in entry_txs.into_iter().zip(levels.iter()) {
-        buckets[level].push(txs);
+    let mut buckets: Vec<Vec<(usize, Vec<SanitizedTransaction>)>> = vec![Vec::new(); level_count];
+    for (idx, (txs, &level)) in entry_txs.into_iter().zip(levels.iter()).enumerate() {
+        buckets[level].push((idx, txs));
     }
-    for level_txs in buckets {
-        if !level_txs.is_empty() {
-            execute_and_commit_group(slot, driver, &exec_env, exec_pool, level_txs, &mut profile)?;
+    // Per-entry svm_ns in original entry order, the weights for the true-DAG
+    // critical path computed once after the whole slot executes.
+    let mut svm_ns_by_entry = vec![0u64; entry_locks.len()];
+    for level_group in buckets {
+        if !level_group.is_empty() {
+            execute_and_commit_group(
+                slot,
+                driver,
+                &exec_env,
+                exec_pool,
+                level_group,
+                &mut svm_ns_by_entry,
+                &mut profile,
+            )?;
         }
     }
+    profile.critical_path_dag_ns = critical_path_dag_ns(&entry_locks, &svm_ns_by_entry);
 
     // Freeze the slot: distribute fees, run incinerator, mark SlotHistory, then
     // compute + chain the bank hash. `block_hash` is the slot's last entry hash
@@ -871,22 +903,23 @@ fn execute_and_commit_group(
     driver: &ReplayDriver,
     exec_env: &crate::driver::SlotExecEnv,
     exec_pool: &ThreadPool,
-    group_txs: Vec<Vec<SanitizedTransaction>>,
+    group: Vec<(usize, Vec<SanitizedTransaction>)>,
+    svm_ns_by_entry: &mut [u64],
     profile: &mut SlotProfile,
 ) -> Result<(), ReplayFeedError> {
-    let entry_count = group_txs.len() as u64;
+    let entry_count = group.len() as u64;
     let execute_start = Instant::now();
     // par_iter preserves input order, so collecting keeps entry order for both
     // the first-error scan and the ordered commit.
     let results: Vec<Result<EntryExec, OverlayError>> = exec_pool.install(|| {
-        group_txs
+        group
             .par_iter()
-            .map(|txs| driver.execute_entry(exec_env, slot, txs))
+            .map(|(_, txs)| driver.execute_entry(exec_env, slot, txs))
             .collect()
     });
-    let mut group = Vec::with_capacity(results.len());
+    let mut entries = Vec::with_capacity(results.len());
     for result in results {
-        group.push(result?);
+        entries.push(result?);
     }
     profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(execute_start));
     // Front-C instrumentation: the per-level critical path is the SLOWEST entry
@@ -895,17 +928,22 @@ fn execute_and_commit_group(
     // approach, so execute_svm_ns / critical_path_ns is the parallelism CEILING
     // available to a better scheduler vs the ~3.6x the level-barrier scheme gets.
     let mut level_max_svm = 0u64;
-    for entry in &group {
+    for ((entry_idx, _), entry) in group.iter().zip(entries.iter()) {
         profile.execute_check_ns = profile.execute_check_ns.saturating_add(entry.check_ns);
         profile.execute_svm_ns = profile.execute_svm_ns.saturating_add(entry.svm_ns);
+        profile.svm_load_ns = profile.svm_load_ns.saturating_add(entry.load_ns);
+        profile.svm_load_count = profile.svm_load_count.saturating_add(entry.load_count);
         profile.commit_collect_ns = profile.commit_collect_ns.saturating_add(entry.collect_ns);
         level_max_svm = level_max_svm.max(entry.svm_ns);
+        // Record the per-entry weight in original entry order for the true-DAG
+        // critical path computed once the whole slot has executed.
+        svm_ns_by_entry[*entry_idx] = entry.svm_ns;
     }
     profile.critical_path_svm_ns = profile.critical_path_svm_ns.saturating_add(level_max_svm);
     profile.execute_batches = profile.execute_batches.saturating_add(entry_count);
 
     let commit_start = Instant::now();
-    let applied = driver.commit_group(slot, group)?;
+    let applied = driver.commit_group(slot, entries)?;
     profile.execute_commit_ns = profile
         .execute_commit_ns
         .saturating_add(elapsed_ns(commit_start));
@@ -1126,7 +1164,16 @@ fn maybe_log(
     counter!(REPLAY_APPLY_WRITES_CALLS).increment(stats.profile.apply_writes_calls);
     counter!(REPLAY_STAGED_WRITES).increment(stats.profile.staged_writes);
     counter!(REPLAY_CRITICAL_PATH_SVM_NS).increment(stats.profile.critical_path_svm_ns);
+    counter!(REPLAY_CRITICAL_PATH_DAG_NS).increment(stats.profile.critical_path_dag_ns);
+    counter!(REPLAY_SVM_LOAD_NS).increment(stats.profile.svm_load_ns);
+    counter!(REPLAY_SVM_LOAD_COUNT).increment(stats.profile.svm_load_count);
     counter!(REPLAY_SCHEDULE_LEVELS).increment(stats.profile.schedule_levels);
+    let read_stats = driver.store.take_read_stats();
+    counter!(OVERLAY_GET_HOT).increment(read_stats.get_hot);
+    counter!(OVERLAY_GET_BASE).increment(read_stats.get_base);
+    counter!(OVERLAY_BASE_CACHE_HIT).increment(read_stats.base_cache_hit);
+    counter!(OVERLAY_BASE_CACHE_MISS).increment(read_stats.base_cache_miss);
+    counter!(OVERLAY_BASE_CACHE_EVICTS).increment(read_stats.base_cache_evicts);
     gauge!(REPLAY_CURRENT_SLOT).set(current_slot as f64);
     gauge!(REPLAY_BUFFERED_SLOTS).set(slots.len() as f64);
     gauge!(REPLAY_SLOTS_PER_SEC).set(replay_rate);
@@ -1179,9 +1226,15 @@ fn maybe_log(
         execute_ms = ns_to_ms(stats.profile.execute_ns),
         execute_check_ms = ns_to_ms(stats.profile.execute_check_ns),
         execute_svm_ms = ns_to_ms(stats.profile.execute_svm_ns),
+        svm_load_ms = ns_to_ms(stats.profile.svm_load_ns),
+        load_fraction = (stats.profile.svm_load_ns as f64
+            / (stats.profile.execute_svm_ns.max(1) as f64)),
         critical_path_svm_ms = ns_to_ms(stats.profile.critical_path_svm_ns),
         parallelism_ceiling = (stats.profile.execute_svm_ns as f64
             / (stats.profile.critical_path_svm_ns.max(1) as f64)),
+        critical_path_dag_ms = ns_to_ms(stats.profile.critical_path_dag_ns),
+        dag_ceiling = (stats.profile.execute_svm_ns as f64
+            / (stats.profile.critical_path_dag_ns.max(1) as f64)),
         execute_commit_ms = ns_to_ms(stats.profile.execute_commit_ns),
         commit_collect_ms = ns_to_ms(stats.profile.commit_collect_ns),
         apply_writes_ms = ns_to_ms(stats.profile.apply_writes_ns),

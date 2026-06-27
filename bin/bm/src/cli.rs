@@ -248,6 +248,18 @@ pub struct CliArgs {
     )]
     pub replay_exec_threads: usize,
 
+    /// Byte budget for the W2 base read cache (agave `ReadOnlyAccountsCache`):
+    /// hot base-store accounts are kept deserialized so repeated reads are an
+    /// Arc-clone instead of a rocksdb read + re-allocate. `0` disables it (the
+    /// A/B baseline). Default 2 GiB.
+    #[arg(
+        long,
+        env = "REPLAY_READ_CACHE_BYTES",
+        help_heading = "TVU",
+        default_value_t = 2 * 1024 * 1024 * 1024
+    )]
+    pub read_cache_bytes: usize,
+
     // ---- Spool bootstrap (parallel snapshot+TVU). On the network-fetch path,
     //      TVU spools live turbine to disk while the snapshot downloads; the
     //      leader schedule for that phase comes from RPC `getSlotLeaders`

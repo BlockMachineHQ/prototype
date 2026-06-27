@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{Builder, JoinHandle};
 
@@ -11,6 +12,7 @@ use solana_pubkey::Pubkey;
 use thiserror::Error;
 
 use crate::metrics::{OVERLAY_ACCOUNTS_WRITTEN, OVERLAY_SLOTS_COMMITTED};
+use crate::read_cache::ReadCache;
 
 #[derive(Debug, Error)]
 pub enum OverlayError {
@@ -53,6 +55,31 @@ struct OverlayInner {
     /// touches it.
     pending: Mutex<PendingSlot>,
     flush_error: Mutex<Option<String>>,
+    /// W2 base read cache (agave `ReadOnlyAccountsCache`). `None` disables it —
+    /// the A/B baseline. Caches durable base-store values, invalidated on write.
+    read_cache: Option<ReadCache>,
+    /// Phase 0 read-path counters (cumulative; the feed swaps them to 0 at its
+    /// log cadence and increments the facade counters by the delta — no
+    /// hot-path facade emit). `get_hot`/`get_base` split reads by where they
+    /// were served; the base-cache hit/miss/evict split comes from the cache.
+    read_stats: ReadStats,
+}
+
+#[derive(Default)]
+struct ReadStats {
+    get_hot: AtomicU64,
+    get_base: AtomicU64,
+}
+
+/// A snapshot of the overlay read-path counters accumulated since the last
+/// [`OverlayStore::take_read_stats`] call.
+#[derive(Default)]
+pub struct ReadStatsSnapshot {
+    pub get_hot: u64,
+    pub get_base: u64,
+    pub base_cache_hit: u64,
+    pub base_cache_miss: u64,
+    pub base_cache_evicts: u64,
 }
 
 /// Net write-set buffered for the current slot until `seal_slot`. Keyed by
@@ -86,14 +113,22 @@ enum HotEntry {
 }
 
 impl OverlayStore {
-    pub fn spawn(base: Arc<AccountsStore>, max_hot_accounts: usize) -> (Self, OverlayFlushWorker) {
+    /// `read_cache_bytes` is the W2 base read-cache byte budget; `0` disables it.
+    pub fn spawn(
+        base: Arc<AccountsStore>,
+        max_hot_accounts: usize,
+        read_cache_bytes: usize,
+    ) -> (Self, OverlayFlushWorker) {
         let (flush_tx, flush_rx) = crossbeam_channel::unbounded();
+        let read_cache = (read_cache_bytes > 0).then(|| ReadCache::new(read_cache_bytes));
         let inner = Arc::new(OverlayInner {
             base,
             max_hot_accounts,
             writes: RwLock::new(HashMap::new()),
             pending: Mutex::new(PendingSlot::default()),
             flush_error: Mutex::new(None),
+            read_cache,
+            read_stats: ReadStats::default(),
         });
         let worker_inner = inner.clone();
         let thread = Builder::new()
@@ -106,15 +141,57 @@ impl OverlayStore {
 
     pub fn get(&self, pubkey: &Pubkey) -> StoreResult<Option<OverlayAccount>> {
         if let Some(entry) = self.inner.writes.read().unwrap().get(pubkey).cloned() {
+            self.inner.read_stats.get_hot.fetch_add(1, Ordering::Relaxed);
             return Ok(match entry {
                 HotEntry::Account(account) => Some(account),
                 HotEntry::Deleted { .. } => None,
+            });
+        }
+        self.inner.read_stats.get_base.fetch_add(1, Ordering::Relaxed);
+        // W2: serve a hot account read by many txs from the cache (Arc-clone, no
+        // rocksdb read + re-deserialize). The slot is recomputed from the current
+        // durable frontier so a cache hit is byte-identical to a fresh base read;
+        // only the expensive `account_from_view` deserialize is cached.
+        if let Some(cache) = &self.inner.read_cache {
+            if let Some(account) = cache.load(pubkey) {
+                return Ok(Some(OverlayAccount {
+                    account,
+                    slot: self.inner.base.bank_slot(),
+                    durable: true,
+                }));
+            }
+            return self.inner.base.get(pubkey).map(|view| {
+                view.map(|view| {
+                    let overlay = account_from_view(view, self.inner.base.bank_slot());
+                    cache.store(*pubkey, overlay.account.clone());
+                    overlay
+                })
             });
         }
         self.inner
             .base
             .get(pubkey)
             .map(|view| view.map(|view| account_from_view(view, self.inner.base.bank_slot())))
+    }
+
+    /// Swap the read-path counters to 0 and return the delta since the last
+    /// call. Emitted at the feed's log cadence (not per read) so the hot path
+    /// stays an atomic add. See [`ReadStats`].
+    pub fn take_read_stats(&self) -> ReadStatsSnapshot {
+        let s = &self.inner.read_stats;
+        let cache = self
+            .inner
+            .read_cache
+            .as_ref()
+            .map(|c| c.take_stats())
+            .unwrap_or_default();
+        ReadStatsSnapshot {
+            get_hot: s.get_hot.swap(0, Ordering::Relaxed),
+            get_base: s.get_base.swap(0, Ordering::Relaxed),
+            base_cache_hit: cache.hits,
+            base_cache_miss: cache.misses,
+            base_cache_evicts: cache.evicts,
+        }
     }
 
     /// Stage a batch of account writes for `slot` into the hot map
@@ -143,6 +220,14 @@ impl OverlayStore {
 
         let mut hot = self.inner.writes.write().unwrap();
         for (pubkey, account) in writes {
+            // W2: invalidate the base read cache the instant an account is
+            // written. While its hot entry lives, reads are served from `hot`
+            // (which shadows the cache); once the hot entry is evicted post-flush,
+            // the next base read repopulates the cache from the new durable value
+            // — so a written account can never be served stale.
+            if let Some(cache) = &self.inner.read_cache {
+                cache.remove(&pubkey);
+            }
             if account.lamports() == 0 {
                 hot.insert(
                     pubkey,
@@ -418,6 +503,8 @@ mod tests {
             writes: RwLock::new(HashMap::new()),
             pending: Mutex::new(PendingSlot::default()),
             flush_error: Mutex::new(None),
+            read_cache: None,
+            read_stats: ReadStats::default(),
         });
         (OverlayStore { inner, flush_tx }, flush_rx)
     }

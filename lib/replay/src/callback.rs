@@ -1,4 +1,6 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use agave_feature_set::FeatureSet;
 use solana_account::AccountSharedData;
@@ -15,6 +17,24 @@ pub struct StoreCallback {
     /// recognition + verification gate on the same features agave's bank does
     /// (e.g. `enable_secp256r1_precompile`). Shared so cloning per slot is cheap.
     pub feature_set: Arc<FeatureSet>,
+    /// Phase 0 instrumentation: nanoseconds + call count spent in the store load
+    /// path (`OverlayStore::get`) servicing the SVM's account loads for one entry.
+    /// Read back by `execute_entry` after `load_and_execute` to split `svm_ns`
+    /// into load-vs-execute — the hinge for sizing the W2 read cache. One
+    /// callback per entry per thread, so `Relaxed` is uncontended.
+    pub load_ns: AtomicU64,
+    pub load_count: AtomicU64,
+}
+
+impl StoreCallback {
+    pub fn new(store: Arc<OverlayStore>, feature_set: Arc<FeatureSet>) -> Self {
+        Self {
+            store,
+            feature_set,
+            load_ns: AtomicU64::new(0),
+            load_count: AtomicU64::new(0),
+        }
+    }
 }
 
 impl InvokeContextCallback for StoreCallback {
@@ -51,7 +71,14 @@ impl InvokeContextCallback for StoreCallback {
 
 impl TransactionProcessingCallback for StoreCallback {
     fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
-        let entry = self.store.get(pubkey).ok()??;
+        let start = Instant::now();
+        let loaded = self.store.get(pubkey);
+        self.load_ns.fetch_add(
+            start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+            Ordering::Relaxed,
+        );
+        self.load_count.fetch_add(1, Ordering::Relaxed);
+        let entry = loaded.ok()??;
         Some((entry.account, entry.slot))
     }
 

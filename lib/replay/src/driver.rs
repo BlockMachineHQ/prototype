@@ -11,7 +11,7 @@ use agave_reserved_account_keys::ReservedAccountKeys;
 use agave_syscalls::{
     create_program_runtime_environment_v1, create_program_runtime_environment_v2,
 };
-use solana_account::ReadableAccount;
+use solana_account::{AccountSharedData, ReadableAccount, accounts_equal};
 use solana_builtins::BUILTINS;
 use solana_clock::{Clock, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
 use solana_compute_budget::compute_budget::ComputeBudget;
@@ -177,6 +177,14 @@ struct BankHashState {
     /// Pubkeys written during the current slot — used to decide whether the
     /// incinerator was credited (and must be zeroed at freeze).
     touched: HashSet<Pubkey>,
+    /// W1 deferred-lattice state for the current slot (agave
+    /// `calculate_delta_lt_hash`). `slot_initial` is each modified account's
+    /// pre-slot ("parent") value, captured first-write-wins; `slot_final` is its
+    /// net post-slot value (last-write-wins). At freeze, `mix_slot_delta` folds
+    /// the net delta into `accumulator` ONCE per account — vs the old per-write
+    /// mix, which re-hashed full account data on every write.
+    slot_initial: HashMap<Pubkey, Option<AccountSharedData>>,
+    slot_final: HashMap<Pubkey, AccountSharedData>,
 }
 
 /// Transaction-sanitization parameters derived once from the real active
@@ -263,6 +271,11 @@ pub(crate) struct EntryExec {
     fee: FeeDetails,
     pub(crate) check_ns: u64,
     pub(crate) svm_ns: u64,
+    /// Phase 0: nanoseconds of `svm_ns` spent in the store load path (the SVM
+    /// callback's `OverlayStore::get`), and the number of such loads. Lets the
+    /// feed derive the load fraction of execute time (W2 read-cache sizing).
+    pub(crate) load_ns: u64,
+    pub(crate) load_count: u64,
     pub(crate) collect_ns: u64,
 }
 
@@ -400,6 +413,8 @@ impl ReplayDriver {
                     fee_collector: FeeCollector::default(),
                     signature_count: 0,
                     touched: HashSet::new(),
+                    slot_initial: HashMap::new(),
+                    slot_final: HashMap::new(),
                 }
             }
             DriverSeed::Resume(resume) => {
@@ -427,6 +442,8 @@ impl ReplayDriver {
                     fee_collector: FeeCollector::default(),
                     signature_count: 0,
                     touched: HashSet::new(),
+                    slot_initial: HashMap::new(),
+                    slot_final: HashMap::new(),
                 }
             }
         };
@@ -539,6 +556,10 @@ impl ReplayDriver {
         bh.fee_collector.reset();
         bh.signature_count = 0;
         bh.touched.clear();
+        // W1: reset the per-slot deferred-lattice capture (mix_slot_delta drains
+        // these at the prior freeze; clearing here is the slot-start invariant).
+        bh.slot_initial.clear();
+        bh.slot_final.clear();
         // The parent is the replay frontier, which fork choice only advances onto
         // a confirmed child — so its hash is always in the chain. An absent parent
         // is a logic bug, not a recoverable case (fidelity: assert, don't default).
@@ -561,10 +582,7 @@ impl ReplayDriver {
     }
 
     pub fn refresh_sysvar_cache(&self) {
-        let cb = StoreCallback {
-            store: self.store.clone(),
-            feature_set: self.feature_set.clone(),
-        };
+        let cb = StoreCallback::new(self.store.clone(), self.feature_set.clone());
         let processor = self.processor.read().unwrap();
         processor.reset_sysvar_cache();
         processor.fill_missing_sysvar_cache_entries(&cb);
@@ -618,10 +636,7 @@ impl ReplayDriver {
         txs: &[SanitizedTransaction],
     ) -> Result<EntryExec, OverlayError> {
         self.set_slot(slot);
-        let cb = StoreCallback {
-            store: self.store.clone(),
-            feature_set: self.feature_set.clone(),
-        };
+        let cb = StoreCallback::new(self.store.clone(), self.feature_set.clone());
 
         let config = TransactionProcessingConfig {
             // Agave's BankForks enables this during startup replay above the
@@ -729,6 +744,8 @@ impl ReplayDriver {
             fee: FeeDetails::new(transaction_fee, prioritization_fee),
             check_ns,
             svm_ns,
+            load_ns: cb.load_ns.load(std::sync::atomic::Ordering::Relaxed),
+            load_count: cb.load_count.load(std::sync::atomic::Ordering::Relaxed),
             collect_ns,
         })
     }
@@ -908,9 +925,11 @@ impl ReplayDriver {
 
         let _ = self.apply_writes(slot, writes)?;
 
-        // The lattice now reflects the frozen account state; assemble the hash.
+        // Freeze: fold this slot's net account delta into the lattice ONCE (agave
+        // update_accounts_lt_hash), then assemble the bank hash from it.
         let mut guard = lock_recover(&self.bankhash);
         let bh = &mut *guard;
+        Self::mix_slot_delta(bh);
         let bank_hash = bankhash::bank_hash(
             &parent_hash,
             signature_count,
@@ -949,16 +968,18 @@ impl ReplayDriver {
         Ok(bank_hash)
     }
 
-    /// The single chokepoint for staged account writes: read each account's
-    /// pre-write state from the overlay, mix the change into the lattice
-    /// (`mix_out(old); mix_in(new)`), record it as touched, then stage. Reading
-    /// old-from-overlay BEFORE staging telescopes correctly — repeated writes to
-    /// the same account in a slot net to mix_out(parent_state) + mix_in(final),
-    /// matching agave's per-slot delta (old = parent value, new = slot-final).
+    /// The single chokepoint for staged account writes. Under W1 the lattice mix
+    /// is **deferred to freeze** (`mix_slot_delta`): here we only capture each
+    /// account's pre-slot state ONCE (its parent value, read from the overlay
+    /// before this slot's first write to it — mirroring agave
+    /// `inspect_account_for_accounts_lt_hash`'s first-seen-wins,
+    /// accounts_lt_hash.rs:295) and record its net post-slot value, then stage.
+    /// This replaces the old O(writes) per-write blake3 with agave's O(distinct
+    /// accounts) net delta computed once at freeze.
     fn apply_writes(
         &self,
         slot: Slot,
-        writes: Vec<(Pubkey, solana_account::AccountSharedData)>,
+        writes: Vec<(Pubkey, AccountSharedData)>,
     ) -> Result<ApplyWritesProfile, OverlayError> {
         if writes.is_empty() {
             return Ok(ApplyWritesProfile::default());
@@ -968,8 +989,16 @@ impl ReplayDriver {
         {
             let mut bh = lock_recover(&self.bankhash);
             for (pubkey, new) in &writes {
-                let old = self.store.get(pubkey)?.map(|overlay| overlay.account);
-                bh.accumulator.apply(pubkey, old.as_ref(), Some(new));
+                // Capture the parent value the first time this slot touches the
+                // account (before any write shadows it). Reading the overlay here
+                // returns the pre-slot value: nothing for this pubkey is staged
+                // until `stage_commit` below, and any later level's write to it
+                // finds the key already present and skips the capture.
+                if !bh.slot_initial.contains_key(pubkey) {
+                    let prev = self.store.get(pubkey)?.map(|overlay| overlay.account);
+                    bh.slot_initial.insert(*pubkey, prev);
+                }
+                bh.slot_final.insert(*pubkey, new.clone());
                 bh.touched.insert(*pubkey);
             }
         }
@@ -979,6 +1008,31 @@ impl ReplayDriver {
             calls: 1,
             staged_writes,
         })
+    }
+
+    /// Fold this slot's net accounts-delta lattice hash into the cumulative
+    /// accumulator ONCE, at freeze — a verbatim port of agave
+    /// `Bank::calculate_delta_lt_hash` + `update_accounts_lt_hash`
+    /// (runtime/src/bank/accounts_lt_hash.rs:27-277). Walks the slot's net
+    /// write-set (one entry per modified pubkey); for each: if the account was
+    /// alive before the slot and is byte-equal now (`accounts_equal`), it didn't
+    /// actually change, so skip it; otherwise mix the previous state out and the
+    /// current state in. A zero-lamport `curr` hashes to the lattice identity, so
+    /// a deletion correctly contributes only `mix_out(prev)`. The cumulative
+    /// result is identical to the old per-write mixing (the lattice is
+    /// homomorphic) but costs O(distinct accounts), not O(writes).
+    fn mix_slot_delta(bh: &mut BankHashState) {
+        let slot_final = std::mem::take(&mut bh.slot_final);
+        let mut slot_initial = std::mem::take(&mut bh.slot_initial);
+        for (pubkey, curr) in slot_final {
+            let prev = slot_initial.remove(&pubkey).flatten();
+            // Unmodified this slot (alive before AND byte-equal now) contributes
+            // nothing — agave skips it (accounts_lt_hash.rs:159-163).
+            if prev.as_ref().is_some_and(|prev| accounts_equal(prev, &curr)) {
+                continue;
+            }
+            bh.accumulator.apply(&pubkey, prev.as_ref(), Some(&curr));
+        }
     }
 }
 
