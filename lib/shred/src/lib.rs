@@ -4,7 +4,6 @@ use std::{
 };
 
 use solana_gossip::cluster_info::ClusterInfo;
-use solana_net_utils::PortRange;
 
 pub mod decode;
 pub mod fork_choice;
@@ -20,6 +19,7 @@ pub mod window;
 pub use fork_choice::ForkChoice;
 pub use prefilter::ShredFilterState;
 pub use sigverify::SharedSlotPubkeys;
+pub use socket::TvuIngress;
 pub use window::{ShredWindow, SlotComplete, WindowError};
 
 /// Re-export so binaries can construct `SlotPubkeys` without depending on
@@ -43,17 +43,17 @@ pub struct ShredStage {
 /// survive being cloned across both consumers.
 pub fn spawn(
     cluster_info: &ClusterInfo,
-    port_range: PortRange,
-    num_sockets: usize,
+    ingress: TvuIngress,
     recv_buffer_size: Option<usize>,
     window: ShredWindow,
     exit: Arc<AtomicBool>,
 ) -> std::io::Result<(ShredStage, crossbeam_channel::Receiver<SlotComplete>)> {
-    let bound = socket::bind_tvu(cluster_info, port_range, num_sockets, recv_buffer_size)?;
+    let bound = socket::bind(cluster_info, ingress, recv_buffer_size)?;
     tracing::info!(
-        advertised = %bound.advertised,
+        bound = %bound.advertised,
         sockets = bound.sockets.len(),
-        "TVU sockets bound and advertised",
+        ?ingress,
+        "TVU sockets bound",
     );
 
     let recv = receiver::spawn(&bound.sockets, exit.clone());

@@ -107,10 +107,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // ---- Phase 3: wire the TVU chain manually (mirrors bm_shred::spawn but
     // stops before decode — the observer consumes the verified stream).
-    let bound = bm_shred::socket::bind_tvu(
+    let bound = bm_shred::socket::bind(
         &gossip_table,
-        tvu_port_range,
-        tvu_num_sockets,
+        bm_shred::TvuIngress::Turbine {
+            port_range: tvu_port_range,
+            num_sockets: tvu_num_sockets,
+        },
         tvu_recv_buffer_bytes,
     )?;
     tracing::info!(

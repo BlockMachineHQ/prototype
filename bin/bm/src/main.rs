@@ -19,7 +19,6 @@ use crossbeam_channel::Receiver;
 use solana_clock::{Clock, MAX_PROCESSING_AGE, Slot};
 use solana_epoch_schedule::EpochSchedule;
 use solana_leader_schedule::LeaderSchedule;
-use solana_net_utils::PortRange;
 use solana_pubkey::{Pubkey, pubkey};
 
 /// `SysvarC1ock11111111111111111111111111111111`
@@ -78,6 +77,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         snapshot_connect_timeout,
         snapshot_probe_timeout,
         snapshot_min_peer_kbps,
+        ingress,
+        jito_bind,
         tvu_port_range,
         tvu_num_sockets,
         tvu_recv_buffer_bytes,
@@ -98,6 +99,20 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         bootstrap_repair_max_requests,
         metrics_bind,
     } = cli::CliArgs::parse();
+
+    // The TVU ingress source, resolved once and shared by the spool-phase and
+    // steady-state shred stages. `turbine` binds + advertises; `jito` binds the
+    // private loopback port the proxy forwards to and never advertises TVU.
+    let tvu_ingress = match ingress {
+        cli::Ingress::Turbine => bm_shred::TvuIngress::Turbine {
+            port_range: tvu_port_range,
+            num_sockets: tvu_num_sockets,
+        },
+        cli::Ingress::Jito => bm_shred::TvuIngress::Jito {
+            bind_addr: jito_bind,
+            num_sockets: tvu_num_sockets,
+        },
+    };
 
     // Install the metrics recorder + /metrics server first so every phase is
     // observable from the start. Held in scope for the life of the process; its
@@ -177,8 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             incremental_slot,
             &shreds_dir,
             shred_disk_cap_bytes,
-            tvu_port_range,
-            tvu_num_sockets,
+            tvu_ingress,
             tvu_recv_buffer_bytes,
             &rpc_peers,
             rpc_quorum,
@@ -496,8 +510,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let shred_window = ShredWindow::open(&shreds_dir, shred_disk_cap_bytes, bank_slot)?;
             let (stage, decoded_rx) = bm_shred::spawn(
                 &gossip_table,
-                tvu_port_range,
-                tvu_num_sockets,
+                tvu_ingress,
                 tvu_recv_buffer_bytes,
                 shred_window.clone(),
                 exit.clone(),
@@ -667,8 +680,7 @@ fn start_spool(
     snapshot_slot: Slot,
     shreds_dir: &std::path::Path,
     shred_disk_cap_bytes: u64,
-    tvu_port_range: PortRange,
-    tvu_num_sockets: usize,
+    tvu_ingress: bm_shred::TvuIngress,
     tvu_recv_buffer_bytes: Option<usize>,
     rpc_peers: &[String],
     rpc_quorum: usize,
@@ -682,8 +694,7 @@ fn start_spool(
     let window = ShredWindow::open(shreds_dir, shred_disk_cap_bytes, snapshot_slot)?;
     let (stage, decoded_rx) = bm_shred::spawn(
         &gossip_table,
-        tvu_port_range,
-        tvu_num_sockets,
+        tvu_ingress,
         tvu_recv_buffer_bytes,
         window.clone(),
         exit.clone(),

@@ -15,6 +15,19 @@ use solana_pubkey::Pubkey;
 // ShredWindow::enforce_disk_cap) does not have to tolerate overage in normal runs.
 const DEFAULT_SHRED_DISK_CAP_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
+/// Where TVU shreds are sourced from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Ingress {
+    /// Validator-style: bind + advertise TVU and receive the cluster's turbine
+    /// firehose addressed to us.
+    Turbine,
+    /// Bind the private loopback `--jito-bind` port a local jito-shredstream-proxy
+    /// forwards shreds to, and do NOT advertise TVU. Cuts inbound packet volume
+    /// (and the kernel drops / wrong-window discards that scale with it); gossip
+    /// stays connected for repair-peer discovery.
+    Jito,
+}
+
 #[derive(clap::Parser)]
 #[command(version, about, long_about = None)]
 pub struct CliArgs {
@@ -129,6 +142,31 @@ pub struct CliArgs {
     pub snapshot_min_peer_kbps: u64,
 
     // ---- TVU ingest (Phase 3).
+    /// Shred ingest source. `turbine` (default) binds + advertises TVU. `jito`
+    /// binds the private `--jito-bind` loopback port a local jito-shredstream-proxy
+    /// forwards to and does NOT advertise TVU, so the cluster never sends us the
+    /// turbine firehose — only the proxy's deduplicated forward arrives. Gossip
+    /// stays connected for repair-peer discovery + shred_version.
+    #[arg(
+        long,
+        env = "INGRESS",
+        help_heading = "TVU",
+        value_enum,
+        default_value_t = Ingress::Turbine,
+    )]
+    pub ingress: Ingress,
+
+    /// Loopback address the Jito ShredStream proxy forwards shreds to (only used
+    /// with `--ingress jito`). Must match the proxy's `--dest-ip-ports`.
+    #[arg(
+        long,
+        env = "JITO_BIND",
+        help_heading = "TVU",
+        default_value_t = parse_addr("127.0.0.1:8001").expect("default jito bind must resolve"),
+        value_parser = parse_addr,
+    )]
+    pub jito_bind: SocketAddr,
+
     /// TVU UDP port range. Mirrors agave's validator port range default.
     /// Multi-bind allocates `tvu_num_sockets` sockets within this range
     /// using SO_REUSEPORT.
