@@ -4,27 +4,44 @@
 //! **no Tower** (lockouts / switch proofs / vote-threshold depth) — that layer is
 //! self-restraint for a voting node, governing whether *this* validator may
 //! switch, not which fork is objectively heaviest. An observer reads
-//! `stake_voted_subtree` and the 52% duplicate-confirmation directly.
+//! `stake_voted_subtree` directly.
 //!
-//! Two accountings live side by side and must NOT be conflated:
+//! ## Why subtree weight, not an exact-slot 52% tally
+//!
+//! A prior attempt gated commitment on a per-`(slot, hash)` distinct-voter 52%
+//! tally (agave's optimistic/duplicate confirmation, which credits ONLY the
+//! exact last-voted slot — `cluster_info_vote_listener::track_optimistic_confirmation_vote`).
+//! That WEDGED on mainnet ("confirmed N slots then stalled, block buffered but
+//! never crossing 52%"): a validator's newest vote is spread across adjacent
+//! slots (vote latency, skipped votes), so for many *canonical* slots fewer than
+//! 52% of stake ever has its newest vote on that exact slot number. Agave never
+//! uses that tally to *select* a fork — it selects by `stake_voted_subtree`,
+//! the stake that voted for a slot OR ANY DESCENDANT (`aggregate_slot`,
+//! `stake_voted_subtree = stake_voted_at + Σ children.stake_voted_subtree`,
+//! `heaviest_subtree_fork_choice.rs:863,896`). The subtree sum crosses a
+//! supermajority quickly because essentially the whole voting cluster's newest
+//! vote lands somewhere in the child's subtree.
+//!
+//! So the GATE here is: a child of the frontier may be committed once its
+//! `stake_voted_subtree` exceeds `DUPLICATE_THRESHOLD` (52%) of total active
+//! stake. Because >50% is a strict majority, at most one child can qualify — the
+//! sibling fork can hold <48% and can never overtake — so an irreversible commit
+//! (bm has no rollback) is safe. Confirmation is **latched** monotone: once a
+//! subtree crosses the threshold the slot stays confirmed even if a later
+//! subtract-on-change dips its weight (a voter abandoning the fork bm already
+//! committed cannot un-commit it).
+//!
+//! Two accountings live here:
 //!
 //! 1. **Subtree weight** (agave `aggregate_slot`): latest-vote-only per voter
 //!    with **subtract-on-change** — a voter moving its vote subtracts its stake
 //!    from the old slot and adds it to the new, then both re-aggregate up their
-//!    ancestors (`subtree = stake_at + Σ children.subtree`). Heaviest child wins,
-//!    **lower-slot tiebreak**. Used to PRIORITIZE which fork repair chases before
-//!    confirmation.
+//!    ancestors. `heaviest_child` (heaviest subtree, lower-slot tiebreak) drives
+//!    repair PRIORITIZATION before confirmation.
+//! 2. **Confirmation latch** (`subtree > 52%`): the commit GATE.
 //!
-//! 2. **Duplicate confirmation** (agave `DUPLICATE_THRESHOLD = 0.52`): a monotone,
-//!    distinct-voter stake tally per `(slot, hash)`, byte-for-byte the same shape
-//!    as the validated `bm_replay::oracle` (`VoteStakeTracker`). A `(slot, hash)`
-//!    confirms once its tallied distinct-voter stake exceeds 52% of total active
-//!    stake. Because 52% is a strict majority, at most one hash per slot — and at
-//!    most one child per parent — can ever confirm. This is the GATE: replay
-//!    commits a child only once it confirms.
-//!
-//! The structure is pure (slot/stake/hash math); the feed parses votes and feeds
-//! `(voter, slot, hash)` triples in, while repair reads the canonical chain out.
+//! The structure is pure (slot/stake math); the feed parses votes and feeds
+//! `(voter, slot)` pairs in, while repair reads the heaviest/confirmed chain out.
 //! It lives in `bm-shred` (not `bm-replay`) so both the replay feed (which already
 //! depends on `bm-shred`) and the repair thread can share one
 //! `Arc<Mutex<ForkChoice>>` without a dependency cycle.
@@ -32,10 +49,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use solana_clock::Slot;
-use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 
-use crate::vote_tally::{SlotConfirm, threshold_stake};
+use crate::vote_tally::threshold_stake;
 
 pub struct ForkChoice {
     /// Replay frontier: the last committed (confirmed) slot. Votes/edges at or
@@ -56,13 +72,14 @@ pub struct ForkChoice {
     /// `stake_at[s] + Σ children.subtree` (agave `stake_voted_subtree`), kept
     /// current by `aggregate_up`.
     subtree: HashMap<Slot, u64>,
-    /// Duplicate-confirmation tallies, independent of the subtree accounting.
-    confirm: HashMap<Slot, SlotConfirm>,
+    /// Slots whose subtree has crossed `threshold_stake` at least once — the
+    /// monotone confirmation latch. The commit gate reads this.
+    confirmed: HashSet<Slot>,
     /// Frozen `vote_pubkey → delegated_stake` for the snapshot epoch — the SAME
     /// map the oracle uses. An absent voter is unstaked (contributes 0).
     stakes: HashMap<Pubkey, u64>,
     /// `(total_active_stake * DUPLICATE_THRESHOLD) as u64`, precomputed once. A
-    /// `(slot, hash)` confirms when its tallied stake is strictly greater.
+    /// subtree confirms when its stake is strictly greater.
     threshold_stake: u64,
 }
 
@@ -71,7 +88,7 @@ impl ForkChoice {
     /// `total_stake` is the epoch's total active stake (the confirmation
     /// denominator). With tracking off (both empty/zero) nothing ever confirms,
     /// so the gate would never release — callers must only construct this when
-    /// bank-hash/stake data is present.
+    /// stake data is present (else use the legacy no-fork-choice path).
     pub fn new(root: Slot, stakes: HashMap<Pubkey, u64>, total_stake: u64) -> Self {
         let mut children = HashMap::new();
         children.insert(root, BTreeSet::new());
@@ -82,7 +99,7 @@ impl ForkChoice {
             latest_vote: HashMap::new(),
             stake_at: HashMap::new(),
             subtree: HashMap::new(),
-            confirm: HashMap::new(),
+            confirmed: HashSet::new(),
             stakes,
             threshold_stake: threshold_stake(total_stake),
         }
@@ -100,9 +117,10 @@ impl ForkChoice {
     /// Add a completed block's `(slot → parent)` edge. Idempotent; a conflicting
     /// re-insert is ignored (the feed already halts on a slot reporting two
     /// parents, so the first edge is authoritative here). Votes for `slot` may
-    /// have arrived before its block did — they accumulated in `stake_at`/
-    /// `confirm` keyed by slot, and this links `slot` into the tree and
-    /// propagates its accumulated weight up the now-known parent chain.
+    /// have arrived before its block did — they accumulated in `stake_at` keyed
+    /// by slot, and this links `slot` into the tree and propagates its
+    /// accumulated weight up the now-known parent chain (latching confirmation
+    /// along the way).
     pub fn insert(&mut self, slot: Slot, parent: Slot) {
         if slot <= self.root || self.parents.contains_key(&slot) {
             return;
@@ -113,25 +131,17 @@ impl ForkChoice {
         self.aggregate_up(slot);
     }
 
-    /// Fold one `(voter, voted_slot, attested_hash)` harvested from a replayed or
-    /// peeked block. Updates BOTH the monotone confirmation tally (distinct-voter,
-    /// never subtracts) AND the subtree weight (latest-vote-only, subtract on
-    /// change). Votes at or below root are ignored.
-    pub fn add_vote(&mut self, voter: Pubkey, slot: Slot, hash: Hash) {
+    /// Fold one `(voter, voted_slot)` harvested from a replayed or peeked block
+    /// into the subtree weight: latest-vote-only with subtract-on-change. Votes
+    /// at or below root, and unstaked voters, are ignored (they cannot move the
+    /// heaviest subtree). The attested bank hash is intentionally NOT tracked
+    /// here — fork choice is hash-agnostic (duplicate `(slot, hash)` handling is
+    /// out of scope; the replay oracle verifies the hash post-replay).
+    pub fn add_vote(&mut self, voter: Pubkey, slot: Slot) {
         if slot <= self.root {
             return;
         }
         let stake = self.stakes.get(&voter).copied().unwrap_or(0);
-        let threshold = self.threshold_stake;
-
-        // 1. Confirmation: distinct-voter stake per (slot, hash), monotone.
-        self.confirm
-            .entry(slot)
-            .or_default()
-            .add(voter, hash, stake, threshold);
-
-        // 2. Subtree weight: latest-vote-only with subtract-on-change. Unstaked
-        // voters can't move the subtree, so skip them entirely.
         if stake == 0 {
             return;
         }
@@ -149,10 +159,11 @@ impl ForkChoice {
         self.aggregate_up(slot);
     }
 
-    /// The confirmed child of `parent` (the unique child whose block the cluster
-    /// has duplicate-confirmed), or `None` if no child has confirmed yet. This is
-    /// the replay gate: only a confirmed child may be committed. At most one child
-    /// can cross 52%, but if (impossibly) several did we return the heaviest.
+    /// The confirmed child of `parent` (the unique child whose subtree the
+    /// cluster has driven past 52% stake), or `None` if no child has confirmed
+    /// yet. This is the replay gate: only a confirmed child may be committed. At
+    /// most one child can cross 52% subtree, but if (impossibly) several did we
+    /// return the heaviest.
     pub fn confirmed_child(&self, parent: Slot) -> Option<Slot> {
         let kids = self.children.get(&parent)?;
         kids.iter()
@@ -166,27 +177,44 @@ impl ForkChoice {
     /// returns the lowest child when no votes have landed yet (all weights 0).
     pub fn heaviest_child(&self, parent: Slot) -> Option<Slot> {
         let kids = self.children.get(&parent)?;
-        kids.iter()
-            .copied()
-            .max_by(|&a, &b| self.weight_cmp(a, b))
+        kids.iter().copied().max_by(|&a, &b| self.weight_cmp(a, b))
     }
 
-    /// Whether `slot` is duplicate-confirmed. The root is the trusted starting
-    /// point and is always confirmed.
+    /// Whether `slot`'s subtree has crossed the confirmation threshold (latched).
+    /// The root is the trusted starting point and is always confirmed.
     pub fn is_confirmed(&self, slot: Slot) -> bool {
-        slot == self.root
-            || self
-                .confirm
-                .get(&slot)
-                .is_some_and(|c| c.confirmed().is_some())
+        slot == self.root || self.confirmed.contains(&slot)
+    }
+
+    /// `stake_voted_subtree(slot)` — for observability/tests.
+    pub fn subtree_stake(&self, slot: Slot) -> u64 {
+        self.subtree.get(&slot).copied().unwrap_or(0)
+    }
+
+    /// The confirmation cutoff (`total_active_stake * 0.52`), for diagnostics.
+    pub fn threshold(&self) -> u64 {
+        self.threshold_stake
+    }
+
+    /// `(child, stake_voted_subtree, is_confirmed)` for each child of `parent` —
+    /// the gate's view of why it is or isn't releasing, for the stall diagnostic.
+    pub fn child_weights(&self, parent: Slot) -> Vec<(Slot, u64, bool)> {
+        self.children
+            .get(&parent)
+            .map(|kids| {
+                kids.iter()
+                    .map(|&c| (c, self.subtree_stake(c), self.is_confirmed(c)))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The chain of confirmed slots from root upward, following `confirmed_child`.
     /// Returned as `[root, c1, c2, …]` where consecutive entries are parent/child
     /// (so a jump in slot number is a cluster-skipped gap). Its last element is
-    /// the highest confirmed slot. Repair uses this to (a) bound forward probing
-    /// above the confirmed tip and (b) treat the interior gaps as PROVABLY skipped
-    /// — only confirmed edges justify excluding a slot from repair.
+    /// the highest confirmed slot. Repair uses this to treat the interior gaps as
+    /// PROVABLY skipped — only confirmed edges justify excluding a slot from
+    /// repair.
     pub fn confirmed_chain_from_root(&self) -> Vec<Slot> {
         let mut chain = vec![self.root];
         let mut cur = self.root;
@@ -214,6 +242,15 @@ impl ForkChoice {
     pub fn confirmed_tip(&self) -> Slot {
         let mut cur = self.root;
         while let Some(next) = self.confirmed_child(cur) {
+            cur = next;
+        }
+        cur
+    }
+
+    /// The highest slot on the heaviest chain from root (the heaviest frontier).
+    pub fn heaviest_tip(&self) -> Slot {
+        let mut cur = self.root;
+        while let Some(next) = self.heaviest_child(cur) {
             cur = next;
         }
         cur
@@ -248,18 +285,19 @@ impl ForkChoice {
         }
         self.stake_at.retain(|slot, _| keep.contains(slot));
         self.subtree.retain(|slot, _| keep.contains(slot));
-        self.confirm.retain(|slot, _| keep.contains(slot));
+        self.confirmed.retain(|slot| keep.contains(slot));
         self.latest_vote.retain(|_, slot| keep.contains(slot));
         self.children.entry(new_root).or_default();
         self.root = new_root;
     }
 
     /// Recompute `subtree` for `from` and walk up its ancestors, recomputing each
-    /// (a child's change shifts every ancestor's subtree). Stops at root or the
-    /// first slot not yet linked to a parent — a vote can land before its block,
-    /// in which case the weight waits in `stake_at`/`subtree[from]` until `insert`
-    /// links it and re-aggregates. O(ancestor depth); bounded because the feed
-    /// only ever feeds votes within a small window above the frontier.
+    /// (a child's change shifts every ancestor's subtree) and latching
+    /// confirmation for any slot whose subtree now exceeds the threshold. Stops at
+    /// root or the first slot not yet linked to a parent — a vote can land before
+    /// its block, in which case the weight waits in `stake_at`/`subtree[from]`
+    /// until `insert` links it and re-aggregates. O(ancestor depth); bounded
+    /// because the feed only feeds votes within a small window above the frontier.
     fn aggregate_up(&mut self, from: Slot) {
         let mut cur = Some(from);
         while let Some(s) = cur {
@@ -273,7 +311,34 @@ impl ForkChoice {
                         .sum()
                 })
                 .unwrap_or(0);
-            self.subtree.insert(s, own.saturating_add(kids));
+            let weight = own.saturating_add(kids);
+            self.subtree.insert(s, weight);
+            // Latch confirmation monotone: a strict-majority subtree can never be
+            // overtaken by a sibling, so it is safe to commit irreversibly even
+            // if a later subtract-on-change dips this weight. Two guards keep the
+            // latch sound:
+            //   * Only the FIRST sibling to cross wins — if a sibling is already
+            //     confirmed we never latch this one. A strict majority is unique
+            //     at any instant, but votes accumulate over time, so without this
+            //     a mass defection to a sibling fork could latch both. (In the
+            //     real cluster lockouts forbid that switch; bm models no lockout,
+            //     so it defends explicitly.)
+            //   * Only latch a slot already linked to a parent. A vote can land
+            //     before its block (`s` not yet in `parents`); confirming it then
+            //     would skip the sibling check. `insert` re-aggregates and latches
+            //     it once linked.
+            if s != self.root
+                && weight > self.threshold_stake
+                && !self.confirmed.contains(&s)
+                && let Some(&parent) = self.parents.get(&s)
+            {
+                let sibling_confirmed = self.children.get(&parent).is_some_and(|kids| {
+                    kids.iter().any(|c| *c != s && self.confirmed.contains(c))
+                });
+                if !sibling_confirmed {
+                    self.confirmed.insert(s);
+                }
+            }
             if s == self.root {
                 break;
             }
@@ -295,14 +360,11 @@ impl ForkChoice {
 mod tests {
     use super::*;
 
-    fn h(b: u8) -> Hash {
-        Hash::new_from_array([b; 32])
-    }
     fn pk(b: u8) -> Pubkey {
         Pubkey::new_from_array([b; 32])
     }
-    /// 10 voters, 10 stake each → total 100, threshold = 52. Confirmation needs
-    /// > 52 stake, i.e. ≥ 6 distinct voters (60); 5 (50) is below.
+    /// 10 voters, 10 stake each → total 100, threshold = 52. A subtree confirms
+    /// with > 52 stake, i.e. ≥ 6 distinct voters (60); 5 (50) is below.
     fn stakes_10() -> (HashMap<Pubkey, u64>, u64) {
         let mut m = HashMap::new();
         for i in 0..10u8 {
@@ -315,9 +377,9 @@ mod tests {
     fn votes_below_root_are_ignored() {
         let (stakes, total) = stakes_10();
         let mut fc = ForkChoice::new(100, stakes, total);
-        fc.add_vote(pk(0), 50, h(1));
-        assert!(fc.confirm.is_empty());
+        fc.add_vote(pk(0), 50);
         assert!(fc.stake_at.is_empty());
+        assert!(fc.latest_vote.is_empty());
     }
 
     #[test]
@@ -336,12 +398,80 @@ mod tests {
         let mut fc = ForkChoice::new(100, stakes, total);
         fc.insert(101, 100);
         for i in 0..5u8 {
-            fc.add_vote(pk(i), 101, h(7)); // 50 stake < 52
+            fc.add_vote(pk(i), 101); // 50 stake < 52
         }
         assert_eq!(fc.confirmed_child(100), None);
-        fc.add_vote(pk(5), 101, h(7)); // 60 stake > 52 → confirmed
+        fc.add_vote(pk(5), 101); // 60 stake > 52 → confirmed
         assert_eq!(fc.confirmed_child(100), Some(101));
         assert!(fc.is_confirmed(101));
+    }
+
+    /// THE regression test: votes that name ONLY DESCENDANTS of the frontier's
+    /// child must still confirm that child via subtree weight. The exact-slot
+    /// tally the prior attempt used would leave 101 forever unconfirmed here (no
+    /// vote ever names 101), which is exactly the mainnet wedge.
+    #[test]
+    fn descendant_votes_confirm_the_ancestor_child() {
+        let (stakes, total) = stakes_10();
+        let mut fc = ForkChoice::new(100, stakes, total);
+        fc.insert(101, 100);
+        fc.insert(102, 101);
+        fc.insert(103, 102);
+        // Nobody votes for 101 itself; 6 voters' newest votes are spread across
+        // its descendants 102/103. Subtree(101) = 60 > 52 → 101 confirms.
+        for i in 0..3u8 {
+            fc.add_vote(pk(i), 102);
+        }
+        for i in 3..6u8 {
+            fc.add_vote(pk(i), 103);
+        }
+        assert_eq!(fc.subtree_stake(101), 60);
+        assert_eq!(fc.confirmed_child(100), Some(101));
+        assert!(fc.is_confirmed(101));
+    }
+
+    #[test]
+    fn gap_blocks_propagation_until_relinked() {
+        // Descendant votes only reach an ancestor's subtree through a CONTIGUOUS
+        // chain of inserted edges. With a hole at 102 (not yet inserted), votes on
+        // 103 are stranded and 101 cannot confirm; inserting 102 relinks the chain
+        // and the accumulated weight propagates up so 101 confirms. This is exactly
+        // why the feed re-inserts the harvest window each pass after set_root
+        // pruning — a permanent hole would wedge the gate (subtree stuck at 0).
+        let (stakes, total) = stakes_10();
+        let mut fc = ForkChoice::new(100, stakes, total);
+        fc.insert(101, 100);
+        fc.insert(103, 102); // 103's parent 102 is NOT inserted yet (a gap)
+        for i in 0..6u8 {
+            fc.add_vote(pk(i), 103);
+        }
+        // 103's weight is stranded — it does not reach 101 across the hole.
+        assert_eq!(fc.subtree_stake(101), 0);
+        assert_eq!(fc.confirmed_child(100), None);
+        // Repair fills 102; re-linking propagates 103's 60 stake up to 101.
+        fc.insert(102, 101);
+        assert_eq!(fc.subtree_stake(101), 60);
+        assert_eq!(fc.confirmed_child(100), Some(101));
+    }
+
+    #[test]
+    fn confirmation_latches_despite_later_subtract() {
+        let (stakes, total) = stakes_10();
+        let mut fc = ForkChoice::new(100, stakes, total);
+        fc.insert(101, 100);
+        fc.insert(102, 100); // sibling fork
+        for i in 0..6u8 {
+            fc.add_vote(pk(i), 101); // 60 > 52 → 101 confirmed
+        }
+        assert!(fc.is_confirmed(101));
+        // Voters defect to the sibling 102: subtree(101) drops below threshold,
+        // but the latch holds (bm may already have committed 101).
+        for i in 0..6u8 {
+            fc.add_vote(pk(i), 102);
+        }
+        assert!(fc.subtree_stake(101) <= fc.threshold_stake);
+        assert!(fc.is_confirmed(101));
+        assert_eq!(fc.confirmed_child(100), Some(101));
     }
 
     #[test]
@@ -350,10 +480,10 @@ mod tests {
         let mut fc = ForkChoice::new(100, stakes, total);
         fc.insert(101, 100);
         fc.insert(102, 101);
-        fc.add_vote(pk(0), 101, h(1));
+        fc.add_vote(pk(0), 101);
         assert_eq!(fc.stake_at.get(&101).copied(), Some(10));
         // Same voter moves its latest vote forward to 102: 101 loses the stake.
-        fc.add_vote(pk(0), 102, h(1));
+        fc.add_vote(pk(0), 102);
         assert_eq!(fc.stake_at.get(&101).copied(), Some(0));
         assert_eq!(fc.stake_at.get(&102).copied(), Some(10));
         // Subtree of 101 still includes its child 102's weight.
@@ -367,8 +497,8 @@ mod tests {
         let mut fc = ForkChoice::new(100, stakes, total);
         fc.insert(101, 100);
         fc.insert(102, 101);
-        fc.add_vote(pk(0), 102, h(1));
-        fc.add_vote(pk(0), 101, h(1)); // stale: must not move stake back
+        fc.add_vote(pk(0), 102);
+        fc.add_vote(pk(0), 101); // stale: must not move stake back
         assert_eq!(fc.stake_at.get(&102).copied(), Some(10));
         assert_eq!(fc.stake_at.get(&101).copied().unwrap_or(0), 0);
     }
@@ -380,30 +510,40 @@ mod tests {
         fc.insert(101, 100);
         fc.insert(102, 100);
         // Equal weight → lower slot (101) wins.
-        fc.add_vote(pk(0), 101, h(1));
-        fc.add_vote(pk(1), 102, h(1));
+        fc.add_vote(pk(0), 101);
+        fc.add_vote(pk(1), 102);
         assert_eq!(fc.heaviest_child(100), Some(101));
         // Tip 102 heavier → it wins.
-        fc.add_vote(pk(2), 102, h(1));
+        fc.add_vote(pk(2), 102);
         assert_eq!(fc.heaviest_child(100), Some(102));
     }
 
     #[test]
     fn dead_stub_loses_to_growing_canonical_branch() {
         // root 952; bm received a dead minority child 953 and the canonical 957
-        // (which skipped 954-956). Votes confirm 957; 953 gets none.
+        // (which skipped 954-956). Votes (on 957 and its descendants) confirm the
+        // canonical branch; 953 gets none.
         let (stakes, total) = stakes_10();
         let mut fc = ForkChoice::new(952, stakes, total);
         fc.insert(953, 952); // dead branch
         fc.insert(957, 952); // canonical child, skips 954-956
-        for i in 0..6u8 {
-            fc.add_vote(pk(i), 957, h(9));
+        fc.insert(958, 957);
+        // 4 voters' newest is 957, 2 more moved on to 958. subtree(957)=60 > 52
+        // (confirmed); subtree(958)=20 < 52 (not yet confirmed — confirmation lags
+        // the heaviest tip, the intended near-tip "confirmed commitment" lag).
+        for i in 0..4u8 {
+            fc.add_vote(pk(i), 957);
+        }
+        for i in 4..6u8 {
+            fc.add_vote(pk(i), 958);
         }
         assert_eq!(fc.confirmed_child(952), Some(957));
         assert_eq!(fc.heaviest_child(952), Some(957));
-        // The confirmed chain steps 952 → 957, never touching the dead 953-956.
+        // The confirmed chain steps 952 → 957, never touching the dead 953; 958 is
+        // the heaviest tip but not yet confirmed.
         assert_eq!(fc.confirmed_chain_from_root(), vec![952, 957]);
         assert_eq!(fc.confirmed_tip(), 957);
+        assert_eq!(fc.heaviest_tip(), 958);
     }
 
     #[test]
@@ -414,10 +554,10 @@ mod tests {
         fc.insert(101, 100);
         fc.insert(102, 100);
         for i in 0..6u8 {
-            fc.add_vote(pk(i), 101, h(1));
+            fc.add_vote(pk(i), 101);
         }
         for i in 6..10u8 {
-            fc.add_vote(pk(i), 102, h(1));
+            fc.add_vote(pk(i), 102);
         }
         assert_eq!(fc.confirmed_child(100), Some(101));
         assert!(!fc.is_confirmed(102));
@@ -429,7 +569,7 @@ mod tests {
         let mut fc = ForkChoice::new(100, stakes, total);
         // Confirming votes for 101 arrive before its block is inserted.
         for i in 0..6u8 {
-            fc.add_vote(pk(i), 101, h(1));
+            fc.add_vote(pk(i), 101);
         }
         assert_eq!(fc.confirmed_child(100), None); // not in the tree yet
         fc.insert(101, 100);
@@ -445,13 +585,13 @@ mod tests {
         fc.insert(101, 100); // abandoned sibling of 102
         fc.insert(102, 100);
         fc.insert(103, 102);
-        fc.add_vote(pk(0), 101, h(1));
+        fc.add_vote(pk(0), 101);
         fc.set_root(102);
         assert_eq!(fc.root(), 102);
         assert!(!fc.children.contains_key(&100)); // old root gone
         assert!(!fc.children.contains_key(&101)); // abandoned fork gone
         assert!(fc.children.contains_key(&103)); // kept descendant
-        assert!(fc.parents.get(&102).is_none()); // new root has no parent
+        assert!(!fc.parents.contains_key(&102)); // new root has no parent
         assert!(!fc.stake_at.contains_key(&101)); // its votes dropped
     }
 }

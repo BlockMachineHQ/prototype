@@ -76,8 +76,13 @@ const MAX_REQUESTS_PER_TICK: usize = 2048;
 /// repair builds a lead/buffer ahead of replay instead of completing lock-step.
 /// Applied to data only; one discovery probe per slot is enough.
 const REQUEST_REDUNDANCY: usize = 3;
-/// Steady-state default for the repair target-slot cap.
-const DEFAULT_MAX_REPAIR_TARGET_SLOTS: usize = 1024;
+/// Steady-state default for the repair target-slot cap. Tight on purpose: with
+/// vote-driven fork choice steering repair onto the heaviest/confirmed chain
+/// (`window.repair_targets` orders heaviest-fork-first), a small per-tick budget
+/// is spent on the likely-canonical fork rather than chasing dead-fork remnants.
+/// Bootstrap backfill overrides this with a deep frontier (see
+/// [`RepairConfig::bootstrap`]).
+const DEFAULT_MAX_REPAIR_TARGET_SLOTS: usize = 128;
 /// Steady-state default number of unknown slots above root to proactively probe
 /// each tick so repair can bootstrap an empty window and drive forward catch-up.
 /// Discovery probes are sent BEFORE data-shred requests (see
@@ -88,7 +93,7 @@ const DEFAULT_MAX_REPAIR_TARGET_SLOTS: usize = 1024;
 /// (see [`RepairConfig::bootstrap`]) to a much deeper frontier so the probe marches
 /// from the snapshot slot across the whole `[S, tip]` gap rather than stalling
 /// ~`frontier_probe*4` above the pinned root (window.rs caps the probe scan there).
-const DEFAULT_FRONTIER_PROBE_SLOTS: usize = 512;
+const DEFAULT_FRONTIER_PROBE_SLOTS: usize = 32;
 const MAX_MISSING_PER_SLOT: usize = 128;
 /// Keep exploring unverified peers until the verified pool reaches this size, so
 /// load spreads thinly (each peer throttles us if hit too hard). More verified
@@ -613,13 +618,20 @@ fn send_repair_requests(
     // skipped slot number forever. The two locks never nest: we drop fork choice
     // before `repair_targets` takes the window lock. Empty when fork choice is
     // absent (bootstrap repair), preserving the legacy root-anchored blind probe.
-    let confirmed_chain = fork_choice
-        .map(|fc| fc.lock().unwrap().confirmed_chain_from_root())
+    let (heaviest_chain, confirmed_chain) = fork_choice
+        .map(|fc| {
+            let guard = fc.lock().unwrap();
+            (
+                guard.heaviest_chain_from_root(),
+                guard.confirmed_chain_from_root(),
+            )
+        })
         .unwrap_or_default();
     let targets = window.repair_targets(
         config.max_target_slots,
         MAX_MISSING_PER_SLOT,
         config.frontier_probe_slots,
+        &heaviest_chain,
         &confirmed_chain,
     );
     record_repair_targets(&targets, stats);

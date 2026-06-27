@@ -574,12 +574,12 @@ fn select_next(
 
 /// Peek completed buffered blocks in `(frontier, frontier + HARVEST_WINDOW]` and
 /// fold their vote transactions into fork choice, so the canonical child of the
-/// frontier can duplicate-confirm before bm commits it. Each completed slot is
-/// peeked at most once (`harvested`), giving the accepted ~2× deshred of those
+/// frontier can cross 52% SUBTREE stake before bm commits it. Each completed slot
+/// is peeked at most once (`harvested`), giving the accepted ~2× deshred of those
 /// slots — cheap vs execution, and bounded to the window. Vote extraction is
-/// ALT-free (votes carry their account in static keys), so peeking a slot bm has
-/// not yet prepared sysvars/ALTs for is safe. The window lock is released by
-/// `peek_entries` before fork choice is locked, so the two locks never nest.
+/// ALT-free (votes carry their account in static keys, legacy AND v0), so peeking
+/// a slot bm has not yet prepared sysvars/ALTs for is safe. The window lock is
+/// released by `peek_entries` before fork choice is locked, so the two never nest.
 fn harvest_votes(
     frontier: Slot,
     window: &ShredWindow,
@@ -588,20 +588,39 @@ fn harvest_votes(
     harvested: &mut HashSet<Slot>,
 ) {
     let hi = frontier.saturating_add(HARVEST_WINDOW);
-    let pending: Vec<Slot> = slots
+    let window_slots: Vec<(Slot, Slot)> = slots
         .range(frontier.saturating_add(1)..=hi)
-        .map(|(&slot, _)| slot)
-        .filter(|slot| !harvested.contains(slot))
+        .map(|(&slot, &parent)| (slot, parent))
         .collect();
-    for slot in pending {
+
+    // Re-link the window's buffered (slot → parent) edges into fork choice every
+    // pass. `set_root` prunes the tree to the new root's subtree on each commit,
+    // but a completed slot is delivered (and inserted) only ONCE — so a slot that
+    // was pruned while disconnected (a gap below it not yet repaired) is never
+    // re-inserted, leaving permanent holes that stop descendant votes from
+    // propagating up to the frontier's child (`stake_voted_subtree` stays 0 and
+    // the gate wedges). `insert` is idempotent, so re-linking the bounded window
+    // each pass heals the tree as repair fills gaps, at negligible cost.
+    {
+        let mut fc = fork_choice.lock().unwrap();
+        for &(slot, parent) in &window_slots {
+            fc.insert(slot, parent);
+        }
+    }
+
+    for (slot, _) in window_slots {
+        if harvested.contains(&slot) {
+            continue;
+        }
         match window.peek_entries(slot) {
             Ok(Some(entries)) => {
                 let mut fc = fork_choice.lock().unwrap();
                 for entry in &entries {
                     for tx in &entry.transactions {
-                        if let Some((voter, voted_slot, hash)) = oracle::vote_bank_hash_versioned(tx)
+                        if let Some((voter, voted_slot, _hash)) =
+                            oracle::vote_bank_hash_versioned(tx)
                         {
-                            fc.add_vote(voter, voted_slot, hash);
+                            fc.add_vote(voter, voted_slot);
                         }
                     }
                 }
@@ -1098,7 +1117,6 @@ mod tests {
 
     use std::collections::HashMap;
 
-    use solana_hash::Hash;
     use solana_pubkey::Pubkey;
 
     fn stakes_10() -> (HashMap<Pubkey, u64>, u64) {
@@ -1111,7 +1129,7 @@ mod tests {
     fn confirm(fc: &Mutex<ForkChoice>, slot: Slot, voters: u8) {
         let mut g = fc.lock().unwrap();
         for i in 0..voters {
-            g.add_vote(Pubkey::new_from_array([i; 32]), slot, Hash::new_from_array([1; 32]));
+            g.add_vote(Pubkey::new_from_array([i; 32]), slot);
         }
     }
 

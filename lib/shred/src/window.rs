@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -355,13 +355,20 @@ impl ShredWindow {
     /// confirmed edge is provably absent on the canonical fork, so those slots are
     /// excluded from repair, and forward probing starts above the confirmed tip
     /// instead of root+1 — this is what stops repair endlessly chasing
-    /// cluster-skipped slots. Pass an empty slice (bootstrap, no fork choice) to
-    /// get the legacy root-anchored blind probe.
+    /// cluster-skipped slots. `heaviest_chain` is the heaviest fork-choice chain
+    /// from root; targets whose parent lies on it (plus the forward probe) are
+    /// emitted FIRST, so the caller's bounded per-tick request budget is spent on
+    /// the likely-canonical fork before any dead-fork remnant — agave's
+    /// `get_best_orphans`/`get_best_shreds` weighted traversal
+    /// (`repair_weighted_traversal.rs`) reduced to chain membership. Pass empty
+    /// slices (bootstrap, no fork choice) to get the legacy root-anchored blind
+    /// probe with no reordering.
     pub fn repair_targets(
         &self,
         max_slots: usize,
         max_missing_per_slot: usize,
         frontier_probe: usize,
+        heaviest_chain: &[Slot],
         confirmed_chain: &[Slot],
     ) -> Vec<RepairTarget> {
         let inner = self.inner.lock().unwrap();
@@ -380,6 +387,7 @@ impl ShredWindow {
                 skipped.insert(gap);
             }
         }
+        let heaviest: HashSet<Slot> = heaviest_chain.iter().copied().collect();
 
         let mut wanted: BTreeSet<Slot> = inner
             .slots
@@ -416,12 +424,14 @@ impl ShredWindow {
         // tip (not root) means once the canonical chain confirms past a skipped
         // run, the probe marches forward instead of re-probing the dead gap every
         // tick. The window slides forward automatically as replay advances root.
+        let mut probe: BTreeSet<Slot> = BTreeSet::new();
         let mut slot = confirmed_tip.saturating_add(1);
         let mut probed = 0usize;
         let mut scanned = 0usize;
         let max_scan = frontier_probe.saturating_mul(4);
         while probed < frontier_probe && scanned < max_scan {
             if !inner.slots.contains_key(&slot) {
+                probe.insert(slot);
                 wanted.insert(slot);
                 probed += 1;
             }
@@ -429,8 +439,28 @@ impl ShredWindow {
             scanned += 1;
         }
 
-        wanted
+        // Order heaviest-fork-first: a wanted slot is high priority if it extends
+        // the heaviest chain (its parent is on that chain) or it is a forward
+        // probe; everything else (dead-fork remnants, unknown parents) trails. The
+        // caller drains targets in order against a fixed per-tick request budget,
+        // so this is what starves dead forks of repair bandwidth.
+        let is_priority = |slot: Slot| -> bool {
+            if probe.contains(&slot) {
+                return true;
+            }
+            match inner.slots.get(&slot).and_then(|meta| meta.parent_slot) {
+                Some(parent) => heaviest.contains(&parent),
+                None => false,
+            }
+        };
+        let (mut priority, mut rest): (Vec<Slot>, Vec<Slot>) =
+            wanted.into_iter().partition(|&slot| is_priority(slot));
+        priority.sort_unstable();
+        rest.sort_unstable();
+
+        priority
             .into_iter()
+            .chain(rest)
             .take(max_slots)
             .map(|slot| {
                 if let Some(meta) = inner.slots.get(&slot) {
@@ -1081,11 +1111,11 @@ mod tests {
         let window = ShredWindow::open(&dir, 1024 * 1024, 100).unwrap();
 
         // Without a probe an empty window has nothing to repair → no bootstrap.
-        assert!(window.repair_targets(128, 16, 0, &[]).is_empty());
+        assert!(window.repair_targets(128, 16, 0, &[], &[]).is_empty());
 
         // With a probe, the next N unknown slots above root become targets, each
         // a HighestWindowIndex(slot, 0) request to discover whether it exists.
-        let targets = window.repair_targets(128, 16, 4, &[]);
+        let targets = window.repair_targets(128, 16, 4, &[], &[]);
         let slots: Vec<_> = targets.iter().map(|target| target.slot).collect();
         assert_eq!(slots, vec![101, 102, 103, 104]);
         assert!(
@@ -1096,7 +1126,7 @@ mod tests {
 
         // max_slots still caps the total fan-out.
         let capped: Vec<_> = window
-            .repair_targets(2, 16, 4, &[])
+            .repair_targets(2, 16, 4, &[], &[])
             .iter()
             .map(|target| target.slot)
             .collect();
@@ -1114,7 +1144,7 @@ mod tests {
 
         // Probe targets the next unknown slots ABOVE the confirmed tip (105),
         // never re-probing the skipped 101-104.
-        let targets = window.repair_targets(128, 16, 4, &confirmed);
+        let targets = window.repair_targets(128, 16, 4, &confirmed, &confirmed);
         let slots: Vec<_> = targets.iter().map(|target| target.slot).collect();
         assert_eq!(slots, vec![106, 107, 108, 109]);
 
