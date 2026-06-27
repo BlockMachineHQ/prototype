@@ -59,7 +59,7 @@ struct SlotMeta {
 }
 ```
 
-### Our landing store (proposed; `sharded-shred-landing-store-discussion.md` §8)
+### Our landing store (proposed; `../design/landing-store.md` §8)
 
 ```rust
 // in-memory; rebuilt from segment scan on restart (no RocksDB)
@@ -247,7 +247,7 @@ index rather than adding a separate replay read.
 
 Agave's index *is* RocksDB: durable, authoritative, survives restart. Ours is
 in-memory (`SlotIndex` + `ShredIndex`), rebuilt by scanning segments on restart
-(`sharded-shred-landing-store-discussion.md` §16). The decision that actually
+(`../design/landing-store.md` §16). The decision that actually
 matters is **how much of `(A)` we recompute from a cold segment scan vs.
 checkpoint to disk** — `consumed` / `completed_data_indexes` / `last_index` per
 slot are cheap to recompute but grow with retained bytes.

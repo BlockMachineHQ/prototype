@@ -29,11 +29,15 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
   cluster-confirmed canonical child of the frontier (agave's 52%
   `DUPLICATE_THRESHOLD`), so dead/abandoned branches and cluster-skipped slots are
   never replayed.
-- **Replay throughput**: steady **~2.1–2.3 slots/s** (≈ the cluster's production
-  rate) via a dependency-level parallel scheduler — up from ~1.0 slots/s with the
-  prior serial grouping.
-- **Repair**: decoupled and self-throttling; sustains forward catch-up well above
-  the prior fixed-budget ceiling.
+- **Replay throughput**: steady **~2.1–2.3 slots/s** at small lag (≈ the cluster's
+  production rate) via a dependency-level parallel scheduler — up from ~1.0 slots/s
+  with the prior serial grouping. This is *steady-state tracking*, where the live
+  stream feeds the replay frontier; bootstrap-closing a large cold-start gap (a slow
+  download+unpack leaving the snapshot thousands of slots behind the tip) is a
+  separate, harder regime bounded by old-slot repair throughput and may not converge.
+- **Repair**: decoupled and pool-scaled (per-tick budget grows with the verified-peer
+  pool); a deep-frontier bootstrap config backfills `[snapshot, tip]` during the
+  download, a shallow steady-state config coexists with replay.
 - **Resumable**: a restart resumes from a persisted lattice checkpoint in **~9 s**
   (vs a ~17 min re-extract or full re-replay).
 
@@ -103,6 +107,8 @@ phases.
 
 ## Documentation
 
+- [`PROGRESS.md`](PROGRESS.md) — **current plane state**: what's landed, what's in
+  flight, and the open decisions. Start here for status.
 - [`CLAUDE.md`](CLAUDE.md) — architecture, module map, runtime phases, replay
   fidelity, and the non-negotiable fidelity discipline.
 - `docs/architecture/` — how `bm` is built today (`replay-index.md`).

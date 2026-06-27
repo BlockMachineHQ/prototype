@@ -37,9 +37,19 @@ execute parallelism ~2× → ~3.5× — bounded near the ~4× hot-account-chain 
 measured in Front C); and **repair decoupling** (pool-scaled budget +
 probe-first discovery + request redundancy + a deep frontier window). Together
 they take replay from ~1.0 to a steady **~2.1–2.3 slots/s ≈ the cluster's
-production rate**, all with `mismatched=0`. There is no gRPC server today; the
-Yellowstone proto types still compile via `lib/wire` for an eventual streaming
-binary, but nothing serves them.
+production rate** at small lag, all with `mismatched=0`.
+
+That rate is **steady-state tracking**, where the live shred stream feeds the
+replay frontier directly. Bootstrap-closing a *large* cold-start gap — a slow
+download+unpack that leaves the snapshot thousands of slots behind the live tip —
+is a **distinct, harder regime**: the live stream cannot backfill old slots, so
+catch-up is bounded by *old-slot repair* throughput (≈1–1.6 slots/s on the
+12-core host, below the ~2.5/s tip), and a multi-thousand-slot gap may not
+converge. bm tracks the tip at small lag; it does not bootstrap-close an
+arbitrary gap. The parallel-bootstrap spool (below) exists precisely to keep the
+hand-off gap small. There is no gRPC server today; the Yellowstone proto types
+still compile via `lib/wire` for an eventual streaming binary, but nothing serves
+them.
 
 ## Build & run
 
@@ -200,6 +210,25 @@ bin/
                            live tip + refreshes the leader map (vs bm's stale-snapshot
                            anchor).
 
+  fork-probe/            Snapshot-free, replay-free fork-choice diagnostic. Ingests
+                         the live shred stream (turbine OR the Jito loopback,
+                         `--ingress jito`), bootstraps the frozen vote-stake weights
+                         from RPC (getVoteAccounts), and runs the SAME
+                         `bm_shred::fork_choice` subtree-weight gate the replayer
+                         uses — WITHOUT a snapshot, store, or SVM. Fast R&D loop for
+                         fork-choice behavior (confirmation lag, fork avoidance,
+                         would-be repair targets) against live mainnet. NOT a
+                         validator/replayer.
+    src/main.rs            Wires gossip + receiver → prefilter → sigverify → decode →
+                           fork tracker; ctrl-c / --duration shutdown.
+    src/cli.rs             CliArgs (clap) — Gossip / TVU mirror bin/bm; adds the
+                           Jito ingress + RPC vote-stake bootstrap flags.
+    src/votes.rs           Standalone vote-tx parser (vote_bank_hash_versioned) →
+                           (voter, voted_slot) pairs fed to fork choice.
+    src/tracker.rs         Fork tracker: bootstrap_anchor (root below the lowest
+                           received block) / report (confirmed tip, confirmation lag,
+                           forks avoided, would-be repair targets) / prune / harvest.
+
   store-lt-check/        Offline store diagnostic (no gossip/replay). Opens an
                          extracted rocksdb store read-only + the incremental
                          archive's manifest and cross-checks them: --meta-only
@@ -299,23 +328,42 @@ lib/
                            slots > root plus a forward "frontier probe" that lets
                            repair bootstrap an empty window.
     src/repair.rs          UDP repair (single bmRepair thread). Each tick builds
-                           repair_targets and sends WindowIndex / HighestWindowIndex
-                           requests (signed RepairProtocol). Prefers pong-verified
-                           peers (unverified peers ping-challenge + drop the first
-                           request). Responses sigverified → window → SlotComplete.
-                           Drives forward catch-up when live turbine is out of the
-                           prefilter's [root, root+1024] window.
+                           repair_targets (heaviest/confirmed-chain-first via fork
+                           choice, so it fills the canonical fork + skips cluster-
+                           skipped gaps) and sends WindowIndex / HighestWindowIndex
+                           requests (signed RepairProtocol). Per-tick send budget
+                           SCALES with the pong-verified peer pool; each missing data
+                           shred is fanned to REQUEST_REDUNDANCY peers (first response
+                           wins) to beat tail-shred latency. Prefers verified peers
+                           (unverified ping-challenge + drop the first request).
+                           Responses sigverified → window → SlotComplete. Two configs:
+                           RepairConfig::bootstrap (deep-frontier, full-tilt —
+                           backfills [snapshot, tip] during the download while replay
+                           is idle, retired at hand-off) vs ::steady_state (shallow
+                           128-frontier — coexists with replay so it does not starve
+                           the exec pool). Drives forward catch-up when the live
+                           stream is out of the prefilter's [root, root+1024] window.
     src/fork_choice.rs     ForkChoice — slot-keyed HeaviestSubtreeForkChoice minus
-                           Tower: latest-vote subtree weight (subtract-on-change,
-                           lower-slot tiebreak) + a 52% duplicate-confirmation tally.
-                           Shared Arc<Mutex<>> between the replay feed (inserts
-                           slots, feeds votes, reads confirmed_child) and repair
-                           (snapshots the confirmed chain to skip cluster-skipped
-                           gaps). Lives here so both share it without a dep cycle.
-    src/vote_tally.rs      VoteStakeTracker (SlotConfirm + threshold_stake) — the
-                           per-(slot,hash) distinct-voter 52% tally, shared by
-                           fork_choice AND bm_replay::oracle so the confirmation
-                           logic is defined once.
+                           Tower. Latest-vote subtree weight (subtract-on-change,
+                           lower-slot tiebreak); the commit GATE is a monotone
+                           confirmation latch — a child confirms once its
+                           stake_voted_subtree crosses 52% (a child's stake OR ANY
+                           descendant's). A prior exact-slot (slot,hash) 52% tally
+                           WEDGED mainnet — newest votes spread across adjacent slots
+                           so canonical slots never hit 52% on the exact slot number;
+                           see docs/design/vote-driven-fork-choice.md. Shared
+                           Arc<Mutex<>> between the replay feed (inserts slots, feeds
+                           votes, reads confirmed_child) and repair (snapshots the
+                           heaviest + confirmed chains to prioritize the canonical
+                           fork and skip cluster-skipped gaps). Lives here so both
+                           share it without a dep cycle.
+    src/vote_tally.rs      threshold_stake (the 52% DUPLICATE_THRESHOLD cutoff) +
+                           SlotConfirm (agave VoteStakeTracker: a per-(slot,hash)
+                           distinct-voter stake tally). threshold_stake is shared by
+                           fork_choice (its subtree gate) AND bm_replay::oracle; the
+                           SlotConfirm tally itself is used by the oracle for
+                           per-(slot,hash) cluster-hash reconciliation — the cutoff
+                           is defined once here.
     src/lib.rs             spawn wires receiver → prefilter → sigverify → decode.
                            ShredStage::join + attach_thread fold the replay feed and
                            repair threads into the join set.
@@ -356,8 +404,11 @@ lib/
     src/feed.rs            spawn_feed — consumes SlotComplete, buffers (slot →
                            parent), and commits ONLY the fork-choice confirmed child
                            of the frontier (harvest_votes peeks buffered descendant
-                           blocks for the confirming votes; select_next gates on 52%
-                           duplicate-confirmation). For the chosen slot: take_slot →
+                           blocks for the confirming votes; select_next gates on the
+                           52% stake_voted_subtree confirmation latch). A paused
+                           frontier self-classifies (child-block-missing vs on-disk-
+                           but-descendant-votes-not-yet-harvested). For the chosen
+                           slot: take_slot →
                            sanitize_and_verify_entry (resolves ALTs via alt.rs) →
                            driver.execute_entry/commit_group → finalize_slot, then
                            advances current_slot, bumps prefilter root/max_slot,
@@ -407,27 +458,40 @@ lib/
 
 ## Runtime phases (`bin/bm/src/main.rs`)
 
-1. **Snapshot.** Probe `<ledger_dir>/extracted/db/`; if `bank_slot != 0`, reuse
-   the store (gossip + download + unpack skipped). Else if `find_archive` returns
-   a local `snapshot-*.tar.zst`, unpack it. Else: `GossipTable::connect`,
-   `wait_for_peers`, `discover` (parallel RPC probes for the consensus
-   `(slot, hash)`), `shutdown()` gossip **before** the long download (to bound the
-   gossip subsystem's RSS growth over the multi-minute download), then `fetch` +
-   `unpack`. End state: `Arc<AccountsStore>`.
+The `bm_phase` gauge tracks these (0 Idle → 6 Replay).
+
+1. **Snapshot acquisition.** Probe `<ledger_dir>/extracted/db/`; if `bank_slot != 0`,
+   reuse the store (gossip + download + unpack skipped). Else if `find_archive`
+   returns a local `snapshot-*.tar.zst` pair, unpack it. Else (network fetch):
+   `GossipTable::connect`, `wait_for_peers`, `discover` (parallel RPC probes for the
+   consensus `(slot, hash)`), then **parallel bootstrap** — keep gossip ALIVE and
+   `start_spool`: spool the live shred stream (turbine or `--ingress jito`) to the
+   on-disk window AND (if `--repair`) run **bootstrap repair** (deep-frontier,
+   full-tilt) to backfill `[snapshot_slot, tip]` *while the download runs*, so the
+   hand-off gap stays small. Then `fetch` + `unpack`. End state: `Arc<AccountsStore>`.
+   (Keeping gossip alive reintroduces the CRDS RSS growth the old serial path dodged
+   — an accepted cost; the spool collapses the otherwise-multi-hour repair catch-up
+   to a small seed gap.)
 2. **Leader schedule.** Deserialize Clock + EpochSchedule from the store;
-   `build_leader_schedule` parses the incremental archive's manifest for the
-   frozen epoch stakes → `build_from_epoch_stakes` → a `SlotPubkeys` map that
-   matches the cluster. Empty map → fail fast (it would silently discard every
-   shred).
-3. **Replay driver.** `OverlayStore::spawn` (+ flush worker) and
-   `ReplayDriver::new` + `refresh_sysvar_cache`, before TVU so ingest can feed it.
-4. **Re-connect gossip** for the TVU phase (the snap-phase table was consumed by
-   `shutdown()` to bound RSS over the download).
-5. **TVU ingest + replay + repair.** `ShredWindow::open`, `bm_shred::spawn`,
-   populate `slot_pubkeys`, `set_root(bank_slot)` + `set_max_slot(+1024)`.
-   `spawn_feed` replays completed slots in order. If `--repair`,
-   `repair::spawn` drives forward catch-up. Block on ctrl-c / 24 h watchdog, then
-   flip the exit flag, join, `shutdown()` gossip.
+   `build_leader_schedule` parses the snapshot manifest's frozen epoch stakes →
+   `build_from_epoch_stakes` → a `SlotPubkeys` map that matches the cluster (empty
+   map → fail fast; it would silently discard every shred). The manifest is
+   MANDATORY (frozen stakes + bank-hash seed) and must stay alongside the store.
+3. **Replay driver.** `OverlayStore::spawn` (+ flush worker) + `ReplayDriver::new`
+   + `refresh_sysvar_cache`. The driver seed is RESUME (a persisted lattice
+   checkpoint), PRISTINE (fresh manifest seed for a just-unpacked store), or a
+   fail-fast for a forward store with no valid checkpoint.
+4. **Hand-off / re-connect.** On the spool path: retire the tip tracker + bootstrap
+   repair, harvest the spool **seed** (every slot completed during the download) for
+   the feed, and hand the already-warm gossip + shred stage + window to phase 5. On
+   the reuse / local-archive path: re-join gossip and `bm_shred::spawn` a fresh shred
+   stage.
+5. **Replay + steady-state repair.** Populate `slot_pubkeys`, `set_root(bank_slot)`
+   + `set_max_slot(+1024)`. Start the gossip-vote **tip proxy**, the shared
+   **fork choice**, and `spawn_feed` (replays the confirmed child of the frontier in
+   order). If `--repair`, a fresh `RepairConfig::steady_state` repair coexists with
+   replay. Block on ctrl-c / 24 h watchdog, then flip the exit flag, join,
+   `shutdown()` gossip.
 
 ## Replay fidelity
 
@@ -524,8 +588,9 @@ Prose docs live under `docs/`:
 - **`docs/architecture/`** — how `bm` is built today.
   - `replay-index.md` — index requirements that shaped the store/replay path.
 - **`docs/design/`** — proposals + reasoning behind the architecture:
-  `landing-store.md`, `shred-spool.md`,
-  `shred-storage.md`, `reception-probe.md`, `egress-shaping.md`,
+  `vote-driven-fork-choice.md` (the landed subtree-weight confirmation gate + why
+  the prior exact-slot `(slot,hash)` 52% tally wedged mainnet), `landing-store.md`,
+  `shred-spool.md`, `shred-storage.md`, `reception-probe.md`, `egress-shaping.md`,
   `fast-catchup-bootstrap.md`, `multicore-replay.md`,
   `resumable-replay-checkpoint.md`, `catchup-throughput.md` (the
   bottleneck-chasing session: repair decoupling, the replay dependency-level
