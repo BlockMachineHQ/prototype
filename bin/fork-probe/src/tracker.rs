@@ -113,6 +113,8 @@ fn report(
     fork_choice: &Mutex<ForkChoice>,
     tip: &AtomicU64,
 ) {
+    bootstrap_anchor(t, fork_choice);
+
     // Re-link every tracked edge into fork choice (idempotent) so a slot pruned
     // while disconnected, then refilled, re-propagates its descendant votes —
     // exactly bm's feed re-link (set_root prunes; completions deliver once).
@@ -225,6 +227,29 @@ fn report(
         would_be_repair_targets = would_be_targets,
         "fork-probe report",
     );
+}
+
+/// On a live stream with no replay/repair, the lowest block we receive starts at
+/// the live edge — far ABOVE the initial tip-behind fork-choice root, so root has
+/// no children and nothing can ever confirm (the harvest window sits just above
+/// `confirmed_tip == root` and never reaches the blocks). Anchor the root just
+/// below the lowest received block (its parent) so the received chain has a base
+/// to confirm upward from. Self-limiting: once `prune` advances root above this
+/// base, the `base > root` guard stops firing.
+fn bootstrap_anchor(t: &mut Tracker, fork_choice: &Mutex<ForkChoice>) {
+    let Some((&lowest, &base)) = t.completed.iter().next() else {
+        return;
+    };
+    let root = fork_choice.lock().unwrap().root();
+    if base > root && lowest > base {
+        fork_choice.lock().unwrap().set_root(base);
+        t.completed.retain(|&s, _| s >= base);
+        t.children.retain(|&s, _| s >= base);
+        for kids in t.children.values_mut() {
+            kids.retain(|&c| c >= base);
+        }
+        t.harvested.retain(|&s| s >= base);
+    }
 }
 
 /// Advance the root to the highest confirmed node at least `PRUNE_LAG` slots
