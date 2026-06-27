@@ -1,7 +1,7 @@
 # Resumable replay checkpoint
 
 > **Status: LANDED** (merged to `wip`). A restart resumes from the persisted
-> lattice checkpoint in ~9 s (vs a ~17 min re-extract). See `catchup-throughput.md`
+> lattice checkpoint in ~9 s (vs a ~17 min re-extract). See `agave-parity-throughput.md`
 > and CLAUDE.md. Note: the store schema actually landed at **v4** (the v3→v4 bump
 > removed the owner-index CF) — the "SCHEMA_VERSION 2 → 3" plan below is superseded.
 

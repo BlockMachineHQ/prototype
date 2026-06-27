@@ -10,9 +10,8 @@ turbine reception works
 completion is 0% without FEC and ~74% **with FEC recovery** (added to the
 observer during the run — `recover()` per erasure batch). #1 ingest-redesign
 item: add FEC recovery to `lib/shred`. See "Implementation notes" below.
-**Related:** `docs/design/landing-store.md` (§4 early leader-schedule
-bootstrap, §5 tentative verification) and the prefilter-window discussion that
-motivated this spike.
+**Related:** `docs/reference/turbine-repair.md` (shred/FEC/repair concepts) and
+the prefilter-window discussion that motivated this spike.
 
 ### Implementation notes / deviations from this plan
 
@@ -56,9 +55,8 @@ that answers the open questions *before* we redesign the real ingest path:
 2. **Is an RPC-bootstrapped leader schedule a legitimate sigverify root?** i.e. can
    `getSlotLeaders` / `getLeaderSchedule` from gossip-discovered RPC peers give us
    the exact `slot → leader-identity` map that `verify_shreds` needs, with a high
-   pass rate on live shreds? (This is the point raised in the landing-store
-   discussion §4 and in this session: the schedule does **not** have to come from
-   the snapshot — RPC peers supply the same identities.)
+   pass rate on live shreds? (The key point: the schedule does **not** have to come
+   from the snapshot — RPC peers supply the same identities.)
 3. **What do the shreds look like** once received and verified — data/coding mix,
    FEC sets, parent links, per-slot completeness, duplicates/conflicts — and **do
    slots complete from turbine alone** (no repair)?
@@ -109,7 +107,7 @@ landing store. It observes and measures. Its output is the evidence base for the
 | H5 (opt) | Repair reception works for an unstaked node where turbine may not | repaired shreds/sec, slots filled | confirms repair as the dependable path | repair also starved → peer-pool/rate-limit redesign needed |
 
 Record disagreements between RPC peers on `getSlotLeaders` results too — peer
-disagreement is itself a finding (landing-store discussion §5, §17).
+disagreement is itself a finding.
 
 ---
 
@@ -461,7 +459,6 @@ Interpretation:
   `getSlot(processed)` and received slots.
 - Whether to also feed the real `ShredWindow` in parallel to cross-check that
   `SlotComplete` fires for turbine-completed slots (apples-to-apples with `bm`).
-- Should findings feed directly into the sharded-landing-store spec
-  (`docs/design/landing-store.md`)? Likely yes — append a
-  "measured reality" section there once the probe has run.
+- Findings fed into the shipped shred store (`lib/shred/src/window.rs`,
+  `ShredWindow`) and the repair path.
 ```

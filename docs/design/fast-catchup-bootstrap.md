@@ -2,7 +2,7 @@
 
 **Branch:** `spike-shred-recv`
 **Status:** PARTIALLY LANDED — preserved as history. Turbine spool-during-download
-and repair gap-fill shipped; the catch-up work (`docs/design/catchup-throughput.md`)
+and repair gap-fill shipped; the catch-up work (`docs/design/agave-parity-throughput.md`)
 later raised replay to a steady ~2.1–2.3 slots/s, superseding the "never converges"
 baseline below. A **Jito ShredStream** loopback (`--ingress jito`) is now an
 ingress alternative to turbine spooling, and vote-driven fork choice has since

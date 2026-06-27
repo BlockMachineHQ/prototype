@@ -2,7 +2,7 @@
 
 **Subject:** concise background for the Solana shred ingestion concepts that matter when designing BlockMachine's spool, landing store, repair, and replay path.
 
-**Status:** reference note (evergreen agave background). This document is not an implementation plan. It explains the concepts that drive the design decisions in `docs/design/landing-store.md`. Note: the bm-specific framing (the unbuilt "landing store", deferred fork choice) predates the shipped `lib/shred ShredWindow` and the now-landed always-on fork choice — read the concepts, not the bm status.
+**Status:** reference note (evergreen agave background). This document is not an implementation plan. It explains the Turbine / shred / FEC / repair / replay concepts behind the shipped `lib/shred` substrate (`ShredWindow`, repair, fork choice). Read the concepts; the implementation is in `lib/shred/`.
 
 ---
 

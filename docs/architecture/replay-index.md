@@ -1,6 +1,6 @@
 # BlockMachine — replay index requirements
 
-**Subject:** what indexes a replay stage actually needs from a shred store, expressed as pseudo-code over the read path. This is the requirement that motivated the landing-store / sharding discussion — but pinned down to the *minimum* replay touches, so we don't rebuild more of Agave's Blockstore than replay needs.
+**Subject:** what indexes a replay stage actually needs from a shred store, expressed as pseudo-code over the read path. This is the requirement that motivated the shred-store design — but pinned down to the *minimum* replay touches, so we don't rebuild more of Agave's Blockstore than replay needs.
 
 **Status:** design note (still useful as the index-requirements rationale). The
 indexes it distills were implemented in `lib/shred/src/window.rs` (`ShredWindow`);
@@ -9,7 +9,7 @@ fork choice and rooting — listed below as "a later milestone" — have since l
 from Agave 4.x (`agave/ledger/src/blockstore.rs`, `blockstore_meta.rs`,
 `core/src/replay_stage.rs`). File:line citations are to the local agave checkout.
 
-**Related:** `docs/design/landing-store.md` (§8 index model, §19 Agave comparison). `docs/reference/turbine-repair.md` (shred/FEC/replay concepts).
+**Related:** `docs/reference/turbine-repair.md` (shred/FEC/replay concepts). The shred store these requirements shaped is implemented in `lib/shred/src/window.rs`.
 
 ---
 
@@ -59,7 +59,7 @@ struct SlotMeta {
 }
 ```
 
-### Our landing store (proposed; `../design/landing-store.md` §8)
+### Our shred store (as shipped in `lib/shred/src/window.rs`)
 
 ```rust
 // in-memory; rebuilt from segment scan on restart (no RocksDB)
@@ -247,7 +247,7 @@ index rather than adding a separate replay read.
 
 Agave's index *is* RocksDB: durable, authoritative, survives restart. Ours is
 in-memory (`SlotIndex` + `ShredIndex`), rebuilt by scanning segments on restart
-(`../design/landing-store.md` §16). The decision that actually
+(`lib/shred/src/window.rs`). The decision that actually
 matters is **how much of `(A)` we recompute from a cold segment scan vs.
 checkpoint to disk** — `consumed` / `completed_data_indexes` / `last_index` per
 slot are cheap to recompute but grow with retained bytes.

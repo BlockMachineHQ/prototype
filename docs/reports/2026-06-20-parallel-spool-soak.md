@@ -3,7 +3,7 @@
 > **Historical record.** The bootstrap + **8398-slot, zero-mismatch fidelity**
 > result below stands. The **throughput** conclusions ("0.57 sl/s", "~5× too slow",
 > "never converges") are **superseded**: the later catch-up work
-> (`docs/design/catchup-throughput.md`) raised replay to a steady ~2.1–2.3 slots/s
+> (`docs/design/agave-parity-throughput.md`) raised replay to a steady ~2.1–2.3 slots/s
 > via a dependency-level parallel scheduler, and the repair-gap / turbine-clip
 > deadlocks were addressed. Read this as a point-in-time snapshot of the
 > pre-scheduler state, not current status.

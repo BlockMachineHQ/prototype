@@ -41,9 +41,10 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
 - **Resumable**: a restart resumes from a persisted lattice checkpoint in **~9 s**
   (vs a ~17 min re-extract or full re-replay).
 
-The remaining ceiling and the path past it (intra-slot async DAG; cross-slot
-speculative execution) are analysed in
-[`docs/design/catchup-throughput.md`](docs/design/catchup-throughput.md).
+The remaining ceiling and the agave-faithful path past it (lattice-once-at-freeze,
+a base read cache, overlapped verification, agave's unified scheduler, and a
+cross-slot pipeline) are analysed in
+[`docs/design/agave-parity-throughput.md`](docs/design/agave-parity-throughput.md).
 
 ## Build & run
 
@@ -116,8 +117,8 @@ phases.
 - `docs/design/` — design proposals + reasoning, including
   [`multicore-replay.md`](docs/design/multicore-replay.md),
   [`resumable-replay-checkpoint.md`](docs/design/resumable-replay-checkpoint.md),
-  and [`catchup-throughput.md`](docs/design/catchup-throughput.md) (the most
-  recent bottleneck-chasing session + future proposals).
+  and [`agave-parity-throughput.md`](docs/design/agave-parity-throughput.md) (the
+  replay throughput record + the agave-faithful path to 5 slots/s).
 - `docs/reference/` — external Solana/agave background.
 
 ## Fidelity discipline
