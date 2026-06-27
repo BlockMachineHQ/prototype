@@ -87,6 +87,25 @@ impl EntryLocks {
         }
         Ok(Self { writes, reads })
     }
+
+    /// The entry's per-address lock contexts for the dataflow scheduler: every
+    /// writable account (`true`) plus every read-only account it does **not** also
+    /// write (`false`). A key in both sets is reported once, as a write — exactly
+    /// the hazard rule [`schedule_levels`] applies (a writer supersedes a reader
+    /// of the same account). The scheduler maps `true`/`false` to
+    /// Writable/Readonly usage.
+    pub fn contexts(&self) -> Vec<(Pubkey, bool)> {
+        let mut out = Vec::with_capacity(self.writes.len() + self.reads.len());
+        for w in &self.writes {
+            out.push((*w, true));
+        }
+        for r in &self.reads {
+            if !self.writes.contains(r) {
+                out.push((*r, false));
+            }
+        }
+        out
+    }
 }
 
 /// Assign each entry a dependency *level* for parallel replay scheduling.

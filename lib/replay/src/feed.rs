@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use ::metrics::{counter, gauge};
 use bm_shred::{ForkChoice, ShredFilterState, ShredWindow, SlotComplete};
-use crossbeam_channel::{Receiver, RecvTimeoutError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_clock::Slot;
@@ -41,6 +41,7 @@ use crate::metrics::{
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
+use crate::scheduler::Scheduler;
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const LOG_CADENCE: Duration = Duration::from_secs(10);
@@ -357,8 +358,18 @@ fn run(
     // Emit once: a gauge persists in the registry, so a single set is enough for
     // PromQL to derive exec-pool utilization as rate(execute_ns)/(threads*1e9).
     gauge!(REPLAY_EXEC_POOL_THREADS).set(exec_thread_count as f64);
+    // W4 scheduler selection (A/B knob). `dataflow` (default) dispatches entries
+    // continuously via the unified-scheduler port — runnable the instant their
+    // last conflicting predecessor commits — realizing the true-DAG ceiling.
+    // `bsp` keeps the legacy level-barrier scheduler for a clean comparison
+    // (REPLAY_SCHEDULER=bsp). Read once; the choice holds for the whole run.
+    let use_dataflow = !matches!(
+        std::env::var("REPLAY_SCHEDULER").ok().as_deref(),
+        Some("bsp")
+    );
     tracing::info!(
         exec_threads = exec_thread_count,
+        scheduler = if use_dataflow { "dataflow" } else { "bsp" },
         "replay execution pool ready"
     );
     // Seeded from the spool collector at the parallel-bootstrap hand-off: every
@@ -404,6 +415,8 @@ fn run(
         &filter,
         &pool,
         &exec_pool,
+        exec_thread_count,
+        use_dataflow,
         &mut stats,
         &mut oracle,
         &fork_choice,
@@ -458,6 +471,8 @@ fn run(
                     &filter,
                     &pool,
                     &exec_pool,
+                    exec_thread_count,
+                    use_dataflow,
                     &mut stats,
                     &mut oracle,
                     &fork_choice,
@@ -580,6 +595,8 @@ fn replay_ready_slots(
     filter: &ShredFilterState,
     pool: &ThreadPool,
     exec_pool: &ThreadPool,
+    exec_threads: usize,
+    use_dataflow: bool,
     stats: &mut FeedStats,
     oracle: &mut Oracle,
     fork_choice: &Mutex<ForkChoice>,
@@ -613,7 +630,17 @@ fn replay_ready_slots(
         // bank-hash lock recovers from poison, and commit_results never runs on a
         // panicking tx, so the unwind leaves no half-applied slot.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            replay_slot(slot, parent, entries, driver, pool, exec_pool, take_slot_ns)
+            replay_slot(
+                slot,
+                parent,
+                entries,
+                driver,
+                pool,
+                exec_pool,
+                exec_threads,
+                use_dataflow,
+                take_slot_ns,
+            )
         }))
         .map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })??;
 
@@ -776,6 +803,7 @@ fn check_reconcile(r: Reconcile) -> Result<(), ReplayFeedError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_slot(
     slot: Slot,
     parent_slot: Slot,
@@ -783,6 +811,8 @@ fn replay_slot(
     driver: &ReplayDriver,
     pool: &ThreadPool,
     exec_pool: &ThreadPool,
+    exec_threads: usize,
+    use_dataflow: bool,
     take_slot_ns: u64,
 ) -> Result<SlotOutcome, ReplayFeedError> {
     let mut profile = SlotProfile {
@@ -839,36 +869,51 @@ fn replay_slot(
         entry_txs.push(txs);
     }
 
-    // Phase 2 — schedule entries into dependency levels. Entries sharing an
-    // account where one writes land on different levels in slot order; entries on
-    // the same level touch disjoint writable sets. Executing a level's entries in
-    // parallel on `exec_pool` and committing them in any order therefore
-    // reproduces the exact slot-ordered final state (the bank hash is over final
-    // account values, schedule-independent), while exposing all the parallelism a
-    // consecutive-run grouping left on the floor — independent entries that merely
-    // straddle a conflict now run together. Levels execute in order; level L reads
-    // the overlay state committed by levels < L (its only dependencies).
-    let levels = schedule_levels(&entry_locks);
-    let level_count = levels.iter().copied().max().map(|m| m + 1).unwrap_or(0);
-    profile.schedule_levels = profile.schedule_levels.saturating_add(level_count as u64);
-    let mut buckets: Vec<Vec<(usize, Vec<SanitizedTransaction>)>> = vec![Vec::new(); level_count];
-    for (idx, (txs, &level)) in entry_txs.into_iter().zip(levels.iter()).enumerate() {
-        buckets[level].push((idx, txs));
-    }
-    // Per-entry svm_ns in original entry order, the weights for the true-DAG
-    // critical path computed once after the whole slot executes.
+    // Phase 2 — execute the slot's entries in parallel, committing each entry's
+    // writes in a way that reproduces the exact slot-ordered final state (the bank
+    // hash is over final account values, schedule-independent). Per-entry svm_ns
+    // in original entry order is the weight vector for the true-DAG critical path,
+    // computed once after the whole slot executes.
     let mut svm_ns_by_entry = vec![0u64; entry_locks.len()];
-    for level_group in buckets {
-        if !level_group.is_empty() {
-            execute_and_commit_group(
-                slot,
-                driver,
-                &exec_env,
-                exec_pool,
-                level_group,
-                &mut svm_ns_by_entry,
-                &mut profile,
-            )?;
+    if use_dataflow {
+        // W4: dispatch entries continuously (no level barriers). An entry runs the
+        // instant its last conflicting predecessor commits, realizing the true-DAG
+        // ceiling instead of the bulk-synchronous sum-of-level-maxima.
+        execute_slot_dataflow(
+            slot,
+            driver,
+            &exec_env,
+            exec_threads,
+            entry_txs,
+            &entry_locks,
+            &mut svm_ns_by_entry,
+            &mut profile,
+        )?;
+    } else {
+        // BSP A/B baseline (REPLAY_SCHEDULER=bsp): schedule entries into dependency
+        // levels and execute each level in parallel on `exec_pool`, with a commit
+        // barrier between levels. Level L reads the overlay state committed by
+        // levels < L.
+        let levels = schedule_levels(&entry_locks);
+        let level_count = levels.iter().copied().max().map(|m| m + 1).unwrap_or(0);
+        profile.schedule_levels = profile.schedule_levels.saturating_add(level_count as u64);
+        let mut buckets: Vec<Vec<(usize, Vec<SanitizedTransaction>)>> =
+            vec![Vec::new(); level_count];
+        for (idx, (txs, &level)) in entry_txs.into_iter().zip(levels.iter()).enumerate() {
+            buckets[level].push((idx, txs));
+        }
+        for level_group in buckets {
+            if !level_group.is_empty() {
+                execute_and_commit_group(
+                    slot,
+                    driver,
+                    &exec_env,
+                    exec_pool,
+                    level_group,
+                    &mut svm_ns_by_entry,
+                    &mut profile,
+                )?;
+            }
         }
     }
     profile.critical_path_dag_ns = critical_path_dag_ns(&entry_locks, &svm_ns_by_entry);
@@ -952,6 +997,177 @@ fn execute_and_commit_group(
     profile.staged_writes = profile.staged_writes.saturating_add(applied.staged_writes);
     profile.exec_groups = profile.exec_groups.saturating_add(1);
     Ok(())
+}
+
+/// One entry handed to a handler thread for execution (W4 dataflow path).
+struct ExecJob {
+    /// The entry's index in slot order — its scheduler task id and its slot in
+    /// `svm_ns_by_entry`.
+    id: usize,
+    txs: Vec<SanitizedTransaction>,
+}
+
+/// A handler's result for one entry.
+struct ExecDone {
+    id: usize,
+    outcome: Result<EntryExec, ExecFail>,
+}
+
+/// Why a handler failed to produce an `EntryExec`. Both are fatal — fidelity
+/// discipline halts on any slot that does not replay; the dataflow path catches
+/// SVM panics in the handler (the feed's outer `catch_unwind` cannot reach the
+/// handler threads) and converts them here, exactly as the serial path does.
+enum ExecFail {
+    Overlay(OverlayError),
+    Panicked,
+}
+
+/// W4 — execute a slot's entries with the continuous-dataflow scheduler.
+///
+/// A [`Scheduler`] (port of agave's unified scheduler, Fifo path) tracks per-
+/// address conflicts and yields an entry as runnable the instant its last
+/// conflicting predecessor finishes. `exec_threads` handler threads pull runnable
+/// entries off a channel, execute them with `driver.execute_entry`
+/// (`&self`-only, already safe to run concurrently — the level path does the same
+/// via rayon), and return their `EntryExec`. This thread (the feed) commits each
+/// finished entry **before** descheduling it (`Scheduler::finish`), so a
+/// dependent reader is unblocked only after the writer's writes are staged.
+///
+/// Committing on this single thread serializes the commit step, which (a) keeps
+/// the overlay write path uncontended and (b) makes the slot-order commit of
+/// conflicting writers automatic: a conflicting later writer cannot even be
+/// dispatched until the earlier one descheduled, which happens after its commit.
+/// That is the invariant `driver::apply_writes`' first-/last-write-wins lattice
+/// capture depends on.
+///
+/// Handler threads are scoped to this slot (`std::thread::scope`): they borrow
+/// `&driver`/`&exec_env` directly (no `Arc` plumbing) and are joined before the
+/// slot freezes. Per-slot spawn cost is negligible against the slot's execute
+/// wall.
+#[allow(clippy::too_many_arguments)]
+fn execute_slot_dataflow(
+    slot: Slot,
+    driver: &ReplayDriver,
+    exec_env: &crate::driver::SlotExecEnv,
+    exec_threads: usize,
+    entry_txs: Vec<Vec<SanitizedTransaction>>,
+    entry_locks: &[EntryLocks],
+    svm_ns_by_entry: &mut [u64],
+    profile: &mut SlotProfile,
+) -> Result<(), ReplayFeedError> {
+    if entry_txs.is_empty() {
+        return Ok(());
+    }
+
+    // Buffer every entry-task in slot order so the per-address FIFO queues
+    // serialize conflicting writers in slot order (the lattice-capture invariant).
+    let mut sched = Scheduler::new(exec_threads);
+    for locks in entry_locks {
+        sched.buffer(locks);
+    }
+    // Payloads indexed by task id; moved out of the Vec when an entry dispatches.
+    let mut payloads = entry_txs;
+
+    let (job_tx, job_rx) = unbounded::<ExecJob>();
+    let (done_tx, done_rx) = unbounded::<ExecDone>();
+
+    let execute_start = Instant::now();
+    let result = std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
+        for handler in 0..exec_threads.max(1) {
+            let job_rx = job_rx.clone();
+            let done_tx = done_tx.clone();
+            std::thread::Builder::new()
+                .name(format!("bmReplayFlow{handler:02}"))
+                .spawn_scoped(scope, move || {
+                    while let Ok(ExecJob { id, txs }) = job_rx.recv() {
+                        // A handler runs on its own thread, outside the feed's
+                        // outer catch_unwind, so catch SVM panics here and report
+                        // them as fatal (never a silent skip).
+                        let outcome = match std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| {
+                                driver.execute_entry(exec_env, slot, &txs)
+                            }),
+                        ) {
+                            Ok(Ok(exec)) => Ok(exec),
+                            Ok(Err(error)) => Err(ExecFail::Overlay(error)),
+                            Err(_) => Err(ExecFail::Panicked),
+                        };
+                        if done_tx.send(ExecDone { id, outcome }).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .expect("spawn replay handler thread");
+        }
+        // Drop the feed's spare clones so workers observe disconnect once the
+        // dispatch `job_tx` is dropped at slot end (and `done_rx` below is the
+        // sole receiver).
+        drop(job_rx);
+        drop(done_tx);
+
+        // Initial dispatch: fill the handler slots with runnable entries.
+        dispatch_runnable(&mut sched, &mut payloads, &job_tx);
+
+        while sched.has_active() {
+            let ExecDone { id, outcome } = done_rx.recv().expect("replay handler result channel");
+            let entry = match outcome {
+                Ok(entry) => entry,
+                Err(ExecFail::Overlay(error)) => return Err(ReplayFeedError::Overlay(error)),
+                Err(ExecFail::Panicked) => {
+                    return Err(ReplayFeedError::SlotReplayPanicked { slot });
+                }
+            };
+
+            // Accumulate per-entry execute profile before the entry is consumed
+            // by commit.
+            profile.execute_check_ns = profile.execute_check_ns.saturating_add(entry.check_ns);
+            profile.execute_svm_ns = profile.execute_svm_ns.saturating_add(entry.svm_ns);
+            profile.svm_load_ns = profile.svm_load_ns.saturating_add(entry.load_ns);
+            profile.svm_load_count = profile.svm_load_count.saturating_add(entry.load_count);
+            profile.commit_collect_ns = profile.commit_collect_ns.saturating_add(entry.collect_ns);
+            profile.execute_batches = profile.execute_batches.saturating_add(1);
+            svm_ns_by_entry[id] = entry.svm_ns;
+
+            // Commit this entry, then deschedule it (unblocking dependents only
+            // after its writes are staged).
+            let commit_start = Instant::now();
+            let applied = driver.commit_group(slot, vec![entry])?;
+            profile.execute_commit_ns = profile
+                .execute_commit_ns
+                .saturating_add(elapsed_ns(commit_start));
+            profile.apply_writes_ns = profile.apply_writes_ns.saturating_add(applied.ns);
+            profile.apply_writes_calls = profile.apply_writes_calls.saturating_add(applied.calls);
+            profile.staged_writes = profile.staged_writes.saturating_add(applied.staged_writes);
+            profile.exec_groups = profile.exec_groups.saturating_add(1);
+
+            sched.finish(id);
+            dispatch_runnable(&mut sched, &mut payloads, &job_tx);
+        }
+        // All entries done — drop the sender so handlers exit and the scope joins.
+        drop(job_tx);
+        Ok(())
+    });
+    // `execute_ns` is the parallel wall of the whole slot's execute (a single
+    // measurement, not a sum), so realized parallelism = execute_svm_ns /
+    // execute_ns is the W4 headline (~2.0x BSP -> toward the ~4x dag_ceiling).
+    profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(execute_start));
+    result
+}
+
+/// Dispatch every currently-runnable entry to a handler, up to the scheduler's
+/// concurrency cap. Moves each entry's transactions out of `payloads` (retaining
+/// its lock contexts inside the scheduler for the later deschedule).
+fn dispatch_runnable(
+    sched: &mut Scheduler,
+    payloads: &mut [Vec<SanitizedTransaction>],
+    job_tx: &Sender<ExecJob>,
+) {
+    while let Some(id) = sched.pop_runnable() {
+        let txs = std::mem::take(&mut payloads[id]);
+        job_tx
+            .send(ExecJob { id, txs })
+            .expect("replay handler job channel");
+    }
 }
 
 fn sanitize_and_verify_entry(
@@ -1230,11 +1446,21 @@ fn maybe_log(
         load_fraction = (stats.profile.svm_load_ns as f64
             / (stats.profile.execute_svm_ns.max(1) as f64)),
         critical_path_svm_ms = ns_to_ms(stats.profile.critical_path_svm_ns),
-        parallelism_ceiling = (stats.profile.execute_svm_ns as f64
-            / (stats.profile.critical_path_svm_ns.max(1) as f64)),
+        // BSP-only (sum-of-level-maxima) ceiling; 0.0 under the dataflow scheduler,
+        // which has no levels — read `realized_parallelism` / `dag_ceiling` there.
+        parallelism_ceiling = if stats.profile.critical_path_svm_ns == 0 {
+            0.0
+        } else {
+            stats.profile.execute_svm_ns as f64 / stats.profile.critical_path_svm_ns as f64
+        },
         critical_path_dag_ms = ns_to_ms(stats.profile.critical_path_dag_ns),
         dag_ceiling = (stats.profile.execute_svm_ns as f64
             / (stats.profile.critical_path_dag_ns.max(1) as f64)),
+        // W4 headline: summed SVM work / parallel execute wall. The level-barrier
+        // scheme realized ~2.0x of the ~4x dag_ceiling; the dataflow scheduler
+        // should lift this toward dag_ceiling.
+        realized_parallelism = (stats.profile.execute_svm_ns as f64
+            / (stats.profile.execute_ns.max(1) as f64)),
         execute_commit_ms = ns_to_ms(stats.profile.execute_commit_ns),
         commit_collect_ms = ns_to_ms(stats.profile.commit_collect_ns),
         apply_writes_ms = ns_to_ms(stats.profile.apply_writes_ns),
