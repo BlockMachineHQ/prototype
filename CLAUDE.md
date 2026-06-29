@@ -36,8 +36,11 @@ cache cut that to ~22% and lifted replay **~0.8 → ~3.45 slots/s** (host-measur
 
 At ~3.45 slots/s (measured in a lighter-traffic region, ~half the tx/slot) replay
 runs **above** the cluster's ~2.5/s production rate and **closes** a cold-start gap.
-But throughput is **congestion-dependent**: a 2026-06-27 cold-start over Jito
-ingress (`docs/reports/2026-06-27-jito-ingress-catchup.md`) landed in a congested
+On 2026-06-29 a fresh **Jito cold-start reached and HELD `replay_lag_slots = 0`** at
+the tip (zero mismatches, replay ~2.5 pacing cluster ~2.4) — the first time the Jito
+path closed the gap (`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`).
+But throughput is **congestion-dependent**: the earlier 2026-06-27 cold-start over
+Jito (`docs/reports/2026-06-27-jito-ingress-catchup.md`) landed in a congested
 stretch (~1300–2600 tx/slot) and replay tracked at ~2.25 slots/s ≈ **0.95×** cluster
 — the gap held rather than closed. What *is* now unconditional is the catch-up
 **plumbing**: repair takes over from the spool seed cleanly and the frontier
@@ -45,8 +48,14 @@ advances past it without the hard stall the 2026-06-20 soak hit. The residual bo
 is the dependency-level execute path on congested slots (~2.0× of a 2.5–4× DAG
 ceiling, ~6/12 cores busy), which the remaining throughput levers (W3 overlap
 verify, W4 unified scheduler, W5 cross-slot pipeline) target — see the design doc.
-There is no gRPC server today; the Yellowstone proto types still compile via
-`lib/wire` for an eventual streaming binary, but nothing serves them.
+
+Bootstrap is a **pure-pipe streaming extract** — the `.tar.zst` never lands on disk
+(decode/land/scatter overlap the download, ~20 min off acquisition) — and it
+**re-resolves the freshest incremental after the full extracts** (dodges the
+discovery-incremental 404 + lands replay near tip; see "Runtime phases" + the
+2026-06-29 report). Cold-start-to-live ≈ **~40 min** from a wiped disk. There is no
+gRPC server today; the Yellowstone proto types still compile via `lib/wire` for an
+eventual streaming binary, but nothing serves them.
 
 ## Build & run
 

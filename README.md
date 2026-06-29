@@ -32,9 +32,13 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
   never replayed.
 - **Replay throughput**: **~3.45 slots/s** (host-measured, 12 cores, in a
   lighter-traffic region) — *above* the cluster's ~2.5/s production rate, so a
-  cold-start gap closes there. It is **congestion-dependent**: a 2026-06-27
-  cold-start in a congested stretch (~1300–2600 tx/slot) held at ~2.25 slots/s ≈
-  **0.95×** cluster, so the gap held rather than closed
+  cold-start gap closes there. On 2026-06-29 a fresh **Jito cold-start reached and
+  HELD `replay_lag_slots = 0`** at the tip (zero mismatches) — the first time the
+  Jito path closed the gap
+  ([`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md)).
+  It is **congestion-dependent**: the earlier 2026-06-27 cold-start in a congested
+  stretch (~1300–2600 tx/slot) held at ~2.25 slots/s ≈ **0.95×** cluster, so the gap
+  held rather than closed
   ([`docs/reports/2026-06-27-jito-ingress-catchup.md`](docs/reports/2026-06-27-jito-ingress-catchup.md)).
   What *is* unconditional is the catch-up plumbing — repair takes over from the
   spool seed cleanly, no hard stall. The decisive throughput win was W2, a base read
@@ -46,6 +50,12 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
   download, a shallow steady-state config coexists with replay.
 - **Resumable**: a restart resumes from a persisted lattice checkpoint in **~9 s**
   (vs a ~17 min re-extract or full re-replay).
+- **Bootstrap**: a **pure-pipe streaming extract** (the `.tar.zst` never lands on
+  disk; ~470 GB decode fully overlaps the download, ~20 min off acquisition) that
+  **re-resolves the freshest incremental after the full extracts** (+1.7–3.2 k slots
+  of head-start, dodging the discovery-incremental 404). Cold-start-to-live ≈ **~40
+  min** from a wiped disk
+  ([`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md)).
 
 W1 (lattice-once-at-freeze) + W2 (base read cache) have landed and are
 host-validated; the remaining ceiling and the agave-faithful path to 5 slots/s
