@@ -3530,13 +3530,11 @@
          "type": "value",
          "options": {
           "0": {
-           "text": "\u00b7",
-           "color": "dark-gray",
+           "text": "idle",
            "index": 0
           },
           "1": {
            "text": "run",
-           "color": "green",
            "index": 1
           }
          }
@@ -3551,9 +3549,15 @@
          {
           "color": "dark-gray",
           "value": null
+         },
+         {
+          "color": "green",
+          "value": 1
          }
         ]
-       }
+       },
+       "min": 0,
+       "max": 1
       },
       "overrides": []
      },
