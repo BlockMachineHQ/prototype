@@ -43,11 +43,18 @@ between old and new — both must fetch + unpack the snapshot). Phase A land/sca
 is free (overlapped) and phase B is cheap. So the only fixable cold-start lever in
 the store swap is the eager open.
 
-**Fix (in progress):** parallelize the open loop (rayon `par_iter`, order-preserving
-collect) → ~6× on 12 cores, 6.5 min ⇒ ~1 min. Proper follow-up: lazy on-demand
-mmap (map each AV on first `get()` touch), which removes it from both cold-start
-and resume entirely and only maps AVs replay actually reads. The design doc already
-flagged lazy mmap as the deferred follow-up.
+**Fix (landed, `perf(store): parallelize base append-vec mmap at open`):**
+parallelize the open loop (rayon `par_iter`, order-preserving collect) + an
+open-timing log. **Validated on the same host's reuse/reopen path: the 517,955-file
+mmap went 393 s → 2.4 s** (`base append-vecs mmap'd elapsed_ms=2429`), and the full
+reuse-reopen (mmap base + restore delta + resume checkpoint) to replay-ready is now
+~5 s — beating the design's "~9 s restart" target. (This reopen had a warm inode
+cache; a cold-cache reopen will be slower but is now parallel, not serial.)
+
+Proper follow-up (not yet done): lazy on-demand mmap (map each AV on first `get()`
+touch), which removes the eager open from cold-start and resume entirely and only
+maps AVs replay actually reads. The design doc already flagged lazy mmap as the
+deferred follow-up.
 
 ## Resource note (the "high iowait" question)
 
@@ -120,9 +127,11 @@ vote-blocks) is exactly what unsticks it. `bankhash_matched=0`,
 
 ## Action items
 
-1. **[doing]** Parallelize `Base::load` mmap loop; add an open-timing log line.
-2. Lazy on-demand AV mmap (removes eager open from cold-start AND resume).
-3. Validate resume timing once lazy/parallel lands (the real headline win, untested
-   here).
+1. **[done]** Parallelize `Base::load` mmap loop + open-timing log — validated
+   393 s → 2.4 s on the reuse/reopen path; reuse-reopen to replay-ready ~5 s.
+2. Lazy on-demand AV mmap (removes eager open from cold-start AND resume; also
+   handles the cold-cache reopen case the parallel fix only partly covers).
+3. Re-time a true cold start with the parallel fix (this run's 6.5 min should drop
+   to ~22–23 min total, bounded now by download + tar-extract).
 4. **[deferred]** Repair: stop wasting bootstrap bandwidth on dead-gap
    `HighestWindowIndex` probes; lean on the spool for the interior.
