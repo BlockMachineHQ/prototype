@@ -17,7 +17,7 @@ in the hot path.
 |---|---|
 | 🎯 **Bank-hash mismatches** | **0** — bit-faithful to agave 4.0.0-beta.7 (8,398-slot soak + every run since) |
 | 📡 **Tip tracking** | **holds `lag = 0`** at the live tip on Jito ShredStream (replay ~2.5 ≥ cluster ~2.4 slots/s) |
-| ⏱️ **Cold-start → caught up** | **~40 min** from a wiped disk to `lag = 0` at the tip |
+| ⏱️ **Wiped disk → live** | **~25–40 min** to `lag = 0` at the tip — download-bound; the replay **catch-up itself is ~10–15 min** (the rest is the one-time snapshot download) |
 | ⚡ **Replay throughput** | **~3.45 slots/s** — **~1.4× the cluster's ~2.5/s** production rate |
 | 🗄️ **State served** | **1.13 B accounts** / ~462 GB, from a lock-free mmap store (no RocksDB) |
 | 🚚 **Bootstrap** | **~470 GB** decoded **fully overlapped** under the download — the archive *never lands on disk* |
