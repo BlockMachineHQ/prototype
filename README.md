@@ -1,5 +1,35 @@
 # BlockMachine — `bm` substrate prototype
 
+> **A mainnet snapshot and a live shred stream go in. Bit-faithful Solana account
+> state — pinned to the cluster tip, in one Rust process on a commodity box —
+> comes out.**
+
+From a **wiped disk to caught-up at the live mainnet tip in ~40 minutes**, `bm`
+then **holds `replay_lag_slots = 0`** while replaying every slot **byte-identical to
+agave 4.0.0-beta.7** — cross-checked *for free* against the bank hashes carried in
+cluster vote transactions, with **zero mismatches** across thousands of consecutive
+slots. One thread-based Rust process. No validator, no RocksDB blockstore, no tokio
+in the hot path.
+
+### By the numbers — host-measured, 12-core box, live mainnet
+
+| | |
+|---|---|
+| 🎯 **Bank-hash mismatches** | **0** — bit-faithful to agave 4.0.0-beta.7 (8,398-slot soak + every run since) |
+| 📡 **Tip tracking** | **holds `lag = 0`** at the live tip on Jito ShredStream (replay ~2.5 ≥ cluster ~2.4 slots/s) |
+| ⏱️ **Cold-start → caught up** | **~40 min** from a wiped disk to `lag = 0` at the tip |
+| ⚡ **Replay throughput** | **~3.45 slots/s** — **~1.4× the cluster's ~2.5/s** production rate |
+| 🗄️ **State served** | **1.13 B accounts** / ~462 GB, from a lock-free mmap store (no RocksDB) |
+| 🚚 **Bootstrap** | **~470 GB** decoded **fully overlapped** under the download — the archive *never lands on disk* |
+| 🧠 **Footprint** | **~7 GiB** real RAM, **no swap**, ~4.5 / 12 cores busy |
+| 📦 **Surface** | **one Rust binary** — no validator, no shred blockstore, no tokio hot path |
+
+<sub>Throughput is **congestion-dependent**; the headline rates are host-measured in
+lighter-traffic mainnet regions. Full methodology — and a congested-region run that
+held at ~0.95× — are in [`docs/reports/`](docs/reports/).</sub>
+
+---
+
 A Rust workspace prototype that turns a Solana snapshot + live shred stream into
 **bit-faithful replayed account state** on commodity hardware. In one process it
 downloads a snapshot into a persistent mmap'd `AccountsStore` (immutable snapshot
