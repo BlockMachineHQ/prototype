@@ -1,0 +1,203 @@
+# Fast-start account store: mmap base + append delta (replacing the rocksdb unpack)
+
+> **Status: proposed (one-shot cutover).** Replaces the rocksdb-of-accounts store
+> **and** the `scatter → sort → SST → ingest` unpack with a **landed, mmap'd
+> snapshot append-vec base + a per-shard sorted location index + an append-only
+> delta**. Goal: cut **time-to-first-replay**, make steady read/write faster, keep
+> disk bounded, and **remove rocksdb**. This is a **bm-only** store — not
+> agave-bit-faithful, no interop, no versioning.
+
+## The problem
+
+Today ~30 minutes elapse before replay even starts: ~5 min download + ~25 min
+unpack. The unpack (`lib/snapshot`) streams append-vec blobs out of the
+`.tar.zst`, **scatters all account data** into `shard_*.data`
+(`av.rs`), then **re-reads + LZ4-compresses** every winning blob into rocksdb SSTs
+(`merge.rs`) and **ingests** them (`bm_store::bulk_load`). That is two+ full passes
+over ~300 GB of account data plus a compression pass — pure rewrite the moment
+replay doesn't need.
+
+We want replay to begin shortly after the download finishes, with the **fastest
+read/write account path** and **bounded disk** (continuous cleanup of superseded
+state).
+
+### Bounded catch-up (the load-bearing assumption)
+
+Because we download + extract *first* and only then start replay, the slots we
+have to catch up are just the **~5–10 minutes of shreds produced during the
+download/extract window** — and those are already **spooled to disk** by the
+parallel-bootstrap spool (`docs/design/fast-catchup-bootstrap.md`). At a
+replay rate above the cluster's ~2.5 slots/s the gap closes in a few minutes, and
+catch-up is replay-throughput-bound over the spool, not network-bound. So the
+**delta written during catch-up is small** — which is what makes the design below
+viable without heavyweight index machinery.
+
+## Goals / non-goals
+
+**Goals:** minimize time-to-first-replay · fastest read/write · bounded disk
+(shrink superseded state) · simple **Ctrl+C-only** restart · remove rocksdb.
+
+**Non-goals (explicit):** agave bit-faithfulness for the DB (bm-only, no cross-version
+interop) · crash / torn-write recovery on an invalid kill · backward compatibility ·
+fork / multi-version / rollback machinery · ancient-storage packing (until a long
+run forces it) · any fallback / recovery mode. *If bm doesn't specifically need it,
+we don't have it.*
+
+## Why not just use agave's `AccountsDb`?
+
+agave's storage is *multi-version + fork-aware*: a `SlotList` per pubkey
+(`accounts_index.rs:77`), `Ancestors`-resolved reads, `clean` (GC versions below
+the root), `shrink` (compact append-only churn). All of it exists for **one**
+reason — a validator executes optimistically on **unfinalized competing forks** and
+must be able to **roll back** the loser. That requirement is architectural, not a
+configuration: the versioning lives in the *types and the load API*, so no flag
+removes it (knobs like `--accounts-index-memory-limit-mb` only tune the disk index;
+the model stays). agave's own offline replayer (`ledger-tool verify`) still carries
+the whole engine and merely idles it.
+
+bm's **confirmation-gated linear fork choice** (`lib/shred/src/fork_choice.rs`)
+hands the store only slots on the single cluster-confirmed canonical chain and
+**never reorgs**. So bm needs exactly **one version per pubkey** — and the entire
+fork/rollback/clean tower collapses to a single-version store. We therefore build
+the single-version thing directly rather than run a fork engine at its trivial
+setting.
+
+## The index-won't-fit-RAM constraint
+
+At mainnet scale the pubkey→location index is tens of GB (pubkeys alone are 32 B ×
+hundreds of millions), so it **cannot live fully in RAM** — agave keeps it in a
+disk-backed mmap'd `BucketMap`. We exploit bm's structure for something simpler:
+the **base index is immutable** (built once from the snapshot), so it can be a
+**per-shard sorted mmap'd array** (binary search) rather than a mutable hash; only
+the small, bounded **delta** needs a mutable (in-RAM) index.
+
+## Architecture
+
+Two tiers, single-version, no rocksdb:
+
+- **Base (immutable, built once).** The **landed, mmap'd snapshot append-vec files**
+  + a **per-shard sorted `(pubkey → av_id, offset)` index**. A read shards by
+  `pubkey[0]`, binary-searches the shard's mmap'd sorted array (a ~32 MB in-RAM
+  sparse jump-table cuts the search to a couple of cache lines), then reads the
+  account directly off the mmap'd append-vec and parses it (the agave layout
+  `av.rs` already decodes). Immutable ⇒ lock-free reads, no rebalancing.
+- **Delta (mutable, replay writes).** Each slot's writes append to a bm delta
+  append-vec (sequential mmap write) + an in-RAM `HashMap<Pubkey → delta loc>`.
+- **Read tier** (slots into `overlay.get`, `lib/replay/src/overlay.rs`): hot map →
+  **W2 read cache (unchanged — the 88%-warm Arc-clone path)** → delta hash → base
+  index → mmap. A cold read parses **once** into an `Arc` (no decompress) and W2
+  caches it.
+- **Write path:** `seal_slot` → flush worker → append delta record + update the RAM
+  hash. **No LSM, no compaction** on the hot path.
+
+This is faster than rocksdb on **both** sides: cold reads are zero-decompress mmap
+slices instead of LSM block reads + LZ4 inflate + `to_vec()`; writes are sequential
+appends instead of LSM puts + background compaction write-amp.
+
+## Bootstrap (the headline change)
+
+Replace `av.rs` data-scatter + `merge.rs` SST build + `bulk_load`:
+
+1. download → decompress → untar → **land** `accounts/<slot>.<id>` files **and
+   scan** each for `(pubkey, av_id, av_offset, slot)` rows, scattered by `pubkey[0]`
+   (no `shard.data` — *no account-data copy*). Fuse the decompress with the download
+   so extraction finishes near download-end.
+2. per-shard **sort + dedup** rows (max-slot wins across full + incremental) → emit
+   the per-shard **sorted location index**. No blob read, no SST, no rocksdb ingest.
+3. mmap the landed append-vecs + the index → replay starts.
+
+Account data is written to disk **once** (the landed files) instead of ~twice plus
+compressed. The post-download cost collapses from ~25 min toward "sort + finalize
+over small rows."
+
+## Cleanup (bounded disk)
+
+A per-delta-storage **alive-byte** counter; an overwrite/delete decrements the old
+storage. **Shrink**: repack the live accounts out of a dead-heavy storage into a new
+one and free the old file; a 100%-dead storage is dropped outright. Shrink is needed
+for **sustained tip-tracking** (every slot appends), not for the brief catch-up.
+
+The **base** append-vecs are read-only — a fixed cost (the snapshot), not "old
+state." Base compaction (reclaiming base accounts shadowed by the delta) is
+**deferred**; it only matters on multi-day runs, and is agave's "ancient packing"
+analog.
+
+Disk ≈ base (fixed, ~300 GB) + bounded delta.
+
+## Restart (Ctrl+C only)
+
+- **SIGINT:** finish the in-flight slot → flush the delta append-vec + fsync →
+  persist the delta hash + the lattice / bank-hash / blockhash-window checkpoint +
+  a durable-slot marker, all as plain files. Clean exit.
+- **Restart:** reload the base index (persisted file), the delta, and the
+  checkpoint; resume from the durable slot.
+- **`kill -9` / crash: no recovery.** If the markers don't reconcile on the next
+  start, re-extract. No WAL, no fsync-ordering machinery, no torn-write detection.
+
+## Record format
+
+- **Base:** parse the agave append-vec byte layout (mandatory — the snapshot *is*
+  agave-format; `av.rs` already decodes 48 B StoredMeta + 56 B AccountMeta + 32 B
+  legacy hash + data + 8 B align).
+- **Delta:** bm's own lean record (`bm_store::encode`) — 48 B header + data, **no**
+  32 B legacy `AccountHash`, no `write_version`. Two trivial parse paths, both
+  already in the tree.
+
+Reuse agave bytes where they're free (the base, which we don't rewrite); use the
+compact bm record where agave's would waste delta space. Diverge only on a measured
+cost (the legacy-hash field is the first sanctioned divergence if delta write/space
+ever shows up on a long run).
+
+## Fidelity
+
+The store redesign does **not** touch replay fidelity. The bank hash is the accounts
+lattice over account **values**, not storage layout, so `bm_bankhash_mismatched_total
+= 0` stays valid regardless of how accounts are stored. The vote oracle
+(`lib/replay/src/oracle.rs`) remains the correctness backstop.
+
+## Disk budget (measured on the host)
+
+Host: **665 GB free** (1 TB, 32 % used). Today: **159 GB** rocksdb (LZ4) + **108 GB**
+`tar.zst`. The uncompressed mmap base ≈ **~300 GB** (≈2× the LZ4 store). It fits with
+large headroom — even transiently during the swap (old rocksdb 159 + new base ~300 +
+tar 108 ≈ 567 GB < 665) — and post-cutover we delete the tar + rocksdb, landing at
+~300 GB base + a small index + delta.
+
+## Build order (one-shot cutover, then live debug/fix)
+
+Implemented as a single change set (layered only for review), then validated by
+running live and iterating — not as incremental flag-gated A/B phases.
+
+1. **`bm-accounts`** (extend `bm-store`): mmap AppendVec read (agave records) +
+   append (bm records) · per-shard sorted base index (build + mmap + bisect + jump
+   table) · in-RAM delta hash + delta storages · unified `get` / `commit_slot` ·
+   delta **shrink** · **Ctrl+C** persist/reload (index + delta hash + checkpoint +
+   durable-slot marker as files). Unit tests: round-trip, read-parity vs rocksdb.
+2. **Bootstrap** (`lib/snapshot`): keep the scatter-by-`pubkey[0]` + per-shard sort
+   skeleton, but **land** append-vecs + scatter **rows only**, then sort/dedup →
+   **sorted index** (replaces `merge.rs` SST + `bulk_load`). Fuse decompress with
+   download; delete the tar post-extract.
+3. **Overlay** (`lib/replay/src/overlay.rs`): swap the base `AccountsStore` →
+   `bm-accounts`; add the delta/base read tier; flush worker → delta append +
+   shrink. W2 untouched.
+4. **Wiring** (`bin/bm/src/main.rs`, `lib/replay/src/driver.rs`): open store,
+   file-based checkpoint, SIGINT handler, remove the rocksdb open/checkpoint paths.
+5. **Remove rocksdb**: delete the rocksdb store code + the `rocksdb = "=0.24.0"` dep
+   once nothing references it.
+
+**Live validation loop:** host run → watch `bankhash_mismatched_total = 0`,
+time-to-first-replay, slots/s, the read/write split, and disk growth → debug/fix.
+
+## Deferred / known risks
+
+- **delta→base fold** — on indefinite tip-tracking the in-RAM delta hash grows with
+  distinct accounts touched; the eventual fix is a periodic fold of the delta into a
+  fresh sorted base (resetting the hash). Not built until a long run shows RAM
+  pressure.
+- **base compaction** — reclaiming base accounts shadowed by the delta on very long
+  runs (agave's "ancient" analog). Deferred.
+- **fd / `vm.max_map_count`** for many delta mmaps — bounded by shrink; watch.
+- **Concurrency** — base is immutable (lock-free reads); the delta hash is
+  single-writer (flush worker) + concurrent readers (exec pool), so an `RwLock` or
+  sharded map; shrink must re-point the index atomically and free a storage only
+  once no reader can be on it.
