@@ -15,14 +15,14 @@ in the hot path.
 
 | | |
 |---|---|
-| 🎯 **Bank-hash mismatches** | **0** — bit-faithful to agave 4.0.0-beta.7 (8,398-slot soak + every run since) |
-| 📡 **Tip tracking** | **holds `lag = 0`** at the live tip on Jito ShredStream (replay ~2.5 ≥ cluster ~2.4 slots/s) |
-| ⏱️ **Wiped disk → live** | **~25–40 min** to `lag = 0` at the tip — download-bound; the replay **catch-up itself is ~10–15 min** (the rest is the one-time snapshot download) |
-| ⚡ **Replay throughput** | **~3.45 slots/s** — **~1.4× the cluster's ~2.5/s** production rate |
-| 🗄️ **State served** | **1.13 B accounts** / ~462 GB, from a lock-free mmap store (no RocksDB) |
-| 🚚 **Bootstrap** | **~470 GB** decoded **fully overlapped** under the download — the archive *never lands on disk* |
-| 🧠 **Footprint** | **~7 GiB** real RAM, **no swap**, ~4.5 / 12 cores busy |
-| 📦 **Surface** | **one Rust binary** — no validator, no shred blockstore, no tokio hot path |
+| **Bank-hash mismatches** | **0** — bit-faithful to agave 4.0.0-beta.7 (8,398-slot soak + every run since) |
+| **Tip tracking** | **holds `lag = 0`** at the live tip on Jito ShredStream (replay ~2.5 ≥ cluster ~2.4 slots/s) |
+| **Wiped disk → live** | **~25–40 min** to `lag = 0` at the tip — download-bound; the replay **catch-up itself is ~10–15 min** (the rest is the one-time snapshot download) |
+| **Replay throughput** | **~3.45 slots/s** — **~1.4× the cluster's ~2.5/s** production rate |
+| **State served** | **1.13 B accounts** / ~462 GB, from a lock-free mmap store (no RocksDB) |
+| **Bootstrap** | **~470 GB** decoded **fully overlapped** under the download — the archive *never lands on disk* |
+| **Footprint** | **~7 GiB** real RAM, **no swap**, ~4.5 / 12 cores busy |
+| **Surface** | **one Rust binary** — no validator, no shred blockstore, no tokio hot path |
 
 <sub>Throughput is **congestion-dependent**; the headline rates are host-measured in
 lighter-traffic mainnet regions. Full methodology — and a congested-region run that
