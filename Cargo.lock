@@ -1277,6 +1277,7 @@ dependencies = [
  "bincode",
  "bytemuck",
  "memmap2 0.9.10",
+ "rayon",
  "serde",
  "solana-clock",
  "solana-pubkey 4.1.0",

@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use bytemuck::{Pod, Zeroable};
 use memmap2::{Mmap, MmapOptions};
+use rayon::prelude::*;
 use solana_pubkey::Pubkey;
 
 use crate::appendvec;
@@ -176,16 +177,28 @@ impl Base {
 
         let filenames: Vec<String> = bincode::deserialize(&fs::read(&registry_path)?)?;
         let accounts = accounts_dir(db);
-        let mut av_mmaps = Vec::with_capacity(filenames.len());
-        for name in &filenames {
-            let path = accounts.join(name);
-            let file = File::open(&path).map_err(|e| {
-                StoreError::Corrupt(format!("open landed append-vec {}: {e}", path.display()))
-            })?;
-            // SAFETY: base append-vecs are immutable for the store's lifetime.
-            let mmap = unsafe { MmapOptions::new().map(&file)? };
-            av_mmaps.push(mmap);
-        }
+        // Map every landed append-vec up front. This is open()+mmap()+close()
+        // per file over the whole snapshot (~500k files on mainnet), which is
+        // syscall-bound, so fan it across the rayon pool — serial open cost the
+        // 2026-06-30 cold start ~6.5 min. `map` preserves registry order, so
+        // `av_mmaps[av_index]` stays correct.
+        let open_start = std::time::Instant::now();
+        let av_mmaps: Vec<Mmap> = filenames
+            .par_iter()
+            .map(|name| {
+                let path = accounts.join(name);
+                let file = File::open(&path).map_err(|e| {
+                    StoreError::Corrupt(format!("open landed append-vec {}: {e}", path.display()))
+                })?;
+                // SAFETY: base append-vecs are immutable for the store's lifetime.
+                Ok(unsafe { MmapOptions::new().map(&file)? })
+            })
+            .collect::<Result<Vec<Mmap>>>()?;
+        tracing::info!(
+            append_vecs = av_mmaps.len(),
+            elapsed_ms = open_start.elapsed().as_millis() as u64,
+            "base append-vecs mmap'd"
+        );
 
         let mut shards = Vec::with_capacity(SHARD_COUNT);
         let mut count = 0u64;
