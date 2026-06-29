@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 bm-gossip = { workspace = true }
+bm-metrics = { workspace = true }
 bm-store = { workspace = true }
 
 solana-clock = { workspace = true }

@@ -99,6 +99,7 @@ impl Store {
     ) -> anyhow::Result<(u64, Vec<String>)> {
         let start = Instant::now();
         let mut total: u64 = 0;
+        let mut total_at_last_log: u64 = 0;
         let mut av_count: u64 = 0;
         while let Ok((slot, av_id, bytes)) = rx.recv() {
             total += self.consume_av(slot, av_id, &bytes)?;
@@ -111,8 +112,12 @@ impl Store {
                     accts_per_s = total / secs,
                     "phase A: landing + scattering accounts",
                 );
+                ::metrics::counter!(crate::metrics::EXTRACT_ACCOUNTS)
+                    .increment(total - total_at_last_log);
+                total_at_last_log = total;
             }
         }
+        ::metrics::counter!(crate::metrics::EXTRACT_ACCOUNTS).increment(total - total_at_last_log);
 
         for (i, w) in self.rows.iter_mut().enumerate() {
             w.flush()

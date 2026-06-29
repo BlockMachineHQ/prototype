@@ -8,7 +8,7 @@ pub mod metrics;
 mod unpack;
 
 pub use bm_store::{AccountView, AccountsStore};
-pub use manifest::{ManifestSeed, extract_manifest_blob, parse_manifest_bytes, parse_manifest_seed};
+pub use manifest::{ManifestSeed, parse_manifest_bytes, parse_manifest_seed};
 
 /// The persisted manifest blob, kept alongside the extracted store so the
 /// runtime can rebuild the `ManifestSeed` after the `.tar.zst` is deleted.
@@ -159,54 +159,11 @@ struct LocalPair {
     incremental_path: PathBuf,
 }
 
-/// Throughput-probe + single-source download of the full and incremental
-/// archives identified by `discovered`. No gossip dependency — safe to
-/// call after shutdown. Returns ordered archive paths: full first,
-/// incremental second.
-pub fn fetch(
-    discovered: SnapshotPair,
-    archives_dir: &Path,
-    connect_timeout: Duration,
-    min_kbps: u64,
-) -> anyhow::Result<Vec<PathBuf>> {
-    std::fs::create_dir_all(archives_dir)?;
-
-    let full_filename = discovered.full_filename();
-    let incremental_filename = discovered.incremental_filename();
-    let full_dest = archives_dir.join(&full_filename);
-    let incremental_dest = archives_dir.join(&incremental_filename);
-
-    // Per-read/write SO_*TIMEO is what actually prevents probe_one and
-    // download_full from parking on a peer that completes the handshake then
-    // stalls mid-body. The internal min_kbps watchdog only fires between
-    // reads, so without these a blocked recv() never surfaces. timeout_read
-    // is set well above SPEED_CHECK_INTERVAL (5s) so a slow-but-live link
-    // keeps draining; the watchdog handles "live but below floor" separately.
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(connect_timeout)
-        .timeout_read(Duration::from_secs(30))
-        .timeout_write(Duration::from_secs(5))
-        .build();
-
-    fetch::run_pair(
-        &agent,
-        &discovered.peers,
-        &full_filename,
-        &full_dest,
-        &incremental_filename,
-        &incremental_dest,
-        min_kbps,
-    )?;
-    Ok(vec![full_dest, incremental_dest])
-}
-
-/// Run the full extract → land → scatter → index pipeline. The producer thread
-/// (zstd/tar walk) ships append-vec byte blobs to a single consumer
-/// (`av::Store::run`) that lands each verbatim under `<db>/accounts/` and
-/// scatters compact locator rows across 256 shards. `merge::finalize` then
-/// sorts + dedups each shard into the per-shard base index under `<db>/base/`.
-/// The manifest blob is persisted to `<db>/manifest.bin` and the `.tar.zst`
-/// archives are deleted — account data is written to disk exactly once.
+/// Extract local `.tar.zst` archive files into the store. Each archive is read
+/// from disk and fed through the shared extract pipeline (`extract_attempt`).
+/// The compressed archives are deleted afterward. Used only for the
+/// already-downloaded local-archive bootstrap path; the network path uses
+/// [`fetch_and_unpack`], which never lands the archive.
 pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<AccountsStore> {
     anyhow::ensure!(
         !archive_paths.is_empty(),
@@ -218,9 +175,117 @@ pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<A
         "extracting snapshot",
     );
 
+    let store = extract_attempt(extract_dir, |tx| {
+        let mut bank_slot: Option<Slot> = None;
+        let mut manifest: Option<(Slot, Vec<u8>)> = None;
+        for archive_path in archive_paths {
+            tracing::info!(archive = %archive_path.display(), "extracting snapshot archive");
+            let f = std::fs::File::open(archive_path)
+                .with_context(|| format!("open {}", archive_path.display()))?;
+            let out = unpack::unpack_archive(f, tx)?;
+            bank_slot = Some(bank_slot.map_or(out.bank_slot, |s| s.max(out.bank_slot)));
+            manifest = higher_manifest(manifest, out.manifest);
+        }
+        Ok((bank_slot.expect("archive_paths non-empty"), manifest))
+    })?;
+
+    for archive_path in archive_paths {
+        if let Err(e) = std::fs::remove_file(archive_path) {
+            tracing::warn!(archive = %archive_path.display(), %e, "could not delete archive");
+        }
+    }
+    Ok(store)
+}
+
+/// Streaming network bootstrap: probe + rank peers, then pipe the fastest
+/// peer's `.tar.zst` body STRAIGHT into the extract pipeline — the compressed
+/// archive never lands on disk, and decode/land/scatter overlap the download.
+/// On a stall or transport/decode failure, the partial extract is wiped and
+/// the next-ranked peer is tried from scratch (bm can't resume a download
+/// across peers — different peers serve different files at the same path).
+pub fn fetch_and_unpack(
+    discovered: SnapshotPair,
+    extract_dir: &Path,
+    connect_timeout: Duration,
+    min_kbps: u64,
+) -> anyhow::Result<AccountsStore> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(connect_timeout)
+        .timeout_read(Duration::from_secs(30))
+        .timeout_write(Duration::from_secs(5))
+        .build();
+
+    let full_filename = discovered.full_filename();
+    let incremental_filename = discovered.incremental_filename();
+
+    let ranked = fetch::rank_peers(&agent, &discovered.peers, &full_filename, min_kbps, "full");
+    if ranked.is_empty() {
+        anyhow::bail!(
+            "no peers passed {min_kbps} KB/s probe floor for full snapshot (out of {})",
+            discovered.peers.len()
+        );
+    }
+    tracing::info!(
+        kept = ranked.len(),
+        total = discovered.peers.len(),
+        "peers ranked; streaming extract",
+    );
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for (i, (pubkey, addr, kbps)) in ranked.iter().enumerate() {
+        tracing::info!(
+            peer = %pubkey,
+            %addr,
+            probed_KBps = kbps,
+            attempt = i + 1,
+            of = ranked.len(),
+            "streaming snapshot from peer",
+        );
+        let attempt = extract_attempt(extract_dir, |tx| {
+            // Full first, then incremental from the SAME peer (a peer serving a
+            // consensus full almost always serves its matching incremental).
+            // Both feed one scatter consumer; merge dedups max-slot across them.
+            let full = fetch::open_stream(&agent, *addr, &full_filename, min_kbps, "full")?;
+            let out_full = unpack::unpack_archive(full, tx)?;
+            let incr =
+                fetch::open_stream(&agent, *addr, &incremental_filename, min_kbps, "incremental")?;
+            let out_incr = unpack::unpack_archive(incr, tx)?;
+
+            let bank_slot = out_full.bank_slot.max(out_incr.bank_slot);
+            let manifest = higher_manifest(out_full.manifest, out_incr.manifest);
+            Ok((bank_slot, manifest))
+        });
+        match attempt {
+            Ok(store) => return Ok(store),
+            Err(e) => {
+                tracing::warn!(peer = %pubkey, error = %e, "streaming attempt failed; trying next peer");
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all ranked peers exhausted")))
+}
+
+/// One full extract attempt: wipe any prior partial build, run `feed` to push
+/// every append-vec through a single `av::Store` scatter consumer, then
+/// finalize — sort/dedup-merge the 256 shards into the base index, persist the
+/// inline-captured manifest, drop the row scratch, and open the store.
+///
+/// Starts by wiping `<db>` + `rows/` so a retry (or a crash-restart leftover)
+/// always builds on a clean slate; the bank slot is only written at the very
+/// end, so a half-built store is never mistaken for a complete one.
+fn extract_attempt<F>(extract_dir: &Path, feed: F) -> anyhow::Result<AccountsStore>
+where
+    F: FnOnce(
+        &crossbeam_channel::Sender<(Slot, u64, Vec<u8>)>,
+    ) -> anyhow::Result<(Slot, Option<(Slot, Vec<u8>)>)>,
+{
     std::fs::create_dir_all(extract_dir)?;
     let db_dir = extract_dir.join("db");
     let rows_dir = extract_dir.join("rows");
+    let _ = std::fs::remove_dir_all(&db_dir);
+    let _ = std::fs::remove_dir_all(&rows_dir);
     let accounts_dir = bm_store::accounts_dir(&db_dir)?;
 
     // bounded(8): caps buffered append-vec RAM so the producer backpressures
@@ -232,26 +297,26 @@ pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<A
         .name("bm-snap-scatter".into())
         .spawn(move || scatter.run(rx))?;
 
-    let mut bank_slot: Option<Slot> = None;
-    for archive_path in archive_paths {
-        tracing::info!(archive = %archive_path.display(), "extracting snapshot archive");
-        let archive_bank_slot = unpack::unpack_archive(archive_path, tx.clone())?;
-        bank_slot = Some(bank_slot.map_or(archive_bank_slot, |slot| slot.max(archive_bank_slot)));
-        tracing::info!(
-            bank_slot = archive_bank_slot,
-            "snapshot archive bank slot identified"
-        );
-    }
+    // Run the feeder; on error, close the channel and join the scatter thread
+    // before returning so the partial build (wiped by the next attempt) leaves
+    // no live writer behind.
+    bm_metrics::set_stage(bm_metrics::stage::EXTRACT, true);
+    let feed_res = feed(&tx);
     drop(tx);
-    let bank_slot = bank_slot.expect("archive_paths non-empty");
+    let join_res = writer.join();
+    bm_metrics::set_stage(bm_metrics::stage::EXTRACT, false);
 
-    let (total, registry) = writer
-        .join()
+    let (bank_slot, manifest) = feed_res?;
+    let (total, registry) = join_res
         .map_err(|_| anyhow::anyhow!("scatter writer panicked"))??;
 
+    bm_metrics::set_phase(bm_metrics::Phase::BaseIndex);
+    bm_metrics::set_stage(bm_metrics::stage::BASE_INDEX, true);
     let kept = merge::finalize(&rows_dir, &db_dir)?;
     bm_store::write_base_registry(&db_dir, &registry)?;
-    bm_store::write_bootstrap_meta(&db_dir, bank_slot)?;
+    bm_metrics::set_stage(bm_metrics::stage::BASE_INDEX, false);
+    ::metrics::gauge!(metrics::BASE_ACCOUNTS_KEPT).set(kept as f64);
+    ::metrics::gauge!(metrics::BASE_APPENDVECS).set(registry.len() as f64);
     tracing::info!(
         scattered = total,
         kept,
@@ -260,34 +325,51 @@ pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<A
         "base index built, persisting manifest",
     );
 
-    // Persist the manifest so the runtime no longer needs the archive, then
-    // reclaim disk: drop the row scratch and the `.tar.zst` archives.
-    persist_manifest_blob(&db_dir, archive_paths)?;
-    let _ = std::fs::remove_dir_all(&rows_dir);
-    for archive_path in archive_paths {
-        if let Err(e) = std::fs::remove_file(archive_path) {
-            tracing::warn!(archive = %archive_path.display(), %e, "could not delete archive");
-        }
-    }
+    let (manifest_slot, blob) =
+        manifest.ok_or_else(|| anyhow::anyhow!("no snapshots/<slot>/<slot> manifest in archive"))?;
+    // Validate before persisting (mirrors the old extract_manifest_blob check).
+    parse_manifest_bytes(manifest_slot, &blob)
+        .with_context(|| format!("validate captured manifest slot {manifest_slot}"))?;
+    persist_manifest_bytes(&db_dir, manifest_slot, &blob)?;
 
-    Ok(AccountsStore::open(&db_dir)?)
+    // bank_slot is the LAST thing written: it gates reuse, so a crash before
+    // here leaves bank_slot==0 → the next run rebuilds rather than half-reads.
+    bm_store::write_bootstrap_meta(&db_dir, bank_slot)?;
+
+    let _ = std::fs::remove_dir_all(&rows_dir);
+
+    bm_metrics::set_phase(bm_metrics::Phase::StoreOpen);
+    bm_metrics::set_stage(bm_metrics::stage::STORE_OPEN, true);
+    let open_start = std::time::Instant::now();
+    let store = AccountsStore::open(&db_dir)?;
+    bm_metrics::set_stage(bm_metrics::stage::STORE_OPEN, false);
+    ::metrics::gauge!(metrics::BASE_MMAP_MS).set(open_start.elapsed().as_millis() as f64);
+    Ok(store)
 }
 
-/// Extract the highest-slot manifest blob across `archive_paths` and write it to
-/// `<db>/manifest.bin` as `slot (u64 LE) || blob`.
-fn persist_manifest_blob(db_dir: &Path, archive_paths: &[PathBuf]) -> anyhow::Result<()> {
-    let mut best: Option<(Slot, Vec<u8>)> = None;
-    for archive_path in archive_paths {
-        let (slot, blob) = extract_manifest_blob(archive_path)?;
-        best = Some(match best {
-            Some((old_slot, old)) if old_slot >= slot => (old_slot, old),
-            _ => (slot, blob),
-        });
+/// Pick the higher-slot of two optional captured manifests.
+fn higher_manifest(
+    a: Option<(Slot, Vec<u8>)>,
+    b: Option<(Slot, Vec<u8>)>,
+) -> Option<(Slot, Vec<u8>)> {
+    match (a, b) {
+        (Some((sa, ba)), Some((sb, bb))) => {
+            if sa >= sb {
+                Some((sa, ba))
+            } else {
+                Some((sb, bb))
+            }
+        }
+        (a, None) => a,
+        (None, b) => b,
     }
-    let (slot, blob) = best.expect("archive_paths non-empty");
+}
+
+/// Write the manifest blob to `<db>/manifest.bin` as `slot (u64 LE) || blob`.
+fn persist_manifest_bytes(db_dir: &Path, slot: Slot, blob: &[u8]) -> anyhow::Result<()> {
     let mut out = Vec::with_capacity(8 + blob.len());
     out.extend_from_slice(&slot.to_le_bytes());
-    out.extend_from_slice(&blob);
+    out.extend_from_slice(blob);
     std::fs::write(db_dir.join(MANIFEST_FILE), out)
         .with_context(|| format!("persist manifest to {}", db_dir.display()))?;
     Ok(())

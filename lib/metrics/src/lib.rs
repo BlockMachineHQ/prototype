@@ -28,6 +28,113 @@ use metrics::{
 
 pub use server::MetricsServer;
 
+/// The coarse bootstrap-stage gauge name.
+pub const PHASE: &str = "bm_phase";
+
+/// Coarse end-to-end bootstrap stage, exported via [`PHASE`]. Centralized here
+/// (rather than in `bin/bm`) because the snapshot pipeline owns the middle
+/// stages ([`Phase::BaseIndex`], [`Phase::StoreOpen`]) while `main` owns the
+/// ends — one gauge, one numbering, set from both crates.
+///
+/// The sequence is monotonic on a network cold start. On the reuse path the
+/// store mmap ([`Phase::StoreOpen`]) happens during the existence probe before
+/// the build stages, so a fresh start may briefly show `StoreOpen` then step
+/// back to [`Phase::Gossip`] — an honest reflection of the empty-store probe.
+#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+pub enum Phase {
+    Idle = 0,
+    /// Joining gossip + waiting for the peer-discovery target.
+    Gossip = 1,
+    /// Probing RPC peers for the consensus snapshot pair.
+    Discover = 2,
+    /// Spawning the live-shred spool + deep-frontier bootstrap repair.
+    Spool = 3,
+    /// Streaming the snapshot straight into extract (download + zstd decode +
+    /// land/scatter, all overlapped); also the local-archive unpack.
+    Extract = 4,
+    /// Sort/dedup-merging the 256 row shards into the base index.
+    BaseIndex = 5,
+    /// mmap'ing the base append-vecs + opening the store.
+    StoreOpen = 6,
+    /// Leader schedule + replay driver + sysvar cache init.
+    InitReplay = 7,
+    /// Retiring the spool, harvesting the seed, handing off gossip + shreds.
+    Handoff = 8,
+    /// Steady-state replay + repair (pinned here after hand-off).
+    Replay = 9,
+}
+
+/// Set the coarse [`PHASE`] gauge.
+pub fn set_phase(phase: Phase) {
+    metrics::gauge!(PHASE).set(phase as u8 as f64);
+}
+
+/// Register HELP/TYPE for [`PHASE`]. Call once after [`install`].
+pub fn describe_phase() {
+    metrics::describe_gauge!(
+        PHASE,
+        "Bootstrap stage: 0 idle, 1 gossip, 2 discover, 3 spool, 4 extract, 5 base-index, \
+         6 store-open, 7 init-replay, 8 handoff, 9 replay"
+    );
+}
+
+/// Per-stage active flag (1 = running, 0 = idle/done), labeled by `stage`.
+/// Unlike the single scalar [`PHASE`], this captures **concurrent** stages —
+/// during bootstrap the spool + gossip run *while* extract → base-index →
+/// store-open proceed, so on the dashboard each stage is its own lane and the
+/// overlap is visible instead of being linearized into one value.
+pub const STAGE_ACTIVE: &str = "bm_stage_active";
+
+/// The stage label values for [`STAGE_ACTIVE`]. Listed in roughly the order
+/// they begin; `Spool` and `Gossip` stay active across the build + init lanes.
+pub mod stage {
+    pub const GOSSIP: &str = "gossip";
+    pub const DISCOVER: &str = "discover";
+    pub const SPOOL: &str = "spool";
+    pub const EXTRACT: &str = "extract";
+    pub const BASE_INDEX: &str = "base_index";
+    pub const STORE_OPEN: &str = "store_open";
+    pub const INIT_REPLAY: &str = "init_replay";
+    pub const HANDOFF: &str = "handoff";
+    pub const REPLAY: &str = "replay";
+
+    /// All stages, for zero-initialization so every lane exists from t0.
+    pub const ALL: [&str; 9] = [
+        GOSSIP,
+        DISCOVER,
+        SPOOL,
+        EXTRACT,
+        BASE_INDEX,
+        STORE_OPEN,
+        INIT_REPLAY,
+        HANDOFF,
+        REPLAY,
+    ];
+}
+
+/// Mark `stage` active (1.0) or done (0.0) on [`STAGE_ACTIVE`].
+pub fn set_stage(stage: &'static str, active: bool) {
+    metrics::gauge!(STAGE_ACTIVE, "stage" => stage).set(if active { 1.0 } else { 0.0 });
+}
+
+/// Zero-initialize every stage lane so the dashboard shows all lanes from the
+/// start (a never-set series would otherwise be absent until first toggled).
+pub fn init_stages() {
+    for s in stage::ALL {
+        set_stage(s, false);
+    }
+}
+
+/// Register HELP/TYPE for [`STAGE_ACTIVE`]. Call once after [`install`].
+pub fn describe_stages() {
+    metrics::describe_gauge!(
+        STAGE_ACTIVE,
+        "Per-stage active flag (1 running, 0 idle/done) by `stage`; captures concurrent \
+         bootstrap stages (spool/gossip overlap extract/base-index/store-open)"
+    );
+}
+
 /// Install the global recorder and spawn the `/metrics` pull server bound to
 /// `addr`. Errors if a recorder is already installed or the bind fails.
 pub fn install(addr: SocketAddr) -> std::io::Result<MetricsServer> {

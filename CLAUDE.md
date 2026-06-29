@@ -129,7 +129,11 @@ The gossip-native **tip proxy** reads vote txs already in the in-process CRDS
 table, stake-weights them by frozen epoch stakes, and emits a monotone frontier
 estimate — no RPC, no polling.
 
-Metric families (prefix `bm_`): **bootstrap** (`phase`, `download_pct`,
+Metric families (prefix `bm_`): **bootstrap** (`phase` 0-9 coarse scalar +
+`stage_active{stage}` per-lane flags so concurrent stages — spool/gossip overlap
+extract→base-index→store-open — show as parallel rows not one linearized value;
+`download_pct`, `extract_bytes_total`/`extract_appendvecs_total`/`extract_accounts_total`
+streaming-extract throughput, `base_accounts_kept`/`base_appendvecs`/`base_mmap_ms`,
 `bank_slot`, `spool_seed_slots`); **ingest** (`prefilter_*`/`sigverify_*`/`decode_*`
 counters, silent channel-drop `*_dropped_total`, channel-depth gauges, `*_heartbeat_total`);
 **disk window** (`shred_window_bytes`, `_recovered_total`, `_cap_evicted_total`,
@@ -170,8 +174,11 @@ lib/
   metrics/             Metrics backend for the `metrics` facade (NO tokio): atomic-registry Recorder + std-only
                        /metrics HTTP responder. NOT metrics-exporter-prometheus (it drags in hyper+tokio).
   snapshot/            Snapshot discover → fetch → unpack into the bm-store base. bm is the only consumer.
-    src/fetch.rs         Single-source HTTP download; on failure truncate + restart at byte 0 (RPC peers don't
-                         honour Range, and same-path peers serve different files, so resume would corrupt).
+    src/fetch.rs         Peer-ranked single-source HTTP download, STREAMED straight into extract (no archive on
+                         disk) via fetch_and_unpack — decode/land/scatter overlap the download. WatchdogReader
+                         enforces the kbps floor mid-stream; on stall/decode failure the partial extract is wiped
+                         and the next-fastest peer retried from byte 0 (RPC peers don't honour Range, same-path
+                         peers serve different files, and nothing lands to resume from anyway).
     src/av.rs/merge.rs   av.rs: LAND each append-vec verbatim to <db>/accounts/<slot>.<id> + scatter 72-byte slim
                          Rows (pubkey → av_id, offset, slot — NO account-data copy) across 256 shards by pubkey[0].
                          merge.rs: per-shard sort+dedup (max-slot wins) → write the base .idx shard index (no SST).
@@ -247,7 +254,10 @@ The `bm_phase` gauge tracks these (0 Idle → 6 Replay).
    Else (network fetch): `GossipTable::connect`, `wait_for_peers`, `discover`, then
    **parallel bootstrap** — keep gossip ALIVE and `start_spool` (spool the live
    shred stream + run deep-frontier **bootstrap repair** to backfill `[snapshot, tip]`
-   *while the download runs*), then `fetch` + `unpack`. End: `Arc<AccountsStore>`.
+   *while the download runs*), then `fetch_and_unpack` — STREAM the download
+   straight into extract (no compressed archive on disk; decode/land/scatter
+   overlap the download), capturing the bank manifest inline. End:
+   `Arc<AccountsStore>`.
 2. **Leader schedule.** Deserialize Clock + EpochSchedule; `build_leader_schedule`
    parses the manifest's frozen epoch stakes → a `SlotPubkeys` map (empty → fail
    fast). The manifest is MANDATORY and must stay alongside the store.

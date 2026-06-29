@@ -1251,6 +1251,7 @@ dependencies = [
  "anyhow",
  "bincode",
  "bm-gossip",
+ "bm-metrics",
  "bm-store",
  "bs58",
  "bytemuck",

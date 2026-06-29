@@ -125,6 +125,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     bm_shred::metrics::describe();
     bm_replay::metrics::describe();
     metrics::set_phase(metrics::Phase::Idle);
+    // Zero every stage lane so the parallel-stage timeline shows all lanes from
+    // t0 (spool/gossip overlap extract/base-index/store-open during bootstrap).
+    metrics::init_stages();
 
     let extract_dir = ledger_dir.join("extracted");
     let shreds_dir = shreds_dir.unwrap_or_else(|| ledger_dir.join("shreds"));
@@ -145,11 +148,22 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // call, so we open + check + (maybe) drop before unpack reopens the same
     // path.
     tracing::info!("phase 1: snapshot acquisition");
+    // The existence probe mmaps the base append-vecs on the reuse path (the
+    // 2026-06-30 cold-start culprit, now parallelized) — mark + time it so that
+    // formerly-silent window is visible. On a fresh start the dir is empty and
+    // this is instant.
+    metrics::set_phase(metrics::Phase::StoreOpen);
+    metrics::set_stage(metrics::stage::STORE_OPEN, true);
+    let probe_open = std::time::Instant::now();
     let probe = bm_snapshot::open_store(&extract_dir)?;
+    metrics::set_stage(metrics::stage::STORE_OPEN, false);
     let (store, spool): (AccountsStore, Option<Spool>) = if probe.bank_slot() != 0 {
+        ::metrics::gauge!(bm_snapshot::metrics::BASE_MMAP_MS)
+            .set(probe_open.elapsed().as_millis() as f64);
         tracing::info!(
             bank_slot = probe.bank_slot(),
             accounts = probe.len(),
+            reopen_ms = probe_open.elapsed().as_millis() as u64,
             "store populated; skipping gossip + download + unpack",
         );
         (probe, None)
@@ -159,21 +173,27 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             archives = archive_paths.len(),
             "matching snapshot archive pair present; skipping gossip + download",
         );
-        metrics::set_phase(metrics::Phase::Unpack);
+        metrics::set_phase(metrics::Phase::Extract);
         (
             bm_snapshot::unpack(&archive_paths, &extract_dir)?,
             None,
         )
     } else {
         drop(probe);
-        metrics::set_phase(metrics::Phase::DiscoverSpool);
+        metrics::set_phase(metrics::Phase::Gossip);
+        // Gossip stays alive through the whole bootstrap (spool needs the
+        // advertised socket); its lane is closed at hand-off.
+        metrics::set_stage(metrics::stage::GOSSIP, true);
         tracing::info!(?entrypoints, "joining gossip for snapshot discovery");
 
         let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host, None)?;
         gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
         gossip_table.print_peers();
 
+        metrics::set_phase(metrics::Phase::Discover);
+        metrics::set_stage(metrics::stage::DISCOVER, true);
         let snapshot_pair = bm_snapshot::discover(&gossip_table, snapshot_probe_timeout)?;
+        metrics::set_stage(metrics::stage::DISCOVER, false);
 
         // Parallel bootstrap: keep gossip ALIVE (TVU reception needs the socket
         // advertised via live ContactInfo) and start spooling live turbine to
@@ -187,6 +207,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let incremental_slot = snapshot_pair.incremental_slot;
         let incremental_hash = snapshot_pair.incremental_hash;
 
+        metrics::set_phase(metrics::Phase::Spool);
+        // Spool runs concurrently with extract → base-index → store-open; its
+        // lane stays active (closed at hand-off) so the overlap is visible.
+        metrics::set_stage(metrics::stage::SPOOL, true);
         let spool = start_spool(
             gossip_table,
             incremental_slot,
@@ -211,23 +235,23 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             exit.clone(),
         )?;
 
-        metrics::set_phase(metrics::Phase::Download);
-        let archive_paths = bm_snapshot::fetch(
-            snapshot_pair,
-            &snapshot_archives_dir,
-            snapshot_connect_timeout,
-            snapshot_min_peer_kbps,
-        )?;
+        metrics::set_phase(metrics::Phase::Extract);
         tracing::info!(
             full_slot,
             full_hash = %full_hash,
             incremental_slot,
             incremental_hash = %incremental_hash,
-            "snapshot pair ready",
+            "streaming snapshot extract (compressed archive never lands on disk)",
         );
-
-        metrics::set_phase(metrics::Phase::Unpack);
-        let store = bm_snapshot::unpack(&archive_paths, &extract_dir)?;
+        // Pipe the download straight into extract: decode/land/scatter overlap
+        // the download instead of running after it, and the ~70 GB compressed
+        // archive never touches the disk.
+        let store = bm_snapshot::fetch_and_unpack(
+            snapshot_pair,
+            &extract_dir,
+            snapshot_connect_timeout,
+            snapshot_min_peer_kbps,
+        )?;
         (store, Some(spool))
     };
 
@@ -242,6 +266,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     ::metrics::gauge!(bm_snapshot::metrics::DOWNLOAD_PCT, "kind" => "incremental").set(100.0);
     metrics::set_bank_slot(bank_slot);
     metrics::set_phase(metrics::Phase::InitReplay);
+    metrics::set_stage(metrics::stage::INIT_REPLAY, true);
 
     // ---- Phase 2: leader schedule, direct from the in-process store.
     //
@@ -447,6 +472,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     ) = match spool {
         Some(spool) => {
             metrics::set_phase(metrics::Phase::Handoff);
+            // Hand-off closes the long-running concurrent lanes (spool +
+            // gossip) and the init-replay lane.
+            metrics::set_stage(metrics::stage::INIT_REPLAY, false);
+            metrics::set_stage(metrics::stage::SPOOL, false);
+            metrics::set_stage(metrics::stage::GOSSIP, false);
+            metrics::set_stage(metrics::stage::HANDOFF, true);
             tracing::info!(
                 snapshot_slot = spool.snapshot_slot,
                 bank_slot,
@@ -578,6 +609,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         replay_exec_threads,
     ));
     metrics::set_phase(metrics::Phase::Replay);
+    // Close any still-open bootstrap lanes (covers the reuse/local path, which
+    // never hits the hand-off branch) and open the replay lane.
+    metrics::set_stage(metrics::stage::INIT_REPLAY, false);
+    metrics::set_stage(metrics::stage::HANDOFF, false);
+    metrics::set_stage(metrics::stage::REPLAY, true);
     // Steady-state repair for the catch-up + live phase. On the network-fetch path
     // the bootstrap repair was retired at hand-off, so this is the single repair
     // thread that coexists with replay (tuned frontier/budget, not the bootstrap

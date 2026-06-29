@@ -1,30 +1,31 @@
-//! Single-source HTTP snapshot download with peer ranking.
+//! Single-source HTTP snapshot download with peer ranking, streamed straight
+//! into the extract pipeline ([`crate::fetch_and_unpack`]) — the compressed
+//! archive never lands on disk, so decode/land/scatter overlap the download.
 //!
 //! Mainnet RPC peers (agave 3.1.x) don't honor HTTP Range — confirmed via
 //! curl: every peer returns 200 with the full Content-Length regardless of
 //! the Range header, and `Accept-Ranges` is absent. So multi-source / chunked
 //! downloads aren't possible against the gossip-discovered population.
 //!
-//! Strategy: probe each peer for ~3s of real download throughput, sort by
-//! observed kbps, drop any below the floor, then stream the whole file from
-//! the fastest. On stall (watchdog) or transport failure: truncate the
-//! partial and restart from byte 0 against the next-fastest peer. We can't
+//! Strategy: probe each peer for ~3s of real download throughput
+//! ([`rank_peers`]), sort by observed kbps, drop any below the floor, then
+//! [`open_stream`] the fastest and feed its body to the zstd decoder. On stall
+//! ([`WatchdogReader`]) or transport/decode failure the caller wipes the
+//! partial extract and retries the next-fastest peer from byte 0. We can't
 //! resume across peers because different peers serve different files at the
 //! same path (we observed two peers reporting different Content-Length for
-//! the same filename), so a Range-style resume would silently corrupt.
+//! the same filename), so a Range-style resume would silently corrupt — and
+//! with no archive on disk there is nothing to resume from anyway.
 //!
 //! Sync on purpose. The earlier ~22 MB/s plateau on `reqwest::blocking` came
 //! from its hidden tokio runtime bridge (every read hops a channel from the
 //! runtime thread), not from a lack of read/write overlap. With ureq doing
-//! true blocking I/O on the TCP socket, sequential `read → write_all` keeps
-//! the link saturated: the kernel's TCP receive buffer absorbs bytes while
-//! the write syscall hits the page cache, which returns in microseconds.
+//! true blocking I/O on the TCP socket, the decoder's reads keep the link
+//! saturated: the kernel's TCP receive buffer absorbs bytes between reads.
 
 use std::{
-    fs::OpenOptions,
-    io::{Read, Write},
+    io::{self, Read},
     net::SocketAddr,
-    path::Path,
     thread,
     time::{Duration, Instant},
 };
@@ -40,124 +41,6 @@ const PROBE_BYTES_CAP: u64 = 16 * 1024 * 1024;
 const PROBE_PARALLELISM: usize = 4;
 const SPEED_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const READ_BUF: usize = 1024 * 1024;
-
-pub(super) fn run(
-    agent: &ureq::Agent,
-    peers: &[(Pubkey, SocketAddr)],
-    filename: &str,
-    dest: &Path,
-    min_kbps: u64,
-    kind: &str,
-) -> anyhow::Result<()> {
-    let ranked = probe_peers(agent, peers, filename, min_kbps, kind);
-    if ranked.is_empty() {
-        anyhow::bail!(
-            "no peers passed {min_kbps} KB/s probe floor for {kind} snapshot (out of {})",
-            peers.len()
-        );
-    }
-
-    tracing::info!(
-        kind,
-        kept = ranked.len(),
-        total = peers.len(),
-        "peers ranked by throughput",
-    );
-
-    let tmp = dest.with_extension("partial");
-    let mut last_err: Option<anyhow::Error> = None;
-
-    for (i, (pubkey, addr, kbps)) in ranked.iter().enumerate() {
-        tracing::info!(
-            kind,
-            peer = %pubkey,
-            %addr,
-            probed_KBps = kbps,
-            attempt = i + 1,
-            of = ranked.len(),
-            "starting download",
-        );
-        let url = format!("http://{}/{}", addr, filename);
-        match download_full(agent, &url, &tmp, min_kbps, kind) {
-            Ok(()) => {
-                std::fs::rename(&tmp, dest)?;
-                return Ok(());
-            }
-            Err(e) => {
-                tracing::warn!(peer = %pubkey, error = %e, "download failed; trying next peer");
-                let _ = std::fs::remove_file(&tmp);
-                last_err = Some(e);
-            }
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all ranked peers exhausted")))
-}
-
-pub(super) fn run_pair(
-    agent: &ureq::Agent,
-    peers: &[(Pubkey, SocketAddr)],
-    full_filename: &str,
-    full_dest: &Path,
-    incremental_filename: &str,
-    incremental_dest: &Path,
-    min_kbps: u64,
-) -> anyhow::Result<()> {
-    let full_tmp = full_dest.with_extension("partial");
-    let incremental_tmp = incremental_dest.with_extension("partial");
-
-    let full_agent = agent.clone();
-    let incremental_agent = agent.clone();
-
-    let (full_res, incremental_res) = thread::scope(|s| {
-        let full = thread::Builder::new()
-            .name("bm-snap-fetch-full".into())
-            .spawn_scoped(s, || {
-                run(
-                    &full_agent,
-                    peers,
-                    full_filename,
-                    full_dest,
-                    min_kbps,
-                    "full",
-                )
-            })
-            .expect("spawn full snapshot fetch worker");
-        let incremental = thread::Builder::new()
-            .name("bm-snap-fetch-incremental".into())
-            .spawn_scoped(s, || {
-                run(
-                    &incremental_agent,
-                    peers,
-                    incremental_filename,
-                    incremental_dest,
-                    min_kbps,
-                    "incremental",
-                )
-            })
-            .expect("spawn incremental snapshot fetch worker");
-
-        let full_res = full
-            .join()
-            .map_err(|_| anyhow::anyhow!("full snapshot fetch worker panicked"))
-            .and_then(|r| r);
-        let incremental_res = incremental
-            .join()
-            .map_err(|_| anyhow::anyhow!("incremental snapshot fetch worker panicked"))
-            .and_then(|r| r);
-
-        (full_res, incremental_res)
-    });
-
-    if full_res.is_err() || incremental_res.is_err() {
-        let _ = std::fs::remove_file(&full_tmp);
-        let _ = std::fs::remove_file(&incremental_tmp);
-    }
-
-    full_res.map_err(|e| anyhow::anyhow!("full snapshot download failed: {e:#}"))?;
-    incremental_res.map_err(|e| anyhow::anyhow!("incremental snapshot download failed: {e:#}"))?;
-    Ok(())
-}
 
 // PROBE_PARALLELISM caps concurrent probes so we don't drown the local
 // downlink. Under contention each probe under-reports absolute throughput,
@@ -214,6 +97,118 @@ fn probe_peers(
     results
 }
 
+/// Probe + rank the peers for `filename`, dropping any below `min_kbps`.
+/// Fastest first. Exposed for the streaming download path, which then opens a
+/// live body per peer via [`open_stream`] instead of writing to disk.
+pub(super) fn rank_peers(
+    agent: &ureq::Agent,
+    peers: &[(Pubkey, SocketAddr)],
+    filename: &str,
+    min_kbps: u64,
+    kind: &str,
+) -> Vec<(Pubkey, SocketAddr, u64)> {
+    probe_peers(agent, peers, filename, min_kbps, kind)
+}
+
+/// Open the response body for `filename` at `addr` and wrap it in a
+/// throughput watchdog that enforces `min_kbps` mid-stream and publishes the
+/// download-progress gauge. The returned reader feeds the zstd decoder
+/// directly (streaming extract — the compressed archive never lands).
+///
+/// A stall surfaces as an [`io::Error`] from `read`, which the decoder/tar
+/// walk propagates so the caller can fail over to the next-ranked peer.
+pub(super) fn open_stream(
+    agent: &ureq::Agent,
+    addr: SocketAddr,
+    filename: &str,
+    min_kbps: u64,
+    kind: &str,
+) -> anyhow::Result<WatchdogReader> {
+    let url = format!("http://{addr}/{filename}");
+    let resp = agent.get(&url).call()?;
+    if resp.status() != 200 {
+        anyhow::bail!("HTTP {} from {url}", resp.status());
+    }
+    let content_len = resp
+        .header("content-length")
+        .and_then(|s| s.parse::<u64>().ok());
+    tracing::info!(kind, %addr, content_length = ?content_len, "streaming download started");
+
+    Ok(WatchdogReader {
+        inner: resp.into_reader(),
+        min_kbps,
+        kind: kind.to_string(),
+        content_len,
+        started: Instant::now(),
+        last_log: Instant::now(),
+        last_check: Instant::now(),
+        bytes_at_last_check: 0,
+        read_total: 0,
+    })
+}
+
+/// A `Read` wrapper over an HTTP body that enforces the `min_kbps` floor on the
+/// same `SPEED_CHECK_INTERVAL` cadence as the disk path's `download_full`
+/// watchdog, and emits the periodic progress gauge/log. On a sub-floor
+/// interval it returns an `io::Error` so the streaming decoder aborts and the
+/// caller fails over to the next peer.
+pub(super) struct WatchdogReader {
+    inner: Box<dyn Read + Send + Sync>,
+    min_kbps: u64,
+    kind: String,
+    content_len: Option<u64>,
+    started: Instant,
+    last_log: Instant,
+    last_check: Instant,
+    bytes_at_last_check: u64,
+    read_total: u64,
+}
+
+impl Read for WatchdogReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        self.read_total += n as u64;
+
+        if self.last_check.elapsed() >= SPEED_CHECK_INTERVAL {
+            let delta = self.read_total - self.bytes_at_last_check;
+            let kbps = (delta as f64 / self.last_check.elapsed().as_secs_f64() / 1024.0) as u64;
+            if kbps < self.min_kbps {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("watchdog: {kbps} KB/s below floor {}", self.min_kbps),
+                ));
+            }
+            self.last_check = Instant::now();
+            self.bytes_at_last_check = self.read_total;
+        }
+
+        if self.last_log.elapsed() >= Duration::from_secs(2) {
+            let mb_per_s = (self.read_total as f64) / self.started.elapsed().as_secs_f64()
+                / 1_000_000.0;
+            let pct_val = self
+                .content_len
+                .map(|len| (self.read_total as f64 / len as f64) * 100.0);
+            if let Some(p) = pct_val {
+                gauge!(DOWNLOAD_PCT, "kind" => self.kind.clone()).set(p);
+            }
+            let pct = pct_val.map(|p| format!("{p:.1}%"));
+            tracing::info!(
+                kind = self.kind,
+                pct = ?pct,
+                MBps = format!("{mb_per_s:.2}"),
+                read = self.read_total,
+                "streaming progress",
+            );
+            self.last_log = Instant::now();
+        }
+
+        Ok(n)
+    }
+}
+
 fn probe_one(agent: &ureq::Agent, url: &str) -> Option<u64> {
     let resp = agent.get(url).call().ok()?;
     if resp.status() != 200 {
@@ -239,93 +234,4 @@ fn probe_one(agent: &ureq::Agent, url: &str) -> Option<u64> {
     Some((bytes as f64 / secs / 1024.0) as u64)
 }
 
-fn download_full(
-    agent: &ureq::Agent,
-    url: &str,
-    dest: &Path,
-    min_kbps: u64,
-    kind: &str,
-) -> anyhow::Result<()> {
-    let resp = agent.get(url).call()?;
-    if resp.status() != 200 {
-        anyhow::bail!("HTTP {} from {url}", resp.status());
-    }
 
-    // Each peer serves its own snapshot file, sometimes with a slightly
-    // different size than another peer's at the same path — observed deltas
-    // range from ~100 MB to ~2.5 GB. So we read the Content-Length off THIS
-    // GET response and use it for both progress display and completeness
-    // validation; cross-peer comparison was never a correctness signal.
-    let peer_len = resp
-        .header("content-length")
-        .and_then(|s| s.parse::<u64>().ok());
-    tracing::info!(kind, content_length = ?peer_len, "download started");
-
-    let mut reader = resp.into_reader();
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(dest)?;
-
-    let started = Instant::now();
-    let mut last_log = started;
-    let mut last_check = started;
-    let mut bytes_at_last_check: u64 = 0;
-    let mut written: u64 = 0;
-    let mut buf = vec![0u8; READ_BUF];
-
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        file.write_all(&buf[..n])?;
-        written += n as u64;
-
-        if last_check.elapsed() >= SPEED_CHECK_INTERVAL {
-            let delta = written - bytes_at_last_check;
-            let kbps = (delta as f64 / last_check.elapsed().as_secs_f64() / 1024.0) as u64;
-            if kbps < min_kbps {
-                anyhow::bail!("watchdog: {kbps} KB/s below floor {min_kbps}");
-            }
-            last_check = Instant::now();
-            bytes_at_last_check = written;
-        }
-
-        if last_log.elapsed() >= Duration::from_secs(2) {
-            let mb_per_s = (written as f64) / started.elapsed().as_secs_f64() / 1_000_000.0;
-            let pct_val = peer_len.map(|len| (written as f64 / len as f64) * 100.0);
-            if let Some(p) = pct_val {
-                gauge!(DOWNLOAD_PCT, "kind" => kind.to_string()).set(p);
-            }
-            let pct = pct_val.map(|p| format!("{p:.1}%"));
-            tracing::info!(
-                kind,
-                pct = ?pct,
-                MBps = format!("{mb_per_s:.2}"),
-                written,
-                "progress",
-            );
-            last_log = Instant::now();
-        }
-    }
-    file.flush()?;
-
-    // Validate against the ACTUAL response's declared length, if any. Without
-    // a Content-Length the body just terminates at EOF and we trust that.
-    if let Some(len) = peer_len
-        && written != len
-    {
-        anyhow::bail!(
-            "short read from peer: got {written} of {len} bytes (peer's own Content-Length)"
-        );
-    }
-
-    // The periodic progress emit fires on a 2s tick, so the terminal sample
-    // lands wherever the last tick happened (e.g. 90.9%) and the gauge freezes
-    // below 100. Pin it to 100 now that the download is complete and validated.
-    gauge!(DOWNLOAD_PCT, "kind" => kind.to_string()).set(100.0);
-
-    Ok(())
-}

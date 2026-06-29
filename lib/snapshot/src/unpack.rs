@@ -7,35 +7,55 @@
 //! The bank slot is derived from the tar paths themselves: we track the
 //! max `<slot>` seen in `snapshots/<slot>/...` entries and return it.
 //! No on-disk `snapshots/<slot>/` is required downstream.
+//!
+//! The walk reads from any `Read` source: a `File` for the local-archive
+//! path, or a live HTTP body for the streaming download path (decode
+//! overlaps the download, and the compressed archive never lands). The
+//! `snapshots/<slot>/<slot>` bank manifest is captured INLINE during this
+//! single pass — agave writes it before the `accounts/` section
+//! (`snapshots/src/archive.rs:105`), so a separate re-decode just to read
+//! the manifest would decode-discard the entire (huge) accounts section a
+//! second time over the non-seekable zstd stream.
 
-use std::fs::File;
 use std::io::{BufReader, Read};
-use std::path::Path;
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use solana_clock::Slot;
 use tar::EntryType;
 
+use crate::manifest::parse_manifest_path;
+
 const LOG_EVERY_BYTES: u64 = 512 * 1024 * 1024;
 const LOG_EVERY_FILES: u64 = 500;
 
-/// Walk the archive once, slurp each AV entry, ship `(slot, av_id, bytes)`
-/// over `sink`. Returns the bank slot — the max `<slot>` seen in
-/// `snapshots/<slot>/...` tar paths.
-pub(super) fn unpack_archive(
-    archive_path: &Path,
-    sink: Sender<(Slot, u64, Vec<u8>)>,
-) -> anyhow::Result<Slot> {
+/// What a single archive walk yields beyond the scattered append-vec rows:
+/// the bank slot (max `snapshots/<slot>/`) and the raw bytes of the
+/// highest-slot bank manifest captured inline.
+pub(super) struct UnpackOutput {
+    pub bank_slot: Slot,
+    /// `(manifest_slot, blob)` of the highest-slot `snapshots/<slot>/<slot>`
+    /// entry seen. `None` only if the archive carried no manifest.
+    pub manifest: Option<(Slot, Vec<u8>)>,
+}
+
+/// Walk the archive once over `reader`, slurp each AV entry, ship
+/// `(slot, av_id, bytes)` over `sink`, and capture the bank manifest inline.
+/// `reader` supplies the raw `.tar.zst` bytes (file or live download); we wrap
+/// it in the zstd decoder here.
+pub(super) fn unpack_archive<R: Read>(
+    reader: R,
+    sink: &Sender<(Slot, u64, Vec<u8>)>,
+) -> anyhow::Result<UnpackOutput> {
     let mut archive = {
-        let f = File::open(archive_path)?;
-        let buf = BufReader::with_capacity(8 * 1024 * 1024, f);
+        let buf = BufReader::with_capacity(8 * 1024 * 1024, reader);
         let zstd = zstd::stream::read::Decoder::new(buf)?;
         tar::Archive::new(zstd)
     };
 
     let start = Instant::now();
     let mut bank_slot: Option<Slot> = None;
+    let mut manifest: Option<(Slot, Vec<u8>)> = None;
     let mut bytes_extracted: u64 = 0;
     let mut files_extracted: u64 = 0;
     let mut bytes_since_log: u64 = 0;
@@ -58,6 +78,20 @@ pub(super) fn unpack_archive(
         if !matches!(etype, EntryType::Regular | EntryType::Continuous) {
             continue;
         }
+
+        // Inline manifest capture: `snapshots/<slot>/<slot>`. Keep the
+        // highest-slot one (the incremental archive's manifest wins over the
+        // full's). Validation is deferred to the caller (parse_manifest_bytes).
+        if let Some(manifest_slot) = parse_manifest_path(&path) {
+            let mut bytes = Vec::with_capacity(size as usize);
+            entry.read_to_end(&mut bytes)?;
+            manifest = Some(match manifest {
+                Some((old_slot, old)) if old_slot >= manifest_slot => (old_slot, old),
+                _ => (manifest_slot, bytes),
+            });
+            continue;
+        }
+
         let Some((slot, id)) = parse_av_path(&path) else {
             continue;
         };
@@ -81,10 +115,18 @@ pub(super) fn unpack_archive(
                 mb_per_s = bytes_extracted / (1024 * 1024) / secs,
                 "extracting",
             );
+            // Emit the interval delta so `rate(bm_extract_bytes_total)` tracks
+            // live decode throughput (overlap with download).
+            ::metrics::counter!(crate::metrics::EXTRACT_BYTES).increment(bytes_since_log);
+            ::metrics::counter!(crate::metrics::EXTRACT_FILES).increment(files_since_log);
             bytes_since_log = 0;
             files_since_log = 0;
         }
     }
+
+    // Flush the residual interval delta not yet counted.
+    ::metrics::counter!(crate::metrics::EXTRACT_BYTES).increment(bytes_since_log);
+    ::metrics::counter!(crate::metrics::EXTRACT_FILES).increment(files_since_log);
 
     let secs = start.elapsed().as_secs().max(1);
     tracing::info!(
@@ -95,13 +137,18 @@ pub(super) fn unpack_archive(
         "extract done",
     );
 
-    bank_slot.ok_or_else(|| anyhow::anyhow!("no snapshots/<slot>/ entry found in archive"))
+    let bank_slot =
+        bank_slot.ok_or_else(|| anyhow::anyhow!("no snapshots/<slot>/ entry found in archive"))?;
+    Ok(UnpackOutput {
+        bank_slot,
+        manifest,
+    })
 }
 
 /// `Some((slot, id))` iff `path` is `accounts/<slot>.<id>` with no deeper
 /// components. `accounts_hardlinks/...`, nested paths, and other detritus
 /// return `None`.
-fn parse_av_path(path: &Path) -> Option<(Slot, u64)> {
+fn parse_av_path(path: &std::path::Path) -> Option<(Slot, u64)> {
     let mut comps = path.components();
     let first = comps.next()?;
     if first.as_os_str() != "accounts" {
@@ -119,10 +166,88 @@ fn parse_av_path(path: &Path) -> Option<(Slot, u64)> {
 }
 
 /// `Some(slot)` iff `path` begins with `snapshots/<slot>/...`.
-fn parse_snapshot_slot(path: &Path) -> Option<Slot> {
+fn parse_snapshot_slot(path: &std::path::Path) -> Option<Slot> {
     let mut comps = path.components();
     if comps.next()?.as_os_str() != "snapshots" {
         return None;
     }
     comps.next()?.as_os_str().to_str()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build an in-memory `.tar.zst` from `(path, bytes)` entries.
+    fn build_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            for (path, bytes) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_entry_type(EntryType::Regular);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, path, *bytes).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn captures_manifest_and_forwards_account_entries() {
+        // Mirror agave's tar order: version + snapshots/ before accounts/.
+        let archive = build_archive(&[
+            ("version", b"1.2.0"),
+            ("snapshots/100/100", b"manifest-bytes-100"),
+            ("snapshots/100/status_cache", b"status"),
+            ("accounts/100.7", b"av-data-7"),
+            ("accounts/90.3", b"av-data-3"),
+        ]);
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let out = unpack_archive(archive.as_slice(), &tx).unwrap();
+        drop(tx);
+
+        assert_eq!(out.bank_slot, 100);
+        let (mslot, mblob) = out.manifest.expect("manifest captured");
+        assert_eq!(mslot, 100);
+        assert_eq!(mblob, b"manifest-bytes-100");
+
+        let mut forwarded: Vec<(Slot, u64, Vec<u8>)> = rx.into_iter().collect();
+        forwarded.sort_by_key(|(slot, id, _)| (*slot, *id));
+        assert_eq!(
+            forwarded,
+            vec![
+                (90, 3, b"av-data-3".to_vec()),
+                (100, 7, b"av-data-7".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn snapshot_dir_without_exact_manifest_yields_none() {
+        // A `snapshots/<slot>/` dir sets bank_slot, but no `snapshots/50/50`
+        // entry means no manifest is captured.
+        let archive = build_archive(&[
+            ("version", b"1.2.0"),
+            ("snapshots/50/status_cache", b"status"),
+            ("accounts/50.0", b"x"),
+        ]);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let out = unpack_archive(archive.as_slice(), &tx).unwrap();
+        drop(tx);
+        assert_eq!(out.bank_slot, 50);
+        assert!(out.manifest.is_none());
+        assert_eq!(rx.into_iter().count(), 1);
+    }
+
+    #[test]
+    fn no_snapshot_dir_is_error() {
+        let archive = build_archive(&[("version", b"1.2.0"), ("accounts/50.0", b"x")]);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        assert!(unpack_archive(archive.as_slice(), &tx).is_err());
+    }
 }
