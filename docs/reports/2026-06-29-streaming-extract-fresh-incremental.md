@@ -133,3 +133,38 @@ disk free). Under congestion the **+3,209-slot head-start** is the difference
 between converging and never catching up — the streaming pipe makes the fresh
 incremental free (no disk-cached full to re-download), and the spool + repair own
 the `[fresh_incr, tip]` gap the incremental can't.
+
+## Follow-up: Jito ingress cold-start — reaches and HOLDS `lag=0`
+
+Same binary (`767a465`), same host, **`--ingress jito`** path: the
+`jito-shredstream-proxy` (regions frankfurt,amsterdam) forwards mainnet shreds to
+`127.0.0.1:8001`; `bm --ingress jito --jito-bind 127.0.0.1:8001`, gossip on `:8002`.
+A fresh wipe → cold start (after a first attempt that *resumed* the warm store
+showed why cold-start is the right test: the resume opened at the snapshot slot
+`429750161` while a ~4 min cold-cache index reopen let the tip run ~5,600 slots
+ahead — a worse starting gap than a cold start's, since the freshest incremental
+lands *near* tip).
+
+**Bootstrap (Jito):**
+
+| Milestone | Time (UTC) | Result |
+| --- | --- | --- |
+| Discovery | 22:47:09 | full `429726228`, discovery incremental `429756373`, 22 peers |
+| Freshest incremental re-resolved | 22:58:10 | `429758077` (**+1,704** vs discovery; landed near tip), streamed one-shot |
+| Store ready + self-check **PASSED** | 23:01:31 | `bank_slot = 429758077`; spool seed **2,147 slots**; hand-off warn silent (`bank_slot > spool anchor`) |
+
+**Catch-up + hold:** from a **~2,147-slot** hand-off gap, replay closed to
+**`lag=0` in ~11 min** (by 23:12:20), then **held `lag=0` continuously** through
+23:15:14+ (every feed window), replay **~2.5 slots/s** pacing cluster **~2.4
+slots/s** (`gate_waiting=true`), `dag_ceiling` ~3.5–4.6, realized parallelism
+~2.7–3.4, `load_fraction` ~0.33 (cache warm). **`bankhash_mismatched=0`**
+throughout (matched 2,144 → 2,638). Resources: CPU ~426% (~4.3/12 cores), RSS
+~25 GB (mmap base), load ~7.5; proxy ~13–15k pkt/s.
+
+**Significance:** the `2026-06-27` Jito cold-start (a *congested* ~1,300–2,600
+tx/slot stretch) tracked the tip at ~**0.95×** and the gap **never closed**. This
+run — a lighter region (~1,200–1,500 tx/slot) plus the freshest-incremental
+head-start — **reaches `lag=0` and holds it** on the Jito path with zero
+mismatches. Throughput remains congestion-dependent (the W3–W5 levers still target
+the heavy-slot ceiling), but on this region the Jito path now keeps **slots-behind
+mainnet = 0**.
