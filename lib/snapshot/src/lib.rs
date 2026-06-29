@@ -8,8 +8,13 @@ pub mod metrics;
 mod unpack;
 
 pub use bm_store::{AccountView, AccountsStore};
-pub use manifest::{ManifestSeed, parse_manifest_seed};
+pub use manifest::{ManifestSeed, extract_manifest_blob, parse_manifest_bytes, parse_manifest_seed};
 
+/// The persisted manifest blob, kept alongside the extracted store so the
+/// runtime can rebuild the `ManifestSeed` after the `.tar.zst` is deleted.
+const MANIFEST_FILE: &str = "manifest.bin";
+
+use anyhow::Context;
 use bm_gossip::GossipTable;
 use crossbeam_channel::bounded;
 use solana_clock::Slot;
@@ -195,13 +200,13 @@ pub fn fetch(
     Ok(vec![full_dest, incremental_dest])
 }
 
-/// Run the full extract → scatter → merge → rocksdb-ingest pipeline.
-/// Producer thread (zstd/tar walk) ships append-vec byte blobs to a
-/// single consumer (`av::Store::run`) that scatter-writes them across
-/// 256 account shards. `merge::finalize` then sorts + dedups each
-/// shard and emits per-shard SSTs (`extract_dir/sst/`). Finally,
-/// `AccountsStore::bulk_load` ingests the SSTs into the rocksdb at
-/// `extract_dir/db/` and stamps `meta.bank_slot`.
+/// Run the full extract → land → scatter → index pipeline. The producer thread
+/// (zstd/tar walk) ships append-vec byte blobs to a single consumer
+/// (`av::Store::run`) that lands each verbatim under `<db>/accounts/` and
+/// scatters compact locator rows across 256 shards. `merge::finalize` then
+/// sorts + dedups each shard into the per-shard base index under `<db>/base/`.
+/// The manifest blob is persisted to `<db>/manifest.bin` and the `.tar.zst`
+/// archives are deleted — account data is written to disk exactly once.
 pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<AccountsStore> {
     anyhow::ensure!(
         !archive_paths.is_empty(),
@@ -214,13 +219,15 @@ pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<A
     );
 
     std::fs::create_dir_all(extract_dir)?;
+    let db_dir = extract_dir.join("db");
+    let rows_dir = extract_dir.join("rows");
+    let accounts_dir = bm_store::accounts_dir(&db_dir)?;
 
-    // bounded(8): caps buffered append-vec RAM at ~8 * avg_av_size
-    // (a few hundred MiB worst case) so the producer backpressures if
-    // the consumer falls behind.
+    // bounded(8): caps buffered append-vec RAM so the producer backpressures
+    // if the consumer falls behind.
     let (tx, rx) = bounded::<(Slot, u64, Vec<u8>)>(8);
 
-    let scatter = av::Store::init(extract_dir)?;
+    let scatter = av::Store::init(&rows_dir, &accounts_dir)?;
     let writer = thread::Builder::new()
         .name("bm-snap-scatter".into())
         .spawn(move || scatter.run(rx))?;
@@ -238,27 +245,63 @@ pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<A
     drop(tx);
     let bank_slot = bank_slot.expect("archive_paths non-empty");
 
-    writer
+    let (total, registry) = writer
         .join()
         .map_err(|_| anyhow::anyhow!("scatter writer panicked"))??;
 
-    let sst_dir = extract_dir.join("sst");
-    let handles = merge::finalize(extract_dir, &sst_dir)?;
+    let kept = merge::finalize(&rows_dir, &db_dir)?;
+    bm_store::write_base_registry(&db_dir, &registry)?;
+    bm_store::write_bootstrap_meta(&db_dir, bank_slot)?;
     tracing::info!(
-        accounts = handles.total_accounts,
+        scattered = total,
+        kept,
+        append_vecs = registry.len(),
         bank_slot,
-        "ssts ready, opening store",
+        "base index built, persisting manifest",
     );
 
-    let db_dir = extract_dir.join("db");
-    let store = AccountsStore::open(&db_dir)?;
-    store.bulk_load(handles, bank_slot)?;
+    // Persist the manifest so the runtime no longer needs the archive, then
+    // reclaim disk: drop the row scratch and the `.tar.zst` archives.
+    persist_manifest_blob(&db_dir, archive_paths)?;
+    let _ = std::fs::remove_dir_all(&rows_dir);
+    for archive_path in archive_paths {
+        if let Err(e) = std::fs::remove_file(archive_path) {
+            tracing::warn!(archive = %archive_path.display(), %e, "could not delete archive");
+        }
+    }
 
-    // SST files were moved into the LSM during ingest; clean up the
-    // (now-empty) scratch dir best-effort. Failure here is harmless.
-    let _ = std::fs::remove_dir(&sst_dir);
+    Ok(AccountsStore::open(&db_dir)?)
+}
 
-    Ok(store)
+/// Extract the highest-slot manifest blob across `archive_paths` and write it to
+/// `<db>/manifest.bin` as `slot (u64 LE) || blob`.
+fn persist_manifest_blob(db_dir: &Path, archive_paths: &[PathBuf]) -> anyhow::Result<()> {
+    let mut best: Option<(Slot, Vec<u8>)> = None;
+    for archive_path in archive_paths {
+        let (slot, blob) = extract_manifest_blob(archive_path)?;
+        best = Some(match best {
+            Some((old_slot, old)) if old_slot >= slot => (old_slot, old),
+            _ => (slot, blob),
+        });
+    }
+    let (slot, blob) = best.expect("archive_paths non-empty");
+    let mut out = Vec::with_capacity(8 + blob.len());
+    out.extend_from_slice(&slot.to_le_bytes());
+    out.extend_from_slice(&blob);
+    std::fs::write(db_dir.join(MANIFEST_FILE), out)
+        .with_context(|| format!("persist manifest to {}", db_dir.display()))?;
+    Ok(())
+}
+
+/// Rebuild the `ManifestSeed` from the store's persisted `manifest.bin`. This
+/// replaces re-parsing the (now-deleted) archive at runtime.
+pub fn load_manifest_seed(extract_dir: &Path) -> anyhow::Result<ManifestSeed> {
+    let path = extract_dir.join("db").join(MANIFEST_FILE);
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("read persisted manifest {}", path.display()))?;
+    anyhow::ensure!(bytes.len() > 8, "persisted manifest too short");
+    let slot = Slot::from_le_bytes(bytes[..8].try_into().expect("checked len"));
+    parse_manifest_bytes(slot, &bytes[8..])
 }
 
 /// Reopen a previously-built store at `extract_dir/db/`. Returns an

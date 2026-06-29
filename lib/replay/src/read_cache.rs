@@ -4,7 +4,7 @@
 //! agave caches account reads so a hot account (read by many transactions across
 //! many entries) is deserialized at most once; every later read is an
 //! `Arc<Vec<u8>>` clone (`AccountSharedData` data is `Arc`-backed). Without it,
-//! bm re-reads rocksdb + re-allocates the account on every base miss
+//! bm re-reads the mmap base + re-allocates the account on every base miss
 //! (`overlay::account_from_view`), pure repeated CPU even at `%iowait = 0`.
 //!
 //! This is a faithful port of agave's mechanism — a sharded concurrent map, a

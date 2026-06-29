@@ -11,8 +11,13 @@ use solana_clock::Slot;
 use solana_pubkey::Pubkey;
 use thiserror::Error;
 
-use crate::metrics::{OVERLAY_ACCOUNTS_WRITTEN, OVERLAY_SLOTS_COMMITTED};
+use crate::metrics::{OVERLAY_ACCOUNTS_WRITTEN, OVERLAY_DELTA_SHRINKS, OVERLAY_SLOTS_COMMITTED};
 use crate::read_cache::ReadCache;
+
+/// How often the flush worker attempts a delta shrink/repack pass. A no-op when
+/// nothing is dead-heavy (the common catch-up case); reclaims churned segments
+/// during sustained tip-tracking.
+const SHRINK_INTERVAL_SLOTS: u32 = 32;
 
 #[derive(Debug, Error)]
 pub enum OverlayError {
@@ -149,7 +154,7 @@ impl OverlayStore {
         }
         self.inner.read_stats.get_base.fetch_add(1, Ordering::Relaxed);
         // W2: serve a hot account read by many txs from the cache (Arc-clone, no
-        // rocksdb read + re-deserialize). The slot is recomputed from the current
+        // mmap base read + re-parse). The slot is recomputed from the current
         // durable frontier so a cache hit is byte-identical to a fresh base read;
         // only the expensive `account_from_view` deserialize is cached.
         if let Some(cache) = &self.inner.read_cache {
@@ -302,9 +307,14 @@ impl OverlayStore {
     }
 
     /// Pending slot commits queued for the flush worker. Grows when replay
-    /// stages writes faster than rocksdb `commit_slot` drains them.
+    /// stages writes faster than the delta `commit_slot` drains them.
     pub fn flush_backlog(&self) -> usize {
         self.flush_tx.len()
+    }
+
+    /// `(segments, alive_bytes, capacity_bytes)` of the delta tier, for metrics.
+    pub fn delta_stats(&self) -> (usize, u64, u64) {
+        self.inner.base.delta_stats()
     }
 
     #[cfg(test)]
@@ -320,10 +330,25 @@ impl OverlayFlushWorker {
 }
 
 fn run_flush_worker(inner: Arc<OverlayInner>, rx: Receiver<FlushRequest>) {
+    let mut since_shrink = 0u32;
     while let Ok(request) = rx.recv() {
         if let Err(error) = flush_request(&inner, request) {
             *inner.flush_error.lock().unwrap() = Some(error.to_string());
             break;
+        }
+        since_shrink += 1;
+        if since_shrink >= SHRINK_INTERVAL_SLOTS {
+            since_shrink = 0;
+            match inner.base.maybe_shrink() {
+                Ok(true) => {
+                    counter!(OVERLAY_DELTA_SHRINKS).increment(1);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    *inner.flush_error.lock().unwrap() = Some(error.to_string());
+                    break;
+                }
+            }
         }
     }
 }
@@ -510,12 +535,17 @@ mod tests {
     }
 
     fn temp_store_dir() -> std::path::PathBuf {
+        // Unique per call: parallel tests can observe the same nanosecond clock,
+        // so a monotonic counter avoids two stores sharing a directory (which
+        // races open/create against remove_dir_all → spurious ENOTEMPTY).
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "bm-replay-overlay-test-{}-{nanos}",
+            "bm-replay-overlay-test-{}-{nanos}-{seq}",
             std::process::id()
         ))
     }

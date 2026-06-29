@@ -101,7 +101,7 @@ pub struct CliArgs {
     pub snapshot_archives_dir: PathBuf,
 
     /// Directory for the unpacked ledger. `<ledger_dir>/extracted/db/` holds
-    /// the rocksdb AccountsStore; presence + non-zero bank_slot triggers
+    /// the mmap+delta AccountsStore; presence + non-zero bank_slot triggers
     /// reuse instead of a fresh download.
     #[arg(
         long,
@@ -250,7 +250,7 @@ pub struct CliArgs {
 
     /// Byte budget for the W2 base read cache (agave `ReadOnlyAccountsCache`):
     /// hot base-store accounts are kept deserialized so repeated reads are an
-    /// Arc-clone instead of a rocksdb read + re-allocate. `0` disables it (the
+    /// Arc-clone instead of an mmap base read + re-parse. `0` disables it (the
     /// A/B baseline). Default 2 GiB.
     #[arg(
         long,

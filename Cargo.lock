@@ -1274,7 +1274,10 @@ dependencies = [
 name = "bm-store"
 version = "0.1.0"
 dependencies = [
- "rocksdb",
+ "bincode",
+ "bytemuck",
+ "memmap2 0.9.10",
+ "serde",
  "solana-clock",
  "solana-pubkey 4.1.0",
  "tempfile",
@@ -1522,7 +1525,6 @@ checksum = "0b023947811758c97c59bf9d1c188fd619ad4718dcaa767947df1cadb14f39f4"
 dependencies = [
  "glob",
  "libc",
- "libloading",
 ]
 
 [[package]]
@@ -3605,16 +3607,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 
 [[package]]
-name = "libloading"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
-dependencies = [
- "cfg-if",
- "windows-link",
-]
-
-[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3644,7 +3636,6 @@ dependencies = [
  "libc",
  "libz-sys",
  "lz4-sys",
- "zstd-sys",
 ]
 
 [[package]]
@@ -9068,20 +9059,6 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "store-lt-check"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bm-replay",
- "bm-snapshot",
- "rocksdb",
- "solana-account",
- "solana-hash 4.2.0",
- "solana-lattice-hash",
- "solana-pubkey 4.1.0",
-]
 
 [[package]]
 name = "strsim"

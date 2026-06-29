@@ -85,10 +85,15 @@ pub const OVERLAY_FLUSH_BACKLOG: &str = "bm_overlay_flush_backlog";
 pub const OVERLAY_FLUSH_ERROR: &str = "bm_overlay_flush_error";
 pub const OVERLAY_SLOTS_COMMITTED: &str = "bm_overlay_slots_committed_total";
 pub const OVERLAY_ACCOUNTS_WRITTEN: &str = "bm_overlay_accounts_written_total";
+// ---- delta tier (mmap append store; bounded by shrink) ----
+pub const OVERLAY_DELTA_SEGMENTS: &str = "bm_overlay_delta_segments";
+pub const OVERLAY_DELTA_ALIVE_BYTES: &str = "bm_overlay_delta_alive_bytes";
+pub const OVERLAY_DELTA_CAPACITY_BYTES: &str = "bm_overlay_delta_capacity_bytes";
+pub const OVERLAY_DELTA_SHRINKS: &str = "bm_overlay_delta_shrinks_total";
 // ---- overlay read path (Phase 0 hot-vs-base split + W2 read-cache effect) ----
 // get_hot: served from the current slot's hot write buffer. get_base: fell
 // through to the base store. base_cache_hit/miss: of the base reads, how many
-// the W2 read cache served (hit) vs went to rocksdb + re-deserialize (miss).
+// the W2 read cache served (hit) vs went to the mmap base + parse (miss).
 pub const OVERLAY_GET_HOT: &str = "bm_overlay_get_hot_total";
 pub const OVERLAY_GET_BASE: &str = "bm_overlay_get_base_total";
 pub const OVERLAY_BASE_CACHE_HIT: &str = "bm_overlay_base_cache_hit_total";
@@ -293,7 +298,7 @@ pub fn describe() {
     );
     describe_gauge!(
         OVERLAY_FLUSH_BACKLOG,
-        "Pending slot commits in the flush queue (replay outrunning rocksdb)"
+        "Pending slot commits in the flush queue (replay outrunning the delta flush)"
     );
     describe_gauge!(
         OVERLAY_FLUSH_ERROR,
@@ -301,11 +306,27 @@ pub fn describe() {
     );
     describe_counter!(
         OVERLAY_SLOTS_COMMITTED,
-        "Slots committed to the rocksdb base"
+        "Slots committed to the append-delta base"
     );
     describe_counter!(
         OVERLAY_ACCOUNTS_WRITTEN,
-        "Account writes committed to the rocksdb base"
+        "Account writes committed to the append-delta base"
+    );
+    describe_gauge!(
+        OVERLAY_DELTA_SEGMENTS,
+        "Live mmap'd delta segment files (bounded by shrink)"
+    );
+    describe_gauge!(
+        OVERLAY_DELTA_ALIVE_BYTES,
+        "Live (non-superseded) account record bytes in the delta tier"
+    );
+    describe_gauge!(
+        OVERLAY_DELTA_CAPACITY_BYTES,
+        "Total mapped capacity across delta segments"
+    );
+    describe_counter!(
+        OVERLAY_DELTA_SHRINKS,
+        "Delta segments reclaimed by the shrink/repack pass"
     );
     describe_counter!(
         OVERLAY_GET_HOT,
@@ -321,7 +342,7 @@ pub fn describe() {
     );
     describe_counter!(
         OVERLAY_BASE_CACHE_MISS,
-        "Base reads that missed the W2 read cache (rocksdb read + deserialize)"
+        "Base reads that missed the W2 read cache (mmap base read + parse)"
     );
     describe_counter!(
         OVERLAY_BASE_CACHE_EVICTS,

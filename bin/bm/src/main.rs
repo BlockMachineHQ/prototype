@@ -140,18 +140,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // ---- Phase 1: snapshot acquisition (reuse / unpack / fetch+unpack).
     //
-    // Probe: if an existing rocksdb store at extract_dir/db/ already has
-    // a non-zero bank_slot, reuse it. AccountsStore::open creates an
-    // empty store on first call, so we open + check + (maybe) drop before
-    // unpack reopens the same path — rocksdb takes a file lock for the
-    // lifetime of the open handle.
+    // Probe: if an existing store at extract_dir/db/ already has a non-zero
+    // bank_slot, reuse it. AccountsStore::open creates an empty store on first
+    // call, so we open + check + (maybe) drop before unpack reopens the same
+    // path.
     tracing::info!("phase 1: snapshot acquisition");
     let probe = bm_snapshot::open_store(&extract_dir)?;
     let (store, spool): (AccountsStore, Option<Spool>) = if probe.bank_slot() != 0 {
         tracing::info!(
             bank_slot = probe.bank_slot(),
             accounts = probe.len(),
-            "rocksdb store populated; skipping gossip + download + unpack",
+            "store populated; skipping gossip + download + unpack",
         );
         (probe, None)
     } else if let Some(archive_paths) = bm_snapshot::find_archive(&snapshot_archives_dir) {
@@ -267,24 +266,29 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "clock + epoch_schedule loaded",
     );
 
-    // Parse the snapshot manifest once: it carries both the cluster's frozen
+    // Load the snapshot manifest once: it carries both the cluster's frozen
     // epoch stakes (the correct leader schedule) AND the bank-hash seed (lattice
     // hash, bank/parent hash, timing). bm is a confirmed-commitment replayer, so
     // the manifest is MANDATORY — without the frozen stakes the leader schedule
     // would not match the cluster (shreds fail sigverify) and there would be no
-    // seed to verify bank hashes or run fork choice against. The local archive
-    // must therefore stay alongside the extracted store (it is not re-downloaded).
-    let manifest_seed: ManifestSeed = {
-        let paths = bm_snapshot::find_archive(&snapshot_archives_dir).ok_or_else(|| {
-            format!(
-                "no local snapshot archive found in {} — bm requires the manifest (frozen epoch \
-                 stakes + bank-hash seed); keep the snapshot archive alongside the extracted store",
-                snapshot_archives_dir.display(),
-            )
-        })?;
-        let manifest_path = paths.last().expect("find_archive returns a non-empty pair");
-        bm_snapshot::parse_manifest_seed(manifest_path)
-            .map_err(|e| format!("parse manifest {}: {e}", manifest_path.display()))?
+    // seed to verify bank hashes or run fork choice against. Bootstrap persists
+    // the manifest blob to `<store>/manifest.bin` (so the `.tar.zst` can be
+    // deleted); we fall back to a still-present archive only if it's missing.
+    let manifest_seed: ManifestSeed = match bm_snapshot::load_manifest_seed(&extract_dir) {
+        Ok(seed) => seed,
+        Err(persisted_err) => {
+            let paths = bm_snapshot::find_archive(&snapshot_archives_dir).ok_or_else(|| {
+                format!(
+                    "no persisted manifest at <store>/manifest.bin ({persisted_err}) and no local \
+                     snapshot archive in {} — bm requires the manifest (frozen epoch stakes + \
+                     bank-hash seed)",
+                    snapshot_archives_dir.display(),
+                )
+            })?;
+            let manifest_path = paths.last().expect("find_archive returns a non-empty pair");
+            bm_snapshot::parse_manifest_seed(manifest_path)
+                .map_err(|e| format!("parse manifest {}: {e}", manifest_path.display()))?
+        }
     };
 
     // A forward store paired with a stale manifest seed would diverge on the
@@ -618,12 +622,20 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // dropped its clone above). The feed only ever exits on a fully-sealed slot
     // boundary, so when it returns the driver drops, dropping the flush-channel
     // sender; the flush worker then drains every queued (already-sealed) slot —
-    // including the latest — before its `recv` reports disconnect. Joining the
-    // flush worker AFTER the feed therefore guarantees the latest sealed slot is
-    // durable on a clean exit, so a restart resumes from it.
+    // including the latest — into the in-RAM delta before its `recv` reports
+    // disconnect. Only after the worker has drained do we `persist_on_shutdown`
+    // to msync the delta and atomically write `state.bin` (bank_slot + resume
+    // checkpoint + delta index), so a restart resumes from the latest slot.
     stage.join();
     if let Err(e) = overlay_flush.join() {
         tracing::warn!(?e, "replay flush worker join failed");
+    }
+    match store.persist_on_shutdown() {
+        Ok(()) => tracing::info!(
+            bank_slot = store.bank_slot(),
+            "store checkpoint persisted (clean exit)"
+        ),
+        Err(e) => tracing::error!(%e, "failed to persist store checkpoint; restart will re-extract"),
     }
     gossip_table.shutdown();
 

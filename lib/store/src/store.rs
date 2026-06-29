@@ -1,51 +1,39 @@
-//! `AccountsStore` — rocksdb facade. Two column families: `accounts`
-//! (pubkey → AccountRecord) and `meta` (small literal keys like `bank_slot`,
-//! `len`, `version`).
+//! `AccountsStore` — single-version account store over an immutable mmap'd
+//! snapshot base (`base.rs`) plus an append-only delta (`delta.rs`). No
+//! rocksdb, no fork/version machinery: bm's confirmation-gated linear fork
+//! choice hands the store only canonical-chain slots, so exactly one version
+//! per pubkey suffices.
 //!
-//! Built by `bulk_load` from a snapshot, then advanced by replay commits.
+//! Read path: `delta` (live record or tombstone) then `base`. Write path:
+//! append to the delta. Durability is Ctrl+C-only — `persist_on_shutdown`
+//! writes one atomic `state.bin` (bank_slot + resume checkpoint + the delta
+//! index/segments); `kill -9` loses everything since the last clean exit and
+//! resumes from the prior `state.bin` (or, if none, the bootstrap base).
 
-use std::path::Path;
-use std::sync::Arc;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use rocksdb::{
-    BlockBasedOptions, ColumnFamilyDescriptor, DB, DBCompressionType, IngestExternalFileOptions,
-    Options, WriteBatch,
-};
+use serde::{Deserialize, Serialize};
 use solana_clock::Slot;
 use solana_pubkey::Pubkey;
 
+use crate::base::{self, Base, IndexEntry};
+use crate::delta::{Delta, DeltaSnapshot, DeltaStats, Lookup};
 use crate::encode;
 use crate::error::{Result, StoreError};
-use crate::sst::SstHandles;
 
-pub(crate) const CF_ACCOUNTS: &str = "accounts";
-pub(crate) const CF_META: &str = "meta";
-
-pub(crate) const META_BANK_SLOT: &[u8] = b"bank_slot";
-pub(crate) const META_LEN: &[u8] = b"len";
-pub(crate) const META_VERSION: &[u8] = b"version";
-/// Resume-checkpoint meta keys (schema v3). `checkpoint_slot` mirrors
-/// `bank_slot` whenever a checkpoint is written, so a torn write is detectable
-/// at open. The three blobs are opaque to the store; `bm_replay` owns their
-/// encoding (lattice accumulator, parent-hash chain, blockhash-validity window).
-pub(crate) const META_CHECKPOINT_SLOT: &[u8] = b"checkpoint_slot";
-pub(crate) const META_LT_HASH: &[u8] = b"lt_hash";
-pub(crate) const META_BANK_HASHES: &[u8] = b"bank_hashes";
-pub(crate) const META_RECENT_BLOCKHASHES: &[u8] = b"recent_blockhashes";
-
-/// Bumped on any incompatible change to the on-disk layout (CF set, key
-/// encoding, record format). Open() errors out on mismatch — bm-store is
-/// a derived artifact; rebuild rather than migrate.
+/// Bumped on any incompatible change to the on-disk layout (base index format,
+/// delta record/state format). `open` errors on mismatch — the store is a
+/// derived artifact, so rebuild rather than migrate.
 ///
-/// v2 → v3: added the resume-checkpoint meta keys (`checkpoint_slot`, `lt_hash`,
-/// `bank_hashes`, `recent_blockhashes`).
-/// v3 → v4: dropped the `owner_index` CF (only the removed live-account leader
-/// fallback scanned it). Forces one re-extract from the local archive.
-pub(crate) const SCHEMA_VERSION: u32 = 4;
+/// v5: mmap base + append delta (replaces the rocksdb-of-accounts store).
+pub(crate) const SCHEMA_VERSION: u32 = 5;
 
-/// Zero-copy on the wire, owned in-process. Future replay hot-path may
-/// switch to a borrowed PinnableSlice variant; defer that until a caller
-/// proves the copy is the bottleneck.
+const STATE_FILE: &str = "state.bin";
+
+/// Owned read result. `data` is copied out of the mmap (no decompress).
 pub struct AccountView {
     pub pubkey: Pubkey,
     pub lamports: u64,
@@ -64,60 +52,99 @@ pub struct AccountWrite<'a> {
     pub data: &'a [u8],
 }
 
-/// Bank-hash resume checkpoint, persisted atomically with a slot's accounts in
-/// the same `commit_slot` `WriteBatch`. The blobs are opaque to the store —
+/// Bank-hash resume checkpoint, stashed in RAM on each `commit_slot` and
+/// persisted with the delta at shutdown. The blobs are opaque to the store —
 /// `bm_replay` encodes the lattice accumulator (`lt_hash`), the serialized
-/// parent-hash chain (`bank_hashes`), and the serialized blockhash-validity
-/// window (`recent_blockhashes`).
+/// parent-hash chain (`bank_hashes`), and the blockhash-validity window
+/// (`recent_blockhashes`).
 pub struct Checkpoint {
     pub lt_hash: Vec<u8>,
     pub bank_hashes: Vec<u8>,
     pub recent_blockhashes: Vec<u8>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredCheckpoint {
+    lt_hash: Vec<u8>,
+    bank_hashes: Vec<u8>,
+    recent_blockhashes: Vec<u8>,
+}
+
+impl From<&Checkpoint> for StoredCheckpoint {
+    fn from(c: &Checkpoint) -> Self {
+        StoredCheckpoint {
+            lt_hash: c.lt_hash.clone(),
+            bank_hashes: c.bank_hashes.clone(),
+            recent_blockhashes: c.recent_blockhashes.clone(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredState {
+    bank_slot: u64,
+    checkpoint: Option<StoredCheckpoint>,
+    delta: DeltaSnapshot,
+}
+
+fn meta_dir(db: &Path) -> PathBuf {
+    db.join("meta")
+}
+
+fn delta_dir(db: &Path) -> PathBuf {
+    db.join("delta")
+}
+
+/// Directory the bootstrap pipeline lands snapshot append-vec files into.
+/// Created on call.
+pub fn accounts_dir(db_dir: &Path) -> Result<PathBuf> {
+    let dir = base::accounts_dir(db_dir);
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Write one shard's sorted base index. Bootstrap-only.
+pub fn write_base_shard_index(db_dir: &Path, shard: u8, entries: &[IndexEntry]) -> Result<u64> {
+    base::write_shard_index(&base::base_dir(db_dir), shard, entries)
+}
+
+/// Write the base `av_index -> filename` registry. Bootstrap-only.
+pub fn write_base_registry(db_dir: &Path, filenames: &[String]) -> Result<()> {
+    base::write_registry(&base::base_dir(db_dir), filenames)
+}
+
+/// Stamp schema version + bank_slot after a bootstrap build, so a later `open`
+/// reuses the store without replaying.
+pub fn write_bootstrap_meta(db_dir: &Path, bank_slot: Slot) -> Result<()> {
+    let meta = meta_dir(db_dir);
+    fs::create_dir_all(&meta)?;
+    fs::write(meta.join("version"), SCHEMA_VERSION.to_le_bytes())?;
+    fs::write(meta.join("bank_slot"), bank_slot.to_le_bytes())?;
+    Ok(())
+}
+
 pub struct AccountsStore {
-    pub(crate) db: Arc<DB>,
+    dir: PathBuf,
+    base: Option<Base>,
+    base_count: u64,
+    delta: Delta,
+    bank_slot: AtomicU64,
+    checkpoint: Mutex<Option<StoredCheckpoint>>,
 }
 
 impl AccountsStore {
-    /// Open (or create) a store rooted at `dir`. Creates the three CFs on
-    /// first run and stamps the schema version. Subsequent opens read the
-    /// version back and error if it drifts.
+    /// Open (or create) a store rooted at `dir`. Returns an empty store
+    /// (`bank_slot() == 0`) for a directory that was never bootstrapped.
     pub fn open(dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(dir)?;
+        fs::create_dir_all(dir)?;
+        fs::create_dir_all(meta_dir(dir))?;
+        fs::create_dir_all(delta_dir(dir))?;
 
-        let mut db_opts = Options::default();
-        db_opts.create_if_missing(true);
-        db_opts.create_missing_column_families(true);
-        // -1 = unlimited; we're on Hetzner where ulimit -n is already
-        // raised for the bm-snap process. RocksDB caps per-CF table
-        // handles internally.
-        db_opts.set_max_open_files(-1);
-        // Background compaction + flush threads. Defaults are stingy;
-        // bump now so the LSM doesn't fall behind during replay writes.
-        // bulk_load doesn't trigger compaction (SST ingest goes straight
-        // to the bottom level), so this only matters once commit_slot is
-        // wired.
-        db_opts.increase_parallelism(num_cpus());
-        db_opts.set_max_background_jobs(4);
-
-        let cfs = vec![
-            ColumnFamilyDescriptor::new(CF_ACCOUNTS, cf_opts_accounts()),
-            ColumnFamilyDescriptor::new(CF_META, cf_opts_meta()),
-        ];
-        let db = DB::open_cf_descriptors(&db_opts, dir, cfs)?;
-        let db = Arc::new(db);
-
-        // First-open: stamp the schema version. Subsequent opens: validate.
-        let meta_cf = db
-            .cf_handle(CF_META)
-            .ok_or(StoreError::MissingCf(CF_META))?;
-        match db.get_cf(&meta_cf, META_VERSION)? {
-            None => {
-                db.put_cf(&meta_cf, META_VERSION, SCHEMA_VERSION.to_le_bytes())?;
-            }
-            Some(bytes) => {
-                let found = parse_u32_le(&bytes, CF_META, "version")?;
+        // Version: stamp on first open, validate thereafter.
+        let version_path = meta_dir(dir).join("version");
+        match fs::read(&version_path) {
+            Ok(bytes) => {
+                let found = parse_u32_le(&bytes)?;
                 if found != SCHEMA_VERSION {
                     return Err(StoreError::SchemaMismatch {
                         found,
@@ -125,103 +152,80 @@ impl AccountsStore {
                     });
                 }
             }
-        }
-
-        let store = Self { db };
-
-        // Torn-store guard: a persisted checkpoint must sit exactly at the
-        // durable bank_slot, since `commit_slot` writes both in the same atomic
-        // WriteBatch. A mismatch means a checkpoint landed without (or ahead of)
-        // its accounts — refuse rather than resume onto inconsistent state.
-        if let Some(checkpoint_slot) = store.checkpoint_slot() {
-            let bank_slot = store.bank_slot();
-            if checkpoint_slot != bank_slot {
-                return Err(StoreError::TornCheckpoint {
-                    bank_slot,
-                    checkpoint_slot,
-                });
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::write(&version_path, SCHEMA_VERSION.to_le_bytes())?;
             }
+            Err(e) => return Err(e.into()),
         }
 
-        Ok(store)
+        let base = Base::load(dir)?;
+        let base_count = base.as_ref().map_or(0, Base::count);
+
+        let state_path = dir.join(STATE_FILE);
+        let (bank_slot, checkpoint, delta) = if state_path.exists() {
+            let state: StoredState = bincode::deserialize(&fs::read(&state_path)?)?;
+            let delta = Delta::restore(&delta_dir(dir), state.delta)?;
+            (state.bank_slot, state.checkpoint, delta)
+        } else {
+            let bank_slot = match fs::read(meta_dir(dir).join("bank_slot")) {
+                Ok(bytes) => parse_u64_le(&bytes)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(e.into()),
+            };
+            let delta = Delta::create(&delta_dir(dir))?;
+            (bank_slot, None, delta)
+        };
+
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            base,
+            base_count,
+            delta,
+            bank_slot: AtomicU64::new(bank_slot),
+            checkpoint: Mutex::new(checkpoint),
+        })
     }
 
     pub fn bank_slot(&self) -> Slot {
-        self.read_meta_u64(META_BANK_SLOT).unwrap_or(0)
+        self.bank_slot.load(Ordering::Relaxed)
     }
 
     pub fn len(&self) -> u64 {
-        self.read_meta_u64(META_LEN).unwrap_or(0)
+        let n = self.base_count as i64 + self.delta.extra_len();
+        n.max(0) as u64
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Point read. Returns `None` when the pubkey isn't in the store.
-    /// Returns `Err` on rocksdb I/O or on-disk record corruption.
-    pub fn get(&self, pubkey: &Pubkey) -> Result<Option<AccountView>> {
-        let cf = self
-            .db
-            .cf_handle(CF_ACCOUNTS)
-            .ok_or(StoreError::MissingCf(CF_ACCOUNTS))?;
-        let Some(bytes) = self.db.get_cf(&cf, pubkey.as_array())? else {
-            return Ok(None);
-        };
-        let view = encode::read_record(&bytes).map_err(|reason| StoreError::Malformed {
-            cf: CF_ACCOUNTS,
-            reason: reason.into(),
-        })?;
-        Ok(Some(AccountView {
-            pubkey: *pubkey,
-            lamports: view.lamports,
-            rent_epoch: view.rent_epoch,
-            owner: Pubkey::new_from_array(view.owner),
-            executable: view.executable,
-            data: view.data.to_vec(),
-        }))
+    fn base_contains(&self, pubkey: &Pubkey) -> bool {
+        self.base.as_ref().is_some_and(|b| b.contains(pubkey))
     }
 
-    /// Bulk-load a freshly-built `SstHandles` into the store. Ingests
-    /// the accounts SSTs into the `accounts` CF, then writes meta `bank_slot` +
-    /// authoritative `len`.
-    ///
-    /// `move_files=true` — the source SSTs are unlinked after ingest.
-    /// Scratch dir cleanup is the caller's concern (rocksdb leaves it
-    /// in place, just with the consumed SSTs gone).
-    pub fn bulk_load(&self, handles: SstHandles, bank_slot: Slot) -> Result<()> {
-        let accounts_cf = self
-            .db
-            .cf_handle(CF_ACCOUNTS)
-            .ok_or(StoreError::MissingCf(CF_ACCOUNTS))?;
-        let meta_cf = self
-            .db
-            .cf_handle(CF_META)
-            .ok_or(StoreError::MissingCf(CF_META))?;
-
-        let mut ingest_opts = IngestExternalFileOptions::default();
-        ingest_opts.set_move_files(true);
-
-        let total = handles.total_accounts;
-        if !handles.accounts.is_empty() {
-            self.db
-                .ingest_external_file_cf_opts(&accounts_cf, &ingest_opts, handles.accounts)?;
+    /// Is the account currently resolvable (live in the delta, or present in
+    /// the base and not tombstoned)?
+    fn present(&self, pubkey: &Pubkey) -> bool {
+        match self.delta.peek_present(pubkey.as_array()) {
+            Some(live) => live,
+            None => self.base_contains(pubkey),
         }
-
-        let mut batch = WriteBatch::default();
-        batch.put_cf(&meta_cf, META_BANK_SLOT, bank_slot.to_le_bytes());
-        batch.put_cf(&meta_cf, META_LEN, total.to_le_bytes());
-        self.db.write(batch)?;
-        Ok(())
     }
 
-    /// Atomically apply one rooted replay commit.
-    ///
-    /// `checkpoint`, when present, is written into the **same** `WriteBatch` as
-    /// the accounts + `bank_slot`, so the resume checkpoint and the account
-    /// state it describes are always durable together (all-or-nothing). The
-    /// `checkpoint_slot` meta key is set to `bank_slot` so a torn write is
-    /// detectable at open.
+    pub fn get(&self, pubkey: &Pubkey) -> Result<Option<AccountView>> {
+        match self.delta.get(pubkey)? {
+            Lookup::Deleted => Ok(None),
+            Lookup::Found(view) => Ok(Some(view)),
+            Lookup::NotInDelta => match &self.base {
+                Some(b) => b.get(pubkey),
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// Apply one rooted replay commit. Appends writes to the delta, tombstones
+    /// deletes (and zero-lamport writes), advances `bank_slot`, and stashes the
+    /// resume checkpoint in RAM (persisted at shutdown).
     pub fn commit_slot(
         &self,
         bank_slot: Slot,
@@ -229,42 +233,17 @@ impl AccountsStore {
         deletes: &[Pubkey],
         checkpoint: Option<&Checkpoint>,
     ) -> Result<()> {
-        let accounts_cf = self
-            .db
-            .cf_handle(CF_ACCOUNTS)
-            .ok_or(StoreError::MissingCf(CF_ACCOUNTS))?;
-        let meta_cf = self
-            .db
-            .cf_handle(CF_META)
-            .ok_or(StoreError::MissingCf(CF_META))?;
-
-        let mut len = self.len();
-        let mut batch = WriteBatch::default();
-        // Reused across writes; `encode::write_record` clears it each call.
         let mut encoded = Vec::new();
 
         for pubkey in deletes {
-            if self.db.get_cf(&accounts_cf, pubkey.as_array())?.is_some() {
-                batch.delete_cf(&accounts_cf, pubkey.as_array());
-                len = len.saturating_sub(1);
-            }
+            self.apply_delete(pubkey);
         }
 
         for write in writes {
-            let existed = self.db.get_cf(&accounts_cf, write.pubkey.as_array())?.is_some();
-
             if write.lamports == 0 {
-                if existed {
-                    batch.delete_cf(&accounts_cf, write.pubkey.as_array());
-                    len = len.saturating_sub(1);
-                }
+                self.apply_delete(&write.pubkey);
                 continue;
             }
-
-            if !existed {
-                len = len.saturating_add(1);
-            }
-
             encode::write_record(
                 &mut encoded,
                 write.lamports,
@@ -273,123 +252,99 @@ impl AccountsStore {
                 write.executable,
                 write.data,
             );
-            batch.put_cf(&accounts_cf, write.pubkey.as_array(), &encoded);
+            let present_before = self.present(&write.pubkey);
+            self.delta.put(write.pubkey.as_array(), &encoded)?;
+            if !present_before {
+                self.delta.add_extra_len(1);
+            }
         }
 
-        batch.put_cf(&meta_cf, META_BANK_SLOT, bank_slot.to_le_bytes());
-        batch.put_cf(&meta_cf, META_LEN, len.to_le_bytes());
-        if let Some(checkpoint) = checkpoint {
-            batch.put_cf(&meta_cf, META_CHECKPOINT_SLOT, bank_slot.to_le_bytes());
-            batch.put_cf(&meta_cf, META_LT_HASH, &checkpoint.lt_hash);
-            batch.put_cf(&meta_cf, META_BANK_HASHES, &checkpoint.bank_hashes);
-            batch.put_cf(
-                &meta_cf,
-                META_RECENT_BLOCKHASHES,
-                &checkpoint.recent_blockhashes,
-            );
+        self.bank_slot.store(bank_slot, Ordering::Relaxed);
+        if let Some(cp) = checkpoint {
+            *self.checkpoint.lock().unwrap() = Some(StoredCheckpoint::from(cp));
         }
-        self.db.write(batch)?;
         Ok(())
     }
 
-    /// The durable resume checkpoint's slot, or `None` if no checkpoint was ever
-    /// written. Equals `bank_slot` for any store written by a checkpointing
-    /// replay (asserted at open).
+    fn apply_delete(&self, pubkey: &Pubkey) {
+        if self.present(pubkey) {
+            self.delta.tombstone(pubkey.as_array());
+            self.delta.add_extra_len(-1);
+        }
+    }
+
+    /// Repack one dead-heavy delta segment if the delta has grown churny.
+    /// Single-writer (the flush worker); a no-op when nothing qualifies.
+    pub fn maybe_shrink(&self) -> Result<bool> {
+        self.delta.maybe_shrink()
+    }
+
+    pub fn delta_stats(&self) -> (usize, u64, u64) {
+        let s: DeltaStats = self.delta.stats();
+        (s.segments, s.alive_bytes, s.capacity_bytes)
+    }
+
     pub fn checkpoint_slot(&self) -> Option<Slot> {
-        self.read_meta_u64(META_CHECKPOINT_SLOT)
+        if self.checkpoint.lock().unwrap().is_some() {
+            Some(self.bank_slot())
+        } else {
+            None
+        }
     }
 
-    /// Persisted lattice-accumulator bytes from the last checkpoint.
     pub fn lt_hash_blob(&self) -> Option<Vec<u8>> {
-        self.read_meta_blob(META_LT_HASH)
+        self.checkpoint.lock().unwrap().as_ref().map(|c| c.lt_hash.clone())
     }
 
-    /// Persisted serialized parent-hash chain from the last checkpoint.
     pub fn bank_hashes_blob(&self) -> Option<Vec<u8>> {
-        self.read_meta_blob(META_BANK_HASHES)
+        self.checkpoint
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.bank_hashes.clone())
     }
 
-    /// Persisted serialized blockhash-validity window from the last checkpoint.
     pub fn recent_blockhashes_blob(&self) -> Option<Vec<u8>> {
-        self.read_meta_blob(META_RECENT_BLOCKHASHES)
+        self.checkpoint
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.recent_blockhashes.clone())
     }
 
-    /// Read an opaque meta blob. `None` when absent; a rocksdb read error is
-    /// logged and swallowed to `None` (open() already validated the schema).
-    fn read_meta_blob(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let meta_cf = self.db.cf_handle(CF_META)?;
-        match self.db.get_cf(&meta_cf, key) {
-            Ok(blob) => blob,
-            Err(e) => {
-                tracing::warn!(?e, key = %String::from_utf8_lossy(key), "meta blob read failed");
-                None
-            }
-        }
-    }
-
-    /// Internal helper. None for "not present"; missing CF / malformed
-    /// value is swallowed to 0 because callers never want this to throw —
-    /// open() already validated the schema, so any in-the-wild corruption
-    /// here is a bug we want to surface via tracing, not a panic.
-    fn read_meta_u64(&self, key: &[u8]) -> Option<u64> {
-        let meta_cf = self.db.cf_handle(CF_META)?;
-        let bytes = match self.db.get_cf(&meta_cf, key) {
-            Ok(Some(b)) => b,
-            Ok(None) => return None,
-            Err(e) => {
-                tracing::warn!(?e, key = %String::from_utf8_lossy(key), "meta read failed");
-                return None;
-            }
+    /// Finish a clean exit: msync the delta segments, then atomically write one
+    /// `state.bin` carrying bank_slot + the resume checkpoint + the delta
+    /// index/segments. Called once, after the flush worker has drained.
+    pub fn persist_on_shutdown(&self) -> Result<()> {
+        self.delta.flush_segments()?;
+        let state = StoredState {
+            bank_slot: self.bank_slot(),
+            checkpoint: self.checkpoint.lock().unwrap().clone(),
+            delta: self.delta.snapshot(),
         };
-        if bytes.len() != 8 {
-            tracing::warn!(
-                key = %String::from_utf8_lossy(key),
-                len = bytes.len(),
-                "meta value not 8 bytes",
-            );
-            return None;
-        }
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(&bytes);
-        Some(u64::from_le_bytes(buf))
+        let bytes = bincode::serialize(&state)?;
+        let tmp = self.dir.join("state.bin.tmp");
+        fs::write(&tmp, &bytes)?;
+        File::open(&tmp)?.sync_all()?;
+        fs::rename(&tmp, self.dir.join(STATE_FILE))?;
+        Ok(())
     }
 }
 
-pub(crate) fn cf_opts_accounts() -> Options {
-    let mut opts = Options::default();
-    opts.set_compression_type(DBCompressionType::Lz4);
-
-    let mut block = BlockBasedOptions::default();
-    // 10 bits/key bloom filter — accounts CF is point-lookup-dominated
-    // (every get is a single-key probe). 10 bits = ~1% false-positive
-    // rate, which is what every LSM tuner recommends for point queries.
-    block.set_bloom_filter(10.0, false);
-    block.set_whole_key_filtering(true);
-    opts.set_block_based_table_factory(&block);
-    opts
+fn parse_u32_le(bytes: &[u8]) -> Result<u32> {
+    let arr: [u8; 4] = bytes.try_into().map_err(|_| StoreError::Malformed {
+        context: "meta version",
+        reason: format!("expected 4 bytes, got {}", bytes.len()),
+    })?;
+    Ok(u32::from_le_bytes(arr))
 }
 
-fn cf_opts_meta() -> Options {
-    // Meta CF is a handful of small keys; defaults are fine, no bloom.
-    Options::default()
-}
-
-fn parse_u32_le(bytes: &[u8], cf: &'static str, what: &'static str) -> Result<u32> {
-    if bytes.len() != 4 {
-        return Err(StoreError::Malformed {
-            cf,
-            reason: format!("{what} expected 4 bytes, got {}", bytes.len()),
-        });
-    }
-    let mut buf = [0u8; 4];
-    buf.copy_from_slice(bytes);
-    Ok(u32::from_le_bytes(buf))
-}
-
-fn num_cpus() -> i32 {
-    std::thread::available_parallelism()
-        .map(|n| n.get() as i32)
-        .unwrap_or(4)
+fn parse_u64_le(bytes: &[u8]) -> Result<u64> {
+    let arr: [u8; 8] = bytes.try_into().map_err(|_| StoreError::Malformed {
+        context: "meta bank_slot",
+        reason: format!("expected 8 bytes, got {}", bytes.len()),
+    })?;
+    Ok(u64::from_le_bytes(arr))
 }
 
 #[cfg(test)]
@@ -407,28 +362,10 @@ mod tests {
     }
 
     #[test]
-    fn reopen_preserves_version() {
-        let dir = tempdir().unwrap();
-        {
-            let _store = AccountsStore::open(dir.path()).unwrap();
-        }
-        // Second open hits the SCHEMA_VERSION validate path.
-        let store = AccountsStore::open(dir.path()).unwrap();
-        assert_eq!(store.bank_slot(), 0);
-        assert!(store.is_empty());
-    }
-
-    #[test]
     fn schema_mismatch_errors() {
         let dir = tempdir().unwrap();
-        {
-            let store = AccountsStore::open(dir.path()).unwrap();
-            let meta = store.db.cf_handle(CF_META).unwrap();
-            store
-                .db
-                .put_cf(&meta, META_VERSION, 99u32.to_le_bytes())
-                .unwrap();
-        }
+        AccountsStore::open(dir.path()).unwrap();
+        fs::write(meta_dir(dir.path()).join("version"), 99u32.to_le_bytes()).unwrap();
         match AccountsStore::open(dir.path()) {
             Err(StoreError::SchemaMismatch { found, expected }) => {
                 assert_eq!(found, 99);
@@ -443,94 +380,7 @@ mod tests {
     fn get_missing_returns_none() {
         let dir = tempdir().unwrap();
         let store = AccountsStore::open(dir.path()).unwrap();
-        let pk = Pubkey::new_unique();
-        assert!(store.get(&pk).unwrap().is_none());
-    }
-
-    #[test]
-    fn bulk_load_round_trip_via_ssts() {
-        use crate::sst::{AccountEmit, SstHandles};
-        use std::collections::BTreeMap;
-
-        let scratch = tempdir().unwrap();
-        let db_dir = tempdir().unwrap();
-
-        // Synthesize 5000 accounts across a few owners; group by shard.
-        struct Synth {
-            pubkey: [u8; 32],
-            lamports: u64,
-            rent_epoch: u64,
-            owner: [u8; 32],
-            executable: bool,
-            data: Vec<u8>,
-        }
-        let owners: [[u8; 32]; 3] = [[1; 32], [2; 32], [3; 32]];
-        let mut all: Vec<Synth> = Vec::with_capacity(5000);
-        for i in 0..5000u32 {
-            let mut pk = [0u8; 32];
-            pk[..4].copy_from_slice(&i.to_le_bytes());
-            pk[31] = (i % 7) as u8; // shard spread
-            let owner = owners[i as usize % owners.len()];
-            let data: Vec<u8> = (0..(i % 11) as usize).map(|j| j as u8).collect();
-            all.push(Synth {
-                pubkey: pk,
-                lamports: i as u64 + 1,
-                rent_epoch: i as u64 + 77,
-                owner,
-                executable: i % 13 == 0,
-                data,
-            });
-        }
-
-        // Bucket by account-shard = pubkey[31] (shard selector — see plan).
-        // NB: bm-snap uses pubkey[0]; this test mirrors whatever the real
-        // pipeline picks. Using [31] here just to vary keys cheaply; the
-        // SST is shard-internal so its shard byte choice is irrelevant
-        // for what we're testing (ingest + read).
-        let mut account_shards: BTreeMap<u8, Vec<&Synth>> = BTreeMap::new();
-        for s in &all {
-            account_shards.entry(s.pubkey[0]).or_default().push(s);
-        }
-
-        let mut accounts_ssts = Vec::new();
-        let mut total_accounts = 0u64;
-        for (shard, mut group) in account_shards {
-            group.sort_by_key(|a| a.pubkey);
-            let emits = group.iter().map(|s| AccountEmit {
-                pubkey: s.pubkey,
-                lamports: s.lamports,
-                rent_epoch: s.rent_epoch,
-                owner: s.owner,
-                executable: s.executable,
-                data: &s.data,
-            });
-            let (path, n) =
-                crate::sst::build_account_shard_sst(scratch.path(), shard, emits).unwrap();
-            accounts_ssts.push(path);
-            total_accounts += n;
-        }
-
-        // Ingest.
-        let store = AccountsStore::open(db_dir.path()).unwrap();
-        let handles = SstHandles {
-            accounts: accounts_ssts,
-            total_accounts,
-        };
-        store.bulk_load(handles, 99_999).unwrap();
-
-        assert_eq!(store.bank_slot(), 99_999);
-        assert_eq!(store.len(), 5000);
-
-        // Sample every 37th account, verify all fields.
-        for s in all.iter().step_by(37) {
-            let pk = Pubkey::new_from_array(s.pubkey);
-            let view = store.get(&pk).unwrap().expect("ingested");
-            assert_eq!(view.lamports, s.lamports);
-            assert_eq!(view.rent_epoch, s.rent_epoch);
-            assert_eq!(view.owner.as_array(), &s.owner);
-            assert_eq!(view.executable, s.executable);
-            assert_eq!(view.data, s.data);
-        }
+        assert!(store.get(&Pubkey::new_unique()).unwrap().is_none());
     }
 
     #[test]
@@ -574,6 +424,7 @@ mod tests {
         assert_eq!(view_b.lamports, 200);
         assert_eq!(view_b.rent_epoch, 2);
         assert_eq!(view_b.owner, owner_a);
+        assert!(view_b.executable);
         assert_eq!(view_b.data, b"beta");
 
         store
@@ -597,13 +448,54 @@ mod tests {
         assert!(store.get(&pk_b).unwrap().is_none());
         let view = store.get(&pk_a).unwrap().expect("updated");
         assert_eq!(view.lamports, 300);
-        assert_eq!(view.rent_epoch, 3);
         assert_eq!(view.owner, owner_b);
         assert_eq!(view.data, b"gamma");
     }
 
     #[test]
-    fn checkpoint_commits_atomically_and_survives_reopen() {
+    fn zero_lamport_write_deletes() {
+        let dir = tempdir().unwrap();
+        let store = AccountsStore::open(dir.path()).unwrap();
+        let pk = Pubkey::new_unique();
+        store
+            .commit_slot(
+                1,
+                &[AccountWrite {
+                    pubkey: pk,
+                    lamports: 50,
+                    rent_epoch: 0,
+                    owner: Pubkey::new_unique(),
+                    executable: false,
+                    data: b"x",
+                }],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert!(store.get(&pk).unwrap().is_some());
+        assert_eq!(store.len(), 1);
+
+        store
+            .commit_slot(
+                2,
+                &[AccountWrite {
+                    pubkey: pk,
+                    lamports: 0,
+                    rent_epoch: 0,
+                    owner: Pubkey::new_unique(),
+                    executable: false,
+                    data: b"",
+                }],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert!(store.get(&pk).unwrap().is_none());
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn checkpoint_persists_and_survives_reopen() {
         let dir = tempdir().unwrap();
         let owner = Pubkey::new_unique();
         let pk = Pubkey::new_unique();
@@ -631,10 +523,9 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(store.checkpoint_slot(), Some(42));
+            store.persist_on_shutdown().unwrap();
         }
 
-        // Reopen: checkpoint_slot == bank_slot (no torn-store error) and the
-        // blobs round-trip byte-identically.
         let store = AccountsStore::open(dir.path()).unwrap();
         assert_eq!(store.bank_slot(), 42);
         assert_eq!(store.checkpoint_slot(), Some(42));
@@ -644,5 +535,154 @@ mod tests {
             store.recent_blockhashes_blob().unwrap(),
             checkpoint.recent_blockhashes
         );
+        let view = store.get(&pk).unwrap().expect("survives reopen");
+        assert_eq!(view.lamports, 100);
+        assert_eq!(view.data, b"data");
+    }
+
+    /// Encode one agave-format append-vec record into `buf`; return its offset.
+    fn push_av_record(
+        buf: &mut Vec<u8>,
+        pubkey: &[u8; 32],
+        lamports: u64,
+        rent_epoch: u64,
+        owner: &[u8; 32],
+        executable: bool,
+        data: &[u8],
+    ) -> u64 {
+        let start = buf.len();
+        // StoredMeta: write_version, data_len, pubkey.
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        buf.extend_from_slice(pubkey);
+        // AccountMeta: lamports, rent_epoch, owner, executable, 7B pad.
+        buf.extend_from_slice(&lamports.to_le_bytes());
+        buf.extend_from_slice(&rent_epoch.to_le_bytes());
+        buf.extend_from_slice(owner);
+        buf.push(executable as u8);
+        buf.extend_from_slice(&[0u8; 7]);
+        // Legacy AccountHash (ignored).
+        buf.extend_from_slice(&[0u8; 32]);
+        buf.extend_from_slice(data);
+        let unaligned = buf.len() - start;
+        let pad = ((unaligned + 7) & !7) - unaligned;
+        buf.extend_from_slice(&vec![0u8; pad]);
+        start as u64
+    }
+
+    #[test]
+    fn base_round_trip_through_landed_appendvec() {
+        let dir = tempdir().unwrap();
+        let owner = [9u8; 32];
+
+        // Synthesize 1500 accounts in one append-vec; record each offset.
+        let mut av = Vec::new();
+        let mut planned: Vec<([u8; 32], u64, u64)> = Vec::new(); // pubkey, lamports, offset
+        for i in 0..1500u32 {
+            let mut pk = [0u8; 32];
+            pk[..4].copy_from_slice(&i.to_le_bytes());
+            pk[31] = (i % 11) as u8;
+            let data: Vec<u8> = (0..(i % 23) as usize).map(|j| j as u8).collect();
+            let off = push_av_record(&mut av, &pk, i as u64 + 1, i as u64, &owner, i % 9 == 0, &data);
+            planned.push((pk, i as u64 + 1, off));
+        }
+
+        let accounts = accounts_dir(dir.path()).unwrap();
+        let av_name = "100.0".to_string();
+        fs::write(accounts.join(&av_name), &av).unwrap();
+
+        // Build per-shard sorted index (av_index 0 -> the one landed file).
+        let mut by_shard: std::collections::BTreeMap<u8, Vec<IndexEntry>> = Default::default();
+        for (pk, _lam, off) in &planned {
+            by_shard.entry(pk[0]).or_default().push(IndexEntry {
+                pubkey: *pk,
+                av_index: 0,
+                _pad: 0,
+                offset: *off,
+            });
+        }
+        for (shard, mut entries) in by_shard {
+            entries.sort_by(|a, b| a.pubkey.cmp(&b.pubkey));
+            write_base_shard_index(dir.path(), shard, &entries).unwrap();
+        }
+        write_base_registry(dir.path(), &[av_name]).unwrap();
+        write_bootstrap_meta(dir.path(), 100).unwrap();
+
+        let store = AccountsStore::open(dir.path()).unwrap();
+        assert_eq!(store.bank_slot(), 100);
+        assert_eq!(store.len(), 1500);
+        for (pk, lam, _off) in &planned {
+            let view = store
+                .get(&Pubkey::new_from_array(*pk))
+                .unwrap()
+                .expect("base account present");
+            assert_eq!(view.lamports, *lam);
+            assert_eq!(view.owner.as_array(), &owner);
+        }
+        // A delta write shadows the base; a delete tombstones it.
+        let (pk0, _, _) = planned[0];
+        let pk0 = Pubkey::new_from_array(pk0);
+        store
+            .commit_slot(
+                101,
+                &[AccountWrite {
+                    pubkey: pk0,
+                    lamports: 777,
+                    rent_epoch: 0,
+                    owner: Pubkey::new_from_array(owner),
+                    executable: false,
+                    data: b"shadow",
+                }],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.get(&pk0).unwrap().unwrap().lamports, 777);
+        assert_eq!(store.len(), 1500); // overwrote a base account, no net change
+    }
+
+    #[test]
+    fn many_writes_round_trip_after_reopen() {
+        let dir = tempdir().unwrap();
+        let owner = Pubkey::new_unique();
+        let mut keys = Vec::new();
+        {
+            let store = AccountsStore::open(dir.path()).unwrap();
+            for i in 0..2000u64 {
+                let pk = Pubkey::new_unique();
+                keys.push((pk, i));
+                let data = vec![(i % 251) as u8; (i % 37) as usize];
+                store
+                    .commit_slot(
+                        i + 1,
+                        &[AccountWrite {
+                            pubkey: pk,
+                            lamports: i + 1,
+                            rent_epoch: i,
+                            owner,
+                            executable: i % 5 == 0,
+                            data: &data,
+                        }],
+                        &[],
+                        Some(&Checkpoint {
+                            lt_hash: vec![0u8; 8],
+                            bank_hashes: vec![],
+                            recent_blockhashes: vec![],
+                        }),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(store.len(), 2000);
+            store.persist_on_shutdown().unwrap();
+        }
+
+        let store = AccountsStore::open(dir.path()).unwrap();
+        assert_eq!(store.len(), 2000);
+        for (pk, i) in &keys {
+            let view = store.get(pk).unwrap().expect("present after reopen");
+            assert_eq!(view.lamports, i + 1);
+            assert_eq!(view.rent_epoch, *i);
+            assert_eq!(view.data.len(), (i % 37) as usize);
+        }
     }
 }

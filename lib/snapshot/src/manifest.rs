@@ -147,6 +147,45 @@ pub fn parse_manifest_seed(archive_path: &Path) -> Result<ManifestSeed> {
     seed.ok_or_else(|| anyhow!("no snapshots/<slot>/<slot> manifest found in archive"))
 }
 
+/// Extract the highest-slot manifest entry's raw bytes from an archive,
+/// returning `(manifest_slot, blob)`. The blob is persisted to the store
+/// (`<db>/manifest.bin`) so the runtime can rebuild the [`ManifestSeed`]
+/// without retaining the `.tar.zst`.
+pub fn extract_manifest_blob(archive_path: &Path) -> Result<(Slot, Vec<u8>)> {
+    let mut archive = {
+        let f =
+            File::open(archive_path).with_context(|| format!("open {}", archive_path.display()))?;
+        let buf = BufReader::with_capacity(8 * 1024 * 1024, f);
+        let zstd = zstd::stream::read::Decoder::new(buf)
+            .with_context(|| format!("zstd decode {}", archive_path.display()))?;
+        tar::Archive::new(zstd)
+    };
+
+    let mut best: Option<(Slot, Vec<u8>)> = None;
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        let etype = entry.header().entry_type();
+        if !matches!(etype, EntryType::Regular | EntryType::Continuous) {
+            continue;
+        }
+        let path = entry.path()?.into_owned();
+        let Some(manifest_slot) = parse_manifest_path(&path) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        // Validate it parses before accepting it.
+        parse_manifest_bytes(manifest_slot, &bytes)
+            .with_context(|| format!("parse manifest {}", path.display()))?;
+        best = Some(match best {
+            Some((old_slot, old)) if old_slot > manifest_slot => (old_slot, old),
+            _ => (manifest_slot, bytes),
+        });
+    }
+
+    best.ok_or_else(|| anyhow!("no snapshots/<slot>/<slot> manifest found in archive"))
+}
+
 pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<ManifestSeed> {
     let (bank, accounts_db, extra): (SnapshotBank, SnapshotAccountsDbFields, SnapshotExtraFields) =
         bincode::deserialize(bytes)?;

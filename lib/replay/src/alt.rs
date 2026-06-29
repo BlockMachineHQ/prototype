@@ -125,7 +125,7 @@ mod tests {
 
     fn temp_dir() -> std::path::PathBuf {
         // Unique per call: parallel tests can observe the same nanosecond clock,
-        // so a monotonic counter avoids a shared rocksdb dir (LOCK conflict).
+        // so a monotonic counter avoids two stores sharing a directory.
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

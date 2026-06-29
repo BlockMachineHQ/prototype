@@ -1,17 +1,27 @@
-//! `bm-store` — rocksdb-backed `AccountsStore`. The mutable on-disk
-//! account layer that `bm-snap` bulk-loads from snapshot ingest and that
-//! `bm-replay` (future) will commit per-slot writebacks against.
+//! `bm-store` — single-version `AccountsStore` over an immutable mmap'd
+//! snapshot append-vec base plus an append-only delta. No rocksdb: bm's
+//! confirmation-gated linear fork choice never reorgs, so one version per
+//! pubkey is enough (see `docs/design/bm-accounts-store.md`).
 //!
-//! Two column families: `accounts` (pubkey → record) and `meta` (small literal
-//! keys). SST-builder ingest is the only write path fast enough to match the
-//! current Phase A scatter throughput; `Put` is reserved for per-slot
-//! commits where the per-batch volume is small.
+//! - `base` (immutable): the landed snapshot append-vecs + a per-shard sorted
+//!   `(pubkey -> av_index, offset)` index, memory-mapped read-only.
+//! - `delta` (mutable): replay writes append to mmap'd segment files indexed by
+//!   an in-RAM sharded map; tombstones shadow deleted base accounts.
+//!
+//! The bootstrap pipeline (`bm-snapshot`) builds the base via the
+//! `accounts_dir` / `write_base_*` / `write_bootstrap_meta` helpers; the replay
+//! overlay (`bm-replay`) reads via `get` and writes via `commit_slot`.
 
+mod appendvec;
+mod base;
+mod delta;
 mod encode;
 mod error;
-mod sst;
 mod store;
 
+pub use base::IndexEntry;
 pub use error::{Result, StoreError};
-pub use sst::{AccountEmit, SstHandles, build_account_shard_sst};
-pub use store::{AccountView, AccountWrite, AccountsStore, Checkpoint};
+pub use store::{
+    AccountView, AccountWrite, AccountsStore, Checkpoint, accounts_dir, write_base_registry,
+    write_base_shard_index, write_bootstrap_meta,
+};
