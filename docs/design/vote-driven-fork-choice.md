@@ -67,8 +67,8 @@ Two facts make this a trap:
    picks `A`. If `A` is the dead branch and `B` is canonical, it picks wrong.
 
 2. **Commit is irreversible** (confirmed in `driver.rs` / `overlay.rs`): the
-   overlay hot map (`stage_commit`), the rocksdb base (`seal_slot` → `WriteBatch`,
-   fire-and-forget), and the accounts-lattice accumulator + `bank_hashes` map are
+   overlay hot map (`stage_commit`), the store base (`seal_slot` → append-delta
+   `commit_slot`, fire-and-forget), and the accounts-lattice accumulator + `bank_hashes` map are
    all forward-only. There is no API to discard a staged-but-unsealed slot or
    revert a sealed one. So fork choice **must decide before replaying/committing**
    a slot — there is no rollback.

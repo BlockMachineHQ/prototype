@@ -1,9 +1,16 @@
 # Resumable replay checkpoint
 
-> **Status: LANDED** (merged to `wip`). A restart resumes from the persisted
-> lattice checkpoint in ~9 s (vs a ~17 min re-extract). See `agave-parity-throughput.md`
-> and CLAUDE.md. Note: the store schema actually landed at **v4** (the v3→v4 bump
-> removed the owner-index CF) — the "SCHEMA_VERSION 2 → 3" plan below is superseded.
+> **Status: LANDED, then partly SUPERSEDED by the mmap store**
+> (`bm-accounts-store.md`). A restart still resumes from the persisted lattice
+> checkpoint in seconds (vs a ~17 min re-extract). But the **durability mechanism
+> below is obsolete**: the per-slot atomic rocksdb `WriteBatch` carrying
+> `{accounts(K), checkpoint(K)}` is gone with rocksdb. The mmap store persists the
+> checkpoint blobs + delta snapshot in a single atomic `<db>/state.bin` written
+> **only at SIGINT** (`persist_on_shutdown`), i.e. durability is **Ctrl+C-only** —
+> there is no per-slot durable commit. A `kill -9` resumes from the last clean
+> `state.bin`, else re-extracts. Store schema landed at **v5** (the "v4" note below,
+> and the whole §"Design" `WriteBatch`/CF-keys plan, are historical). The *resume
+> seed selection* (checkpoint vs pristine vs fail-fast, §5) survives unchanged.
 
 ## Objective
 

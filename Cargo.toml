@@ -9,11 +9,10 @@ bm-gossip = { path = "lib/gossip" }
 bm-metrics = { path = "lib/metrics" }
 bm-shred = { path = "lib/shred" }
 bm-snapshot = { path = "lib/snapshot" }
-# Persistent KV store for accounts (rocksdb-backed). Owns the on-disk
-# AccountsStore that bm-snapshot bulk-loads at end of unpack and that a
-# future replay layer will commit per-slot writebacks against. SST-builder
-# ingest is the only path fast enough to match Phase A's 670 MB/s scatter;
-# naive Put is 5–10× slower.
+# Persistent mmap account store: an immutable snapshot append-vec base (built by
+# bm-snapshot at unpack: landed AVs + per-shard sorted location index) plus an
+# append-only delta the replay layer commits per-slot writebacks against. No
+# rocksdb, no SST ingest — see docs/design/bm-accounts-store.md.
 bm-store = { path = "lib/store" }
 # SVM-direct replay layer: consumes decoded FEC sets, executes transactions
 # against bm-store via solana-svm, and produces verified bit-identical state.
@@ -227,12 +226,9 @@ socket2 = "0.6.3"
 # (RPC :8899/:18899), so TLS features are off.
 ureq = { version = "2", default-features = false }
 
-# Persistent account-store backend (bm-store). Pinned to 0.24.0 to match
-# the version solana-ledger 4.0.0-beta.7 already resolves transitively
-# (the blockstore is rocksdb-backed; we don't use it, but the link is in
-# tree). librocksdb-sys uses `links = "rocksdb"` so the C++ lib can only
-# appear once — any other rocksdb pin would conflict. SST-ingest +
-# global-seqno surface is stable across 0.22+ for the API we rely on
-# (IngestExternalFileOptions::allow_global_seqno, SstFileWriter,
-# CF-scoped writes).
+# Transitive-only now: bm-store is the mmap base+delta and no longer uses
+# rocksdb directly, but solana-ledger 4.0.0-beta.7 pulls rocksdb in for its
+# (unused-by-us) blockstore. librocksdb-sys uses `links = "rocksdb"` so the
+# C++ lib can only appear once — any other rocksdb pin would conflict. The
+# pin stays to hold that single transitive resolution.
 rocksdb = "=0.24.0"

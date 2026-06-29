@@ -4,7 +4,7 @@ Living status of the `bm` substrate prototype. This file is the **current plane
 state** of the work, so a fresh session starts here. For *how it is built* read
 [`CLAUDE.md`](CLAUDE.md); for *why* read `docs/design/` (design history, bannered).
 
-**Last updated:** 2026-06-27
+**Last updated:** 2026-06-30
 
 ## Current state (one-liner)
 
@@ -20,8 +20,20 @@ the catch-up plumbing — repair takes over from the spool seed cleanly, no hard
 
 ## Landed (done + validated)
 
-- [x] **Snapshot acquisition** — discover / fetch / unpack into a persistent
-      rocksdb `AccountsStore` (CFs `accounts` + `meta`, schema v4).
+- [x] **Snapshot acquisition** — discover / fetch / unpack into the mmap
+      `AccountsStore` base (schema v5); see the mmap-store item below.
+- [x] **mmap account store** — replaced the rocksdb-of-accounts store + the
+      `scatter → sort → SST → ingest` unpack with an immutable mmap'd snapshot
+      append-vec **base** (per-shard sorted pubkey→location index + jump table) +
+      an append-only mmap **delta** (sharded tombstone index, rotation,
+      shrink/repack). Bootstrap lands append-vecs verbatim + scatters locator rows
+      only (no data copy) → base index (no SST, no `bulk_load`); the `.tar.zst` is
+      deleted post-extract (account data written once). Goal: cut
+      time-to-first-replay + remove rocksdb. Durability is **Ctrl+C-only** (atomic
+      `state.bin`). rocksdb is now only a transitive `solana-ledger` dep;
+      `store-lt-check` deleted. `docs/design/bm-accounts-store.md`. **Code landed
+      (69 tests pass); host-validation in progress on branch
+      `wip-mmap-accounts-store`.**
 - [x] **Leader schedule** from the manifest's frozen epoch stakes (matches the
       cluster; shreds sigverify).
 - [x] **TVU substrate** — receive → prefilter → sigverify → FEC decode → on-disk

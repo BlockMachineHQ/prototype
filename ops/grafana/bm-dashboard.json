@@ -1128,7 +1128,7 @@
         "y": 15
       },
       "id": 1015,
-      "description": "Pending rocksdb slot commits; growing = I/O-bound.",
+      "description": "Pending delta slot commits; growing = I/O-bound.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1990,7 +1990,7 @@
         "y": 35
       },
       "id": 1026,
-      "description": "Write-path depth: queued slot commits to rocksdb and accounts in the hot write buffer (1M cap).",
+      "description": "Write-path depth: queued slot commits to the append-delta and accounts in the hot write buffer (1M cap).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2380,7 +2380,7 @@
         "y": 50
       },
       "id": 1031,
-      "description": "W2 base read-cache effectiveness (~88% on mainnet); low hit rate re-exposes rocksdb+deserialize cost.",
+      "description": "W2 base read-cache effectiveness (~88% on mainnet); low hit rate re-exposes mmap-read+deserialize cost.",
       "fieldConfig": {
         "defaults": {
           "color": {

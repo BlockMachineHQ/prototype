@@ -1,10 +1,12 @@
 # BlockMachine — `bm` substrate prototype
 
 A Rust workspace prototype that downloads a Solana snapshot into a persistent
-rocksdb-backed `AccountsStore`, builds the leader schedule from the manifest's
-frozen epoch stakes, ingests shreds (gossip → receive → prefilter → sigverify →
-FEC decode → on-disk window), pulls the chain forward with UDP **repair**, and
-**replays** the resulting blocks through `solana-svm` — all in one process.
+mmap'd `AccountsStore` (an immutable snapshot append-vec **base** + an append-only
+**delta**, replacing the old rocksdb store — see `docs/design/bm-accounts-store.md`),
+builds the leader schedule from the manifest's frozen epoch stakes, ingests shreds
+(gossip → receive → prefilter → sigverify → FEC decode → on-disk window), pulls the
+chain forward with UDP **repair**, and **replays** the resulting blocks through
+`solana-svm` — all in one process.
 
 The primary binary is `bm`. A second, observe-only binary `shred-probe` is a
 snapshot-free TVU shred-reception diagnostic (no replay).
@@ -139,7 +141,8 @@ gauges; throughput `_svm_load_ns_total` + `_critical_path_dag_ns_total` →
 `tip_slots_per_sec`); **bank hash** (`bankhash_matched_total`/`_mismatched_total`
 must stay 0/`_cluster_only_total`); **overlay** (`overlay_hot_accounts`,
 `_flush_backlog`, `_slots_committed_total`, read-path `_get_hot/_get_base_total` +
-`_base_cache_hit/_miss/_evicts_total`).
+`_base_cache_hit/_miss/_evicts_total`, delta tier `_delta_segments` +
+`_delta_alive_bytes` + `_delta_capacity_bytes` + `_delta_shrinks_total`).
 
 Deliberately **out of scope**: account-state verification and any external-RPC
 definition of tip/lag/ETA. The spool-phase `getSlotLeaders` bootstrap is the only
@@ -158,8 +161,7 @@ bin/
   shred-probe/         Snapshot-free, observe-only TVU reception diagnostic (RPC leader schedule, stops before decode).
   fork-probe/          Snapshot-free, replay-free fork-choice diagnostic; runs the SAME bm_shred::fork_choice gate.
                        Ingests turbine OR the Jito loopback (--ingress jito). Fast fork-choice R&D vs live mainnet.
-  store-lt-check/      Offline store diagnostic: cross-checks an extracted store vs the manifest (meta / per-account
-                       lt-hash / blockhash-window). The tool that root-caused the replay-fidelity fixes.
+                       (The old store-lt-check rocksdb-layout diagnostic was retired with the rocksdb store.)
 
 lib/
   gossip/              Thin wrapper around solana_gossip ClusterInfo + GossipService.
@@ -167,13 +169,23 @@ lib/
                        The only RPC bm takes, and only at bootstrap. tip_tracker.rs slides the prefilter window.
   metrics/             Metrics backend for the `metrics` facade (NO tokio): atomic-registry Recorder + std-only
                        /metrics HTTP responder. NOT metrics-exporter-prometheus (it drags in hyper+tokio).
-  snapshot/            Snapshot discover → fetch → unpack into a bm-store rocksdb. bm is the only consumer.
+  snapshot/            Snapshot discover → fetch → unpack into the bm-store base. bm is the only consumer.
     src/fetch.rs         Single-source HTTP download; on failure truncate + restart at byte 0 (RPC peers don't
                          honour Range, and same-path peers serve different files, so resume would corrupt).
-    src/av.rs/merge.rs   Phase A: scatter append-vec Rows across 256 shards by pubkey[0]. Phase B: sort+dedup
-                         each shard → per-shard account SST (non-overlapping → lands at the LSM bottom).
-  store/               Persistent rocksdb account KV. CFs: accounts (pubkey → 48-byte header + data) and meta
-                       (bank_slot / version / resume-checkpoint blobs). bulk_load (ingest) + commit_slot (replay).
+    src/av.rs/merge.rs   av.rs: LAND each append-vec verbatim to <db>/accounts/<slot>.<id> + scatter 72-byte slim
+                         Rows (pubkey → av_id, offset, slot — NO account-data copy) across 256 shards by pubkey[0].
+                         merge.rs: per-shard sort+dedup (max-slot wins) → write the base .idx shard index (no SST).
+    src/manifest.rs      extract_manifest_blob: pull the snapshot manifest out of the tar → persisted <db>/manifest.bin.
+  store/               Persistent mmap account store: immutable snapshot append-vec base + append-only delta.
+                       NO rocksdb. Public API (open/get/bank_slot/commit_slot/checkpoint) preserved across the swap.
+    src/base.rs          Immutable base: AVs mmap'd at open + 256 sorted .idx shard files (48-byte IndexEntry) +
+                         in-RAM jump table; reads bisect a shard then slice the mmap. Lock-free.
+    src/appendvec.rs     agave append-vec record parser (StoredMeta + AccountMeta + data, 136-byte overhead).
+    src/delta.rs         Append-only delta: mmap'd 128MiB segments (single-writer/many-reader), sharded RwLock index
+                         (Live | Tomb), rotation, maybe_shrink repack, snapshot/restore for Ctrl+C persistence.
+    src/store.rs         Facade: get = delta→base; commit_slot appends to the delta; persist_on_shutdown msyncs +
+                         atomically writes one <db>/state.bin (bank_slot + checkpoint blobs + delta snapshot).
+    src/encode.rs        Lean bm delta record (48-byte header + data, NO legacy AccountHash / write_version).
   wire/                Wire-boundary crate (NO tokio): Yellowstone protobuf types only, no runtime client/server.
   shred/               TVU substrate + repair + on-disk shred window. bm_shred::spawn(...) → (ShredStage, Receiver<SlotComplete>).
     src/socket.rs        bind_tvu: multi-bind UDP (SO_REUSEPORT, one socket per receiver thread).
@@ -195,7 +207,7 @@ lib/
     src/vote_tally.rs    threshold_stake (52% DUPLICATE_THRESHOLD) + SlotConfirm (agave VoteStakeTracker), shared
                          by fork_choice's gate AND bm_replay::oracle. Cutoff defined once here.
   replay/              SVM replay over the snapshot store. Drives solana-svm directly (no litesvm). See "Replay fidelity".
-    src/overlay.rs       OverlayStore — hot in-memory write buffer over the rocksdb base + a bmReplayFlush worker.
+    src/overlay.rs       OverlayStore — hot in-memory write buffer over the mmap base+delta + a bmReplayFlush worker.
                          get() reads hot-then-W2-cache-then-base; stage_commit queues a slot (zero-lamport write =
                          delete) and invalidates the read cache for each written pubkey.
     src/read_cache.rs    W2 base read cache — agave ReadOnlyAccountsCache port (sharded map + byte budget +
@@ -246,7 +258,10 @@ The `bm_phase` gauge tracks these (0 Idle → 6 Replay).
    window to phase 5. Reuse/local-archive path: re-join gossip and `bm_shred::spawn`.
 5. **Replay + steady-state repair.** `set_root(bank_slot)` + `set_max_slot(+1024)`,
    start the tip proxy + shared **fork choice** + `spawn_feed`. If `--repair`, a
-   `RepairConfig::steady_state` repair coexists. Block on ctrl-c / 24 h watchdog.
+   `RepairConfig::steady_state` repair coexists. Block on ctrl-c / 24 h watchdog;
+   on exit join the flush worker then `store.persist_on_shutdown()` (msync delta +
+   atomic `state.bin`). Durability is **Ctrl+C-only** — a `kill -9` resumes from
+   the last clean `state.bin`, else re-extracts. No per-slot durable checkpoint.
 
 ## Replay fidelity
 
@@ -324,11 +339,12 @@ Prose docs live under `docs/`:
   replay needs from a shred store; implemented in `lib/shred/src/window.rs`).
 - **`docs/design/`** — proposals + reasoning:
   `vote-driven-fork-choice.md` (the landed subtree-weight confirmation gate + why
-  the exact-slot 52% tally wedged mainnet), `agave-parity-throughput.md` (the
-  replay throughput record + the agave-faithful path to 5 slots/s — W1–W5 +
-  hardware envelope), `multicore-replay.md`, `resumable-replay-checkpoint.md`,
-  `fast-catchup-bootstrap.md` (parallel-bootstrap spool), `reception-probe.md`
-  (the `shred-probe` diagnostic).
+  the exact-slot 52% tally wedged mainnet), `bm-accounts-store.md` (the landed mmap
+  snapshot base + append delta that replaced the rocksdb store + the SST unpack),
+  `agave-parity-throughput.md` (the replay throughput record + the agave-faithful
+  path to 5 slots/s — W1–W5 + hardware envelope), `multicore-replay.md`,
+  `resumable-replay-checkpoint.md`, `fast-catchup-bootstrap.md` (parallel-bootstrap
+  spool), `reception-probe.md` (the `shred-probe` diagnostic).
 - **`docs/reference/`** — external Solana/agave background (not bm-specific):
   `agave-memory.md`, `poh.md`, `turbine-repair.md`.
 - **`docs/reports/`** — `2026-06-20-parallel-spool-soak.md` (the zero-mismatch
@@ -354,8 +370,10 @@ checkout, incl. `unified-scheduler-logic`/`-pool`, `svm`, `accounts-db`, `runtim
 - Don't add a `solana-*` / `agave-*` crate at a version that duplicates an
   already-resolved version. Run `cargo tree -d` first; the per-crate pin reasoning
   in `Cargo.toml` is source-of-truth.
-- Don't bump `rocksdb` off `=0.24.0` — it matches solana-ledger 4.0.0-beta.7's
-  transitive resolution and `links = "rocksdb"` forbids a second version.
+- Don't bump `rocksdb` off `=0.24.0` — bm-store no longer uses rocksdb (it's the
+  mmap base+delta now), but rocksdb still arrives **transitively** via solana-ledger
+  4.0.0-beta.7, and `links = "rocksdb"` forbids a second version. The workspace pin
+  stays to hold that single transitive resolution.
 - Don't introduce tokio inside `lib/wire` — keep the proto staging area runtime-free.
 - Don't write doc comments that paraphrase the code — comment WHY only when
   non-obvious (workarounds, invariants, surprising behavior).

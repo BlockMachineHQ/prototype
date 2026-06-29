@@ -1,11 +1,20 @@
 # Fast-start account store: mmap base + append delta (replacing the rocksdb unpack)
 
-> **Status: proposed (one-shot cutover).** Replaces the rocksdb-of-accounts store
-> **and** the `scatter → sort → SST → ingest` unpack with a **landed, mmap'd
-> snapshot append-vec base + a per-shard sorted location index + an append-only
-> delta**. Goal: cut **time-to-first-replay**, make steady read/write faster, keep
-> disk bounded, and **remove rocksdb**. This is a **bm-only** store — not
-> agave-bit-faithful, no interop, no versioning.
+> **Status: LANDED** (one-shot cutover, branch `wip-mmap-accounts-store`; code
+> merged + 69 tests pass; host-validation in progress). Replaced the
+> rocksdb-of-accounts store **and** the `scatter → sort → SST → ingest` unpack with
+> an mmap'd **snapshot append-vec base + a per-shard sorted location index + an
+> append-only delta**. Goal: cut **time-to-first-replay**, make steady read/write
+> faster, keep disk bounded, and **remove rocksdb**. This is a **bm-only** store —
+> not agave-bit-faithful, no interop, no versioning.
+>
+> **As built** (vs the plan below): the delta lives **inside `AccountsStore`** (not
+> the overlay), so the overlay's 3-method contract is unchanged; durability is a
+> single atomic `<db>/state.bin` (bank_slot + checkpoint blobs + delta snapshot)
+> written **only at SIGINT** (`persist_on_shutdown`), with `meta/` marker files for
+> the reuse probe; the manifest is persisted as a raw blob to `<db>/manifest.bin`.
+> Store schema is **v5**. `bin/store-lt-check` was deleted; rocksdb survives only as
+> a transitive `solana-ledger` dep (the `=0.24.0` pin stays, now inert).
 
 ## The problem
 

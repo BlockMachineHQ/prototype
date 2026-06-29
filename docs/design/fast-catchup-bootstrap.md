@@ -150,7 +150,7 @@ When the store is ready at `S`:
 - **Gossip must stay alive through the download.** bm currently *shuts gossip
   down* during the download to bound the ~140 MB/min CRDS RSS leak
   (`lib/gossip`, main.rs phase 3→4). Keeping it up ~25 min reintroduces ~3.5 GB
-  leaked RSS on a 31 GiB host (alongside ~4 GiB unpack staging + rocksdb).
+  leaked RSS on a 31 GiB host (alongside the unpack staging + account store).
   Tolerable-but-tight; may force pinning down the leak. **Hard requirement:**
   TVU reception needs the socket advertised via live `ContactInfo`, so gossip
   cannot be down during spool.
@@ -161,7 +161,7 @@ When the store is ready at `S`:
   interactive) — already done on the host, but a fresh host needs it (RUNBOOK §4b).
 - **Disk**: size for the spool (≥ full download window of data shreds) — ties
   directly to the "attach more disks" plan; ideally the shred window on a separate
-  NVMe from the rocksdb store to avoid read/write contention during the hand-off.
+  NVMe from the account store to avoid read/write contention during the hand-off.
 
 ## 8. Experiment protocol
 

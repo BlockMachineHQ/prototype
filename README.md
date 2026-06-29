@@ -2,7 +2,8 @@
 
 A Rust workspace prototype that turns a Solana snapshot + live shred stream into
 **bit-faithful replayed account state** on commodity hardware. In one process it
-downloads a snapshot into a persistent rocksdb `AccountsStore`, builds the leader
+downloads a snapshot into a persistent mmap'd `AccountsStore` (immutable snapshot
+append-vec base + append-only delta), builds the leader
 schedule from the snapshot's frozen epoch stakes, ingests shreds (gossip → receive
 → prefilter → sigverify → FEC decode → on-disk window), pulls the chain forward
 with UDP **repair**, and **replays** completed slots through `solana-svm` —
@@ -99,11 +100,10 @@ stay 0), `bm_repair_*` effectiveness, and the per-stage replay profile. See the
 bin/bm/             single substrate binary (straight-line phases, thread-based)
 bin/shred-probe/    snapshot-free TVU shred-reception diagnostic
 bin/fork-probe/     snapshot-free, replay-free fork-choice diagnostic
-bin/store-lt-check/ offline store/manifest cross-check diagnostic
 lib/gossip/         ClusterInfo + GossipService wrapper
 lib/rpc/            hand-rolled JSON-RPC client + tip tracker (bootstrap only)
-lib/snapshot/       discover / fetch / unpack a snapshot into the store
-lib/store/          persistent rocksdb AccountsStore (+ resume checkpoint)
+lib/snapshot/       discover / fetch / unpack a snapshot into the store base
+lib/store/          mmap AccountsStore: snapshot append-vec base + append delta
 lib/shred/          TVU substrate + FEC + repair + on-disk shred window
 lib/replay/         solana-svm replay, bank hash, fees, sysvars, vote oracle
 lib/metrics/        Prometheus recorder + std-only HTTP responder
