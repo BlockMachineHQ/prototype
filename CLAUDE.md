@@ -358,7 +358,10 @@ Prose docs live under `docs/`:
 - **`docs/reference/`** — external Solana/agave background (not bm-specific):
   `agave-memory.md`, `poh.md`, `turbine-repair.md`.
 - **`docs/reports/`** — `2026-06-20-parallel-spool-soak.md` (the zero-mismatch
-  fidelity soak; its throughput conclusions are superseded by `agave-parity-throughput.md`).
+  fidelity soak; its throughput conclusions are superseded by `agave-parity-throughput.md`),
+  `2026-06-29-streaming-extract-fresh-incremental.md` (streaming-extract +
+  freshest-incremental cold-start: ~40 min wipe→caught-up, +3209-slot incremental
+  head-start, zero mismatches).
 
 Outside this repo, the user maintains exhaustive agave pipeline maps with
 file:line citations — **read these before re-implementing any pipeline stage:**
