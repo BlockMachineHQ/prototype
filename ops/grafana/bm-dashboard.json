@@ -3506,8 +3506,8 @@
    "id": 1048,
    "panels": [
     {
-     "type": "state-timeline",
-     "title": "Stage lanes (parallel \u2014 concurrent stages on separate rows)",
+     "type": "timeseries",
+     "title": "Stage lanes (parallel \u2014 active = raised band, concurrent stages stack)",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -3521,55 +3521,179 @@
      "id": 1044,
      "fieldConfig": {
       "defaults": {
-       "custom": {
-        "fillOpacity": 80,
-        "lineWidth": 0
-       },
-       "mappings": [
-        {
-         "type": "value",
-         "options": {
-          "0": {
-           "text": "idle",
-           "index": 0
-          },
-          "1": {
-           "text": "run",
-           "index": 1
-          }
-         }
-        }
-       ],
        "color": {
-        "mode": "thresholds"
+        "mode": "fixed",
+        "fixedColor": "green"
        },
+       "custom": {
+        "drawStyle": "line",
+        "lineInterpolation": "stepAfter",
+        "lineWidth": 1,
+        "fillOpacity": 45,
+        "showPoints": "never",
+        "spanNulls": true,
+        "axisPlacement": "hidden",
+        "stacking": {
+         "mode": "none"
+        }
+       },
+       "min": 0,
+       "max": 9,
+       "mappings": [],
        "thresholds": {
         "mode": "absolute",
         "steps": [
          {
-          "color": "dark-gray",
-          "value": null
-         },
-         {
           "color": "green",
-          "value": 1
+          "value": null
+         }
+        ]
+       }
+      },
+      "overrides": [
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "gossip"
+        },
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "green"
+          }
          }
         ]
        },
-       "min": 0,
-       "max": 1
-      },
-      "overrides": []
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "discover"
+        },
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "green"
+          }
+         }
+        ]
+       },
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "spool"
+        },
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "green"
+          }
+         }
+        ]
+       },
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "extract"
+        },
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "green"
+          }
+         }
+        ]
+       },
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "base_index"
+        },
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "green"
+          }
+         }
+        ]
+       },
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "store_open"
+        },
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "green"
+          }
+         }
+        ]
+       },
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "init_replay"
+        },
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "green"
+          }
+         }
+        ]
+       },
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "handoff"
+        },
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "green"
+          }
+         }
+        ]
+       },
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "replay"
+        },
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "green"
+          }
+         }
+        ]
+       }
+      ]
      },
      "options": {
-      "mergeValues": true,
-      "showValue": "never",
-      "alignValue": "left",
-      "rowHeight": 0.9,
       "legend": {
        "displayMode": "list",
-       "placement": "bottom",
-       "showLegend": false
+       "placement": "right",
+       "showLegend": true,
+       "calcs": []
       },
       "tooltip": {
        "mode": "multi",
@@ -3583,9 +3707,89 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "max by (stage) (bm_stage_active{instance=~\"$instance\"})",
-       "legendFormat": "{{stage}}",
+       "expr": "max(bm_stage_active{stage=\"gossip\",instance=~\"$instance\"}) * 0.85 + 8",
+       "legendFormat": "gossip",
        "refId": "A"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "max(bm_stage_active{stage=\"discover\",instance=~\"$instance\"}) * 0.85 + 7",
+       "legendFormat": "discover",
+       "refId": "B"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "max(bm_stage_active{stage=\"spool\",instance=~\"$instance\"}) * 0.85 + 6",
+       "legendFormat": "spool",
+       "refId": "C"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "max(bm_stage_active{stage=\"extract\",instance=~\"$instance\"}) * 0.85 + 5",
+       "legendFormat": "extract",
+       "refId": "D"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "max(bm_stage_active{stage=\"base_index\",instance=~\"$instance\"}) * 0.85 + 4",
+       "legendFormat": "base_index",
+       "refId": "E"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "max(bm_stage_active{stage=\"store_open\",instance=~\"$instance\"}) * 0.85 + 3",
+       "legendFormat": "store_open",
+       "refId": "F"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "max(bm_stage_active{stage=\"init_replay\",instance=~\"$instance\"}) * 0.85 + 2",
+       "legendFormat": "init_replay",
+       "refId": "G"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "max(bm_stage_active{stage=\"handoff\",instance=~\"$instance\"}) * 0.85 + 1",
+       "legendFormat": "handoff",
+       "refId": "H"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "max(bm_stage_active{stage=\"replay\",instance=~\"$instance\"}) * 0.85 + 0",
+       "legendFormat": "replay",
+       "refId": "I"
       }
      ]
     },
