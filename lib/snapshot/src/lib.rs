@@ -242,14 +242,16 @@ pub fn fetch_and_unpack(
             "streaming snapshot from peer",
         );
         let attempt = extract_attempt(extract_dir, |tx| {
-            // Full first, then incremental from the SAME peer (a peer serving a
-            // consensus full almost always serves its matching incremental).
-            // Both feed one scatter consumer; merge dedups max-slot across them.
+            // Full from this ranked peer; both archives feed one scatter
+            // consumer, merge dedups max-slot across them.
             let full = fetch::open_stream(&agent, *addr, &full_filename, min_kbps, "full")?;
             let out_full = unpack::unpack_archive(full, tx)?;
-            let incr =
-                fetch::open_stream(&agent, *addr, &incremental_filename, min_kbps, "incremental")?;
-            let out_incr = unpack::unpack_archive(incr, tx)?;
+            // The incremental is a DIFFERENT file: a peer with the full may not
+            // serve this exact incremental (observed 404). Fail it over across
+            // peers independently so an incremental miss never forces a full
+            // re-download (the expensive ~470 GB decode is already done here).
+            let out_incr =
+                stream_incremental(&agent, &ranked, &incremental_filename, min_kbps, tx)?;
 
             let bank_slot = out_full.bank_slot.max(out_incr.bank_slot);
             let manifest = higher_manifest(out_full.manifest, out_incr.manifest);
@@ -265,6 +267,31 @@ pub fn fetch_and_unpack(
     }
 
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all ranked peers exhausted")))
+}
+
+/// Stream the (small) incremental archive into `tx`, trying ranked peers until
+/// one serves it. A peer that had the full often 404s the exact incremental, so
+/// we fail OPEN errors over to the next peer. Once a peer's body opens we commit
+/// to it: a mid-stream decode failure aborts the whole attempt (its rows are
+/// already scattered), but that is rare — the common miss is the 404 at open.
+fn stream_incremental(
+    agent: &ureq::Agent,
+    ranked: &[(Pubkey, SocketAddr, u64)],
+    filename: &str,
+    min_kbps: u64,
+    tx: &crossbeam_channel::Sender<(Slot, u64, Vec<u8>)>,
+) -> anyhow::Result<unpack::UnpackOutput> {
+    let mut last_err: Option<anyhow::Error> = None;
+    for (pubkey, addr, _) in ranked {
+        match fetch::open_stream(agent, *addr, filename, min_kbps, "incremental") {
+            Ok(reader) => return unpack::unpack_archive(reader, tx),
+            Err(e) => {
+                tracing::warn!(peer = %pubkey, %addr, error = %e, "incremental not served here; trying next peer");
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no ranked peer served the incremental snapshot")))
 }
 
 /// One full extract attempt: wipe any prior partial build, run `feed` to push
