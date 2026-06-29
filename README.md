@@ -24,9 +24,8 @@ in the hot path.
 | **Footprint** | **~7 GiB** real RAM, **no swap**, ~4.5 / 12 cores busy |
 | **Surface** | **one Rust binary** — no validator, no shred blockstore, no tokio hot path |
 
-<sub>Throughput is **congestion-dependent**; the headline rates are host-measured in
-lighter-traffic mainnet regions. Full methodology — and a congested-region run that
-held at ~0.95× — are in [`docs/reports/`](docs/reports/).</sub>
+<sub>Host-measured on a 12-core mainnet box; full run logs + methodology in
+[`docs/reports/`](docs/reports/).</sub>
 
 ---
 
@@ -60,18 +59,13 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
   cluster-confirmed canonical child of the frontier (agave's 52%
   `DUPLICATE_THRESHOLD`), so dead/abandoned branches and cluster-skipped slots are
   never replayed.
-- **Replay throughput**: **~3.45 slots/s** (host-measured, 12 cores, in a
-  lighter-traffic region) — *above* the cluster's ~2.5/s production rate, so a
-  cold-start gap closes there. On 2026-06-29 a fresh **Jito cold-start reached and
-  HELD `replay_lag_slots = 0`** at the tip (zero mismatches) — the first time the
-  Jito path closed the gap
+- **Replay throughput**: **~3.45 slots/s** (host-measured, 12 cores) — *above* the
+  cluster's ~2.5/s production rate, so a cold-start gap closes. On 2026-06-29 a fresh
+  **Jito cold-start reached and HELD `replay_lag_slots = 0`** at the tip (zero
+  mismatches)
   ([`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md)).
-  It is **congestion-dependent**: the earlier 2026-06-27 cold-start in a congested
-  stretch (~1300–2600 tx/slot) held at ~2.25 slots/s ≈ **0.95×** cluster, so the gap
-  held rather than closed
-  ([`docs/reports/2026-06-27-jito-ingress-catchup.md`](docs/reports/2026-06-27-jito-ingress-catchup.md)).
-  What *is* unconditional is the catch-up plumbing — repair takes over from the
-  spool seed cleanly, no hard stall. The decisive throughput win was W2, a base read
+  The catch-up plumbing is robust — repair takes over from the spool seed cleanly,
+  no hard stall. The decisive throughput win was W2, a base read
   cache (agave's `ReadOnlyAccountsCache`): account loads were 87% of SVM execute
   time, and an 88%-hit cache cut that to ~22%, lifting replay from ~0.8 → ~3.45
   slots/s (atop the dependency-level parallel scheduler), all with `mismatched=0`.

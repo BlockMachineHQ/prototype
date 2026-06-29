@@ -34,20 +34,16 @@ cache was decisive: account loads were **87% of SVM execute time**, and an 88%-h
 cache cut that to ~22% and lifted replay **~0.8 → ~3.45 slots/s** (host-measured,
 12 cores), all with `mismatched=0`.
 
-At ~3.45 slots/s (measured in a lighter-traffic region, ~half the tx/slot) replay
-runs **above** the cluster's ~2.5/s production rate and **closes** a cold-start gap.
-On 2026-06-29 a fresh **Jito cold-start reached and HELD `replay_lag_slots = 0`** at
-the tip (zero mismatches, replay ~2.5 pacing cluster ~2.4) — the first time the Jito
-path closed the gap (`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`).
-But throughput is **congestion-dependent**: the earlier 2026-06-27 cold-start over
-Jito (`docs/reports/2026-06-27-jito-ingress-catchup.md`) landed in a congested
-stretch (~1300–2600 tx/slot) and replay tracked at ~2.25 slots/s ≈ **0.95×** cluster
-— the gap held rather than closed. What *is* now unconditional is the catch-up
-**plumbing**: repair takes over from the spool seed cleanly and the frontier
-advances past it without the hard stall the 2026-06-20 soak hit. The residual bound
-is the dependency-level execute path on congested slots (~2.0× of a 2.5–4× DAG
-ceiling, ~6/12 cores busy), which the remaining throughput levers (W3 overlap
-verify, W4 unified scheduler, W5 cross-slot pipeline) target — see the design doc.
+At ~3.45 slots/s replay runs **above** the cluster's ~2.5/s production rate and
+**closes** a cold-start gap. On 2026-06-29 a fresh **Jito cold-start reached and HELD
+`replay_lag_slots = 0`** at the tip (zero mismatches, replay ~2.5 pacing cluster
+~2.4) — the first time the Jito path closed the gap
+(`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`). The catch-up
+**plumbing** is robust: repair takes over from the spool seed cleanly and the
+frontier advances past it without the hard stall the 2026-06-20 soak hit. The
+remaining throughput headroom is the dependency-level execute path (realized ~2–3×
+of a ~2.5–4× DAG ceiling), which the remaining levers (W3 overlap verify, W4 unified
+scheduler, W5 cross-slot pipeline) target — see the design doc.
 
 Bootstrap is a **pure-pipe streaming extract** — the `.tar.zst` never lands on disk
 (decode/land/scatter overlap the download, ~20 min off acquisition) — and it

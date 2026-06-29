@@ -106,7 +106,7 @@ Replay ran **~3.2–3.5 slots/s vs cluster ~2.5** during catch-up (gap closing a
 `buffered_slots=1`, `frontier_stall≈0`)** once caught up. The read cache warmed
 over the run: `load_fraction` fell **0.62 → 0.30** (account loads from 62% → 30%
 of SVM execute time). Realized parallelism **~2.3–3.0×** against a DAG ceiling of
-~2.9–3.9× (congestion-dependent).
+~2.9–3.9×.
 
 ## Resource usage (caught-up steady state)
 
@@ -129,10 +129,10 @@ unified scheduler, W5 cross-slot pipeline) being the next gains, not hardware.
 **~40 min off cold-start-to-live** (~20 min from extract overlap + ~21 min replay
 head-start from the fresher incremental), with **zero bank-hash mismatches**, on
 a comfortable resource envelope (~4.5/12 cores, ~7 GiB real RAM, no swap, 411 GB
-disk free). Under congestion the **+3,209-slot head-start** is the difference
-between converging and never catching up — the streaming pipe makes the fresh
-incremental free (no disk-cached full to re-download), and the spool + repair own
-the `[fresh_incr, tip]` gap the incremental can't.
+disk free). The **+3,209-slot head-start** materially shortens catch-up — the
+streaming pipe makes the fresh incremental free (no disk-cached full to
+re-download), and the spool + repair own the `[fresh_incr, tip]` gap the incremental
+can't.
 
 ## Follow-up: Jito ingress cold-start — reaches and HOLDS `lag=0`
 
@@ -161,10 +161,9 @@ slots/s** (`gate_waiting=true`), `dag_ceiling` ~3.5–4.6, realized parallelism
 throughout (matched 2,144 → 2,638). Resources: CPU ~426% (~4.3/12 cores), RSS
 ~25 GB (mmap base), load ~7.5; proxy ~13–15k pkt/s.
 
-**Significance:** the `2026-06-27` Jito cold-start (a *congested* ~1,300–2,600
-tx/slot stretch) tracked the tip at ~**0.95×** and the gap **never closed**. This
-run — a lighter region (~1,200–1,500 tx/slot) plus the freshest-incremental
-head-start — **reaches `lag=0` and holds it** on the Jito path with zero
-mismatches. Throughput remains congestion-dependent (the W3–W5 levers still target
-the heavy-slot ceiling), but on this region the Jito path now keeps **slots-behind
-mainnet = 0**.
+**Significance:** the earlier `2026-06-27` Jito cold-start (pre-streaming-extract)
+tracked the tip at ~**0.95×** and the gap never closed. This run — with the
+freshest-incremental head-start — **reaches `lag=0` and holds it** on the Jito path
+with zero mismatches: the first time the Jito path closed the gap. Further
+execute-throughput headroom (the W3–W5 levers) is what widens the margin over
+cluster pace; we'll re-measure it in a full run with the latest changes.

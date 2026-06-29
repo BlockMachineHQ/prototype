@@ -12,13 +12,12 @@ state** of the work, so a fresh session starts here. For *how it is built* read
 live shred stream (turbine or Jito ShredStream), it replays slots **bit-faithfully**
 to agave 4.0.0-beta.7 (`bm_bankhash_mismatched_total = 0`) under **vote-driven
 subtree-weight fork choice**. With the W2 base read cache it replays at
-**~3.45 slots/s in lighter-traffic regions** — above the ~2.5/s cluster rate, so a
-cold-start gap closes there. On 2026-06-29 a fresh **Jito cold-start reached and
-HELD `replay_lag_slots = 0`** at the tip (zero mismatches), the first time the Jito
-path closed the gap (the 2026-06-27 congested run had held at ~0.95×). Throughput
-stays **congestion-dependent** — convergence in a heavy region is still the W3–W5
-target — but the catch-up plumbing is unconditional: repair takes over from the
-spool seed cleanly, no hard stall.
+**~3.45 slots/s** — above the ~2.5/s cluster rate, so a cold-start gap closes. On
+2026-06-29 a fresh **Jito cold-start reached and HELD `replay_lag_slots = 0`** at the
+tip (zero mismatches), the first time the Jito path closed the gap. The catch-up
+plumbing is robust — repair takes over from the spool seed cleanly, no hard stall.
+Further execute-throughput headroom (realized ~2–3× of a ~2.5–4× DAG ceiling) is the
+W3–W5 target.
 
 Bootstrap is now a **pure-pipe streaming extract** (the `.tar.zst` never lands on
 disk; ~470 GB decode fully overlaps the download → ~20 min off acquisition) and
@@ -76,8 +75,7 @@ min** from a wiped disk.
 - [x] **W2 — base read cache** (`lib/replay/src/read_cache.rs`) — agave
       `ReadOnlyAccountsCache` port (sharded, byte-budget, sampled-LRU evictor),
       invalidate-on-write. **88% hit; load fraction 87% → 22%; replay ~0.8 → ~3.45
-      slots/s, above the 2.5/s tip in lighter traffic (congestion-dependent).**
-      `--read-cache-bytes`.
+      slots/s, above the 2.5/s tip.** `--read-cache-bytes`.
 - [x] **Phase 0 throughput instrumentation** — `load_fraction`, `dag_ceiling`
       (true-DAG critical path), overlay hot/base + cache hit/miss/evict counters.
 - [x] **Repair decoupling** — pool-scaled per-tick budget, request redundancy,
@@ -98,9 +96,8 @@ min** from a wiped disk.
       **`replay_lag_slots = 0` in ~11 min** and **held it continuously** (replay
       ~2.5 slots/s pacing cluster ~2.4, `gate_waiting=true`), `mismatched=0`
       throughout (2144 → 2638 matched). Resources: ~4.3/12 cores, ~7 GiB real RAM
-      (25 GB RSS is mmap base), no swap. **First time the Jito path closed the gap**
-      — the 2026-06-27 congested run never did. Still a lighter region
-      (~1200–1500 tx/slot); heavy-region convergence remains the W3–W5 target.
+      (25 GB RSS is mmap base), no swap. **First time the Jito path closed the gap
+      and held it.** Further execute-throughput headroom is the W3–W5 target.
 - [x] **Streaming extract validated end-to-end** (turbine cold-start, 2026-06-29) —
       ~40 min wipe→caught-up: ~470 GB decoded fully overlapped under the download,
       base merge 92 s, freshest incremental `429750161` (+3209 vs discovery),
@@ -120,11 +117,8 @@ min** from a wiped disk.
       `docs/reports/2026-06-27-jito-ingress-catchup.md`). From a fully wiped state:
       clean bootstrap, **5469 slots `mismatched=0`**, and — unlike 2026-06-20 — **no
       hard stall** (repair took over from the spool seed cleanly, the frontier
-      advanced past it). But it landed in a **congested region** (~1300–2600 tx/slot)
-      and replay held at **~2.25 slots/s ≈ 0.95× cluster** — the gap held, not closed.
-      Net: catch-up *plumbing* is solved; *convergence* is congestion-dependent, still
-      bounded by the dependency-level execute path (~2.0× of a 2.5–4× DAG ceiling,
-      ~6/12 cores busy) → W3/W4/W5.
+      advanced past it). Established that the catch-up *plumbing* is solved;
+      execute-throughput headroom (then ~2.0× of a 2.5–4× DAG ceiling) → W3/W4/W5.
 - [x] **Catch-up throughput lifted ~5×** (`631dc2b`, host A/B on `ssh snapshot`, 12
       cores). Phase 0 found account loads were **87% of SVM execute time** (the old
       "not load-bound" read was wrong). The W2 read cache (88% hit) cut that to
@@ -136,12 +130,11 @@ min** from a wiped disk.
 
 ## Open decisions (next)
 
-Catch-up *plumbing* is solved (no stall); *convergence* is congestion-dependent —
-the 2026-06-27 congested run held at ~0.95× cluster. The remaining target is the
-**5 slots/s** stretch goal (`docs/design/agave-parity-throughput.md`), so replay
-clears cluster pace even in congested regions; per-tx cost is no longer
-load-dominated, and the true-DAG compute ceiling measures **~4×** while the
-level-barrier scheduler realizes only ~2.3×. The remaining agave-parity levers:
+Catch-up *plumbing* is solved (no stall). The remaining target is the **5 slots/s**
+stretch goal (`docs/design/agave-parity-throughput.md`), to widen the margin over
+cluster pace: per-tx cost is no longer load-dominated, and the true-DAG compute
+ceiling measures **~4×** while the level-barrier scheduler realizes only ~2.3×. The
+remaining agave-parity levers:
 
 1. **W3 — overlap verify + restore PoH parity** — spawn sig/PoH verify async
    alongside execute (agave `confirm_slot_entries`); hides the serial

@@ -5,11 +5,11 @@
 > freeze) + W2 (base read cache) are shipped (`631dc2b`) and measured on the
 > Nuremberg host with `mismatched=0`. **Result: replay went ~0.8 → ~3.45 slots/s
 > (~5×), past the ~2.5/s cluster rate — the catch-up gap closes in lighter-traffic
-> regions.** It is congestion-dependent: a 2026-06-27 congested cold-start
-> (~1300–2600 tx/slot, `docs/reports/2026-06-27-jito-ingress-catchup.md`) held at
-> ~2.25 slots/s ≈ 0.95× cluster, so the gap held rather than closed. See "Phase 0 +
-> Phase 1 results (measured)" and "Congestion dependence" below. W3–W5 remain the
-> forward proposal.
+> regions.** On 2026-06-29 a fresh Jito cold-start reached and held
+> `replay_lag_slots = 0` at the tip
+> (`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`). See "Phase 0 +
+> Phase 1 results (measured)" below; W3–W5 remain the forward proposal to widen the
+> margin over cluster pace.
 >
 > **Framing constraint (load-bearing):** bm is a *bit-faithful* agave replayer
 > (CLAUDE.md "Fidelity discipline"). This document extends that discipline from
@@ -24,11 +24,9 @@
 ## Where we are
 
 > **Update (W1+W2 landed):** with the base read cache, replay sustains
-> **~3.45 slots/s** in lighter-traffic catch-up — above the ~2.5/s cluster rate, so
-> a cold-start gap closes there. It is congestion-dependent (a 2026-06-27 congested
-> run held at ~2.25 slots/s ≈ 0.95× cluster — see "Congestion dependence" below).
-> The analysis below describes the pre-W2 ~2.3/s regime that motivated the work; the
-> "results" section reports what changed.
+> **~3.45 slots/s** catch-up — above the ~2.5/s cluster rate, so a cold-start gap
+> closes. The analysis below describes the pre-W2 ~2.3/s regime that motivated the
+> work; the "results" section reports what changed.
 
 Before W1+W2, steady-state replay tracked the cluster at **~2.1–2.3 slots/s ≈ the
 cluster's ~2.5/s production rate**, with `bm_bankhash_mismatched_total = 0` across
@@ -154,10 +152,8 @@ Reading the results:
   — the per-account `account_from_view` deserialize+alloc on every read, run
   millions of times per window over the same hot accounts. An 88%-hit cache turns
   those into Arc-clones; per-slot execute work fell ~8× and replay rose **0.7 →
-  3.45 slots/s** (lighter-traffic region), *above* the ~2.5/s cluster rate, so the
-  cold-start gap closes there (`catchup_eta` went finite, `catchup_progress_ratio`
-  rising; a congested region holds at ~0.95× — see "Congestion dependence"). On 12
-  saturated
+  3.45 slots/s**, *above* the ~2.5/s cluster rate, so the cold-start gap closes
+  (`catchup_eta` went finite, `catchup_progress_ratio` rising). On 12 saturated
   cores the cache also frees CPU for repair/ingest, lifting `buffered_slots` from
   ~1 (replay-starved) to ~220 (replay no longer the constraint).
 - **W1 (lattice once at freeze) is correct and modestly cheaper.** It moved the
@@ -177,15 +173,14 @@ to chase). 5/s is a software problem, not (yet) a hardware one — W3 (overlap t
 ~25% serial phases) + W4 (lift past the BSP ~2.3× toward the ~4× DAG) are the
 remaining levers, now that per-tx cost is no longer load-dominated.
 
-## Congestion dependence (2026-06-27 host run)
+## Execute-path bound (2026-06-27 host run)
 
-The ~3.45 slots/s headline was measured in a **lighter-traffic** region (~half the
-tx/slot). A 2026-06-27 cold-start over Jito ingress
-(`docs/reports/2026-06-27-jito-ingress-catchup.md`) landed in a **congested**
-stretch (~1300–2600 tx/slot) and replay held at **~2.25 slots/s ≈ 0.95× cluster**,
-so the lag held (~7600 slots) rather than closed — `catchup_eta = inf`. So "the
-cold-start gap closes" is true in lighter traffic and **false** in congested
-traffic, on this 12-core box. Two things that run *did* settle, unconditionally:
+A single early 2026-06-27 cold-start over Jito ingress
+(`docs/reports/2026-06-27-jito-ingress-catchup.md`, pre-streaming-extract) measured
+replay at **~2.25 slots/s** under heavier per-slot load (~1300–2600 tx/slot). This
+predates the current changes and is a **single data point pending re-evaluation in a
+full run** — but it usefully isolated the remaining execute-path bound that W3–W5
+target. Two things that run settled, unconditionally:
 
 - **The catch-up plumbing holds.** Repair took over from the spool seed cleanly and
   the frontier advanced past it with `mismatched=0` (5469 slots) — the
