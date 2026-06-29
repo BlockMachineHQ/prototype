@@ -38,13 +38,6 @@ impl SnapshotPair {
     pub fn full_filename(&self) -> String {
         format!("snapshot-{}-{}.tar.zst", self.full_slot, self.full_hash)
     }
-
-    pub fn incremental_filename(&self) -> String {
-        format!(
-            "incremental-snapshot-{}-{}-{}.tar.zst",
-            self.full_slot, self.incremental_slot, self.incremental_hash
-        )
-    }
 }
 
 /// Probe gossip-discovered RPC peers for the consensus snapshot. Holds
@@ -216,7 +209,6 @@ pub fn fetch_and_unpack(
         .build();
 
     let full_filename = discovered.full_filename();
-    let incremental_filename = discovered.incremental_filename();
 
     let ranked = fetch::rank_peers(&agent, &discovered.peers, &full_filename, min_kbps, "full");
     if ranked.is_empty() {
@@ -246,12 +238,17 @@ pub fn fetch_and_unpack(
             // consumer, merge dedups max-slot across them.
             let full = fetch::open_stream(&agent, *addr, &full_filename, min_kbps, "full")?;
             let out_full = unpack::unpack_archive(full, tx)?;
-            // The incremental is a DIFFERENT file: a peer with the full may not
-            // serve this exact incremental (observed 404). Fail it over across
-            // peers independently so an incremental miss never forces a full
-            // re-download (the expensive ~470 GB decode is already done here).
-            let out_incr =
-                stream_incremental(&agent, &ranked, &incremental_filename, min_kbps, tx)?;
+            // Now that the full is in hand, re-resolve the FRESHEST incremental
+            // (base_slot == full.slot) and stream that — not the file named at
+            // discovery, which has typically rolled away ~17 min later. This
+            // both dodges the 404 AND starts replay ~2500 slots closer to tip.
+            let out_incr = stream_latest_incremental(
+                &agent,
+                &discovered.peers,
+                discovered.full_slot,
+                min_kbps,
+                tx,
+            )?;
 
             let bank_slot = out_full.bank_slot.max(out_incr.bank_slot);
             let manifest = higher_manifest(out_full.manifest, out_incr.manifest);
@@ -259,6 +256,10 @@ pub fn fetch_and_unpack(
         });
         match attempt {
             Ok(store) => return Ok(store),
+            // A rolled base means NO peer can extend this full — retrying the
+            // next full peer would just re-download ~470 GB to the same dead
+            // end. Bail immediately; a re-run re-discovers a fresh pair.
+            Err(e) if e.downcast_ref::<BaseRolled>().is_some() => return Err(e),
             Err(e) => {
                 tracing::warn!(peer = %pubkey, error = %e, "streaming attempt failed; trying next peer");
                 last_err = Some(e);
@@ -269,29 +270,76 @@ pub fn fetch_and_unpack(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all ranked peers exhausted")))
 }
 
-/// Stream the (small) incremental archive into `tx`, trying ranked peers until
-/// one serves it. A peer that had the full often 404s the exact incremental, so
-/// we fail OPEN errors over to the next peer. Once a peer's body opens we commit
-/// to it: a mid-stream decode failure aborts the whole attempt (its rows are
-/// already scattered), but that is rare — the common miss is the 404 at open.
-fn stream_incremental(
+/// Signals that no peer serves an incremental with `base_slot == full_slot` —
+/// the full's base rolled before we fetched its incremental. Distinguished from
+/// transient errors so [`fetch_and_unpack`] bails instead of re-downloading the
+/// full against every remaining peer.
+#[derive(Debug)]
+struct BaseRolled {
+    full_slot: Slot,
+}
+
+impl std::fmt::Display for BaseRolled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no peer serves an incremental with base_slot == {} (the full snapshot's base \
+             rolled before its incremental was fetched); re-run to discover a fresh pair",
+            self.full_slot
+        )
+    }
+}
+
+impl std::error::Error for BaseRolled {}
+
+/// Re-resolve the freshest incremental extending `full_slot`, then stream it
+/// into `tx`. Tries buckets freshest-first and every peer within a bucket; a
+/// peer that 404s the exact file fails over to the next peer/bucket. Once a
+/// body opens we commit to it — a mid-stream decode failure aborts the whole
+/// attempt (rows are already scattered), but that is rare; the common miss is
+/// the 404 at open. Returns [`BaseRolled`] iff no compatible incremental exists.
+fn stream_latest_incremental(
     agent: &ureq::Agent,
-    ranked: &[(Pubkey, SocketAddr, u64)],
-    filename: &str,
+    peers: &[(Pubkey, SocketAddr)],
+    full_slot: Slot,
     min_kbps: u64,
     tx: &crossbeam_channel::Sender<(Slot, u64, Vec<u8>)>,
 ) -> anyhow::Result<unpack::UnpackOutput> {
+    let buckets = discover::resolve_latest_incremental(agent, peers, full_slot);
+    if buckets.is_empty() {
+        return Err(BaseRolled { full_slot }.into());
+    }
+    tracing::info!(
+        buckets = buckets.len(),
+        freshest_incremental_slot = buckets[0].0.slot,
+        "re-resolved freshest incremental after full extract",
+    );
+
     let mut last_err: Option<anyhow::Error> = None;
-    for (pubkey, addr, _) in ranked {
-        match fetch::open_stream(agent, *addr, filename, min_kbps, "incremental") {
-            Ok(reader) => return unpack::unpack_archive(reader, tx),
-            Err(e) => {
-                tracing::warn!(peer = %pubkey, %addr, error = %e, "incremental not served here; trying next peer");
-                last_err = Some(e);
+    for (name, bucket_peers) in &buckets {
+        let filename = format!(
+            "incremental-snapshot-{}-{}-{}.tar.zst",
+            full_slot, name.slot, name.hash
+        );
+        for (pubkey, addr) in bucket_peers {
+            match fetch::open_stream(agent, *addr, &filename, min_kbps, "incremental") {
+                Ok(reader) => {
+                    tracing::info!(
+                        peer = %pubkey,
+                        %addr,
+                        incremental_slot = name.slot,
+                        "streaming freshest incremental",
+                    );
+                    return unpack::unpack_archive(reader, tx);
+                }
+                Err(e) => {
+                    tracing::warn!(peer = %pubkey, %addr, error = %e, "incremental not served here; trying next peer/bucket");
+                    last_err = Some(e);
+                }
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no ranked peer served the incremental snapshot")))
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no peer served the freshest incremental snapshot")))
 }
 
 /// One full extract attempt: wipe any prior partial build, run `feed` to push

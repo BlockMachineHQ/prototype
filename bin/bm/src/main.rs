@@ -483,11 +483,18 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 bank_slot,
                 "phase 4/5: handing the warm spool off to replay",
             );
-            if spool.snapshot_slot != bank_slot {
+            // The spool is anchored at the DISCOVERY incremental slot, but the
+            // store's bank slot comes from the FRESHER incremental re-resolved
+            // after the full extracted — so bank_slot >= spool anchor is the
+            // healthy norm (the feed discards the covered lower seed slots for
+            // free). Only warn on a real gap: bank_slot BELOW the spool anchor
+            // would leave [bank_slot, anchor) uncovered by the live spool.
+            if bank_slot < spool.snapshot_slot {
                 tracing::warn!(
                     spool_root = spool.snapshot_slot,
                     bank_slot,
-                    "spool window root differs from store bank slot (replay uses the bank slot)",
+                    "store bank slot is BELOW the spool window root — \
+                     [bank_slot, spool_root) is not live-covered and needs repair",
                 );
             }
             // Retire the tip tracker so it stops sliding the prefilter + replacing

@@ -11,6 +11,9 @@ use std::time::Duration;
 // TODO: move this out to config
 const DISCOVERY_PARALLELISM: usize = 16;
 
+/// A resolved incremental file plus the peers serving that exact `(slot, hash)`.
+pub(super) type IncrementalBucket = (IncrementalSnapshotName, Vec<(Pubkey, SocketAddr)>);
+
 pub(super) fn run(
     gossip_table: &GossipTable,
     agent: &ureq::Agent,
@@ -94,6 +97,75 @@ pub(super) fn run(
     });
 
     select_pair(results)
+}
+
+/// After the full snapshot is extracted, re-resolve the FRESHEST incremental
+/// whose `base_slot` matches `full_slot` across `peers`. The incremental is a
+/// moving target — validators roll it every few minutes and keep only the
+/// latest — so the file named at discovery is typically gone ~17 min later;
+/// re-resolving at download time both avoids that 404 AND starts replay ~2500
+/// slots closer to the tip (those slots arrive baked into the account state
+/// instead of being replay-executed). Returns `(name, peers)` buckets sorted
+/// by slot DESCENDING (freshest first); empty iff the base rolled (no peer
+/// serves a compatible incremental).
+pub(super) fn resolve_latest_incremental(
+    agent: &ureq::Agent,
+    peers: &[(Pubkey, SocketAddr)],
+    full_slot: Slot,
+) -> Vec<IncrementalBucket> {
+    let (job_tx, job_rx) = crossbeam_channel::unbounded::<(Pubkey, SocketAddr)>();
+    let (res_tx, res_rx) =
+        crossbeam_channel::unbounded::<(IncrementalSnapshotName, Pubkey, SocketAddr)>();
+
+    let results: Vec<(IncrementalSnapshotName, Pubkey, SocketAddr)> = thread::scope(|s| {
+        for i in 0..DISCOVERY_PARALLELISM {
+            let job_rx = job_rx.clone();
+            let res_tx = res_tx.clone();
+            thread::Builder::new()
+                .name(format!("bm-snap-reincr-{i:02}"))
+                .spawn_scoped(s, move || {
+                    while let Ok((pubkey, rpc_addr)) = job_rx.recv() {
+                        let name = resolve_snapshot_name(
+                            agent,
+                            rpc_addr,
+                            "incremental-snapshot.tar.bz2",
+                        )
+                        .as_deref()
+                        .and_then(parse_incremental_snapshot_name);
+                        if let Some(name) = name {
+                            // Only the same base; a different base_slot means the
+                            // peer rolled to a new full and can't extend ours.
+                            if name.base_slot == full_slot {
+                                let _ = res_tx.send((name, pubkey, rpc_addr));
+                            }
+                        }
+                    }
+                })
+                .expect("spawn snap re-incremental probe");
+        }
+        drop(res_tx);
+
+        for cand in peers {
+            let _ = job_tx.send(*cand);
+        }
+        drop(job_tx);
+
+        res_rx.iter().collect()
+    });
+
+    // Bucket by exact (slot, hash) so peers serving the identical file are
+    // grouped for failover, then order freshest-first.
+    let mut buckets: HashMap<(Slot, Hash), IncrementalBucket> = HashMap::new();
+    for (name, pubkey, addr) in results {
+        buckets
+            .entry((name.slot, name.hash))
+            .or_insert_with(|| (name, Vec::new()))
+            .1
+            .push((pubkey, addr));
+    }
+    let mut out: Vec<IncrementalBucket> = buckets.into_values().collect();
+    out.sort_by_key(|b| std::cmp::Reverse(b.0.slot));
+    out
 }
 
 fn select_pair(results: Vec<ProbeResult>) -> anyhow::Result<super::SnapshotPair> {
