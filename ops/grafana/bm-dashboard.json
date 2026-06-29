@@ -3583,89 +3583,9 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "max(bm_stage_active{stage=\"gossip\",instance=~\"$instance\"})",
-       "legendFormat": "gossip",
+       "expr": "max by (stage) (bm_stage_active{instance=~\"$instance\"})",
+       "legendFormat": "{{stage}}",
        "refId": "A"
-      },
-      {
-       "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-       },
-       "editorMode": "code",
-       "expr": "max(bm_stage_active{stage=\"discover\",instance=~\"$instance\"})",
-       "legendFormat": "discover",
-       "refId": "B"
-      },
-      {
-       "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-       },
-       "editorMode": "code",
-       "expr": "max(bm_stage_active{stage=\"spool\",instance=~\"$instance\"})",
-       "legendFormat": "spool",
-       "refId": "C"
-      },
-      {
-       "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-       },
-       "editorMode": "code",
-       "expr": "max(bm_stage_active{stage=\"extract\",instance=~\"$instance\"})",
-       "legendFormat": "extract",
-       "refId": "D"
-      },
-      {
-       "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-       },
-       "editorMode": "code",
-       "expr": "max(bm_stage_active{stage=\"base_index\",instance=~\"$instance\"})",
-       "legendFormat": "base_index",
-       "refId": "E"
-      },
-      {
-       "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-       },
-       "editorMode": "code",
-       "expr": "max(bm_stage_active{stage=\"store_open\",instance=~\"$instance\"})",
-       "legendFormat": "store_open",
-       "refId": "F"
-      },
-      {
-       "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-       },
-       "editorMode": "code",
-       "expr": "max(bm_stage_active{stage=\"init_replay\",instance=~\"$instance\"})",
-       "legendFormat": "init_replay",
-       "refId": "G"
-      },
-      {
-       "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-       },
-       "editorMode": "code",
-       "expr": "max(bm_stage_active{stage=\"handoff\",instance=~\"$instance\"})",
-       "legendFormat": "handoff",
-       "refId": "H"
-      },
-      {
-       "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-       },
-       "editorMode": "code",
-       "expr": "max(bm_stage_active{stage=\"replay\",instance=~\"$instance\"})",
-       "legendFormat": "replay",
-       "refId": "I"
       }
      ]
     },
