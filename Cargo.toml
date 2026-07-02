@@ -20,10 +20,6 @@ bm-replay = { path = "lib/replay" }
 # Hand-rolled JSON-RPC client (getSlot / getSlotLeaders) + tip tracker, shared
 # by bin/shred-probe and bin/bm's parallel snapshot+spool bootstrap.
 bm-rpc = { path = "lib/rpc" }
-# Protobuf-generated Yellowstone types staged for the future gRPC binary.
-# No runtime client or server today; the previous hand-rolled snapshot
-# wire protocol was deleted when bin/bm replaced the snap+desh split.
-bm-wire = { path = "lib/wire" }
 
 # env / logging / shared infra
 dotenvy = "0.15"
@@ -205,12 +201,12 @@ crossbeam-channel = "=0.5.15"
 tar = "=0.4.45"
 zstd = "=0.13.3"
 
-# gRPC server (MS6). Versions match what `solana-storage-bigtable` /
-# `solana-storage-proto` / `solana-ledger` already pull in transitively, so we
-# don't fork the dep tree. tonic 0.10+ would introduce a duplicate of tonic +
-# prost across the build, which both burns compile time and bloats the binary.
-# Yellowstone wire compat is preserved at the proto level (see
-# proto/geyser.proto) — the tonic version is irrelevant to gRPC clients.
+# gRPC (tonic) for the bm-stream egress — see docs/design/bm-stream-egress.md.
+# Versions match what `solana-storage-bigtable` / `solana-storage-proto` /
+# `solana-ledger` already pull in transitively, so we don't fork the dep tree:
+# tonic 0.10+ would introduce a duplicate of tonic + prost across the build,
+# which both burns compile time and bloats the binary. bm-stream inherits
+# these pins (the retired bm-wire used to); nothing serves them yet.
 tonic = "=0.9.2"
 prost = "=0.11.9"
 prost-types = "=0.11.9"

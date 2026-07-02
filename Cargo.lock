@@ -1288,16 +1288,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bm-wire"
-version = "0.1.0"
-dependencies = [
- "prost",
- "prost-types",
- "tonic",
- "tonic-build",
-]
-
-[[package]]
 name = "borsh"
 version = "1.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

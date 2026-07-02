@@ -1,3 +1,9 @@
+// Yellowstone Geyser proto — kept as a SHAPE REFERENCE ONLY, not compiled.
+// bm does not adopt the Yellowstone surface; the egress defines its own
+// bm.stream.v1 (see docs/design/bm-stream-egress.md). This copy is retained
+// so the account-update model our prospects already know stays visible while
+// we design our own. Imports solana-storage.proto, also in this directory.
+// (Previously lib/wire/proto/geyser.proto, compiled by the retired bm-wire.)
 syntax = "proto3";
 
 import "google/protobuf/timestamp.proto";
