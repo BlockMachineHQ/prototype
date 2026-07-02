@@ -43,10 +43,15 @@ impl StoreAddressLoader {
         lookup: &MessageAddressTableLookup,
         loaded: &mut LoadedAddresses,
     ) -> Result<(), AddressLoaderError> {
+        // A StoreError is FATAL — masking it as `LookupTableAccountNotFound`
+        // would drop real ALT addresses and diverge; a genuinely absent table
+        // is the legitimate not-found case.
         let account = self
             .store
             .get(&lookup.account_key)
-            .map_err(|_| AddressLoaderError::LookupTableAccountNotFound)?
+            .unwrap_or_else(|e| {
+                panic!("fatal store error loading ALT {}: {e}", lookup.account_key)
+            })
             .ok_or(AddressLoaderError::LookupTableAccountNotFound)?
             .account;
 

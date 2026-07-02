@@ -26,8 +26,11 @@ use crate::metrics::{
     FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE, FORKCHOICE_HEAVIEST_TIP,
     FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS, OVERLAY_BASE_CACHE_HIT,
     OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_MISS, OVERLAY_DELTA_ALIVE_BYTES,
-    OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_SEGMENTS, OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_ERROR,
+    OVERLAY_DELTA_ALLOCATIONS, OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
+    OVERLAY_DELTA_PENDING_FREE_BYTES, OVERLAY_DELTA_READ_RETRIES, OVERLAY_DELTA_REUSED_ALLOCATIONS,
+    OVERLAY_DELTA_SEGMENTS, OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_COMMIT_NS, OVERLAY_FLUSH_ERROR,
     OVERLAY_GET_BASE, OVERLAY_GET_HOT, OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS,
+    STORE_DISK_AVAILABLE_BYTES,
     REPLAY_APPLY_WRITES_NS,
     REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS, REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN,
     REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_CRITICAL_PATH_SVM_NS, REPLAY_CURRENT_SLOT, REPLAY_ENTRIES,
@@ -38,7 +41,7 @@ use crate::metrics::{
     REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SCHEDULE_LEVELS, REPLAY_SLOTS,
     REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT,
     REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS,
-    TIP_SLOTS_PER_SEC,
+    REPLAY_VOTE_TIMESTAMP_NS, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -1423,10 +1426,18 @@ fn maybe_log(
     gauge!(OVERLAY_HOT_ACCOUNTS).set(driver.store.hot_len() as f64);
     gauge!(OVERLAY_FLUSH_BACKLOG).set(driver.store.flush_backlog() as f64);
     gauge!(OVERLAY_FLUSH_ERROR).set(driver.store.check_flush_error().is_err() as u8 as f64);
-    let (delta_segments, delta_alive, delta_capacity) = driver.store.delta_stats();
-    gauge!(OVERLAY_DELTA_SEGMENTS).set(delta_segments as f64);
-    gauge!(OVERLAY_DELTA_ALIVE_BYTES).set(delta_alive as f64);
-    gauge!(OVERLAY_DELTA_CAPACITY_BYTES).set(delta_capacity as f64);
+    let delta = driver.store.delta_stats();
+    gauge!(OVERLAY_DELTA_SEGMENTS).set(delta.segments as f64);
+    gauge!(OVERLAY_DELTA_ALIVE_BYTES).set(delta.alive_bytes as f64);
+    gauge!(OVERLAY_DELTA_CAPACITY_BYTES).set(delta.capacity_bytes as f64);
+    gauge!(OVERLAY_DELTA_OCCUPIED_SLOT_BYTES).set(delta.occupied_slot_bytes as f64);
+    gauge!(OVERLAY_DELTA_PENDING_FREE_BYTES).set(delta.pending_free_bytes as f64);
+    counter!(OVERLAY_DELTA_ALLOCATIONS).absolute(delta.allocations);
+    counter!(OVERLAY_DELTA_REUSED_ALLOCATIONS).absolute(delta.reused);
+    counter!(OVERLAY_DELTA_READ_RETRIES).absolute(delta.read_retries);
+    gauge!(STORE_DISK_AVAILABLE_BYTES).set(delta.disk_available_bytes as f64);
+    counter!(OVERLAY_FLUSH_COMMIT_NS).increment(driver.store.take_flush_commit_ns());
+    counter!(REPLAY_VOTE_TIMESTAMP_NS).increment(driver.take_vote_timestamp_ns());
 
     tracing::info!(
         current_slot,
