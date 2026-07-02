@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+// bm-stream — BlockMachine's own confirmed account-state egress. NOT
+// Yellowstone (see docs/design/bm-stream-egress.md); a small proto we own and
+// support end-to-end. A customer runs protoc/buf against this one file and gets
+// a typed server-streaming client in Go/TS/Python/Rust.
+package bm.stream.v1;
+
+service AccountStream {
+  // Server-streaming: the complete, deduped per-slot write set for each
+  // confirmed slot, followed by a SlotStatus closing the slot.
+  rpc SubscribeAccounts(SubscribeRequest) returns (stream Update);
+}
+
+message SubscribeRequest {
+  repeated bytes owners     = 1;   // 32B program ids; empty = all owners
+  repeated bytes accounts   = 2;   // 32B pubkeys;    empty = all accounts
+  uint64 from_slot          = 3;   // 0 = live tail only; backfill is out of scope in v1
+  Commitment min_commitment = 4;   // CONFIRMED default; ROOTED is a fast-follow
+}
+
+message Update {
+  oneof kind {
+    Account    account = 1;
+    SlotStatus slot    = 2;
+    Lag        lag     = 3;
+  }
+}
+
+message Account {
+  uint64 slot       = 1;
+  bytes  pubkey     = 2;   // 32 raw bytes
+  bytes  owner      = 3;   // 32 raw bytes (all-zero for a delete: owner unknown)
+  uint64 lamports   = 4;   // 0 marks a deletion (account closed this slot)
+  uint64 rent_epoch = 5;
+  bool   executable = 6;
+  bytes  data       = 7;   // raw account data — no base64
+}
+
+message SlotStatus {
+  uint64 slot   = 1;
+  uint64 parent = 2;
+  Commitment status = 3;
+}
+
+// Slow-consumer gap marker: the server dropped `dropped` updates to this
+// subscriber before this point because its queue was full. The feed→replay
+// path is never affected (drop-on-full resolves toward the customer).
+message Lag { uint64 dropped = 1; }
+
+enum Commitment {
+  CONFIRMED = 0;   // fork-choice 52% DUPLICATE_THRESHOLD gate (the v1 stream)
+  ROOTED    = 1;   // finalized (fast-follow, not emitted in v1)
+  DROPPED   = 2;   // reserved; the linear replayer never rolls back, so never fires
+}

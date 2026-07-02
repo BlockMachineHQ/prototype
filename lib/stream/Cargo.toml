@@ -1,0 +1,23 @@
+[package]
+name = "bm-stream"
+version.workspace = true
+edition.workspace = true
+
+# Confirmed account-state egress: a tonic gRPC server (bm.stream.v1) fed by a
+# bounded, drop-on-full tap off the replay feed. See docs/design/bm-stream-egress.md.
+# tokio/tonic live here (and in bin/stream-check) only — the "no tokio" rule is
+# scoped to the fidelity substrate (replay/ingest), which this crate is downstream of.
+
+[build-dependencies]
+tonic-build = { workspace = true }
+
+[dependencies]
+tonic = { workspace = true }
+prost = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+crossbeam-channel = { workspace = true }
+metrics = { workspace = true }
+tracing = { workspace = true }
+solana-account = { workspace = true }
+solana-pubkey = { workspace = true }

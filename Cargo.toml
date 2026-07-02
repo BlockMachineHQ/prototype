@@ -20,6 +20,10 @@ bm-replay = { path = "lib/replay" }
 # Hand-rolled JSON-RPC client (getSlot / getSlotLeaders) + tip tracker, shared
 # by bin/shred-probe and bin/bm's parallel snapshot+spool bootstrap.
 bm-rpc = { path = "lib/rpc" }
+# Confirmed account-state egress (bm.stream.v1 gRPC). Opt-in, off by default;
+# a bounded drop-on-full tap off the replay feed. The only crate (besides
+# bin/stream-check) allowed to pull tokio/tonic — see docs/design/bm-stream-egress.md.
+bm-stream = { path = "lib/stream" }
 
 # env / logging / shared infra
 dotenvy = "0.15"
@@ -213,6 +217,12 @@ prost-types = "=0.11.9"
 # Same pin as the runtime tonic. tonic-build 0.9.2 generates code consumed by
 # tonic 0.9.2 — bumping either side without the other breaks the build.
 tonic-build = "=0.9.2"
+# tokio + tokio-stream for the bm-stream egress runtime (and bin/stream-check)
+# ONLY. Pinned to the versions already resolved transitively via the solana
+# stack, so no duplicate. The "no tokio" rule is scoped to the fidelity
+# substrate (replay/ingest); the egress is downstream of it.
+tokio = { version = "=1.52.1", features = ["rt-multi-thread", "net", "time", "sync"] }
+tokio-stream = { version = "=0.1.18", features = ["net"] }
 socket2 = "0.6.3"
 # Snapshot HTTP fetch. Pure-blocking client, no tokio inside — keeps the
 # substrate threads-only. We tried reqwest::blocking and it bridges every
