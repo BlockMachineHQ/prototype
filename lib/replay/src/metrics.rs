@@ -85,11 +85,19 @@ pub const OVERLAY_FLUSH_BACKLOG: &str = "bm_overlay_flush_backlog";
 pub const OVERLAY_FLUSH_ERROR: &str = "bm_overlay_flush_error";
 pub const OVERLAY_SLOTS_COMMITTED: &str = "bm_overlay_slots_committed_total";
 pub const OVERLAY_ACCOUNTS_WRITTEN: &str = "bm_overlay_accounts_written_total";
-// ---- delta tier (mmap append store; bounded by shrink) ----
+// ---- delta tier (bounded slab/free-list store; in-place slot reuse) ----
 pub const OVERLAY_DELTA_SEGMENTS: &str = "bm_overlay_delta_segments";
 pub const OVERLAY_DELTA_ALIVE_BYTES: &str = "bm_overlay_delta_alive_bytes";
 pub const OVERLAY_DELTA_CAPACITY_BYTES: &str = "bm_overlay_delta_capacity_bytes";
-pub const OVERLAY_DELTA_SHRINKS: &str = "bm_overlay_delta_shrinks_total";
+// Bounded-delta health (docs/design/bounded-slab-delta.md "Storage metrics").
+pub const OVERLAY_DELTA_OCCUPIED_SLOT_BYTES: &str = "bm_overlay_delta_occupied_slot_bytes";
+pub const OVERLAY_DELTA_PENDING_FREE_BYTES: &str = "bm_overlay_delta_pending_free_bytes";
+pub const OVERLAY_DELTA_ALLOCATIONS: &str = "bm_overlay_delta_allocations_total";
+pub const OVERLAY_DELTA_REUSED_ALLOCATIONS: &str = "bm_overlay_delta_reused_allocations_total";
+pub const OVERLAY_DELTA_READ_RETRIES: &str = "bm_overlay_delta_read_retries_total";
+pub const OVERLAY_FLUSH_COMMIT_NS: &str = "bm_overlay_flush_commit_ns_total";
+pub const STORE_DISK_AVAILABLE_BYTES: &str = "bm_store_disk_available_bytes";
+pub const REPLAY_VOTE_TIMESTAMP_NS: &str = "bm_replay_vote_timestamp_ns_total";
 // ---- overlay read path (Phase 0 hot-vs-base split + W2 read-cache effect) ----
 // get_hot: served from the current slot's hot write buffer. get_base: fell
 // through to the base store. base_cache_hit/miss: of the base reads, how many
@@ -322,11 +330,39 @@ pub fn describe() {
     );
     describe_gauge!(
         OVERLAY_DELTA_CAPACITY_BYTES,
-        "Total mapped capacity across delta segments"
+        "Total mapped capacity across delta segments (plateaus toward the live set under in-place reuse)"
+    );
+    describe_gauge!(
+        OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
+        "Slab bytes occupied by live records (incl. per-slot slack); occupied_slot_bytes - alive_bytes is slab fragmentation"
+    );
+    describe_gauge!(
+        OVERLAY_DELTA_PENDING_FREE_BYTES,
+        "Retired slots not yet reusable because reader epochs have not drained; should not trend upward"
     );
     describe_counter!(
-        OVERLAY_DELTA_SHRINKS,
-        "Delta segments reclaimed by the shrink/repack pass"
+        OVERLAY_DELTA_ALLOCATIONS,
+        "Delta slot allocations (reuse denominator)"
+    );
+    describe_counter!(
+        OVERLAY_DELTA_REUSED_ALLOCATIONS,
+        "Delta slot allocations served from the free-list; reused/allocations is the reuse ratio"
+    );
+    describe_counter!(
+        OVERLAY_DELTA_READ_RETRIES,
+        "Optimistic delta read retries; near-zero healthy, growth indicates reuse/read contention"
+    );
+    describe_counter!(
+        OVERLAY_FLUSH_COMMIT_NS,
+        "Nanoseconds committing flushed slots into the durable delta; detects storage sliding before backlog explodes"
+    );
+    describe_gauge!(
+        STORE_DISK_AVAILABLE_BYTES,
+        "Filesystem runway before delta segment allocation would fail"
+    );
+    describe_counter!(
+        REPLAY_VOTE_TIMESTAMP_NS,
+        "Nanoseconds in the WS1 in-RAM vote-timestamp path; confirms the old serial vote-account store scan is gone"
     );
     describe_counter!(
         OVERLAY_GET_HOT,

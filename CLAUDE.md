@@ -1,8 +1,9 @@
 # BlockMachine — `bm` substrate prototype
 
 A Rust workspace prototype that downloads a Solana snapshot into a persistent
-mmap'd `AccountsStore` (an immutable snapshot append-vec **base** + an append-only
-**delta**, replacing the old rocksdb store — see `docs/design/bm-accounts-store.md`),
+mmap'd `AccountsStore` (an immutable snapshot append-vec **base** + a bounded
+slab/free-list **delta**, replacing the old rocksdb store — see
+`docs/design/bm-accounts-store.md` and `docs/design/bounded-slab-delta.md`),
 builds the leader schedule from the manifest's frozen epoch stakes, ingests shreds
 (gossip → receive → prefilter → sigverify → FEC decode → on-disk window), pulls the
 chain forward with UDP **repair**, and **replays** the resulting blocks through
@@ -151,7 +152,10 @@ gauges; throughput `_svm_load_ns_total` + `_critical_path_dag_ns_total` →
 must stay 0/`_cluster_only_total`); **overlay** (`overlay_hot_accounts`,
 `_flush_backlog`, `_slots_committed_total`, read-path `_get_hot/_get_base_total` +
 `_base_cache_hit/_miss/_evicts_total`, delta tier `_delta_segments` +
-`_delta_alive_bytes` + `_delta_capacity_bytes` + `_delta_shrinks_total`).
+`_delta_alive_bytes` + `_delta_capacity_bytes` + bounded-delta health
+`_delta_occupied_slot_bytes`/`_delta_pending_free_bytes`/`_delta_allocations_total`/
+`_delta_reused_allocations_total`/`_delta_read_retries_total` + `flush_commit_ns_total`
++ `bm_store_disk_available_bytes` + WS1 `bm_replay_vote_timestamp_ns_total`).
 
 Deliberately **out of scope**: account-state verification and any external-RPC
 definition of tip/lag/ETA. The spool-phase `getSlotLeaders` bootstrap is the only
@@ -188,14 +192,18 @@ lib/
                          Rows (pubkey → av_id, offset, slot — NO account-data copy) across 256 shards by pubkey[0].
                          merge.rs: per-shard sort+dedup (max-slot wins) → write the base .idx shard index (no SST).
     src/manifest.rs      extract_manifest_blob: pull the snapshot manifest out of the tar → persisted <db>/manifest.bin.
-  store/               Persistent mmap account store: immutable snapshot append-vec base + append-only delta.
+  store/               Persistent mmap account store: immutable snapshot append-vec base + bounded slab/free-list delta.
                        NO rocksdb. Public API (open/get/bank_slot/commit_slot/checkpoint) preserved across the swap.
     src/base.rs          Immutable base: AVs mmap'd at open + 256 sorted .idx shard files (48-byte IndexEntry) +
                          in-RAM jump table; reads bisect a shard then slice the mmap. Lock-free.
     src/appendvec.rs     agave append-vec record parser (StoredMeta + AccountMeta + data, 136-byte overhead).
-    src/delta.rs         Append-only delta: mmap'd 128MiB segments (single-writer/many-reader), sharded RwLock index
-                         (Live | Tomb), rotation, maybe_shrink repack, snapshot/restore for Ctrl+C persistence.
-    src/store.rs         Facade: get = delta→base; commit_slot appends to the delta; persist_on_shutdown msyncs +
+    src/delta.rs         Bounded slab/free-list delta: class-homogeneous mmap'd segments (single-writer/many-reader),
+                         sharded RwLock index (Live | Tomb). Overwrites recycle a slot (free-list first) so capacity
+                         plateaus toward the live set; reader safety is epoch-guarded (crossbeam-epoch) + an optimistic
+                         Loc/generation re-check; drained segments unlink (Arc-guarded); disk-runway guard (statvfs +
+                         Linux fallocate) fails loud before an mmap store can SIGBUS. snapshot/restore for Ctrl+C
+                         persistence (free-lists rebuilt on restore, not serialized).
+    src/store.rs         Facade: get = delta→base; commit_slot writes to the delta; persist_on_shutdown msyncs +
                          atomically writes one <db>/state.bin (bank_slot + checkpoint blobs + delta snapshot).
     src/encode.rs        Lean bm delta record (48-byte header + data, NO legacy AccountHash / write_version).
   wire/                Wire-boundary crate (NO tokio): Yellowstone protobuf types only, no runtime client/server.

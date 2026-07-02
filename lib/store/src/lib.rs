@@ -22,6 +22,6 @@ mod store;
 pub use base::IndexEntry;
 pub use error::{Result, StoreError};
 pub use store::{
-    AccountView, AccountWrite, AccountsStore, Checkpoint, accounts_dir, write_base_registry,
-    write_base_shard_index, write_bootstrap_meta,
+    AccountView, AccountWrite, AccountsStore, Checkpoint, DeltaTierStats, accounts_dir,
+    write_base_registry, write_base_shard_index, write_bootstrap_meta,
 };
