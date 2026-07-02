@@ -6,6 +6,11 @@ edition.workspace = true
 [dependencies]
 bm-shred = { workspace = true }
 bm-store = { workspace = true }
+# Egress tap only: the tokio-FREE default surface (SlotBatch + StreamTap). The
+# feed holds an Option<StreamTap> and shares the sealed write-set zero-copy. The
+# tonic/tokio server lives behind bm-stream's `server` feature (bin/bm), never
+# pulled here — the fidelity substrate stays runtime-free.
+bm-stream = { workspace = true }
 
 agave-feature-set = { workspace = true }
 agave-precompiles = { workspace = true }

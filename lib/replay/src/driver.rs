@@ -989,6 +989,7 @@ impl ReplayDriver {
         // durable commit (resume-safe: accounts(K) and checkpoint(K) together).
         self.store.seal_slot(
             slot,
+            parent_slot,
             Some(bm_store::Checkpoint {
                 lt_hash,
                 bank_hashes,

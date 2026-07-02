@@ -99,6 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         bootstrap_repair_frontier,
         bootstrap_repair_max_requests,
         metrics_bind,
+        stream_bind,
     } = cli::CliArgs::parse();
 
     // The TVU ingress source, resolved once and shared by the spool-phase and
@@ -364,8 +365,30 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // reconnects so ingest can start immediately once the TVU sockets are
     // advertised.
     tracing::info!("phase 3: initializing replay driver");
-    let (overlay_store, overlay_flush) =
-        bm_replay::OverlayStore::spawn(store.clone(), REPLAY_MAX_HOT_ACCOUNTS, read_cache_bytes);
+
+    // Egress (opt-in): start the confirmed account-state gRPC server before the
+    // driver so the tap is ready when the first slot seals. Off by default — no
+    // `--stream-bind` ⇒ no tap ⇒ replay runs byte-for-byte with zero stream
+    // cost. Bind failure is fatal here (fail fast), not on a background thread.
+    // `_stream_server` is held for the process lifetime (dropping it would
+    // detach, not stop, the egress threads).
+    let (_stream_server, stream_tap) = match stream_bind {
+        Some(bind) => {
+            let (server, tap) =
+                bm_stream::StreamServer::spawn(bm_stream::StreamConfig::new(bind))
+                    .map_err(|e| format!("bind bm-stream egress at {bind}: {e}"))?;
+            tracing::info!(%bind, "phase 3: confirmed-state egress enabled");
+            (Some(server), Some(tap))
+        }
+        None => (None, None),
+    };
+
+    let (overlay_store, overlay_flush) = bm_replay::OverlayStore::spawn(
+        store.clone(),
+        REPLAY_MAX_HOT_ACCOUNTS,
+        read_cache_bytes,
+        stream_tap,
+    );
     let overlay_store = Arc::new(overlay_store);
     let epoch_total_stake = u64::try_from(stats.total_effective_stake).unwrap_or(u64::MAX);
 

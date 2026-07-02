@@ -21,6 +21,10 @@ bm-snapshot = { workspace = true }
 # RPC getSlotLeaders bootstrap + tip tracker for the parallel snapshot+spool
 # bootstrap (leader schedule for the download window, before the manifest lands).
 bm-rpc = { workspace = true }
+# Confirmed account-state egress (opt-in via --stream-bind). `server` pulls the
+# tonic/tokio runtime here — bin/bm is allowed a runtime; the replay substrate
+# (bm-replay) depends on bm-stream's tokio-free default surface only.
+bm-stream = { workspace = true, features = ["server"] }
 
 # AccountSharedData is what the leader schedule consumes (the manifest's frozen
 # vote accounts). Clock + EpochSchedule are bincode-deserialized straight from

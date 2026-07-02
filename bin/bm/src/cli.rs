@@ -260,6 +260,14 @@ pub struct CliArgs {
     )]
     pub read_cache_bytes: usize,
 
+    /// Bind address for the confirmed account-state egress (bm.stream.v1 gRPC),
+    /// e.g. `0.0.0.0:9200`. Unset (default) = the egress is OFF: the feed holds
+    /// no stream tap and replay runs byte-for-byte the code we soak, at zero
+    /// cost. When set, each confirmed slot's complete write-set is streamed over
+    /// a bounded, drop-on-full tap that can never slow replay.
+    #[arg(long, env = "BM_STREAM_BIND", help_heading = "Stream")]
+    pub stream_bind: Option<SocketAddr>,
+
     // ---- Spool bootstrap (parallel snapshot+TVU). On the network-fetch path,
     //      TVU spools live turbine to disk while the snapshot downloads; the
     //      leader schedule for that phase comes from RPC `getSlotLeaders`

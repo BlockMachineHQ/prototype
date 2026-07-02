@@ -5,6 +5,7 @@ use std::thread::{Builder, JoinHandle};
 
 use ::metrics::counter;
 use bm_store::{AccountView, AccountWrite, AccountsStore, Checkpoint, Result as StoreResult};
+use bm_stream::{SlotBatch, StreamTap};
 use crossbeam_channel::{Receiver, Sender};
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount};
 use solana_clock::Slot;
@@ -36,6 +37,9 @@ pub struct OverlayAccount {
 pub struct OverlayStore {
     inner: Arc<OverlayInner>,
     flush_tx: Sender<FlushRequest>,
+    /// Optional confirmed-state egress. `None` (default) ⇒ `seal_slot` takes a
+    /// predictable not-taken branch and no stream code runs on the replay path.
+    stream_tap: Option<StreamTap>,
 }
 
 pub struct OverlayFlushWorker {
@@ -100,9 +104,11 @@ enum PendingAction {
 }
 
 struct FlushRequest {
-    slot: Slot,
-    writes: Vec<(Pubkey, AccountSharedData)>,
-    deletes: Vec<Pubkey>,
+    /// The slot's complete write-set, shared zero-copy with the egress: an `Arc`
+    /// clone (a refcount bump) goes to the stream tap, the `Arc` itself moves
+    /// here. The flush worker reads `slot`/`writes`/`deletes` by reference, so
+    /// nothing is copied on the way to the durable store.
+    batch: Arc<SlotBatch>,
     /// Resume checkpoint committed in the same `commit_slot` `WriteBatch` as the
     /// slot's accounts. `None` only when bank-hash tracking is off (no manifest
     /// seed) — such a store is not resumable, by design.
@@ -121,6 +127,7 @@ impl OverlayStore {
         base: Arc<AccountsStore>,
         max_hot_accounts: usize,
         read_cache_bytes: usize,
+        stream_tap: Option<StreamTap>,
     ) -> (Self, OverlayFlushWorker) {
         let (flush_tx, flush_rx) = crossbeam_channel::unbounded();
         let read_cache = (read_cache_bytes > 0).then(|| ReadCache::new(read_cache_bytes));
@@ -140,7 +147,14 @@ impl OverlayStore {
             .spawn(move || run_flush_worker(worker_inner, flush_rx))
             .expect("spawn replay flush worker");
 
-        (Self { inner, flush_tx }, OverlayFlushWorker { thread })
+        (
+            Self {
+                inner,
+                flush_tx,
+                stream_tap,
+            },
+            OverlayFlushWorker { thread },
+        )
     }
 
     pub fn get(&self, pubkey: &Pubkey) -> StoreResult<Option<OverlayAccount>> {
@@ -264,7 +278,7 @@ impl OverlayStore {
     /// so the durable `bank_slot`/`checkpoint_slot` advance to a full-slot
     /// boundary. The flush is fire-and-forget; the worker marks the slot's hot
     /// entries durable + evicts once the batch is committed.
-    pub fn seal_slot(&self, slot: Slot, checkpoint: Option<Checkpoint>) -> Result<()> {
+    pub fn seal_slot(&self, slot: Slot, parent: Slot, checkpoint: Option<Checkpoint>) -> Result<()> {
         self.check_flush_error()?;
 
         let mut pending = self.inner.pending.lock().unwrap();
@@ -284,13 +298,22 @@ impl OverlayStore {
         pending.slot = None;
         drop(pending);
 
+        // Build the slot's write-set once and share it zero-copy: an `Arc` clone
+        // (a refcount bump) to the egress tap, the `Arc` itself into the flush
+        // request. With the egress off (default), this is one `Arc` alloc and a
+        // not-taken branch — no stream code runs on the replay critical path.
+        let batch = Arc::new(SlotBatch {
+            slot,
+            parent,
+            writes,
+            deletes,
+        });
+        if let Some(tap) = &self.stream_tap {
+            tap.send(batch.clone());
+        }
+
         self.flush_tx
-            .send(FlushRequest {
-                slot,
-                writes,
-                deletes,
-                checkpoint,
-            })
+            .send(FlushRequest { batch, checkpoint })
             .map_err(|_| OverlayError::FlushStopped)
     }
 
@@ -348,6 +371,7 @@ fn run_flush_worker(inner: Arc<OverlayInner>, rx: Receiver<FlushRequest>) {
 
 fn flush_request(inner: &OverlayInner, request: FlushRequest) -> Result<()> {
     let writes: Vec<AccountWrite<'_>> = request
+        .batch
         .writes
         .iter()
         .map(|(pubkey, account)| AccountWrite {
@@ -361,9 +385,9 @@ fn flush_request(inner: &OverlayInner, request: FlushRequest) -> Result<()> {
         .collect();
     let commit_start = std::time::Instant::now();
     inner.base.commit_slot(
-        request.slot,
+        request.batch.slot,
         &writes,
-        &request.deletes,
+        &request.batch.deletes,
         request.checkpoint.as_ref(),
     )?;
     inner.flush_commit_ns.fetch_add(
@@ -371,8 +395,13 @@ fn flush_request(inner: &OverlayInner, request: FlushRequest) -> Result<()> {
         Ordering::Relaxed,
     );
     counter!(OVERLAY_SLOTS_COMMITTED).increment(1);
-    counter!(OVERLAY_ACCOUNTS_WRITTEN).increment(request.writes.len() as u64);
-    mark_durable_and_evict(inner, request.slot, &request.writes, &request.deletes);
+    counter!(OVERLAY_ACCOUNTS_WRITTEN).increment(request.batch.writes.len() as u64);
+    mark_durable_and_evict(
+        inner,
+        request.batch.slot,
+        &request.batch.writes,
+        &request.batch.deletes,
+    );
     Ok(())
 }
 
@@ -470,7 +499,7 @@ mod tests {
         assert!(base.get(&pubkey).unwrap().is_some());
         assert!(rx.try_recv().is_err(), "no flush before seal");
 
-        overlay.seal_slot(2, None).unwrap();
+        overlay.seal_slot(2, 1, None).unwrap();
         let request = rx.try_recv().unwrap();
         flush_request(overlay.inner.as_ref(), request).unwrap();
 
@@ -502,15 +531,16 @@ mod tests {
         overlay.stage_commit(5, vec![(pk, late.clone())]).unwrap();
 
         assert!(rx.try_recv().is_err(), "no flush before seal");
-        overlay.seal_slot(5, None).unwrap();
+        overlay.seal_slot(5, 4, None).unwrap();
 
         let request = rx.try_recv().unwrap();
         assert!(rx.try_recv().is_err(), "exactly one flush per slot");
-        assert_eq!(request.slot, 5);
-        assert_eq!(request.writes.len(), 1, "telescoped to one net write");
-        assert_eq!(request.writes[0].0, pk);
-        assert_eq!(request.writes[0].1.lamports(), 20);
-        assert!(request.deletes.is_empty());
+        assert_eq!(request.batch.slot, 5);
+        assert_eq!(request.batch.parent, 4);
+        assert_eq!(request.batch.writes.len(), 1, "telescoped to one net write");
+        assert_eq!(request.batch.writes[0].0, pk);
+        assert_eq!(request.batch.writes[0].1.lamports(), 20);
+        assert!(request.batch.deletes.is_empty());
 
         drop(overlay);
         drop(rx);
@@ -530,7 +560,14 @@ mod tests {
             read_stats: ReadStats::default(),
             flush_commit_ns: AtomicU64::new(0),
         });
-        (OverlayStore { inner, flush_tx }, flush_rx)
+        (
+            OverlayStore {
+                inner,
+                flush_tx,
+                stream_tap: None,
+            },
+            flush_rx,
+        )
     }
 
     fn temp_store_dir() -> std::path::PathBuf {
