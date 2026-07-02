@@ -28,7 +28,7 @@ Also landed (see `docs/design/agave-parity-throughput.md`): **resumable replay**
 (~9 s restart from a lattice checkpoint vs ~17 min re-extract), **dependency-level
 parallel replay** (execute parallelism ~2× → ~3.5×, near the ~4× hot-account-chain
 ceiling), **repair decoupling** (pool-scaled budget + probe-first discovery +
-request redundancy + deep frontier), and **W1+W2 of the agave-parity throughput
+request redundancy), and **W1+W2 of the agave-parity throughput
 plan** — lattice-once-at-freeze (`calculate_delta_lt_hash` port) + a base read
 cache (`ReadOnlyAccountsCache` port, `lib/replay/src/read_cache.rs`). The read
 cache was decisive: account loads were **87% of SVM execute time**, and an 88%-hit
@@ -217,8 +217,9 @@ lib/
                          take_slot → deshred + decode Vec<Entry>; repair_targets returns incomplete slots + frontier probe.
     src/repair.rs        UDP repair (single bmRepair thread). repair_targets = heaviest/confirmed-chain-first (via
                          fork choice). Budget SCALES with the verified-peer pool; each missing shred fanned to
-                         REQUEST_REDUNDANCY peers (first wins). Configs: ::bootstrap (deep, full-tilt, retired at
-                         hand-off) vs ::steady_state (shallow, coexists with replay).
+                         REQUEST_REDUNDANCY peers (first wins). Single ::steady_state config, fork-choice-driven,
+                         coexists with replay. (No bootstrap-phase repair: the [S, tip] interior is
+                         un-repairable during the download — see docs/design/continuous-spool-to-tip.md.)
     src/fork_choice.rs   ForkChoice — slot-keyed HeaviestSubtreeForkChoice minus Tower. Commit GATE is a monotone
                          latch: a child confirms once its stake_voted_subtree crosses 52% (child's OR any
                          descendant's). A prior exact-slot (slot,hash) 52% tally WEDGED mainnet (newest votes
@@ -266,8 +267,9 @@ The `bm_phase` gauge tracks these (0 Idle → 6 Replay).
    reuse the store. Else if a local `snapshot-*.tar.zst` pair exists, unpack it.
    Else (network fetch): `GossipTable::connect`, `wait_for_peers`, `discover`, then
    **parallel bootstrap** — keep gossip ALIVE and `start_spool` (spool the live
-   shred stream + run deep-frontier **bootstrap repair** to backfill `[snapshot, tip]`
-   *while the download runs*), then `fetch_and_unpack` — STREAM the download
+   turbine stream + FEC into the warm window *while the download runs*; no
+   bootstrap-phase repair — the `[S, tip]` interior is un-repairable during the
+   download, see `docs/design/continuous-spool-to-tip.md`), then `fetch_and_unpack` — STREAM the download
    straight into extract (no compressed archive on disk; decode/land/scatter
    overlap the download), capturing the bank manifest inline. End:
    `Arc<AccountsStore>`.
@@ -276,11 +278,14 @@ The `bm_phase` gauge tracks these (0 Idle → 6 Replay).
    fast). The manifest is MANDATORY and must stay alongside the store.
 3. **Replay driver.** `OverlayStore::spawn` + `ReplayDriver::new` + `refresh_sysvar_cache`.
    Seed is RESUME (persisted checkpoint), PRISTINE (fresh manifest seed), or fail-fast.
-4. **Hand-off / re-connect.** Spool path: retire the tip tracker + bootstrap repair,
-   harvest the spool **seed** for the feed, hand the warm gossip + shred stage +
-   window to phase 5. Reuse/local-archive path: re-join gossip and `bm_shred::spawn`.
-5. **Replay + steady-state repair.** `set_root(bank_slot)` + `set_max_slot(+1024)`,
-   start the tip proxy + shared **fork choice** + `spawn_feed`. If `--repair`, a
+4. **Hand-off / re-connect.** Spool path: retire the tip tracker, harvest the spool
+   **seed** for the feed, hand the warm gossip + shred stage + window to phase 5.
+   Reuse/local-archive path: re-join gossip and `bm_shred::spawn`.
+5. **Replay + steady-state repair.** `set_root(bank_slot)`; the feed then owns the
+   forward prefilter window, tracking the live tip (`max_slot = tip + margin`) so
+   turbine keeps spooling across `[frontier, tip]` and replay drains it from below
+   (`docs/design/continuous-spool-to-tip.md`). Start the tip proxy + shared **fork
+   choice** + `spawn_feed`. If `--repair`, a
    `RepairConfig::steady_state` repair coexists. Block on ctrl-c / 24 h watchdog;
    on exit join the flush worker then `store.persist_on_shutdown()` (msync delta +
    atomic `state.bin`). Durability is **Ctrl+C-only** — a `kill -9` resumes from

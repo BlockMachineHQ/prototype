@@ -307,32 +307,6 @@ pub struct CliArgs {
     )]
     pub tip_poll_interval: Duration,
 
-    /// Disable bootstrap-phase repair (keep only the live-turbine spool during the
-    /// download; the `[snapshot_slot, tip]` gap is then repaired after hand-off).
-    /// Bootstrap repair is on by default and AND-gated by `--no-repair`. When on it
-    /// backfills the `[snapshot_slot, tip]` gap into the warm window so replay
-    /// starts caught-up instead of repair-bound, extending the spool leader map
-    /// down to the snapshot slot so repaired shreds sigverify.
-    #[arg(
-        long = "no-bootstrap-repair",
-        action = clap::ArgAction::SetFalse,
-        help_heading = "Spool",
-    )]
-    pub bootstrap_repair: bool,
-
-    /// Frontier-probe depth for bootstrap repair: how many slots above the
-    /// snapshot slot the probe may discover per tick. Must be deep enough to span
-    /// the whole download-window gap (~slots produced during the download), else
-    /// the probe stalls partway and the gap doesn't fully close before hand-off.
-    #[arg(long, help_heading = "Spool", default_value_t = 4096)]
-    pub bootstrap_repair_frontier: usize,
-
-    /// Optional hard cap on bootstrap repair requests/tick (throttle valve). Unset
-    /// = full-tilt (pool-scaled). Lower it if repair's NIC/CPU draw measurably
-    /// slows the snapshot download/unpack — the critical path gating replay start.
-    #[arg(long, help_heading = "Spool")]
-    pub bootstrap_repair_max_requests: Option<usize>,
-
     // ---- Observability.
     /// TCP bind for the Prometheus `/metrics` pull endpoint. Served by a
     /// blocking std-only HTTP responder (no tokio). Exposes bm's internal

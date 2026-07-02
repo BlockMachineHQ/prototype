@@ -7,6 +7,12 @@ later raised replay to a steady ~2.1–2.3 slots/s, superseding the "never conve
 baseline below. A **Jito ShredStream** loopback (`--ingress jito`) is now an
 ingress alternative to turbine spooling, and vote-driven fork choice has since
 landed (the "bm has no vote-weighted fork choice" note in §9 is stale).
+**Superseded (2026-07-02):** the **repair-during-download** component below (§5.6,
+§6) was removed — a host run showed it draws ~85 % silence (the `[S, tip]`
+interior is un-repairable during the download) and the hand-off discarded ~3.6M
+live turbine shreds. bm now spools turbine continuously to the tip instead; the
+forward-window-tracks-tip intent of §4.4 / §6 is *restored* there. See
+`docs/design/continuous-spool-to-tip.md`.
 **Related:** `docs/design/reception-probe.md`, `docs/reference/turbine-repair.md`.
 
 ---

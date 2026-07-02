@@ -70,6 +70,17 @@ const REPLAY_VERIFY_THREADS: usize = 4;
 const REPLAY_EXEC_RESERVE_THREADS: usize = 2;
 const RATE_EMA_ALPHA: f64 = 0.3;
 const CAUGHT_UP_LAG_SLOTS: Slot = 50;
+/// Slots of forward prefilter headroom beyond the observed tip. The tip estimate
+/// (gossip votes) LAGS the true shred tip by a few slots, so admit turbine a
+/// little past it; nothing valid exists further ahead (no leader has produced it)
+/// and sigverify/shred-version reject anything spurious, so a generous margin
+/// only ever widens the *accept* range, never lands garbage on disk. Kept tip-
+/// relative (not unbounded) only so this pre-sigverify gate still drops far-future
+/// spam before it costs sigverify cycles. See docs/design/continuous-spool-to-tip.md.
+const FORWARD_TIP_MARGIN: Slot = 1024;
+/// Floor for the forward prefilter window above the replay frontier, used before
+/// the tip estimate has warmed (0). Preserves the pre-tip-tracking lookahead.
+const MIN_FORWARD_SLOTS: Slot = 1024;
 /// How long the replay frontier may stand still — while the buffer still holds
 /// slots ahead of it — before the feed treats it as wedged rather than a normal
 /// repair-gated pause. During healthy catch-up the frontier advances every slot,
@@ -80,6 +91,18 @@ const STALL_WEDGE_TIMEOUT: Duration = Duration::from_secs(180);
 /// Rate-limit for the "stalled on an unobtainable slot" warning (the non-fork
 /// case, where repair might still recover the slot, so we warn but don't halt).
 const WEDGE_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Forward extent of the prefilter window: keep accepting live turbine all the way
+/// to the observed tip (+ margin) so the `[frontier, tip]` gap spools continuously
+/// and replay drains it from below — instead of clipping to `frontier + 1024` and
+/// discarding the band the download opened up, only to re-fetch it via repair.
+/// Floored at `frontier + MIN_FORWARD_SLOTS` so a not-yet-warmed tip (0) still
+/// admits the immediate lookahead. Shared with the bootstrap hand-off, which seeds
+/// `max_slot` from the spool's RPC tip. See docs/design/continuous-spool-to-tip.md.
+pub fn forward_prefilter_max(tip: Slot, frontier: Slot) -> Slot {
+    tip.saturating_add(FORWARD_TIP_MARGIN)
+        .max(frontier.saturating_add(MIN_FORWARD_SLOTS))
+}
 
 #[derive(Debug, Error)]
 enum ReplayFeedError {
@@ -491,6 +514,14 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
+        // Keep the forward prefilter window open to the live tip every iteration —
+        // even while replay is wedged waiting on a confirmed child (no commit) — so
+        // turbine keeps spooling ahead and nothing is discarded then re-repaired.
+        filter.set_max_slot(forward_prefilter_max(
+            tip.load(Ordering::Relaxed),
+            driver.current_slot(),
+        ));
+
         maybe_log(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
 
         // Wedge check. Reset the warn rate-limiter whenever the frontier advances;
@@ -666,8 +697,12 @@ fn replay_ready_slots(
         stats.last_advance_slot = slot;
         stats.last_advance_at = Instant::now();
         driver.store.check_flush_error()?;
+        // Commit owns `root` (prune the window + advance the fork-choice root as
+        // replay progresses). The forward `max_slot` is owned by the outer loop
+        // (`run`), which tracks the live tip so turbine keeps spooling across the
+        // whole `[frontier, tip]` gap instead of being clipped to `frontier + 1024`
+        // — see docs/design/continuous-spool-to-tip.md.
         filter.set_root(slot);
-        filter.set_max_slot(slot.saturating_add(1024));
         window.prune_below(slot)?;
         oracle.prune_below(slot);
         fork_choice.lock().unwrap().set_root(slot);

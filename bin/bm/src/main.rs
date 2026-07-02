@@ -95,9 +95,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         leader_window_ahead,
         leader_refresh_interval,
         tip_poll_interval,
-        bootstrap_repair,
-        bootstrap_repair_frontier,
-        bootstrap_repair_max_requests,
         metrics_bind,
     } = cli::CliArgs::parse();
 
@@ -132,9 +129,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let extract_dir = ledger_dir.join("extracted");
     let shreds_dir = shreds_dir.unwrap_or_else(|| ledger_dir.join("shreds"));
     let repair_enabled = repair;
-    // Bootstrap repair backfills the [snapshot_slot, tip] gap during the download
-    // (network-fetch path only). AND-gated by the master repair switch.
-    let bootstrap_repair_enabled = repair_enabled && bootstrap_repair;
 
     // Shared shutdown flag — created up front so the parallel-bootstrap spool
     // threads (started during the snapshot download) and the post-store replay
@@ -224,14 +218,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             leader_window_ahead,
             leader_refresh_interval,
             tip_poll_interval,
-            BootstrapRepair {
-                enabled: bootstrap_repair_enabled,
-                identity: identity.clone(),
-                port: repair_port,
-                validators: repair_validators.clone(),
-                frontier_probe_slots: bootstrap_repair_frontier,
-                max_requests_per_tick: bootstrap_repair_max_requests,
-            },
             exit.clone(),
         )?;
 
@@ -463,12 +449,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // the prefilter at the snapshot slot, and harvest the collector's seed.
     // Otherwise (reuse / local archive) nothing overlapped the (absent) download:
     // connect gossip + start TVU cold, with an empty seed.
-    let (gossip_table, mut stage, shred_window, decoded_rx, seed): (
+    let (gossip_table, mut stage, shred_window, decoded_rx, seed, spool_tip): (
         GossipTable,
         ShredStage,
         ShredWindow,
         Receiver<SlotComplete>,
         BTreeMap<Slot, Slot>,
+        Slot,
     ) = match spool {
         Some(spool) => {
             metrics::set_phase(metrics::Phase::Handoff);
@@ -497,8 +484,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                      [bank_slot, spool_root) is not live-covered and needs repair",
                 );
             }
+            // The spool's last RPC-observed tip, used to open the forward prefilter
+            // window wide immediately at hand-off (and seed the gossip tip proxy)
+            // so no live turbine is discarded before the vote-tip proxy warms.
+            let spool_tip = spool.observed_tip.load(Ordering::Relaxed);
             // Retire the tip tracker so it stops sliding the prefilter + replacing
-            // the RPC schedule — the replay feed owns the prefilter from here.
+            // the RPC schedule — the replay feed owns the prefilter from here,
+            // tracking the tip via the gossip proxy (docs/design/continuous-spool-to-tip.md).
             spool.tip_tracker_stop.store(true, Ordering::Relaxed);
             if let Err(e) = spool.tip_tracker.join() {
                 tracing::warn!(?e, "tip tracker join failed");
@@ -507,23 +499,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let stage = spool.stage;
             stage.slot_pubkeys.replace(slot_pubkeys);
             stage.filter.set_root(bank_slot);
-            stage.filter.set_max_slot(bank_slot.saturating_add(1024));
-
-            // Retire the bootstrap repair thread. Its deep-frontier, full-tilt
-            // config is right for the download phase (replay idle) but oversubscribes
-            // a busy box once the replay exec pool starts — on a 12-core host it
-            // starved replay to ~1.1 slots/s vs the ~2.2 a steady-state-tuned repair
-            // sustains. The dense window it built is already banked (harvested into
-            // the seed below); phase 5 starts a fresh repair tuned to coexist with
-            // replay, whose verified-peer pool rewarms in ~2 min — hidden under the
-            // multi-minute seed burst before replay needs any repaired slot.
-            if let Some(repair) = spool.repair {
-                spool.repair_stop.store(true, Ordering::Relaxed);
-                if let Err(e) = repair.join() {
-                    tracing::warn!(?e, "bootstrap repair join failed");
-                }
-                tracing::info!("retired bootstrap repair; steady-state repair starts at phase 5");
-            }
+            stage
+                .filter
+                .set_max_slot(bm_replay::forward_prefilter_max(spool_tip, bank_slot));
 
             // Stop the collector and take the seed (every slot the window
             // completed during the download) for the replay feed.
@@ -541,6 +519,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 spool.window,
                 spool.decoded_rx,
                 seed,
+                spool_tip,
             )
         }
         None => {
@@ -561,13 +540,18 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             )?;
             stage.slot_pubkeys.replace(slot_pubkeys);
             stage.filter.set_root(bank_slot);
-            stage.filter.set_max_slot(bank_slot.saturating_add(1024));
+            stage
+                .filter
+                .set_max_slot(bm_replay::forward_prefilter_max(0, bank_slot));
+            // No spool on the reuse/local-archive path — the feed's per-iteration
+            // tip tracking widens the window once the gossip tip proxy warms.
             (
                 gossip_table,
                 stage,
                 shred_window,
                 decoded_rx,
                 BTreeMap::new(),
+                0,
             )
         }
     };
@@ -583,7 +567,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
 
     let (tip_stakes, tip_total_stake) = driver.epoch_stake_weights();
-    let tip_slot = Arc::new(AtomicU64::new(0));
+    // Seed with the spool's last RPC tip (0 on the reuse path) so the feed's
+    // forward-window tracking has a real tip before the gossip vote-tip proxy
+    // warms — avoids a brief live-turbine discard right after hand-off.
+    let tip_slot = Arc::new(AtomicU64::new(spool_tip));
     stage.attach_thread(tip::spawn(
         Arc::clone(&*gossip_table),
         tip_stakes,
@@ -621,10 +608,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     metrics::set_stage(metrics::stage::INIT_REPLAY, false);
     metrics::set_stage(metrics::stage::HANDOFF, false);
     metrics::set_stage(metrics::stage::REPLAY, true);
-    // Steady-state repair for the catch-up + live phase. On the network-fetch path
-    // the bootstrap repair was retired at hand-off, so this is the single repair
-    // thread that coexists with replay (tuned frontier/budget, not the bootstrap
-    // full-tilt config). On the cold reuse/local-archive path it is the only repair.
+    // Steady-state repair for the catch-up + live phase — the ONLY repair bm runs.
+    // Fork-choice-driven, it fills the residual FEC-unrecoverable holes behind the
+    // live turbine edge as replay drains the [frontier, tip] gap. There is no
+    // bootstrap-phase repair: the [S, tip] interior is un-repairable during the
+    // download (docs/design/continuous-spool-to-tip.md).
     if repair_enabled {
         let cluster_info = Arc::clone(&*gossip_table);
         let repair_thread = bm_shred::repair::spawn(
@@ -701,28 +689,11 @@ struct Spool {
     tip_tracker_stop: Arc<AtomicBool>,
     collector: JoinHandle<BTreeMap<Slot, Slot>>,
     collector_stop: Arc<AtomicBool>,
-    /// Bootstrap repair thread (backfilling the `[snapshot_slot, tip]` gap while
-    /// the snapshot downloads), `None` when `--no-bootstrap-repair`. Retired at
-    /// hand-off (via `repair_stop`): its deep-frontier, full-tilt config is right
-    /// while replay is idle but oversubscribes CPU once the replay exec pool
-    /// starts, so steady-state replay gets a freshly-spawned, tuned repair instead.
-    repair: Option<JoinHandle<()>>,
-    /// Dedicated stop flag for the bootstrap repair thread (separate from the
-    /// global `exit`) so the hand-off can retire just that thread.
-    repair_stop: Arc<AtomicBool>,
+    /// The tip tracker's live RPC-observed tip. Read at hand-off to open the
+    /// forward prefilter window wide immediately and seed the gossip tip proxy so
+    /// no live turbine is discarded before the vote-tip proxy warms.
+    observed_tip: Arc<AtomicU64>,
     snapshot_slot: Slot,
-}
-
-/// Bootstrap-repair parameters threaded into [`start_spool`]. When `enabled`, the
-/// spool extends its RPC leader map down to the snapshot slot and starts a repair
-/// thread that backfills the whole `[snapshot_slot, tip]` gap during the download.
-struct BootstrapRepair {
-    enabled: bool,
-    identity: Arc<solana_keypair::Keypair>,
-    port: u16,
-    validators: Vec<Pubkey>,
-    frontier_probe_slots: usize,
-    max_requests_per_tick: Option<usize>,
 }
 
 /// Bind TVU + bracket the live tip with an RPC `getSlotLeaders` schedule, then
@@ -745,7 +716,6 @@ fn start_spool(
     leader_window_ahead: u64,
     leader_refresh_interval: Duration,
     tip_poll_interval: Duration,
-    bootstrap_repair: BootstrapRepair,
     exit: Arc<AtomicBool>,
 ) -> Result<Spool, Box<dyn std::error::Error + Send + Sync>> {
     let window = ShredWindow::open(shreds_dir, shred_disk_cap_bytes, snapshot_slot)?;
@@ -779,17 +749,11 @@ fn start_spool(
     let tip = rpc.get_slot()?;
     let root = tip.saturating_sub(leader_window_behind);
     let max_slot = tip.saturating_add(leader_window_ahead);
-    // The PREFILTER stays anchored at the live tip band [root, max_slot] (live
-    // turbine only). The LEADER MAP, however, must cover the full backfill range
-    // when bootstrap repair is on: repair sigverifies its responses against this
-    // map and starts on its first tick, so build [S, max_slot] up front rather
-    // than waiting for the tip tracker's first periodic refresh to floor it —
-    // otherwise early gap responses fail sigverify for up to a refresh interval.
-    let map_lo = if bootstrap_repair.enabled {
-        snapshot_slot.min(root)
-    } else {
-        root
-    };
+    // The spool captures live turbine only — the prefilter + leader map both track
+    // the live tip band [root, max_slot]. (The deep [S, tip] gap is not backfilled
+    // during the download; replay drains it from below post-hand-off — see
+    // docs/design/continuous-spool-to-tip.md.)
+    let map_lo = root;
     let len = max_slot.saturating_sub(map_lo).saturating_add(1);
     let (initial_map, agreement) = rpc.build_slot_pubkeys(map_lo, len, rpc_quorum)?;
     stage.slot_pubkeys.replace(initial_map);
@@ -817,7 +781,7 @@ fn start_spool(
         rpc,
         stage.filter.clone(),
         stage.slot_pubkeys.clone(),
-        tip_out,
+        tip_out.clone(),
         bm_rpc::tip_tracker::Params {
             behind: leader_window_behind,
             ahead: leader_window_ahead,
@@ -825,10 +789,9 @@ fn start_spool(
             poll_interval: tip_poll_interval,
             refresh_interval: leader_refresh_interval,
             initial_covered: (map_lo, max_slot.saturating_add(1)),
-            // With bootstrap repair on, pin leader coverage down to the snapshot
-            // slot so repaired `[S, tip-behind]` shreds sigverify against the same
-            // map; otherwise keep the legacy tip-centered band.
-            floor: bootstrap_repair.enabled.then_some(snapshot_slot),
+            // Spool captures the live tip band only; no [S, tip] backfill during
+            // the download, so keep the tip-centered leader map (no S floor).
+            floor: None,
         },
         tip_tracker_stop.clone(),
     );
@@ -840,48 +803,6 @@ fn start_spool(
     let collector_stop = Arc::new(AtomicBool::new(false));
     let collector = bm_replay::spawn_spool_collector(decoded_rx.clone(), collector_stop.clone());
 
-    // Bootstrap repair: backfill the [snapshot_slot, tip] gap into the warm window
-    // while the snapshot downloads. Shares the window + (S-floored) leader map +
-    // decode completion channel with the live spool. Driven by its OWN `repair_stop`
-    // flag (not the global `exit`) so the hand-off can retire just this thread: its
-    // deep-frontier full-tilt config is right while replay is idle (only the
-    // download/unpack contend) but oversubscribes CPU once the replay exec pool
-    // starts, so steady-state replay gets a freshly-tuned repair instead. There is
-    // no graceful shutdown during the download phase (the ctrl-c handler is not
-    // installed until post-hand-off; SIGINT kills the process), so this thread does
-    // not need to observe the global `exit`.
-    let repair_stop = Arc::new(AtomicBool::new(false));
-    let repair = if bootstrap_repair.enabled {
-        let config = bm_shred::repair::RepairConfig::bootstrap(
-            bootstrap_repair.port,
-            bootstrap_repair.validators,
-            bootstrap_repair.frontier_probe_slots,
-            bootstrap_repair.max_requests_per_tick,
-        );
-        let handle = bm_shred::repair::spawn(
-            config,
-            Arc::clone(&*gossip_table),
-            bootstrap_repair.identity,
-            window.clone(),
-            stage.slot_pubkeys.clone(),
-            stage.completion_sender(),
-            // No fork choice during the download: replay is idle, there are no
-            // votes to confirm against, and the blind frontier probe is exactly
-            // what's needed to discover + backfill the whole [snapshot, tip] gap.
-            None,
-            repair_stop.clone(),
-        )?;
-        tracing::info!(
-            snapshot_slot,
-            frontier_probe_slots = bootstrap_repair.frontier_probe_slots,
-            max_requests_per_tick = ?bootstrap_repair.max_requests_per_tick,
-            "bootstrap repair started: backfilling [snapshot_slot, tip] during download",
-        );
-        Some(handle)
-    } else {
-        None
-    };
-
     Ok(Spool {
         gossip_table,
         stage,
@@ -891,8 +812,7 @@ fn start_spool(
         tip_tracker_stop,
         collector,
         collector_stop,
-        repair,
-        repair_stop,
+        observed_tip: tip_out,
         snapshot_slot,
     })
 }
