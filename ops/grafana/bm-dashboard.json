@@ -442,7 +442,7 @@
   {
    "type": "stat",
    "title": "Replay slots/s",
-   "description": "Smoothed in-process replay throughput. Cluster produces ~2.5/s; green ≥ 3.0 means we close a cold-start gap.",
+   "description": "Smoothed in-process replay throughput. Cluster produces ~2.5/s; green ≥ 2.4 means we keep cluster pace (catch-up headroom lives in the 'Are we gaining?' / ETA / Caught-up panels).",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -469,11 +469,11 @@
        },
        {
         "color": "yellow",
-        "value": 2.5
+        "value": 1.5
        },
        {
         "color": "green",
-        "value": 3.0
+        "value": 2.4
        }
       ]
      },

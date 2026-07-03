@@ -383,7 +383,10 @@ Prose docs live under `docs/`:
    `2026-07-03-base-index-jump-table-account-loss.md` (RCA: the base-index jump
    table silently dropped accounts whose 8-byte pubkey prefix spans a jump-block
    boundary → a deterministic bank-hash divergence; the `narrow` fix, host-validated
-   through the previously-divergent slot with `mismatched=0`).
+   through the previously-divergent slot with `mismatched=0`),
+   `2026-07-03-jito-cold-start-bounded-delta.md` (the bounded slab/free-list delta +
+   jump-table fix on the Jito ingress path: ~20 min wipe→lag=0, held the tip with
+   `mismatched=0` across 16 k+ slots; also the catch-up ETA metric fix).
 
 Outside this repo, the user maintains exhaustive agave pipeline maps with
 file:line citations — **read these before re-implementing any pipeline stage:**

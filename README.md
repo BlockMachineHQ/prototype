@@ -32,7 +32,7 @@ in the hot path.
 A Rust workspace prototype that turns a Solana snapshot + live shred stream into
 **bit-faithful replayed account state** on commodity hardware. In one process it
 downloads a snapshot into a persistent mmap'd `AccountsStore` (immutable snapshot
-append-vec base + append-only delta), builds the leader
+append-vec base + a bounded slab/free-list delta), builds the leader
 schedule from the snapshot's frozen epoch stakes, ingests shreds (gossip → receive
 → prefilter → sigverify → FEC decode → on-disk window), pulls the chain forward
 with UDP **repair**, and **replays** completed slots through `solana-svm` —
@@ -137,7 +137,7 @@ bin/fork-probe/     snapshot-free, replay-free fork-choice diagnostic
 lib/gossip/         ClusterInfo + GossipService wrapper
 lib/rpc/            hand-rolled JSON-RPC client + tip tracker (bootstrap only)
 lib/snapshot/       discover / fetch / unpack a snapshot into the store base
-lib/store/          mmap AccountsStore: snapshot append-vec base + append delta
+lib/store/          mmap AccountsStore: snapshot append-vec base + bounded slab/free-list delta
 lib/shred/          TVU substrate + FEC + repair + on-disk shred window
 lib/replay/         solana-svm replay, bank hash, fees, sysvars, vote oracle
 lib/metrics/        Prometheus recorder + std-only HTTP responder
@@ -155,6 +155,9 @@ phases.
   fidelity, and the non-negotiable fidelity discipline.
 - `docs/architecture/` — how `bm` is built today (`replay-index.md`).
 - `docs/design/` — design proposals + reasoning, including
+  [`bm-accounts-store.md`](docs/design/bm-accounts-store.md) +
+  [`bounded-slab-delta.md`](docs/design/bounded-slab-delta.md) (the mmap base +
+  bounded slab/free-list delta that replaced the rocksdb store),
   [`multicore-replay.md`](docs/design/multicore-replay.md),
   [`resumable-replay-checkpoint.md`](docs/design/resumable-replay-checkpoint.md),
   and [`agave-parity-throughput.md`](docs/design/agave-parity-throughput.md) (the

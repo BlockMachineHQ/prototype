@@ -1388,7 +1388,11 @@ fn maybe_log(
             advanced as f64 / denom as f64
         };
         let closing_rate = replay_rate - tip_rate;
-        let eta = if lag == 0 {
+        // Once within the caught-up band (the confirmation-gated slack behind the
+        // live/unconfirmed tip), ETA is 0 — we are at the tip. A momentary
+        // cluster-faster interval must NOT flip a caught-up node to +Inf; +Inf is
+        // reserved for genuinely falling behind (lag beyond the band AND not closing).
+        let eta = if lag <= CAUGHT_UP_LAG_SLOTS {
             0.0
         } else if closing_rate > 0.0 {
             lag as f64 / closing_rate

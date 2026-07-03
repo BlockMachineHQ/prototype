@@ -4,7 +4,7 @@ Living status of the `bm` substrate prototype. This file is the **current plane
 state** of the work, so a fresh session starts here. For *how it is built* read
 [`CLAUDE.md`](CLAUDE.md); for *why* read `docs/design/` (design history, bannered).
 
-**Last updated:** 2026-06-30
+**Last updated:** 2026-07-03
 
 ## Current state (one-liner)
 
@@ -43,6 +43,27 @@ min** from a wiped disk.
       PRISTINE-open fallback (`clean_segments` wipes the orphan delta, reverts to the
       immutable base) verified working. Known cost: cold-cache reopen reads the
       ~54 GB index (~3.9 min) — see Open decisions (lazy mmap-resident index).
+- [x] **Bounded slab/free-list delta** (branch `wip-storage`) — replaced the
+      append-only mmap delta (which grew unbounded → a 419 GB SIGBUS) with
+      class-homogeneous mmap'd slab segments + a sharded free-list index. An
+      overwrite recycles a slot (free-list first) so delta capacity plateaus toward
+      the live set instead of growing without bound; reader safety is epoch-guarded
+      (crossbeam-epoch) + an optimistic `Loc`/generation re-check; a statvfs +
+      `fallocate` disk-runway guard fails loud before an mmap store can SIGBUS.
+      `docs/design/bounded-slab-delta.md`. **Host-validated 2026-07-03** — a fresh
+      Jito cold-start reached and held `replay_lag_slots = 0` at the tip, ~20 min
+      wipe→live, `mismatched=0` across 12 k+ consecutive slots.
+- [x] **Base-index jump-table account-loss fix** (branch `wip-storage`) — the base
+      index jump table silently dropped accounts whose 8-byte pubkey prefix spans a
+      jump-block boundary → a deterministic bank-hash divergence; the `narrow` fix is
+      host-validated through the previously-divergent slot with `mismatched=0`.
+      `docs/reports/2026-07-03-base-index-jump-table-account-loss.md`.
+- [x] **Catch-up ETA metric semantics** — `bm_catchup_eta_seconds` now reads `0`
+      anywhere inside the caught-up band (`lag <= CAUGHT_UP_LAG_SLOTS`), not only at
+      `lag == 0`; `+Inf` is reserved for genuinely falling behind. Fixes the dashboard
+      flashing "∞ years" when a caught-up node hits one cluster-faster interval. The
+      "Replay slots/s" panel now colors on keeping cluster pace (green ≥ 2.4), not on
+      closing a cold-start gap (was green ≥ 3.0).
 - [x] **Streaming extract + freshest-incremental re-resolve** (branch
       `wip-streaming-extract`) — the snapshot download is piped STRAIGHT into the
       extract pipeline (`unpack_archive(impl Read)`), so the compressed archive
