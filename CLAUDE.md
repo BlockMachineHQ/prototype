@@ -377,9 +377,13 @@ Prose docs live under `docs/`:
   `agave-memory.md`, `poh.md`, `turbine-repair.md`.
 - **`docs/reports/`** — `2026-06-20-parallel-spool-soak.md` (the zero-mismatch
   fidelity soak; its throughput conclusions are superseded by `agave-parity-throughput.md`),
-  `2026-06-29-streaming-extract-fresh-incremental.md` (streaming-extract +
-  freshest-incremental cold-start: ~40 min wipe→caught-up, +3209-slot incremental
-  head-start, zero mismatches).
+   `2026-06-29-streaming-extract-fresh-incremental.md` (streaming-extract +
+   freshest-incremental cold-start: ~40 min wipe→caught-up, +3209-slot incremental
+   head-start, zero mismatches),
+   `2026-07-03-base-index-jump-table-account-loss.md` (RCA: the base-index jump
+   table silently dropped accounts whose 8-byte pubkey prefix spans a jump-block
+   boundary → a deterministic bank-hash divergence; the `narrow` fix, host-validated
+   through the previously-divergent slot with `mismatched=0`).
 
 Outside this repo, the user maintains exhaustive agave pipeline maps with
 file:line citations — **read these before re-implementing any pipeline stage:**
