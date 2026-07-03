@@ -897,7 +897,7 @@ impl ReplayDriver {
         slot: Slot,
         parent_slot: Slot,
         last_blockhash: Hash,
-    ) -> Result<Hash, OverlayError> {
+    ) -> Result<(Hash, bm_store::Checkpoint), OverlayError> {
         // Register this slot's blockhash into the recency window — agave does
         // this at the boundary tick, after all batches; the next slot then reads
         // it as its parent's `last_blockhash`.
@@ -985,17 +985,30 @@ impl ReplayDriver {
             bincode::serialize(&*window).expect("serialize recent-blockhash window")
         };
 
-        // Seal the slot's accumulated writes + the checkpoint into one atomic
-        // durable commit (resume-safe: accounts(K) and checkpoint(K) together).
-        self.store.seal_slot(
-            slot,
-            Some(bm_store::Checkpoint {
+        // Return the slot's checkpoint WITHOUT sealing. The durable seal is
+        // deferred to the feed AFTER the oracle reconciles the bank hash
+        // (`seal_slot` below), so a divergent slot is never committed and the
+        // store stays at the last VALID slot on a fatal halt.
+        Ok((
+            bank_hash,
+            bm_store::Checkpoint {
                 lt_hash,
                 bank_hashes,
                 recent_blockhashes,
-            }),
-        )?;
-        Ok(bank_hash)
+            },
+        ))
+    }
+
+    /// Durably seal a finalized slot's writes + resume checkpoint. Called by the
+    /// feed only AFTER the bank hash reconciles against the oracle — so a
+    /// divergent slot is never sealed, the store persists at the last valid slot
+    /// on halt, and a resume re-replays the bad slot.
+    pub fn seal_slot(
+        &self,
+        slot: Slot,
+        checkpoint: bm_store::Checkpoint,
+    ) -> Result<(), OverlayError> {
+        self.store.seal_slot(slot, Some(checkpoint))
     }
 
     /// The single chokepoint for staged account writes. Under W1 the lattice mix

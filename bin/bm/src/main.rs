@@ -591,6 +591,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )));
     tracing::info!("fork choice ready");
 
+    // Set by the feed on a fatal replay divergence: unlike a raw process::exit,
+    // it flips `exit` and returns so main's graceful shutdown drains the flush
+    // worker and persists the store at the last VALID slot (the divergent slot is
+    // never sealed). `fatal` then makes main exit non-zero after persisting.
+    let fatal = Arc::new(AtomicBool::new(false));
     stage.attach_thread(bm_replay::spawn_feed(
         decoded_rx,
         shred_window.clone(),
@@ -600,6 +605,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tip_slot,
         fork_choice.clone(),
         exit.clone(),
+        fatal.clone(),
         replay_exec_threads,
     ));
     metrics::set_phase(metrics::Phase::Replay);
@@ -637,13 +643,32 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
         format!("install ctrl-c handler: {e}").into()
     })?;
-    match shutdown_rx.recv_timeout(Duration::from_secs(60 * 60 * 24)) {
-        Ok(()) => tracing::info!("ctrl-c received, shutting down"),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            tracing::info!("daily watchdog elapsed, shutting down")
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            tracing::warn!("shutdown channel disconnected, shutting down")
+    // Wake on ctrl-c, the daily watchdog, OR the feed flipping `exit` on a fatal
+    // divergence — polling `exit` so a fatal halt routes through THIS graceful
+    // shutdown (drain flush worker + persist) instead of a raw process::exit that
+    // would discard the run's replay progress.
+    let watchdog_start = std::time::Instant::now();
+    let watchdog = Duration::from_secs(60 * 60 * 24);
+    loop {
+        match shutdown_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(()) => {
+                tracing::info!("ctrl-c received, shutting down");
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if exit.load(Ordering::Relaxed) {
+                    tracing::warn!("fatal replay halt — shutting down to persist last valid slot");
+                    break;
+                }
+                if watchdog_start.elapsed() >= watchdog {
+                    tracing::info!("daily watchdog elapsed, shutting down");
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                tracing::warn!("shutdown channel disconnected, shutting down");
+                break;
+            }
         }
     }
 
@@ -669,6 +694,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Err(e) => tracing::error!(%e, "failed to persist store checkpoint; restart will re-extract"),
     }
     gossip_table.shutdown();
+
+    // A fatal replay divergence persists the store at the last VALID slot above,
+    // THEN exits non-zero (fidelity discipline: never press past a divergence —
+    // but never discard the valid progress either; a resume re-replays the bad slot).
+    if fatal.load(Ordering::Relaxed) {
+        tracing::error!(
+            bank_slot = store.bank_slot(),
+            "fatal replay divergence — store persisted at last valid slot, exiting non-zero"
+        );
+        std::process::exit(1);
+    }
 
     Ok(())
 }

@@ -147,6 +147,10 @@ struct SlotOutcome {
     /// bm's computed bank hash for this slot (None if bank-hash tracking is off
     /// or the slot had no blockhash to finalize against).
     computed_hash: Option<Hash>,
+    /// The slot's resume checkpoint, captured at finalize but NOT yet sealed. The
+    /// feed seals it only after the oracle reconciles `computed_hash`, so a
+    /// divergent slot is never durably committed. `None` mirrors `computed_hash`.
+    checkpoint: Option<bm_store::Checkpoint>,
     /// `(vote_account, voted_slot, attested_bank_hash)` harvested from this
     /// slot's vote txs. The vote account is the oracle's stake-weight key.
     votes: Vec<(Pubkey, Slot, Hash)>,
@@ -328,6 +332,7 @@ pub fn spawn_feed(
     tip: Arc<AtomicU64>,
     fork_choice: Arc<Mutex<ForkChoice>>,
     exit: Arc<AtomicBool>,
+    fatal: Arc<AtomicBool>,
     exec_threads: usize,
 ) -> JoinHandle<()> {
     Builder::new()
@@ -342,6 +347,7 @@ pub fn spawn_feed(
                 tip,
                 fork_choice,
                 exit,
+                fatal,
                 exec_threads,
             )
         })
@@ -358,6 +364,7 @@ fn run(
     tip: Arc<AtomicU64>,
     fork_choice: Arc<Mutex<ForkChoice>>,
     exit: Arc<AtomicBool>,
+    fatal: Arc<AtomicBool>,
     exec_threads: usize,
 ) {
     let pool = ThreadPoolBuilder::new()
@@ -451,7 +458,8 @@ fn run(
         &tip,
     ) {
         tracing::error!(%error, "replay feed halted — fatal divergence");
-        fatal_halt(&exit);
+        fatal_halt(&exit, &fatal);
+        return;
     }
 
     // Wedge detection: the frontier's last-advance time lives in `stats` (updated
@@ -483,7 +491,8 @@ fn run(
                             second = complete.parent_slot,
                             "replay feed halted — slot reported two parents (ambiguous chain)"
                         );
-                        fatal_halt(&exit);
+                        fatal_halt(&exit, &fatal);
+                        return;
                     }
                 } else {
                     slots.insert(slot, complete.parent_slot);
@@ -507,7 +516,8 @@ fn run(
                     &tip,
                 ) {
                     tracing::error!(%error, "replay feed halted — fatal divergence");
-                    fatal_halt(&exit);
+                    fatal_halt(&exit, &fatal);
+                    return;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -607,19 +617,21 @@ fn run(
     }
 }
 
-/// Terminate the whole process on a fatal replay divergence. Mirrors agave:
+/// Signal a fatal replay divergence and stop the feed. Mirrors agave:
 /// `ValidatorError::BankHashMismatch` (`core/src/validator.rs`) aborts the
-/// validator and `replay_stage` exits with code 1 on unrecoverable conditions —
-/// neither logs-and-continues, because every later slot would build on diverged
-/// state. Flipping the shared `exit` alone is not enough here: the main thread is
-/// parked on the 24 h watchdog and sibling ingest/repair threads keep spinning,
-/// so the process would wedge instead of failing. Flip `exit` (so anything that
-/// does observe it stops) then exit non-zero. The fatal log has already been
-/// emitted by the caller; the fmt subscriber writes stderr synchronously, so it
-/// is flushed before this returns.
-fn fatal_halt(exit: &Arc<AtomicBool>) -> ! {
+/// validator — it does not log-and-continue, because every later slot would
+/// build on diverged state.
+///
+/// Unlike a raw `process::exit`, this flips `exit` (halting sibling
+/// ingest/repair) AND `fatal`, then RETURNS so the caller can drop out of `run`.
+/// The feed thread ending lets main's graceful shutdown drain the flush worker
+/// and `persist_on_shutdown` — which lands the store at the last VALID slot,
+/// because the divergent slot was never sealed (seal is deferred past
+/// reconciliation). `fatal` tells main to exit non-zero after persisting. The
+/// fatal log was already emitted by the caller.
+fn fatal_halt(exit: &Arc<AtomicBool>, fatal: &Arc<AtomicBool>) {
+    fatal.store(true, Ordering::Relaxed);
     exit.store(true, Ordering::Relaxed);
-    std::process::exit(1);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -664,7 +676,7 @@ fn replay_ready_slots(
         // overlay locks release per call (never held across execute), the driver's
         // bank-hash lock recovers from poison, and commit_results never runs on a
         // panicking tx, so the unwind leaves no half-applied slot.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             replay_slot(
                 slot,
                 parent,
@@ -690,6 +702,14 @@ fn replay_ready_slots(
             "slot replayed"
         );
         reconcile_oracle(slot, &outcome, oracle)?;
+
+        // Durable seal is deferred to HERE — only after the oracle confirms the
+        // bank hash. A divergent slot returns above via `?` and is NEVER sealed,
+        // so the store persists at the last valid slot on halt and a resume
+        // re-replays the bad slot (rather than committing diverged state).
+        if let Some(checkpoint) = outcome.checkpoint.take() {
+            driver.seal_slot(slot, checkpoint)?;
+        }
 
         driver.set_slot(slot);
         // Frontier advanced: stamp the single-source advance tracker (drives both
@@ -961,9 +981,12 @@ fn replay_slot(
     // compute + chain the bank hash. `block_hash` is the slot's last entry hash
     // (== agave's `last_blockhash`).
     let finalize_start = Instant::now();
-    let computed_hash = match block_hash {
-        Some(last_blockhash) => Some(driver.finalize_slot(slot, parent_slot, last_blockhash)?),
-        None => None,
+    let (computed_hash, checkpoint) = match block_hash {
+        Some(last_blockhash) => {
+            let (hash, cp) = driver.finalize_slot(slot, parent_slot, last_blockhash)?;
+            (Some(hash), Some(cp))
+        }
+        None => (None, None),
     };
     profile.finalize_slot_ns = elapsed_ns(finalize_start);
 
@@ -972,6 +995,7 @@ fn replay_slot(
         tx_count,
         profile,
         computed_hash,
+        checkpoint,
         votes,
     })
 }
