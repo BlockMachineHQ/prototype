@@ -109,22 +109,34 @@ impl Jump {
     }
 
     /// Narrow to `[lo, hi)` entry indices that can contain `pubkey`.
+    ///
+    /// The samples are only the leading 8 pubkey bytes, so a prefix shared by
+    /// more than `stride` consecutive accounts spans MULTIPLE jump-blocks, and
+    /// several samples equal the target prefix. `hi` must therefore extend past
+    /// the LAST equal sample, and `lo` must start one block before the FIRST
+    /// equal-or-greater sample — NOT one block before the last equal sample
+    /// (which would skip the earlier blocks of the run and make those accounts
+    /// unfindable, `get` returning `None` for a present, correctly-sorted entry).
     fn narrow(&self, pubkey: &[u8; 32], n: usize) -> (usize, usize) {
         if self.keys.is_empty() {
             return (0, 0);
         }
         let target: [u8; 8] = pubkey[..8].try_into().expect("32 >= 8");
-        // First sample strictly greater than the target prefix.
-        let k = self.keys.partition_point(|key| *key <= target);
-        if k == 0 {
+        // First sample strictly greater than the target prefix: the run of
+        // entries with prefix == target ends within block `k_hi - 1`.
+        let k_hi = self.keys.partition_point(|key| *key <= target);
+        if k_hi == 0 {
             // target prefix < smallest sample -> target precedes entry 0.
             return (0, 0);
         }
-        let lo = (k - 1) * self.stride;
-        let hi = if k >= self.keys.len() {
+        // First sample >= target. The prefix run can begin in the block just
+        // before it, so start one block earlier.
+        let k_lo = self.keys.partition_point(|key| *key < target);
+        let lo = k_lo.saturating_sub(1) * self.stride;
+        let hi = if k_hi >= self.keys.len() {
             n
         } else {
-            (k * self.stride).min(n)
+            (k_hi * self.stride).min(n)
         };
         (lo, hi.max(lo))
     }
@@ -272,5 +284,70 @@ impl Base {
             executable: rec.executable,
             data: rec.data.to_vec(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(pubkey: [u8; 32]) -> IndexEntry {
+        IndexEntry {
+            pubkey,
+            av_index: 0,
+            _pad: 0,
+            offset: 0,
+        }
+    }
+
+    // Regression: a pubkey prefix (leading 8 bytes) shared by more than
+    // JUMP_STRIDE consecutive accounts spans several jump-blocks. Every such
+    // account must remain findable — the old narrow() started `lo` one block
+    // past the target for entries before the boundary sample, so `get` returned
+    // None for present, correctly-sorted entries (silent account loss -> replay
+    // divergence when a tx first read one).
+    #[test]
+    fn narrow_covers_prefix_run_spanning_jump_blocks() {
+        let mut entries: Vec<IndexEntry> = Vec::new();
+        for i in 0..(JUMP_STRIDE + 500) {
+            let mut pk = [0u8; 32];
+            pk[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            entries.push(entry(pk));
+        }
+        // A big run sharing ONE 8-byte prefix (spans ~3 jump-blocks).
+        let shared: [u8; 8] = [0xAA; 8];
+        let run_len = JUMP_STRIDE * 3 + 7;
+        for j in 0..run_len {
+            let mut pk = [0u8; 32];
+            pk[..8].copy_from_slice(&shared);
+            pk[8..16].copy_from_slice(&(j as u64).to_be_bytes());
+            entries.push(entry(pk));
+        }
+        for i in 0..(JUMP_STRIDE + 500) {
+            let mut pk = [0u8; 32];
+            pk[..8].copy_from_slice(&[0xFFu8; 8]);
+            pk[8..16].copy_from_slice(&(i as u64).to_be_bytes());
+            entries.push(entry(pk));
+        }
+        assert!(
+            entries.windows(2).all(|w| w[0].pubkey <= w[1].pubkey),
+            "test entries must be sorted"
+        );
+
+        let jump = Jump::build(&entries);
+        let n = entries.len();
+        for (idx, e) in entries.iter().enumerate() {
+            let (lo, hi) = jump.narrow(&e.pubkey, n);
+            assert!(
+                lo <= idx && idx < hi,
+                "entry {idx} excluded by narrow window [{lo},{hi})"
+            );
+            assert!(
+                entries[lo..hi]
+                    .binary_search_by(|c| c.pubkey.cmp(&e.pubkey))
+                    .is_ok(),
+                "entry {idx} not found by bisect in window [{lo},{hi})"
+            );
+        }
     }
 }
