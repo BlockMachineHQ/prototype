@@ -29,7 +29,9 @@ use crate::error::{Result, StoreError};
 /// derived artifact, so rebuild rather than migrate.
 ///
 /// v5: mmap base + append delta (replaces the rocksdb-of-accounts store).
-pub(crate) const SCHEMA_VERSION: u32 = 5;
+/// v6: bounded slab/free-list delta (in-place slot reuse; new segment/`Loc`
+/// layout — a v5 store's persisted delta is incompatible, so fail fast + rebuild).
+pub(crate) const SCHEMA_VERSION: u32 = 6;
 
 const STATE_FILE: &str = "state.bin";
 
@@ -41,6 +43,23 @@ pub struct AccountView {
     pub owner: Pubkey,
     pub executable: bool,
     pub data: Vec<u8>,
+}
+
+/// Bounded-delta storage stats sampled at the metrics cadence. `allocations`,
+/// `reused`, and `read_retries` are cumulative counters (the feed emits them via
+/// `.absolute()`); the rest are point-in-time gauges. `occupied_slot_bytes` vs
+/// `alive_bytes` exposes slab fragmentation; `pending_free_bytes` should not
+/// trend up (reclamation keeping pace with reader quiescence).
+pub struct DeltaTierStats {
+    pub segments: usize,
+    pub alive_bytes: u64,
+    pub capacity_bytes: u64,
+    pub occupied_slot_bytes: u64,
+    pub pending_free_bytes: u64,
+    pub allocations: u64,
+    pub reused: u64,
+    pub read_retries: u64,
+    pub disk_available_bytes: u64,
 }
 
 pub struct AccountWrite<'a> {
@@ -273,15 +292,22 @@ impl AccountsStore {
         }
     }
 
-    /// Repack one dead-heavy delta segment if the delta has grown churny.
-    /// Single-writer (the flush worker); a no-op when nothing qualifies.
-    pub fn maybe_shrink(&self) -> Result<bool> {
-        self.delta.maybe_shrink()
-    }
-
-    pub fn delta_stats(&self) -> (usize, u64, u64) {
+    /// Bounded-delta storage stats for the metrics cadence. The bounded
+    /// slab/free-list reuses freed slots in place, so there is no `maybe_shrink`
+    /// repack pass — capacity plateaus toward the live working set.
+    pub fn delta_stats(&self) -> DeltaTierStats {
         let s: DeltaStats = self.delta.stats();
-        (s.segments, s.alive_bytes, s.capacity_bytes)
+        DeltaTierStats {
+            segments: s.segments,
+            alive_bytes: s.alive_bytes,
+            capacity_bytes: s.capacity_bytes,
+            occupied_slot_bytes: s.occupied_slot_bytes,
+            pending_free_bytes: s.pending_free_bytes,
+            allocations: s.allocations,
+            reused: s.reused,
+            read_retries: s.read_retries,
+            disk_available_bytes: self.delta.disk_available_bytes(),
+        }
     }
 
     pub fn checkpoint_slot(&self) -> Option<Slot> {

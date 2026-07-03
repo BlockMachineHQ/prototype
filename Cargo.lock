@@ -1277,8 +1277,10 @@ version = "0.1.0"
 dependencies = [
  "bincode",
  "bytemuck",
+ "crossbeam-epoch",
  "memmap2 0.9.10",
  "rayon",
+ "rustix 1.1.4",
  "serde",
  "solana-clock",
  "solana-pubkey 4.1.0",

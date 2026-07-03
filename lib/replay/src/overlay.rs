@@ -11,13 +11,8 @@ use solana_clock::Slot;
 use solana_pubkey::Pubkey;
 use thiserror::Error;
 
-use crate::metrics::{OVERLAY_ACCOUNTS_WRITTEN, OVERLAY_DELTA_SHRINKS, OVERLAY_SLOTS_COMMITTED};
+use crate::metrics::{OVERLAY_ACCOUNTS_WRITTEN, OVERLAY_SLOTS_COMMITTED};
 use crate::read_cache::ReadCache;
-
-/// How often the flush worker attempts a delta shrink/repack pass. A no-op when
-/// nothing is dead-heavy (the common catch-up case); reclaims churned segments
-/// during sustained tip-tracking.
-const SHRINK_INTERVAL_SLOTS: u32 = 32;
 
 #[derive(Debug, Error)]
 pub enum OverlayError {
@@ -68,6 +63,9 @@ struct OverlayInner {
     /// hot-path facade emit). `get_hot`/`get_base` split reads by where they
     /// were served; the base-cache hit/miss/evict split comes from the cache.
     read_stats: ReadStats,
+    /// Cumulative `commit_slot` nanoseconds (flush worker), swapped out at the
+    /// feed's metrics cadence — no per-flush facade emit on the write path.
+    flush_commit_ns: AtomicU64,
 }
 
 #[derive(Default)]
@@ -134,6 +132,7 @@ impl OverlayStore {
             flush_error: Mutex::new(None),
             read_cache,
             read_stats: ReadStats::default(),
+            flush_commit_ns: AtomicU64::new(0),
         });
         let worker_inner = inner.clone();
         let thread = Builder::new()
@@ -312,9 +311,16 @@ impl OverlayStore {
         self.flush_tx.len()
     }
 
-    /// `(segments, alive_bytes, capacity_bytes)` of the delta tier, for metrics.
-    pub fn delta_stats(&self) -> (usize, u64, u64) {
+    /// Bounded-delta storage stats for the metrics cadence.
+    pub fn delta_stats(&self) -> bm_store::DeltaTierStats {
         self.inner.base.delta_stats()
+    }
+
+    /// Cumulative nanoseconds spent inside `commit_slot` (the durable delta
+    /// write), swapped to 0 each read. Detects storage sliding before the flush
+    /// backlog explodes.
+    pub fn take_flush_commit_ns(&self) -> u64 {
+        self.inner.flush_commit_ns.swap(0, Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -330,25 +336,12 @@ impl OverlayFlushWorker {
 }
 
 fn run_flush_worker(inner: Arc<OverlayInner>, rx: Receiver<FlushRequest>) {
-    let mut since_shrink = 0u32;
+    // The bounded slab/free-list delta reuses freed slots in place, so there is
+    // no periodic shrink/repack pass — capacity plateaus toward the live set.
     while let Ok(request) = rx.recv() {
         if let Err(error) = flush_request(&inner, request) {
             *inner.flush_error.lock().unwrap() = Some(error.to_string());
             break;
-        }
-        since_shrink += 1;
-        if since_shrink >= SHRINK_INTERVAL_SLOTS {
-            since_shrink = 0;
-            match inner.base.maybe_shrink() {
-                Ok(true) => {
-                    counter!(OVERLAY_DELTA_SHRINKS).increment(1);
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    *inner.flush_error.lock().unwrap() = Some(error.to_string());
-                    break;
-                }
-            }
         }
     }
 }
@@ -366,12 +359,17 @@ fn flush_request(inner: &OverlayInner, request: FlushRequest) -> Result<()> {
             data: account.data(),
         })
         .collect();
+    let commit_start = std::time::Instant::now();
     inner.base.commit_slot(
         request.slot,
         &writes,
         &request.deletes,
         request.checkpoint.as_ref(),
     )?;
+    inner.flush_commit_ns.fetch_add(
+        commit_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+        Ordering::Relaxed,
+    );
     counter!(OVERLAY_SLOTS_COMMITTED).increment(1);
     counter!(OVERLAY_ACCOUNTS_WRITTEN).increment(request.writes.len() as u64);
     mark_durable_and_evict(inner, request.slot, &request.writes, &request.deletes);
@@ -530,6 +528,7 @@ mod tests {
             flush_error: Mutex::new(None),
             read_cache: None,
             read_stats: ReadStats::default(),
+            flush_commit_ns: AtomicU64::new(0),
         });
         (OverlayStore { inner, flush_tx }, flush_rx)
     }

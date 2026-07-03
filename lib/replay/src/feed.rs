@@ -26,8 +26,11 @@ use crate::metrics::{
     FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE, FORKCHOICE_HEAVIEST_TIP,
     FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS, OVERLAY_BASE_CACHE_HIT,
     OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_MISS, OVERLAY_DELTA_ALIVE_BYTES,
-    OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_SEGMENTS, OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_ERROR,
+    OVERLAY_DELTA_ALLOCATIONS, OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
+    OVERLAY_DELTA_PENDING_FREE_BYTES, OVERLAY_DELTA_READ_RETRIES, OVERLAY_DELTA_REUSED_ALLOCATIONS,
+    OVERLAY_DELTA_SEGMENTS, OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_COMMIT_NS, OVERLAY_FLUSH_ERROR,
     OVERLAY_GET_BASE, OVERLAY_GET_HOT, OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS,
+    STORE_DISK_AVAILABLE_BYTES,
     REPLAY_APPLY_WRITES_NS,
     REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS, REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN,
     REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_CRITICAL_PATH_SVM_NS, REPLAY_CURRENT_SLOT, REPLAY_ENTRIES,
@@ -38,7 +41,7 @@ use crate::metrics::{
     REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SCHEDULE_LEVELS, REPLAY_SLOTS,
     REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT,
     REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS,
-    TIP_SLOTS_PER_SEC,
+    REPLAY_VOTE_TIMESTAMP_NS, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -67,6 +70,17 @@ const REPLAY_VERIFY_THREADS: usize = 4;
 const REPLAY_EXEC_RESERVE_THREADS: usize = 2;
 const RATE_EMA_ALPHA: f64 = 0.3;
 const CAUGHT_UP_LAG_SLOTS: Slot = 50;
+/// Slots of forward prefilter headroom beyond the observed tip. The tip estimate
+/// (gossip votes) LAGS the true shred tip by a few slots, so admit turbine a
+/// little past it; nothing valid exists further ahead (no leader has produced it)
+/// and sigverify/shred-version reject anything spurious, so a generous margin
+/// only ever widens the *accept* range, never lands garbage on disk. Kept tip-
+/// relative (not unbounded) only so this pre-sigverify gate still drops far-future
+/// spam before it costs sigverify cycles. See docs/design/continuous-spool-to-tip.md.
+const FORWARD_TIP_MARGIN: Slot = 1024;
+/// Floor for the forward prefilter window above the replay frontier, used before
+/// the tip estimate has warmed (0). Preserves the pre-tip-tracking lookahead.
+const MIN_FORWARD_SLOTS: Slot = 1024;
 /// How long the replay frontier may stand still — while the buffer still holds
 /// slots ahead of it — before the feed treats it as wedged rather than a normal
 /// repair-gated pause. During healthy catch-up the frontier advances every slot,
@@ -77,6 +91,18 @@ const STALL_WEDGE_TIMEOUT: Duration = Duration::from_secs(180);
 /// Rate-limit for the "stalled on an unobtainable slot" warning (the non-fork
 /// case, where repair might still recover the slot, so we warn but don't halt).
 const WEDGE_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Forward extent of the prefilter window: keep accepting live turbine all the way
+/// to the observed tip (+ margin) so the `[frontier, tip]` gap spools continuously
+/// and replay drains it from below — instead of clipping to `frontier + 1024` and
+/// discarding the band the download opened up, only to re-fetch it via repair.
+/// Floored at `frontier + MIN_FORWARD_SLOTS` so a not-yet-warmed tip (0) still
+/// admits the immediate lookahead. Shared with the bootstrap hand-off, which seeds
+/// `max_slot` from the spool's RPC tip. See docs/design/continuous-spool-to-tip.md.
+pub fn forward_prefilter_max(tip: Slot, frontier: Slot) -> Slot {
+    tip.saturating_add(FORWARD_TIP_MARGIN)
+        .max(frontier.saturating_add(MIN_FORWARD_SLOTS))
+}
 
 #[derive(Debug, Error)]
 enum ReplayFeedError {
@@ -121,6 +147,10 @@ struct SlotOutcome {
     /// bm's computed bank hash for this slot (None if bank-hash tracking is off
     /// or the slot had no blockhash to finalize against).
     computed_hash: Option<Hash>,
+    /// The slot's resume checkpoint, captured at finalize but NOT yet sealed. The
+    /// feed seals it only after the oracle reconciles `computed_hash`, so a
+    /// divergent slot is never durably committed. `None` mirrors `computed_hash`.
+    checkpoint: Option<bm_store::Checkpoint>,
     /// `(vote_account, voted_slot, attested_bank_hash)` harvested from this
     /// slot's vote txs. The vote account is the oracle's stake-weight key.
     votes: Vec<(Pubkey, Slot, Hash)>,
@@ -302,6 +332,7 @@ pub fn spawn_feed(
     tip: Arc<AtomicU64>,
     fork_choice: Arc<Mutex<ForkChoice>>,
     exit: Arc<AtomicBool>,
+    fatal: Arc<AtomicBool>,
     exec_threads: usize,
 ) -> JoinHandle<()> {
     Builder::new()
@@ -316,6 +347,7 @@ pub fn spawn_feed(
                 tip,
                 fork_choice,
                 exit,
+                fatal,
                 exec_threads,
             )
         })
@@ -332,6 +364,7 @@ fn run(
     tip: Arc<AtomicU64>,
     fork_choice: Arc<Mutex<ForkChoice>>,
     exit: Arc<AtomicBool>,
+    fatal: Arc<AtomicBool>,
     exec_threads: usize,
 ) {
     let pool = ThreadPoolBuilder::new()
@@ -425,7 +458,8 @@ fn run(
         &tip,
     ) {
         tracing::error!(%error, "replay feed halted — fatal divergence");
-        fatal_halt(&exit);
+        fatal_halt(&exit, &fatal);
+        return;
     }
 
     // Wedge detection: the frontier's last-advance time lives in `stats` (updated
@@ -457,7 +491,8 @@ fn run(
                             second = complete.parent_slot,
                             "replay feed halted — slot reported two parents (ambiguous chain)"
                         );
-                        fatal_halt(&exit);
+                        fatal_halt(&exit, &fatal);
+                        return;
                     }
                 } else {
                     slots.insert(slot, complete.parent_slot);
@@ -481,12 +516,21 @@ fn run(
                     &tip,
                 ) {
                     tracing::error!(%error, "replay feed halted — fatal divergence");
-                    fatal_halt(&exit);
+                    fatal_halt(&exit, &fatal);
+                    return;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+
+        // Keep the forward prefilter window open to the live tip every iteration —
+        // even while replay is wedged waiting on a confirmed child (no commit) — so
+        // turbine keeps spooling ahead and nothing is discarded then re-repaired.
+        filter.set_max_slot(forward_prefilter_max(
+            tip.load(Ordering::Relaxed),
+            driver.current_slot(),
+        ));
 
         maybe_log(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
 
@@ -573,19 +617,21 @@ fn run(
     }
 }
 
-/// Terminate the whole process on a fatal replay divergence. Mirrors agave:
+/// Signal a fatal replay divergence and stop the feed. Mirrors agave:
 /// `ValidatorError::BankHashMismatch` (`core/src/validator.rs`) aborts the
-/// validator and `replay_stage` exits with code 1 on unrecoverable conditions —
-/// neither logs-and-continues, because every later slot would build on diverged
-/// state. Flipping the shared `exit` alone is not enough here: the main thread is
-/// parked on the 24 h watchdog and sibling ingest/repair threads keep spinning,
-/// so the process would wedge instead of failing. Flip `exit` (so anything that
-/// does observe it stops) then exit non-zero. The fatal log has already been
-/// emitted by the caller; the fmt subscriber writes stderr synchronously, so it
-/// is flushed before this returns.
-fn fatal_halt(exit: &Arc<AtomicBool>) -> ! {
+/// validator — it does not log-and-continue, because every later slot would
+/// build on diverged state.
+///
+/// Unlike a raw `process::exit`, this flips `exit` (halting sibling
+/// ingest/repair) AND `fatal`, then RETURNS so the caller can drop out of `run`.
+/// The feed thread ending lets main's graceful shutdown drain the flush worker
+/// and `persist_on_shutdown` — which lands the store at the last VALID slot,
+/// because the divergent slot was never sealed (seal is deferred past
+/// reconciliation). `fatal` tells main to exit non-zero after persisting. The
+/// fatal log was already emitted by the caller.
+fn fatal_halt(exit: &Arc<AtomicBool>, fatal: &Arc<AtomicBool>) {
+    fatal.store(true, Ordering::Relaxed);
     exit.store(true, Ordering::Relaxed);
-    std::process::exit(1);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -630,7 +676,7 @@ fn replay_ready_slots(
         // overlay locks release per call (never held across execute), the driver's
         // bank-hash lock recovers from poison, and commit_results never runs on a
         // panicking tx, so the unwind leaves no half-applied slot.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             replay_slot(
                 slot,
                 parent,
@@ -657,14 +703,26 @@ fn replay_ready_slots(
         );
         reconcile_oracle(slot, &outcome, oracle)?;
 
+        // Durable seal is deferred to HERE — only after the oracle confirms the
+        // bank hash. A divergent slot returns above via `?` and is NEVER sealed,
+        // so the store persists at the last valid slot on halt and a resume
+        // re-replays the bad slot (rather than committing diverged state).
+        if let Some(checkpoint) = outcome.checkpoint.take() {
+            driver.seal_slot(slot, checkpoint)?;
+        }
+
         driver.set_slot(slot);
         // Frontier advanced: stamp the single-source advance tracker (drives both
         // the stall metric and the run-loop wedge check).
         stats.last_advance_slot = slot;
         stats.last_advance_at = Instant::now();
         driver.store.check_flush_error()?;
+        // Commit owns `root` (prune the window + advance the fork-choice root as
+        // replay progresses). The forward `max_slot` is owned by the outer loop
+        // (`run`), which tracks the live tip so turbine keeps spooling across the
+        // whole `[frontier, tip]` gap instead of being clipped to `frontier + 1024`
+        // — see docs/design/continuous-spool-to-tip.md.
         filter.set_root(slot);
-        filter.set_max_slot(slot.saturating_add(1024));
         window.prune_below(slot)?;
         oracle.prune_below(slot);
         fork_choice.lock().unwrap().set_root(slot);
@@ -923,9 +981,12 @@ fn replay_slot(
     // compute + chain the bank hash. `block_hash` is the slot's last entry hash
     // (== agave's `last_blockhash`).
     let finalize_start = Instant::now();
-    let computed_hash = match block_hash {
-        Some(last_blockhash) => Some(driver.finalize_slot(slot, parent_slot, last_blockhash)?),
-        None => None,
+    let (computed_hash, checkpoint) = match block_hash {
+        Some(last_blockhash) => {
+            let (hash, cp) = driver.finalize_slot(slot, parent_slot, last_blockhash)?;
+            (Some(hash), Some(cp))
+        }
+        None => (None, None),
     };
     profile.finalize_slot_ns = elapsed_ns(finalize_start);
 
@@ -934,6 +995,7 @@ fn replay_slot(
         tx_count,
         profile,
         computed_hash,
+        checkpoint,
         votes,
     })
 }
@@ -1326,7 +1388,11 @@ fn maybe_log(
             advanced as f64 / denom as f64
         };
         let closing_rate = replay_rate - tip_rate;
-        let eta = if lag == 0 {
+        // Once within the caught-up band (the confirmation-gated slack behind the
+        // live/unconfirmed tip), ETA is 0 — we are at the tip. A momentary
+        // cluster-faster interval must NOT flip a caught-up node to +Inf; +Inf is
+        // reserved for genuinely falling behind (lag beyond the band AND not closing).
+        let eta = if lag <= CAUGHT_UP_LAG_SLOTS {
             0.0
         } else if closing_rate > 0.0 {
             lag as f64 / closing_rate
@@ -1423,10 +1489,18 @@ fn maybe_log(
     gauge!(OVERLAY_HOT_ACCOUNTS).set(driver.store.hot_len() as f64);
     gauge!(OVERLAY_FLUSH_BACKLOG).set(driver.store.flush_backlog() as f64);
     gauge!(OVERLAY_FLUSH_ERROR).set(driver.store.check_flush_error().is_err() as u8 as f64);
-    let (delta_segments, delta_alive, delta_capacity) = driver.store.delta_stats();
-    gauge!(OVERLAY_DELTA_SEGMENTS).set(delta_segments as f64);
-    gauge!(OVERLAY_DELTA_ALIVE_BYTES).set(delta_alive as f64);
-    gauge!(OVERLAY_DELTA_CAPACITY_BYTES).set(delta_capacity as f64);
+    let delta = driver.store.delta_stats();
+    gauge!(OVERLAY_DELTA_SEGMENTS).set(delta.segments as f64);
+    gauge!(OVERLAY_DELTA_ALIVE_BYTES).set(delta.alive_bytes as f64);
+    gauge!(OVERLAY_DELTA_CAPACITY_BYTES).set(delta.capacity_bytes as f64);
+    gauge!(OVERLAY_DELTA_OCCUPIED_SLOT_BYTES).set(delta.occupied_slot_bytes as f64);
+    gauge!(OVERLAY_DELTA_PENDING_FREE_BYTES).set(delta.pending_free_bytes as f64);
+    counter!(OVERLAY_DELTA_ALLOCATIONS).absolute(delta.allocations);
+    counter!(OVERLAY_DELTA_REUSED_ALLOCATIONS).absolute(delta.reused);
+    counter!(OVERLAY_DELTA_READ_RETRIES).absolute(delta.read_retries);
+    gauge!(STORE_DISK_AVAILABLE_BYTES).set(delta.disk_available_bytes as f64);
+    counter!(OVERLAY_FLUSH_COMMIT_NS).increment(driver.store.take_flush_commit_ns());
+    counter!(REPLAY_VOTE_TIMESTAMP_NS).increment(driver.take_vote_timestamp_ns());
 
     tracing::info!(
         current_slot,

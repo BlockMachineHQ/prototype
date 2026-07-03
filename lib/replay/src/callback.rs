@@ -78,7 +78,11 @@ impl TransactionProcessingCallback for StoreCallback {
             Ordering::Relaxed,
         );
         self.load_count.fetch_add(1, Ordering::Relaxed);
-        let entry = loaded.ok()??;
+        // A StoreError on the SVM load path is FATAL — masking it as `None`
+        // would feed replay a phantom-absent account and silently diverge.
+        // Panic; the feed's catch_unwind converts it to a fatal halt.
+        let entry = loaded
+            .unwrap_or_else(|e| panic!("fatal store error loading account {pubkey}: {e}"))?;
         Some((entry.account, entry.slot))
     }
 
