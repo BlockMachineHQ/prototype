@@ -81,8 +81,8 @@
  "timepicker": {},
  "timezone": "",
  "title": "BlockMachine bm — substrate health & fidelity",
-   "uid": "bm-substrate",
-   "version": 7,
+ "uid": "bm-substrate",
+ "version": 9,
  "weekStart": "",
  "panels": [
   {
@@ -372,8 +372,8 @@
   },
   {
    "type": "stat",
-   "title": "Slots behind (live)",
-   "description": "Live mainnet shred tip minus our replay frontier.",
+   "title": "Ingest headroom (vs live edge)",
+   "description": "live_tip - replay_frontier: distance from the committed frontier to the bleeding-edge live shred tip (highest slot we've received a shred for). This FLOORS at ~confirmation depth + vote-propagation delay and can never reach 0 while replay is confirmation-gated (we commit only 52%-confirmed slots; the live tip is unconfirmed). A small value (~9) is healthy headroom, NOT a deficit. Turns yellow only past 100 (genuinely trailing ingest). Distinct from 'Catch-up lag', which measures vs the vote tip and hits 0.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -511,8 +511,8 @@
   },
   {
    "type": "stat",
-   "title": "Caught-up %",
-   "description": "Progress from snapshot slot to the live tip, clamped 0–100.",
+   "title": "Caught-up % (vs vote tip)",
+   "description": "Catch-up progress toward the gossip-VOTE tip (cluster consensus proxy), not the live shred edge: (frontier - start) / (vote_tip - start). 100% = at the vote tip.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -581,19 +581,19 @@
   },
   {
    "type": "stat",
-   "title": "ETA to tip",
-   "description": "Estimated seconds to catch the live tip; '∞' / no-value when not gaining.",
+   "title": "ETA to vote tip",
+   "description": "Seconds to close 'Catch-up lag' against the gossip-vote tip: bm_replay_lag_slots / (replay_rate - vote_tip_rate). 0 inside the caught-up band (we're at the vote tip). Not measured vs the live shred edge.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
    },
-    "gridPos": {
-     "h": 4,
-     "w": 2,
-     "x": 18,
-     "y": 1
-    },
-    "id": 1008,
+   "gridPos": {
+    "h": 4,
+    "w": 2,
+    "x": 18,
+    "y": 1
+   },
+   "id": 1008,
    "fieldConfig": {
     "defaults": {
      "color": {
@@ -656,13 +656,13 @@
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
    },
-    "gridPos": {
-     "h": 4,
-     "w": 2,
-     "x": 20,
-     "y": 1
-    },
-    "id": 1009,
+   "gridPos": {
+    "h": 4,
+    "w": 2,
+    "x": 20,
+    "y": 1
+   },
+   "id": 1009,
    "fieldConfig": {
     "defaults": {
      "color": {
@@ -710,82 +710,82 @@
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
      },
-      "editorMode": "code",
-      "expr": "max(bm_replay_frontier_stall_seconds{instance=~\"$instance\"})",
-      "legendFormat": "stall",
-      "refId": "A"
-     }
-    ]
+     "editorMode": "code",
+     "expr": "max(bm_replay_frontier_stall_seconds{instance=~\"$instance\"})",
+     "legendFormat": "stall",
+     "refId": "A"
+    }
+   ]
+  },
+  {
+   "type": "stat",
+   "title": "Prefetch faults",
+   "description": "take_slot reads that faulted to disk for a not-yet-promoted Zone-H slot (frontier-anchored shred ring). MUST stay 0 — sustained nonzero means --shred-ram-slots (K) is too small for the current lag and the resident working set is starving, the leading indicator of the shred-window death-spiral. See docs/design/frontier-anchored-shred-ring.md.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${DS_PROMETHEUS}"
    },
-   {
-    "type": "stat",
-    "title": "Prefetch faults",
-    "description": "take_slot reads that faulted to disk for a not-yet-promoted Zone-H slot (frontier-anchored shred ring). MUST stay 0 — sustained nonzero means --shred-ram-slots (K) is too small for the current lag and the resident working set is starving, the leading indicator of the shred-window death-spiral. See docs/design/frontier-anchored-shred-ring.md.",
-    "datasource": {
-     "type": "prometheus",
-     "uid": "${DS_PROMETHEUS}"
-    },
-    "gridPos": {
-     "h": 4,
-     "w": 2,
-     "x": 22,
-     "y": 1
-    },
-    "id": 1062,
-    "fieldConfig": {
-     "defaults": {
-      "color": {
-       "mode": "thresholds"
-      },
-      "mappings": [],
-      "thresholds": {
-       "mode": "absolute",
-       "steps": [
-        {
-         "color": "green",
-         "value": null
-        },
-        {
-         "color": "red",
-         "value": 1
-        }
-       ]
-      },
-      "unit": "none"
-     },
-     "overrides": []
-    },
-    "options": {
-     "colorMode": "background",
-     "graphMode": "none",
-     "justifyMode": "auto",
-     "orientation": "auto",
-     "reduceOptions": {
-      "calcs": [
-       "lastNotNull"
-      ],
-      "fields": "",
-      "values": false
-     },
-     "textMode": "auto"
-    },
-    "targets": [
-     {
-      "datasource": {
-       "type": "prometheus",
-       "uid": "${DS_PROMETHEUS}"
-      },
-      "editorMode": "code",
-      "expr": "sum(bm_shred_prefetch_faults_total{instance=~\"$instance\"})",
-      "legendFormat": "prefetch_faults",
-      "refId": "A"
-     }
-    ]
+   "gridPos": {
+    "h": 4,
+    "w": 2,
+    "x": 22,
+    "y": 1
    },
-   {
-    "type": "timeseries",
-    "title": "Our tip vs Solana's tip",
-   "description": "Our replay frontier + confirmed tip (blue/green) racing Solana's live shred tip (orange) and stake-weighted gossip-vote tip (purple).",
+   "id": 1062,
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "unit": "none"
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "auto"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "editorMode": "code",
+     "expr": "sum(bm_shred_prefetch_faults_total{instance=~\"$instance\"})",
+     "legendFormat": "prefetch_faults",
+     "refId": "A"
+    }
+   ]
+  },
+  {
+   "type": "timeseries",
+   "title": "Slot markers - live -> vote -> confirmed -> frontier",
+   "description": "Absolute slot of each marker, bleeding-edge to settled: live tip (ingest edge, highest received shred) >= heaviest fork >= vote tip (gossip-vote consensus proxy) >= confirmed (52% DUPLICATE_THRESHOLD) >= replay frontier (committed). received head = frontier + buffered (how far received data reaches); first gap = first missing slot above the frontier (drawn only when >0); repair reach = highest slot repair is actively fetching (only when >0).",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -825,7 +825,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "replay_current"
+       "options": "replay frontier"
       },
       "properties": [
        {
@@ -840,7 +840,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "confirmed_tip"
+       "options": "confirmed (52%)"
       },
       "properties": [
        {
@@ -855,7 +855,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "live_tip"
+       "options": "live tip (ingest edge)"
       },
       "properties": [
        {
@@ -870,7 +870,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "gossip_tip"
+       "options": "vote tip (consensus)"
       },
       "properties": [
        {
@@ -878,6 +878,76 @@
         "value": {
          "mode": "fixed",
          "fixedColor": "purple"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "received head"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "cyan"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "first gap"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       },
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          8,
+          4
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "heaviest fork"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "light-green"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "repair reach"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "yellow"
         }
        }
       ]
@@ -906,7 +976,7 @@
      },
      "editorMode": "code",
      "expr": "max(bm_ingest_live_tip_slot{instance=~\"$instance\"})",
-     "legendFormat": "live_tip",
+     "legendFormat": "live tip (ingest edge)",
      "refId": "A"
     },
     {
@@ -916,7 +986,7 @@
      },
      "editorMode": "code",
      "expr": "max(bm_replay_current_slot{instance=~\"$instance\"})",
-     "legendFormat": "replay_current",
+     "legendFormat": "replay frontier",
      "refId": "B"
     },
     {
@@ -926,7 +996,7 @@
      },
      "editorMode": "code",
      "expr": "max(bm_forkchoice_confirmed_tip{instance=~\"$instance\"})",
-     "legendFormat": "confirmed_tip",
+     "legendFormat": "confirmed (52%)",
      "refId": "C"
     },
     {
@@ -936,15 +1006,55 @@
      },
      "editorMode": "code",
      "expr": "max(bm_tip_slot{instance=~\"$instance\"})",
-     "legendFormat": "gossip_tip",
+     "legendFormat": "vote tip (consensus)",
      "refId": "D"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "editorMode": "code",
+     "expr": "max(bm_replay_current_slot{instance=~\"$instance\"}) + max(bm_replay_buffered_slots{instance=~\"$instance\"})",
+     "legendFormat": "received head",
+     "refId": "E"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "editorMode": "code",
+     "expr": "max(bm_replay_first_gap_above_frontier{instance=~\"$instance\"}) > 0",
+     "legendFormat": "first gap",
+     "refId": "F"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "editorMode": "code",
+     "expr": "max(bm_forkchoice_heaviest_tip{instance=~\"$instance\"})",
+     "legendFormat": "heaviest fork",
+     "refId": "G"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "editorMode": "code",
+     "expr": "max(bm_repair_last_target_last_slot{instance=~\"$instance\"}) > 0",
+     "legendFormat": "repair reach",
+     "refId": "H"
     }
    ]
   },
   {
    "type": "timeseries",
-   "title": "Are we gaining? — catch-up vs tip rate",
-   "description": "Replay slots/s (blue) vs gossip-vote tip advance rate (purple). Replay above tip ⇒ closing the gap.",
+   "title": "Are we gaining? - replay rate vs tip rates",
+   "description": "Rates (slots/s): replay rate (bm gauge) and committed/s (counter-derived ground truth) vs the vote-tip rate (gossip consensus advance) and live-tip rate (live shred-edge advance, ~cluster production). net gain = replay - vote-tip: above 0 = closing the gap to consensus. catchup_eta (right axis, seconds) = projected time to the vote tip.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -984,7 +1094,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "replay_slots_per_sec"
+       "options": "replay rate"
       },
       "properties": [
        {
@@ -999,7 +1109,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "tip_slots_per_sec"
+       "options": "vote-tip rate"
       },
       "properties": [
        {
@@ -1007,6 +1117,97 @@
         "value": {
          "mode": "fixed",
          "fixedColor": "purple"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "net gain (replay - vote-tip)"
+      },
+      "properties": [
+       {
+        "id": "custom.gradientMode",
+        "value": "scheme"
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "thresholds"
+        }
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "red",
+           "value": null
+          },
+          {
+           "color": "green",
+           "value": 0
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "committed/s"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "dark-blue"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "live-tip rate"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "orange"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "catchup_eta"
+      },
+      "properties": [
+       {
+        "id": "custom.axisPlacement",
+        "value": "right"
+       },
+       {
+        "id": "unit",
+        "value": "s"
+       },
+       {
+        "id": "custom.axisLabel",
+        "value": "ETA (s)"
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "yellow"
         }
        }
       ]
@@ -1035,7 +1236,7 @@
      },
      "editorMode": "code",
      "expr": "max(bm_replay_slots_per_sec{instance=~\"$instance\"})",
-     "legendFormat": "replay_slots_per_sec",
+     "legendFormat": "replay rate",
      "refId": "A"
     },
     {
@@ -1045,8 +1246,48 @@
      },
      "editorMode": "code",
      "expr": "max(bm_tip_slots_per_sec{instance=~\"$instance\"})",
-     "legendFormat": "tip_slots_per_sec",
+     "legendFormat": "vote-tip rate",
      "refId": "B"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "editorMode": "code",
+     "expr": "max(bm_replay_slots_per_sec{instance=~\"$instance\"}) - max(bm_tip_slots_per_sec{instance=~\"$instance\"})",
+     "legendFormat": "net gain (replay - vote-tip)",
+     "refId": "C"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "editorMode": "code",
+     "expr": "sum(rate(bm_replay_slots_total{instance=~\"$instance\"}[$__rate_interval]))",
+     "legendFormat": "committed/s",
+     "refId": "D"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "editorMode": "code",
+     "expr": "rate(bm_ingest_live_tip_slot{instance=~\"$instance\"}[$__rate_interval])",
+     "legendFormat": "live-tip rate",
+     "refId": "E"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "editorMode": "code",
+     "expr": "max(bm_catchup_eta_seconds{instance=~\"$instance\"})",
+     "legendFormat": "catchup_eta",
+     "refId": "F"
     }
    ]
   },
@@ -1255,8 +1496,8 @@
   },
   {
    "type": "stat",
-   "title": "Repair gap (slots)",
-   "description": "Incomplete slots above root still missing shreds for repair to fill.",
+   "title": "Incomplete slots (window)",
+   "description": "Count of slots in the shred window still missing shreds (FEC-incomplete) - an ingest/repair COMPLETENESS measure, not a repair-target span or a distance to any tip.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -1324,8 +1565,8 @@
   },
   {
    "type": "stat",
-   "title": "Next blocking gap",
-   "description": "First missing slot above the frontier in the harvest window — what repair must land to confirm. 0 = no gap.",
+   "title": "Catch-up lag (vs vote tip)",
+   "description": "vote_tip - replay_frontier (bm_replay_lag_slots): distance from the committed frontier to cluster consensus (the stake-weighted gossip-vote proxy). 0 = caught up; this is what 'Caught-up %' and 'ETA to vote tip' are computed from. Distinct from 'Ingest headroom', which measures vs the live shred edge and floors at ~confirmation depth.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -1334,71 +1575,6 @@
     "h": 4,
     "w": 4,
     "x": 16,
-    "y": 14
-   },
-   "id": 1016,
-   "fieldConfig": {
-    "defaults": {
-     "color": {
-      "mode": "thresholds"
-     },
-     "mappings": [],
-     "thresholds": {
-      "mode": "absolute",
-      "steps": [
-       {
-        "color": "green",
-        "value": null
-       },
-       {
-        "color": "yellow",
-        "value": 1
-       }
-      ]
-     },
-     "unit": "none"
-    },
-    "overrides": []
-   },
-   "options": {
-    "colorMode": "value",
-    "graphMode": "none",
-    "justifyMode": "auto",
-    "orientation": "auto",
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ],
-     "fields": "",
-     "values": false
-    },
-    "textMode": "auto"
-   },
-   "targets": [
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "max(bm_replay_first_gap_above_frontier{instance=~\"$instance\"})",
-     "legendFormat": "gap",
-     "refId": "A"
-    }
-   ]
-  },
-  {
-   "type": "stat",
-   "title": "Lag vs gossip tip",
-   "description": "Slots between the replay frontier and the stake-weighted gossip-vote tip proxy.",
-   "datasource": {
-    "type": "prometheus",
-    "uid": "${DS_PROMETHEUS}"
-   },
-   "gridPos": {
-    "h": 4,
-    "w": 4,
-    "x": 20,
     "y": 14
    },
    "id": 1017,
@@ -1457,25 +1633,6 @@
    ]
   },
   {
-   "type": "text",
-   "title": "",
-   "datasource": {
-    "type": "prometheus",
-    "uid": "${DS_PROMETHEUS}"
-   },
-   "gridPos": {
-    "h": 2,
-    "w": 24,
-    "x": 0,
-    "y": 18
-   },
-   "id": 1018,
-   "options": {
-    "mode": "markdown",
-    "content": "Bootstrap tiles (bottom row) read during cold-start. Expand the collapsible sections below for time-aligned depth: **what took how long**, spool/download fill, ingest effectiveness & the repair gap, and replay bottlenecks."
-   }
-  },
-  {
    "type": "row",
    "title": "Bootstrap & Catch-up — time-aligned",
    "collapsed": true,
@@ -1483,122 +1640,10 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 19
+    "y": 18
    },
    "id": 1029,
    "panels": [
-    {
-     "type": "state-timeline",
-     "title": "Phase timeline — what took how long",
-     "description": "bm_phase as colored bands; band width = wall-clock time in each phase (hover for duration). Per-phase elapsed as a numeric value is a Phase-2 metric.",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "gridPos": {
-      "h": 5,
-      "w": 24,
-      "x": 0,
-      "y": 20
-     },
-     "id": 1019,
-     "fieldConfig": {
-      "defaults": {
-       "color": {
-        "mode": "thresholds"
-       },
-       "custom": {
-        "fillOpacity": 80,
-        "lineWidth": 0
-       },
-       "mappings": [
-        {
-         "type": "value",
-         "options": {
-          "0": {
-           "text": "idle",
-           "index": 0
-          },
-          "1": {
-           "text": "gossip",
-           "index": 1
-          },
-          "2": {
-           "text": "discover",
-           "index": 2
-          },
-          "3": {
-           "text": "spool",
-           "index": 3
-          },
-          "4": {
-           "text": "extract",
-           "index": 4
-          },
-          "5": {
-           "text": "base-index",
-           "index": 5
-          },
-          "6": {
-           "text": "store-open",
-           "index": 6
-          },
-          "7": {
-           "text": "init-replay",
-           "index": 7
-          },
-          "8": {
-           "text": "handoff",
-           "index": 8
-          },
-          "9": {
-           "text": "replay",
-           "index": 9
-          }
-         }
-        }
-       ],
-       "thresholds": {
-        "mode": "absolute",
-        "steps": [
-         {
-          "color": "blue",
-          "value": null
-         }
-        ]
-       },
-       "unit": "none"
-      },
-      "overrides": []
-     },
-     "options": {
-      "alignValue": "left",
-      "legend": {
-       "displayMode": "list",
-       "placement": "bottom",
-       "showLegend": true
-      },
-      "mergeValues": true,
-      "rowHeight": 0.9,
-      "showValue": "auto",
-      "tooltip": {
-       "mode": "single",
-       "sort": "none"
-      }
-     },
-     "targets": [
-      {
-       "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-       },
-       "editorMode": "code",
-       "expr": "max(bm_phase{instance=~\"$instance\"})",
-       "legendFormat": "phase",
-       "refId": "A"
-      }
-     ]
-    },
     {
      "type": "state-timeline",
      "title": "Stage lanes — concurrent bootstrap overlap",
@@ -1611,7 +1656,7 @@
       "h": 7,
       "w": 24,
       "x": 0,
-      "y": 25
+      "y": 20
      },
      "id": 1020,
      "fieldConfig": {
@@ -1777,7 +1822,7 @@
       "h": 7,
       "w": 12,
       "x": 0,
-      "y": 32
+      "y": 27
      },
      "id": 1021,
      "fieldConfig": {
@@ -1855,7 +1900,7 @@
       "h": 7,
       "w": 12,
       "x": 12,
-      "y": 32
+      "y": 27
      },
      "id": 1022,
      "fieldConfig": {
@@ -1943,7 +1988,7 @@
       "h": 7,
       "w": 12,
       "x": 0,
-      "y": 39
+      "y": 34
      },
      "id": 1023,
      "fieldConfig": {
@@ -2053,7 +2098,7 @@
     {
      "type": "timeseries",
      "title": "Catch-up depth & rate",
-     "description": "Slots behind the live tip (left intent) and replay/tip advance rates. Replay slots/s above tip slots/s ⇒ gap closing.",
+     "description": "Ingest headroom (live_tip - frontier, the live-edge distance that floors at ~confirmation depth) with replay rate vs vote-tip rate, and caught-up % measured vs the vote tip (consensus). Two references: the depth line tracks the live edge; the % tracks consensus.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -2062,7 +2107,7 @@
       "h": 7,
       "w": 12,
       "x": 12,
-      "y": 39
+      "y": 34
      },
      "id": 1024,
      "fieldConfig": {
@@ -2113,7 +2158,7 @@
        },
        "editorMode": "code",
        "expr": "clamp_min(max(bm_ingest_live_tip_slot{instance=~\"$instance\"}) - max(bm_replay_current_slot{instance=~\"$instance\"}), 0)",
-       "legendFormat": "slots_behind",
+       "legendFormat": "ingest headroom",
        "refId": "A"
       },
       {
@@ -2123,7 +2168,7 @@
        },
        "editorMode": "code",
        "expr": "max(bm_replay_slots_per_sec{instance=~\"$instance\"})",
-       "legendFormat": "replay_slots_per_sec",
+       "legendFormat": "replay rate",
        "refId": "B"
       },
       {
@@ -2133,7 +2178,7 @@
        },
        "editorMode": "code",
        "expr": "max(bm_tip_slots_per_sec{instance=~\"$instance\"})",
-       "legendFormat": "tip_slots_per_sec",
+       "legendFormat": "vote-tip rate",
        "refId": "C"
       },
       {
@@ -2143,7 +2188,7 @@
        },
        "editorMode": "code",
        "expr": "max(bm_catchup_progress_ratio{instance=~\"$instance\"}) * 100",
-       "legendFormat": "progress_%",
+       "legendFormat": "caught-up % (vote tip)",
        "refId": "D"
       }
      ]
@@ -2160,7 +2205,7 @@
       "h": 4,
       "w": 6,
       "x": 0,
-      "y": 46
+      "y": 41
      },
      "id": 1025,
      "fieldConfig": {
@@ -2221,7 +2266,7 @@
       "h": 4,
       "w": 6,
       "x": 6,
-      "y": 46
+      "y": 41
      },
      "id": 1026,
      "fieldConfig": {
@@ -2282,7 +2327,7 @@
       "h": 4,
       "w": 6,
       "x": 12,
-      "y": 46
+      "y": 41
      },
      "id": 1027,
      "fieldConfig": {
@@ -2343,7 +2388,7 @@
       "h": 4,
       "w": 6,
       "x": 18,
-      "y": 46
+      "y": 41
      },
      "id": 1028,
      "fieldConfig": {
@@ -3139,345 +3184,345 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
        },
-        "editorMode": "code",
-        "expr": "max(bm_repair_last_target_missing_shreds{instance=~\"$instance\"})",
-        "legendFormat": "missing_shreds",
-        "refId": "C"
+       "editorMode": "code",
+       "expr": "max(bm_repair_last_target_missing_shreds{instance=~\"$instance\"})",
+       "legendFormat": "missing_shreds",
+       "refId": "C"
+      }
+     ]
+    },
+    {
+     "type": "timeseries",
+     "title": "Resident ring — Zone H residency",
+     "description": "Frontier-anchored shred ring: RAM-resident slot count (bm_shred_zone_h_resident_slots, plateaus around --shred-ram-slots K) vs total window span. Under lag the span balloons while the resident working set stays bounded — the design's asymmetry that keeps take_slot fault-free. See docs/design/frontier-anchored-shred-ring.md.",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "gridPos": {
+      "h": 7,
+      "w": 8,
+      "x": 0,
+      "y": 72
+     },
+     "id": 1063,
+     "fieldConfig": {
+      "defaults": {
+       "color": {
+        "mode": "palette-classic"
+       },
+       "custom": {
+        "drawStyle": "line",
+        "fillOpacity": 10,
+        "lineWidth": 2,
+        "showPoints": "never",
+        "spanNulls": true
+       },
+       "mappings": [],
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+         {
+          "color": "green",
+          "value": null
+         }
+        ]
+       },
+       "unit": "none"
+      },
+      "overrides": [
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "resident_slots"
+        },
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "green"
+          }
+         }
+        ]
+       },
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "span_slots"
+        },
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "orange"
+          }
+         }
+        ]
        }
       ]
      },
-     {
-      "type": "timeseries",
-      "title": "Resident ring — Zone H residency",
-      "description": "Frontier-anchored shred ring: RAM-resident slot count (bm_shred_zone_h_resident_slots, plateaus around --shred-ram-slots K) vs total window span. Under lag the span balloons while the resident working set stays bounded — the design's asymmetry that keeps take_slot fault-free. See docs/design/frontier-anchored-shred-ring.md.",
-      "datasource": {
-       "type": "prometheus",
-       "uid": "${DS_PROMETHEUS}"
+     "options": {
+      "legend": {
+       "calcs": [
+        "lastNotNull"
+       ],
+       "displayMode": "list",
+       "placement": "bottom",
+       "showLegend": true
       },
-      "gridPos": {
-       "h": 7,
-       "w": 8,
-       "x": 0,
-       "y": 72
-      },
-      "id": 1063,
-      "fieldConfig": {
-       "defaults": {
-        "color": {
-         "mode": "palette-classic"
-        },
-        "custom": {
-         "drawStyle": "line",
-         "fillOpacity": 10,
-         "lineWidth": 2,
-         "showPoints": "never",
-         "spanNulls": true
-        },
-        "mappings": [],
-        "thresholds": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          }
-         ]
-        },
-        "unit": "none"
+      "tooltip": {
+       "mode": "multi",
+       "sort": "desc"
+      }
+     },
+     "targets": [
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
        },
-       "overrides": [
-        {
-         "matcher": {
-          "id": "byName",
-          "options": "resident_slots"
-         },
-         "properties": [
-          {
-           "id": "color",
-           "value": {
-            "mode": "fixed",
-            "fixedColor": "green"
-           }
-          }
-         ]
-        },
-        {
-         "matcher": {
-          "id": "byName",
-          "options": "span_slots"
-         },
-         "properties": [
-          {
-           "id": "color",
-           "value": {
-            "mode": "fixed",
-            "fixedColor": "orange"
-           }
-          }
-         ]
-        }
-       ]
+       "editorMode": "code",
+       "expr": "max(bm_shred_zone_h_resident_slots{instance=~\"$instance\"})",
+       "legendFormat": "resident_slots",
+       "refId": "A"
       },
-      "options": {
-       "legend": {
-        "calcs": [
-         "lastNotNull"
-        ],
-        "displayMode": "list",
-        "placement": "bottom",
-        "showLegend": true
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
        },
-       "tooltip": {
-        "mode": "multi",
-        "sort": "desc"
-       }
+       "editorMode": "code",
+       "expr": "max(bm_shred_window_span_slots{instance=~\"$instance\"})",
+       "legendFormat": "span_slots",
+       "refId": "B"
+      }
+     ]
+    },
+    {
+     "type": "timeseries",
+     "title": "Ring memory — RAM vs spilled disk",
+     "description": "Resident payload bytes (bm_shred_resident_bytes, bounded by --shred-ram-bytes) vs on-disk Zone C prefetch-overflow (bm_shred_window_bytes). RAM stays capped; the far-ahead lead spills to disk as natural back-pressure — never the page-cache-eviction growth the old disk-backed window hit.",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "gridPos": {
+      "h": 7,
+      "w": 8,
+      "x": 8,
+      "y": 72
+     },
+     "id": 1064,
+     "fieldConfig": {
+      "defaults": {
+       "color": {
+        "mode": "palette-classic"
+       },
+       "custom": {
+        "drawStyle": "line",
+        "fillOpacity": 10,
+        "lineWidth": 2,
+        "showPoints": "never",
+        "spanNulls": true
+       },
+       "mappings": [],
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+         {
+          "color": "green",
+          "value": null
+         }
+        ]
+       },
+       "unit": "bytes"
       },
-      "targets": [
+      "overrides": [
        {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
+        "matcher": {
+         "id": "byName",
+         "options": "resident_ram"
         },
-        "editorMode": "code",
-        "expr": "max(bm_shred_zone_h_resident_slots{instance=~\"$instance\"})",
-        "legendFormat": "resident_slots",
-        "refId": "A"
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "green"
+          }
+         }
+        ]
        },
        {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
+        "matcher": {
+         "id": "byName",
+         "options": "spilled_disk"
         },
-        "editorMode": "code",
-        "expr": "max(bm_shred_window_span_slots{instance=~\"$instance\"})",
-        "legendFormat": "span_slots",
-        "refId": "B"
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "orange"
+          }
+         }
+        ]
        }
       ]
      },
-     {
-      "type": "timeseries",
-      "title": "Ring memory — RAM vs spilled disk",
-      "description": "Resident payload bytes (bm_shred_resident_bytes, bounded by --shred-ram-bytes) vs on-disk Zone C prefetch-overflow (bm_shred_window_bytes). RAM stays capped; the far-ahead lead spills to disk as natural back-pressure — never the page-cache-eviction growth the old disk-backed window hit.",
-      "datasource": {
-       "type": "prometheus",
-       "uid": "${DS_PROMETHEUS}"
+     "options": {
+      "legend": {
+       "calcs": [
+        "lastNotNull"
+       ],
+       "displayMode": "list",
+       "placement": "bottom",
+       "showLegend": true
       },
-      "gridPos": {
-       "h": 7,
-       "w": 8,
-       "x": 8,
-       "y": 72
-      },
-      "id": 1064,
-      "fieldConfig": {
-       "defaults": {
-        "color": {
-         "mode": "palette-classic"
-        },
-        "custom": {
-         "drawStyle": "line",
-         "fillOpacity": 10,
-         "lineWidth": 2,
-         "showPoints": "never",
-         "spanNulls": true
-        },
-        "mappings": [],
-        "thresholds": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          }
-         ]
-        },
-        "unit": "bytes"
+      "tooltip": {
+       "mode": "multi",
+       "sort": "desc"
+      }
+     },
+     "targets": [
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
        },
-       "overrides": [
-        {
-         "matcher": {
-          "id": "byName",
-          "options": "resident_ram"
-         },
-         "properties": [
-          {
-           "id": "color",
-           "value": {
-            "mode": "fixed",
-            "fixedColor": "green"
-           }
-          }
-         ]
-        },
-        {
-         "matcher": {
-          "id": "byName",
-          "options": "spilled_disk"
-         },
-         "properties": [
-          {
-           "id": "color",
-           "value": {
-            "mode": "fixed",
-            "fixedColor": "orange"
-           }
-          }
-         ]
-        }
-       ]
+       "editorMode": "code",
+       "expr": "max(bm_shred_resident_bytes{instance=~\"$instance\"})",
+       "legendFormat": "resident_ram",
+       "refId": "A"
       },
-      "options": {
-       "legend": {
-        "calcs": [
-         "lastNotNull"
-        ],
-        "displayMode": "list",
-        "placement": "bottom",
-        "showLegend": true
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
        },
-       "tooltip": {
-        "mode": "multi",
-        "sort": "desc"
-       }
+       "editorMode": "code",
+       "expr": "max(bm_shred_window_bytes{instance=~\"$instance\"})",
+       "legendFormat": "spilled_disk",
+       "refId": "B"
+      }
+     ]
+    },
+    {
+     "type": "timeseries",
+     "title": "Promotions & prefetch faults",
+     "description": "Zone C -> Zone H promotion rate (disk->RAM prefetch as the frontier advances — healthy background activity) vs prefetch-fault rate (take_slot faulting to disk for a not-yet-promoted Zone-H slot). Any sustained prefetch-fault rate means --shred-ram-slots is too small for the lag.",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "gridPos": {
+      "h": 7,
+      "w": 8,
+      "x": 16,
+      "y": 72
+     },
+     "id": 1065,
+     "fieldConfig": {
+      "defaults": {
+       "color": {
+        "mode": "palette-classic"
+       },
+       "custom": {
+        "drawStyle": "line",
+        "fillOpacity": 10,
+        "lineWidth": 2,
+        "showPoints": "never",
+        "spanNulls": true
+       },
+       "mappings": [],
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+         {
+          "color": "green",
+          "value": null
+         }
+        ]
+       },
+       "unit": "none"
       },
-      "targets": [
+      "overrides": [
        {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
+        "matcher": {
+         "id": "byName",
+         "options": "prefetch_faults_per_sec"
         },
-        "editorMode": "code",
-        "expr": "max(bm_shred_resident_bytes{instance=~\"$instance\"})",
-        "legendFormat": "resident_ram",
-        "refId": "A"
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "red"
+          }
+         }
+        ]
        },
        {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
+        "matcher": {
+         "id": "byName",
+         "options": "promotions_per_sec"
         },
-        "editorMode": "code",
-        "expr": "max(bm_shred_window_bytes{instance=~\"$instance\"})",
-        "legendFormat": "spilled_disk",
-        "refId": "B"
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "green"
+          }
+         }
+        ]
        }
       ]
      },
-     {
-      "type": "timeseries",
-      "title": "Promotions & prefetch faults",
-      "description": "Zone C -> Zone H promotion rate (disk->RAM prefetch as the frontier advances — healthy background activity) vs prefetch-fault rate (take_slot faulting to disk for a not-yet-promoted Zone-H slot). Any sustained prefetch-fault rate means --shred-ram-slots is too small for the lag.",
-      "datasource": {
-       "type": "prometheus",
-       "uid": "${DS_PROMETHEUS}"
+     "options": {
+      "legend": {
+       "calcs": [
+        "lastNotNull"
+       ],
+       "displayMode": "list",
+       "placement": "bottom",
+       "showLegend": true
       },
-      "gridPos": {
-       "h": 7,
-       "w": 8,
-       "x": 16,
-       "y": 72
-      },
-      "id": 1065,
-      "fieldConfig": {
-       "defaults": {
-        "color": {
-         "mode": "palette-classic"
-        },
-        "custom": {
-         "drawStyle": "line",
-         "fillOpacity": 10,
-         "lineWidth": 2,
-         "showPoints": "never",
-         "spanNulls": true
-        },
-        "mappings": [],
-        "thresholds": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          }
-         ]
-        },
-        "unit": "none"
+      "tooltip": {
+       "mode": "multi",
+       "sort": "desc"
+      }
+     },
+     "targets": [
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
        },
-       "overrides": [
-        {
-         "matcher": {
-          "id": "byName",
-          "options": "prefetch_faults_per_sec"
-         },
-         "properties": [
-          {
-           "id": "color",
-           "value": {
-            "mode": "fixed",
-            "fixedColor": "red"
-           }
-          }
-         ]
-        },
-        {
-         "matcher": {
-          "id": "byName",
-          "options": "promotions_per_sec"
-         },
-         "properties": [
-          {
-           "id": "color",
-           "value": {
-            "mode": "fixed",
-            "fixedColor": "green"
-           }
-          }
-         ]
-        }
-       ]
+       "editorMode": "code",
+       "expr": "sum(rate(bm_shred_promotions_total{instance=~\"$instance\"}[$__rate_interval]))",
+       "legendFormat": "promotions_per_sec",
+       "refId": "A"
       },
-      "options": {
-       "legend": {
-        "calcs": [
-         "lastNotNull"
-        ],
-        "displayMode": "list",
-        "placement": "bottom",
-        "showLegend": true
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
        },
-       "tooltip": {
-        "mode": "multi",
-        "sort": "desc"
-       }
-      },
-      "targets": [
-       {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
-        },
-        "editorMode": "code",
-        "expr": "sum(rate(bm_shred_promotions_total{instance=~\"$instance\"}[$__rate_interval]))",
-        "legendFormat": "promotions_per_sec",
-        "refId": "A"
-       },
-       {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
-        },
-        "editorMode": "code",
-        "expr": "sum(rate(bm_shred_prefetch_faults_total{instance=~\"$instance\"}[$__rate_interval]))",
-        "legendFormat": "prefetch_faults_per_sec",
-        "refId": "B"
-       }
-      ]
-     }
-    ]
-   },
-   {
-    "type": "row",
-    "title": "Replay performance — where time goes",
+       "editorMode": "code",
+       "expr": "sum(rate(bm_shred_prefetch_faults_total{instance=~\"$instance\"}[$__rate_interval]))",
+       "legendFormat": "prefetch_faults_per_sec",
+       "refId": "B"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "type": "row",
+   "title": "Replay performance — where time goes",
    "collapsed": true,
    "gridPos": {
     "h": 1,
@@ -4420,486 +4465,486 @@
        "legendFormat": "delta_capacity_bytes",
        "refId": "D"
       }
-      ]
-     }
-    ]
+     ]
+    }
+   ]
+  },
+  {
+   "type": "row",
+   "title": "Storage — bounded slab/delta health",
+   "collapsed": true,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 104
    },
-   {
-    "type": "row",
-     "title": "Storage — bounded slab/delta health",
-     "collapsed": true,
+   "id": 1061,
+   "panels": [
+    {
+     "type": "timeseries",
+     "title": "Delta capacity vs live set (bounded)",
+     "description": "The bound in action: occupied slot bytes (allocated slabs, incl. class-rounding slack) and capacity should PLATEAU toward alive bytes (the live account payload) instead of growing unboundedly. pending_free = tombstoned bytes awaiting epoch reclamation; a persistent climb means readers are pinning reclamation.",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
      "gridPos": {
-      "h": 1,
-      "w": 24,
+      "h": 8,
+      "w": 12,
       "x": 0,
-      "y": 104
+      "y": 105
      },
-     "id": 1061,
-    "panels": [
-     {
-      "type": "timeseries",
-      "title": "Delta capacity vs live set (bounded)",
-      "description": "The bound in action: occupied slot bytes (allocated slabs, incl. class-rounding slack) and capacity should PLATEAU toward alive bytes (the live account payload) instead of growing unboundedly. pending_free = tombstoned bytes awaiting epoch reclamation; a persistent climb means readers are pinning reclamation.",
-      "datasource": {
-       "type": "prometheus",
-       "uid": "${DS_PROMETHEUS}"
-      },
-      "gridPos": {
-       "h": 8,
-       "w": 12,
-       "x": 0,
-       "y": 105
-      },
-      "id": 1056,
-      "fieldConfig": {
-       "defaults": {
-        "color": {
-         "mode": "palette-classic"
-        },
-        "custom": {
-         "drawStyle": "line",
-         "fillOpacity": 10,
-         "lineWidth": 2,
-         "showPoints": "never",
-         "spanNulls": true
-        },
-        "mappings": [],
-        "thresholds": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          }
-         ]
-        },
-        "unit": "bytes"
+     "id": 1056,
+     "fieldConfig": {
+      "defaults": {
+       "color": {
+        "mode": "palette-classic"
        },
-       "overrides": [
-        {
-         "matcher": {
-          "id": "byName",
-          "options": "capacity"
+       "custom": {
+        "drawStyle": "line",
+        "fillOpacity": 10,
+        "lineWidth": 2,
+        "showPoints": "never",
+        "spanNulls": true
+       },
+       "mappings": [],
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+         {
+          "color": "green",
+          "value": null
+         }
+        ]
+       },
+       "unit": "bytes"
+      },
+      "overrides": [
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "capacity"
+        },
+        "properties": [
+         {
+          "id": "custom.lineStyle",
+          "value": {
+           "dash": [
+            8,
+            4
+           ],
+           "fill": "dash"
+          }
+         }
+        ]
+       }
+      ]
+     },
+     "options": {
+      "legend": {
+       "calcs": [
+        "lastNotNull"
+       ],
+       "displayMode": "list",
+       "placement": "bottom",
+       "showLegend": true
+      },
+      "tooltip": {
+       "mode": "multi",
+       "sort": "desc"
+      }
+     },
+     "targets": [
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "max(bm_overlay_delta_capacity_bytes{instance=~\"$instance\"})",
+       "legendFormat": "capacity",
+       "refId": "A"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "max(bm_overlay_delta_occupied_slot_bytes{instance=~\"$instance\"})",
+       "legendFormat": "occupied_slots",
+       "refId": "B"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "max(bm_overlay_delta_alive_bytes{instance=~\"$instance\"})",
+       "legendFormat": "alive",
+       "refId": "C"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "max(bm_overlay_delta_pending_free_bytes{instance=~\"$instance\"})",
+       "legendFormat": "pending_free",
+       "refId": "D"
+      }
+     ]
+    },
+    {
+     "type": "timeseries",
+     "title": "Slab fragmentation — occupied ÷ alive",
+     "description": "Ratio of allocated slab bytes to the live account payload. 1.0 = perfectly packed; higher = size-class rounding + tombstone slack. A steady ratio confirms the free-list is recycling; a climbing ratio means fragmentation is leaking capacity.",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "gridPos": {
+      "h": 8,
+      "w": 6,
+      "x": 12,
+      "y": 105
+     },
+     "id": 1057,
+     "fieldConfig": {
+      "defaults": {
+       "color": {
+        "mode": "thresholds"
+       },
+       "custom": {
+        "drawStyle": "line",
+        "fillOpacity": 10,
+        "lineWidth": 2,
+        "showPoints": "never",
+        "spanNulls": true
+       },
+       "mappings": [],
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+         {
+          "color": "green",
+          "value": null
          },
-         "properties": [
-          {
-           "id": "custom.lineStyle",
-           "value": {
-            "dash": [
-             8,
-             4
-            ],
-            "fill": "dash"
-           }
-          }
-         ]
-        }
-       ]
-      },
-      "options": {
-       "legend": {
-        "calcs": [
-         "lastNotNull"
-        ],
-        "displayMode": "list",
-        "placement": "bottom",
-        "showLegend": true
-       },
-       "tooltip": {
-        "mode": "multi",
-        "sort": "desc"
-       }
-      },
-      "targets": [
-       {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
-        },
-        "editorMode": "code",
-        "expr": "max(bm_overlay_delta_capacity_bytes{instance=~\"$instance\"})",
-        "legendFormat": "capacity",
-        "refId": "A"
-       },
-       {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
-        },
-        "editorMode": "code",
-        "expr": "max(bm_overlay_delta_occupied_slot_bytes{instance=~\"$instance\"})",
-        "legendFormat": "occupied_slots",
-        "refId": "B"
-       },
-       {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
-        },
-        "editorMode": "code",
-        "expr": "max(bm_overlay_delta_alive_bytes{instance=~\"$instance\"})",
-        "legendFormat": "alive",
-        "refId": "C"
-       },
-       {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
-        },
-        "editorMode": "code",
-        "expr": "max(bm_overlay_delta_pending_free_bytes{instance=~\"$instance\"})",
-        "legendFormat": "pending_free",
-        "refId": "D"
-       }
-      ]
-     },
-     {
-      "type": "timeseries",
-      "title": "Slab fragmentation — occupied ÷ alive",
-      "description": "Ratio of allocated slab bytes to the live account payload. 1.0 = perfectly packed; higher = size-class rounding + tombstone slack. A steady ratio confirms the free-list is recycling; a climbing ratio means fragmentation is leaking capacity.",
-      "datasource": {
-       "type": "prometheus",
-       "uid": "${DS_PROMETHEUS}"
-      },
-      "gridPos": {
-       "h": 8,
-       "w": 6,
-       "x": 12,
-       "y": 105
-      },
-      "id": 1057,
-      "fieldConfig": {
-       "defaults": {
-        "color": {
-         "mode": "thresholds"
-        },
-        "custom": {
-         "drawStyle": "line",
-         "fillOpacity": 10,
-         "lineWidth": 2,
-         "showPoints": "never",
-         "spanNulls": true
-        },
-        "mappings": [],
-        "thresholds": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          },
-          {
-           "color": "yellow",
-           "value": 1.5
-          },
-          {
-           "color": "red",
-           "value": 2.5
-          }
-         ]
-        },
-        "unit": "none",
-        "decimals": 2
-       },
-       "overrides": []
-      },
-      "options": {
-       "legend": {
-        "calcs": [
-         "lastNotNull"
-        ],
-        "displayMode": "list",
-        "placement": "bottom",
-        "showLegend": true
-       },
-       "tooltip": {
-        "mode": "single",
-        "sort": "none"
-       }
-      },
-      "targets": [
-       {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
-        },
-        "editorMode": "code",
-        "expr": "max(bm_overlay_delta_occupied_slot_bytes{instance=~\"$instance\"}) / clamp_min(max(bm_overlay_delta_alive_bytes{instance=~\"$instance\"}), 1)",
-        "legendFormat": "occupied/alive",
-        "refId": "A"
-       }
-      ]
-     },
-     {
-      "type": "stat",
-      "title": "Disk runway",
-      "description": "Free bytes on the store filesystem (statvfs), sampled at feed cadence. The delta's disk-runway guard fails loud (StoreError::DiskExhausted) before an mmap segment create could SIGBUS. Red as it approaches the reservation floor.",
-      "datasource": {
-       "type": "prometheus",
-       "uid": "${DS_PROMETHEUS}"
-      },
-      "gridPos": {
-       "h": 8,
-       "w": 6,
-       "x": 18,
-       "y": 105
-      },
-      "id": 1058,
-      "fieldConfig": {
-       "defaults": {
-        "color": {
-         "mode": "thresholds"
-        },
-        "mappings": [],
-        "thresholds": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "red",
-           "value": null
-          },
-          {
-           "color": "yellow",
-           "value": 5000000000
-          },
-          {
-           "color": "green",
-           "value": 20000000000
-          }
-         ]
-        },
-        "unit": "bytes"
-       },
-       "overrides": []
-      },
-      "options": {
-       "colorMode": "value",
-       "graphMode": "area",
-       "justifyMode": "auto",
-       "orientation": "auto",
-       "reduceOptions": {
-        "calcs": [
-         "lastNotNull"
-        ],
-        "fields": "",
-        "values": false
-       },
-       "textMode": "auto"
-      },
-      "targets": [
-       {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
-        },
-        "editorMode": "code",
-        "expr": "min(bm_store_disk_available_bytes{instance=~\"$instance\"})",
-        "legendFormat": "available",
-        "refId": "A"
-       }
-      ]
-     },
-     {
-      "type": "timeseries",
-      "title": "Allocation reuse ratio & read retries",
-      "description": "reuse ratio = free-list-served ÷ total allocations (rising toward 1.0 as the working set stabilizes = the bound working). read_retries/s = optimistic Loc/generation re-checks that lost a race with slot reuse and re-read; a nonzero-but-small rate is healthy, a spike means heavy reader/writer contention on churned slots.",
-      "datasource": {
-       "type": "prometheus",
-       "uid": "${DS_PROMETHEUS}"
-      },
-      "gridPos": {
-       "h": 8,
-       "w": 12,
-       "x": 0,
-       "y": 113
-      },
-      "id": 1059,
-      "fieldConfig": {
-       "defaults": {
-        "color": {
-         "mode": "palette-classic"
-        },
-        "custom": {
-         "drawStyle": "line",
-         "fillOpacity": 10,
-         "lineWidth": 2,
-         "showPoints": "never",
-         "spanNulls": true
-        },
-        "mappings": [],
-        "thresholds": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          }
-         ]
-        },
-        "unit": "none"
-       },
-       "overrides": [
-        {
-         "matcher": {
-          "id": "byName",
-          "options": "reuse_ratio"
+         {
+          "color": "yellow",
+          "value": 1.5
          },
-         "properties": [
-          {
-           "id": "unit",
-           "value": "percentunit"
-          },
-          {
-           "id": "color",
-           "value": {
-            "mode": "fixed",
-            "fixedColor": "green"
-           }
-          }
-         ]
-        },
-        {
-         "matcher": {
-          "id": "byName",
-          "options": "read_retries/s"
+         {
+          "color": "red",
+          "value": 2.5
+         }
+        ]
+       },
+       "unit": "none",
+       "decimals": 2
+      },
+      "overrides": []
+     },
+     "options": {
+      "legend": {
+       "calcs": [
+        "lastNotNull"
+       ],
+       "displayMode": "list",
+       "placement": "bottom",
+       "showLegend": true
+      },
+      "tooltip": {
+       "mode": "single",
+       "sort": "none"
+      }
+     },
+     "targets": [
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "max(bm_overlay_delta_occupied_slot_bytes{instance=~\"$instance\"}) / clamp_min(max(bm_overlay_delta_alive_bytes{instance=~\"$instance\"}), 1)",
+       "legendFormat": "occupied/alive",
+       "refId": "A"
+      }
+     ]
+    },
+    {
+     "type": "stat",
+     "title": "Disk runway",
+     "description": "Free bytes on the store filesystem (statvfs), sampled at feed cadence. The delta's disk-runway guard fails loud (StoreError::DiskExhausted) before an mmap segment create could SIGBUS. Red as it approaches the reservation floor.",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "gridPos": {
+      "h": 8,
+      "w": 6,
+      "x": 18,
+      "y": 105
+     },
+     "id": 1058,
+     "fieldConfig": {
+      "defaults": {
+       "color": {
+        "mode": "thresholds"
+       },
+       "mappings": [],
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+         {
+          "color": "red",
+          "value": null
          },
-         "properties": [
-          {
-           "id": "custom.axisPlacement",
-           "value": "right"
-          },
-          {
-           "id": "color",
-           "value": {
-            "mode": "fixed",
-            "fixedColor": "orange"
-           }
+         {
+          "color": "yellow",
+          "value": 5000000000
+         },
+         {
+          "color": "green",
+          "value": 20000000000
+         }
+        ]
+       },
+       "unit": "bytes"
+      },
+      "overrides": []
+     },
+     "options": {
+      "colorMode": "value",
+      "graphMode": "area",
+      "justifyMode": "auto",
+      "orientation": "auto",
+      "reduceOptions": {
+       "calcs": [
+        "lastNotNull"
+       ],
+       "fields": "",
+       "values": false
+      },
+      "textMode": "auto"
+     },
+     "targets": [
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "min(bm_store_disk_available_bytes{instance=~\"$instance\"})",
+       "legendFormat": "available",
+       "refId": "A"
+      }
+     ]
+    },
+    {
+     "type": "timeseries",
+     "title": "Allocation reuse ratio & read retries",
+     "description": "reuse ratio = free-list-served ÷ total allocations (rising toward 1.0 as the working set stabilizes = the bound working). read_retries/s = optimistic Loc/generation re-checks that lost a race with slot reuse and re-read; a nonzero-but-small rate is healthy, a spike means heavy reader/writer contention on churned slots.",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "gridPos": {
+      "h": 8,
+      "w": 12,
+      "x": 0,
+      "y": 113
+     },
+     "id": 1059,
+     "fieldConfig": {
+      "defaults": {
+       "color": {
+        "mode": "palette-classic"
+       },
+       "custom": {
+        "drawStyle": "line",
+        "fillOpacity": 10,
+        "lineWidth": 2,
+        "showPoints": "never",
+        "spanNulls": true
+       },
+       "mappings": [],
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+         {
+          "color": "green",
+          "value": null
+         }
+        ]
+       },
+       "unit": "none"
+      },
+      "overrides": [
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "reuse_ratio"
+        },
+        "properties": [
+         {
+          "id": "unit",
+          "value": "percentunit"
+         },
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "green"
           }
-         ]
-        }
-       ]
-      },
-      "options": {
-       "legend": {
-        "calcs": [
-         "lastNotNull"
-        ],
-        "displayMode": "list",
-        "placement": "bottom",
-        "showLegend": true
-       },
-       "tooltip": {
-        "mode": "multi",
-        "sort": "desc"
-       }
-      },
-      "targets": [
-       {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
-        },
-        "editorMode": "code",
-        "expr": "sum(rate(bm_overlay_delta_reused_allocations_total{instance=~\"$instance\"}[$__rate_interval])) / clamp_min(sum(rate(bm_overlay_delta_allocations_total{instance=~\"$instance\"}[$__rate_interval])), 1)",
-        "legendFormat": "reuse_ratio",
-        "refId": "A"
+         }
+        ]
        },
        {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
+        "matcher": {
+         "id": "byName",
+         "options": "read_retries/s"
         },
-        "editorMode": "code",
-        "expr": "sum(rate(bm_overlay_delta_read_retries_total{instance=~\"$instance\"}[$__rate_interval]))",
-        "legendFormat": "read_retries/s",
-        "refId": "B"
+        "properties": [
+         {
+          "id": "custom.axisPlacement",
+          "value": "right"
+         },
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "orange"
+          }
+         }
+        ]
        }
       ]
      },
-     {
-      "type": "timeseries",
-      "title": "Per-slot cost — flush commit & vote-timestamp (µs/slot)",
-      "description": "Amortized µs per replayed slot: flush_commit = OverlayStore commit into the delta (the write path the bounded delta touches); vote_timestamp = WS1 in-RAM timestamp memoize (should be a flat near-zero line — the old per-slot ~2k-account store scan is gone).",
-      "datasource": {
-       "type": "prometheus",
-       "uid": "${DS_PROMETHEUS}"
+     "options": {
+      "legend": {
+       "calcs": [
+        "lastNotNull"
+       ],
+       "displayMode": "list",
+       "placement": "bottom",
+       "showLegend": true
       },
-      "gridPos": {
-       "h": 8,
-       "w": 12,
-       "x": 12,
-       "y": 113
-      },
-      "id": 1060,
-      "fieldConfig": {
-       "defaults": {
-        "color": {
-         "mode": "palette-classic"
-        },
-        "custom": {
-         "drawStyle": "line",
-         "fillOpacity": 10,
-         "lineWidth": 2,
-         "showPoints": "never",
-         "spanNulls": true
-        },
-        "mappings": [],
-        "thresholds": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          }
-         ]
-        },
-        "unit": "µs"
+      "tooltip": {
+       "mode": "multi",
+       "sort": "desc"
+      }
+     },
+     "targets": [
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
        },
-       "overrides": []
+       "editorMode": "code",
+       "expr": "sum(rate(bm_overlay_delta_reused_allocations_total{instance=~\"$instance\"}[$__rate_interval])) / clamp_min(sum(rate(bm_overlay_delta_allocations_total{instance=~\"$instance\"}[$__rate_interval])), 1)",
+       "legendFormat": "reuse_ratio",
+       "refId": "A"
       },
-      "options": {
-       "legend": {
-        "calcs": [
-         "lastNotNull"
-        ],
-        "displayMode": "list",
-        "placement": "bottom",
-        "showLegend": true
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
        },
-       "tooltip": {
-        "mode": "multi",
-        "sort": "desc"
-       }
+       "editorMode": "code",
+       "expr": "sum(rate(bm_overlay_delta_read_retries_total{instance=~\"$instance\"}[$__rate_interval]))",
+       "legendFormat": "read_retries/s",
+       "refId": "B"
+      }
+     ]
+    },
+    {
+     "type": "timeseries",
+     "title": "Per-slot cost — flush commit & vote-timestamp (µs/slot)",
+     "description": "Amortized µs per replayed slot: flush_commit = OverlayStore commit into the delta (the write path the bounded delta touches); vote_timestamp = WS1 in-RAM timestamp memoize (should be a flat near-zero line — the old per-slot ~2k-account store scan is gone).",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "gridPos": {
+      "h": 8,
+      "w": 12,
+      "x": 12,
+      "y": 113
+     },
+     "id": 1060,
+     "fieldConfig": {
+      "defaults": {
+       "color": {
+        "mode": "palette-classic"
+       },
+       "custom": {
+        "drawStyle": "line",
+        "fillOpacity": 10,
+        "lineWidth": 2,
+        "showPoints": "never",
+        "spanNulls": true
+       },
+       "mappings": [],
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+         {
+          "color": "green",
+          "value": null
+         }
+        ]
+       },
+       "unit": "µs"
       },
-      "targets": [
-       {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
-        },
-        "editorMode": "code",
-        "expr": "sum(rate(bm_overlay_flush_commit_ns_total{instance=~\"$instance\"}[$__rate_interval])) / clamp_min(sum(rate(bm_replay_slots_total{instance=~\"$instance\"}[$__rate_interval])), 1) / 1000",
-        "legendFormat": "flush_commit",
-        "refId": "A"
+      "overrides": []
+     },
+     "options": {
+      "legend": {
+       "calcs": [
+        "lastNotNull"
+       ],
+       "displayMode": "list",
+       "placement": "bottom",
+       "showLegend": true
+      },
+      "tooltip": {
+       "mode": "multi",
+       "sort": "desc"
+      }
+     },
+     "targets": [
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
        },
-       {
-        "datasource": {
-         "type": "prometheus",
-         "uid": "${DS_PROMETHEUS}"
-        },
-        "editorMode": "code",
-        "expr": "sum(rate(bm_replay_vote_timestamp_ns_total{instance=~\"$instance\"}[$__rate_interval])) / clamp_min(sum(rate(bm_replay_slots_total{instance=~\"$instance\"}[$__rate_interval])), 1) / 1000",
-        "legendFormat": "vote_timestamp",
-        "refId": "B"
-       }
-      ]
-     }
-    ]
-   },
-   {
-    "type": "row",
-    "title": "Fidelity & oracle",
-    "collapsed": true,
+       "editorMode": "code",
+       "expr": "sum(rate(bm_overlay_flush_commit_ns_total{instance=~\"$instance\"}[$__rate_interval])) / clamp_min(sum(rate(bm_replay_slots_total{instance=~\"$instance\"}[$__rate_interval])), 1) / 1000",
+       "legendFormat": "flush_commit",
+       "refId": "A"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "sum(rate(bm_replay_vote_timestamp_ns_total{instance=~\"$instance\"}[$__rate_interval])) / clamp_min(sum(rate(bm_replay_slots_total{instance=~\"$instance\"}[$__rate_interval])), 1) / 1000",
+       "legendFormat": "vote_timestamp",
+       "refId": "B"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "type": "row",
+   "title": "Fidelity & oracle",
+   "collapsed": true,
    "gridPos": {
     "h": 1,
     "w": 24,
