@@ -15,8 +15,8 @@ use solana_streamer::packet::PacketBatch;
 use crate::metrics::{
     DECODE_COMPLETED, DECODE_COMPLETION_DEPTH, DECODE_COMPLETION_DROPPED, DECODE_DUPLICATE,
     DECODE_HEARTBEAT, DECODE_IGNORED, DECODE_INSERTED, DECODE_PARSE_ERRORS, WINDOW_BYTES,
-    WINDOW_CAP_EVICTED, WINDOW_CAP_OVERAGE_BYTES, WINDOW_COMPLETE_SLOTS, WINDOW_INCOMPLETE_SLOTS,
-    WINDOW_RECOVERED, WINDOW_SPAN_SLOTS,
+    WINDOW_COMPLETE_SLOTS, WINDOW_INCOMPLETE_SLOTS, WINDOW_PREFETCH_FAULTS, WINDOW_PROMOTIONS,
+    WINDOW_RECOVERED, WINDOW_RESIDENT_BYTES, WINDOW_RESIDENT_SLOTS, WINDOW_SPAN_SLOTS,
 };
 use crate::window::{InsertResult, ShredWindow, SlotComplete};
 
@@ -76,11 +76,13 @@ fn run(
     let g_completion_depth = gauge!(DECODE_COMPLETION_DEPTH);
     let g_window_bytes = gauge!(WINDOW_BYTES);
     let m_window_recovered = counter!(WINDOW_RECOVERED);
-    let m_window_cap_evicted = counter!(WINDOW_CAP_EVICTED);
-    let g_window_cap_overage = gauge!(WINDOW_CAP_OVERAGE_BYTES);
     let g_window_incomplete = gauge!(WINDOW_INCOMPLETE_SLOTS);
     let g_window_complete = gauge!(WINDOW_COMPLETE_SLOTS);
     let g_window_span = gauge!(WINDOW_SPAN_SLOTS);
+    let g_window_resident_bytes = gauge!(WINDOW_RESIDENT_BYTES);
+    let g_window_resident_slots = gauge!(WINDOW_RESIDENT_SLOTS);
+    let m_window_promotions = counter!(WINDOW_PROMOTIONS);
+    let m_window_prefetch_faults = counter!(WINDOW_PREFETCH_FAULTS);
 
     let mut last_log = Instant::now();
 
@@ -94,17 +96,23 @@ fn run(
             g_completion_depth.set(downstream.len() as f64);
             g_window_bytes.set(window.disk_bytes() as f64);
             m_window_recovered.absolute(window.recovered_total());
-            m_window_cap_evicted.absolute(window.cap_evicted_total());
-            g_window_cap_overage.set(window.cap_overage_bytes() as f64);
             g_window_incomplete.set(window.incomplete_slots() as f64);
             g_window_complete.set(window.complete_slots_above_root() as f64);
             g_window_span.set(window.span_slots() as f64);
+            g_window_resident_bytes.set(window.resident_bytes() as f64);
+            g_window_resident_slots.set(window.resident_slots() as f64);
+            m_window_promotions.absolute(window.promotions_total());
+            m_window_prefetch_faults.absolute(window.prefetch_faults_total());
             tracing::info!(
                 window_bytes = window.disk_bytes(),
+                resident_bytes = window.resident_bytes(),
+                resident_slots = window.resident_slots(),
                 incomplete_slots = window.incomplete_slots(),
                 complete_slots = window.complete_slots_above_root(),
                 span_slots = window.span_slots(),
-                "shred disk window"
+                promotions = window.promotions_total(),
+                prefetch_faults = window.prefetch_faults_total(),
+                "shred window"
             );
             last_log = Instant::now();
         }

@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tvu_num_sockets,
         tvu_recv_buffer_bytes,
         shreds_dir,
-        shred_disk_cap_bytes,
+        shred_ram_bytes,
         rpc_peers,
         rpc_quorum,
         leader_window_behind,
@@ -114,7 +114,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
 
     // ---- Phase 3: TVU chain → window (receiver → prefilter → sigverify → decode).
-    let window = ShredWindow::open(&shreds_dir, shred_disk_cap_bytes, root)?;
+    let window = ShredWindow::open(
+        &shreds_dir,
+        bm_shred::WindowConfig {
+            ram_slots: 8192,
+            ram_bytes: shred_ram_bytes,
+        },
+        root,
+    )?;
     let bound = bm_shred::socket::bind(&gossip_table, tvu_ingress, tvu_recv_buffer_bytes)?;
     tracing::info!(bound = %bound.advertised, sockets = bound.sockets.len(), ?ingress, "TVU bound");
 

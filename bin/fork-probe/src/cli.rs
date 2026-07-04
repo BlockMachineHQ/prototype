@@ -135,14 +135,15 @@ pub struct CliArgs {
     )]
     pub shreds_dir: PathBuf,
 
-    /// Disk cap in bytes for the transient shred window (0 = unlimited).
+    /// Resident RAM budget in bytes for the shred window; the far-ahead lead
+    /// spills to disk (Zone C) once exceeded (0 = never spill).
     #[arg(
-        long = "shred-disk-cap",
-        env = "SHRED_DISK_CAP",
+        long = "shred-ram-bytes",
+        env = "SHRED_RAM_BYTES",
         help_heading = "TVU",
         default_value_t = 4 * 1024 * 1024 * 1024,
     )]
-    pub shred_disk_cap_bytes: u64,
+    pub shred_ram_bytes: u64,
 
     // ---- RPC bootstrap.
     /// Comma-separated full-RPC endpoint URLs for `getSlot` / `getSlotLeaders` /

@@ -1,10 +1,9 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Instant,
 };
 
 use solana_clock::Slot;
@@ -26,6 +25,21 @@ const DATA_SHRED_PARENT_OFFSET_END: usize = 85;
 /// one lost in transit.
 const CODING_NUM_DATA_OFFSET_START: usize = 83;
 const CODING_NUM_DATA_OFFSET_END: usize = 85;
+
+/// Storage sizing for the frontier-anchored resident shred ring. See
+/// `docs/design/frontier-anchored-shred-ring.md`.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowConfig {
+    /// Zone H width `K`: the slot span `(root, root + ram_slots]` whose shred
+    /// payloads are held RAM-resident so `take_slot` at the replay frontier never
+    /// faults to disk. Never spilled.
+    pub ram_slots: Slot,
+    /// Total resident RAM budget in bytes. When resident payloads exceed it, the
+    /// farthest-from-frontier slots ABOVE Zone H spill to disk (Zone C prefetch
+    /// overflow), which is the natural back-pressure that sheds far-ahead turbine.
+    /// `0` = unlimited (never spill; the whole window stays in RAM).
+    pub ram_bytes: u64,
+}
 
 #[derive(Clone)]
 pub struct ShredWindow {
@@ -88,27 +102,80 @@ type Result<T> = std::result::Result<T, WindowError>;
 struct WindowInner {
     root: Slot,
     segments_dir: PathBuf,
-    disk_cap_bytes: u64,
+    /// Zone H width `K` (see [`WindowConfig::ram_slots`]).
+    ram_slots: Slot,
+    /// Resident RAM budget in bytes (see [`WindowConfig::ram_bytes`]); 0 = unlimited.
+    ram_bytes: u64,
     active_segment: u64,
     active_size: u64,
     writer: BufWriter<File>,
     segments: BTreeMap<u64, SegmentMeta>,
     slots: BTreeMap<Slot, SlotMeta>,
+    /// On-disk (spilled Zone C) byte total.
     total_segment_bytes: u64,
+    /// In-RAM resident payload byte total (drives the spill decision + gauge).
+    resident_bytes: u64,
+    /// Slot numbers whose payloads are currently RAM-resident. Sorted, so the
+    /// farthest-from-frontier resident slot (spill victim) is `next_back()` in
+    /// O(log N), never an O(N) scan.
+    resident_slots: BTreeSet<Slot>,
+    /// Incomplete slots strictly above `root` — the repair backlog. Maintained
+    /// incrementally so `repair_targets` draws frontier-first in O(K) and the
+    /// incomplete gauge is O(1), replacing the old O(N) whole-map scans.
+    incomplete_above_root: BTreeSet<Slot>,
+    /// Count of COMPLETE slots strictly above `root` — the replay-ready backlog,
+    /// as an O(1) counter (was an O(N) filter+count).
+    complete_above_root: u64,
     /// Cumulative data shreds reconstructed by FEC recovery (observability).
     recovered_shreds: u64,
-    /// Cumulative slots dropped by the disk-cap guard (observability).
-    cap_evicted_slots: u64,
+    /// Cumulative Zone C → Zone H promotions (disk→RAM prefetch as root advances).
+    promotions: u64,
+    /// Cumulative `take_slot` reads that hit a still-spilled Zone-H slot (a
+    /// promotion race). A nonzero rate means `ram_slots` is too small for the
+    /// current lag/throughput — the K-ahead prefetch is not landing before replay.
+    prefetch_faults: u64,
     rs_cache: ReedSolomonCache,
-    /// Last time the disk-cap guard warned it could not evict without dropping
-    /// the replay frontier — rate-limits that warning off the per-append hot path.
-    last_cap_warn: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
 struct SegmentMeta {
     bytes: u64,
     live_shreds: usize,
+}
+
+/// Where a slot's data-shred payloads currently live. Zone H slots are
+/// `Resident` (RAM); far-ahead Zone C slots that overflowed the RAM budget are
+/// `Spilled` (disk pointers). A slot flips representation on spill/promote.
+#[derive(Debug)]
+enum SlotStore {
+    Resident(BTreeMap<u32, Vec<u8>>),
+    Spilled(BTreeMap<u32, ShredLocation>),
+}
+
+impl SlotStore {
+    fn is_resident(&self) -> bool {
+        matches!(self, SlotStore::Resident(_))
+    }
+
+    fn is_spilled(&self) -> bool {
+        matches!(self, SlotStore::Spilled(_))
+    }
+
+    /// Bytes held in RAM (0 for a spilled slot).
+    fn resident_bytes(&self) -> u64 {
+        match self {
+            SlotStore::Resident(map) => map.values().map(|p| p.len() as u64).sum(),
+            SlotStore::Spilled(_) => 0,
+        }
+    }
+
+    /// Disk locations, index-ordered (empty for a resident slot).
+    fn locations(&self) -> Vec<(u32, ShredLocation)> {
+        match self {
+            SlotStore::Spilled(map) => map.iter().map(|(&i, &l)| (i, l)).collect(),
+            SlotStore::Resident(_) => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -121,7 +188,7 @@ struct SlotMeta {
     highest_seen: u32,
     received: BTreeSet<u32>,
     completed_data_indexes: BTreeSet<u32>,
-    locations: BTreeMap<u32, ShredLocation>,
+    store: SlotStore,
     /// Erasure (FEC) sets keyed by `fec_set_index`, used only to drive
     /// Reed-Solomon recovery of missing data shreds; resolved sets free their
     /// buffers but the (small) bookkeeping is retained to drop late duplicates.
@@ -132,9 +199,9 @@ struct SlotMeta {
 /// One erasure (FEC) set — the data + coding shreds sharing a `fec_set_index`.
 /// Received payloads are buffered only until the set resolves (every data shred
 /// received, or the missing ones reconstructed from the coding shreds), then the
-/// buffer is freed. Recovered *data* shreds are written to disk via the normal
-/// data path so the rest of the window (completion, `take_slot`) treats them
-/// identically to received ones; coding shreds never touch disk.
+/// buffer is freed. Recovered *data* shreds are written to the slot's store via
+/// the normal data path so the rest of the window (completion, `take_slot`)
+/// treats them identically to received ones; coding shreds never persist.
 #[derive(Debug, Default)]
 struct FecBatch {
     /// Number of data shreds in the set — learned from a coding shred's header
@@ -158,7 +225,7 @@ struct ShredLocation {
 }
 
 impl ShredWindow {
-    pub fn open(path: impl AsRef<Path>, disk_cap_bytes: u64, root: Slot) -> Result<Self> {
+    pub fn open(path: impl AsRef<Path>, config: WindowConfig, root: Slot) -> Result<Self> {
         let dir = path.as_ref().to_path_buf();
         if dir.exists() {
             fs::remove_dir_all(&dir)?;
@@ -175,17 +242,22 @@ impl ShredWindow {
             inner: Arc::new(Mutex::new(WindowInner {
                 root,
                 segments_dir,
-                disk_cap_bytes,
+                ram_slots: config.ram_slots,
+                ram_bytes: config.ram_bytes,
                 active_segment,
                 active_size: 0,
                 writer,
                 segments,
                 slots: BTreeMap::new(),
                 total_segment_bytes: 0,
+                resident_bytes: 0,
+                resident_slots: BTreeSet::new(),
+                incomplete_above_root: BTreeSet::new(),
+                complete_above_root: 0,
                 recovered_shreds: 0,
-                cap_evicted_slots: 0,
+                promotions: 0,
+                prefetch_faults: 0,
                 rs_cache: ReedSolomonCache::default(),
-                last_cap_warn: None,
             })),
         })
     }
@@ -194,9 +266,19 @@ impl ShredWindow {
         self.inner.lock().unwrap().root
     }
 
-    /// On-disk size of the warm shred window (sum of live segment bytes).
+    /// On-disk size of the spilled (Zone C prefetch-overflow) shred window.
     pub fn disk_bytes(&self) -> u64 {
         self.inner.lock().unwrap().total_segment_bytes
+    }
+
+    /// In-RAM resident payload byte total (Zone H + un-spilled Zone C headroom).
+    pub fn resident_bytes(&self) -> u64 {
+        self.inner.lock().unwrap().resident_bytes
+    }
+
+    /// Number of RAM-resident slots (Zone H working set + un-spilled headroom).
+    pub fn resident_slots(&self) -> u64 {
+        self.inner.lock().unwrap().resident_slots.len() as u64
     }
 
     /// Cumulative data shreds reconstructed by FEC recovery.
@@ -204,50 +286,32 @@ impl ShredWindow {
         self.inner.lock().unwrap().recovered_shreds
     }
 
-    /// Cumulative slots dropped by the disk-cap guard.
-    pub fn cap_evicted_total(&self) -> u64 {
-        self.inner.lock().unwrap().cap_evicted_slots
+    /// Cumulative Zone C → Zone H promotions (disk→RAM prefetch).
+    pub fn promotions_total(&self) -> u64 {
+        self.inner.lock().unwrap().promotions
     }
 
-    /// Bytes the window is currently over its disk cap (0 if under cap or
-    /// uncapped). Nonzero means the frontier-safe guard is tolerating overage
-    /// because the lowest retained slot is still owed to replay.
-    pub fn cap_overage_bytes(&self) -> u64 {
-        let inner = self.inner.lock().unwrap();
-        if inner.disk_cap_bytes > 0 {
-            inner
-                .total_segment_bytes
-                .saturating_sub(inner.disk_cap_bytes)
-        } else {
-            0
-        }
+    /// Cumulative `take_slot` reads that faulted to disk for a not-yet-promoted
+    /// Zone-H slot (a promotion race). Should stay ~0; nonzero ⇒ `ram_slots` too small.
+    pub fn prefetch_faults_total(&self) -> u64 {
+        self.inner.lock().unwrap().prefetch_faults
     }
 
-    /// Incomplete slots above the replay root — the repair backlog.
+    /// Incomplete slots above the replay root — the repair backlog. O(1).
     pub fn incomplete_slots(&self) -> u64 {
-        let inner = self.inner.lock().unwrap();
-        inner
-            .slots
-            .iter()
-            .filter(|(slot, meta)| **slot > inner.root && !meta.is_complete())
-            .count() as u64
+        self.inner.lock().unwrap().incomplete_above_root.len() as u64
     }
 
     /// Complete slots above the replay root — the replay-ready backlog. During
     /// the bootstrap spool (root pinned at the snapshot slot, replay not yet
     /// running) this is how much of the `[S, tip]` gap repair has already made
     /// replayable; it should climb toward the live span as backfill closes the
-    /// gap, which is the bootstrap go/no-go signal.
+    /// gap, which is the bootstrap go/no-go signal. O(1).
     pub fn complete_slots_above_root(&self) -> u64 {
-        let inner = self.inner.lock().unwrap();
-        inner
-            .slots
-            .iter()
-            .filter(|(slot, meta)| **slot > inner.root && meta.is_complete())
-            .count() as u64
+        self.inner.lock().unwrap().complete_above_root
     }
 
-    /// Highest tracked slot minus root — how far the on-disk window stretches.
+    /// Highest tracked slot minus root — how far the window stretches. O(log N).
     pub fn span_slots(&self) -> u64 {
         let inner = self.inner.lock().unwrap();
         inner
@@ -264,88 +328,113 @@ impl ShredWindow {
     }
 
     pub fn take_slot(&self, slot: Slot) -> Result<Option<(Slot, Vec<Entry>)>> {
-        let (parent_slot, completed_data_indexes, locations, segments_dir) = {
+        // Extract the completed slot under the lock. Zone H is RAM-resident so the
+        // common path moves the payloads straight out with no disk touch; only a
+        // not-yet-promoted spilled slot (a rare promotion race) reads disk, and
+        // that read happens AFTER the lock is released.
+        enum Source {
+            Ram(Vec<Vec<u8>>),
+            Disk(Vec<(u32, ShredLocation)>, PathBuf),
+        }
+        let (parent_slot, completed_data_indexes, source) = {
             let mut inner = self.inner.lock().unwrap();
-            inner.writer.flush()?;
-            let Some(meta) = inner.slots.remove(&slot) else {
+            let Some(meta) = inner.slots.get(&slot) else {
                 return Ok(None);
             };
             if !meta.is_complete() {
-                inner.slots.insert(slot, meta);
                 return Err(WindowError::IncompleteSlot { slot });
             }
-            let locations: Vec<_> = meta
-                .locations
-                .iter()
-                .map(|(&index, &loc)| (index, loc))
-                .collect();
-            let completed_data_indexes = meta.completed_data_indexes.clone();
+            let meta = inner.slots.remove(&slot).expect("slot present above");
+            inner.note_removed(slot, &meta);
             let parent_slot = meta
                 .parent_slot
                 .expect("complete slot has data shred 0, which carries the parent");
-            (
-                parent_slot,
-                completed_data_indexes,
-                locations,
-                inner.segments_dir.clone(),
-            )
+            let completed_data_indexes = meta.completed_data_indexes.clone();
+            let source = match meta.store {
+                SlotStore::Resident(map) => Source::Ram(map.into_values().collect()),
+                SlotStore::Spilled(map) => {
+                    inner.prefetch_faults = inner.prefetch_faults.saturating_add(1);
+                    inner.writer.flush()?;
+                    let locations = map.iter().map(|(&i, &l)| (i, l)).collect();
+                    Source::Disk(locations, inner.segments_dir.clone())
+                }
+            };
+            (parent_slot, completed_data_indexes, source)
         };
 
-        let payloads = read_payloads(&segments_dir, &locations)?;
-        self.inner
-            .lock()
-            .unwrap()
-            .remove_slot_locations(&locations)?;
+        let payloads = match source {
+            Source::Ram(payloads) => payloads,
+            Source::Disk(locations, segments_dir) => {
+                let payloads = read_payloads(&segments_dir, &locations)?;
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .remove_slot_locations(&locations)?;
+                payloads
+            }
+        };
         let entries = decode_slot_entries(slot, payloads, &completed_data_indexes)?;
         Ok(Some((parent_slot, entries)))
     }
 
-    /// Decode a COMPLETE slot's entries WITHOUT consuming it — the slot's shreds
-    /// stay on disk and in the window for the real `take_slot` at replay. Used to
-    /// harvest vote transactions from blocks buffered AHEAD of the replay frontier
-    /// (fork-choice confirmation), at the cost of a second deshred of those slots.
-    /// Returns `None` when the slot is absent or not yet complete — there are no
-    /// votes to harvest from it yet.
+    /// Decode a COMPLETE slot's entries WITHOUT consuming it — the slot stays in
+    /// the window for the real `take_slot` at replay. Used to harvest vote
+    /// transactions from blocks buffered AHEAD of the replay frontier (fork-choice
+    /// confirmation), at the cost of a second deshred of those slots. The harvest
+    /// window sits within Zone H, so this is normally a RAM read. Returns `None`
+    /// when the slot is absent or not yet complete.
     pub fn peek_entries(&self, slot: Slot) -> Result<Option<Vec<Entry>>> {
-        let (completed_data_indexes, locations, segments_dir) = {
+        enum Source {
+            Ram(Vec<Vec<u8>>),
+            Disk(Vec<(u32, ShredLocation)>, PathBuf),
+        }
+        let (completed_data_indexes, source) = {
             let mut inner = self.inner.lock().unwrap();
-            inner.writer.flush()?;
             let Some(meta) = inner.slots.get(&slot) else {
                 return Ok(None);
             };
             if !meta.is_complete() {
                 return Ok(None);
             }
-            let locations: Vec<_> = meta
-                .locations
-                .iter()
-                .map(|(&index, &loc)| (index, loc))
-                .collect();
-            (
-                meta.completed_data_indexes.clone(),
-                locations,
-                inner.segments_dir.clone(),
-            )
+            let completed_data_indexes = meta.completed_data_indexes.clone();
+            let source = match &meta.store {
+                SlotStore::Resident(map) => Source::Ram(map.values().cloned().collect()),
+                SlotStore::Spilled(map) => {
+                    let locations = map.iter().map(|(&i, &l)| (i, l)).collect();
+                    let dir = inner.segments_dir.clone();
+                    inner.writer.flush()?;
+                    Source::Disk(locations, dir)
+                }
+            };
+            (completed_data_indexes, source)
         };
-        let payloads = read_payloads(&segments_dir, &locations)?;
+        let payloads = match source {
+            Source::Ram(payloads) => payloads,
+            Source::Disk(locations, segments_dir) => read_payloads(&segments_dir, &locations)?,
+        };
         let entries = decode_slot_entries(slot, payloads, &completed_data_indexes)?;
         Ok(Some(entries))
     }
 
     pub fn prune_below(&self, root: Slot) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
+        let old_root = inner.root;
         inner.root = root;
         let to_remove: Vec<_> = inner.slots.range(..=root).map(|(&slot, _)| slot).collect();
         for slot in to_remove {
             if let Some(meta) = inner.slots.remove(&slot) {
-                let locations: Vec<_> = meta
-                    .locations
-                    .iter()
-                    .map(|(&index, &loc)| (index, loc))
-                    .collect();
-                inner.remove_slot_locations(&locations)?;
+                inner.note_removed(slot, &meta);
+                let locations = meta.store.locations();
+                if !locations.is_empty() {
+                    inner.remove_slot_locations(&locations)?;
+                }
             }
         }
+        // Root advanced: any slot that just crossed `root + K` from Zone C into
+        // Zone H must be promoted disk→RAM. This read is a prefetch — the slot is
+        // K slots ahead of what replay consumes next — so it never blocks the
+        // frontier's own `take_slot`. See docs/design/frontier-anchored-shred-ring.md.
+        inner.promote_new_zone_h(old_root)?;
         Ok(())
     }
 
@@ -355,14 +444,16 @@ impl ShredWindow {
     /// confirmed edge is provably absent on the canonical fork, so those slots are
     /// excluded from repair, and forward probing starts above the confirmed tip
     /// instead of root+1 — this is what stops repair endlessly chasing
-    /// cluster-skipped slots. `heaviest_chain` is the heaviest fork-choice chain
-    /// from root; targets whose parent lies on it (plus the forward probe) are
-    /// emitted FIRST, so the caller's bounded per-tick request budget is spent on
-    /// the likely-canonical fork before any dead-fork remnant — agave's
-    /// `get_best_orphans`/`get_best_shreds` weighted traversal
-    /// (`repair_weighted_traversal.rs`) reduced to chain membership. Pass empty
-    /// slices (bootstrap, no fork choice) to get the legacy root-anchored blind
-    /// probe with no reordering.
+    /// cluster-skipped slots.
+    ///
+    /// Targets are drawn frontier-first (ascending from root) from the maintained
+    /// `incomplete_above_root` index, so the resident working set `(root, root+K]`
+    /// is served before any far-ahead Zone C slot, and leftover budget then
+    /// pre-completes the nearest Zone C — all in O(max_slots·log N), never the old
+    /// O(N) whole-map scan under the lock. `heaviest_chain` is accepted for
+    /// caller-compatibility but no longer reorders targets: ascending-from-frontier
+    /// already prioritizes the canonical near-frontier chain. Pass empty slices
+    /// (bootstrap, no fork choice) for the legacy root-anchored blind probe.
     pub fn repair_targets(
         &self,
         max_slots: usize,
@@ -371,6 +462,7 @@ impl ShredWindow {
         heaviest_chain: &[Slot],
         confirmed_chain: &[Slot],
     ) -> Vec<RepairTarget> {
+        let _ = heaviest_chain;
         let inner = self.inner.lock().unwrap();
 
         // Provably-skipped interior of the confirmed chain + the confirmed tip
@@ -387,43 +479,28 @@ impl ShredWindow {
                 skipped.insert(gap);
             }
         }
-        let heaviest: HashSet<Slot> = heaviest_chain.iter().copied().collect();
 
-        let mut wanted: BTreeSet<Slot> = inner
-            .slots
-            .iter()
-            .filter_map(|(&slot, meta)| {
-                (!meta.is_complete() && slot > inner.root && !skipped.contains(&slot))
-                    .then_some(slot)
-            })
-            .collect();
-
-        for meta in inner.slots.values() {
-            if let Some(parent_slot) = meta.parent_slot
-                && parent_slot > inner.root
-                && !skipped.contains(&parent_slot)
-            {
-                match inner.slots.get(&parent_slot) {
-                    Some(parent) if parent.is_complete() => {}
-                    _ => {
-                        wanted.insert(parent_slot);
-                    }
-                }
+        // Known-incomplete slots, frontier-first. Bounded to `max_slots` lowest so
+        // this stays O(max_slots), not O(backlog).
+        let mut wanted: BTreeSet<Slot> = BTreeSet::new();
+        for &slot in inner
+            .incomplete_above_root
+            .range(inner.root.saturating_add(1)..)
+        {
+            if skipped.contains(&slot) {
+                continue;
+            }
+            wanted.insert(slot);
+            if wanted.len() >= max_slots {
+                break;
             }
         }
 
         // Frontier probe: proactively target the next `frontier_probe` *unknown*
-        // slots just above the confirmed tip. Without this an empty window never
-        // bootstraps — `repair_targets` would only ever expand slots we already
-        // hold a shred for, but on a fresh snapshot nothing seeds the window (live
-        // turbine is out of the prefilter range), so replay can never advance past
-        // the snapshot slot. These slots hit the `else` arm below → a
-        // HighestWindowIndex(slot, 0) probe; responders reveal which slots exist
-        // (mainnet skips some), and the real next slot's parent pointer lets the
-        // replay feed step over any skipped numbers. Anchoring at the confirmed
-        // tip (not root) means once the canonical chain confirms past a skipped
-        // run, the probe marches forward instead of re-probing the dead gap every
-        // tick. The window slides forward automatically as replay advances root.
+        // slots just above the confirmed tip so an empty/near-frontier window keeps
+        // discovering forward. These are the lowest-numbered targets, so merging
+        // them into `wanted` and taking `max_slots` ascending keeps them ahead of
+        // any far-ahead known-incomplete slot — frontier-first by construction.
         let mut probe: BTreeSet<Slot> = BTreeSet::new();
         let mut slot = confirmed_tip.saturating_add(1);
         let mut probed = 0usize;
@@ -439,28 +516,8 @@ impl ShredWindow {
             scanned += 1;
         }
 
-        // Order heaviest-fork-first: a wanted slot is high priority if it extends
-        // the heaviest chain (its parent is on that chain) or it is a forward
-        // probe; everything else (dead-fork remnants, unknown parents) trails. The
-        // caller drains targets in order against a fixed per-tick request budget,
-        // so this is what starves dead forks of repair bandwidth.
-        let is_priority = |slot: Slot| -> bool {
-            if probe.contains(&slot) {
-                return true;
-            }
-            match inner.slots.get(&slot).and_then(|meta| meta.parent_slot) {
-                Some(parent) => heaviest.contains(&parent),
-                None => false,
-            }
-        };
-        let (mut priority, mut rest): (Vec<Slot>, Vec<Slot>) =
-            wanted.into_iter().partition(|&slot| is_priority(slot));
-        priority.sort_unstable();
-        rest.sort_unstable();
-
-        priority
+        wanted
             .into_iter()
-            .chain(rest)
             .take(max_slots)
             .map(|slot| {
                 if let Some(meta) = inner.slots.get(&slot) {
@@ -483,6 +540,9 @@ impl ShredWindow {
                         missing,
                     }
                 } else {
+                    // Probe target (unknown slot): a HighestWindowIndex(slot, 0)
+                    // request discovers whether it exists + its last index.
+                    let _ = probe.contains(&slot);
                     RepairTarget {
                         slot,
                         highest_request_index: Some(0),
@@ -520,41 +580,58 @@ impl WindowInner {
         }
 
         // A newly recorded shred may complete its erasure set — reconstruct the
-        // missing data shreds and land them on disk like received ones.
+        // missing data shreds and store them like received ones.
         self.try_recover(slot, fec_set_index)?;
 
         let meta = self.slots.get_mut(&slot).expect("slot recorded above");
-        let result = if meta.is_complete() && !meta.completion_sent {
+        let completed_now = meta.is_complete() && !meta.completion_sent;
+        let parent_slot = meta.parent_slot;
+        if completed_now {
             meta.completion_sent = true;
-            let parent_slot = meta
-                .parent_slot
-                .expect("complete slot has data shred 0, which carries the parent");
-            InsertResult::Completed(SlotComplete { slot, parent_slot })
-        } else {
-            InsertResult::Inserted
-        };
+        }
+        if completed_now {
+            // incomplete → complete transition (maintains the O(1) gauges).
+            if self.incomplete_above_root.remove(&slot) {
+                self.complete_above_root = self.complete_above_root.saturating_add(1);
+            }
+        }
 
-        self.enforce_disk_cap()?;
-        Ok(result)
+        self.enforce_ram_budget()?;
+
+        if completed_now {
+            let parent_slot =
+                parent_slot.expect("complete slot has data shred 0, which carries the parent");
+            Ok(InsertResult::Completed(SlotComplete { slot, parent_slot }))
+        } else {
+            Ok(InsertResult::Inserted)
+        }
     }
 
+    /// Ensure a slot exists (created RAM-resident + registered in the maintained
+    /// indexes) and return a mutable handle to it.
     fn ensure_slot(&mut self, slot: Slot) -> &mut SlotMeta {
+        // Register a brand-new slot in the maintained indexes (incomplete +
+        // resident) before creating it. New slots are always born RAM-resident.
+        if !self.slots.contains_key(&slot) {
+            self.incomplete_above_root.insert(slot);
+            self.resident_slots.insert(slot);
+        }
         self.slots.entry(slot).or_insert_with(|| SlotMeta {
             parent_slot: None,
             last_index: None,
             highest_seen: 0,
             received: BTreeSet::new(),
             completed_data_indexes: BTreeSet::new(),
-            locations: BTreeMap::new(),
+            store: SlotStore::Resident(BTreeMap::new()),
             batches: BTreeMap::new(),
             completion_sent: false,
         })
     }
 
-    /// Record a data shred (received via turbine/repair, or FEC-recovered):
-    /// append it to disk and update the slot's index/parent/completion state.
-    /// Recovered shreds reach here too, so this is the single place a data shred
-    /// becomes part of the window.
+    /// Record a data shred (received via turbine/repair, or FEC-recovered): store
+    /// its payload (RAM for a resident slot, disk for a spilled one) and update the
+    /// slot's index/parent/completion state. Recovered shreds reach here too, so
+    /// this is the single place a data shred becomes part of the window.
     fn record_data(
         &mut self,
         slot: Slot,
@@ -589,14 +666,30 @@ impl WindowInner {
             }
         }
 
-        let location = self.append_payload(slot, index, flags, payload)?;
-        let meta = self.ensure_slot(slot);
+        // Store the payload where the slot currently lives: append to disk if it
+        // has already spilled to Zone C, else keep it RAM-resident (the default;
+        // new slots are created resident and inserts never block).
+        let is_spilled = self.slots.get(&slot).is_some_and(|m| m.store.is_spilled());
+        if is_spilled {
+            let location = self.append_payload(slot, index, flags, payload)?;
+            if let SlotStore::Spilled(map) = &mut self.slots.get_mut(&slot).unwrap().store {
+                map.insert(index, location);
+            }
+        } else {
+            let added = payload.len() as u64;
+            let meta = self.ensure_slot(slot);
+            if let SlotStore::Resident(map) = &mut meta.store {
+                map.insert(index, payload.to_vec());
+            }
+            self.resident_bytes = self.resident_bytes.saturating_add(added);
+        }
+
+        let meta = self.slots.get_mut(&slot).expect("slot recorded above");
         if meta.parent_slot.is_none() {
             meta.parent_slot = Some(parent_slot);
         }
         meta.highest_seen = meta.highest_seen.max(index);
         meta.received.insert(index);
-        meta.locations.insert(index, location);
         if flags.contains(ShredFlags::DATA_COMPLETE_SHRED) {
             meta.completed_data_indexes.insert(index);
         }
@@ -619,7 +712,7 @@ impl WindowInner {
     }
 
     /// Record a coding shred — buffered in memory for FEC recovery only, never
-    /// written to disk. Learns the set's data count from the coding header.
+    /// persisted. Learns the set's data count from the coding header.
     fn record_coding(
         &mut self,
         slot: Slot,
@@ -644,9 +737,9 @@ impl WindowInner {
     }
 
     /// Reed-Solomon recover an erasure set's missing data shreds once enough of
-    /// its shreds (data + coding) have arrived, then land each reconstructed data
-    /// shred on disk via [`Self::record_data`]. A no-op until the set is both
-    /// recoverable and actually missing data.
+    /// its shreds (data + coding) have arrived, then store each reconstructed data
+    /// shred via [`Self::record_data`]. A no-op until the set is both recoverable
+    /// and actually missing data.
     fn try_recover(&mut self, slot: Slot, fec_set_index: u32) -> Result<()> {
         let recovered: Vec<Vec<u8>> = {
             let Some(meta) = self.slots.get_mut(&slot) else {
@@ -766,70 +859,132 @@ impl WindowInner {
         Ok(())
     }
 
-    fn enforce_disk_cap(&mut self) -> Result<()> {
-        if self.disk_cap_bytes == 0 {
+    /// Shed RAM pressure by spilling the farthest-from-frontier resident slots
+    /// ABOVE Zone H to disk until the resident budget is met. Zone H
+    /// `(root, root+K]` is sacrosanct and never spilled — the working set's
+    /// residency (and thus `take_slot`'s no-fault guarantee) does not depend on how
+    /// far behind replay is. The victim is `resident_slots.next_back()` (O(log N)),
+    /// never an O(N) scan.
+    fn enforce_ram_budget(&mut self) -> Result<()> {
+        if self.ram_bytes == 0 {
             return Ok(());
         }
-        while self.total_segment_bytes > self.disk_cap_bytes {
-            let Some((&slot, _)) = self.slots.iter().next() else {
+        let zone_h_top = self.root.saturating_add(self.ram_slots);
+        while self.resident_bytes > self.ram_bytes {
+            let Some(&victim) = self
+                .resident_slots
+                .range(zone_h_top.saturating_add(1)..)
+                .next_back()
+            else {
+                // Nothing resident above Zone H to shed — the resident set is all
+                // Zone H (sacrosanct). Tolerate the overage rather than evict the
+                // working set.
                 break;
             };
-            // Frontier-safety: only slots at or below `root` have been replayed
-            // (or were never replayable) and are safe to drop to reclaim old
-            // segments. A slot ABOVE `root` is still owed to the replay feed —
-            // evicting it would silently drop the replay frontier (a hole the
-            // feed builds later state on), which is exactly the corruption the
-            // original unconditional evict-lowest caused. Per fidelity
-            // discipline we refuse, tolerate the overage, and warn that the cap
-            // is undersized for the live `[root, tip]` window. (The only way to
-            // free disk is to drop the oldest — i.e. lowest — slots, since their
-            // shreds live in the reclaimable non-active segments; reclaiming
-            // here without dropping the frontier would require segment
-            // compaction, which is not silent-safe and out of scope.)
-            if slot > self.root {
-                self.warn_cap_exceeded(slot);
-                break;
-            }
-            let Some(meta) = self.slots.remove(&slot) else {
-                break;
+            self.spill_slot(victim)?;
+        }
+        Ok(())
+    }
+
+    /// Move one resident slot's payloads RAM→disk (Zone C prefetch-overflow).
+    fn spill_slot(&mut self, slot: Slot) -> Result<()> {
+        let payloads: Vec<(u32, Vec<u8>)> = {
+            let Some(meta) = self.slots.get_mut(&slot) else {
+                self.resident_slots.remove(&slot);
+                return Ok(());
             };
-            self.cap_evicted_slots = self.cap_evicted_slots.saturating_add(1);
-            let before = self.total_segment_bytes;
-            let locations: Vec<_> = meta
-                .locations
-                .iter()
-                .map(|(&index, &loc)| (index, loc))
-                .collect();
-            self.remove_slot_locations(&locations)?;
-            if self.total_segment_bytes == before && self.slots.is_empty() {
-                break;
+            let SlotStore::Resident(map) = &mut meta.store else {
+                self.resident_slots.remove(&slot);
+                return Ok(());
+            };
+            let taken = std::mem::take(map);
+            meta.store = SlotStore::Spilled(BTreeMap::new());
+            taken.into_iter().collect()
+        };
+        let freed: u64 = payloads.iter().map(|(_, p)| p.len() as u64).sum();
+        self.resident_bytes = self.resident_bytes.saturating_sub(freed);
+        self.resident_slots.remove(&slot);
+        for (index, payload) in payloads {
+            let flags = layout::get_flags(&payload).unwrap_or_else(|_| ShredFlags::empty());
+            let location = self.append_payload(slot, index, flags, &payload)?;
+            if let Some(SlotStore::Spilled(map)) = self.slots.get_mut(&slot).map(|m| &mut m.store) {
+                map.insert(index, location);
             }
         }
         Ok(())
     }
 
-    /// Rate-limited (10 s) warning that the disk cap is exceeded but the lowest
-    /// retained slot is above the replay root, so evicting it would corrupt
-    /// replay. Off the per-append hot path via `last_cap_warn`.
-    fn warn_cap_exceeded(&mut self, frontier_slot: Slot) {
-        const WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
-        let now = Instant::now();
-        let due = self
-            .last_cap_warn
-            .is_none_or(|last| now.duration_since(last) >= WARN_INTERVAL);
-        if !due {
-            return;
+    /// Promote every spilled slot that just crossed `root + K` into Zone H after
+    /// the root advanced from `old_root`. Reads each slot's payloads disk→RAM (a
+    /// K-ahead prefetch, off the frontier's `take_slot` hot path).
+    fn promote_new_zone_h(&mut self, old_root: Slot) -> Result<()> {
+        let old_top = old_root.saturating_add(self.ram_slots);
+        let new_top = self.root.saturating_add(self.ram_slots);
+        if new_top <= old_top {
+            return Ok(());
         }
-        self.last_cap_warn = Some(now);
-        tracing::warn!(
-            used_bytes = self.total_segment_bytes,
-            cap_bytes = self.disk_cap_bytes,
-            root = self.root,
-            frontier_slot,
-            "shred window over disk cap but the lowest retained slot is above the replay \
-             root — refusing to evict the replay frontier; raise --shred-disk-cap (disk \
-             will exceed the cap until replay advances the root)",
-        );
+        let candidates: Vec<Slot> = self
+            .slots
+            .range(old_top.saturating_add(1)..=new_top)
+            .filter(|(_, meta)| meta.store.is_spilled())
+            .map(|(&slot, _)| slot)
+            .collect();
+        for slot in candidates {
+            self.promote_slot(slot)?;
+        }
+        Ok(())
+    }
+
+    fn promote_slot(&mut self, slot: Slot) -> Result<()> {
+        let locations = match self.slots.get(&slot) {
+            Some(meta) if meta.store.is_spilled() => meta.store.locations(),
+            _ => return Ok(()),
+        };
+        if locations.is_empty() {
+            // Spilled bookkeeping with no persisted payloads (e.g. a coding-only
+            // slot) — just flip it back to resident so future data lands in RAM.
+            if let Some(meta) = self.slots.get_mut(&slot) {
+                meta.store = SlotStore::Resident(BTreeMap::new());
+            }
+            self.resident_slots.insert(slot);
+            return Ok(());
+        }
+        self.writer.flush()?;
+        let payloads = read_payloads(&self.segments_dir, &locations)?;
+        let mut map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        let mut bytes = 0u64;
+        for payload in payloads {
+            let Some(index) = layout::get_index(&payload) else {
+                continue;
+            };
+            bytes += payload.len() as u64;
+            map.insert(index, payload);
+        }
+        self.remove_slot_locations(&locations)?;
+        if let Some(meta) = self.slots.get_mut(&slot) {
+            meta.store = SlotStore::Resident(map);
+        }
+        self.resident_bytes = self.resident_bytes.saturating_add(bytes);
+        self.resident_slots.insert(slot);
+        self.promotions = self.promotions.saturating_add(1);
+        Ok(())
+    }
+
+    /// Adjust the maintained indexes for a slot being removed from the window
+    /// (consumed by `take_slot`, pruned below root). Disk cleanup (for a spilled
+    /// slot) is the caller's responsibility via `remove_slot_locations`.
+    fn note_removed(&mut self, slot: Slot, meta: &SlotMeta) {
+        if meta.is_complete() {
+            self.complete_above_root = self.complete_above_root.saturating_sub(1);
+        } else {
+            self.incomplete_above_root.remove(&slot);
+        }
+        if meta.store.is_resident() {
+            self.resident_slots.remove(&slot);
+            self.resident_bytes = self
+                .resident_bytes
+                .saturating_sub(meta.store.resident_bytes());
+        }
     }
 
     fn remove_slot_locations(&mut self, locations: &[(u32, ShredLocation)]) -> Result<()> {
@@ -967,6 +1122,14 @@ mod tests {
 
     use super::*;
 
+    /// Unlimited-RAM window: everything stays resident, nothing spills to disk.
+    fn ram_only(ram_slots: Slot) -> WindowConfig {
+        WindowConfig {
+            ram_slots,
+            ram_bytes: 0,
+        }
+    }
+
     #[test]
     fn completes_out_of_order_and_decodes_once() {
         let dir = temp_dir();
@@ -1045,7 +1208,7 @@ mod tests {
     #[test]
     fn fec_recovery_reconstructs_missing_data_shred() {
         let dir = temp_dir();
-        let window = ShredWindow::open(&dir, 1024 * 1024, 12).unwrap();
+        let window = ShredWindow::open(&dir, ram_only(1024), 12).unwrap();
         let keypair = Keypair::new();
         let shredder = Shredder::new(13, 12, 0, 0).unwrap();
         let entries = vec![
@@ -1085,7 +1248,7 @@ mod tests {
         );
 
         // The coding shreds let Reed-Solomon rebuild the dropped data shred,
-        // which completes the slot and is itself decodable off disk.
+        // which completes the slot and is itself decodable.
         for shred in &coding {
             if let InsertResult::Completed(c) = window.insert_payload(shred.payload()).unwrap() {
                 completed = Some(c);
@@ -1108,7 +1271,7 @@ mod tests {
     #[test]
     fn frontier_probe_seeds_empty_window() {
         let dir = temp_dir();
-        let window = ShredWindow::open(&dir, 1024 * 1024, 100).unwrap();
+        let window = ShredWindow::open(&dir, ram_only(1024), 100).unwrap();
 
         // Without a probe an empty window has nothing to repair → no bootstrap.
         assert!(window.repair_targets(128, 16, 0, &[], &[]).is_empty());
@@ -1139,7 +1302,7 @@ mod tests {
     fn repair_targets_skip_confirmed_gaps_and_probe_above_tip() {
         let dir = temp_dir();
         // Root 100; the confirmed chain has stepped 100 → 105 (101-104 skipped).
-        let window = ShredWindow::open(&dir, 1024 * 1024, 100).unwrap();
+        let window = ShredWindow::open(&dir, ram_only(1024), 100).unwrap();
         let confirmed = [100u64, 105];
 
         // Probe targets the next unknown slots ABOVE the confirmed tip (105),
@@ -1152,46 +1315,110 @@ mod tests {
     }
 
     #[test]
-    fn disk_cap_never_evicts_above_root() {
+    fn repair_targets_are_frontier_first_over_known_incomplete() {
         let dir = temp_dir();
-        // A 1-byte cap puts the window "over cap" the instant any shred lands,
-        // so enforce_disk_cap runs on every append. Root is 100; slot 101 is the
-        // replay frontier the feed will consume next.
-        let window = ShredWindow::open(&dir, 1, 100).unwrap();
-        let keypair = Keypair::new();
-        let shredder = Shredder::new(101, 100, 0, 0).unwrap();
-        let entries = vec![
-            Entry::new(&Hash::default(), 1, Vec::new()),
-            Entry::new(&Hash::default(), 2, Vec::new()),
-        ];
-        let (data, _) = shredder.entries_to_merkle_shreds_for_tests(
-            &keypair,
-            &entries,
-            true,
-            Hash::default(),
-            0,
-            0,
-            &ReedSolomonCache::default(),
-            &mut ProcessShredsStats::default(),
-        );
+        // Root 100. Seed two incomplete slots (only shred 0, no LAST) far apart so
+        // both stay known-incomplete; repair must return them ascending (nearest
+        // to the frontier first), ahead of the forward probe's higher slots.
+        let window = ShredWindow::open(&dir, ram_only(8192), 100).unwrap();
+        for slot in [140u64, 105] {
+            let (_, data, _) = build_shreds(slot, slot - 1, false, 0);
+            window.insert_payload(data[0].payload()).unwrap();
+        }
+        let targets = window.repair_targets(3, 16, 1, &[], &[]);
+        let slots: Vec<_> = targets.iter().map(|t| t.slot).collect();
+        // 101 (probe, just above root) then 105 then 140 — strictly ascending.
+        assert_eq!(slots, vec![101, 105, 140]);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
-        let mut completed = false;
-        for shred in &data {
-            if let InsertResult::Completed(_) = window.insert_payload(shred.payload()).unwrap() {
-                completed = true;
-            }
+    #[test]
+    fn spills_farthest_and_keeps_zone_h_resident() {
+        let dir = temp_dir();
+        // K = 4, tiny RAM budget so any lead beyond Zone H spills. Root 100.
+        let config = WindowConfig {
+            ram_slots: 4,
+            ram_bytes: 4096,
+        };
+        let window = ShredWindow::open(&dir, config, 100).unwrap();
+
+        // Complete a near-frontier slot (Zone H: 101 <= 100+4) and a far one
+        // (Zone C: 200 > 104). The far slot must spill; the Zone H slot must not.
+        let (_, near_data, near_entries) = build_shreds(101, 100, true, 0);
+        let (_, far_data, _) = build_shreds(200, 199, true, 0);
+        for shred in near_data.iter().chain(far_data.iter()) {
+            window.insert_payload(shred.payload()).unwrap();
         }
 
-        // Despite being permanently over the disk cap, slot 101 (above root) was
-        // never evicted: it still completes and decodes off disk. The original
-        // unconditional evict-lowest would have dropped it (the frontier) mid-fill.
+        // Far slot spilled to disk; near slot stayed RAM-resident.
+        assert!(window.disk_bytes() > 0, "far Zone C slot should have spilled");
         assert!(
-            completed,
-            "a slot above root must complete, not be evicted under cap pressure"
+            window.resident_slots() >= 1,
+            "the Zone H slot must stay resident"
         );
-        let (parent, decoded) = window.take_slot(101).unwrap().unwrap();
-        assert_eq!(parent, 100);
+
+        // The Zone H slot decodes with no promotion; the spilled slot still
+        // decodes off disk (a promotion race take path).
+        let (_, decoded) = window.take_slot(101).unwrap().unwrap();
+        assert_eq!(decoded, near_entries);
+        assert!(window.take_slot(200).unwrap().is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn promotes_spilled_slot_into_zone_h_as_root_advances() {
+        let dir = temp_dir();
+        // K = 2, tiny budget. Root 100; slot 105 starts in Zone C (>102) and
+        // spills. Advancing root to 104 pulls 105 into Zone H (<=106) → promote.
+        let config = WindowConfig {
+            ram_slots: 2,
+            ram_bytes: 1,
+        };
+        let window = ShredWindow::open(&dir, config, 100).unwrap();
+        let (_, data, entries) = build_shreds(105, 104, true, 0);
+        for shred in &data {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        assert!(window.disk_bytes() > 0, "slot 105 should spill in Zone C");
+        assert_eq!(window.promotions_total(), 0);
+
+        // Advance the frontier so 105 enters Zone H.
+        window.prune_below(104).unwrap();
+        assert_eq!(window.promotions_total(), 1, "105 should promote to Zone H");
+
+        let (_, decoded) = window.take_slot(105).unwrap().unwrap();
         assert_eq!(decoded, entries);
+        // A resident take never counts a prefetch fault.
+        assert_eq!(window.prefetch_faults_total(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn maintained_indexes_track_incomplete_and_complete_counts() {
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 100).unwrap();
+
+        // An incomplete slot (shred 0, no LAST) bumps the incomplete gauge only.
+        let (_, incomplete, _) = build_shreds(150, 149, false, 0);
+        window.insert_payload(incomplete[0].payload()).unwrap();
+        assert_eq!(window.incomplete_slots(), 1);
+        assert_eq!(window.complete_slots_above_root(), 0);
+
+        // A fully-received slot flips to the complete gauge.
+        let (_, complete, _) = build_shreds(110, 109, true, 0);
+        for shred in &complete {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        assert_eq!(window.complete_slots_above_root(), 1);
+        assert_eq!(window.incomplete_slots(), 1);
+
+        // Consuming the complete slot decrements the complete gauge.
+        window.take_slot(110).unwrap().unwrap();
+        assert_eq!(window.complete_slots_above_root(), 0);
+
+        // Pruning past the incomplete slot drops it from the incomplete gauge.
+        window.prune_below(150).unwrap();
+        assert_eq!(window.incomplete_slots(), 0);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1207,14 +1434,12 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    fn test_window_with_shreds(
-        dir: &Path,
+    fn build_shreds(
         slot: Slot,
         parent: Slot,
         is_last_in_slot: bool,
         next_shred_index: u32,
-    ) -> (ShredWindow, Vec<Shred>, Vec<Entry>) {
-        let window = ShredWindow::open(dir, 1024 * 1024, parent).unwrap();
+    ) -> (Keypair, Vec<Shred>, Vec<Entry>) {
         let keypair = Keypair::new();
         let shredder = Shredder::new(slot, parent, 0, 0).unwrap();
         let entries = vec![
@@ -1231,6 +1456,18 @@ mod tests {
             &ReedSolomonCache::default(),
             &mut ProcessShredsStats::default(),
         );
+        (keypair, data, entries)
+    }
+
+    fn test_window_with_shreds(
+        dir: &Path,
+        slot: Slot,
+        parent: Slot,
+        is_last_in_slot: bool,
+        next_shred_index: u32,
+    ) -> (ShredWindow, Vec<Shred>, Vec<Entry>) {
+        let window = ShredWindow::open(dir, ram_only(8192), parent).unwrap();
+        let (_, data, entries) = build_shreds(slot, parent, is_last_in_slot, next_shred_index);
         (window, data, entries)
     }
 

@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use bm_gossip::GossipTable;
-use bm_shred::{ForkChoice, ShredStage, ShredWindow, SlotComplete};
+use bm_shred::{ForkChoice, ShredStage, ShredWindow, WindowConfig, SlotComplete};
 use bm_snapshot::{AccountsStore, ManifestSeed};
 use clap::Parser;
 use crossbeam_channel::Receiver;
@@ -83,7 +83,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tvu_num_sockets,
         tvu_recv_buffer_bytes,
         shreds_dir,
-        shred_disk_cap_bytes,
+        shred_ram_slots,
+        shred_ram_bytes,
         repair,
         repair_port,
         repair_validators,
@@ -209,7 +210,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             gossip_table,
             incremental_slot,
             &shreds_dir,
-            shred_disk_cap_bytes,
+            WindowConfig {
+                ram_slots: shred_ram_slots,
+                ram_bytes: shred_ram_bytes,
+            },
             tvu_ingress,
             tvu_recv_buffer_bytes,
             &rpc_peers,
@@ -530,7 +534,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             gossip_table.print_peers();
 
             tracing::info!("phase 5: starting TVU shred ingest");
-            let shred_window = ShredWindow::open(&shreds_dir, shred_disk_cap_bytes, bank_slot)?;
+            let shred_window = ShredWindow::open(
+                &shreds_dir,
+                WindowConfig {
+                    ram_slots: shred_ram_slots,
+                    ram_bytes: shred_ram_bytes,
+                },
+                bank_slot,
+            )?;
             let (stage, decoded_rx) = bm_shred::spawn(
                 &gossip_table,
                 tvu_ingress,
@@ -558,7 +569,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     tracing::info!(
         dir = %shreds_dir.display(),
-        disk_cap_bytes = shred_disk_cap_bytes,
+        shred_ram_slots,
+        shred_ram_bytes,
         repair_enabled,
         repair_validators = repair_validators.len(),
         advertised = %stage.advertised,
@@ -733,17 +745,18 @@ struct Spool {
 }
 
 /// Bind TVU + bracket the live tip with an RPC `getSlotLeaders` schedule, then
-/// spool verified turbine into a disk window while the snapshot downloads. The
-/// window opens at the snapshot slot `S` so nothing below it is ignored and the
-/// frontier-safe disk cap protects the whole spool; the prefilter is anchored at
-/// the live tip (not `S`) so live turbine actually passes. `gossip_table` is
+/// spool verified turbine into the shred window while the snapshot downloads. The
+/// window opens at the snapshot slot `S` so nothing below it is ignored; the
+/// far-ahead spool lead spills to disk as Zone C prefetch overflow (RAM budget in
+/// `window_config`), while the prefilter is anchored at the live tip (not `S`) so
+/// live turbine actually passes. `gossip_table` is
 /// moved in and kept alive for the duration of the run.
 #[allow(clippy::too_many_arguments)]
 fn start_spool(
     gossip_table: GossipTable,
     snapshot_slot: Slot,
     shreds_dir: &std::path::Path,
-    shred_disk_cap_bytes: u64,
+    window_config: WindowConfig,
     tvu_ingress: bm_shred::TvuIngress,
     tvu_recv_buffer_bytes: Option<usize>,
     rpc_peers: &[String],
@@ -754,7 +767,7 @@ fn start_spool(
     tip_poll_interval: Duration,
     exit: Arc<AtomicBool>,
 ) -> Result<Spool, Box<dyn std::error::Error + Send + Sync>> {
-    let window = ShredWindow::open(shreds_dir, shred_disk_cap_bytes, snapshot_slot)?;
+    let window = ShredWindow::open(shreds_dir, window_config, snapshot_slot)?;
     let (stage, decoded_rx) = bm_shred::spawn(
         &gossip_table,
         tvu_ingress,
@@ -804,7 +817,8 @@ fn start_spool(
         endpoints_ok = agreement.endpoints_ok,
         disagreements = agreement.slots_with_disagreement,
         advertised = %stage.advertised,
-        cap_bytes = shred_disk_cap_bytes,
+        ram_slots = window_config.ram_slots,
+        ram_bytes = window_config.ram_bytes,
         "spool: TVU bound + advertised, RPC leader map ready, prefilter anchored at live tip",
     );
 

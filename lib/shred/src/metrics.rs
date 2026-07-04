@@ -51,14 +51,23 @@ pub const DECODE_COMPLETION_DROPPED: &str = "bm_decode_completion_dropped_total"
 pub const DECODE_COMPLETION_DEPTH: &str = "bm_decode_completion_depth";
 pub const DECODE_HEARTBEAT: &str = "bm_decode_heartbeat_total";
 
-// ---- disk window (emitted from decode's log cadence via accessors) ----
+// ---- shred window (emitted from decode's log cadence via accessors) ----
+/// On-disk (spilled Zone C prefetch-overflow) bytes.
 pub const WINDOW_BYTES: &str = "bm_shred_window_bytes";
 pub const WINDOW_RECOVERED: &str = "bm_shred_window_recovered_total";
-pub const WINDOW_CAP_EVICTED: &str = "bm_shred_window_cap_evicted_total";
-pub const WINDOW_CAP_OVERAGE_BYTES: &str = "bm_shred_window_cap_overage_bytes";
 pub const WINDOW_INCOMPLETE_SLOTS: &str = "bm_shred_window_incomplete_slots";
 pub const WINDOW_COMPLETE_SLOTS: &str = "bm_shred_window_complete_slots";
 pub const WINDOW_SPAN_SLOTS: &str = "bm_shred_window_span_slots";
+// ---- frontier-anchored resident ring (Zone H / Zone C) ----
+/// RAM-resident payload bytes (Zone H working set + un-spilled Zone C headroom).
+pub const WINDOW_RESIDENT_BYTES: &str = "bm_shred_resident_bytes";
+/// Count of RAM-resident slots.
+pub const WINDOW_RESIDENT_SLOTS: &str = "bm_shred_zone_h_resident_slots";
+/// Zone C → Zone H promotions (disk→RAM prefetch as the frontier advances).
+pub const WINDOW_PROMOTIONS: &str = "bm_shred_promotions_total";
+/// `take_slot` reads that faulted to disk for a not-yet-promoted Zone-H slot
+/// (a promotion race). Nonzero ⇒ `--shred-ram-slots` too small for the lag.
+pub const WINDOW_PREFETCH_FAULTS: &str = "bm_shred_prefetch_faults_total";
 
 // ---- repair ----
 pub const REPAIR_REQUESTS: &str = "bm_repair_requests_total";
@@ -168,15 +177,13 @@ pub fn describe() {
     );
     describe_counter!(DECODE_HEARTBEAT, "Decode loop iterations (liveness)");
 
-    describe_gauge!(WINDOW_BYTES, "On-disk warm shred window size in bytes");
+    describe_gauge!(
+        WINDOW_BYTES,
+        "On-disk spilled (Zone C prefetch-overflow) shred window size in bytes"
+    );
     describe_counter!(
         WINDOW_RECOVERED,
         "Data shreds reconstructed by FEC recovery"
-    );
-    describe_counter!(WINDOW_CAP_EVICTED, "Slots evicted by the disk-cap guard");
-    describe_gauge!(
-        WINDOW_CAP_OVERAGE_BYTES,
-        "Bytes the window is over its disk cap (frontier-safe overage)"
     );
     describe_gauge!(
         WINDOW_INCOMPLETE_SLOTS,
@@ -189,6 +196,22 @@ pub fn describe() {
     describe_gauge!(
         WINDOW_SPAN_SLOTS,
         "Highest tracked slot minus root (window span)"
+    );
+    describe_gauge!(
+        WINDOW_RESIDENT_BYTES,
+        "RAM-resident shred payload bytes (Zone H + un-spilled Zone C headroom)"
+    );
+    describe_gauge!(
+        WINDOW_RESIDENT_SLOTS,
+        "RAM-resident slot count (frontier working set)"
+    );
+    describe_counter!(
+        WINDOW_PROMOTIONS,
+        "Zone C -> Zone H promotions (disk->RAM prefetch as the frontier advances)"
+    );
+    describe_counter!(
+        WINDOW_PREFETCH_FAULTS,
+        "take_slot disk faults for a not-yet-promoted Zone-H slot (should stay ~0)"
     );
 
     describe_counter!(REPAIR_REQUESTS, "Repair requests sent");

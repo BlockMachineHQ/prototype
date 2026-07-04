@@ -16,7 +16,7 @@ use crate::observer::Shared;
 /// Per-request RPC timeout. getSlotLeaders for a ~1k-slot window is small;
 /// 10 s tolerates a slow peer without parking the tip tracker.
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
-const REPAIR_WINDOW_DISK_CAP: u64 = 2 * 1024 * 1024 * 1024;
+const REPAIR_WINDOW_RAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Keep at most this many reachable RPC endpoints after the startup probe.
 const RPC_REACHABLE_KEEP: usize = 16;
 /// Parallel workers for the reachability probe (mirrors discover.rs's pool).
@@ -167,7 +167,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // it measures repair reception in isolation for an unstaked node.
     if enable_repair {
         let window_dir = std::env::temp_dir().join("shred-probe-repair-window");
-        let window = ShredWindow::open(&window_dir, REPAIR_WINDOW_DISK_CAP, root)?;
+        let window = ShredWindow::open(
+            &window_dir,
+            bm_shred::WindowConfig {
+                ram_slots: 8192,
+                ram_bytes: REPAIR_WINDOW_RAM_BYTES,
+            },
+            root,
+        )?;
         let (complete_tx, complete_rx) = crossbeam_channel::unbounded::<SlotComplete>();
         let cluster_info = Arc::clone(&*gossip_table);
         let repair_handle = bm_shred::repair::spawn(

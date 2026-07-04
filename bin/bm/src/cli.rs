@@ -7,13 +7,15 @@ use solana_keypair::Keypair;
 use solana_net_utils::PortRange;
 use solana_pubkey::Pubkey;
 
-// The parallel bootstrap spools the whole snapshot-download window of turbine
-// shreds to disk before replay drains any of them: ~25 min of data shreds is
-// ~7–8 GB, and a slow/long download or a lagging replay frontier pushes past
-// that. Size the default well above the 8 GiB spool so the frontier-safe
-// eviction guard (which refuses to drop unreplayed slots — see
-// ShredWindow::enforce_disk_cap) does not have to tolerate overage in normal runs.
-const DEFAULT_SHRED_DISK_CAP_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+// Frontier-anchored resident shred ring (docs/design/frontier-anchored-shred-ring.md).
+// Zone H `(root, root+K]` is held RAM-resident so `take_slot` at the replay
+// frontier never faults to disk; K = `--shred-ram-slots`. When resident payloads
+// exceed `--shred-ram-bytes`, the farthest-from-frontier lead spills to disk as
+// prefetch overflow (Zone C). 8192 slots ≈ 6.5 GB is a deep working set; the RAM
+// budget bounds total residency (Zone H + un-spilled headroom) so the window can
+// never grow into the page-cache-eviction death-spiral the disk-backed window hit.
+const DEFAULT_SHRED_RAM_SLOTS: u64 = 8192;
+const DEFAULT_SHRED_RAM_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 /// Where TVU shreds are sourced from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -205,14 +207,27 @@ pub struct CliArgs {
     )]
     pub shreds_dir: Option<PathBuf>,
 
-    /// Disk cap in bytes for transient shred segments (0 = unlimited).
+    /// Zone H width K: slots `(root, root+K]` kept RAM-resident so the replay
+    /// frontier's `take_slot` never faults to disk. See
+    /// docs/design/frontier-anchored-shred-ring.md.
     #[arg(
-        long = "shred-disk-cap",
-        env = "SHRED_DISK_CAP",
+        long = "shred-ram-slots",
+        env = "SHRED_RAM_SLOTS",
         help_heading = "TVU",
-        default_value_t = DEFAULT_SHRED_DISK_CAP_BYTES,
+        default_value_t = DEFAULT_SHRED_RAM_SLOTS,
     )]
-    pub shred_disk_cap_bytes: u64,
+    pub shred_ram_slots: u64,
+
+    /// Total resident RAM budget in bytes for shred payloads; the far-ahead lead
+    /// beyond Zone H spills to disk (prefetch overflow) once exceeded (0 = never
+    /// spill / whole window in RAM).
+    #[arg(
+        long = "shred-ram-bytes",
+        env = "SHRED_RAM_BYTES",
+        help_heading = "TVU",
+        default_value_t = DEFAULT_SHRED_RAM_BYTES,
+    )]
+    pub shred_ram_bytes: u64,
 
     /// Disable best-effort UDP repair (repair is on by default).
     #[arg(
