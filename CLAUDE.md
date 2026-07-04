@@ -1,8 +1,9 @@
 # BlockMachine — `bm` substrate prototype
 
 A Rust workspace prototype that downloads a Solana snapshot into a persistent
-mmap'd `AccountsStore` (an immutable snapshot append-vec **base** + an append-only
-**delta**, replacing the old rocksdb store — see `docs/design/bm-accounts-store.md`),
+mmap'd `AccountsStore` (an immutable snapshot append-vec **base** + a bounded
+slab/free-list **delta**, replacing the old rocksdb store — see
+`docs/design/bm-accounts-store.md` and `docs/design/bounded-slab-delta.md`),
 builds the leader schedule from the manifest's frozen epoch stakes, ingests shreds
 (gossip → receive → prefilter → sigverify → FEC decode → on-disk window), pulls the
 chain forward with UDP **repair**, and **replays** the resulting blocks through
@@ -27,7 +28,7 @@ Also landed (see `docs/design/agave-parity-throughput.md`): **resumable replay**
 (~9 s restart from a lattice checkpoint vs ~17 min re-extract), **dependency-level
 parallel replay** (execute parallelism ~2× → ~3.5×, near the ~4× hot-account-chain
 ceiling), **repair decoupling** (pool-scaled budget + probe-first discovery +
-request redundancy + deep frontier), and **W1+W2 of the agave-parity throughput
+request redundancy), and **W1+W2 of the agave-parity throughput
 plan** — lattice-once-at-freeze (`calculate_delta_lt_hash` port) + a base read
 cache (`ReadOnlyAccountsCache` port, `lib/replay/src/read_cache.rs`). The read
 cache was decisive: account loads were **87% of SVM execute time**, and an 88%-hit
@@ -52,6 +53,21 @@ discovery-incremental 404 + lands replay near tip; see "Runtime phases" + the
 2026-06-29 report). Cold-start-to-live ≈ **~40 min** from a wiped disk. There is no
 gRPC server today; the Yellowstone proto types still compile via `lib/wire` for an
 eventual streaming binary, but nothing serves them.
+
+## Branch structure
+
+Three tiers, promotion flows left→right as work hardens:
+
+- **`main`** — **tested + soaked.** Only merges that have survived a long host soak
+  on `wip` land here. This is the trustworthy baseline.
+- **`wip`** — **the nightly / testing branch.** Feature lines merge here to be
+  exercised on multi-hour host soaks. Fidelity must hold (`mismatched=0`); a
+  liveness/throughput regression is allowed to surface here (that's the point) and
+  is documented in `docs/reports/` before promotion to `main`.
+- **`wip-<feature>`** — **implementation + design-in-progress** for one feature
+  line (e.g. the retired `wip-storage`, `wip-wire`). Carries the design doc under
+  `docs/design/` and the code until it's ready to merge into `wip`. Deleted once
+  fully merged.
 
 ## Build & run
 
@@ -151,7 +167,10 @@ gauges; throughput `_svm_load_ns_total` + `_critical_path_dag_ns_total` →
 must stay 0/`_cluster_only_total`); **overlay** (`overlay_hot_accounts`,
 `_flush_backlog`, `_slots_committed_total`, read-path `_get_hot/_get_base_total` +
 `_base_cache_hit/_miss/_evicts_total`, delta tier `_delta_segments` +
-`_delta_alive_bytes` + `_delta_capacity_bytes` + `_delta_shrinks_total`).
+`_delta_alive_bytes` + `_delta_capacity_bytes` + bounded-delta health
+`_delta_occupied_slot_bytes`/`_delta_pending_free_bytes`/`_delta_allocations_total`/
+`_delta_reused_allocations_total`/`_delta_read_retries_total` + `flush_commit_ns_total`
++ `bm_store_disk_available_bytes` + WS1 `bm_replay_vote_timestamp_ns_total`).
 
 Deliberately **out of scope**: account-state verification and any external-RPC
 definition of tip/lag/ETA. The spool-phase `getSlotLeaders` bootstrap is the only
@@ -188,14 +207,18 @@ lib/
                          Rows (pubkey → av_id, offset, slot — NO account-data copy) across 256 shards by pubkey[0].
                          merge.rs: per-shard sort+dedup (max-slot wins) → write the base .idx shard index (no SST).
     src/manifest.rs      extract_manifest_blob: pull the snapshot manifest out of the tar → persisted <db>/manifest.bin.
-  store/               Persistent mmap account store: immutable snapshot append-vec base + append-only delta.
+  store/               Persistent mmap account store: immutable snapshot append-vec base + bounded slab/free-list delta.
                        NO rocksdb. Public API (open/get/bank_slot/commit_slot/checkpoint) preserved across the swap.
     src/base.rs          Immutable base: AVs mmap'd at open + 256 sorted .idx shard files (48-byte IndexEntry) +
                          in-RAM jump table; reads bisect a shard then slice the mmap. Lock-free.
     src/appendvec.rs     agave append-vec record parser (StoredMeta + AccountMeta + data, 136-byte overhead).
-    src/delta.rs         Append-only delta: mmap'd 128MiB segments (single-writer/many-reader), sharded RwLock index
-                         (Live | Tomb), rotation, maybe_shrink repack, snapshot/restore for Ctrl+C persistence.
-    src/store.rs         Facade: get = delta→base; commit_slot appends to the delta; persist_on_shutdown msyncs +
+    src/delta.rs         Bounded slab/free-list delta: class-homogeneous mmap'd segments (single-writer/many-reader),
+                         sharded RwLock index (Live | Tomb). Overwrites recycle a slot (free-list first) so capacity
+                         plateaus toward the live set; reader safety is epoch-guarded (crossbeam-epoch) + an optimistic
+                         Loc/generation re-check; drained segments unlink (Arc-guarded); disk-runway guard (statvfs +
+                         Linux fallocate) fails loud before an mmap store can SIGBUS. snapshot/restore for Ctrl+C
+                         persistence (free-lists rebuilt on restore, not serialized).
+    src/store.rs         Facade: get = delta→base; commit_slot writes to the delta; persist_on_shutdown msyncs +
                          atomically writes one <db>/state.bin (bank_slot + checkpoint blobs + delta snapshot).
     src/encode.rs        Lean bm delta record (48-byte header + data, NO legacy AccountHash / write_version).
   wire/                Wire-boundary crate (NO tokio): Yellowstone protobuf types only, no runtime client/server.
@@ -207,10 +230,14 @@ lib/
     src/window.rs        ShredWindow — disk-backed, Arc<Mutex>-shared. Rotating segments + disk-cap eviction.
                          FEC: shreds grouped by fec_set_index; >= num_data → solana_ledger::shred::recover.
                          take_slot → deshred + decode Vec<Entry>; repair_targets returns incomplete slots + frontier probe.
+                         KNOWN LIVENESS DEFECT (not fidelity): the single Arc<Mutex> + O(N) repair_targets/gauge
+                         scans + disk-backed reads death-spiral when replay lags (2026-07-04 soak, ~102 k slots
+                         behind, mismatched=0). Fix = docs/design/frontier-anchored-shred-ring.md (RAM ring).
     src/repair.rs        UDP repair (single bmRepair thread). repair_targets = heaviest/confirmed-chain-first (via
                          fork choice). Budget SCALES with the verified-peer pool; each missing shred fanned to
-                         REQUEST_REDUNDANCY peers (first wins). Configs: ::bootstrap (deep, full-tilt, retired at
-                         hand-off) vs ::steady_state (shallow, coexists with replay).
+                         REQUEST_REDUNDANCY peers (first wins). Single ::steady_state config, fork-choice-driven,
+                         coexists with replay. (No bootstrap-phase repair: the [S, tip] interior is
+                         un-repairable during the download — see docs/design/continuous-spool-to-tip.md.)
     src/fork_choice.rs   ForkChoice — slot-keyed HeaviestSubtreeForkChoice minus Tower. Commit GATE is a monotone
                          latch: a child confirms once its stake_voted_subtree crosses 52% (child's OR any
                          descendant's). A prior exact-slot (slot,hash) 52% tally WEDGED mainnet (newest votes
@@ -258,8 +285,9 @@ The `bm_phase` gauge tracks these (0 Idle → 6 Replay).
    reuse the store. Else if a local `snapshot-*.tar.zst` pair exists, unpack it.
    Else (network fetch): `GossipTable::connect`, `wait_for_peers`, `discover`, then
    **parallel bootstrap** — keep gossip ALIVE and `start_spool` (spool the live
-   shred stream + run deep-frontier **bootstrap repair** to backfill `[snapshot, tip]`
-   *while the download runs*), then `fetch_and_unpack` — STREAM the download
+   turbine stream + FEC into the warm window *while the download runs*; no
+   bootstrap-phase repair — the `[S, tip]` interior is un-repairable during the
+   download, see `docs/design/continuous-spool-to-tip.md`), then `fetch_and_unpack` — STREAM the download
    straight into extract (no compressed archive on disk; decode/land/scatter
    overlap the download), capturing the bank manifest inline. End:
    `Arc<AccountsStore>`.
@@ -268,11 +296,14 @@ The `bm_phase` gauge tracks these (0 Idle → 6 Replay).
    fast). The manifest is MANDATORY and must stay alongside the store.
 3. **Replay driver.** `OverlayStore::spawn` + `ReplayDriver::new` + `refresh_sysvar_cache`.
    Seed is RESUME (persisted checkpoint), PRISTINE (fresh manifest seed), or fail-fast.
-4. **Hand-off / re-connect.** Spool path: retire the tip tracker + bootstrap repair,
-   harvest the spool **seed** for the feed, hand the warm gossip + shred stage +
-   window to phase 5. Reuse/local-archive path: re-join gossip and `bm_shred::spawn`.
-5. **Replay + steady-state repair.** `set_root(bank_slot)` + `set_max_slot(+1024)`,
-   start the tip proxy + shared **fork choice** + `spawn_feed`. If `--repair`, a
+4. **Hand-off / re-connect.** Spool path: retire the tip tracker, harvest the spool
+   **seed** for the feed, hand the warm gossip + shred stage + window to phase 5.
+   Reuse/local-archive path: re-join gossip and `bm_shred::spawn`.
+5. **Replay + steady-state repair.** `set_root(bank_slot)`; the feed then owns the
+   forward prefilter window, tracking the live tip (`max_slot = tip + margin`) so
+   turbine keeps spooling across `[frontier, tip]` and replay drains it from below
+   (`docs/design/continuous-spool-to-tip.md`). Start the tip proxy + shared **fork
+   choice** + `spawn_feed`. If `--repair`, a
    `RepairConfig::steady_state` repair coexists. Block on ctrl-c / 24 h watchdog;
    on exit join the flush worker then `store.persist_on_shutdown()` (msync delta +
    atomic `state.bin`). Durability is **Ctrl+C-only** — a `kill -9` resumes from
@@ -356,17 +387,33 @@ Prose docs live under `docs/`:
   `vote-driven-fork-choice.md` (the landed subtree-weight confirmation gate + why
   the exact-slot 52% tally wedged mainnet), `bm-accounts-store.md` (the landed mmap
   snapshot base + append delta that replaced the rocksdb store + the SST unpack),
-  `agave-parity-throughput.md` (the replay throughput record + the agave-faithful
-  path to 5 slots/s — W1–W5 + hardware envelope), `multicore-replay.md`,
-  `resumable-replay-checkpoint.md`, `fast-catchup-bootstrap.md` (parallel-bootstrap
-  spool), `reception-probe.md` (the `shred-probe` diagnostic).
+   `agave-parity-throughput.md` (the replay throughput record + the agave-faithful
+   path to 5 slots/s — W1–W5 + hardware envelope), `multicore-replay.md`,
+   `resumable-replay-checkpoint.md`, `fast-catchup-bootstrap.md` (parallel-bootstrap
+   spool), `continuous-spool-to-tip.md` (spool turbine to the tip, no bootstrap
+   repair), `frontier-anchored-shred-ring.md` (PROPOSED: RAM-resident near-frontier
+   shred ring + disk prefetch-overflow + repair aligned to the working set — the fix
+   for the 2026-07-04 shred-window death-spiral so replay never starves),
+   `reception-probe.md` (the `shred-probe` diagnostic).
 - **`docs/reference/`** — external Solana/agave background (not bm-specific):
   `agave-memory.md`, `poh.md`, `turbine-repair.md`.
 - **`docs/reports/`** — `2026-06-20-parallel-spool-soak.md` (the zero-mismatch
   fidelity soak; its throughput conclusions are superseded by `agave-parity-throughput.md`),
-  `2026-06-29-streaming-extract-fresh-incremental.md` (streaming-extract +
-  freshest-incremental cold-start: ~40 min wipe→caught-up, +3209-slot incremental
-  head-start, zero mismatches).
+   `2026-06-29-streaming-extract-fresh-incremental.md` (streaming-extract +
+   freshest-incremental cold-start: ~40 min wipe→caught-up, +3209-slot incremental
+   head-start, zero mismatches),
+   `2026-07-03-base-index-jump-table-account-loss.md` (RCA: the base-index jump
+   table silently dropped accounts whose 8-byte pubkey prefix spans a jump-block
+   boundary → a deterministic bank-hash divergence; the `narrow` fix, host-validated
+   through the previously-divergent slot with `mismatched=0`),
+   `2026-07-03-jito-cold-start-bounded-delta.md` (the bounded slab/free-list delta +
+   jump-table fix on the Jito ingress path: ~20 min wipe→lag=0, held the tip with
+   `mismatched=0` across 16 k+ slots; also the catch-up ETA metric fix),
+   `2026-07-04-shred-window-lock-contention-death-spiral.md` (24 h soak: bounded
+   delta PASSED — capacity plateaued, 98.8% slot reuse, `mismatched=0` across 112 k
+   slots — but a *separate* shred-window liveness defect surfaced: replay fell ~102 k
+   slots behind in an O(N)-lock-contention + page-cache-eviction death-spiral, no
+   fidelity divergence; the fix is `frontier-anchored-shred-ring.md`).
 
 Outside this repo, the user maintains exhaustive agave pipeline maps with
 file:line citations — **read these before re-implementing any pipeline stage:**

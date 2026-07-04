@@ -153,12 +153,31 @@ For the trigger case this yields `[4185088, 4187136)`, which contains entry
   and the gate bypass violates the confirmation-gate discipline. They live in the
   git history of the investigation, not the tree.
 
+## Host validation
+
+A reuse-replay of the exact store that exhibited the bug (`bank_slot
+430320616`), rebuilt with the fix, **replayed straight through the previously
+divergent slot `430321630` and kept going** — `mismatched=0` across all 1045
+slots reconciled against cluster votes, including slot 630:
+
+```
+RESULT=PASS  crossed 430321630 at cur=430321661  matched=1045  mismatched=0
+```
+
+Because the feed hard-halts on the first reconciled mismatch, advancing *past*
+630 is itself the proof: the oracle reconciled slot 630's bank hash as a
+**match** (previously `actual=75iaq… vs expected=5pwy4…`). The full RCA chain is
+closed — the readable account → tx#317 succeeds → correct lattice → matching
+bank hash.
+
 ## Action items
 
-- [ ] Land the `base.rs` `narrow` fix on `wip-storage` and **cherry-pick to
-  `main`** (the bug is on both).
+- [x] Land the `base.rs` `narrow` fix on `wip-storage` (`5df34ef`). — **still to
+  cherry-pick to `main`** (the bug is on both).
+- [x] Validate on the host: replay crosses slot `430321630` with `mismatched=0`
+  (above).
 - [ ] Consider a base-extraction self-check: the lattice cannot catch a dropped,
   unmodified account, so extraction correctness needs independent verification
   (e.g., a sampled `get()` round-trip over known-present pubkeys, or an account
   count cross-checked against the manifest).
-- [ ] Soak with the fix to confirm zero mismatches at the tip.
+- [ ] Longer soak to the live tip to confirm zero mismatches across a full run.

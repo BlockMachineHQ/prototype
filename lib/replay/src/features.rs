@@ -21,7 +21,13 @@ use crate::overlay::OverlayStore;
 pub fn active_feature_set(store: &OverlayStore, slot: Slot) -> FeatureSet {
     let mut feature_set = FeatureSet::default();
     for feature_id in FEATURE_NAMES.keys() {
-        let Some(account) = store.get(feature_id).ok().flatten() else {
+        // A StoreError reading a feature gate is FATAL — a masked error would
+        // drop a landed feature and reconstruct the wrong FeatureSet, diverging
+        // execution. A genuinely absent gate account is skipped (not activated).
+        let account = store
+            .get(feature_id)
+            .unwrap_or_else(|e| panic!("fatal store error reading feature gate {feature_id}: {e}"));
+        let Some(account) = account else {
             continue;
         };
         let Some(feature) = feature_from_account(&account.account) else {

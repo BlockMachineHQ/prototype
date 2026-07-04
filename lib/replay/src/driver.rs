@@ -171,6 +171,14 @@ struct BankHashState {
     bank_hashes: HashMap<Slot, Hash>,
     epoch_stakes: HashMap<Pubkey, (u64, ())>,
     leaders: Arc<HashMap<Slot, Pubkey>>,
+    /// WS1: resident `vote_pubkey -> (last_voted_slot, timestamp)` map, seeded
+    /// once from the store's vote accounts and updated in commit order from
+    /// vote-program writes at each freeze. Makes `gather_recent_timestamps` a
+    /// pure in-RAM filter — no per-slot ~2k-vote-account store scan (the
+    /// `prepare_slot` regression, docs/design/bounded-slab-delta.md WS1).
+    /// Byte-identical to a fresh store scan: it mirrors committed writes in
+    /// replay order, never the ahead-of-frontier vote harvest.
+    vote_timestamps: HashMap<Pubkey, (Slot, UnixTimestamp)>,
     // --- reset every slot in `prepare_slot` ---
     fee_collector: FeeCollector,
     signature_count: u64,
@@ -238,6 +246,9 @@ pub struct ReplayDriver {
     sysvars: Mutex<SlotSysvars>,
     /// Bank-hash machinery, seeded from the manifest/checkpoint at construction.
     bankhash: Mutex<BankHashState>,
+    /// WS1 in-RAM vote-timestamp filter cost, cumulative; swapped to 0 at the
+    /// feed's metrics cadence (no hot-path facade emit).
+    vote_timestamp_ns: AtomicU64,
     /// Newest-first ring of the last `MAX_PROCESSING_AGE + 1` registered slot
     /// blockhashes — agave's blockhash-queue validity window for the check
     /// stage. The front is the parent slot's blockhash (== agave's
@@ -405,11 +416,13 @@ impl ReplayDriver {
                 self_check(&accumulator, &seed);
                 let mut bank_hashes = HashMap::new();
                 bank_hashes.insert(seed.snapshot_slot, seed.bank_hash);
+                let vote_timestamps = seed_vote_timestamps(&store, &seed.epoch_stakes);
                 BankHashState {
                     accumulator,
                     bank_hashes,
                     epoch_stakes: seed.epoch_stakes,
                     leaders: seed.leaders,
+                    vote_timestamps,
                     fee_collector: FeeCollector::default(),
                     signature_count: 0,
                     touched: HashSet::new(),
@@ -434,11 +447,13 @@ impl ReplayDriver {
                     bank_hashes.contains_key(&resume.resume_slot),
                     "resumed chain must contain the checkpoint slot's hash"
                 );
+                let vote_timestamps = seed_vote_timestamps(&store, &resume.epoch_stakes);
                 BankHashState {
                     accumulator,
                     bank_hashes,
                     epoch_stakes: resume.epoch_stakes,
                     leaders: resume.leaders,
+                    vote_timestamps,
                     fee_collector: FeeCollector::default(),
                     signature_count: 0,
                     touched: HashSet::new(),
@@ -462,8 +477,15 @@ impl ReplayDriver {
             slot: AtomicU64::new(slot),
             sysvars: Mutex::new(sysvars),
             bankhash: Mutex::new(bankhash),
+            vote_timestamp_ns: AtomicU64::new(0),
             recent_blockhashes: Mutex::new(recent_blockhashes),
         }
+    }
+
+    /// Cumulative WS1 vote-timestamp-filter nanoseconds since the last call,
+    /// swapped to 0. Emitted at the feed's metrics cadence.
+    pub fn take_vote_timestamp_ns(&self) -> u64 {
+        self.vote_timestamp_ns.swap(0, Ordering::Relaxed)
     }
 
     /// Sanitize parameters derived from the real active feature set (reserved
@@ -569,8 +591,10 @@ impl ReplayDriver {
                  {slot}; fork choice should only commit a child of the frontier"
             )
         });
-        let recent =
-            gather_recent_timestamps(&self.store, &bh.epoch_stakes, slot, slots_per_epoch);
+        let vote_ts_start = Instant::now();
+        let recent = gather_recent_timestamps(&bh.vote_timestamps, slot, slots_per_epoch);
+        self.vote_timestamp_ns
+            .fetch_add(elapsed_ns(vote_ts_start), Ordering::Relaxed);
         sysvars.advance(
             slot,
             parent_slot,
@@ -854,7 +878,13 @@ impl ReplayDriver {
         // SVMMessage trait method is the one agave's check stage uses (it honors
         // the `require_static_nonce_account` gate).
         let nonce_address = SVMMessage::get_durable_nonce(message, self.require_static_nonce)?;
-        let nonce_account = self.store.get(nonce_address).ok().flatten()?.account;
+        // A StoreError here is FATAL (masking it as `None` would misclassify the
+        // tx as non-nonce and diverge); a genuinely absent account returns None.
+        let nonce_account = self
+            .store
+            .get(nonce_address)
+            .unwrap_or_else(|e| panic!("fatal store error reading nonce account {nonce_address}: {e}"))?
+            .account;
         verify_nonce_account(&nonce_account, message.recent_blockhash())?;
         Some(*nonce_address)
     }
@@ -867,7 +897,7 @@ impl ReplayDriver {
         slot: Slot,
         parent_slot: Slot,
         last_blockhash: Hash,
-    ) -> Result<Hash, OverlayError> {
+    ) -> Result<(Hash, bm_store::Checkpoint), OverlayError> {
         // Register this slot's blockhash into the recency window — agave does
         // this at the boundary tick, after all batches; the next slot then reads
         // it as its parent's `last_blockhash`.
@@ -955,17 +985,30 @@ impl ReplayDriver {
             bincode::serialize(&*window).expect("serialize recent-blockhash window")
         };
 
-        // Seal the slot's accumulated writes + the checkpoint into one atomic
-        // durable commit (resume-safe: accounts(K) and checkpoint(K) together).
-        self.store.seal_slot(
-            slot,
-            Some(bm_store::Checkpoint {
+        // Return the slot's checkpoint WITHOUT sealing. The durable seal is
+        // deferred to the feed AFTER the oracle reconciles the bank hash
+        // (`seal_slot` below), so a divergent slot is never committed and the
+        // store stays at the last VALID slot on a fatal halt.
+        Ok((
+            bank_hash,
+            bm_store::Checkpoint {
                 lt_hash,
                 bank_hashes,
                 recent_blockhashes,
-            }),
-        )?;
-        Ok(bank_hash)
+            },
+        ))
+    }
+
+    /// Durably seal a finalized slot's writes + resume checkpoint. Called by the
+    /// feed only AFTER the bank hash reconciles against the oracle — so a
+    /// divergent slot is never sealed, the store persists at the last valid slot
+    /// on halt, and a resume re-replays the bad slot.
+    pub fn seal_slot(
+        &self,
+        slot: Slot,
+        checkpoint: bm_store::Checkpoint,
+    ) -> Result<(), OverlayError> {
+        self.store.seal_slot(slot, Some(checkpoint))
     }
 
     /// The single chokepoint for staged account writes. Under W1 the lattice mix
@@ -1025,6 +1068,11 @@ impl ReplayDriver {
         let slot_final = std::mem::take(&mut bh.slot_final);
         let mut slot_initial = std::mem::take(&mut bh.slot_initial);
         for (pubkey, curr) in slot_final {
+            // WS1: mirror committed vote-program writes into the resident
+            // vote-timestamp map, in replay commit order (net value per slot).
+            if bh.epoch_stakes.contains_key(&pubkey) {
+                update_vote_timestamp(&mut bh.vote_timestamps, &pubkey, &curr);
+            }
             let prev = slot_initial.remove(&pubkey).flatten();
             // Unmodified this slot (alive before AND byte-equal now) contributes
             // nothing — agave skips it (accounts_lt_hash.rs:159-163).
@@ -1078,43 +1126,79 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Collect each staked vote account's live `(last_voted_slot, timestamp)` for
-/// the stake-weighted Clock estimate. Iterating the frozen staked set (rather
-/// than every live vote account) is byte-identical to agave: an unstaked vote
+/// WS1: filter the resident vote-timestamp map to the accounts whose last vote
+/// is within the epoch window, for the stake-weighted Clock estimate. Pure
+/// in-RAM (no store reads) — the resident map (`BankHashState::vote_timestamps`)
+/// is kept byte-identical to a fresh store scan by `update_vote_timestamp`.
+/// Iterating the frozen staked set is byte-identical to agave: an unstaked vote
 /// account contributes zero weight and cannot move the stake-weighted median.
 fn gather_recent_timestamps(
-    store: &OverlayStore,
-    epoch_stakes: &HashMap<Pubkey, (u64, ())>,
+    vote_timestamps: &HashMap<Pubkey, (Slot, UnixTimestamp)>,
     slot: Slot,
     slots_per_epoch: u64,
 ) -> HashMap<Pubkey, (Slot, UnixTimestamp)> {
-    // Parse every epoch-stake vote account's last vote timestamp in parallel.
-    // This runs in the per-slot serial `prepare_slot` phase (no group execution
-    // in flight, so the rayon global pool is free) and was ~100 ms/slot of serial
-    // overhead at mainnet's ~2k vote accounts. Each item is an independent
-    // overlay read + pure parse, so par_iter is byte-identical to the serial loop
-    // — the collected map is order-independent.
+    vote_timestamps
+        .iter()
+        .filter_map(|(vote_pubkey, (last_slot, timestamp))| {
+            let slot_delta = slot.checked_sub(*last_slot)?;
+            (slot_delta <= slots_per_epoch).then_some((*vote_pubkey, (*last_slot, *timestamp)))
+        })
+        .collect()
+}
+
+/// Seed the resident vote-timestamp map once at construction from the store's
+/// current vote accounts. Runs the parallel scan a SINGLE time (vs the old
+/// per-slot scan). A store read error while seeding is FATAL — a partial seed
+/// would silently drop a staked vote's timestamp and diverge the Clock.
+fn seed_vote_timestamps(
+    store: &OverlayStore,
+    epoch_stakes: &HashMap<Pubkey, (u64, ())>,
+) -> HashMap<Pubkey, (Slot, UnixTimestamp)> {
     use rayon::prelude::*;
     epoch_stakes
         .par_iter()
         .filter_map(|(vote_pubkey, _)| {
-            let overlay = store.get(vote_pubkey).ok()??;
+            let overlay = store
+                .get(vote_pubkey)
+                .unwrap_or_else(|e| {
+                    panic!("fatal store error seeding vote timestamp for {vote_pubkey}: {e}")
+                })?;
             let vote_account = VoteAccount::try_from(overlay.account).ok()?;
             let last = vote_account.vote_state_view().last_timestamp();
-            let slot_delta = slot.checked_sub(last.slot)?;
-            (slot_delta <= slots_per_epoch).then_some((*vote_pubkey, (last.slot, last.timestamp)))
+            Some((*vote_pubkey, (last.slot, last.timestamp)))
         })
         .collect()
+}
+
+/// Keep the resident vote-timestamp entry for a committed vote-program write in
+/// sync with the store: update it to the write's `(last_voted_slot, timestamp)`,
+/// or drop it if the account no longer parses as a vote account (closed /
+/// reassigned). Called in commit order from `mix_slot_delta`.
+fn update_vote_timestamp(
+    map: &mut HashMap<Pubkey, (Slot, UnixTimestamp)>,
+    pubkey: &Pubkey,
+    account: &AccountSharedData,
+) {
+    match VoteAccount::try_from(account.clone()) {
+        Ok(vote_account) => {
+            let last = vote_account.vote_state_view().last_timestamp();
+            map.insert(*pubkey, (last.slot, last.timestamp));
+        }
+        Err(_) => {
+            map.remove(pubkey);
+        }
+    }
 }
 
 /// Read a sysvar account from the store as a template. Clock is guaranteed to
 /// exist (the binary asserts it before constructing the driver); a missing
 /// account falls back to a default.
 fn read_sysvar_account(store: &OverlayStore, id: &Pubkey) -> solana_account::AccountSharedData {
+    // A StoreError reading a sysvar template is FATAL (a masked error would seed
+    // a default sysvar and diverge the bank hash); genuine absence defaults.
     store
         .get(id)
-        .ok()
-        .flatten()
+        .unwrap_or_else(|e| panic!("fatal store error reading sysvar {id}: {e}"))
         .map(|overlay| overlay.account)
         .unwrap_or_default()
 }
@@ -1124,10 +1208,11 @@ fn read_sysvar_account(store: &OverlayStore, id: &Pubkey) -> solana_account::Acc
 /// agave's own `from_account` (plain bincode, trailing bytes ignored).
 fn read_sysvar<T: serde::de::DeserializeOwned + Default>(store: &OverlayStore, id: &Pubkey) -> T {
     use solana_account::ReadableAccount;
+    // A StoreError is FATAL; genuine absence (or a short/padded value) defaults,
+    // mirroring agave's `from_account`.
     store
         .get(id)
-        .ok()
-        .flatten()
+        .unwrap_or_else(|e| panic!("fatal store error reading sysvar {id}: {e}"))
         .and_then(|overlay| bincode::deserialize::<T>(overlay.account.data()).ok())
         .unwrap_or_default()
 }
@@ -1149,4 +1234,33 @@ fn register_builtins(
 
 fn is_builtin_enabled(enable_feature_id: Option<Pubkey>, feature_set: &FeatureSet) -> bool {
     enable_feature_id.is_none_or(|feature_id| feature_set.is_active(&feature_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WS1: the in-RAM filter keeps exactly the votes within the epoch window,
+    /// byte-identical to the old `slot.checked_sub(last.slot) <= slots_per_epoch`
+    /// store-scan cutoff (and drops future-slot entries via `checked_sub`).
+    #[test]
+    fn gather_recent_timestamps_applies_epoch_cutoff() {
+        let slots_per_epoch = 432_000u64;
+        let slot = 1_000_000u64;
+        let recent = Pubkey::new_unique();
+        let stale = Pubkey::new_unique();
+        let edge = Pubkey::new_unique();
+        let future = Pubkey::new_unique();
+        let mut map = HashMap::new();
+        map.insert(recent, (slot - 10, 111));
+        map.insert(stale, (slot - slots_per_epoch - 1, 222));
+        map.insert(edge, (slot - slots_per_epoch, 333)); // exactly at the window
+        map.insert(future, (slot + 5, 444)); // ahead of slot → checked_sub None
+
+        let out = gather_recent_timestamps(&map, slot, slots_per_epoch);
+        assert_eq!(out.get(&recent), Some(&(slot - 10, 111)));
+        assert_eq!(out.get(&edge), Some(&(slot - slots_per_epoch, 333)));
+        assert!(!out.contains_key(&stale));
+        assert!(!out.contains_key(&future));
+    }
 }

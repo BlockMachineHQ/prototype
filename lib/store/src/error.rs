@@ -24,6 +24,10 @@ pub enum StoreError {
     /// bm-store is a derived artifact with no crash recovery — re-extract.
     #[error("corrupt store state: {0}")]
     Corrupt(String),
+    /// The filesystem lacks runway to back a new delta segment. Fail loud here
+    /// rather than let a later mmap store SIGBUS on a full disk.
+    #[error("disk exhausted: need {needed} bytes for a new delta segment, {available} available")]
+    DiskExhausted { needed: u64, available: u64 },
 }
 
 impl From<bincode::Error> for StoreError {

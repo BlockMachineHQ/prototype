@@ -345,7 +345,8 @@ buffered).
 - **`lib/shred/src/repair.rs` + `bin/bm/src/main.rs`.** Steady-state repair and
   the feed share one `Arc<Mutex<ForkChoice>>`; repair snapshots the confirmed
   chain (lock fork choice, clone, release — never nested with the window lock).
-  Bootstrap repair and `shred-probe` pass `None` (blind probe is correct there).
+  `shred-probe` / `fork-probe` pass `None` (blind probe is correct there; bm's
+  only repair is the fork-choice-driven steady-state one).
 
 ### Deviations from the plan above
 
