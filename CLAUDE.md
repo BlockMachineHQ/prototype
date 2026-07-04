@@ -54,6 +54,21 @@ discovery-incremental 404 + lands replay near tip; see "Runtime phases" + the
 gRPC server today; the Yellowstone proto types still compile via `lib/wire` for an
 eventual streaming binary, but nothing serves them.
 
+## Branch structure
+
+Three tiers, promotion flows left→right as work hardens:
+
+- **`main`** — **tested + soaked.** Only merges that have survived a long host soak
+  on `wip` land here. This is the trustworthy baseline.
+- **`wip`** — **the nightly / testing branch.** Feature lines merge here to be
+  exercised on multi-hour host soaks. Fidelity must hold (`mismatched=0`); a
+  liveness/throughput regression is allowed to surface here (that's the point) and
+  is documented in `docs/reports/` before promotion to `main`.
+- **`wip-<feature>`** — **implementation + design-in-progress** for one feature
+  line (e.g. the retired `wip-storage`, `wip-wire`). Carries the design doc under
+  `docs/design/` and the code until it's ready to merge into `wip`. Deleted once
+  fully merged.
+
 ## Build & run
 
 ```sh
@@ -215,6 +230,9 @@ lib/
     src/window.rs        ShredWindow — disk-backed, Arc<Mutex>-shared. Rotating segments + disk-cap eviction.
                          FEC: shreds grouped by fec_set_index; >= num_data → solana_ledger::shred::recover.
                          take_slot → deshred + decode Vec<Entry>; repair_targets returns incomplete slots + frontier probe.
+                         KNOWN LIVENESS DEFECT (not fidelity): the single Arc<Mutex> + O(N) repair_targets/gauge
+                         scans + disk-backed reads death-spiral when replay lags (2026-07-04 soak, ~102 k slots
+                         behind, mismatched=0). Fix = docs/design/frontier-anchored-shred-ring.md (RAM ring).
     src/repair.rs        UDP repair (single bmRepair thread). repair_targets = heaviest/confirmed-chain-first (via
                          fork choice). Budget SCALES with the verified-peer pool; each missing shred fanned to
                          REQUEST_REDUNDANCY peers (first wins). Single ::steady_state config, fork-choice-driven,
@@ -369,10 +387,14 @@ Prose docs live under `docs/`:
   `vote-driven-fork-choice.md` (the landed subtree-weight confirmation gate + why
   the exact-slot 52% tally wedged mainnet), `bm-accounts-store.md` (the landed mmap
   snapshot base + append delta that replaced the rocksdb store + the SST unpack),
-  `agave-parity-throughput.md` (the replay throughput record + the agave-faithful
-  path to 5 slots/s — W1–W5 + hardware envelope), `multicore-replay.md`,
-  `resumable-replay-checkpoint.md`, `fast-catchup-bootstrap.md` (parallel-bootstrap
-  spool), `reception-probe.md` (the `shred-probe` diagnostic).
+   `agave-parity-throughput.md` (the replay throughput record + the agave-faithful
+   path to 5 slots/s — W1–W5 + hardware envelope), `multicore-replay.md`,
+   `resumable-replay-checkpoint.md`, `fast-catchup-bootstrap.md` (parallel-bootstrap
+   spool), `continuous-spool-to-tip.md` (spool turbine to the tip, no bootstrap
+   repair), `frontier-anchored-shred-ring.md` (PROPOSED: RAM-resident near-frontier
+   shred ring + disk prefetch-overflow + repair aligned to the working set — the fix
+   for the 2026-07-04 shred-window death-spiral so replay never starves),
+   `reception-probe.md` (the `shred-probe` diagnostic).
 - **`docs/reference/`** — external Solana/agave background (not bm-specific):
   `agave-memory.md`, `poh.md`, `turbine-repair.md`.
 - **`docs/reports/`** — `2026-06-20-parallel-spool-soak.md` (the zero-mismatch
@@ -386,7 +408,12 @@ Prose docs live under `docs/`:
    through the previously-divergent slot with `mismatched=0`),
    `2026-07-03-jito-cold-start-bounded-delta.md` (the bounded slab/free-list delta +
    jump-table fix on the Jito ingress path: ~20 min wipe→lag=0, held the tip with
-   `mismatched=0` across 16 k+ slots; also the catch-up ETA metric fix).
+   `mismatched=0` across 16 k+ slots; also the catch-up ETA metric fix),
+   `2026-07-04-shred-window-lock-contention-death-spiral.md` (24 h soak: bounded
+   delta PASSED — capacity plateaued, 98.8% slot reuse, `mismatched=0` across 112 k
+   slots — but a *separate* shred-window liveness defect surfaced: replay fell ~102 k
+   slots behind in an O(N)-lock-contention + page-cache-eviction death-spiral, no
+   fidelity divergence; the fix is `frontier-anchored-shred-ring.md`).
 
 Outside this repo, the user maintains exhaustive agave pipeline maps with
 file:line citations — **read these before re-implementing any pipeline stage:**

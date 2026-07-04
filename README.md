@@ -87,6 +87,36 @@ host-validated; the remaining ceiling and the agave-faithful path to 5 slots/s
 are analysed in
 [`docs/design/agave-parity-throughput.md`](docs/design/agave-parity-throughput.md).
 
+## Progress tracker
+
+Landed + host-validated:
+
+- [x] Snapshot acquisition — streaming pure-pipe extract (archive never lands on disk)
+- [x] mmap account store — immutable base + **bounded slab/free-list delta** (no RocksDB)
+- [x] Leader schedule from frozen epoch stakes; TVU substrate (prefilter/sigverify/FEC)
+- [x] Incremental lattice bank hash — byte-identical to agave 4.0.0-beta.7
+- [x] Free vote oracle — cluster-attested vs computed hash; mismatch = fatal halt
+- [x] Vote-driven confirmation-gated fork choice (52% subtree latch)
+- [x] Dependency-level parallel replay + W1 lattice-at-freeze + W2 base read cache
+- [x] Repair decoupling (pool-scaled budget, redundancy, probe-first)
+- [x] Jito ShredStream ingress; resumable replay from a lattice checkpoint
+- [x] **Bounded delta soak — 24 h / 112 k slots, 98.8% slot reuse, `mismatched=0`**
+
+In flight / next:
+
+- [ ] **Frontier-anchored resident shred ring** — RAM working set + disk prefetch-overflow + repair aligned to the frontier, so replay never starves ([design](docs/design/frontier-anchored-shred-ring.md))
+- [ ] W3 — overlap verify + restore PoH parity (hide `sanitize_verify` behind execute)
+- [ ] W4 — unified scheduler (continuous dataflow → ~4× DAG ceiling)
+- [ ] W5 — cross-slot pipeline (overlap non-execute stages across slots)
+- [ ] Lazy mmap-resident base index (near-instant cold reopen vs ~3.9 min)
+- [ ] Periodic durable checkpoint (durability is Ctrl+C-only today)
+- [ ] Serving layer (Yellowstone gRPC streaming) — proto types compile, nothing serves them
+
+**Known liveness defect (not fidelity):** the current shred window death-spirals
+when replay falls behind (O(N)-under-lock + page-cache eviction); replay stays
+bit-faithful (`mismatched=0`) but loses cluster pace. Fix designed above — see
+[`docs/reports/2026-07-04-shred-window-lock-contention-death-spiral.md`](docs/reports/2026-07-04-shred-window-lock-contention-death-spiral.md).
+
 ## Build & run
 
 ```sh

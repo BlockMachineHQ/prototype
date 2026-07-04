@@ -4,7 +4,7 @@ Living status of the `bm` substrate prototype. This file is the **current plane
 state** of the work, so a fresh session starts here. For *how it is built* read
 [`CLAUDE.md`](CLAUDE.md); for *why* read `docs/design/` (design history, bannered).
 
-**Last updated:** 2026-07-03
+**Last updated:** 2026-07-04
 
 ## Current state (one-liner)
 
@@ -109,6 +109,18 @@ min** from a wiped disk.
 
 ## Recent
 
+- [x] **24 h bounded-delta soak PASSED; shred-window liveness defect found**
+      (2026-07-04, `docs/reports/2026-07-04-shred-window-lock-contention-death-spiral.md`).
+      Jito soak on `wip`: the bounded slab/free-list delta held over ~24 h / 112 k
+      slots — capacity plateaued 5.27 GB, **98.8% slot reuse**, `read_retries=0`, no
+      SIGBUS, **`mismatched=0`** throughout (primary goal MET). A *separate*,
+      pre-existing shred-window defect surfaced: with zero replay margin over cluster
+      pace, a transient opened a gap and replay fell to **~102 k slots behind** in a
+      self-reinforcing collapse — O(N) `repair_targets`/gauge scans under the single
+      window `Mutex` (every 100 ms) + page-cache eviction once the 27–37 GB window
+      exceeded the 31 GiB box. **Not a fidelity divergence.** Clean Ctrl+C exit
+      (checkpoint persisted, resumable). Fix designed:
+      `docs/design/frontier-anchored-shred-ring.md`.
 - [x] **Jito cold-start reaches + HOLDS `lag=0`** (2026-06-29,
       `docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`). Fresh wipe
       → Jito bootstrap: discovery `429756373` → freshest incremental `429758077`
@@ -150,6 +162,18 @@ min** from a wiped disk.
       catch-up was load-bound, not (only) repair-bound.
 
 ## Open decisions (next)
+
+**Top priority — shred-window never-starve redesign** (`wip-<feature>`, designed in
+`docs/design/frontier-anchored-shred-ring.md`). The 2026-07-04 soak proved the
+current disk-backed, single-`Mutex` window death-spirals when replay loses its thin
+margin over cluster pace. The fix: a **frontier-anchored RAM-resident ring** for the
+replay working set `[frontier, frontier+K]` (so `take_slot` never faults), an
+**incremental O(1) window index** (kills the O(N)-under-lock scans), **repair aligned
+to the resident window** (fix what replay eats next, not slots far in the future),
+and **disk as prefetch-overflow** for the far-ahead spool lead (promotion hides disk
+latency; disk-write slowness is the natural back-pressure). Removes both spiral
+amplifiers by construction so replay never starves regardless of lag; spool-to-tip is
+preserved, no capping.
 
 Catch-up *plumbing* is solved (no stall). The remaining target is the **5 slots/s**
 stretch goal (`docs/design/agave-parity-throughput.md`), to widen the margin over
