@@ -968,6 +968,7 @@ fn replay_slot(
         let verify_handle = scope.spawn(move || {
             verify_block(
                 slot,
+                parent_slot,
                 entries_ref,
                 &poh_start_hash,
                 ticks_per_slot,
@@ -1408,8 +1409,10 @@ fn sanitize_entry(
 ///   1. tick structure (`verify_ticks`),
 ///   2. the PoH entry-hash chain (`EntrySlice::verify`, :1822-1846),
 ///   3. the deferred transaction signatures (:1892-1927).
+#[allow(clippy::too_many_arguments)]
 fn verify_block(
     slot: Slot,
+    parent_slot: Slot,
     entries: &[Entry],
     poh_start_hash: &Hash,
     ticks_per_slot: u64,
@@ -1417,7 +1420,7 @@ fn verify_block(
     unverified: &[UnverifiedSignatures],
     pool: &ThreadPool,
 ) -> Result<(), ReplayFeedError> {
-    verify_ticks(slot, entries, ticks_per_slot, hashes_per_tick)?;
+    verify_ticks(slot, parent_slot, entries, ticks_per_slot, hashes_per_tick)?;
 
     // PoH entry-hash chain from the parent slot's blockhash (agave's block start
     // hash). `EntrySlice::verify` is agave's own routine, reused verbatim.
@@ -1439,34 +1442,44 @@ fn verify_block(
     Ok(())
 }
 
-/// Port of agave `verify_ticks` (ledger/src/blockstore_processor.rs:1090). bm
-/// replays only COMPLETE slots (a taken slot is always full), so `slot_full` is
-/// implicitly true and there is no cross-batch tick-height carry: a full slot
-/// must contain exactly `ticks_per_slot` ticks, end on a tick, and carry the
-/// correct hashes-per-tick. (agave's alpenglow-migration early return is not
-/// reachable on mainnet-beta and is intentionally omitted — an epoch/feature
-/// concern, see docs/design/wip-replay-execute-path.md.)
+/// Port of agave `verify_ticks` (ledger/src/blockstore_processor.rs:1090) on the
+/// **cumulative PoH tick-height** model — NOT "exactly `ticks_per_slot` per slot".
+/// PoH is continuous across cluster-SKIPPED slots: a block whose parent is several
+/// slots back (the skipped slots produced no block) carries the skipped slots'
+/// ticks too, so its `tick_count` is `(slot - parent_slot) * ticks_per_slot`, not
+/// `ticks_per_slot`. agave checks `bank.tick_height() + entries.tick_count()`
+/// against `bank.max_tick_height()`, where a frozen bank's tick height is
+/// `(slot + 1) * ticks_per_slot`. bm replays only COMPLETE slots, so `slot_full`
+/// is implicitly true. (agave's alpenglow-migration early return is not reachable
+/// on mainnet-beta and is intentionally omitted — see wip-replay-execute-path.md.)
 fn verify_ticks(
     slot: Slot,
+    parent_slot: Slot,
     entries: &[Entry],
     ticks_per_slot: u64,
     hashes_per_tick: Option<u64>,
 ) -> Result<(), ReplayFeedError> {
     let tick_count = entries.tick_count();
-    if tick_count > ticks_per_slot {
+    // Parent (frozen) tick height + this block's ticks, vs this slot's max —
+    // exactly agave's `next_bank_tick_height` vs `max_bank_tick_height`.
+    let slot_start_tick_height = parent_slot.saturating_add(1).saturating_mul(ticks_per_slot);
+    let max_tick_height = slot.saturating_add(1).saturating_mul(ticks_per_slot);
+    let next_tick_height = slot_start_tick_height.saturating_add(tick_count);
+
+    if next_tick_height > max_tick_height {
         return Err(ReplayFeedError::BlockVerify {
             slot,
             reason: "too many ticks",
         });
     }
     // slot_full is always true for a taken (complete) slot → too few ticks is fatal.
-    if tick_count < ticks_per_slot {
+    if next_tick_height < max_tick_height {
         return Err(ReplayFeedError::BlockVerify {
             slot,
             reason: "too few ticks",
         });
     }
-    // tick_count == ticks_per_slot: the last entry must be a tick (TrailingEntry).
+    // next == max: the last entry must be a tick (TrailingEntry).
     if entries.last().map(|e| !e.is_tick()).unwrap_or(false) {
         return Err(ReplayFeedError::BlockVerify {
             slot,
@@ -1889,20 +1902,36 @@ mod tests {
 
     #[test]
     fn verify_ticks_accepts_a_full_slot() {
+        // Contiguous: slot 2, parent 1 → exactly ticks_per_slot ticks.
         let (entries, _) = tick_run(&Hash::default(), 64, 12_500);
-        assert!(verify_ticks(1, &entries, 64, Some(12_500)).is_ok());
+        assert!(verify_ticks(2, 1, &entries, 64, Some(12_500)).is_ok());
+    }
+
+    #[test]
+    fn verify_ticks_accepts_a_block_after_skipped_slots() {
+        // The mainnet case that halted the first soak: slots 2..=4 were skipped,
+        // so the block at slot 5 (parent 1) carries (5-1)*64 = 256 ticks — PoH is
+        // continuous across skips. The cumulative-height model must accept it.
+        let (entries, _) = tick_run(&Hash::default(), 256, 12_500);
+        assert!(verify_ticks(5, 1, &entries, 64, Some(12_500)).is_ok());
+        // One tick too many for that 4-slot span → too many.
+        let (over, _) = tick_run(&Hash::default(), 257, 12_500);
+        assert!(matches!(
+            verify_ticks(5, 1, &over, 64, Some(12_500)),
+            Err(ReplayFeedError::BlockVerify { reason: "too many ticks", .. })
+        ));
     }
 
     #[test]
     fn verify_ticks_rejects_too_few_and_too_many() {
         let (few, _) = tick_run(&Hash::default(), 63, 12_500);
         assert!(matches!(
-            verify_ticks(1, &few, 64, Some(12_500)),
+            verify_ticks(2, 1, &few, 64, Some(12_500)),
             Err(ReplayFeedError::BlockVerify { reason: "too few ticks", .. })
         ));
         let (many, _) = tick_run(&Hash::default(), 65, 12_500);
         assert!(matches!(
-            verify_ticks(1, &many, 64, Some(12_500)),
+            verify_ticks(2, 1, &many, 64, Some(12_500)),
             Err(ReplayFeedError::BlockVerify { reason: "too many ticks", .. })
         ));
     }
@@ -1912,23 +1941,19 @@ mod tests {
         // Right tick count, but each tick carries the wrong number of hashes.
         let (entries, _) = tick_run(&Hash::default(), 64, 10_000);
         assert!(matches!(
-            verify_ticks(1, &entries, 64, Some(12_500)),
+            verify_ticks(2, 1, &entries, 64, Some(12_500)),
             Err(ReplayFeedError::BlockVerify { reason: "invalid tick hash count", .. })
         ));
     }
 
     #[test]
     fn verify_ticks_rejects_non_tick_trailing_entry() {
-        // 63 ticks + a transaction entry = 63 ticks total (tick_count counts only
-        // ticks), so this actually trips "too few ticks" first; to isolate the
-        // trailing-entry check, build 64 ticks then append a non-tick entry and
-        // expect too-many (65th "entry" is a tx, tick_count stays 64 but the last
-        // entry is not a tick). Use a full tick run then a trailing tx entry.
+        // A full tick run then a trailing tx entry: tick_count stays 64 (== the
+        // 1-slot span) but the last entry is not a tick → TrailingEntry.
         let (mut entries, last) = tick_run(&Hash::default(), 64, 12_500);
-        // A transaction entry (non-tick) appended after the final tick.
         entries.push(Entry::new(&last, 1, vec![]).clone_with_dummy_tx());
         assert!(matches!(
-            verify_ticks(1, &entries, 64, Some(12_500)),
+            verify_ticks(2, 1, &entries, 64, Some(12_500)),
             Err(ReplayFeedError::BlockVerify { reason: "slot did not end with a tick", .. })
         ));
     }
@@ -1937,7 +1962,7 @@ mod tests {
     fn verify_ticks_hashes_per_tick_none_disables_hash_check() {
         // hashes_per_tick = None (0) ⇒ agave skips the per-tick hash count check.
         let (entries, _) = tick_run(&Hash::default(), 64, 1);
-        assert!(verify_ticks(1, &entries, 64, None).is_ok());
+        assert!(verify_ticks(2, 1, &entries, 64, None).is_ok());
     }
 }
 
