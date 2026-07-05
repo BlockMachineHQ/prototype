@@ -36,6 +36,7 @@ pub const REPLAY_EXECUTE_SVM_NS: &str = "bm_replay_execute_svm_ns_total";
 pub const REPLAY_EXECUTE_COMMIT_NS: &str = "bm_replay_execute_commit_ns_total";
 pub const REPLAY_COMMIT_COLLECT_NS: &str = "bm_replay_commit_collect_ns_total";
 pub const REPLAY_APPLY_WRITES_NS: &str = "bm_replay_apply_writes_ns_total";
+pub const REPLAY_FEED_DISPATCH_NS: &str = "bm_replay_feed_dispatch_ns_total";
 pub const REPLAY_FINALIZE_SLOT_NS: &str = "bm_replay_finalize_slot_ns_total";
 pub const REPLAY_EXECUTE_BATCHES: &str = "bm_replay_execute_batches_total";
 pub const REPLAY_EXEC_GROUPS: &str = "bm_replay_exec_groups_total";
@@ -199,6 +200,13 @@ pub fn describe() {
     describe_counter!(
         REPLAY_APPLY_WRITES_NS,
         "Nanoseconds spent applying staged account writes to bankhash + overlay"
+    );
+    describe_counter!(
+        REPLAY_FEED_DISPATCH_NS,
+        "Nanoseconds of feed-thread-serial dispatch-loop work (recv-excluded: profile \
+         accumulation + scheduler finish + dispatch) on the dataflow path. \
+         feed_dispatch_fraction = rate(feed_dispatch_ns)/rate(execute_ns) is the slot-wall \
+         fraction the single feed thread still serializes after S2 (the S4 pipeline target)"
     );
     describe_counter!(
         REPLAY_FINALIZE_SLOT_NS,

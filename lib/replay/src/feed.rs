@@ -35,6 +35,7 @@ use crate::metrics::{
     REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS, REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN,
     REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_CRITICAL_PATH_SVM_NS, REPLAY_CURRENT_SLOT, REPLAY_ENTRIES,
     REPLAY_EXEC_GROUPS, REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS,
+    REPLAY_FEED_DISPATCH_NS,
     REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS, REPLAY_FINALIZE_SLOT_NS,
     REPLAY_FIRST_GAP_ABOVE_FRONTIER, REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING,
     REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT, REPLAY_LAG_SLOTS, REPLAY_PARENT_STALL,
@@ -188,6 +189,14 @@ struct SlotProfile {
     execute_commit_ns: u64,
     commit_collect_ns: u64,
     apply_writes_ns: u64,
+    /// S5: wall time the feed thread spends in the dataflow dispatch loop
+    /// *excluding* the blocking `done_rx.recv()` (which is genuine parallel
+    /// handler time) — i.e. profile accumulation + `Scheduler::finish` +
+    /// `dispatch_runnable`. This is the residual feed-thread-serial cost after S2
+    /// moved commit onto the handlers; `feed_dispatch_ns / execute_ns` is the
+    /// fraction of the slot wall the single feed thread still serializes (the S4
+    /// cross-slot-pipeline target). 0 on the BSP path.
+    feed_dispatch_ns: u64,
     finalize_slot_ns: u64,
     execute_batches: u64,
     exec_groups: u64,
@@ -224,6 +233,7 @@ impl SlotProfile {
             .commit_collect_ns
             .saturating_add(other.commit_collect_ns);
         self.apply_writes_ns = self.apply_writes_ns.saturating_add(other.apply_writes_ns);
+        self.feed_dispatch_ns = self.feed_dispatch_ns.saturating_add(other.feed_dispatch_ns);
         self.finalize_slot_ns = self.finalize_slot_ns.saturating_add(other.finalize_slot_ns);
         self.execute_batches = self.execute_batches.saturating_add(other.execute_batches);
         self.exec_groups = self.exec_groups.saturating_add(other.exec_groups);
@@ -1242,6 +1252,10 @@ fn execute_slot_dataflow(
 
         while sched.has_active() {
             let ExecDone { id, outcome } = done_rx.recv().expect("replay handler result channel");
+            // Everything from here to the next `recv` is feed-thread-serial work
+            // (S5): profile accumulation + finish + dispatch. The `recv` block
+            // itself is parallel handler time and is deliberately excluded.
+            let dispatch_start = Instant::now();
             let done = match outcome {
                 Ok(done) => done,
                 Err(ExecFail::Overlay(error)) => return Err(ReplayFeedError::Overlay(error)),
@@ -1271,6 +1285,9 @@ fn execute_slot_dataflow(
             // dependent, which the writer's now-staged writes make safe to run.
             sched.finish(id);
             dispatch_runnable(&mut sched, &mut payloads, &job_tx);
+            profile.feed_dispatch_ns = profile
+                .feed_dispatch_ns
+                .saturating_add(elapsed_ns(dispatch_start));
         }
         // All entries done — drop the sender so handlers exit and the scope joins.
         drop(job_tx);
@@ -1632,6 +1649,7 @@ fn maybe_log(
     counter!(REPLAY_EXECUTE_COMMIT_NS).increment(stats.profile.execute_commit_ns);
     counter!(REPLAY_COMMIT_COLLECT_NS).increment(stats.profile.commit_collect_ns);
     counter!(REPLAY_APPLY_WRITES_NS).increment(stats.profile.apply_writes_ns);
+    counter!(REPLAY_FEED_DISPATCH_NS).increment(stats.profile.feed_dispatch_ns);
     counter!(REPLAY_FINALIZE_SLOT_NS).increment(stats.profile.finalize_slot_ns);
     counter!(REPLAY_EXECUTE_BATCHES).increment(stats.profile.execute_batches);
     counter!(REPLAY_EXEC_GROUPS).increment(stats.profile.exec_groups);
