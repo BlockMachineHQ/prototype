@@ -406,6 +406,13 @@ impl ReplayDriver {
         let ns_per_slot = seed.ns_per_slot();
         let ticks_per_slot = seed.ticks_per_slot();
         let hashes_per_tick = seed.hashes_per_tick();
+        // F3: the REAL on-chain Rent, read from the store's Rent sysvar — not a
+        // hardcoded `Rent::default()`. On mainnet-beta this equals the genesis
+        // default byte-for-byte (so the bank hash is unchanged), but reading the
+        // canonical value fails loud on a non-default-rent cluster instead of
+        // silently diverging. Rent gates the leader fee-deposit rent check
+        // (`fees::deposit_to_leader`), so a wrong value would corrupt the hash.
+        let rent = read_sysvar_required::<solana_rent::Rent>(&store, &sysvar::rent::id(), "rent");
         // Seed the check-stage recency window. agave validates a tx's recent
         // blockhash against the bank's `blockhash_queue` with `age <=
         // MAX_PROCESSING_AGE` (blockhash_queue.rs:108) — the newest
@@ -510,7 +517,7 @@ impl ReplayDriver {
             require_static_nonce,
             epoch_schedule,
             epoch_total_stake,
-            rent: solana_rent::Rent::default(),
+            rent,
             ticks_per_slot,
             hashes_per_tick,
             slot: AtomicU64::new(slot),
@@ -680,7 +687,14 @@ impl ReplayDriver {
         // (`DurableNonce::from_blockhash`), so it must NOT be the per-entry hash.
         let (exec_blockhash, recent_set) = {
             let window = self.recent_blockhashes.lock().unwrap();
-            let head = window.front().copied().unwrap_or_default();
+            // F3: fail loud on an empty window rather than seeding a zero
+            // blockhash. The window is always seeded (manifest 151-entry queue,
+            // then every finalize pushes the slot's hash), so empty is a bug — and
+            // a zero head would silently mis-seed durable-nonce derivation AND the
+            // S1 PoH entry-hash `start_hash`, spuriously failing verification.
+            let head = *window
+                .front()
+                .expect("blockhash-validity window is empty — cannot derive the execution blockhash");
             let set: HashSet<Hash> = window.iter().copied().collect();
             (head, set)
         };
@@ -707,10 +721,18 @@ impl ReplayDriver {
         self.set_slot(slot);
         let cb = StoreCallback::new(self.store.clone(), self.feature_set.clone());
 
+        // F3: every field set explicitly (no `..Default::default()` on a
+        // protocol-execution config) so a new SVM field fails the build and forces
+        // a review instead of silently taking a default. Values match agave's
+        // startup block replay.
         let config = TransactionProcessingConfig {
+            // No simulation account overrides during replay.
+            account_overrides: None,
             // Agave's BankForks enables this during startup replay above the
             // snapshot root; bm's single-fork replay is always in that mode.
             check_program_deployment_slot: true,
+            // Replay does not record logs.
+            log_messages_bytes_limit: None,
             limit_to_load_programs: true,
             recording_config: ExecutionRecordingConfig {
                 enable_log_recording: false,
@@ -718,7 +740,10 @@ impl ReplayDriver {
                 enable_cpi_recording: false,
                 enable_transaction_balance_recording: false,
             },
-            ..Default::default()
+            // A block commits its processed txs including fees-only failures;
+            // agave replay does NOT drop-on-failure or all-or-nothing the batch.
+            drop_on_failure: false,
+            all_or_nothing: false,
         };
 
         // Real per-tx fee + compute-budget limits, so the payer is debited the
@@ -1266,6 +1291,24 @@ fn read_sysvar_account(store: &OverlayStore, id: &Pubkey) -> solana_account::Acc
         .unwrap_or_else(|e| panic!("fatal store error reading sysvar {id}: {e}"))
         .map(|overlay| overlay.account)
         .unwrap_or_default()
+}
+
+/// Read a REQUIRED sysvar value: a genuine absence or a parse failure is FATAL
+/// (F3 — for protocol-critical sysvars like Rent there is no correct default; a
+/// silent `unwrap_or_default` would seed a wrong value and diverge the bank
+/// hash). Tolerates agave's zero-padding the same way `read_sysvar` does.
+fn read_sysvar_required<T: serde::de::DeserializeOwned>(
+    store: &OverlayStore,
+    id: &Pubkey,
+    what: &str,
+) -> T {
+    use solana_account::ReadableAccount;
+    let account = store
+        .get(id)
+        .unwrap_or_else(|e| panic!("fatal store error reading required sysvar {what} ({id}): {e}"))
+        .unwrap_or_else(|| panic!("required sysvar {what} ({id}) is absent from the store"));
+    bincode::deserialize::<T>(account.account.data())
+        .unwrap_or_else(|e| panic!("failed to deserialize required sysvar {what} ({id}): {e}"))
 }
 
 /// Deserialize a sysvar value from its snapshot account (default if absent).
