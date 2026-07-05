@@ -277,13 +277,14 @@ lib/
     src/feed.rs          spawn_feed — consumes SlotComplete, buffers (slot→parent), commits ONLY the fork-choice
                          confirmed child of the frontier (harvest_votes peeks descendant blocks; select_next gates
                          on the 52% latch). A slot that fails to replay is FATAL — see Fidelity discipline. replay_slot
-                         sanitizes ALL entries (serial 125ms/slot prefix — the S1 verify-overlap target) then executes
-                         via the dataflow scheduler (default) or the BSP level-barrier path (REPLAY_SCHEDULER=bsp).
-                         NO PoH/entry-hash/tick verification yet (fidelity gap — S1/F1).
+                         hash/sanitizes ALL entries (serial prefix) then executes via the dataflow scheduler (default)
+                         or the BSP level-barrier path (REPLAY_SCHEDULER=bsp). (On the wip-replay line, S1 spawns
+                         sig-verify + PoH entry-hash chain + verify_ticks to OVERLAP execute — closing the prior
+                         no-PoH/tick fidelity gap; pending host soak before merge to wip.)
     src/scheduler.rs     Scheduler — W4 continuous-dataflow executor, a faithful port of agave unified-scheduler-logic
                          (Fifo path) at entry granularity. Default-on. An entry-task runs the instant its last
-                         conflicting predecessor commits (no level barriers). Commit is still SERIAL on the feed thread
-                         (execute_slot_dataflow) — the S2 target.
+                         conflicting predecessor commits (no level barriers). (On the wip-replay line, S2 moved commit
+                         onto the handler threads — off the feed critical path; it was serial on the feed pre-S2.)
     src/locks.rs         Account-lock conflict detection (ports agave try_lock_accounts to entry granularity; disjoint
                          writable sets → parallel, commit in order). Feeds BOTH the dataflow scheduler (contexts) and
                          the BSP path (schedule_levels); critical_path_dag_ns is the true-DAG ceiling measurement.

@@ -41,9 +41,13 @@
 //!      FIFO `blocked` queue serializes its writers in slot order (agave
 //!      `prepare_lock` rejects a new locker whenever anyone is already queued,
 //!      `lib.rs:919-929`).
-//!   2. The caller **commits a finished task before `finish`** (deschedule). A
-//!      dependent reader is unblocked only by `finish`, so it always observes the
-//!      committed write.
+//!   2. A finished task is **committed before `finish`** (deschedule). Since S2
+//!      the handler that executed the task commits it (off the feed thread) before
+//!      signalling done; the feed calls `finish` only on receiving that signal, so
+//!      commit still happens-before `finish`. A dependent reader is unblocked only
+//!      by `finish`, so it always observes the committed write. Concurrently-
+//!      committing tasks touch disjoint accounts (they are non-conflicting by
+//!      dispatch), so the parallel commits stay order-equivalent to a serial one.
 //!
 //! Only the Fifo path is ported: replay is block *verification*, never block
 //! production, so agave's `Priority`/reblocking machinery is intentionally
