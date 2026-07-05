@@ -819,13 +819,18 @@ impl ReplayDriver {
         })
     }
 
-    /// Commit a group of already-executed entries in entry order: fold each
-    /// entry's signature count + fees into the bank-hash state, then apply its
-    /// writes (lattice mix + overlay stage). Sequential by construction — the
-    /// deterministic ordered counterpart to the parallel `execute_entry`. Within
-    /// a group the entries' writable sets are disjoint, so folding all
-    /// counters first then applying all writes is equivalent to interleaving
-    /// (pure-additive counters; per-account-disjoint lattice mix).
+    /// Commit already-executed entries: fold each entry's signature count + fees
+    /// into the bank-hash state, then apply its writes (lattice pre/post capture +
+    /// overlay stage). Two call patterns, both correct:
+    ///   - BSP path: one level's disjoint-writable group, on the feed thread.
+    ///   - Dataflow path (S2): ONE entry at a time, on the HANDLER thread that
+    ///     executed it, concurrently with other handlers. This is safe because the
+    ///     scheduler only dispatches an entry once its conflicting predecessors
+    ///     have finished, so concurrently-committing entries touch disjoint
+    ///     accounts and same-account writers commit strictly in slot order. The
+    ///     folded counters are pure-additive (order-independent) and the per-account
+    ///     lattice capture is disjoint — so the cumulative result is identical to a
+    ///     serial in-order commit (the vote oracle confirms `mismatched=0`).
     pub(crate) fn commit_group(
         &self,
         slot: Slot,
@@ -1074,20 +1079,35 @@ impl ReplayDriver {
         }
         let start = Instant::now();
         let staged_writes = writes.len() as u64;
-        {
-            let mut bh = lock_recover(&self.bankhash);
-            for (pubkey, new) in &writes {
-                // Capture the parent value the first time this slot touches the
-                // account (before any write shadows it). Reading the overlay here
-                // returns the pre-slot value: nothing for this pubkey is staged
-                // until `stage_commit` below, and any later level's write to it
-                // finds the key already present and skips the capture.
-                if !bh.slot_initial.contains_key(pubkey) {
-                    let prev = self.store.get(pubkey)?.map(|overlay| overlay.account);
-                    bh.slot_initial.insert(*pubkey, prev);
-                }
+        // S2: `apply_writes` runs concurrently on the handler threads (the dataflow
+        // path commits each entry on the handler that executed it, off the feed
+        // critical path). The continuous-dataflow scheduler dispatches an entry
+        // only once its conflicting predecessors have finished, so:
+        //   - concurrently-running entries touch DISJOINT writable sets, and
+        //   - same-account writers run STRICTLY SEQUENTIALLY, in slot order.
+        // That is exactly the invariant this first-/last-write-wins capture needs,
+        // and it lets the parent-value read (`store.get`, potentially a base/cache
+        // miss — the dominant commit cost) run OUTSIDE the bankhash lock, in
+        // parallel across handlers, instead of serializing every commit under it.
+        for (pubkey, new) in &writes {
+            let need_capture = {
+                let mut bh = lock_recover(&self.bankhash);
                 bh.slot_final.insert(*pubkey, new.clone());
                 bh.touched.insert(*pubkey);
+                !bh.slot_initial.contains_key(pubkey)
+            };
+            // First writer of this account this slot: capture its pre-slot value.
+            // Nothing is staged for it yet (this handler stages below, and no
+            // concurrent handler shares the pubkey), so the overlay read returns
+            // the parent value. A later same-account writer finds the key present
+            // and skips (the `entry`/`or_insert` guard is belt-and-suspenders —
+            // same-account writers never run concurrently).
+            if need_capture {
+                let prev = self.store.get(pubkey)?.map(|overlay| overlay.account);
+                lock_recover(&self.bankhash)
+                    .slot_initial
+                    .entry(*pubkey)
+                    .or_insert(prev);
             }
         }
         self.store.stage_commit(slot, writes)?;

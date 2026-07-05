@@ -1117,10 +1117,25 @@ struct ExecJob {
     txs: Vec<SanitizedTransaction>,
 }
 
+/// A handler's result for one entry: the profile deltas from executing AND
+/// committing it (S2 — the handler commits before signalling done, so commit runs
+/// off the feed critical path). The feed only accumulates these + descheduling.
+struct EntryDone {
+    check_ns: u64,
+    svm_ns: u64,
+    load_ns: u64,
+    load_count: u64,
+    collect_ns: u64,
+    commit_ns: u64,
+    apply_ns: u64,
+    apply_calls: u64,
+    staged_writes: u64,
+}
+
 /// A handler's result for one entry.
 struct ExecDone {
     id: usize,
-    outcome: Result<EntryExec, ExecFail>,
+    outcome: Result<EntryDone, ExecFail>,
 }
 
 /// Why a handler failed to produce an `EntryExec`. Both are fatal — fidelity
@@ -1137,18 +1152,21 @@ enum ExecFail {
 /// A [`Scheduler`] (port of agave's unified scheduler, Fifo path) tracks per-
 /// address conflicts and yields an entry as runnable the instant its last
 /// conflicting predecessor finishes. `exec_threads` handler threads pull runnable
-/// entries off a channel, execute them with `driver.execute_entry`
-/// (`&self`-only, already safe to run concurrently — the level path does the same
-/// via rayon), and return their `EntryExec`. This thread (the feed) commits each
-/// finished entry **before** descheduling it (`Scheduler::finish`), so a
-/// dependent reader is unblocked only after the writer's writes are staged.
+/// entries off a channel, execute them with `driver.execute_entry`, then
+/// **commit them on the handler itself** (S2) before signalling done. The feed
+/// only accumulates the returned profile deltas and calls `Scheduler::finish`,
+/// which unblocks dependents — so a dependent is dispatched only after the
+/// writer's commit (the writes are staged before `done` is sent, which
+/// happens-before the feed's `finish`).
 ///
-/// Committing on this single thread serializes the commit step, which (a) keeps
-/// the overlay write path uncontended and (b) makes the slot-order commit of
-/// conflicting writers automatic: a conflicting later writer cannot even be
-/// dispatched until the earlier one descheduled, which happens after its commit.
-/// That is the invariant `driver::apply_writes`' first-/last-write-wins lattice
-/// capture depends on.
+/// Committing on the handlers (agave commits on its scheduler handler threads in
+/// relaxed order, `unified-scheduler-pool`) takes commit off the feed critical
+/// path: measured, serial feed-thread commit was ~51% of the realized-vs-DAG-
+/// ceiling gap. It is byte-identical because concurrently-committing entries touch
+/// disjoint accounts and same-account writers commit in slot order (the
+/// scheduler's dispatch discipline) — the exact invariant
+/// `driver::apply_writes`' first-/last-write-wins capture needs. See
+/// docs/design/wip-replay-execute-path.md (S2).
 ///
 /// Handler threads are scoped to this slot (`std::thread::scope`): they borrow
 /// `&driver`/`&exec_env` directly (no `Arc` plumbing) and are joined before the
@@ -1192,13 +1210,17 @@ fn execute_slot_dataflow(
                     while let Ok(ExecJob { id, txs }) = job_rx.recv() {
                         // A handler runs on its own thread, outside the feed's
                         // outer catch_unwind, so catch SVM panics here and report
-                        // them as fatal (never a silent skip).
+                        // them as fatal (never a silent skip). The handler both
+                        // EXECUTES and COMMITS the entry (S2), so commit runs off
+                        // the feed critical path; the commit is staged before
+                        // `done` is sent, which the feed observes before it
+                        // `finish`es the task and unblocks any dependent.
                         let outcome = match std::panic::catch_unwind(
                             std::panic::AssertUnwindSafe(|| {
-                                driver.execute_entry(exec_env, slot, &txs)
+                                execute_and_commit_entry(driver, exec_env, slot, &txs)
                             }),
                         ) {
-                            Ok(Ok(exec)) => Ok(exec),
+                            Ok(Ok(done)) => Ok(done),
                             Ok(Err(error)) => Err(ExecFail::Overlay(error)),
                             Err(_) => Err(ExecFail::Panicked),
                         };
@@ -1220,36 +1242,33 @@ fn execute_slot_dataflow(
 
         while sched.has_active() {
             let ExecDone { id, outcome } = done_rx.recv().expect("replay handler result channel");
-            let entry = match outcome {
-                Ok(entry) => entry,
+            let done = match outcome {
+                Ok(done) => done,
                 Err(ExecFail::Overlay(error)) => return Err(ReplayFeedError::Overlay(error)),
                 Err(ExecFail::Panicked) => {
                     return Err(ReplayFeedError::SlotReplayPanicked { slot });
                 }
             };
 
-            // Accumulate per-entry execute profile before the entry is consumed
-            // by commit.
-            profile.execute_check_ns = profile.execute_check_ns.saturating_add(entry.check_ns);
-            profile.execute_svm_ns = profile.execute_svm_ns.saturating_add(entry.svm_ns);
-            profile.svm_load_ns = profile.svm_load_ns.saturating_add(entry.load_ns);
-            profile.svm_load_count = profile.svm_load_count.saturating_add(entry.load_count);
-            profile.commit_collect_ns = profile.commit_collect_ns.saturating_add(entry.collect_ns);
+            // Accumulate the per-entry execute + commit profile (the handler
+            // already did both). `execute_commit_ns` / `apply_writes_ns` are now
+            // summed across the parallel handlers — vs `execute_ns` (the slot wall)
+            // they show how much commit overlaps rather than serializing.
+            profile.execute_check_ns = profile.execute_check_ns.saturating_add(done.check_ns);
+            profile.execute_svm_ns = profile.execute_svm_ns.saturating_add(done.svm_ns);
+            profile.svm_load_ns = profile.svm_load_ns.saturating_add(done.load_ns);
+            profile.svm_load_count = profile.svm_load_count.saturating_add(done.load_count);
+            profile.commit_collect_ns = profile.commit_collect_ns.saturating_add(done.collect_ns);
+            profile.execute_commit_ns = profile.execute_commit_ns.saturating_add(done.commit_ns);
+            profile.apply_writes_ns = profile.apply_writes_ns.saturating_add(done.apply_ns);
+            profile.apply_writes_calls = profile.apply_writes_calls.saturating_add(done.apply_calls);
+            profile.staged_writes = profile.staged_writes.saturating_add(done.staged_writes);
             profile.execute_batches = profile.execute_batches.saturating_add(1);
-            svm_ns_by_entry[id] = entry.svm_ns;
-
-            // Commit this entry, then deschedule it (unblocking dependents only
-            // after its writes are staged).
-            let commit_start = Instant::now();
-            let applied = driver.commit_group(slot, vec![entry])?;
-            profile.execute_commit_ns = profile
-                .execute_commit_ns
-                .saturating_add(elapsed_ns(commit_start));
-            profile.apply_writes_ns = profile.apply_writes_ns.saturating_add(applied.ns);
-            profile.apply_writes_calls = profile.apply_writes_calls.saturating_add(applied.calls);
-            profile.staged_writes = profile.staged_writes.saturating_add(applied.staged_writes);
             profile.exec_groups = profile.exec_groups.saturating_add(1);
+            svm_ns_by_entry[id] = done.svm_ns;
 
+            // Deschedule now that the handler has committed — this unblocks any
+            // dependent, which the writer's now-staged writes make safe to run.
             sched.finish(id);
             dispatch_runnable(&mut sched, &mut payloads, &job_tx);
         }
@@ -1262,6 +1281,40 @@ fn execute_slot_dataflow(
     // execute_ns is the W4 headline (~2.0x BSP -> toward the ~4x dag_ceiling).
     profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(execute_start));
     result
+}
+
+/// Execute one entry and COMMIT it, on the handler thread (S2). Returns the
+/// combined execute + commit profile deltas for the feed to accumulate. Commit
+/// runs here (not on the feed) so it overlaps other handlers' execution; it is
+/// staged before the caller signals `done`, so a dependent — unblocked only by
+/// the feed's later `finish` — always observes the committed writes.
+fn execute_and_commit_entry(
+    driver: &ReplayDriver,
+    exec_env: &crate::driver::SlotExecEnv,
+    slot: Slot,
+    txs: &[SanitizedTransaction],
+) -> Result<EntryDone, OverlayError> {
+    let exec = driver.execute_entry(exec_env, slot, txs)?;
+    let (check_ns, svm_ns, load_ns, load_count, collect_ns) = (
+        exec.check_ns,
+        exec.svm_ns,
+        exec.load_ns,
+        exec.load_count,
+        exec.collect_ns,
+    );
+    let commit_start = Instant::now();
+    let applied = driver.commit_group(slot, vec![exec])?;
+    Ok(EntryDone {
+        check_ns,
+        svm_ns,
+        load_ns,
+        load_count,
+        collect_ns,
+        commit_ns: elapsed_ns(commit_start),
+        apply_ns: applied.ns,
+        apply_calls: applied.calls,
+        staged_writes: applied.staged_writes,
+    })
 }
 
 /// Dispatch every currently-runnable entry to a handler, up to the scheduler's
