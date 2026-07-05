@@ -85,7 +85,7 @@ Per `agave-parity-throughput.md`:
 
 ## The plan (measured order)
 
-### S1 — Verify-overlap + PoH/tick verification (one commit; the top lever)
+### S1 — Verify-overlap + PoH/tick verification (one commit; the top lever) — IMPLEMENTED (`c7c1b24`), pending host soak
 
 **Throughput:** hide the 125 ms/slot `sanitize_verify` prefix under the 178 ms
 execute. **Fidelity:** add the entirely-absent PoH entry-hash chain check + tick
@@ -125,7 +125,16 @@ must be fatal-on-failure, must not deadlock the exec pool). Sanitize stays sync.
 **Expected:** per-slot wall ~408 → ~280 ms (~3.5 slots/s) if verify hides fully
 under execute; measured on host A/B.
 
-### S2 — Commit off the feed critical path (close the W4 gap)
+### S2 — Commit off the feed critical path (close the W4 gap) — IMPLEMENTED (`e4452e9`), pending host soak
+
+> **Landed as:** commit moved onto the handler thread that executed the entry
+> (`feed.rs::execute_and_commit_entry`); the feed only accumulates profile deltas
+> + `finish`. Byte-identical by the scheduler's dispatch discipline
+> (concurrently-committing entries share no accounts; same-account writers commit
+> in slot order). Also moved the `slot_initial` parent-value read (`store.get`)
+> out of the bankhash lock in `apply_writes` so it parallelizes. Chose the
+> handler-side-commit form below over a dispatch-time pre-capture — the
+> disjointness guarantee makes it correct without restructuring the capture.
 
 Serial commit is ~51% of the realized-vs-ceiling gap. In
 `feed.rs::execute_slot_dataflow`, the feed thread runs `commit_group` serially in
