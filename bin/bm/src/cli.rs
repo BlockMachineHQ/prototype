@@ -266,12 +266,20 @@ pub struct CliArgs {
     /// Byte budget for the W2 base read cache (agave `ReadOnlyAccountsCache`):
     /// hot base-store accounts are kept deserialized so repeated reads are an
     /// Arc-clone instead of an mmap base read + re-parse. `0` disables it (the
-    /// A/B baseline). Default 2 GiB.
+    /// A/B baseline). Default 4 GiB.
+    ///
+    /// Sizing (S3): at 2 GiB a live soak measured 83.6% hit with ~290k evicts —
+    /// under-budget for the working set (and S2 made the parent-value read
+    /// `store.get` hit this cache too). Raise via `REPLAY_READ_CACHE_BYTES` on a
+    /// larger-RAM host and watch `base_cache_hit / (hit+miss)` and
+    /// `base_cache_evicts` — grow the budget until evicts flatten and the hit
+    /// rate plateaus (the box's real-RAM headroom over the ~7 GiB live set is the
+    /// ceiling; the mmap base is page-cache-backed, not counted here).
     #[arg(
         long,
         env = "REPLAY_READ_CACHE_BYTES",
         help_heading = "TVU",
-        default_value_t = 2 * 1024 * 1024 * 1024
+        default_value_t = 4 * 1024 * 1024 * 1024
     )]
     pub read_cache_bytes: usize,
 
