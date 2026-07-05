@@ -223,9 +223,9 @@ epoch and is a separate `wip-replay-epoch` line (Phase 2, greenlit after Phase 1
 - **S1** (`c7c1b24`) — verify-overlap + PoH/tick verification (gaps #1+#2). Top lever.
 - **S2** (`e4452e9`) — commit on the handler threads, off the feed critical path
   (targets the ~51% serial-commit share of the W4 realized-vs-ceiling gap).
-- **S5** (`…`) — `feed_dispatch_ns` instrumentation (residual feed-serial fraction).
-- **S3** (`…`) — base read-cache default 2→4 GiB + documented sizing loop.
-- **F3** (`…`) — harden fragile defaults (Rent from sysvar, fail-loud blockhash
+- **S5** (`aa0277d`) — `feed_dispatch_ns` instrumentation (residual feed-serial fraction).
+- **S3** (`fab95b6`) — base read-cache default 2→4 GiB + documented sizing loop.
+- **F3** (`251d825`) — harden fragile defaults (Rent from sysvar, fail-loud blockhash
   window, explicit `TransactionProcessingConfig`).
 - **F2** — block cost-limit check: **DEFERRED (blocked)** — a faithful port needs each
   tx's actual `loaded_accounts_data_size`, which is `pub(crate)` on the raw SVM path
