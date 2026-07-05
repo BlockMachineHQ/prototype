@@ -101,10 +101,10 @@ Landed + host-validated:
 - [x] Repair decoupling (pool-scaled budget, redundancy, probe-first)
 - [x] Jito ShredStream ingress; resumable replay from a lattice checkpoint
 - [x] **Bounded delta soak — 24 h / 112 k slots, 98.8% slot reuse, `mismatched=0`**
+- [x] **Frontier-anchored resident shred ring** — RAM working set + disk prefetch-overflow + repair aligned to the frontier, so replay never starves ([design](docs/design/frontier-anchored-shred-ring.md); validated 2026-07-05: `window_bytes=0`, `prefetch_faults=0` under a 7.8k-slot excursion + repair-only ~103k-slot catch-up)
 
 In flight / next:
 
-- [ ] **Frontier-anchored resident shred ring** — RAM working set + disk prefetch-overflow + repair aligned to the frontier, so replay never starves ([design](docs/design/frontier-anchored-shred-ring.md))
 - [ ] W3 — overlap verify + restore PoH parity (hide `sanitize_verify` behind execute)
 - [ ] W4 — unified scheduler (continuous dataflow → ~4× DAG ceiling)
 - [ ] W5 — cross-slot pipeline (overlap non-execute stages across slots)
@@ -112,10 +112,13 @@ In flight / next:
 - [ ] Periodic durable checkpoint (durability is Ctrl+C-only today)
 - [ ] Serving layer (Yellowstone gRPC streaming) — proto types compile, nothing serves them
 
-**Known liveness defect (not fidelity):** the current shred window death-spirals
-when replay falls behind (O(N)-under-lock + page-cache eviction); replay stays
-bit-faithful (`mismatched=0`) but loses cluster pace. Fix designed above — see
-[`docs/reports/2026-07-04-shred-window-lock-contention-death-spiral.md`](docs/reports/2026-07-04-shred-window-lock-contention-death-spiral.md).
+**Shred-window liveness — fixed.** The old disk-backed, single-`Mutex` window
+death-spiralled when replay fell behind (O(N)-under-lock + page-cache eviction) —
+bit-faithful (`mismatched=0`) but losing cluster pace
+([RCA](docs/reports/2026-07-04-shred-window-lock-contention-death-spiral.md)). The
+frontier-anchored resident ring (above) removes both amplifiers by construction and
+was host-validated on 2026-07-05 under an even deeper stress
+([report](docs/reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md)).
 
 ## Build & run
 

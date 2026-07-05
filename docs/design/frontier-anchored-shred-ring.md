@@ -1,9 +1,15 @@
 # Design: frontier-anchored resident shred ring (never-starve replay)
 
-**Branch:** `wip` (to implement)
-**Status:** PROPOSED.
+**Branch:** `main` (landed).
+**Status:** LANDED — implemented in `70fbede`, host-validated by the ~19 h
+2026-07-05 soak
+([`docs/reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md`](../reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md)):
+`window_bytes=0` (zero disk spill), `prefetch_faults=0`, resident set bounded — the
+death-spiral did **not** recur under a 7.8k-slot lag excursion + a repair-only
+~103k-slot catch-up, `mismatched=0` throughout.
 **Motivates:** the shred-window death-spiral RCA in
-[`docs/reports/2026-07-04-shred-window-lock-contention-death-spiral.md`](../reports/2026-07-04-shred-window-lock-contention-death-spiral.md).
+[`docs/reports/2026-07-04-shred-window-lock-contention-death-spiral.md`](../reports/2026-07-04-shred-window-lock-contention-death-spiral.md)
+(the defect this design fixes).
 **Touches:** `lib/shred/src/window.rs`, `lib/shred/src/repair.rs`,
 `lib/shred/src/decode.rs`; interacts with `docs/design/continuous-spool-to-tip.md`
 (spool-to-tip is PRESERVED) and `docs/design/agave-parity-throughput.md` (the

@@ -4,7 +4,7 @@ Living status of the `bm` substrate prototype. This file is the **current plane
 state** of the work, so a fresh session starts here. For *how it is built* read
 [`CLAUDE.md`](CLAUDE.md); for *why* read `docs/design/` (design history, bannered).
 
-**Last updated:** 2026-07-04
+**Last updated:** 2026-07-05
 
 ## Current state (one-liner)
 
@@ -14,10 +14,13 @@ to agave 4.0.0-beta.7 (`bm_bankhash_mismatched_total = 0`) under **vote-driven
 subtree-weight fork choice**. With the W2 base read cache it replays at
 **~3.45 slots/s** — above the ~2.5/s cluster rate, so a cold-start gap closes. On
 2026-06-29 a fresh **Jito cold-start reached and HELD `replay_lag_slots = 0`** at the
-tip (zero mismatches), the first time the Jito path closed the gap. The catch-up
-plumbing is robust — repair takes over from the spool seed cleanly, no hard stall.
-Further execute-throughput headroom (realized ~2–3× of a ~2.5–4× DAG ceiling) is the
-W3–W5 target.
+tip (zero mismatches), the first time the Jito path closed the gap. The shred window
+is a **frontier-anchored RAM-resident ring** (landed `70fbede`) that never
+disk-spills at the frontier — the 2026-07-05 soak validated it under a 7.8k-slot lag
+excursion + a repair-only ~103k-slot catch-up after the Jito proxy crashed mid-run
+(`window_bytes=0`, `prefetch_faults=0`, `mismatched=0`; repair-only held the confirmed
+tip). Further execute-throughput headroom (realized ~2–3× of a ~2.5–4× DAG ceiling) is
+the W3–W5 target — the next work line.
 
 Bootstrap is now a **pure-pipe streaming extract** (the `.tar.zst` never lands on
 disk; ~470 GB decode fully overlaps the download → ~20 min off acquisition) and
@@ -109,7 +112,17 @@ min** from a wiped disk.
 
 ## Recent
 
-- [x] **24 h bounded-delta soak PASSED; shred-window liveness defect found**
+- [x] **Frontier-anchored resident shred ring LANDED + validated** (`70fbede`,
+      2026-07-05, `docs/reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md`).
+      ~19 h Jito soak on `wip`: the ring killed the 2026-07-04 death-spiral — under a
+      **7,858-slot lag excursion** (heavy-traffic parity margin) it never spilled
+      (`window_bytes=0`) and never faulted (`prefetch_faults=0`), resident set bounded
+      to ~2 slots, `take_slot` ~2 ms. Mid-soak the **Jito proxy crashed** (external
+      glibc heap abort, 19:36 UTC, no supervision); **repair-only** then pulled ~103k
+      slots forward, absorbed the lag peak, and drove replay back to `lag=0` at the
+      confirmed tip — `mismatched=0` across **170,989** slots. The lag itself is the
+      execute-path parity margin (W3–W5), not a ring or fidelity issue.
+- [x] **24 h bounded-delta soak PASSED; shred-window liveness defect found → since fixed**
       (2026-07-04, `docs/reports/2026-07-04-shred-window-lock-contention-death-spiral.md`).
       Jito soak on `wip`: the bounded slab/free-list delta held over ~24 h / 112 k
       slots — capacity plateaued 5.27 GB, **98.8% slot reuse**, `read_retries=0`, no
@@ -163,19 +176,17 @@ min** from a wiped disk.
 
 ## Open decisions (next)
 
-**Top priority — shred-window never-starve redesign** (`wip-<feature>`, designed in
-`docs/design/frontier-anchored-shred-ring.md`). The 2026-07-04 soak proved the
-current disk-backed, single-`Mutex` window death-spirals when replay loses its thin
-margin over cluster pace. The fix: a **frontier-anchored RAM-resident ring** for the
-replay working set `[frontier, frontier+K]` (so `take_slot` never faults), an
-**incremental O(1) window index** (kills the O(N)-under-lock scans), **repair aligned
-to the resident window** (fix what replay eats next, not slots far in the future),
-and **disk as prefetch-overflow** for the far-ahead spool lead (promotion hides disk
-latency; disk-write slowness is the natural back-pressure). Removes both spiral
-amplifiers by construction so replay never starves regardless of lag; spool-to-tip is
-preserved, no capping.
+**Top priority — replay execute-path overhaul (W3 + W4 + W5)** (`docs/design/agave-parity-throughput.md`).
+The shred-window never-starve redesign is **DONE and validated** (frontier-anchored
+resident ring, `70fbede`, 2026-07-05 soak — see Recent). The remaining constraint is
+throughput: replay tracks cluster pace but has **no reliable margin** to *hold* the
+tip through heavy-traffic bursts. The 2026-07-05 soak made this concrete — a
+sustained heavy region opened a **7,858-slot** lag before it recovered. Closing that
+margin is the full W3+W4+W5 execute-path overhaul (scoped next), on a `wip-replay`
+feature line.
 
-Catch-up *plumbing* is solved (no stall). The remaining target is the **5 slots/s**
+Catch-up *plumbing* is solved (no stall), and repair-only proved it can hold the tip
+even with primary ingress gone. The remaining target is the **5 slots/s**
 stretch goal (`docs/design/agave-parity-throughput.md`), to widen the margin over
 cluster pace: per-tx cost is no longer load-dominated, and the true-DAG compute
 ceiling measures **~4×** while the level-barrier scheduler realizes only ~2.3×. The

@@ -41,10 +41,15 @@ At ~3.45 slots/s replay runs **above** the cluster's ~2.5/s production rate and
 ~2.4) — the first time the Jito path closed the gap
 (`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`). The catch-up
 **plumbing** is robust: repair takes over from the spool seed cleanly and the
-frontier advances past it without the hard stall the 2026-06-20 soak hit. The
-remaining throughput headroom is the dependency-level execute path (realized ~2–3×
-of a ~2.5–4× DAG ceiling), which the remaining levers (W3 overlap verify, W4 unified
-scheduler, W5 cross-slot pipeline) target — see the design doc.
+frontier advances past it without the hard stall the 2026-06-20 soak hit. The shred
+window is now a **frontier-anchored RAM-resident ring** (landed `70fbede`,
+`docs/design/frontier-anchored-shred-ring.md`) that never disk-spills at the
+frontier — the 2026-07-05 soak validated it under a 7.8k-slot lag excursion + a
+repair-only ~103k-slot catch-up after the Jito proxy crashed mid-run
+(`window_bytes=0`, `prefetch_faults=0`, `mismatched=0`; repair-only held the confirmed
+tip). The remaining throughput headroom is the dependency-level execute path (realized
+~2–3× of a ~2.5–4× DAG ceiling), which the remaining levers (W3 overlap verify, W4
+unified scheduler, W5 cross-slot pipeline) target — see the design doc.
 
 Bootstrap is a **pure-pipe streaming extract** — the `.tar.zst` never lands on disk
 (decode/land/scatter overlap the download, ~20 min off acquisition) — and it
@@ -227,12 +232,15 @@ lib/
     src/prefilter.rs     Port of agave ShredFetchStage::modify_packets (per-packet should_discard_shred).
     src/sigverify.rs     Rayon pool + LRU cache + shared SlotPubkeys; solana_ledger::sigverify_shreds per batch.
     src/decode.rs        Parses verified data + coding packets → ShredWindow::insert_payload; sends SlotComplete.
-    src/window.rs        ShredWindow — disk-backed, Arc<Mutex>-shared. Rotating segments + disk-cap eviction.
-                         FEC: shreds grouped by fec_set_index; >= num_data → solana_ledger::shred::recover.
-                         take_slot → deshred + decode Vec<Entry>; repair_targets returns incomplete slots + frontier probe.
-                         KNOWN LIVENESS DEFECT (not fidelity): the single Arc<Mutex> + O(N) repair_targets/gauge
-                         scans + disk-backed reads death-spiral when replay lags (2026-07-04 soak, ~102 k slots
-                         behind, mismatched=0). Fix = docs/design/frontier-anchored-shred-ring.md (RAM ring).
+    src/window.rs        ShredWindow — frontier-anchored RESIDENT RING (docs/design/frontier-anchored-shred-ring.md,
+                         landed 70fbede). RAM working set [frontier, frontier+K] so take_slot never faults, an
+                         incremental O(1) window index (no O(N)-under-lock scans), and disk as prefetch-OVERFLOW
+                         only for the far-ahead spool lead. FEC: shreds grouped by fec_set_index; >= num_data →
+                         solana_ledger::shred::recover. take_slot → deshred + decode Vec<Entry>; repair_targets
+                         returns incomplete slots + frontier probe. This REPLACED the old disk-backed single-Mutex
+                         window whose O(N) scans + page-cache eviction death-spiralled when replay lagged
+                         (2026-07-04 RCA); the 2026-07-05 soak validated the ring (window_bytes=0, prefetch_faults=0,
+                         mismatched=0 under a 7.8k-slot excursion + repair-only ~103k-slot catch-up).
     src/repair.rs        UDP repair (single bmRepair thread). repair_targets = heaviest/confirmed-chain-first (via
                          fork choice). Budget SCALES with the verified-peer pool; each missing shred fanned to
                          REQUEST_REDUNDANCY peers (first wins). Single ::steady_state config, fork-choice-driven,
@@ -391,10 +399,10 @@ Prose docs live under `docs/`:
    path to 5 slots/s — W1–W5 + hardware envelope), `multicore-replay.md`,
    `resumable-replay-checkpoint.md`, `fast-catchup-bootstrap.md` (parallel-bootstrap
    spool), `continuous-spool-to-tip.md` (spool turbine to the tip, no bootstrap
-   repair), `frontier-anchored-shred-ring.md` (PROPOSED: RAM-resident near-frontier
-   shred ring + disk prefetch-overflow + repair aligned to the working set — the fix
-   for the 2026-07-04 shred-window death-spiral so replay never starves),
-   `reception-probe.md` (the `shred-probe` diagnostic).
+   repair), `frontier-anchored-shred-ring.md` (LANDED `70fbede`: RAM-resident
+   near-frontier shred ring + disk prefetch-overflow + repair aligned to the working
+   set — fixed the 2026-07-04 shred-window death-spiral so replay never starves,
+   validated by the 2026-07-05 soak), `reception-probe.md` (the `shred-probe` diagnostic).
 - **`docs/reference/`** — external Solana/agave background (not bm-specific):
   `agave-memory.md`, `poh.md`, `turbine-repair.md`.
 - **`docs/reports/`** — `2026-06-20-parallel-spool-soak.md` (the zero-mismatch
@@ -413,7 +421,12 @@ Prose docs live under `docs/`:
    delta PASSED — capacity plateaued, 98.8% slot reuse, `mismatched=0` across 112 k
    slots — but a *separate* shred-window liveness defect surfaced: replay fell ~102 k
    slots behind in an O(N)-lock-contention + page-cache-eviction death-spiral, no
-   fidelity divergence; the fix is `frontier-anchored-shred-ring.md`).
+   fidelity divergence; the fix is `frontier-anchored-shred-ring.md`, now landed),
+   `2026-07-05-shred-ring-jito-crash-repair-recovery.md` (~19 h soak: the resident
+   shred ring PASSED — `window_bytes=0`, `prefetch_faults=0`, no death-spiral under a
+   7.8k-slot lag excursion; the Jito proxy crashed mid-soak and repair-only carried
+   ~103 k slots forward, absorbed the lag peak, and held the confirmed tip at `lag=0`,
+   `mismatched=0` across 170 k+ slots).
 
 Outside this repo, the user maintains exhaustive agave pipeline maps with
 file:line citations — **read these before re-implementing any pipeline stage:**
