@@ -178,7 +178,7 @@ moved off the wall.
 and adds burst headroom (a tx spike touches more cold accounts). Cheap, pure tuning;
 measure hit-rate + load-fraction vs RAM footprint. No fidelity surface.
 
-### S4 — W5 cross-slot pipeline (the off-tip spike absorber)
+### S4 — W5 cross-slot pipeline (the off-tip spike absorber) — GATED on S1/S2 validation + re-measurement
 
 The remaining serial phases — `finalize_slot` (21.5 ms), `prepare_slot` (14 ms),
 `take_slot` (5.4 ms) — do not overlap execute. bm's chain is a single linear fork,
@@ -187,17 +187,45 @@ speculation): while slot N executes, slot N+1's take_slot/deshred/sanitize/verif
 run and slot N−1's finalize/flush drain. Slot N+1's *transactions* still never
 execute before N commits, so it stays 1:1.
 
-This is the primary structural defense against the off-tip scenario: when per-slot
-tx count spikes, keeping the exec pool fed from a pipelined N+1 prevents the serial
-phases from stacking into a lag. **Port:** a 2–3 stage pipeline around the feed
-loop (`feed.rs::run`/`replay_ready_slots`). Moderate risk (ownership of the overlay
-across pipelined slots; fork-choice gating still commits only the confirmed child).
+**Why it is gated, not implemented yet (two hard reasons):**
+
+1. **The premise must be re-measured after S2.** S1 moved sig-verify off the serial
+   prefix and S2 took commit off the feed thread — both change where the wall goes.
+   The pre-S1/S2 breakdown (which motivated S4) is now stale; the new
+   `feed_dispatch_ns` gauge (S5) plus `sanitize_verify_ns` on a host run tell us
+   whether a residual serial wall large enough to justify S4 even remains. Building
+   a large pipeline before that measurement is exactly the "optimize before
+   measuring" the throughput doc forbids.
+2. **The high-value overlap requires double-buffering the driver's per-slot state.**
+   `prepare_slot` swaps the SVM `processor` (`RwLock`, via `new_from`), and the
+   `sysvars` + `bankhash` state is reset per slot and mutated throughout. Overlapping
+   slot N+1's prepare/sanitize with N's execute means two live per-slot states at
+   once — a substantial, fidelity-sensitive refactor. The only zero-shared-state
+   stage is `take_slot` (deshred, 5.4 ms), and even prefetching it is speculative
+   (N+1 is chosen by confirmation-gated fork choice only after N commits).
+
+**Sequencing:** land S1+S2 on `wip` after a host soak proves `mismatched=0` and
+measures the realized/dag_ceiling + `feed_dispatch_fraction` lift; then re-scope S4
+against that fresh data (it may shrink to just deshred prefetch, or grow into the
+double-buffer, depending on what the wall looks like). Until then S4 is designed,
+not built.
 
 ### Interleaved fidelity (rides alongside S1–S4)
 
-- **F2 — block cost-limit check** (audit gap #3): port agave
-  `blockstore_processor.rs::check_block_cost_limits` (`:363-380`), a fail-loud
-  validity gate (`WouldExceedMaxBlockCostLimit`). Not bank-hash-affecting.
+- **F2 — block cost-limit check** (audit gap #3): **DEFERRED (blocked, documented).**
+  A faithful port of agave's `check_block_cost_limits` uses
+  `CostModel::calculate_cost_for_executed_transaction`, which needs each tx's
+  **actual `loaded_accounts_data_size`**. In agave that value is surfaced only via
+  the `Bank` commit path (`TransactionCommitResult.loaded_account_stats`); on the
+  raw SVM `ProcessedTransaction` the underlying `LoadedTransaction` field is
+  `pub(crate)` (agave `svm/src/account_loader.rs`), so bm — which drives the SVM
+  directly, not through a `Bank` — cannot read it without extra SVM plumbing. Using
+  the *estimated* `CostModel::calculate_cost` instead would be an approximate port,
+  which fidelity discipline forbids. Since this is a **non-bank-hash** gate (the
+  vote oracle already catches any hash divergence) that **never fires on honest
+  cluster blocks**, and computing per-tx cost on the hot path works against the
+  speed-first goal, it is deferred until either the SVM exposes the loaded-size or
+  a faithful, off-critical-path derivation is available. Tracked as a known 1:1 gap.
 - **F3 — harden fragile defaults** (audit group B): read `Rent` from the snapshot
   sysvar/manifest instead of `Rent::default()` (`driver.rs:476`); fail loud on an
   empty blockhash window instead of `Hash::default()` (`driver.rs:638`); assert the

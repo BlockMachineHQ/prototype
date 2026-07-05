@@ -4,7 +4,7 @@ Living status of the `bm` substrate prototype. This file is the **current plane
 state** of the work, so a fresh session starts here. For *how it is built* read
 [`CLAUDE.md`](CLAUDE.md); for *why* read `docs/design/` (design history, bannered).
 
-**Last updated:** 2026-07-05 (wip-replay: doc truth-up + execute-path plan)
+**Last updated:** 2026-07-05 (wip-replay: S1/S2/S3/S5/F3 implemented, pending host soak)
 
 ## Current state (one-liner)
 
@@ -218,6 +218,24 @@ defaults (Rent default, `TransactionProcessingConfig` default, hardcoded burn %)
 Bit-faithful **only within the snapshot epoch** today — the epoch-boundary gap (#4:
 rewards / feature activation / epoch-stake recompute / rent) halts replay at a new
 epoch and is a separate `wip-replay-epoch` line (Phase 2, greenlit after Phase 1).
+
+**`wip-replay` branch status (implemented, code-complete, PENDING one host soak):**
+- **S1** (`c7c1b24`) — verify-overlap + PoH/tick verification (gaps #1+#2). Top lever.
+- **S2** (`e4452e9`) — commit on the handler threads, off the feed critical path
+  (targets the ~51% serial-commit share of the W4 realized-vs-ceiling gap).
+- **S5** (`…`) — `feed_dispatch_ns` instrumentation (residual feed-serial fraction).
+- **S3** (`…`) — base read-cache default 2→4 GiB + documented sizing loop.
+- **F3** (`…`) — harden fragile defaults (Rent from sysvar, fail-loud blockhash
+  window, explicit `TransactionProcessingConfig`).
+- **F2** — block cost-limit check: **DEFERRED (blocked)** — a faithful port needs each
+  tx's actual `loaded_accounts_data_size`, which is `pub(crate)` on the raw SVM path
+  bm uses; it's a non-hash gate that never fires on honest data, so no approximate
+  port (fidelity discipline). Tracked in the design doc.
+- **S4** — cross-slot pipeline: **GATED** on S1/S2 host validation + re-measurement
+  (its premise is stale after S2; the high-value form needs driver double-buffering).
+- **Next action:** host-soak S1+S2 on `wip-replay` (`mismatched=0`, no spurious
+  `BlockVerify` halt, realized/dag_ceiling + `feed_dispatch_fraction` A/B vs
+  `REPLAY_SCHEDULER=bsp`) before any merge to `wip`. All build green, 57 tests, clippy clean.
 
 Robustness / productization (surfaced by the 2026-06-29 runs):
 
