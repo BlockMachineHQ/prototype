@@ -47,9 +47,17 @@ window is now a **frontier-anchored RAM-resident ring** (landed `70fbede`,
 frontier — the 2026-07-05 soak validated it under a 7.8k-slot lag excursion + a
 repair-only ~103k-slot catch-up after the Jito proxy crashed mid-run
 (`window_bytes=0`, `prefetch_faults=0`, `mismatched=0`; repair-only held the confirmed
-tip). The remaining throughput headroom is the dependency-level execute path (realized
-~2–3× of a ~2.5–4× DAG ceiling), which the remaining levers (W3 overlap verify, W4
-unified scheduler, W5 cross-slot pipeline) target — see the design doc.
+tip). The **W4 continuous-dataflow unified scheduler is landed and default-on**
+(`a96553d`, `REPLAY_SCHEDULER=bsp` keeps the old level-barrier path for A/B) but
+under-delivered: a live 180k-slot soak measures realized execute parallelism **2.40×
+of a 3.03× DAG ceiling** (0.79 realized). The dominant remaining cost is **not**
+intra-slot parallelism — it is the **125 ms/slot serial `sanitize_verify` prefix**
+(does not overlap execute) plus a **serial commit on the feed thread** (~51% of the
+realized-vs-ceiling gap). The active work line is
+`docs/design/wip-replay-execute-path.md`, ordered by these measurements: verify-overlap
+(also closes the missing PoH/tick check) → commit-off-critical-path → read-cache sizing
+→ cross-slot pipeline. Replay is bit-faithful **only within the snapshot epoch** — it
+halts at an epoch boundary (no rewards / feature-activation / epoch-stake recompute yet).
 
 Bootstrap is a **pure-pipe streaming extract** — the `.tar.zst` never lands on disk
 (decode/land/scatter overlap the download, ~20 min off acquisition) — and it
@@ -268,9 +276,17 @@ lib/
     src/sysvars.rs       SlotSysvars — per-slot Clock/SlotHashes/recent_blockhashes, mirroring agave prepare_for_block_execution.
     src/feed.rs          spawn_feed — consumes SlotComplete, buffers (slot→parent), commits ONLY the fork-choice
                          confirmed child of the frontier (harvest_votes peeks descendant blocks; select_next gates
-                         on the 52% latch). A slot that fails to replay is FATAL — see Fidelity discipline.
-    src/locks.rs         Account-lock conflict detection → dependency levels for group-parallel replay (ports agave
-                         try_lock_accounts to entry granularity; disjoint writable sets → parallel, commit in order).
+                         on the 52% latch). A slot that fails to replay is FATAL — see Fidelity discipline. replay_slot
+                         sanitizes ALL entries (serial 125ms/slot prefix — the S1 verify-overlap target) then executes
+                         via the dataflow scheduler (default) or the BSP level-barrier path (REPLAY_SCHEDULER=bsp).
+                         NO PoH/entry-hash/tick verification yet (fidelity gap — S1/F1).
+    src/scheduler.rs     Scheduler — W4 continuous-dataflow executor, a faithful port of agave unified-scheduler-logic
+                         (Fifo path) at entry granularity. Default-on. An entry-task runs the instant its last
+                         conflicting predecessor commits (no level barriers). Commit is still SERIAL on the feed thread
+                         (execute_slot_dataflow) — the S2 target.
+    src/locks.rs         Account-lock conflict detection (ports agave try_lock_accounts to entry granularity; disjoint
+                         writable sets → parallel, commit in order). Feeds BOTH the dataflow scheduler (contexts) and
+                         the BSP path (schedule_levels); critical_path_dag_ns is the true-DAG ceiling measurement.
     src/callback.rs      StoreCallback — TransactionProcessingCallback loading accounts from the overlay; also
                          precompile is_precompile/process_precompile gating.
     src/alt.rs           StoreAddressLoader — resolves v0 ALT accounts; a missing ALT yields LookupTableAccountNotFound.
@@ -329,6 +345,18 @@ distribution + incinerator burn into a 2 KiB accumulator seeded from the manifes
 frozen `accounts_lt_hash`, byte-identical to agave 4.0.0-beta.7. The `oracle`
 cross-checks computed hashes for free against the hashes carried in replayed votes
 and **halts on the first reconciled mismatch** (see Fidelity discipline).
+
+**Known 1:1 fidelity gaps (open work on the `wip-replay` line).** bm is bit-faithful
+for the accounts state it *does* verify, but it currently OMITS several agave block-
+verification steps: (1) **no PoH / entry-hash verification** and (2) **no
+`verify_ticks`** — `sanitize_and_verify_entry` verifies tx signatures but discards
+ticks and never checks the PoH hash chain (agave `confirm_slot_entries`); (3) **no
+block cost-limit check**; and (4) **no epoch-boundary handling** — `FeatureSet`,
+`epoch_stakes`, and `rent` are fixed once at construction, so replay is bit-faithful
+**only within the snapshot epoch** and will produce a wrong bank hash (→ oracle halt)
+at the first slot of a new epoch (no rewards / feature activation / epoch-stake
+recompute / rent collection yet). These are the fidelity items S1/F1–F3 + the
+`wip-replay-epoch` line close; see `docs/design/wip-replay-execute-path.md`.
 
 **Status: validated against mainnet host runs.** From snapshot slots (e.g.
 `427640926` / `428093711`), replay reconciled thousands of consecutive slots with

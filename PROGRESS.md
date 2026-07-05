@@ -4,7 +4,7 @@ Living status of the `bm` substrate prototype. This file is the **current plane
 state** of the work, so a fresh session starts here. For *how it is built* read
 [`CLAUDE.md`](CLAUDE.md); for *why* read `docs/design/` (design history, bannered).
 
-**Last updated:** 2026-07-05
+**Last updated:** 2026-07-05 (wip-replay: doc truth-up + execute-path plan)
 
 ## Current state (one-liner)
 
@@ -100,6 +100,14 @@ min** from a wiped disk.
       `ReadOnlyAccountsCache` port (sharded, byte-budget, sampled-LRU evictor),
       invalidate-on-write. **88% hit; load fraction 87% → 22%; replay ~0.8 → ~3.45
       slots/s, above the 2.5/s tip.** `--read-cache-bytes`.
+- [x] **W4 — continuous-dataflow unified scheduler** (`a96553d`, default-on;
+      `lib/replay/src/scheduler.rs`) — a faithful port of agave's
+      `unified-scheduler-logic` Fifo path at bm's entry granularity; replaced the
+      level-barrier (BSP) executor. `REPLAY_SCHEDULER=bsp` keeps the old path for
+      A/B. Byte-faithful (`mismatched=0`). **UNDER-delivered its target:** a live
+      180,059-slot soak measures realized parallelism **2.40× of a 3.03× DAG
+      ceiling** (0.79 realized), because commit is still serial on the feed thread
+      (~51% of the realized-vs-ceiling gap) — see the wip-replay execute-path line.
 - [x] **Phase 0 throughput instrumentation** — `load_fraction`, `dag_ceiling`
       (true-DAG critical path), overlay hot/base + cache hit/miss/evict counters.
 - [x] **Repair decoupling** — pool-scaled per-tick budget, request redundancy,
@@ -176,30 +184,40 @@ min** from a wiped disk.
 
 ## Open decisions (next)
 
-**Top priority — replay execute-path overhaul (W3 + W4 + W5)** (`docs/design/agave-parity-throughput.md`).
-The shred-window never-starve redesign is **DONE and validated** (frontier-anchored
-resident ring, `70fbede`, 2026-07-05 soak — see Recent). The remaining constraint is
-throughput: replay tracks cluster pace but has **no reliable margin** to *hold* the
-tip through heavy-traffic bursts. The 2026-07-05 soak made this concrete — a
-sustained heavy region opened a **7,858-slot** lag before it recovered. Closing that
-margin is the full W3+W4+W5 execute-path overhaul (scoped next), on a `wip-replay`
-feature line.
+**Top priority — replay execute-path overhaul: make replay never the bottleneck,
+then 1:1 agave** (`docs/design/wip-replay-execute-path.md`, on the `wip-replay`
+line). The shred-window never-starve redesign is **DONE and validated**
+(frontier-anchored resident ring, `70fbede`, 2026-07-05 soak — see Recent). **W4
+(the unified scheduler) is ALSO already landed and default-on** (`a96553d`) — see
+Landed — but it under-delivered (0.79 of the DAG ceiling). The remaining constraint
+is throughput margin: replay tracks cluster pace but has **no reliable margin** to
+*hold* the tip through heavy-traffic bursts (the 2026-07-05 soak opened a
+**7,858-slot** lag before recovering). North star: replay slots/s comfortably clears
+cluster *peak* so a tx burst never knocks us off tip.
 
-Catch-up *plumbing* is solved (no stall), and repair-only proved it can hold the tip
-even with primary ingress gone. The remaining target is the **5 slots/s**
-stretch goal (`docs/design/agave-parity-throughput.md`), to widen the margin over
-cluster pace: per-tx cost is no longer load-dominated, and the true-DAG compute
-ceiling measures **~4×** while the level-barrier scheduler realizes only ~2.3×. The
-remaining agave-parity levers:
+**The plan is measured, not guessed.** A live 180,059-slot soak gives the per-slot
+serial wall (ms/slot): `sanitize_verify` **125**, execute **178**, `finalize`
+**21.5**, `prepare` **14**, `take_slot` **5.4**. So the levers, reordered by measured
+leverage (speed first, fidelity interleaved where it's the same code):
 
-1. **W3 — overlap verify + restore PoH parity** — spawn sig/PoH verify async
-   alongside execute (agave `confirm_slot_entries`); hides the serial
-   `sanitize_verify_ms` prefix (~2.0–2.6 s/window observed 2026-06-29) and closes
-   the missing entry-hash check. *Moderate.*
-2. **W4 — unified scheduler** — continuous-dataflow dispatch (no level barriers)
-   to lift realized parallelism from ~2.3–3.4× toward the ~4× DAG ceiling. *High;
-   the 2× lever.* Mind the handler-count caveat on 12 cores.
-3. **W5 — cross-slot pipeline** — overlap the non-execute stages across slots.
+1. **S1 — verify-overlap + PoH/tick verify** (biggest lever, one commit): reorder
+   the slot to agave's `confirm_slot_entries` (spawn sig + `Entry::verify` PoH +
+   `verify_ticks` async → execute → join before freeze). Hides the **125 ms/slot**
+   serial prefix *and* closes fidelity gaps #1+#2. *Top throughput AND fidelity win.*
+2. **S2 — commit off the feed critical path** (W4 gap): serial commit is **~51%** of
+   the realized-vs-ceiling shortfall. Move commit to handlers in relaxed order via a
+   commit-order-independent lattice capture (agave-faithful). *Load-bearing;
+   soak-gated.*
+3. **S3 — read-cache sizing**: 83.6% hit + 290k evicts → raise `--read-cache-bytes`.
+4. **S4 — W5 cross-slot pipeline**: overlap N+1 take/sanitize/verify and N−1
+   finalize/flush with N execute; primary off-tip spike absorber.
+
+Fidelity gaps to close alongside (audit 2026-07-05): **#1 PoH entry-hash** + **#2
+`verify_ticks`** (folded into S1), **#3 block cost-limit check**, and fragile
+defaults (Rent default, `TransactionProcessingConfig` default, hardcoded burn %).
+Bit-faithful **only within the snapshot epoch** today — the epoch-boundary gap (#4:
+rewards / feature activation / epoch-stake recompute / rent) halts replay at a new
+epoch and is a separate `wip-replay-epoch` line (Phase 2, greenlit after Phase 1).
 
 Robustness / productization (surfaced by the 2026-06-29 runs):
 

@@ -1,0 +1,233 @@
+# Replay execute-path overhaul: make replay never the bottleneck, then 1:1 agave
+
+> **Status: PROPOSED (branch `wip-replay`).** The active work line for replay
+> throughput + intra-epoch 1:1 fidelity. Supersedes the forward proposal in
+> `agave-parity-throughput.md` (which is now the measured record + the arithmetic;
+> this doc is the ordered, measured execution plan). W1+W2+W4 have **landed**; this
+> line closes the remaining measured gaps.
+
+## North star
+
+**Replay must never be the bottleneck.** Replay slots/s must comfortably clear the
+cluster's *peak* production rate, so a sudden tx-volume burst can never open a lag
+that knocks bm off the confirmed tip. Today replay paces the cluster at ~2.45
+slots/s with **no reliable margin** — the 2026-07-05 soak opened a **7,858-slot**
+lag under a heavy-traffic region before recovering
+(`docs/reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md`). That margin,
+not a cold-start gap, is the problem this line solves.
+
+Secondarily, the line closes bm's **intra-epoch 1:1 agave fidelity gaps** — the
+missing PoH/tick verification folds into the same slot-pipeline restructure that
+buys the biggest throughput win, so speed and fidelity are interleaved (speed
+drives the ordering; fidelity rides along where it is the same code).
+
+## Ordering principle
+
+**Speed first, fidelity interleaved, measured not guessed.** Every step is gated on
+a host A/B on `ssh snapshot` with `bm_bankhash_mismatched_total = 0`; nothing merges
+to `wip` until it survives a soak.
+
+---
+
+## The measurement this plan is built on
+
+A live 180,059-slot soak (Jito ingress, 12 cores, at the confirmed tip,
+`mismatched=0` across 179,743 matched slots, replay 2.45 slots/s pacing cluster
+2.43) gives the per-slot serial wall — cumulative `bm_replay_*_ns_total` ÷ slots:
+
+| stage | ms/slot | overlaps execute today? | lever |
+|---|---|---|---|
+| `sanitize_verify` | **125.4** | **no — full serial prefix** | **S1** |
+| execute wall (`execute_ns`) | 178.2 | — | S2 |
+| `finalize_slot` | 21.5 | no | S4 |
+| `prepare_slot` | 14.1 | no | S4 |
+| `take_slot` (deshred) | 5.4 | no | S4 |
+| **≈ per-slot wall** | **~408** (= 2.45 slots/s) | | |
+
+Execute internals:
+
+- realized parallelism `execute_svm_ns / execute_ns` = 76.99e12 / 32.08e12 =
+  **2.40×**
+- true-DAG ceiling `execute_svm_ns / critical_path_dag_ns` = 76.99e12 / 25.45e12 =
+  **3.03×** → realized is **0.79** of the ceiling
+- of the ~6,625 s gap between the execute wall (32,079 s) and the DAG floor
+  (25,454 s), **serial commit (`execute_commit_ns`) is 3,406 s ≈ 51%**
+- load fraction `svm_load_ns / execute_svm_ns` = **26%**; base read-cache hit
+  **83.6%** with 290k evicts (under-sized)
+
+**Two conclusions drive the ordering:**
+
+1. The **largest single serial cost is `sanitize_verify` (125 ms/slot, ≈36% of the
+   wall)**, and it runs entirely *before* execute — pure dead time for the exec
+   pool. It is also exactly where the missing PoH/tick verification belongs. → **S1
+   is the #1 lever on both throughput and fidelity.**
+2. Intra-slot execute parallelism is **not** the binding constraint (W4 already
+   realizes 2.40× of a 3.03× ceiling). The remaining execute-side win is the
+   **serial commit on the feed thread** (~51% of the realized-vs-ceiling gap), not
+   more scheduler cleverness. → **S2 is the #2 lever.**
+
+---
+
+## What already landed (context)
+
+Per `agave-parity-throughput.md`:
+
+- **W1** — lattice once at freeze (`driver.rs::mix_slot_delta`), agave
+  `calculate_delta_lt_hash` port. `mismatched=0`.
+- **W2** — base read cache (`read_cache.rs`), agave `ReadOnlyAccountsCache` port.
+  **Headline: ~0.8 → ~3.45 slots/s.**
+- **W4** — continuous-dataflow unified scheduler (`scheduler.rs`, `a96553d`,
+  default-on), agave `unified-scheduler-logic` Fifo port at entry granularity.
+  Byte-faithful, but realized only 0.79 of the DAG ceiling (see above) — the serial
+  commit is the reason.
+
+---
+
+## The plan (measured order)
+
+### S1 — Verify-overlap + PoH/tick verification (one commit; the top lever)
+
+**Throughput:** hide the 125 ms/slot `sanitize_verify` prefix under the 178 ms
+execute. **Fidelity:** add the entirely-absent PoH entry-hash chain check + tick
+verification in the same restructure.
+
+**Current shape** (`feed.rs::replay_slot`, the "Phase 1 — sanitize every entry …"
+loop): every entry is fully sanitized + signature-verified **before any entry
+executes** (a serial prefix). Ticks are discarded (`EntryType::Tick(_hash) => {}`);
+there is no `Entry::verify` / `verify_ticks` anywhere in `lib/`.
+
+**agave's shape** (`ledger/src/blockstore_processor.rs::confirm_slot_entries`,
+`:1734`): only tx hash/sanitize is a serial prefix (`:1863`). PoH/entry-hash
+verification (`:1822-1846`) **and** signature verification (`:1892-1927`) are
+spawned **async** on the replay pool and run **while `process_entries` executes**
+(`:1961-1971`); results are joined only at slot end before `freeze`
+(`confirm_full_slot:1190-1195`). `verify_ticks` (`:1090-1135`) runs on the entry
+metadata.
+
+**Port:** restructure `replay_slot` to agave's order —
+
+1. hash/sanitize every entry (sync — needed to derive lock sets + votes),
+2. **spawn** on a pool: (a) signature verification, (b) `Entry::verify` PoH
+   hash-chain over the entries, (c) `verify_ticks` (tick count / trailing tick /
+   hashes-per-tick),
+3. execute immediately via the dataflow scheduler (no wait),
+4. **join** all verify handles before `finalize_slot`; any failure is a fatal halt
+   (`BlockError::InvalidEntryHash` / tick errors / sig failure), matching agave's
+   refusal to freeze an unverified block.
+
+**Fidelity note:** this closes audit gaps **#1 (PoH/entry-hash)** and **#2
+(`verify_ticks`)**. bm currently trusts shred sigverify + the bank-hash oracle in
+place of the PoH chain; this restores the independent check agave performs.
+
+**Risk:** moderate — threading the verify join correctly (must join before freeze,
+must be fatal-on-failure, must not deadlock the exec pool). Sanitize stays sync.
+
+**Expected:** per-slot wall ~408 → ~280 ms (~3.5 slots/s) if verify hides fully
+under execute; measured on host A/B.
+
+### S2 — Commit off the feed critical path (close the W4 gap)
+
+Serial commit is ~51% of the realized-vs-ceiling gap. In
+`feed.rs::execute_slot_dataflow`, the feed thread runs `commit_group` serially in
+the `done_rx.recv()` loop between every entry, so finished handlers stall on
+`done_tx.send` while the feed commits.
+
+**agave** commits on the handler threads in **relaxed order**
+(`unified-scheduler-pool/src/lib.rs:1156-1305,2481-2564`); this is deterministic
+because concurrently-running tasks never conflict and the bank hash is
+order-independent.
+
+**The bm blocker:** bm's lattice pre/post capture (`driver.rs::apply_writes`) is
+**first-write-wins for the pre-slot value and last-write-wins for the post-slot
+value, keyed by overlay state at commit time** — which is byte-identical to agave
+*iff conflicting writers commit in slot order*. The dataflow scheduler already
+guarantees conflicting writers are dispatched in slot order and never concurrent;
+the remaining coupling is that the *capture* reads overlay state at commit time.
+
+**Port (the load-bearing fidelity change):** make the lattice capture
+**commit-order-independent** so commit can move to the handler threads:
+
+- Option A — capture the pre-value at *dispatch* time (before the entry runs), not
+  at commit; the scheduler guarantees no conflicting writer is in flight, so the
+  pre-value is stable. Post-value is the entry's own output. Then a handler can
+  stage + mix without a global commit-order dependency.
+- Option B — keep centralized capture but move only the *overlay stage + read-cache
+  invalidate* to handlers, leaving the lattice fold at freeze (W1 already folds
+  once at freeze; the per-entry work is the staging).
+
+Pick the option that measures faster with `mismatched=0` proven via the vote
+oracle. **This is soak-gated and reverts cleanly** (the BSP path + centralized
+commit remain behind `REPLAY_SCHEDULER=bsp`).
+
+**Expected:** realized parallelism 2.40× → toward 3.03×; ~19 ms/slot serial commit
+moved off the wall.
+
+### S3 — Read-cache sizing
+
+83.6% hit + 290k evicts ⇒ the cache is under-budget for this region. Raising
+`--read-cache-bytes` (env `REPLAY_READ_CACHE_BYTES`) recovers the 26% load fraction
+and adds burst headroom (a tx spike touches more cold accounts). Cheap, pure tuning;
+measure hit-rate + load-fraction vs RAM footprint. No fidelity surface.
+
+### S4 — W5 cross-slot pipeline (the off-tip spike absorber)
+
+The remaining serial phases — `finalize_slot` (21.5 ms), `prepare_slot` (14 ms),
+`take_slot` (5.4 ms) — do not overlap execute. bm's chain is a single linear fork,
+so the agave-faithful analog of its concurrent-fork replay is a **pipeline** (not
+speculation): while slot N executes, slot N+1's take_slot/deshred/sanitize/verify
+run and slot N−1's finalize/flush drain. Slot N+1's *transactions* still never
+execute before N commits, so it stays 1:1.
+
+This is the primary structural defense against the off-tip scenario: when per-slot
+tx count spikes, keeping the exec pool fed from a pipelined N+1 prevents the serial
+phases from stacking into a lag. **Port:** a 2–3 stage pipeline around the feed
+loop (`feed.rs::run`/`replay_ready_slots`). Moderate risk (ownership of the overlay
+across pipelined slots; fork-choice gating still commits only the confirmed child).
+
+### Interleaved fidelity (rides alongside S1–S4)
+
+- **F2 — block cost-limit check** (audit gap #3): port agave
+  `blockstore_processor.rs::check_block_cost_limits` (`:363-380`), a fail-loud
+  validity gate (`WouldExceedMaxBlockCostLimit`). Not bank-hash-affecting.
+- **F3 — harden fragile defaults** (audit group B): read `Rent` from the snapshot
+  sysvar/manifest instead of `Rent::default()` (`driver.rs:476`); fail loud on an
+  empty blockhash window instead of `Hash::default()` (`driver.rs:638`); assert the
+  burn percent (`fees.rs:27`); tighten `TransactionProcessingConfig`
+  (`driver.rs:676`). Each: fail-loud if the real value is unavailable, per Fidelity
+  discipline.
+
+### S5 — Permanent instrumentation + the exit gate
+
+Add a durable gauge splitting the `execute_ns` wall into **feed-thread-serial**
+(commit + dispatch + scheduler) vs **handler-busy** vs the true-DAG floor, so the
+S2 win is visible and regressions are caught.
+
+**Phase exit criterion (proposed — confirm the margin):** on a **heavy-traffic**
+host soak, sustained replay slots/s ≥ **1.5× the observed cluster peak** with
+`bm_replay_buffered_slots` deep and stable (replay demonstrably not the
+constraint), **and** all intra-epoch verify gaps (S1 PoH/tick, F2 cost-limit)
+closed with `mismatched=0`. At that point replay is never the bottleneck and is
+bit-faithful within the snapshot epoch.
+
+---
+
+## Out of scope (own line)
+
+**Epoch-boundary multi-epoch fidelity** (audit gap #4). Today `feature_set`,
+`epoch_stakes`, `epoch_total_stake`, and `rent` are fixed once at construction
+(`driver.rs:203-242`), so replay produces a wrong bank hash (→ oracle halt) at the
+first slot of a new epoch. Full support = an agave `Bank::new_from_parent`
+epoch-crossing port: partitioned epoch rewards, boundary feature activation,
+epoch-stake + leader-schedule recompute, rent collection. This is large and
+architectural; it gets its own `wip-replay-epoch` line + `epoch-boundary-replay.md`,
+greenlit explicitly after this line lands. No soak has ever crossed a boundary
+(≤ 170k slots « the ~432k-slot epoch), so this has never been hit in practice.
+
+---
+
+## Fidelity discipline (non-negotiable)
+
+Per `CLAUDE.md`. Every protocol port cites agave `file:line`; every host run asserts
+`bm_bankhash_mismatched_total = 0`; the S2 lattice-capture change is proven
+byte-identical via the vote oracle before it lands; a divergence halts, never
+log-and-continues. The running repair-only soak stays untouched.
