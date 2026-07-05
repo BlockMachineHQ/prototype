@@ -10,7 +10,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_clock::Slot;
-use solana_entry::entry::{self, Entry, EntryType};
+use solana_entry::entry::{self, Entry, EntryType, EntrySlice, UnverifiedSignatures};
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use solana_runtime_transaction::runtime_transaction::RuntimeTransaction;
@@ -125,6 +125,13 @@ enum ReplayFeedError {
         computed: Hash,
         cluster: Hash,
     },
+    /// Block verification failed: the PoH entry-hash chain, the tick structure,
+    /// or a transaction signature did not verify. Fatal, mirroring agave's
+    /// `confirm_slot_entries` (`ledger/src/blockstore_processor.rs:1734`), which
+    /// refuses to freeze a block whose entries fail verification
+    /// (`BlockError::InvalidEntryHash` / tick errors / sigverify failure).
+    #[error("block verification failed for slot {slot}: {reason}")]
+    BlockVerify { slot: Slot, reason: &'static str },
     #[error(transparent)]
     Transaction(#[from] solana_transaction_error::TransactionError),
     /// An entry's transactions conflict among themselves (a dead block). Fatal,
@@ -902,21 +909,29 @@ fn replay_slot(
     // by the SVM, so the intra-entry conflict guard must not reject it.
     let relax_intrabatch_locks = driver.relax_intrabatch_locks();
 
-    // Phase 1 — sanitize every entry, scan its votes for the oracle, and derive
-    // its account-lock set (under SIMD-83 intra-entry conflicts are legal and
-    // unioned; pre-SIMD-83 they hard-error as a dead block).
+    // Phase 1 — hash + sanitize every entry, scan its votes for the oracle, and
+    // derive its account-lock set (under SIMD-83 intra-entry conflicts are legal
+    // and unioned; pre-SIMD-83 they hard-error as a dead block). Signature
+    // verification is NOT done here — it is DEFERRED (the per-entry
+    // `unverified_signatures`) and, with the PoH entry-hash chain + tick
+    // verification, spawned to overlap execute below. This mirrors agave's
+    // `confirm_slot_entries` (blockstore_processor.rs:1734): only hash/sanitize is
+    // a serial prefix; sig-verify + PoH verify run async while `process_entries`
+    // executes, joined only before freeze.
     let mut votes = Vec::new();
     let mut entry_txs: Vec<Vec<SanitizedTransaction>> = Vec::new();
     let mut entry_locks: Vec<EntryLocks> = Vec::new();
-    for entry in entries {
+    let mut unverified: Vec<UnverifiedSignatures> = Vec::new();
+    for entry in &entries {
         if entry.transactions.is_empty() {
             continue;
         }
         let sanitize_start = Instant::now();
-        let txs = sanitize_and_verify_entry(entry, &address_loader, sanitize, pool)?;
+        let (txs, sigs) = sanitize_entry(entry, &address_loader, sanitize, pool)?;
         profile.sanitize_verify_ns = profile
             .sanitize_verify_ns
             .saturating_add(elapsed_ns(sanitize_start));
+        unverified.push(sigs);
         let vote_start = Instant::now();
         for tx in &txs {
             if let Some(pair) = oracle::vote_bank_hash(tx) {
@@ -928,53 +943,85 @@ fn replay_slot(
         entry_txs.push(txs);
     }
 
-    // Phase 2 — execute the slot's entries in parallel, committing each entry's
-    // writes in a way that reproduces the exact slot-ordered final state (the bank
-    // hash is over final account values, schedule-independent). Per-entry svm_ns
-    // in original entry order is the weight vector for the true-DAG critical path,
-    // computed once after the whole slot executes.
+    // Phase 2 — spawn block verification (deferred tx signatures + the PoH
+    // entry-hash chain + tick structure) to run CONCURRENTLY with execute, then
+    // join it before freeze. This hides the verify cost under execute (the serial
+    // `sanitize_verify` prefix is now hash/sanitize only) AND closes the 1:1
+    // fidelity gap — bm previously never checked the PoH chain or tick structure.
+    // A verify failure is fatal, exactly as agave refuses to freeze an unverified
+    // block.
+    let (ticks_per_slot, hashes_per_tick) = driver.tick_params();
+    let poh_start_hash = exec_env.poh_start_hash();
     let mut svm_ns_by_entry = vec![0u64; entry_locks.len()];
-    if use_dataflow {
-        // W4: dispatch entries continuously (no level barriers). An entry runs the
-        // instant its last conflicting predecessor commits, realizing the true-DAG
-        // ceiling instead of the bulk-synchronous sum-of-level-maxima.
-        execute_slot_dataflow(
-            slot,
-            driver,
-            &exec_env,
-            exec_threads,
-            entry_txs,
-            &entry_locks,
-            &mut svm_ns_by_entry,
-            &mut profile,
-        )?;
-    } else {
-        // BSP A/B baseline (REPLAY_SCHEDULER=bsp): schedule entries into dependency
-        // levels and execute each level in parallel on `exec_pool`, with a commit
-        // barrier between levels. Level L reads the overlay state committed by
-        // levels < L.
-        let levels = schedule_levels(&entry_locks);
-        let level_count = levels.iter().copied().max().map(|m| m + 1).unwrap_or(0);
-        profile.schedule_levels = profile.schedule_levels.saturating_add(level_count as u64);
-        let mut buckets: Vec<Vec<(usize, Vec<SanitizedTransaction>)>> =
-            vec![Vec::new(); level_count];
-        for (idx, (txs, &level)) in entry_txs.into_iter().zip(levels.iter()).enumerate() {
-            buckets[level].push((idx, txs));
-        }
-        for level_group in buckets {
-            if !level_group.is_empty() {
-                execute_and_commit_group(
-                    slot,
-                    driver,
-                    &exec_env,
-                    exec_pool,
-                    level_group,
-                    &mut svm_ns_by_entry,
-                    &mut profile,
-                )?;
+    std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
+        let entries_ref: &[Entry] = &entries;
+        let verify_handle = scope.spawn(move || {
+            verify_block(
+                slot,
+                entries_ref,
+                &poh_start_hash,
+                ticks_per_slot,
+                hashes_per_tick,
+                &unverified,
+                pool,
+            )
+        });
+
+        // Execute the slot's entries in parallel, committing each entry's writes in
+        // a way that reproduces the exact slot-ordered final state (the bank hash
+        // is over final account values, schedule-independent). Per-entry svm_ns in
+        // original entry order is the weight vector for the true-DAG critical path.
+        if use_dataflow {
+            // W4: dispatch entries continuously (no level barriers). An entry runs
+            // the instant its last conflicting predecessor commits, realizing the
+            // true-DAG ceiling instead of the bulk-synchronous sum-of-level-maxima.
+            execute_slot_dataflow(
+                slot,
+                driver,
+                &exec_env,
+                exec_threads,
+                entry_txs,
+                &entry_locks,
+                &mut svm_ns_by_entry,
+                &mut profile,
+            )?;
+        } else {
+            // BSP A/B baseline (REPLAY_SCHEDULER=bsp): schedule entries into
+            // dependency levels and execute each level in parallel on `exec_pool`,
+            // with a commit barrier between levels. Level L reads the overlay state
+            // committed by levels < L.
+            let levels = schedule_levels(&entry_locks);
+            let level_count = levels.iter().copied().max().map(|m| m + 1).unwrap_or(0);
+            profile.schedule_levels = profile.schedule_levels.saturating_add(level_count as u64);
+            let mut buckets: Vec<Vec<(usize, Vec<SanitizedTransaction>)>> =
+                vec![Vec::new(); level_count];
+            for (idx, (txs, &level)) in entry_txs.into_iter().zip(levels.iter()).enumerate() {
+                buckets[level].push((idx, txs));
+            }
+            for level_group in buckets {
+                if !level_group.is_empty() {
+                    execute_and_commit_group(
+                        slot,
+                        driver,
+                        &exec_env,
+                        exec_pool,
+                        level_group,
+                        &mut svm_ns_by_entry,
+                        &mut profile,
+                    )?;
+                }
             }
         }
-    }
+
+        // Join block verification before freeze — agave joins its async verify
+        // (`confirm_full_slot:1190-1195`) before `bank.freeze()`. A verify-thread
+        // panic is itself a fatal halt (never a silent skip).
+        verify_handle.join().map_err(|_| ReplayFeedError::BlockVerify {
+            slot,
+            reason: "verify thread panicked",
+        })??;
+        Ok(())
+    })?;
     profile.critical_path_dag_ns = critical_path_dag_ns(&entry_locks, &svm_ns_by_entry);
 
     // Freeze the slot: distribute fees, run incinerator, mark SlotHistory, then
@@ -1233,15 +1280,26 @@ fn dispatch_runnable(
     }
 }
 
-fn sanitize_and_verify_entry(
-    entry: Entry,
+/// Hash + sanitize one entry's transactions, WITHOUT verifying signatures. The
+/// `unverified_signatures` are returned for the caller to verify asynchronously
+/// (overlapping execute) — agave's `confirm_slot_entries` defers sig-verify off
+/// the serial prefix the same way (blockstore_processor.rs:1892-1927). Borrows
+/// `&entry` (cloning only its transactions) so the raw entry stays available for
+/// the PoH entry-hash chain verify.
+fn sanitize_entry(
+    entry: &Entry,
     address_loader: &StoreAddressLoader,
     sanitize: &SanitizeParams,
     pool: &ThreadPool,
-) -> Result<Vec<SanitizedTransaction>, ReplayFeedError> {
+) -> Result<(Vec<SanitizedTransaction>, UnverifiedSignatures), ReplayFeedError> {
     let num_txs = entry.transactions.len();
+    let cloned = Entry {
+        num_hashes: entry.num_hashes,
+        hash: entry.hash,
+        transactions: entry.transactions.clone(),
+    };
     let validated = entry::validate_and_hash_transactions(
-        vec![entry],
+        vec![cloned],
         num_txs,
         pool,
         |versioned_tx, _serialized_message| {
@@ -1257,8 +1315,6 @@ fn sanitize_and_verify_entry(
         },
     )?;
 
-    validated.unverified_signatures.verify()?;
-
     let mut sanitized = Vec::with_capacity(num_txs);
     for entry in validated.entries {
         match entry {
@@ -1272,7 +1328,89 @@ fn sanitize_and_verify_entry(
             EntryType::Tick(_hash) => {}
         }
     }
-    Ok(sanitized)
+    Ok((sanitized, validated.unverified_signatures))
+}
+
+/// Block verification that runs CONCURRENTLY with execute and is joined before
+/// freeze — agave `confirm_slot_entries` (blockstore_processor.rs:1734). Three
+/// checks, each fatal on failure (bm previously did only sig-verify, and inline,
+/// so the PoH chain + tick structure were unverified 1:1 gaps):
+///   1. tick structure (`verify_ticks`),
+///   2. the PoH entry-hash chain (`EntrySlice::verify`, :1822-1846),
+///   3. the deferred transaction signatures (:1892-1927).
+fn verify_block(
+    slot: Slot,
+    entries: &[Entry],
+    poh_start_hash: &Hash,
+    ticks_per_slot: u64,
+    hashes_per_tick: Option<u64>,
+    unverified: &[UnverifiedSignatures],
+    pool: &ThreadPool,
+) -> Result<(), ReplayFeedError> {
+    verify_ticks(slot, entries, ticks_per_slot, hashes_per_tick)?;
+
+    // PoH entry-hash chain from the parent slot's blockhash (agave's block start
+    // hash). `EntrySlice::verify` is agave's own routine, reused verbatim.
+    if !entries.verify(poh_start_hash, pool).status() {
+        return Err(ReplayFeedError::BlockVerify {
+            slot,
+            reason: "PoH entry-hash chain",
+        });
+    }
+
+    // Deferred transaction signatures — verify the per-entry batches in parallel.
+    let sigs_ok = pool.install(|| unverified.par_iter().all(|u| u.verify().is_ok()));
+    if !sigs_ok {
+        return Err(ReplayFeedError::BlockVerify {
+            slot,
+            reason: "transaction signature",
+        });
+    }
+    Ok(())
+}
+
+/// Port of agave `verify_ticks` (ledger/src/blockstore_processor.rs:1090). bm
+/// replays only COMPLETE slots (a taken slot is always full), so `slot_full` is
+/// implicitly true and there is no cross-batch tick-height carry: a full slot
+/// must contain exactly `ticks_per_slot` ticks, end on a tick, and carry the
+/// correct hashes-per-tick. (agave's alpenglow-migration early return is not
+/// reachable on mainnet-beta and is intentionally omitted — an epoch/feature
+/// concern, see docs/design/wip-replay-execute-path.md.)
+fn verify_ticks(
+    slot: Slot,
+    entries: &[Entry],
+    ticks_per_slot: u64,
+    hashes_per_tick: Option<u64>,
+) -> Result<(), ReplayFeedError> {
+    let tick_count = entries.tick_count();
+    if tick_count > ticks_per_slot {
+        return Err(ReplayFeedError::BlockVerify {
+            slot,
+            reason: "too many ticks",
+        });
+    }
+    // slot_full is always true for a taken (complete) slot → too few ticks is fatal.
+    if tick_count < ticks_per_slot {
+        return Err(ReplayFeedError::BlockVerify {
+            slot,
+            reason: "too few ticks",
+        });
+    }
+    // tick_count == ticks_per_slot: the last entry must be a tick (TrailingEntry).
+    if entries.last().map(|e| !e.is_tick()).unwrap_or(false) {
+        return Err(ReplayFeedError::BlockVerify {
+            slot,
+            reason: "slot did not end with a tick",
+        });
+    }
+    let mut tick_hash_count = 0u64;
+    if !entries.verify_tick_hash_count(&mut tick_hash_count, hashes_per_tick.unwrap_or(0)) {
+        return Err(ReplayFeedError::BlockVerify {
+            slot,
+            reason: "invalid tick hash count",
+        });
+    }
+    Ok(())
 }
 
 fn trim_slots(slots: &mut BTreeMap<Slot, Slot>, current_slot: Slot, stats: &mut FeedStats) {
@@ -1660,5 +1798,92 @@ mod tests {
         fc.lock().unwrap().insert(101, 100);
         confirm(&fc, 101, 6);
         assert_eq!(select_next(&fc, &slots, 100), None);
+    }
+
+    // --- verify_ticks (agave blockstore_processor.rs:1090) ---
+
+    // A real PoH tick chain: `ticks` ticks of `hashes_per_tick` hashes each,
+    // chained from `start`. Mirrors how a slot's trailing ticks are built, so it
+    // also passes `EntrySlice::verify`.
+    fn tick_run(start: &Hash, ticks: u64, hashes_per_tick: u64) -> (Vec<Entry>, Hash) {
+        let mut prev = *start;
+        let mut out = Vec::new();
+        for _ in 0..ticks {
+            let e = Entry::new(&prev, hashes_per_tick, vec![]);
+            prev = e.hash;
+            out.push(e);
+        }
+        (out, prev)
+    }
+
+    #[test]
+    fn verify_ticks_accepts_a_full_slot() {
+        let (entries, _) = tick_run(&Hash::default(), 64, 12_500);
+        assert!(verify_ticks(1, &entries, 64, Some(12_500)).is_ok());
+    }
+
+    #[test]
+    fn verify_ticks_rejects_too_few_and_too_many() {
+        let (few, _) = tick_run(&Hash::default(), 63, 12_500);
+        assert!(matches!(
+            verify_ticks(1, &few, 64, Some(12_500)),
+            Err(ReplayFeedError::BlockVerify { reason: "too few ticks", .. })
+        ));
+        let (many, _) = tick_run(&Hash::default(), 65, 12_500);
+        assert!(matches!(
+            verify_ticks(1, &many, 64, Some(12_500)),
+            Err(ReplayFeedError::BlockVerify { reason: "too many ticks", .. })
+        ));
+    }
+
+    #[test]
+    fn verify_ticks_rejects_wrong_hashes_per_tick() {
+        // Right tick count, but each tick carries the wrong number of hashes.
+        let (entries, _) = tick_run(&Hash::default(), 64, 10_000);
+        assert!(matches!(
+            verify_ticks(1, &entries, 64, Some(12_500)),
+            Err(ReplayFeedError::BlockVerify { reason: "invalid tick hash count", .. })
+        ));
+    }
+
+    #[test]
+    fn verify_ticks_rejects_non_tick_trailing_entry() {
+        // 63 ticks + a transaction entry = 63 ticks total (tick_count counts only
+        // ticks), so this actually trips "too few ticks" first; to isolate the
+        // trailing-entry check, build 64 ticks then append a non-tick entry and
+        // expect too-many (65th "entry" is a tx, tick_count stays 64 but the last
+        // entry is not a tick). Use a full tick run then a trailing tx entry.
+        let (mut entries, last) = tick_run(&Hash::default(), 64, 12_500);
+        // A transaction entry (non-tick) appended after the final tick.
+        entries.push(Entry::new(&last, 1, vec![]).clone_with_dummy_tx());
+        assert!(matches!(
+            verify_ticks(1, &entries, 64, Some(12_500)),
+            Err(ReplayFeedError::BlockVerify { reason: "slot did not end with a tick", .. })
+        ));
+    }
+
+    #[test]
+    fn verify_ticks_hashes_per_tick_none_disables_hash_check() {
+        // hashes_per_tick = None (0) ⇒ agave skips the per-tick hash count check.
+        let (entries, _) = tick_run(&Hash::default(), 64, 1);
+        assert!(verify_ticks(1, &entries, 64, None).is_ok());
+    }
+}
+
+// Test-only helper: turn an entry into a non-tick (give it a transaction) so the
+// trailing-entry check can be exercised without constructing a full valid tx.
+#[cfg(test)]
+trait CloneWithDummyTx {
+    fn clone_with_dummy_tx(self) -> Entry;
+}
+#[cfg(test)]
+impl CloneWithDummyTx for Entry {
+    fn clone_with_dummy_tx(mut self) -> Entry {
+        // A tick is defined by `transactions.is_empty()`; push an (unverified)
+        // versioned transaction so `is_tick()` is false. verify_ticks never
+        // inspects the transaction, only tick-ness.
+        self.transactions
+            .push(solana_transaction::versioned::VersionedTransaction::default());
+        self
     }
 }

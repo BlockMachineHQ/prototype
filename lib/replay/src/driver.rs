@@ -103,6 +103,11 @@ pub struct BankHashSeed {
     /// `ns_per_slot` from the manifest's bank timing (the stake-weighted
     /// timestamp's slot duration).
     pub ns_per_slot: u128,
+    /// `ticks_per_slot` / `hashes_per_tick` from the manifest's genesis PoH
+    /// config — the constants agave's `verify_ticks` checks a block against
+    /// (`ledger/src/blockstore_processor.rs:1090`). Constant intra-epoch.
+    pub ticks_per_slot: u64,
+    pub hashes_per_tick: Option<u64>,
     /// Frozen per-epoch vote stake weighting for the current epoch, keyed by
     /// vote pubkey. The unit payload mirrors agave's `(stake, VoteAccount)` map
     /// shape; only the stake matters to `calculate_stake_weighted_timestamp`.
@@ -136,6 +141,10 @@ pub struct ResumeSeed {
     pub recent_blockhashes_bytes: Vec<u8>,
     /// `ns_per_slot` from the manifest's bank timing.
     pub ns_per_slot: u128,
+    /// `ticks_per_slot` / `hashes_per_tick` from the manifest's genesis PoH
+    /// config (kept manifest is valid within the resume's single epoch).
+    pub ticks_per_slot: u64,
+    pub hashes_per_tick: Option<u64>,
     /// Frozen per-epoch vote stake weighting, keyed by vote pubkey.
     pub epoch_stakes: HashMap<Pubkey, (u64, ())>,
     /// Slot → leader identity pubkey (the fee-deposit recipient).
@@ -158,6 +167,20 @@ impl DriverSeed {
         match self {
             DriverSeed::Manifest(seed) => seed.ns_per_slot,
             DriverSeed::Resume(resume) => resume.ns_per_slot,
+        }
+    }
+
+    fn ticks_per_slot(&self) -> u64 {
+        match self {
+            DriverSeed::Manifest(seed) => seed.ticks_per_slot,
+            DriverSeed::Resume(resume) => resume.ticks_per_slot,
+        }
+    }
+
+    fn hashes_per_tick(&self) -> Option<u64> {
+        match self {
+            DriverSeed::Manifest(seed) => seed.hashes_per_tick,
+            DriverSeed::Resume(resume) => resume.hashes_per_tick,
         }
     }
 }
@@ -240,6 +263,10 @@ pub struct ReplayDriver {
     /// so the `sol_get_epoch_stake` syscall sees a real value, not 0.
     epoch_total_stake: u64,
     rent: solana_rent::Rent,
+    /// Genesis PoH constants for `verify_ticks` (agave `blockstore_processor.rs`
+    /// `verify_ticks:1090`). Constant intra-epoch, from the manifest.
+    ticks_per_slot: u64,
+    hashes_per_tick: Option<u64>,
     slot: AtomicU64,
     /// Running per-slot sysvars (Clock, SlotHashes, SlotHistory). Behind a Mutex
     /// only for interior mutability under `&self`; the feed is single-threaded.
@@ -303,6 +330,14 @@ pub(crate) struct SlotExecEnv {
     recent_set: HashSet<Hash>,
     /// `DurableNonce::from_blockhash(exec_blockhash)`, the nonce-advance seed.
     next_durable_nonce: DurableNonce,
+}
+
+impl SlotExecEnv {
+    /// The parent slot's blockhash — the PoH chain `start_hash` for verifying
+    /// this slot's entries (agave's block start hash = parent's last blockhash).
+    pub(crate) fn poh_start_hash(&self) -> Hash {
+        self.exec_blockhash
+    }
 }
 
 impl ReplayDriver {
@@ -369,6 +404,8 @@ impl ReplayDriver {
         register_builtins(&processor, &feature_set);
 
         let ns_per_slot = seed.ns_per_slot();
+        let ticks_per_slot = seed.ticks_per_slot();
+        let hashes_per_tick = seed.hashes_per_tick();
         // Seed the check-stage recency window. agave validates a tx's recent
         // blockhash against the bank's `blockhash_queue` with `age <=
         // MAX_PROCESSING_AGE` (blockhash_queue.rs:108) — the newest
@@ -474,6 +511,8 @@ impl ReplayDriver {
             epoch_schedule,
             epoch_total_stake,
             rent: solana_rent::Rent::default(),
+            ticks_per_slot,
+            hashes_per_tick,
             slot: AtomicU64::new(slot),
             sysvars: Mutex::new(sysvars),
             bankhash: Mutex::new(bankhash),
@@ -493,6 +532,12 @@ impl ReplayDriver {
     /// sanitization so it matches agave's replay sanitize call site.
     pub fn sanitize_params(&self) -> &SanitizeParams {
         &self.sanitize
+    }
+
+    /// Genesis PoH constants for agave's `verify_ticks` (`ticks_per_slot`,
+    /// `hashes_per_tick`). Constant intra-epoch.
+    pub fn tick_params(&self) -> (u64, Option<u64>) {
+        (self.ticks_per_slot, self.hashes_per_tick)
     }
 
     /// Build an ALT loader for `slot` (== agave's `ancestors.max_slot()`),

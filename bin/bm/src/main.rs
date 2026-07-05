@@ -390,6 +390,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             bank_hashes_bytes: store.bank_hashes_blob().expect("checked present"),
             recent_blockhashes_bytes: store.recent_blockhashes_blob().expect("checked present"),
             ns_per_slot: manifest_seed.timing.ns_per_slot,
+            ticks_per_slot: manifest_seed.timing.ticks_per_slot,
+            hashes_per_tick: manifest_seed.timing.hashes_per_tick,
             epoch_stakes: manifest_epoch_stakes(&manifest_seed, clock.epoch),
             leaders: leaders.clone(),
         }))
@@ -408,6 +410,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             signature_count: manifest_seed.signature_count,
             last_blockhash,
             ns_per_slot: manifest_seed.timing.ns_per_slot,
+            ticks_per_slot: manifest_seed.timing.ticks_per_slot,
+            hashes_per_tick: manifest_seed.timing.hashes_per_tick,
             epoch_stakes: manifest_epoch_stakes(&manifest_seed, clock.epoch),
             leaders: leaders.clone(),
             // The real 151-entry blockhash-validity window (age <=
