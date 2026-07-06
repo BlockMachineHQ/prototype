@@ -261,6 +261,58 @@ impl Base {
         self.shards[arr[0] as usize].get(arr).is_some()
     }
 
+    /// Append every base account whose owner is in `owners` and whose pubkey is
+    /// NOT shadowed by the delta (`skip`) to `out`. A full immutable-base walk —
+    /// used once per epoch by the reward/stakes recompute, not on the hot path.
+    pub(crate) fn scan_owned(
+        &self,
+        skip: &std::collections::HashSet<[u8; 32]>,
+        owners: &std::collections::HashSet<Pubkey>,
+        out: &mut Vec<(Pubkey, AccountView)>,
+    ) -> Result<()> {
+        for shard in &self.shards {
+            let entries: &[IndexEntry] = match &shard.mmap {
+                Some(m) => bytemuck::cast_slice(&m[..]),
+                None => continue,
+            };
+            for entry in entries {
+                if skip.contains(&entry.pubkey) {
+                    continue;
+                }
+                let mmap = self.av_mmaps.get(entry.av_index as usize).ok_or_else(|| {
+                    StoreError::Corrupt(format!(
+                        "base entry av_index {} out of range",
+                        entry.av_index
+                    ))
+                })?;
+                let rec =
+                    appendvec::parse_at(mmap, entry.offset as usize).map_err(|reason| {
+                        StoreError::Malformed {
+                            context: "base appendvec",
+                            reason: reason.into(),
+                        }
+                    })?;
+                let owner = Pubkey::new_from_array(rec.owner);
+                if !owners.contains(&owner) {
+                    continue;
+                }
+                let pubkey = Pubkey::new_from_array(rec.pubkey);
+                out.push((
+                    pubkey,
+                    AccountView {
+                        pubkey,
+                        lamports: rec.lamports,
+                        rent_epoch: rec.rent_epoch,
+                        owner,
+                        executable: rec.executable,
+                        data: rec.data.to_vec(),
+                    },
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn get(&self, pubkey: &Pubkey) -> Result<Option<AccountView>> {
         let arr = pubkey.as_array();
         let Some(entry) = self.shards[arr[0] as usize].get(arr) else {

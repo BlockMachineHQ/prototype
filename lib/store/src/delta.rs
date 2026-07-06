@@ -690,6 +690,22 @@ impl Delta {
         self.extra_len.fetch_add(delta, Ordering::Relaxed);
     }
 
+    /// Snapshot every delta index key with whether it is live (`true`) or a
+    /// tombstone (`false`). Used by the store's owner-filtered full scan to know
+    /// which base pubkeys are shadowed by the delta. Each shard is locked briefly;
+    /// the returned keys are read back through `get` (race-safe) by the caller.
+    pub(crate) fn index_snapshot(&self) -> Vec<([u8; 32], bool)> {
+        let mut out = Vec::new();
+        for shard in &self.index {
+            let map = shard.read().unwrap();
+            out.reserve(map.len());
+            for (key, loc) in map.iter() {
+                out.push((*key, matches!(loc, Loc::Live { .. })));
+            }
+        }
+        out
+    }
+
     /// `Some(true)` live, `Some(false)` tombstoned, `None` absent from the delta.
     pub(crate) fn peek_present(&self, pubkey: &[u8; 32]) -> Option<bool> {
         match self.index[pubkey[0] as usize].read().unwrap().get(pubkey) {

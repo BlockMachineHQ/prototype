@@ -251,6 +251,33 @@ impl AccountsStore {
         }
     }
 
+    /// Every account currently resolvable in the store whose owner is one of
+    /// `owners`, delta shadowing the base (max-slot wins, tombstones excluded).
+    /// A full store walk — used once per epoch by the epoch-boundary reward +
+    /// stakes recompute (enumerate stake / vote accounts), never on the hot path.
+    pub fn accounts_by_owner(&self, owners: &[Pubkey]) -> Result<Vec<(Pubkey, AccountView)>> {
+        let owners_set: std::collections::HashSet<Pubkey> = owners.iter().copied().collect();
+        let mut out: Vec<(Pubkey, AccountView)> = Vec::new();
+        // Delta first: it holds the newest version of every post-snapshot write.
+        // Track ALL delta keys (live + tomb) so the base walk skips anything the
+        // delta shadows — even if a delta write changed the account's owner.
+        let mut seen: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+        for (key, is_live) in self.delta.index_snapshot() {
+            seen.insert(key);
+            if is_live {
+                if let Lookup::Found(view) = self.delta.get(&Pubkey::new_from_array(key))? {
+                    if owners_set.contains(&view.owner) {
+                        out.push((view.pubkey, view));
+                    }
+                }
+            }
+        }
+        if let Some(base) = &self.base {
+            base.scan_owned(&seen, &owners_set, &mut out)?;
+        }
+        Ok(out)
+    }
+
     /// Apply one rooted replay commit. Appends writes to the delta, tombstones
     /// deletes (and zero-lamport writes), advances `bank_slot`, and stashes the
     /// resume checkpoint in RAM (persisted at shutdown).
@@ -496,6 +523,55 @@ mod tests {
         assert_eq!(view.lamports, 300);
         assert_eq!(view.owner, owner_b);
         assert_eq!(view.data, b"gamma");
+    }
+
+    #[test]
+    fn accounts_by_owner_overlays_delta_and_skips_tombstones() {
+        let dir = tempdir().unwrap();
+        let store = AccountsStore::open(dir.path()).unwrap();
+        let stake_owner = Pubkey::new_unique();
+        let vote_owner = Pubkey::new_unique();
+        let other_owner = Pubkey::new_unique();
+
+        let s1 = Pubkey::new_unique();
+        let s2 = Pubkey::new_unique();
+        let v1 = Pubkey::new_unique();
+        let x1 = Pubkey::new_unique();
+        let w = |pk, lamports, owner: &Pubkey| AccountWrite {
+            pubkey: pk,
+            lamports,
+            rent_epoch: 0,
+            owner: *owner,
+            executable: false,
+            data: b"d",
+        };
+        store
+            .commit_slot(
+                1,
+                &[
+                    w(s1, 10, &stake_owner),
+                    w(s2, 20, &stake_owner),
+                    w(v1, 30, &vote_owner),
+                    w(x1, 40, &other_owner),
+                ],
+                &[],
+                None,
+            )
+            .unwrap();
+        // Delete one stake account (tombstone) — must be excluded.
+        store.commit_slot(2, &[], &[s2], None).unwrap();
+
+        let mut got = store
+            .accounts_by_owner(&[stake_owner, vote_owner])
+            .unwrap();
+        got.sort_by_key(|(pk, _)| *pk);
+        let mut want = vec![(s1, 10u64), (v1, 30u64)];
+        want.sort_by_key(|(pk, _)| *pk);
+        assert_eq!(got.len(), 2, "tombstoned + other-owner excluded");
+        for ((gk, gv), (wk, wl)) in got.iter().zip(want.iter()) {
+            assert_eq!(gk, wk);
+            assert_eq!(gv.lamports, *wl);
+        }
     }
 
     #[test]
