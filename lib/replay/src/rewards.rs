@@ -380,6 +380,42 @@ pub fn reward_distribution_num_blocks(num_rewards: usize, slots_per_epoch: u64) 
     num_chunks.clamp(1, (slots_per_epoch / 10).max(1))
 }
 
+/// One stake account's computed reward, staged at the boundary and paid at its
+/// partition's distribution block (agave `PartitionedStakeReward`, mod.rs:30-41).
+pub struct StakeRewardItem {
+    pub stake_pubkey: Pubkey,
+    /// Post-reward `Stake` to store (delegation.stake + credits_observed advanced).
+    pub new_stake: Stake,
+    /// Lamports added to the account at distribution.
+    pub stake_reward: u64,
+    /// Vote commission bps — recorded in the reward history only.
+    pub commission_bps: u16,
+}
+
+/// The reward-distribution state carried across the blocks of a new epoch —
+/// agave `EpochRewardStatus` (`Inactive` between epochs; `Active` while a
+/// boundary's partitioned rewards are being paid out block-by-block).
+pub enum RewardStatus {
+    Inactive,
+    Active(ActiveRewards),
+}
+
+pub struct ActiveRewards {
+    /// Block height at which distribution begins (calc block height + 1).
+    pub distribution_starting_block_height: u64,
+    /// SipHasher13 seed for partitioning (the boundary bank's last blockhash).
+    pub parent_blockhash: Hash,
+    pub num_partitions: usize,
+    /// One entry per rewarded stake account (Some only — no `None` padding here).
+    pub all_stake_rewards: Vec<StakeRewardItem>,
+    /// Partition → indices into `all_stake_rewards`; computed lazily on the first
+    /// distribution block (agave hashes then, from the sysvar's blockhash).
+    pub partitions: Option<Vec<Vec<usize>>>,
+    pub total_points: u128,
+    pub total_rewards: u64,
+    pub distributed_rewards: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

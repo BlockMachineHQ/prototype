@@ -9,7 +9,10 @@ use agave_feature_set::{
 };
 use agave_reserved_account_keys::ReservedAccountKeys;
 use solana_syscalls::create_program_runtime_environment;
-use solana_account::{AccountSharedData, ReadableAccount, accounts_equal};
+use solana_account::{AccountSharedData, ReadableAccount, WritableAccount, accounts_equal};
+use solana_epoch_rewards::EpochRewards;
+use solana_stake_interface::stake_history::StakeHistory;
+use solana_stake_interface::state::StakeStateV2;
 use solana_builtins::BUILTINS;
 use solana_clock::{Clock, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
 use solana_compute_budget::compute_budget::ComputeBudget;
@@ -118,6 +121,10 @@ pub struct BankHashSeed {
     /// Manifest bank `block_height` at the snapshot slot — the running
     /// block-height seed (incremented per produced block).
     pub block_height: u64,
+    /// Genesis inflation curve + `slots_per_year` from the manifest — the
+    /// epoch-boundary inflation-reward total (`bank.rs:2526`) depends on both.
+    pub inflation: solana_inflation::Inflation,
+    pub slots_per_year: f64,
     /// The real blockhash-validity window from the manifest's `blockhash_queue`
     /// (newest-first, `age <= MAX_PROCESSING_AGE` => 151 hashes). Seeds the
     /// check-stage recency window. The deprecated recent_blockhashes sysvar only
@@ -158,6 +165,9 @@ pub struct ResumeSeed {
     /// predates epoch-boundary support (then reseed from the manifest — valid
     /// only if the resume slot has not crossed a boundary since the snapshot).
     pub running_state: Option<(u64, u64)>,
+    /// Genesis inflation curve + `slots_per_year` (kept manifest, epoch-constant).
+    pub inflation: solana_inflation::Inflation,
+    pub slots_per_year: f64,
 }
 
 /// How the driver seeds its bank-hash machinery at construction. A manifest is
@@ -203,6 +213,13 @@ impl DriverSeed {
             DriverSeed::Resume(resume) => resume
                 .running_state
                 .expect("resume running-state seed must be resolved by the binary"),
+        }
+    }
+
+    fn inflation(&self) -> (solana_inflation::Inflation, f64) {
+        match self {
+            DriverSeed::Manifest(seed) => (seed.inflation, seed.slots_per_year),
+            DriverSeed::Resume(resume) => (resume.inflation, resume.slots_per_year),
         }
     }
 }
@@ -340,6 +357,15 @@ pub struct ReplayDriver {
     /// slot; cluster-skipped slots never enter the feed). Partitioned epoch-reward
     /// distribution is indexed by block height, so this must be exact.
     block_height: AtomicU64,
+    /// Genesis inflation curve + `slots_per_year`, epoch-constant, for the
+    /// epoch-boundary reward total (`rewards::inflation_validator_rewards`).
+    inflation: solana_inflation::Inflation,
+    slots_per_year: f64,
+    /// Partitioned-epoch-reward machine state (agave `EpochRewardStatus`):
+    /// `Inactive` between epochs, `Active` while a boundary's rewards are being
+    /// distributed block-by-block. Only the feed thread touches it (Mutex for
+    /// interior mutability under `&self`).
+    reward_status: Mutex<crate::rewards::RewardStatus>,
     /// Genesis PoH constants for `verify_ticks` (agave `blockstore_processor.rs`
     /// `verify_ticks:1090`). Constant intra-epoch, from the manifest.
     ticks_per_slot: u64,
@@ -459,6 +485,7 @@ impl ReplayDriver {
         let hashes_per_tick = seed.hashes_per_tick();
         // Running supply + block height (fee burn ↓ / reward mint ↑; per-block).
         let (capitalization, block_height) = seed.running_state();
+        let (inflation, slots_per_year) = seed.inflation();
         // F3: the REAL on-chain Rent, read from the store's Rent sysvar — not a
         // hardcoded `Rent::default()`. On mainnet-beta this equals the genesis
         // default byte-for-byte (so the bank hash is unchanged), but reading the
@@ -578,6 +605,9 @@ impl ReplayDriver {
             epoch_schedule,
             capitalization: AtomicU64::new(capitalization),
             block_height: AtomicU64::new(block_height),
+            inflation,
+            slots_per_year,
+            reward_status: Mutex::new(crate::rewards::RewardStatus::Inactive),
             ticks_per_slot,
             hashes_per_tick,
             slot: AtomicU64::new(slot),
@@ -775,6 +805,22 @@ impl ReplayDriver {
         let writes = self.advance_sysvars(slot, parent_slot);
         self.apply_writes(slot, writes)?;
 
+        // Epoch-boundary partitioned rewards (agave `process_new_epoch`'s
+        // `begin_partitioned_rewards` + `distribute_partitioned_epoch_rewards`, run
+        // in `_new_from_parent` BEFORE the slot's txs). At the first slot of a new
+        // epoch, compute + pay commissions + create the EpochRewards sysvar; then
+        // every block pays one partition. Reward writes fold into THIS slot's
+        // lattice delta (order-independent), read pre-tx account state. The epoch
+        // context was already swapped to the new epoch by the feed's
+        // `advance_epoch` (which also extended shred sigverify — a precondition for
+        // the boundary block to have arrived at all).
+        let epoch = self.epoch_schedule.get_epoch(slot);
+        let parent_epoch = self.epoch_schedule.get_epoch(parent_slot);
+        if epoch > parent_epoch {
+            self.begin_partitioned_rewards(parent_epoch, slot)?;
+        }
+        self.distribute_partitioned_epoch_rewards(slot)?;
+
         // Advance the SVM processor's internal (slot, epoch) to this slot. The
         // processor's slot is private and set once at construction, so the only
         // way to move it forward (keeping the shared program cache via Arc) is to
@@ -788,6 +834,325 @@ impl ReplayDriver {
             *guard = advanced;
         }
         self.refresh_sysvar_cache();
+        Ok(())
+    }
+
+    /// agave `get_inflation_num_slots` (`bank.rs:2492-2501`): slots from the
+    /// normalized inflation-start to the first slot of the current epoch.
+    fn inflation_num_slots(&self, feature_set: &FeatureSet, current_epoch: u64) -> u64 {
+        let mut slots: Vec<u64> = feature_set
+            .full_inflation_features_enabled()
+            .iter()
+            .filter_map(|id| feature_set.activated_slot(id))
+            .collect();
+        slots.sort_unstable();
+        let inflation_activation_slot = slots.first().copied().unwrap_or_else(|| {
+            feature_set
+                .activated_slot(&agave_feature_set::pico_inflation::id())
+                .unwrap_or(0)
+        });
+        let inflation_start_slot = self.epoch_schedule.get_first_slot_in_epoch(
+            self.epoch_schedule
+                .get_epoch(inflation_activation_slot)
+                .saturating_sub(1),
+        );
+        self.epoch_schedule
+            .get_first_slot_in_epoch(current_epoch)
+            .saturating_sub(inflation_start_slot)
+    }
+
+    /// Build the `EpochRewards` sysvar account bytes — mirrors agave's
+    /// `create_account` (bincode-serialize into a zero-filled buffer, sysvar
+    /// owner, lamports = `max(rent_min(len), inherited)`).
+    fn build_epoch_rewards_account(&self, epoch_rewards: &EpochRewards) -> AccountSharedData {
+        let serialized = bincode::serialize(epoch_rewards).expect("serialize EpochRewards");
+        let template = read_sysvar_account(&self.store, &sysvar::epoch_rewards::id());
+        let inherited_lamports = template.lamports().max(1);
+        let lamports = self
+            .epoch_ctx()
+            .rent
+            .minimum_balance(serialized.len())
+            .max(inherited_lamports);
+        let mut account = AccountSharedData::new(lamports, serialized.len(), &sysvar::id());
+        account.set_data_from_slice(&serialized);
+        account
+    }
+
+    /// agave `begin_partitioned_rewards` (`calculation.rs:107`): at the first slot
+    /// of a new epoch, compute inflation rewards for `rewarded_epoch`, pay
+    /// vote/commission accounts immediately, create the `EpochRewards` sysvar, and
+    /// record the per-stake rewards for block-by-block distribution.
+    ///
+    /// NOTE (pending soak validation): the commission + points are read from the
+    /// CURRENT (distribution-epoch) vote accounts. agave's one-epoch commission
+    /// DELAY (`delay_commission_updates`, a prior-epoch vote snapshot) is not yet
+    /// sourced — if that feature is active on the target, validators that changed
+    /// commission last epoch will diverge and the oracle will flag exactly them.
+    fn begin_partitioned_rewards(
+        &self,
+        rewarded_epoch: u64,
+        boundary_slot: Slot,
+    ) -> Result<(), OverlayError> {
+        use crate::rewards::{self, ActiveRewards, DelegatedVoteState, PointValue, RewardStatus, StakeRewardItem};
+        use solana_vote::vote_account::VoteAccount;
+
+        let ec = self.epoch_ctx();
+        let feature_set = ec.feature_set.clone();
+        let stake_id = solana_sdk_ids::stake::id();
+        let vote_id = solana_sdk_ids::vote::id();
+
+        // Enumerate every stake + vote account as of the end of the rewarded epoch.
+        let accounts = self.store.accounts_by_owner(&[stake_id, vote_id])?;
+        let mut vote_accounts: HashMap<Pubkey, VoteAccount> = HashMap::new();
+        let mut stake_accounts: Vec<(Pubkey, StakeStateV2)> = Vec::new();
+        for (pk, acct) in accounts {
+            if acct.owner() == &vote_id {
+                if let Ok(va) = VoteAccount::try_from(acct) {
+                    vote_accounts.insert(pk, va);
+                }
+            } else if let Ok(state) = bincode::deserialize::<StakeStateV2>(acct.data()) {
+                stake_accounts.push((pk, state));
+            }
+        }
+
+        let stake_history =
+            read_sysvar::<StakeHistory>(&self.store, &sysvar::stake_history::id());
+        let new_rate = feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
+        let commission_in_bps =
+            feature_set.is_active(&agave_feature_set::commission_rate_in_basis_points::id());
+
+        // Total points across all stake delegations (agave
+        // calculate_reward_points_partitioned).
+        let mut total_points: u128 = 0;
+        for (_pk, state) in &stake_accounts {
+            let StakeStateV2::Stake(_m, stake, _f) = state else {
+                continue;
+            };
+            let Some(va) = vote_accounts.get(&stake.delegation.voter_pubkey) else {
+                continue;
+            };
+            let dvs = DelegatedVoteState::from(va.vote_state_view());
+            total_points += rewards::calculate_points(state, dvs, &stake_history, new_rate);
+        }
+
+        // Inflation pool (agave calculate_epoch_inflation_rewards, bank.rs:2511).
+        let capitalization = self.capitalization();
+        let current_epoch = self.epoch_schedule.get_epoch(boundary_slot);
+        let inflation_num_slots = self.inflation_num_slots(&feature_set, current_epoch);
+        let slot_in_year =
+            rewards::slot_in_year_for_inflation(inflation_num_slots, self.slots_per_year);
+        let epoch_dur = rewards::epoch_duration_in_years(
+            self.epoch_schedule.get_slots_in_epoch(rewarded_epoch),
+            self.slots_per_year,
+        );
+        let point_value = PointValue {
+            rewards: rewards::inflation_validator_rewards(
+                &self.inflation,
+                capitalization,
+                slot_in_year,
+                epoch_dur,
+            ),
+            points: total_points,
+        };
+
+        // Redeem each stake: staker reward deferred, voter reward accrued to the
+        // vote account's commission (paid now).
+        let mut all_stake_rewards: Vec<StakeRewardItem> = Vec::new();
+        let mut commissions: HashMap<Pubkey, u64> = HashMap::new();
+        for (pk, state) in &stake_accounts {
+            let StakeStateV2::Stake(_m, stake, _f) = state else {
+                continue;
+            };
+            let vote_pubkey = stake.delegation.voter_pubkey;
+            let Some(va) = vote_accounts.get(&vote_pubkey) else {
+                continue;
+            };
+            let vsv = va.vote_state_view();
+            let cbps = rewards::commission_bps(vsv, commission_in_bps);
+            let dvs = DelegatedVoteState::from(vsv);
+            let Some(redeemed) = rewards::redeem_rewards(
+                rewarded_epoch,
+                state,
+                cbps,
+                dvs,
+                &point_value,
+                &stake_history,
+                new_rate,
+            ) else {
+                continue;
+            };
+            if redeemed.voter_rewards > 0 {
+                *commissions.entry(vote_pubkey).or_insert(0) += redeemed.voter_rewards;
+            }
+            // Include EVERY redeemed stake (even a 0-lamport, credits-only update):
+            // its Stake state changed, and agave counts it in num_rewards.
+            all_stake_rewards.push(StakeRewardItem {
+                stake_pubkey: *pk,
+                new_stake: redeemed.stake,
+                stake_reward: redeemed.staker_rewards,
+                commission_bps: cbps,
+            });
+        }
+
+        // Pay vote/commission accounts immediately + grow capitalization.
+        let mut writes: Vec<(Pubkey, AccountSharedData)> = Vec::new();
+        let mut total_commissions: u64 = 0;
+        for (vote_pubkey, commission) in &commissions {
+            let va = vote_accounts.get(vote_pubkey).expect("vote account present");
+            let mut acct: AccountSharedData = va.clone().into();
+            let new_lamports = acct
+                .lamports()
+                .checked_add(*commission)
+                .expect("vote commission credit overflow");
+            acct.set_lamports(new_lamports);
+            writes.push((*vote_pubkey, acct));
+            total_commissions = total_commissions.saturating_add(*commission);
+        }
+        self.capitalization
+            .fetch_add(total_commissions, Ordering::Relaxed);
+
+        // Partition count + distribution schedule (agave get_reward_distribution_num_blocks;
+        // mainnet is past warmup so the warmup-forces-1 branch is omitted).
+        let slots_per_epoch = self.epoch_schedule.get_slots_in_epoch(current_epoch);
+        let num_partitions =
+            rewards::reward_distribution_num_blocks(all_stake_rewards.len(), slots_per_epoch)
+                as usize;
+        let distribution_starting_block_height = self.block_height() + 1;
+        // Seed = the boundary bank's last blockhash (== the parent slot's hash at
+        // the front of the recency window, agave last_blockhash()).
+        let parent_blockhash = *self
+            .recent_blockhashes
+            .lock()
+            .unwrap()
+            .front()
+            .expect("recency window seeded");
+
+        let epoch_rewards = EpochRewards {
+            distribution_starting_block_height,
+            num_partitions: num_partitions as u64,
+            parent_blockhash,
+            total_points,
+            total_rewards: point_value.rewards,
+            distributed_rewards: total_commissions,
+            active: true,
+        };
+        writes.push((
+            sysvar::epoch_rewards::id(),
+            self.build_epoch_rewards_account(&epoch_rewards),
+        ));
+        self.apply_writes(boundary_slot, writes)?;
+
+        tracing::info!(
+            rewarded_epoch,
+            boundary_slot,
+            stake_rewards = all_stake_rewards.len(),
+            num_partitions,
+            total_rewards = point_value.rewards,
+            total_commissions,
+            "begin partitioned epoch rewards",
+        );
+
+        *self.reward_status.lock().unwrap() = RewardStatus::Active(ActiveRewards {
+            distribution_starting_block_height,
+            parent_blockhash,
+            num_partitions,
+            all_stake_rewards,
+            partitions: None,
+            total_points,
+            total_rewards: point_value.rewards,
+            distributed_rewards: total_commissions,
+        });
+        Ok(())
+    }
+
+    /// agave `distribute_partitioned_epoch_rewards` (`distribution.rs:45`): each
+    /// block after the boundary, pay one partition of stake accounts (indexed by
+    /// block height), advance the sysvar, and on the last block deactivate it.
+    fn distribute_partitioned_epoch_rewards(&self, slot: Slot) -> Result<(), OverlayError> {
+        use crate::rewards::{self, RewardStatus};
+
+        let mut guard = self.reward_status.lock().unwrap();
+        let RewardStatus::Active(active) = &mut *guard else {
+            return Ok(());
+        };
+        let block_height = self.block_height();
+        if block_height < active.distribution_starting_block_height {
+            return Ok(());
+        }
+        // First distribution block: hash rewards into partitions using the sysvar
+        // seed (the boundary bank's last blockhash).
+        if active.partitions.is_none() {
+            let iter = active
+                .all_stake_rewards
+                .iter()
+                .enumerate()
+                .map(|(i, item)| (i, item.stake_pubkey));
+            active.partitions = Some(rewards::hash_rewards_into_partitions(
+                iter,
+                &active.parent_blockhash,
+                active.num_partitions,
+            ));
+        }
+        let num_partition_blocks = active.partitions.as_ref().unwrap().len() as u64;
+        let distribution_end = active.distribution_starting_block_height + num_partition_blocks;
+        let partition_index = (block_height - active.distribution_starting_block_height) as usize;
+
+        let mut writes: Vec<(Pubkey, AccountSharedData)> = Vec::new();
+        let mut distributed: u64 = 0;
+        if block_height < distribution_end {
+            let indices = active.partitions.as_ref().unwrap()[partition_index].clone();
+            for idx in indices {
+                let item = &active.all_stake_rewards[idx];
+                // agave reads the CURRENT stake account (from the StakesCache),
+                // adds the reward lamports, and swaps in the pre-computed Stake.
+                let Some(overlay) = self.store.get(&item.stake_pubkey)? else {
+                    continue; // absent → agave burns it (should never happen)
+                };
+                let mut acct = overlay.account;
+                let Ok(StakeStateV2::Stake(meta, old_stake, flags)) =
+                    bincode::deserialize::<StakeStateV2>(acct.data())
+                else {
+                    continue;
+                };
+                debug_assert_eq!(
+                    old_stake.delegation.stake.saturating_add(item.stake_reward),
+                    item.new_stake.delegation.stake,
+                    "stake reward assertion (agave distribution.rs:212)"
+                );
+                let new_lamports = acct
+                    .lamports()
+                    .checked_add(item.stake_reward)
+                    .expect("stake reward credit overflow");
+                acct.set_lamports(new_lamports);
+                let new_state = StakeStateV2::Stake(meta, item.new_stake, flags);
+                acct.set_data_from_slice(
+                    &bincode::serialize(&new_state).expect("serialize stake state"),
+                );
+                writes.push((item.stake_pubkey, acct));
+                distributed = distributed.saturating_add(item.stake_reward);
+            }
+        }
+        self.capitalization.fetch_add(distributed, Ordering::Relaxed);
+        active.distributed_rewards = active.distributed_rewards.saturating_add(distributed);
+
+        let is_last = block_height + 1 >= distribution_end;
+        let epoch_rewards = EpochRewards {
+            distribution_starting_block_height: active.distribution_starting_block_height,
+            num_partitions: active.num_partitions as u64,
+            parent_blockhash: active.parent_blockhash,
+            total_points: active.total_points,
+            total_rewards: active.total_rewards,
+            distributed_rewards: active.distributed_rewards,
+            active: !is_last,
+        };
+        writes.push((
+            sysvar::epoch_rewards::id(),
+            self.build_epoch_rewards_account(&epoch_rewards),
+        ));
+        self.apply_writes(slot, writes)?;
+        if is_last {
+            *guard = RewardStatus::Inactive;
+        }
         Ok(())
     }
 

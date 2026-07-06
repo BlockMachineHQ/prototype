@@ -399,6 +399,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // snapshot-slot values only when the checkpoint predates the blob
             // (valid iff no epoch boundary has been crossed since the snapshot).
             running_state: Some(resolve_resume_running_state(&store, &manifest_seed)),
+            inflation: manifest_inflation(&manifest_seed),
+            slots_per_year: manifest_seed.timing.slots_per_year,
         }))
     } else if manifest_seed.bank_slot == bank_slot {
         let last_blockhash = manifest_seed.blockhash_queue.last_hash.ok_or_else(|| {
@@ -422,6 +424,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // Running-supply + block-height seed at the snapshot slot.
             capitalization: manifest_seed.capitalization,
             block_height: manifest_seed.timing.block_height,
+            inflation: manifest_inflation(&manifest_seed),
+            slots_per_year: manifest_seed.timing.slots_per_year,
             // The real 151-entry blockhash-validity window (age <=
             // MAX_PROCESSING_AGE) from the manifest's blockhash_queue — NOT
             // the truncated 150-entry recent_blockhashes sysvar.
@@ -982,6 +986,20 @@ fn resolve_resume_running_state(
             .expect("deserialize running epoch-boundary state from checkpoint"),
         _ => (manifest.capitalization, manifest.timing.block_height),
     }
+}
+
+/// Build a `solana_inflation::Inflation` from the manifest's genesis inflation
+/// seed (identical 6-f64 curve).
+fn manifest_inflation(manifest: &ManifestSeed) -> solana_inflation::Inflation {
+    let i = &manifest.inflation;
+    // `__unused` is private; start from default and set the public curve fields.
+    let mut inflation = solana_inflation::Inflation::default();
+    inflation.initial = i.initial;
+    inflation.terminal = i.terminal;
+    inflation.taper = i.taper;
+    inflation.foundation = i.foundation;
+    inflation.foundation_term = i.foundation_term;
+    inflation
 }
 
 fn manifest_epoch_stakes(manifest: &ManifestSeed, epoch: u64) -> HashMap<Pubkey, (u64, ())> {

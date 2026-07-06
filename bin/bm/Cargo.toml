@@ -28,6 +28,7 @@ bm-rpc = { workspace = true }
 solana-account = { workspace = true }
 solana-clock = { workspace = true }
 solana-epoch-schedule = { workspace = true }
+solana-inflation = { workspace = true }
 solana-gossip = { workspace = true }
 solana-keypair = { workspace = true }
 # Leader schedule construction (Spike #12) from the manifest's frozen epoch

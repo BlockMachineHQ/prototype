@@ -1139,6 +1139,7 @@ dependencies = [
  "solana-clock",
  "solana-epoch-schedule",
  "solana-gossip",
+ "solana-inflation",
  "solana-keypair",
  "solana-leader-schedule",
  "solana-ledger",
