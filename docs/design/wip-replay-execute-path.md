@@ -1,10 +1,12 @@
 # Replay execute-path overhaul: make replay never the bottleneck, then 1:1 agave
 
-> **Status: PROPOSED (branch `wip-replay`).** The active work line for replay
-> throughput + intra-epoch 1:1 fidelity. Supersedes the forward proposal in
-> `agave-parity-throughput.md` (which is now the measured record + the arithmetic;
-> this doc is the ordered, measured execution plan). W1+W2+W4 have **landed**; this
-> line closes the remaining measured gaps.
+> **Status: S1+S2+S3+S5+F3 LANDED on `wip` and soaked** (~19 h / 170 k slots,
+> `mismatched=0`, held tip — `docs/reports/2026-07-05-wip-replay-s1-s2-soak.md`).
+> **S4 is next** (designed below, now grounded in the soak's measured ~10–13%
+> feed-dispatch residual); **F2 deferred (blocked)**; epoch-boundary is its own line.
+> Supersedes the forward proposal in `agave-parity-throughput.md` (the measured
+> record + arithmetic); this doc is the ordered execution plan. W1+W2+W4 landed
+> earlier.
 
 ## North star
 
@@ -85,7 +87,17 @@ Per `agave-parity-throughput.md`:
 
 ## The plan (measured order)
 
-### S1 — Verify-overlap + PoH/tick verification (one commit; the top lever) — IMPLEMENTED (`c7c1b24`), pending host soak
+### S1 — Verify-overlap + PoH/tick verification — LANDED (`c7c1b24`, +`2889690` tick fix), soaked
+
+> **Landed + soaked.** Serial `sanitize_verify` prefix collapsed 125 → ~10–40 ms/slot;
+> PoH chain + `verify_ticks` + deferred signatures verify on a scoped thread joined
+> before freeze, fatal on failure. **Tick-fix (`2889690`):** the first soak build
+> hard-halted at a cluster-skip (`too many ticks`) — `verify_ticks` must use agave's
+> **cumulative tick-height** model (`(parent_slot+1)*ticks_per_slot + tick_count` vs
+> `(slot+1)*ticks_per_slot`), not "exactly `ticks_per_slot` per slot", because PoH is
+> continuous across skipped slots (a block after skips carries the skipped slots'
+> ticks). `mismatched=0` throughout — the replay was byte-perfect; only the new check
+> was unfaithful, and the hard-halt discipline caught it. Re-validated over 170 k slots.
 
 **Throughput:** hide the 125 ms/slot `sanitize_verify` prefix under the 178 ms
 execute. **Fidelity:** add the entirely-absent PoH entry-hash chain check + tick
@@ -125,7 +137,7 @@ must be fatal-on-failure, must not deadlock the exec pool). Sanitize stays sync.
 **Expected:** per-slot wall ~408 → ~280 ms (~3.5 slots/s) if verify hides fully
 under execute; measured on host A/B.
 
-### S2 — Commit off the feed critical path (close the W4 gap) — IMPLEMENTED (`e4452e9`), pending host soak
+### S2 — Commit off the feed critical path — LANDED (`e4452e9`), soaked
 
 > **Landed as:** commit moved onto the handler thread that executed the entry
 > (`feed.rs::execute_and_commit_entry`); the feed only accumulates profile deltas
@@ -171,14 +183,14 @@ commit remain behind `REPLAY_SCHEDULER=bsp`).
 **Expected:** realized parallelism 2.40× → toward 3.03×; ~19 ms/slot serial commit
 moved off the wall.
 
-### S3 — Read-cache sizing
+### S3 — Read-cache sizing — LANDED (`fab95b6`)
 
 83.6% hit + 290k evicts ⇒ the cache is under-budget for this region. Raising
 `--read-cache-bytes` (env `REPLAY_READ_CACHE_BYTES`) recovers the 26% load fraction
 and adds burst headroom (a tx spike touches more cold accounts). Cheap, pure tuning;
 measure hit-rate + load-fraction vs RAM footprint. No fidelity surface.
 
-### S4 — W5 cross-slot pipeline (the off-tip spike absorber) — GATED on S1/S2 validation + re-measurement
+### S4 — W5 cross-slot pipeline (the off-tip spike absorber) — NEXT (grounded in the soak's ~10–13% feed-dispatch residual)
 
 The remaining serial phases — `finalize_slot` (21.5 ms), `prepare_slot` (14 ms),
 `take_slot` (5.4 ms) — do not overlap execute. bm's chain is a single linear fork,
@@ -233,7 +245,7 @@ not built.
   (`driver.rs:676`). Each: fail-loud if the real value is unavailable, per Fidelity
   discipline.
 
-### S5 — Permanent instrumentation + the exit gate
+### S5 — Permanent instrumentation + the exit gate — LANDED (`aa0277d`)
 
 Add a durable gauge splitting the `execute_ns` wall into **feed-thread-serial**
 (commit + dispatch + scheduler) vs **handler-busy** vs the true-DAG floor, so the

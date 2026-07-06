@@ -20,8 +20,12 @@
 > on the feed thread** (~51% of the realized-vs-ceiling shortfall). The active work
 > line is `docs/design/wip-replay-execute-path.md`, ordered by these measurements:
 > **verify-overlap (S1) → commit-off-critical-path (S2) → read-cache sizing (S3) →
-> cross-slot pipeline (S4)**. The 5/s bar and the levers framing still hold; the
-> ordering below is superseded by the measured reordering in that doc.
+> cross-slot pipeline (S4)**. **S1+S2+S3+S5+F3 have now LANDED and soaked** (~19 h /
+> 170 k slots, `mismatched=0`, held tip — `docs/reports/2026-07-05-wip-replay-s1-s2-soak.md`):
+> S1 collapsed the 125 ms serial verify prefix to ~10–40 ms and added the PoH/tick
+> verification; the residual serial cost is now the ~10–13% feed-dispatch loop, the S4
+> target. The 5/s bar and the levers framing still hold; the ordering below is
+> superseded by the measured reordering in that doc.
 >
 > **Framing constraint (load-bearing):** bm is a *bit-faithful* agave replayer
 > (CLAUDE.md "Fidelity discipline"). This document extends that discipline from
@@ -317,7 +321,13 @@ post-flush eviction, so a written account is never served stale). **This was the
 headline win: 88% hit rate, load fraction 87% → 22%, replay ~0.7 → ~3.45
 slots/s.** Configurable via `--read-cache-bytes` (`0` disables).
 
-### W3 — Overlap verification with execution (+ restore PoH parity)
+### W3 — Overlap verification with execution (+ restore PoH parity) ✅ LANDED as S1 (`c7c1b24` + `2889690`)
+
+> **Landed + soaked** (`docs/design/wip-replay-execute-path.md` S1). Sig-verify
+> deferred off the serial prefix and, with the previously-absent PoH entry-hash chain
+> + `verify_ticks` (cumulative tick-height, handles cluster-skipped slots), spawned to
+> overlap execute and joined before freeze. The 125 ms/slot `sanitize_verify` prefix
+> collapsed to ~10–40 ms; `mismatched=0` over a 170 k-slot soak.
 
 In agave's `confirm_slot_entries` (`ledger/src/blockstore_processor.rs:1734`),
 only the tx **hash/sanitize** step is a serial prefix (`:1863`). PoH/entry-hash

@@ -4,23 +4,24 @@ Living status of the `bm` substrate prototype. This file is the **current plane
 state** of the work, so a fresh session starts here. For *how it is built* read
 [`CLAUDE.md`](CLAUDE.md); for *why* read `docs/design/` (design history, bannered).
 
-**Last updated:** 2026-07-05 (wip-replay: S1/S2/S3/S5/F3 implemented, pending host soak)
+**Last updated:** 2026-07-06 (wip-replay S1+S2+S3+S5+F3 LANDED on wip — 19h/170k-slot soak PASS)
 
 ## Current state (one-liner)
 
 `bm` is a **confirmed-commitment linear replayer**: from a mainnet snapshot + a
 live shred stream (turbine or Jito ShredStream), it replays slots **bit-faithfully**
 to agave 4.0.0-beta.7 (`bm_bankhash_mismatched_total = 0`) under **vote-driven
-subtree-weight fork choice**. With the W2 base read cache it replays at
-**~3.45 slots/s** — above the ~2.5/s cluster rate, so a cold-start gap closes. On
-2026-06-29 a fresh **Jito cold-start reached and HELD `replay_lag_slots = 0`** at the
-tip (zero mismatches), the first time the Jito path closed the gap. The shred window
-is a **frontier-anchored RAM-resident ring** (landed `70fbede`) that never
-disk-spills at the frontier — the 2026-07-05 soak validated it under a 7.8k-slot lag
-excursion + a repair-only ~103k-slot catch-up after the Jito proxy crashed mid-run
-(`window_bytes=0`, `prefetch_faults=0`, `mismatched=0`; repair-only held the confirmed
-tip). Further execute-throughput headroom (realized ~2–3× of a ~2.5–4× DAG ceiling) is
-the W3–W5 target — the next work line.
+subtree-weight fork choice**. It now **independently verifies each block** — the PoH
+entry-hash chain + tick structure + tx signatures, overlapping execute (agave
+`confirm_slot_entries` parity, **S1**) — and commits on the handler threads off the
+feed critical path (**S2**). A **~19 h / 170 k-slot live-mainnet soak held `lag = 0`
+at the tip with `mismatched = 0`** (`docs/reports/2026-07-05-wip-replay-s1-s2-soak.md`),
+and transient tx spikes were absorbed with bounded **~70-slot** wobbles — the prior
+7.8 k-slot death spiral is gone. The serial `sanitize_verify` prefix collapsed from
+125 ms → ~10–40 ms/slot; the residual serial cost is the **~10–13% feed-dispatch
+loop** (S5 instrument), the **S4 cross-slot-pipeline** target. The shred window is a
+**frontier-anchored RAM-resident ring** (`70fbede`) that never disk-spills at the
+frontier.
 
 Bootstrap is now a **pure-pipe streaming extract** (the `.tar.zst` never lands on
 disk; ~470 GB decode fully overlaps the download → ~20 min off acquisition) and
@@ -120,6 +121,17 @@ min** from a wiped disk.
 
 ## Recent
 
+- [x] **Replay execute-path line S1+S2+S3+S5+F3 LANDED + soaked** (`wip`, 2026-07-06,
+      `docs/reports/2026-07-05-wip-replay-s1-s2-soak.md`). **S1** — verify-overlap +
+      PoH entry-hash chain + `verify_ticks` (cumulative tick-height, handles skipped
+      slots): the 125 ms/slot serial `sanitize_verify` prefix collapsed to ~10–40 ms
+      and the previously-absent PoH/tick 1:1 gaps are closed. **S2** — commit on the
+      handler threads, off the feed critical path. **S3/S5/F3** — read-cache 4 GiB
+      default, `feed_dispatch_ns` instrument, fail-loud protocol defaults. **~19 h /
+      170 k-slot live-mainnet soak held `lag=0` at the tip, `mismatched=0`**; transient
+      spikes absorbed with bounded ~70-slot wobbles (vs the prior 7.8 k excursion). The
+      soak also caught + fixed a real `verify_ticks` skipped-slot false-halt. Residual
+      serial cost = the ~10–13% feed-dispatch loop → the **S4** target (next).
 - [x] **Frontier-anchored resident shred ring LANDED + validated** (`70fbede`,
       2026-07-05, `docs/reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md`).
       ~19 h Jito soak on `wip`: the ring killed the 2026-07-04 death-spiral — under a
@@ -184,58 +196,35 @@ min** from a wiped disk.
 
 ## Open decisions (next)
 
-**Top priority — replay execute-path overhaul: make replay never the bottleneck,
-then 1:1 agave** (`docs/design/wip-replay-execute-path.md`, on the `wip-replay`
-line). The shred-window never-starve redesign is **DONE and validated**
-(frontier-anchored resident ring, `70fbede`, 2026-07-05 soak — see Recent). **W4
-(the unified scheduler) is ALSO already landed and default-on** (`a96553d`) — see
-Landed — but it under-delivered (0.79 of the DAG ceiling). The remaining constraint
-is throughput margin: replay tracks cluster pace but has **no reliable margin** to
-*hold* the tip through heavy-traffic bursts (the 2026-07-05 soak opened a
-**7,858-slot** lag before recovering). North star: replay slots/s comfortably clears
-cluster *peak* so a tx burst never knocks us off tip.
+**LANDED — replay execute-path line S1+S2+S3+S5+F3** (`wip` @ soak-validated;
+`docs/design/wip-replay-execute-path.md`, `docs/reports/2026-07-05-wip-replay-s1-s2-soak.md`):
+- **S1** — verify-overlap + PoH entry-hash chain + `verify_ticks` (1:1 gaps #1+#2).
+  Sig-verify moved off the serial prefix; the 125 ms/slot `sanitize_verify` collapsed
+  to ~10–40 ms. `verify_ticks` uses agave's **cumulative tick-height** model (the soak
+  caught + fixed a skipped-slot false-halt — a real win for the hard-halt discipline).
+- **S2** — commit on the handler threads, off the feed critical path (byte-identical
+  by the scheduler's disjoint-dispatch discipline; parent-value read moved off the
+  bankhash lock).
+- **S3/S5/F3** — read-cache 4 GiB default, `feed_dispatch_ns` instrument, fail-loud
+  protocol defaults (Rent from sysvar, empty-blockhash-window, explicit SVM config).
+- **Soak: ~19 h / 170 k slots, `mismatched=0`, held `lag=0` at the tip**; transient
+  spikes absorbed with bounded ~70-slot wobbles (vs the prior 7.8 k death spiral).
 
-**The plan is measured, not guessed.** A live 180,059-slot soak gives the per-slot
-serial wall (ms/slot): `sanitize_verify` **125**, execute **178**, `finalize`
-**21.5**, `prepare` **14**, `take_slot` **5.4**. So the levers, reordered by measured
-leverage (speed first, fidelity interleaved where it's the same code):
+**Top priority next — S4 (W5 cross-slot pipeline).** The residual serial cost is now
+measured: the **~10–13% feed-dispatch loop** + finalize/prepare. S4 overlaps
+N+1 take/sanitize/verify and N−1 finalize/flush with N execute to widen the
+sustained-heavy margin (the off-tip lever). Its premise is now grounded in the soak
+data, not a stale estimate; the high-value form needs driver per-slot double-buffering
+(`processor` swap + sysvars + bankhash) — scope on the `wip-replay` line.
 
-1. **S1 — verify-overlap + PoH/tick verify** (biggest lever, one commit): reorder
-   the slot to agave's `confirm_slot_entries` (spawn sig + `Entry::verify` PoH +
-   `verify_ticks` async → execute → join before freeze). Hides the **125 ms/slot**
-   serial prefix *and* closes fidelity gaps #1+#2. *Top throughput AND fidelity win.*
-2. **S2 — commit off the feed critical path** (W4 gap): serial commit is **~51%** of
-   the realized-vs-ceiling shortfall. Move commit to handlers in relaxed order via a
-   commit-order-independent lattice capture (agave-faithful). *Load-bearing;
-   soak-gated.*
-3. **S3 — read-cache sizing**: 83.6% hit + 290k evicts → raise `--read-cache-bytes`.
-4. **S4 — W5 cross-slot pipeline**: overlap N+1 take/sanitize/verify and N−1
-   finalize/flush with N execute; primary off-tip spike absorber.
-
-Fidelity gaps to close alongside (audit 2026-07-05): **#1 PoH entry-hash** + **#2
-`verify_ticks`** (folded into S1), **#3 block cost-limit check**, and fragile
-defaults (Rent default, `TransactionProcessingConfig` default, hardcoded burn %).
-Bit-faithful **only within the snapshot epoch** today — the epoch-boundary gap (#4:
-rewards / feature activation / epoch-stake recompute / rent) halts replay at a new
-epoch and is a separate `wip-replay-epoch` line (Phase 2, greenlit after Phase 1).
-
-**`wip-replay` branch status (implemented, code-complete, PENDING one host soak):**
-- **S1** (`c7c1b24`) — verify-overlap + PoH/tick verification (gaps #1+#2). Top lever.
-- **S2** (`e4452e9`) — commit on the handler threads, off the feed critical path
-  (targets the ~51% serial-commit share of the W4 realized-vs-ceiling gap).
-- **S5** (`aa0277d`) — `feed_dispatch_ns` instrumentation (residual feed-serial fraction).
-- **S3** (`fab95b6`) — base read-cache default 2→4 GiB + documented sizing loop.
-- **F3** (`251d825`) — harden fragile defaults (Rent from sysvar, fail-loud blockhash
-  window, explicit `TransactionProcessingConfig`).
-- **F2** — block cost-limit check: **DEFERRED (blocked)** — a faithful port needs each
-  tx's actual `loaded_accounts_data_size`, which is `pub(crate)` on the raw SVM path
-  bm uses; it's a non-hash gate that never fires on honest data, so no approximate
-  port (fidelity discipline). Tracked in the design doc.
-- **S4** — cross-slot pipeline: **GATED** on S1/S2 host validation + re-measurement
-  (its premise is stale after S2; the high-value form needs driver double-buffering).
-- **Next action:** host-soak S1+S2 on `wip-replay` (`mismatched=0`, no spurious
-  `BlockVerify` halt, realized/dag_ceiling + `feed_dispatch_fraction` A/B vs
-  `REPLAY_SCHEDULER=bsp`) before any merge to `wip`. All build green, 57 tests, clippy clean.
+**Remaining 1:1 fidelity gaps:**
+- **F2 — block cost-limit check: DEFERRED (blocked).** A faithful port needs each tx's
+  actual `loaded_accounts_data_size`, `pub(crate)` on the raw SVM path bm drives.
+  Non-hash gate, never fires on honest data — no approximate port (fidelity discipline).
+- **Epoch-boundary (#4): bit-faithful only within the snapshot epoch.** `FeatureSet`,
+  `epoch_stakes`, `rent` fixed at construction → wrong hash (oracle halt) at a new
+  epoch. Separate `wip-replay-epoch` line (rewards / feature activation / epoch-stake
+  recompute / rent).
 
 Robustness / productization (surfaced by the 2026-06-29 runs):
 

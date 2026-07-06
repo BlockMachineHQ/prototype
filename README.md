@@ -15,10 +15,11 @@ in the hot path.
 
 | | |
 |---|---|
-| **Bank-hash mismatches** | **0** — bit-faithful to agave 4.0.0-beta.7 (8,398-slot soak + every run since) |
-| **Tip tracking** | **holds `lag = 0`** at the live tip on Jito ShredStream (replay ~2.5 ≥ cluster ~2.4 slots/s) |
+| **Bank-hash mismatches** | **0** — bit-faithful to agave 4.0.0-beta.7 (incl. a **~19 h / 170 k-slot** S1+S2 soak) |
+| **Block verification** | **PoH entry-hash chain + tick structure + signatures**, verified overlapping execute (agave `confirm_slot_entries` parity) |
+| **Tip tracking** | **holds `lag = 0`** at the live tip on Jito ShredStream; transient tx spikes absorbed with bounded **~70-slot** wobbles (vs a prior 7.8 k excursion) |
 | **Wiped disk → live** | **~25–40 min** to `lag = 0` at the tip — download-bound; the replay **catch-up itself is ~10–15 min** (the rest is the one-time snapshot download) |
-| **Replay throughput** | **~3.45 slots/s** peak (lighter traffic) — but paces the cluster at **~2.45/s with thin margin** at peak; widening that margin is the active `wip-replay` line |
+| **Replay throughput** | catch-up **~3.5–4.5 slots/s**, paces the cluster at the tip; the serial verify prefix collapsed 125 ms → ~10–40 ms/slot (S1) |
 | **State served** | **1.13 B accounts** / ~462 GB, from a lock-free mmap store (no RocksDB) |
 | **Bootstrap** | **~470 GB** decoded **fully overlapped** under the download — the archive *never lands on disk* |
 | **Footprint** | **~7 GiB** real RAM, **no swap**, ~4.5 / 12 cores busy |
@@ -69,13 +70,15 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
   cache (agave's `ReadOnlyAccountsCache`): account loads were 87% of SVM execute
   time, and an 88%-hit cache cut that to ~22%, lifting replay from ~0.8 → ~3.45
   slots/s (atop the dependency-level parallel scheduler), all with `mismatched=0`.
-  **At cluster-peak traffic the margin is thin** — a live soak paces the cluster at
-  ~2.45 slots/s with *no* reliable headroom, so a heavy-traffic burst can open a
-  multi-thousand-slot lag before it recovers. Closing that margin (so replay is
-  *never* the bottleneck) is the active `wip-replay` execute-path line: the measured
-  bottleneck is the **125 ms/slot serial `sanitize_verify` prefix** + a serial commit
-  on the feed thread, not intra-slot parallelism (W4, the unified scheduler, is
-  already landed and default-on).
+  **S1 then collapsed the serial verify prefix** (sig-verify moved off the critical
+  path to overlap execute, alongside the new PoH/tick verification): the 125 ms/slot
+  `sanitize_verify` prefix fell to ~10–40 ms, and **S2 moved commit onto the handler
+  threads**. A ~19 h / 170 k-slot soak held `lag = 0` at the tip with `mismatched = 0`
+  and **absorbed heavy-traffic spikes with bounded ~70-slot wobbles** — vs a prior
+  7.8 k-slot excursion — with the death spiral gone. The residual serial cost is now
+  the **~10–13% feed-dispatch loop**, the target of the next lever (**S4**, a
+  cross-slot pipeline) to widen the sustained-heavy margin
+  ([report](docs/reports/2026-07-05-wip-replay-s1-s2-soak.md)).
 - **Repair**: decoupled and pool-scaled (per-tick budget grows with the verified-peer
   pool); a deep-frontier bootstrap config backfills `[snapshot, tip]` during the
   download, a shallow steady-state config coexists with replay.
@@ -110,15 +113,15 @@ Landed + host-validated:
 - [x] Jito ShredStream ingress; resumable replay from a lattice checkpoint
 - [x] **Bounded delta soak — 24 h / 112 k slots, 98.8% slot reuse, `mismatched=0`**
 - [x] **Frontier-anchored resident shred ring** — RAM working set + disk prefetch-overflow + repair aligned to the frontier, so replay never starves ([design](docs/design/frontier-anchored-shred-ring.md); validated 2026-07-05: `window_bytes=0`, `prefetch_faults=0` under a 7.8k-slot excursion + repair-only ~103k-slot catch-up)
+- [x] **S1 — verify-overlap + PoH/tick parity** — sig-verify moved off the serial prefix, PoH entry-hash chain + `verify_ticks` added (1:1 gaps closed); the 125 ms/slot `sanitize_verify` prefix collapsed to ~10–40 ms
+- [x] **S2 — commit off the feed critical path** — commit runs on the handler threads (byte-identical by the scheduler's disjoint-dispatch discipline)
+- [x] **S3/S5/F3** — read-cache 4 GiB default, `feed_dispatch_ns` instrumentation, fail-loud protocol defaults
+- [x] **wip-replay S1+S2 soak — ~19 h / 170 k slots, `mismatched=0`, held tip; transient spikes absorbed with bounded ~70-slot wobbles** ([report](docs/reports/2026-07-05-wip-replay-s1-s2-soak.md))
 
-In flight / next — the `wip-replay` execute-path line ([design](docs/design/wip-replay-execute-path.md)),
-ordered by the measured per-slot wall (speed first, 1:1 fidelity interleaved):
+In flight / next ([design](docs/design/wip-replay-execute-path.md)):
 
-- [ ] S1 — verify-overlap **+ PoH/tick verify** (hide the 125 ms/slot `sanitize_verify` behind execute; closes fidelity gaps #1+#2 in one commit — the top lever)
-- [ ] S2 — commit off the feed critical path (order-independent lattice; recovers the ~51% W4 gap)
-- [ ] S3 — read-cache sizing (83.6% hit + 290k evicts → raise `--read-cache-bytes`)
-- [ ] S4 — W5 cross-slot pipeline (overlap non-execute stages; off-tip spike absorber)
-- [ ] Fidelity: block cost-limit check + harden fragile defaults; **epoch-boundary** support (own `wip-replay-epoch` line — bit-faithful intra-epoch only today)
+- [ ] S4 — W5 cross-slot pipeline (overlap the residual ~10–13% feed-dispatch + finalize/prepare; the off-tip sustained-margin lever)
+- [ ] Fidelity: block cost-limit check (**blocked** — SVM `loaded_accounts_data_size` is `pub(crate)`); **epoch-boundary** support (own `wip-replay-epoch` line — bit-faithful intra-epoch only today)
 - [ ] Lazy mmap-resident base index (near-instant cold reopen vs ~3.9 min)
 - [ ] Periodic durable checkpoint (durability is Ctrl+C-only today)
 - [ ] Serving layer (Yellowstone gRPC streaming) — proto types compile, nothing serves them
