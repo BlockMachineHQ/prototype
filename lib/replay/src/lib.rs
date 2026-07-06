@@ -14,6 +14,7 @@ mod fees;
 mod locks;
 mod oracle;
 mod read_cache;
+mod rewards;
 mod scheduler;
 mod sysvars;
 mod timestamp;
