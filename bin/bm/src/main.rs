@@ -673,7 +673,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if exit.load(Ordering::Relaxed) {
-                    tracing::warn!("fatal replay halt — shutting down to persist last valid slot");
+                    // The feed flipped `exit`. `fatal` distinguishes a divergence
+                    // (exit non-zero below) from a clean scope-limit stop like the
+                    // epoch boundary (persist + exit zero).
+                    if fatal.load(Ordering::Relaxed) {
+                        tracing::warn!("fatal replay halt — shutting down to persist last valid slot");
+                    } else {
+                        tracing::info!("replay halt (clean) — shutting down to persist last valid slot");
+                    }
                     break;
                 }
                 if watchdog_start.elapsed() >= watchdog {
