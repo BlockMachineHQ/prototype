@@ -605,17 +605,33 @@ fn run(
                 .epoch_beyond_support(current.saturating_add(1))
                 .or_else(|| first_gap.and_then(|g| driver.epoch_beyond_support(g)));
             if let Some(new_epoch) = boundary_epoch {
+                // Try to ADVANCE the epoch (recompute feature set / stakes /
+                // leaders + extend shred sigverify). On success the loop continues
+                // and the new epoch's shreds begin verifying (repair refills the
+                // ones dropped before the schedule extended); replay then attempts
+                // the first new-epoch slot, where the vote oracle catches the
+                // partitioned-rewards divergence until Phase 2 lands.
+                if driver.advance_epoch(new_epoch) {
+                    tracing::info!(
+                        current_slot = current,
+                        new_epoch,
+                        "advanced replay to epoch {new_epoch}; extending ingest + attempting the \
+                         first slot (rewards/feature-activation writes pending)",
+                    );
+                    continue;
+                }
+                // No epoch-advance support wired (or stakes unavailable): fall back
+                // to the clean halt — set `exit` (not `fatal`) so main persists the
+                // last valid slot and exits ZERO. mismatched=0, NOT a divergence.
                 tracing::warn!(
                     current_slot = current,
                     new_epoch,
                     supported_epoch = new_epoch.saturating_sub(1),
                     first_gap_above_frontier = ?first_gap,
                     stalled_secs = stats.last_advance_at.elapsed().as_secs(),
-                    "replay reached the EPOCH BOUNDARY (epoch {new_epoch}): bm is bit-faithful \
-                     only within the snapshot epoch and has no epoch-boundary handling yet — the \
-                     next epoch's shreds cannot be verified or replayed (they show as repair \
-                     sigverify_failed). Halting CLEANLY at the last valid slot; mismatched=0, NOT \
-                     a divergence. See docs/design/wip-replay-execute-path.md (wip-replay-epoch).",
+                    "replay reached an EPOCH BOUNDARY (epoch {new_epoch}) it cannot advance across \
+                     (no epoch source, or stakes unavailable). Halting CLEANLY at the last valid \
+                     slot; mismatched=0, NOT a divergence.",
                 );
                 exit.store(true, Ordering::Relaxed);
                 return;

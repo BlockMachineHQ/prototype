@@ -21,7 +21,7 @@ use solana_hash::Hash;
 use solana_nonce::state::DurableNonce;
 use solana_nonce_account::verify_nonce_account;
 use solana_program_runtime::loaded_programs::{
-    BlockRelation, ForkGraph, ProgramRuntimeEnvironments,
+    BlockRelation, ForkGraph, ProgramRuntimeEnvironment, ProgramRuntimeEnvironments,
 };
 use solana_program_runtime::program_cache_entry::{DELAY_VISIBILITY_SLOT_OFFSET, ProgramCacheEntry};
 use solana_pubkey::Pubkey;
@@ -253,6 +253,33 @@ pub struct SanitizeParams {
     pub enable_instruction_accounts_limit: bool,
 }
 
+/// The frozen stakes + leader identities for one epoch, produced by an
+/// [`EpochSource`] at a boundary. `vote_stakes` mirrors the `(vote_pubkey ->
+/// (stake, ()))` shape the driver keeps for stake-weighted timestamp + the
+/// oracle/fork-choice denominator; `leaders` is the slot → leader-identity map
+/// for that epoch's slot range (the fee-deposit recipients).
+pub struct EpochStakes {
+    pub vote_stakes: HashMap<Pubkey, (u64, ())>,
+    pub total_stake: u64,
+    pub leaders: HashMap<Slot, Pubkey>,
+}
+
+/// Supplies the per-epoch stakes/leaders the driver needs to cross an epoch
+/// boundary, and extends shred sigverify so the new epoch's shreds verify.
+/// Implemented by the binary: for the manifest-bootstrapped epoch (N+1) it reads
+/// the frozen `versioned_epoch_stakes`; beyond that it recomputes from the store
+/// (the multi-epoch line). Kept as a trait so `lib/replay` stays free of the
+/// manifest + shred-stage wiring.
+pub trait EpochSource: Send + Sync {
+    /// Frozen stakes + leaders for `epoch`, or `None` when unavailable (beyond
+    /// what the manifest bootstraps and not yet recomputable) — the driver then
+    /// declines to advance and the feed clean-halts.
+    fn epoch_stakes(&self, epoch: u64) -> Option<EpochStakes>;
+    /// Extend the shred-sigverify leader schedule to cover `epoch`, so its shreds
+    /// pass sigverify. Called once, AFTER the driver has advanced into `epoch`.
+    fn extend_sigverify(&self, epoch: u64);
+}
+
 /// Epoch-scoped execution state, replaced atomically at an epoch boundary. Held
 /// behind `RwLock<Arc<EpochContext>>` on the driver: readers clone the `Arc`
 /// (cheap pointer bump) so concurrent handler-thread executes never contend on a
@@ -296,6 +323,12 @@ pub struct ReplayDriver {
     /// `rent`, epoch number), swapped atomically at an epoch boundary. Readers go
     /// through `epoch_ctx()`; intra-epoch it never changes.
     epoch: RwLock<Arc<EpochContext>>,
+    /// Source of the next epoch's frozen stakes + leaders, and the hook that
+    /// extends shred sigverify at a boundary. Wired by the binary before the feed
+    /// starts (`set_epoch_source`); `None` means "no epoch-advance support", so
+    /// `advance_epoch` returns false and the feed clean-halts at the boundary
+    /// (the pre-epoch-boundary behavior).
+    epoch_source: Option<Arc<dyn EpochSource>>,
     epoch_schedule: EpochSchedule,
     /// Running total lamport supply — seeded from the manifest/checkpoint and
     /// maintained every slot (fee burn ↓ at freeze; reward mint ↑ at a boundary).
@@ -402,30 +435,9 @@ impl ReplayDriver {
 
         // Sanitize params from the real feature set (agave bank.rs:5060-5099):
         // empty reserved keys / hardcoded `true` flags would diverge sanitize.
-        let reserved_account_keys = {
-            let mut reserved = ReservedAccountKeys::default();
-            reserved.update_active_set(&feature_set);
-            reserved.active
-        };
-        let sanitize = SanitizeParams {
-            reserved_account_keys,
-            enable_instruction_accounts_limit: feature_set
-                .is_active(&limit_instruction_accounts::id()),
-        };
-
-        // agave 4.1 collapsed the two feature bools into `simd_0268_active`
-        // (= raise_cpi_nesting_limit_to_8), mirroring Bank::load_execute.
-        let compute_budget =
-            ComputeBudget::new_with_defaults(svm_feature_set.raise_cpi_nesting_limit_to_8);
-        let svm_budget = compute_budget.to_budget();
-
-        // agave 4.1 merged the separate v1/v2 loader environments into a single
-        // `create_program_runtime_environment` (svm/syscalls). The processor now
-        // holds one `program_runtime_environment` for the current epoch;
-        // deployment uses `program_runtime_environment_for_epoch` at execute time.
-        let program_runtime_environment =
-            create_program_runtime_environment(&svm_feature_set, &svm_budget, false, false)
-                .expect("syscall registration cannot fail with vetted feature set");
+        let sanitize = derive_sanitize(&feature_set);
+        // Shared with the epoch-boundary swap so both stay byte-identical.
+        let (program_runtime_environment, compute_budget) = build_runtime(&svm_feature_set);
 
         let fork_graph = SvmArc::new(SvmRwLock::new(SingleForkGraph));
         let mut processor =
@@ -562,6 +574,7 @@ impl ReplayDriver {
             processor: RwLock::new(processor),
             fork_graph,
             epoch: RwLock::new(Arc::new(epoch_ctx)),
+            epoch_source: None,
             epoch_schedule,
             capitalization: AtomicU64::new(capitalization),
             block_height: AtomicU64::new(block_height),
@@ -573,6 +586,93 @@ impl ReplayDriver {
             vote_timestamp_ns: AtomicU64::new(0),
             recent_blockhashes: Mutex::new(recent_blockhashes),
         }
+    }
+
+    /// Wire the epoch-advance source before the feed starts (single-threaded
+    /// setup). Without it, `advance_epoch` declines and the feed clean-halts at a
+    /// boundary — the pre-epoch-boundary behavior.
+    pub fn set_epoch_source(&mut self, source: Arc<dyn EpochSource>) {
+        self.epoch_source = Some(source);
+    }
+
+    /// Cross into `new_epoch`: recompute all epoch-scoped state (feature set,
+    /// sanitize params, runtime environments + builtins, epoch stakes/total,
+    /// leaders) and extend shred sigverify, then swap it in atomically. Returns
+    /// `false` when the advance is not possible (no source wired, or the source
+    /// can't produce the epoch's stakes) — the feed then clean-halts, exactly as
+    /// before. Called by the feed BETWEEN slots (no execute in flight), the same
+    /// invariant `prepare_slot`'s `new_from` swap relies on.
+    ///
+    /// NOTE (fidelity): this reaches the new epoch's first slot and lets it
+    /// execute, but it does NOT yet apply the boundary's account writes
+    /// (partitioned rewards = Phase 2, feature-activation writes = Phase 3). Until
+    /// those land, the first new-epoch slot's bank hash diverges and the vote
+    /// oracle halts fatally — the intended precise target for Phase 2.
+    pub fn advance_epoch(&self, new_epoch: u64) -> bool {
+        let Some(source) = self.epoch_source.clone() else {
+            return false;
+        };
+        let Some(stakes) = source.epoch_stakes(new_epoch) else {
+            return false;
+        };
+
+        let first_slot = self.epoch_schedule.get_first_slot_in_epoch(new_epoch);
+        // Real feature set as of the new epoch's first slot. Feature ACTIVATION
+        // writes at the boundary are Phase 3; here we recompute from the store's
+        // current feature accounts (the pre-activation baseline), which is correct
+        // for every feature already active at the snapshot.
+        let feature_set = features::active_feature_set(&self.store, first_slot);
+        let svm_feature_set = feature_set.runtime_features();
+        let sanitize = derive_sanitize(&feature_set);
+
+        // Rebuild the processor's runtime environment + builtins for the new
+        // feature set (a feature activating at the boundary can change syscall
+        // registration / builtin gating). The write lock is safe here: the feed
+        // calls this between slots, with no group executing.
+        let (environment, compute_budget) = build_runtime(&svm_feature_set);
+        {
+            let mut proc = self.processor.write().unwrap();
+            proc.program_runtime_environment = environment;
+            proc.set_execution_cost(compute_budget.to_cost());
+            register_builtins(&proc, &feature_set);
+        }
+
+        // Update replay-side epoch stakes, reseed the WS1 vote-timestamp map for
+        // the new epoch's vote set, and extend the fee-recipient leader map.
+        {
+            let vote_timestamps = seed_vote_timestamps(&self.store, &stakes.vote_stakes);
+            let mut bh = lock_recover(&self.bankhash);
+            bh.epoch_stakes = stakes.vote_stakes;
+            bh.vote_timestamps = vote_timestamps;
+            let mut leaders = (*bh.leaders).clone();
+            leaders.extend(stakes.leaders);
+            bh.leaders = Arc::new(leaders);
+        }
+
+        // `rent` is carried forward: it moves only if a rent-changing feature
+        // activates (handled with the other feature-activation writes in Phase 3),
+        // a no-op on current mainnet.
+        let rent = self.epoch_ctx().rent.clone();
+        let ctx = EpochContext {
+            epoch: new_epoch,
+            feature_set: Arc::new(feature_set),
+            svm_feature_set,
+            sanitize: Arc::new(sanitize),
+            epoch_total_stake: stakes.total_stake,
+            rent,
+        };
+        *self.epoch.write().unwrap() = Arc::new(ctx);
+
+        // Now that replay understands the epoch, let its shreds verify.
+        source.extend_sigverify(new_epoch);
+
+        tracing::info!(
+            new_epoch,
+            first_slot,
+            epoch_total_stake = self.epoch_ctx().epoch_total_stake,
+            "advanced replay across the epoch boundary",
+        );
+        true
     }
 
     /// Clone the current epoch context (a cheap `Arc` bump). Readers use this so
@@ -1461,6 +1561,40 @@ fn read_sysvar<T: serde::de::DeserializeOwned + Default>(store: &OverlayStore, i
         .unwrap_or_else(|e| panic!("fatal store error reading sysvar {id}: {e}"))
         .and_then(|overlay| bincode::deserialize::<T>(overlay.account.data()).ok())
         .unwrap_or_default()
+}
+
+/// Derive the sanitize params (reserved keys + instruction-limit gates) from a
+/// feature set — agave `bank.rs:5060-5099`. Shared by construction + the
+/// epoch-boundary swap so both stay byte-identical.
+fn derive_sanitize(feature_set: &FeatureSet) -> SanitizeParams {
+    let reserved_account_keys = {
+        let mut reserved = ReservedAccountKeys::default();
+        reserved.update_active_set(feature_set);
+        reserved.active
+    };
+    SanitizeParams {
+        reserved_account_keys,
+        enable_instruction_accounts_limit: feature_set
+            .is_active(&limit_instruction_accounts::id()),
+    }
+}
+
+/// Build the SVM program-runtime environment + compute budget for a feature set.
+/// Shared by construction + the epoch-boundary swap (a boundary feature can
+/// change syscall registration / CPI limits).
+fn build_runtime(svm_feature_set: &SVMFeatureSet) -> (ProgramRuntimeEnvironment, ComputeBudget) {
+    // agave 4.1 collapsed the two feature bools into `simd_0268_active`
+    // (= raise_cpi_nesting_limit_to_8), mirroring Bank::load_execute.
+    let compute_budget =
+        ComputeBudget::new_with_defaults(svm_feature_set.raise_cpi_nesting_limit_to_8);
+    let svm_budget = compute_budget.to_budget();
+    // agave 4.1 merged the separate v1/v2 loader environments into a single
+    // `create_program_runtime_environment` (svm/syscalls). The processor holds
+    // one `program_runtime_environment` for the current epoch; deployment uses
+    // `program_runtime_environment_for_epoch` at execute time.
+    let environment = create_program_runtime_environment(svm_feature_set, &svm_budget, false, false)
+        .expect("syscall registration cannot fail with vetted feature set");
+    (environment, compute_budget)
 }
 
 fn register_builtins(

@@ -440,7 +440,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .into());
     };
 
-    let driver = bm_replay::ReplayDriver::new(
+    let mut driver = bm_replay::ReplayDriver::new(
         overlay_store.clone(),
         clock.clone(),
         epoch_schedule.clone(),
@@ -620,6 +620,19 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // worker and persists the store at the last VALID slot (the divergent slot is
     // never sealed). `fatal` then makes main exit non-zero after persisting.
     let fatal = Arc::new(AtomicBool::new(false));
+
+    // Wire the epoch-advance source so the feed crosses epoch boundaries instead
+    // of clean-halting: at a boundary the driver recomputes feature set / stakes /
+    // leaders from the manifest's frozen `versioned_epoch_stakes` (N+1) and this
+    // source extends the shred-sigverify schedule. Epochs beyond N+1 aren't in the
+    // manifest, so the driver still clean-halts there until the store-recompute
+    // (multi-epoch) lands.
+    driver.set_epoch_source(Arc::new(ManifestEpochSource {
+        epoch_vote_stakes: manifest_seed.epoch_vote_stakes.clone(),
+        epoch_schedule: epoch_schedule.clone(),
+        slot_pubkeys: stage.slot_pubkeys.clone(),
+    }));
+
     stage.attach_thread(bm_replay::spawn_feed(
         decoded_rx,
         shred_window.clone(),
@@ -889,6 +902,71 @@ fn start_spool(
 /// The frozen `(vote_pubkey → (delegated_stake, ()))` map for `epoch` from the
 /// manifest, shared by the pristine and resume driver seeds (stake-weighted
 /// timestamp + oracle weighting). Empty when the manifest lacks this epoch.
+/// Supplies the driver with per-epoch stakes + leaders at an epoch boundary, and
+/// extends shred sigverify so the next epoch's shreds verify. This is the
+/// manifest-backed source: it serves the epochs the snapshot manifest froze
+/// (`versioned_epoch_stakes` — the current epoch plus the one-ahead N+1). Epochs
+/// beyond that return `None` (the driver then clean-halts) until the multi-epoch
+/// store-recompute lands.
+struct ManifestEpochSource {
+    epoch_vote_stakes: HashMap<u64, Vec<(Pubkey, u64, solana_account::AccountSharedData)>>,
+    epoch_schedule: EpochSchedule,
+    /// The live shred-sigverify leader schedule handle (hot-swappable).
+    slot_pubkeys: bm_shred::SharedSlotPubkeys,
+}
+
+impl ManifestEpochSource {
+    /// Build the epoch's `SlotPubkeys` (slot → leader identity) from the frozen
+    /// stakes, or `None` if the manifest doesn't carry that epoch / it has no
+    /// stake. Shared by `epoch_stakes` and `extend_sigverify`.
+    fn build_slot_pubkeys(&self, epoch: u64) -> Option<(bm_shred::SlotPubkeys, u128)> {
+        let vote_stakes = self.epoch_vote_stakes.get(&epoch)?;
+        let slots_per_epoch = self.epoch_schedule.get_slots_in_epoch(epoch);
+        let (schedule, stats) =
+            leaders::build_from_epoch_stakes(epoch, slots_per_epoch, vote_stakes).ok()?;
+        let start = self.epoch_schedule.get_first_slot_in_epoch(epoch);
+        let end = start.saturating_add(slots_per_epoch);
+        let sp = leaders::slot_pubkeys_for_range(&schedule, &self.epoch_schedule, epoch, start, end);
+        Some((sp, stats.total_effective_stake))
+    }
+}
+
+impl bm_replay::EpochSource for ManifestEpochSource {
+    fn epoch_stakes(&self, epoch: u64) -> Option<bm_replay::EpochStakes> {
+        let vote_stakes = self.epoch_vote_stakes.get(&epoch)?;
+        let (sp, total_effective_stake) = self.build_slot_pubkeys(epoch)?;
+        let leaders_map: HashMap<Slot, Pubkey> = sp.iter().map(|(s, p)| (*s, *p)).collect();
+        let vote_stakes_map = vote_stakes
+            .iter()
+            .map(|(pk, stake, _)| (*pk, (*stake, ())))
+            .collect();
+        Some(bm_replay::EpochStakes {
+            vote_stakes: vote_stakes_map,
+            total_stake: u64::try_from(total_effective_stake).unwrap_or(u64::MAX),
+            leaders: leaders_map,
+        })
+    }
+
+    fn extend_sigverify(&self, epoch: u64) {
+        let Some((sp, _)) = self.build_slot_pubkeys(epoch) else {
+            tracing::warn!(epoch, "extend_sigverify: no manifest stakes for epoch");
+            return;
+        };
+        // Merge the new epoch's leaders into the live schedule so slots from BOTH
+        // the prior and new epoch verify (straddling FEC sets), then prune epochs
+        // older than the previous one to bound growth.
+        let mut merged: bm_shred::SlotPubkeys = (*self.slot_pubkeys.snapshot()).clone();
+        merged.extend(sp);
+        let prune_before = self
+            .epoch_schedule
+            .get_first_slot_in_epoch(epoch.saturating_sub(1));
+        merged.retain(|slot, _| *slot >= prune_before);
+        let size = merged.len();
+        self.slot_pubkeys.replace(merged);
+        tracing::info!(epoch, slot_pubkeys = size, "extended shred sigverify to epoch");
+    }
+}
+
 /// Resolve the running `(capitalization, block_height)` for a resume: prefer the
 /// checkpoint's persisted `running_state` blob (exact at the resume slot), and
 /// fall back to the manifest's snapshot-slot values when the checkpoint predates

@@ -19,7 +19,8 @@ mod sysvars;
 mod timestamp;
 
 pub use driver::{
-    BankHashSeed, DriverSeed, LAMPORTS_PER_SIGNATURE, ReplayDriver, ResumeSeed, SingleForkGraph,
+    BankHashSeed, DriverSeed, EpochSource, EpochStakes, LAMPORTS_PER_SIGNATURE, ReplayDriver,
+    ResumeSeed, SingleForkGraph,
 };
 pub use feed::{forward_prefilter_max, spawn_feed, spawn_spool_collector};
 pub use overlay::{OverlayAccount, OverlayError, OverlayFlushWorker, OverlayStore};
