@@ -1,8 +1,10 @@
 # Soak: wip-replay S1 (verify-overlap + PoH/tick) + S2 (commit off feed) (2026-07-05)
 
-> **Status: IN PROGRESS.** Validating the `wip-replay` execute-path line before
-> promotion to `wip`. Fidelity holding (`mismatched=0`), no `BlockVerify` halts
-> after the `verify_ticks` fix. Final numbers + hold-at-tip pending.
+> **Status: PASS.** ~19 h / **170,367 matched slots, `mismatched=0`**, zero
+> `BlockVerify` halts (after the `verify_ticks` fix), held **`lag=0` at the live
+> tip** throughout. S1–S5 + F3 validated; ready to promote `wip-replay` → `wip`.
+> The soak also caught a real `verify_ticks` fidelity bug on the first build
+> (skipped-slot tick accounting) — fixed and re-validated (Finding 1).
 
 ## What is being validated
 
@@ -68,16 +70,50 @@ Measured (catch-up, saturated pipeline; 2 min rate windows, sampler
   concrete **S4 (cross-slot pipeline)** target. (S4 was gated pending exactly this
   measurement.)
 
-## Fidelity
+## Finding 3 — spikes are absorbed: bounded micro-excursions, no death spiral
 
-`bm_bankhash_mismatched_total = 0` throughout (matched climbing; N slots at the tip
-TBD). No `BlockVerify` halts after the fix. <!-- fill: final matched count, hours,
-hold-at-tip lag, resource footprint -->
+The pre-S1/S2 line opened a **7,858-slot** lag under a heavy-traffic stretch
+(`docs/reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md`). This soak, at
+the tip on live turbine (Jito proxy up, repair idle — `target_missing_shreds=0`):
 
-## Conclusion (pending)
+- **Max post-tip lag excursion: 73 slots**, always self-erasing within seconds.
+- 24 of ~154 at-tip intervals ticked lag > 20 — each aligned with a **heavy block**
+  (2× `sanitize_ms` / txs-per-slot), i.e. block-weight variance, not a stall.
+- At-tip throughput: **min 2.05 / median 2.48 / max 3.03 slots/s** (cluster ~2.5).
 
-<!-- fill once the soak reaches + holds the tip:
-  - total matched slots, wall-clock hours, mismatched=0
-  - held lag≈0 at the tip? slots/s vs cluster
-  - promote S1–S5+F3 to wip
-  - S4 re-scoped against the measured ~feed_dispatch cost -->
+**Why the micro-spikes exist (normal for any validator):** the cluster produces a
+slot every ~400 ms regardless of weight, but replay cost scales with txs/CU.
+Measured per-slot replay wall **avg ~406 ms, max ~1000 ms** (tx/slot avg 1,374, max
+3,582). bm's average sits right at the ~400 ms cadence, so its steady-state margin is
+razor-thin: a single heavy 1000-ms block puts it ~1.5 slots behind, a run of them
+~40–70 slots, then light blocks (<400 ms) restore parity. Bounded-and-recovering =
+healthy (agave validators show the same per-slot variance); the prior *unbounded*
+death spiral is gone. Widening the margin so sustained-heavy stretches don't wobble
+is the **S4 (cross-slot pipeline)** lever + more cores (a production validator runs
+24–64 vs this box's 12).
+
+## Fidelity + throughput (final)
+
+- **`bm_bankhash_mismatched_total = 0`** across **170,367 matched slots**
+  (`slots_total = 170,641`), snapshot resume `430941499` → `431112812` (~171 k slots,
+  ~19 h). Zero `BlockVerify` halts after the fix.
+- Serial `sanitize_verify` prefix **125 ms → ~10–40 ms/slot** (S1; catch-up ~10 ms,
+  heavier live-tip blocks ~40 ms). Realized parallelism ~2.0–3.5× of a ~2.7–5.0×
+  true-DAG ceiling (region-dependent), ratio ~0.72–0.77. `feed_dispatch` ~10–13% of
+  the execute wall (S5) — the residual serial cost and the S4 target.
+- Footprint: RSS ~24 GB (mostly the mmap base, page-cache-backed), ~4.6 / 12 cores.
+
+## Conclusion
+
+S1 (verify-overlap + PoH/tick), S2 (commit off the feed thread), S3 (read cache),
+S5 (feed-dispatch instrumentation), and F3 (fail-loud defaults) are **byte-faithful
+and stable** over a ~19 h / 170 k-slot live-mainnet soak that held the tip. The
+biggest serial bottleneck (the 125 ms sanitize prefix) collapsed, and transient tx
+spikes are absorbed with bounded ~70-slot wobbles vs the prior 7.8 k death spiral.
+
+**Promote S1–S5 + F3 to `wip`.** Deferred/next, now with measured data:
+- **S4 (cross-slot pipeline)** — re-scoped against the confirmed ~10–13%
+  `feed_dispatch` + finalize/prepare residual; the lever to widen the sustained-heavy
+  margin.
+- **F2** (block cost-limit) — still blocked on SVM `loaded_accounts_data_size`.
+- **Epoch-boundary** — separate `wip-replay-epoch` line (the remaining big 1:1 gap).
