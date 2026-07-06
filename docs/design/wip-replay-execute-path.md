@@ -264,13 +264,22 @@ bit-faithful within the snapshot epoch.
 
 **Epoch-boundary multi-epoch fidelity** (audit gap #4). Today `feature_set`,
 `epoch_stakes`, `epoch_total_stake`, and `rent` are fixed once at construction
-(`driver.rs:203-242`), so replay produces a wrong bank hash (→ oracle halt) at the
-first slot of a new epoch. Full support = an agave `Bank::new_from_parent`
-epoch-crossing port: partitioned epoch rewards, boundary feature activation,
-epoch-stake + leader-schedule recompute, rent collection. This is large and
-architectural; it gets its own `wip-replay-epoch` line + `epoch-boundary-replay.md`,
-greenlit explicitly after this line lands. No soak has ever crossed a boundary
-(≤ 170k slots « the ~432k-slot epoch), so this has never been hit in practice.
+(`driver.rs`), so replay cannot proceed into a new epoch — the next epoch's shreds
+don't even sigverify against the frozen leader schedule. Full support = an agave
+`Bank::new_from_parent` epoch-crossing port: partitioned epoch rewards, boundary
+feature activation, epoch-stake + leader-schedule recompute, rent collection. This is
+large and architectural; it gets its own `wip-replay-epoch` line +
+`epoch-boundary-replay.md`.
+
+**Reached live + clean-halt stopgap landed (2026-07-06).** The S1+S2 soak ran the
+full length of the snapshot epoch (997) and stalled at the first slot of epoch 998 —
+the **first time a soak crossed a boundary** (prior soaks were ≤ 170k slots « the
+~432k-slot epoch). It surfaced as a confusing silent wedge (epoch-998 shreds piled up
+as repair `sigverify_failed`, `mismatched=0`). Landed a detection stopgap:
+`ReplayDriver::epoch_beyond_support(slot)` + a feed check that **halts cleanly** (sets
+`exit`, not `fatal` → persists the last valid slot, exits zero, clear message) when
+the frontier needs a slot beyond the snapshot epoch. This is *not* epoch handling —
+just an honest, actionable stop instead of a wedge.
 
 ---
 

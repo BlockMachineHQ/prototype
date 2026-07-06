@@ -59,8 +59,11 @@ path). A ~19 h / **170 k-slot live-mainnet soak held `lag=0` at the tip with
 (vs a prior 7.8 k-slot excursion). The residual serial cost is now the **~10–13%
 feed-dispatch loop** (`bm_replay_feed_dispatch_ns_total`, S5) — the target of the next
 lever, **S4 cross-slot pipeline** (designed, gated on this soak's data). Replay is
-bit-faithful **only within the snapshot epoch** — it halts at an epoch boundary (no
-rewards / feature-activation / epoch-stake recompute yet).
+bit-faithful **only within the snapshot epoch** — it **halts cleanly at an epoch
+boundary** (the feed detects when the frontier needs a slot beyond the snapshot
+epoch — whose shreds can't even sigverify against the frozen leader schedule — and
+stops at the last valid slot with a clear message; no rewards / feature-activation /
+epoch-stake recompute yet, the `wip-replay-epoch` line).
 
 Bootstrap is a **pure-pipe streaming extract** — the `.tar.zst` never lands on disk
 (decode/land/scatter overlap the download, ~20 min off acquisition) — and it
@@ -360,9 +363,11 @@ a faithful port needs each tx's actual `loaded_accounts_data_size`, which is
 `pub(crate)` on the raw SVM path bm drives (it's a non-hash gate that never fires on
 honest data); and (2) **no epoch-boundary handling** — `FeatureSet`, `epoch_stakes`,
 and `rent` are fixed once at construction, so replay is bit-faithful **only within the
-snapshot epoch** and will produce a wrong bank hash (→ oracle halt) at the first slot
-of a new epoch (no rewards / feature activation / epoch-stake recompute / rent
-collection yet). The epoch line is a separate `wip-replay-epoch`; see
+snapshot epoch**. At the boundary the next epoch's shreds can't sigverify against the
+frozen leader schedule, so the feed **detects it and halts cleanly** at the last valid
+slot (`ReplayDriver::epoch_beyond_support`) rather than wedging — `mismatched=0`, not a
+divergence. Full support (rewards / feature activation / epoch-stake + leader-schedule
+recompute / rent) is the separate `wip-replay-epoch` line; see
 `docs/design/wip-replay-execute-path.md`.
 
 **Status: validated against mainnet host runs.** From snapshot slots (e.g.
