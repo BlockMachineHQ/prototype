@@ -258,6 +258,12 @@ pub struct ReplayDriver {
     /// `SVMMessage::get_durable_nonce` during nonce detection.
     require_static_nonce: bool,
     epoch_schedule: EpochSchedule,
+    /// The epoch bm was constructed for (the snapshot/resume epoch). Everything
+    /// epoch-scoped — the leader schedule (shred sigverify), `FeatureSet`,
+    /// `epoch_stakes`, `rent` — is frozen for this epoch, so replay is bit-faithful
+    /// ONLY within it. Used to detect the epoch-boundary wall and halt cleanly
+    /// rather than wedge (no epoch-boundary handling yet; see `wip-replay-epoch`).
+    supported_epoch: u64,
     /// Frozen total active stake for the snapshot's epoch (the manifest's
     /// `versioned_epoch_stakes` total). Feeds `TransactionProcessingEnvironment`
     /// so the `sol_get_epoch_stake` syscall sees a real value, not 0.
@@ -516,6 +522,7 @@ impl ReplayDriver {
             sanitize,
             require_static_nonce,
             epoch_schedule,
+            supported_epoch: epoch,
             epoch_total_stake,
             rent,
             ticks_per_slot,
@@ -545,6 +552,16 @@ impl ReplayDriver {
     /// `hashes_per_tick`). Constant intra-epoch.
     pub fn tick_params(&self) -> (u64, Option<u64>) {
         (self.ticks_per_slot, self.hashes_per_tick)
+    }
+
+    /// If `slot` falls in an epoch AFTER the one bm was built for, return that
+    /// epoch — bm cannot replay it (the leader schedule / `FeatureSet` /
+    /// `epoch_stakes` / `rent` are frozen for the snapshot epoch, so its shreds
+    /// won't even sigverify). `None` means the slot is within the supported epoch.
+    /// The feed uses this to halt CLEANLY at an epoch boundary instead of wedging.
+    pub fn epoch_beyond_support(&self, slot: Slot) -> Option<u64> {
+        let epoch = self.epoch_schedule.get_epoch(slot);
+        (epoch > self.supported_epoch).then_some(epoch)
     }
 
     /// Build an ALT loader for `slot` (== agave's `ancestors.max_slot()`),

@@ -591,6 +591,36 @@ fn run(
             let buffered_in_window = slots.range(current.saturating_add(1)..=hi).count();
             let first_gap = (current.saturating_add(1)..=hi).find(|s| !slots.contains_key(s));
 
+            // Epoch-boundary wall. If the slots the frontier needs to advance are in
+            // an epoch AFTER the snapshot epoch, bm cannot proceed: the leader
+            // schedule / FeatureSet / epoch stakes / rent are frozen for the snapshot
+            // epoch, so the next epoch's shreds don't even sigverify (they pile up as
+            // repair `sigverify_failed`, never inserting) and — even if ingested —
+            // would produce a wrong bank hash (no rewards / feature activation /
+            // epoch-stake recompute yet). This is the documented epoch-boundary limit
+            // (`wip-replay-epoch`), NOT a fidelity divergence (`mismatched=0`). Halt
+            // CLEANLY — set `exit` (not `fatal`) so main persists the last valid slot
+            // and exits ZERO — instead of wedging here indefinitely.
+            let boundary_epoch = driver
+                .epoch_beyond_support(current.saturating_add(1))
+                .or_else(|| first_gap.and_then(|g| driver.epoch_beyond_support(g)));
+            if let Some(new_epoch) = boundary_epoch {
+                tracing::warn!(
+                    current_slot = current,
+                    new_epoch,
+                    supported_epoch = new_epoch.saturating_sub(1),
+                    first_gap_above_frontier = ?first_gap,
+                    stalled_secs = stats.last_advance_at.elapsed().as_secs(),
+                    "replay reached the EPOCH BOUNDARY (epoch {new_epoch}): bm is bit-faithful \
+                     only within the snapshot epoch and has no epoch-boundary handling yet — the \
+                     next epoch's shreds cannot be verified or replayed (they show as repair \
+                     sigverify_failed). Halting CLEANLY at the last valid slot; mismatched=0, NOT \
+                     a divergence. See docs/design/wip-replay-execute-path.md (wip-replay-epoch).",
+                );
+                exit.store(true, Ordering::Relaxed);
+                return;
+            }
+
             // The two states the old log conflated:
             //   * a confirmed child whose BLOCK is not yet repaired (waiting on the
             //     child's own shreds), vs
