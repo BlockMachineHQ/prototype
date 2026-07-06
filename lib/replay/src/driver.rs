@@ -103,6 +103,11 @@ pub struct BankHashSeed {
     /// `ns_per_slot` from the manifest's bank timing (the stake-weighted
     /// timestamp's slot duration).
     pub ns_per_slot: u128,
+    /// `ticks_per_slot` / `hashes_per_tick` from the manifest's genesis PoH
+    /// config — the constants agave's `verify_ticks` checks a block against
+    /// (`ledger/src/blockstore_processor.rs:1090`). Constant intra-epoch.
+    pub ticks_per_slot: u64,
+    pub hashes_per_tick: Option<u64>,
     /// Frozen per-epoch vote stake weighting for the current epoch, keyed by
     /// vote pubkey. The unit payload mirrors agave's `(stake, VoteAccount)` map
     /// shape; only the stake matters to `calculate_stake_weighted_timestamp`.
@@ -136,6 +141,10 @@ pub struct ResumeSeed {
     pub recent_blockhashes_bytes: Vec<u8>,
     /// `ns_per_slot` from the manifest's bank timing.
     pub ns_per_slot: u128,
+    /// `ticks_per_slot` / `hashes_per_tick` from the manifest's genesis PoH
+    /// config (kept manifest is valid within the resume's single epoch).
+    pub ticks_per_slot: u64,
+    pub hashes_per_tick: Option<u64>,
     /// Frozen per-epoch vote stake weighting, keyed by vote pubkey.
     pub epoch_stakes: HashMap<Pubkey, (u64, ())>,
     /// Slot → leader identity pubkey (the fee-deposit recipient).
@@ -158,6 +167,20 @@ impl DriverSeed {
         match self {
             DriverSeed::Manifest(seed) => seed.ns_per_slot,
             DriverSeed::Resume(resume) => resume.ns_per_slot,
+        }
+    }
+
+    fn ticks_per_slot(&self) -> u64 {
+        match self {
+            DriverSeed::Manifest(seed) => seed.ticks_per_slot,
+            DriverSeed::Resume(resume) => resume.ticks_per_slot,
+        }
+    }
+
+    fn hashes_per_tick(&self) -> Option<u64> {
+        match self {
+            DriverSeed::Manifest(seed) => seed.hashes_per_tick,
+            DriverSeed::Resume(resume) => resume.hashes_per_tick,
         }
     }
 }
@@ -240,6 +263,10 @@ pub struct ReplayDriver {
     /// so the `sol_get_epoch_stake` syscall sees a real value, not 0.
     epoch_total_stake: u64,
     rent: solana_rent::Rent,
+    /// Genesis PoH constants for `verify_ticks` (agave `blockstore_processor.rs`
+    /// `verify_ticks:1090`). Constant intra-epoch, from the manifest.
+    ticks_per_slot: u64,
+    hashes_per_tick: Option<u64>,
     slot: AtomicU64,
     /// Running per-slot sysvars (Clock, SlotHashes, SlotHistory). Behind a Mutex
     /// only for interior mutability under `&self`; the feed is single-threaded.
@@ -303,6 +330,14 @@ pub(crate) struct SlotExecEnv {
     recent_set: HashSet<Hash>,
     /// `DurableNonce::from_blockhash(exec_blockhash)`, the nonce-advance seed.
     next_durable_nonce: DurableNonce,
+}
+
+impl SlotExecEnv {
+    /// The parent slot's blockhash — the PoH chain `start_hash` for verifying
+    /// this slot's entries (agave's block start hash = parent's last blockhash).
+    pub(crate) fn poh_start_hash(&self) -> Hash {
+        self.exec_blockhash
+    }
 }
 
 impl ReplayDriver {
@@ -369,6 +404,15 @@ impl ReplayDriver {
         register_builtins(&processor, &feature_set);
 
         let ns_per_slot = seed.ns_per_slot();
+        let ticks_per_slot = seed.ticks_per_slot();
+        let hashes_per_tick = seed.hashes_per_tick();
+        // F3: the REAL on-chain Rent, read from the store's Rent sysvar — not a
+        // hardcoded `Rent::default()`. On mainnet-beta this equals the genesis
+        // default byte-for-byte (so the bank hash is unchanged), but reading the
+        // canonical value fails loud on a non-default-rent cluster instead of
+        // silently diverging. Rent gates the leader fee-deposit rent check
+        // (`fees::deposit_to_leader`), so a wrong value would corrupt the hash.
+        let rent = read_sysvar_required::<solana_rent::Rent>(&store, &sysvar::rent::id(), "rent");
         // Seed the check-stage recency window. agave validates a tx's recent
         // blockhash against the bank's `blockhash_queue` with `age <=
         // MAX_PROCESSING_AGE` (blockhash_queue.rs:108) — the newest
@@ -473,7 +517,9 @@ impl ReplayDriver {
             require_static_nonce,
             epoch_schedule,
             epoch_total_stake,
-            rent: solana_rent::Rent::default(),
+            rent,
+            ticks_per_slot,
+            hashes_per_tick,
             slot: AtomicU64::new(slot),
             sysvars: Mutex::new(sysvars),
             bankhash: Mutex::new(bankhash),
@@ -493,6 +539,12 @@ impl ReplayDriver {
     /// sanitization so it matches agave's replay sanitize call site.
     pub fn sanitize_params(&self) -> &SanitizeParams {
         &self.sanitize
+    }
+
+    /// Genesis PoH constants for agave's `verify_ticks` (`ticks_per_slot`,
+    /// `hashes_per_tick`). Constant intra-epoch.
+    pub fn tick_params(&self) -> (u64, Option<u64>) {
+        (self.ticks_per_slot, self.hashes_per_tick)
     }
 
     /// Build an ALT loader for `slot` (== agave's `ancestors.max_slot()`),
@@ -635,7 +687,14 @@ impl ReplayDriver {
         // (`DurableNonce::from_blockhash`), so it must NOT be the per-entry hash.
         let (exec_blockhash, recent_set) = {
             let window = self.recent_blockhashes.lock().unwrap();
-            let head = window.front().copied().unwrap_or_default();
+            // F3: fail loud on an empty window rather than seeding a zero
+            // blockhash. The window is always seeded (manifest 151-entry queue,
+            // then every finalize pushes the slot's hash), so empty is a bug — and
+            // a zero head would silently mis-seed durable-nonce derivation AND the
+            // S1 PoH entry-hash `start_hash`, spuriously failing verification.
+            let head = *window
+                .front()
+                .expect("blockhash-validity window is empty — cannot derive the execution blockhash");
             let set: HashSet<Hash> = window.iter().copied().collect();
             (head, set)
         };
@@ -662,10 +721,18 @@ impl ReplayDriver {
         self.set_slot(slot);
         let cb = StoreCallback::new(self.store.clone(), self.feature_set.clone());
 
+        // F3: every field set explicitly (no `..Default::default()` on a
+        // protocol-execution config) so a new SVM field fails the build and forces
+        // a review instead of silently taking a default. Values match agave's
+        // startup block replay.
         let config = TransactionProcessingConfig {
+            // No simulation account overrides during replay.
+            account_overrides: None,
             // Agave's BankForks enables this during startup replay above the
             // snapshot root; bm's single-fork replay is always in that mode.
             check_program_deployment_slot: true,
+            // Replay does not record logs.
+            log_messages_bytes_limit: None,
             limit_to_load_programs: true,
             recording_config: ExecutionRecordingConfig {
                 enable_log_recording: false,
@@ -673,7 +740,10 @@ impl ReplayDriver {
                 enable_cpi_recording: false,
                 enable_transaction_balance_recording: false,
             },
-            ..Default::default()
+            // A block commits its processed txs including fees-only failures;
+            // agave replay does NOT drop-on-failure or all-or-nothing the batch.
+            drop_on_failure: false,
+            all_or_nothing: false,
         };
 
         // Real per-tx fee + compute-budget limits, so the payer is debited the
@@ -774,13 +844,18 @@ impl ReplayDriver {
         })
     }
 
-    /// Commit a group of already-executed entries in entry order: fold each
-    /// entry's signature count + fees into the bank-hash state, then apply its
-    /// writes (lattice mix + overlay stage). Sequential by construction — the
-    /// deterministic ordered counterpart to the parallel `execute_entry`. Within
-    /// a group the entries' writable sets are disjoint, so folding all
-    /// counters first then applying all writes is equivalent to interleaving
-    /// (pure-additive counters; per-account-disjoint lattice mix).
+    /// Commit already-executed entries: fold each entry's signature count + fees
+    /// into the bank-hash state, then apply its writes (lattice pre/post capture +
+    /// overlay stage). Two call patterns, both correct:
+    ///   - BSP path: one level's disjoint-writable group, on the feed thread.
+    ///   - Dataflow path (S2): ONE entry at a time, on the HANDLER thread that
+    ///     executed it, concurrently with other handlers. This is safe because the
+    ///     scheduler only dispatches an entry once its conflicting predecessors
+    ///     have finished, so concurrently-committing entries touch disjoint
+    ///     accounts and same-account writers commit strictly in slot order. The
+    ///     folded counters are pure-additive (order-independent) and the per-account
+    ///     lattice capture is disjoint — so the cumulative result is identical to a
+    ///     serial in-order commit (the vote oracle confirms `mismatched=0`).
     pub(crate) fn commit_group(
         &self,
         slot: Slot,
@@ -1029,20 +1104,35 @@ impl ReplayDriver {
         }
         let start = Instant::now();
         let staged_writes = writes.len() as u64;
-        {
-            let mut bh = lock_recover(&self.bankhash);
-            for (pubkey, new) in &writes {
-                // Capture the parent value the first time this slot touches the
-                // account (before any write shadows it). Reading the overlay here
-                // returns the pre-slot value: nothing for this pubkey is staged
-                // until `stage_commit` below, and any later level's write to it
-                // finds the key already present and skips the capture.
-                if !bh.slot_initial.contains_key(pubkey) {
-                    let prev = self.store.get(pubkey)?.map(|overlay| overlay.account);
-                    bh.slot_initial.insert(*pubkey, prev);
-                }
+        // S2: `apply_writes` runs concurrently on the handler threads (the dataflow
+        // path commits each entry on the handler that executed it, off the feed
+        // critical path). The continuous-dataflow scheduler dispatches an entry
+        // only once its conflicting predecessors have finished, so:
+        //   - concurrently-running entries touch DISJOINT writable sets, and
+        //   - same-account writers run STRICTLY SEQUENTIALLY, in slot order.
+        // That is exactly the invariant this first-/last-write-wins capture needs,
+        // and it lets the parent-value read (`store.get`, potentially a base/cache
+        // miss — the dominant commit cost) run OUTSIDE the bankhash lock, in
+        // parallel across handlers, instead of serializing every commit under it.
+        for (pubkey, new) in &writes {
+            let need_capture = {
+                let mut bh = lock_recover(&self.bankhash);
                 bh.slot_final.insert(*pubkey, new.clone());
                 bh.touched.insert(*pubkey);
+                !bh.slot_initial.contains_key(pubkey)
+            };
+            // First writer of this account this slot: capture its pre-slot value.
+            // Nothing is staged for it yet (this handler stages below, and no
+            // concurrent handler shares the pubkey), so the overlay read returns
+            // the parent value. A later same-account writer finds the key present
+            // and skips (the `entry`/`or_insert` guard is belt-and-suspenders —
+            // same-account writers never run concurrently).
+            if need_capture {
+                let prev = self.store.get(pubkey)?.map(|overlay| overlay.account);
+                lock_recover(&self.bankhash)
+                    .slot_initial
+                    .entry(*pubkey)
+                    .or_insert(prev);
             }
         }
         self.store.stage_commit(slot, writes)?;
@@ -1201,6 +1291,24 @@ fn read_sysvar_account(store: &OverlayStore, id: &Pubkey) -> solana_account::Acc
         .unwrap_or_else(|e| panic!("fatal store error reading sysvar {id}: {e}"))
         .map(|overlay| overlay.account)
         .unwrap_or_default()
+}
+
+/// Read a REQUIRED sysvar value: a genuine absence or a parse failure is FATAL
+/// (F3 — for protocol-critical sysvars like Rent there is no correct default; a
+/// silent `unwrap_or_default` would seed a wrong value and diverge the bank
+/// hash). Tolerates agave's zero-padding the same way `read_sysvar` does.
+fn read_sysvar_required<T: serde::de::DeserializeOwned>(
+    store: &OverlayStore,
+    id: &Pubkey,
+    what: &str,
+) -> T {
+    use solana_account::ReadableAccount;
+    let account = store
+        .get(id)
+        .unwrap_or_else(|e| panic!("fatal store error reading required sysvar {what} ({id}): {e}"))
+        .unwrap_or_else(|| panic!("required sysvar {what} ({id}) is absent from the store"));
+    bincode::deserialize::<T>(account.account.data())
+        .unwrap_or_else(|e| panic!("failed to deserialize required sysvar {what} ({id}): {e}"))
 }
 
 /// Deserialize a sysvar value from its snapshot account (default if absent).

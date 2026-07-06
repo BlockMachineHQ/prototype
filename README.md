@@ -15,10 +15,11 @@ in the hot path.
 
 | | |
 |---|---|
-| **Bank-hash mismatches** | **0** — bit-faithful to agave 4.0.0-beta.7 (8,398-slot soak + every run since) |
-| **Tip tracking** | **holds `lag = 0`** at the live tip on Jito ShredStream (replay ~2.5 ≥ cluster ~2.4 slots/s) |
+| **Bank-hash mismatches** | **0** — bit-faithful to agave 4.0.0-beta.7 (incl. a **~19 h / 170 k-slot** S1+S2 soak) |
+| **Block verification** | **PoH entry-hash chain + tick structure + signatures**, verified overlapping execute (agave `confirm_slot_entries` parity) |
+| **Tip tracking** | **holds `lag = 0`** at the live tip on Jito ShredStream; transient tx spikes absorbed with bounded **~70-slot** wobbles (vs a prior 7.8 k excursion) |
 | **Wiped disk → live** | **~25–40 min** to `lag = 0` at the tip — download-bound; the replay **catch-up itself is ~10–15 min** (the rest is the one-time snapshot download) |
-| **Replay throughput** | **~3.45 slots/s** — **~1.4× the cluster's ~2.5/s** production rate |
+| **Replay throughput** | catch-up **~3.5–4.5 slots/s**, paces the cluster at the tip; the serial verify prefix collapsed 125 ms → ~10–40 ms/slot (S1) |
 | **State served** | **1.13 B accounts** / ~462 GB, from a lock-free mmap store (no RocksDB) |
 | **Bootstrap** | **~470 GB** decoded **fully overlapped** under the download — the archive *never lands on disk* |
 | **Footprint** | **~7 GiB** real RAM, **no swap**, ~4.5 / 12 cores busy |
@@ -69,6 +70,15 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
   cache (agave's `ReadOnlyAccountsCache`): account loads were 87% of SVM execute
   time, and an 88%-hit cache cut that to ~22%, lifting replay from ~0.8 → ~3.45
   slots/s (atop the dependency-level parallel scheduler), all with `mismatched=0`.
+  **S1 then collapsed the serial verify prefix** (sig-verify moved off the critical
+  path to overlap execute, alongside the new PoH/tick verification): the 125 ms/slot
+  `sanitize_verify` prefix fell to ~10–40 ms, and **S2 moved commit onto the handler
+  threads**. A ~19 h / 170 k-slot soak held `lag = 0` at the tip with `mismatched = 0`
+  and **absorbed heavy-traffic spikes with bounded ~70-slot wobbles** — vs a prior
+  7.8 k-slot excursion — with the death spiral gone. The residual serial cost is now
+  the **~10–13% feed-dispatch loop**, the target of the next lever (**S4**, a
+  cross-slot pipeline) to widen the sustained-heavy margin
+  ([report](docs/reports/2026-07-05-wip-replay-s1-s2-soak.md)).
 - **Repair**: decoupled and pool-scaled (per-tick budget grows with the verified-peer
   pool); a deep-frontier bootstrap config backfills `[snapshot, tip]` during the
   download, a shallow steady-state config coexists with replay.
@@ -81,10 +91,10 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
   min** from a wiped disk
   ([`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md)).
 
-W1 (lattice-once-at-freeze) + W2 (base read cache) have landed and are
-host-validated; the remaining ceiling and the agave-faithful path to 5 slots/s
-(overlapped verification, agave's unified scheduler, and a cross-slot pipeline)
-are analysed in
+W1 (lattice-once-at-freeze) + W2 (base read cache) + W4 (the unified scheduler)
+have landed and are host-validated; the remaining ceiling and the agave-faithful
+path to 5 slots/s (overlapped verification + PoH/tick parity, commit off the
+critical path, and a cross-slot pipeline) are analysed in
 [`docs/design/agave-parity-throughput.md`](docs/design/agave-parity-throughput.md).
 
 ## Progress tracker
@@ -98,16 +108,20 @@ Landed + host-validated:
 - [x] Free vote oracle — cluster-attested vs computed hash; mismatch = fatal halt
 - [x] Vote-driven confirmation-gated fork choice (52% subtree latch)
 - [x] Dependency-level parallel replay + W1 lattice-at-freeze + W2 base read cache
+- [x] **W4 — continuous-dataflow unified scheduler** (`a96553d`, default-on; `mismatched=0`). Landed, but realized only **2.40× of a 3.03× DAG ceiling** — serial commit on the feed thread is ~51% of the gap
 - [x] Repair decoupling (pool-scaled budget, redundancy, probe-first)
 - [x] Jito ShredStream ingress; resumable replay from a lattice checkpoint
 - [x] **Bounded delta soak — 24 h / 112 k slots, 98.8% slot reuse, `mismatched=0`**
 - [x] **Frontier-anchored resident shred ring** — RAM working set + disk prefetch-overflow + repair aligned to the frontier, so replay never starves ([design](docs/design/frontier-anchored-shred-ring.md); validated 2026-07-05: `window_bytes=0`, `prefetch_faults=0` under a 7.8k-slot excursion + repair-only ~103k-slot catch-up)
+- [x] **S1 — verify-overlap + PoH/tick parity** — sig-verify moved off the serial prefix, PoH entry-hash chain + `verify_ticks` added (1:1 gaps closed); the 125 ms/slot `sanitize_verify` prefix collapsed to ~10–40 ms
+- [x] **S2 — commit off the feed critical path** — commit runs on the handler threads (byte-identical by the scheduler's disjoint-dispatch discipline)
+- [x] **S3/S5/F3** — read-cache 4 GiB default, `feed_dispatch_ns` instrumentation, fail-loud protocol defaults
+- [x] **wip-replay S1+S2 soak — ~19 h / 170 k slots, `mismatched=0`, held tip; transient spikes absorbed with bounded ~70-slot wobbles** ([report](docs/reports/2026-07-05-wip-replay-s1-s2-soak.md))
 
-In flight / next:
+In flight / next ([design](docs/design/wip-replay-execute-path.md)):
 
-- [ ] W3 — overlap verify + restore PoH parity (hide `sanitize_verify` behind execute)
-- [ ] W4 — unified scheduler (continuous dataflow → ~4× DAG ceiling)
-- [ ] W5 — cross-slot pipeline (overlap non-execute stages across slots)
+- [ ] S4 — W5 cross-slot pipeline (overlap the residual ~10–13% feed-dispatch + finalize/prepare; the off-tip sustained-margin lever)
+- [ ] Fidelity: block cost-limit check (**blocked** — SVM `loaded_accounts_data_size` is `pub(crate)`); **epoch-boundary** support (own `wip-replay-epoch` line — bit-faithful intra-epoch only today)
 - [ ] Lazy mmap-resident base index (near-instant cold reopen vs ~3.9 min)
 - [ ] Periodic durable checkpoint (durability is Ctrl+C-only today)
 - [ ] Serving layer (Yellowstone gRPC streaming) — proto types compile, nothing serves them

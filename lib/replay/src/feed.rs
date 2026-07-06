@@ -10,7 +10,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_clock::Slot;
-use solana_entry::entry::{self, Entry, EntryType};
+use solana_entry::entry::{self, Entry, EntryType, EntrySlice, UnverifiedSignatures};
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use solana_runtime_transaction::runtime_transaction::RuntimeTransaction;
@@ -35,6 +35,7 @@ use crate::metrics::{
     REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS, REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN,
     REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_CRITICAL_PATH_SVM_NS, REPLAY_CURRENT_SLOT, REPLAY_ENTRIES,
     REPLAY_EXEC_GROUPS, REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS,
+    REPLAY_FEED_DISPATCH_NS,
     REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS, REPLAY_FINALIZE_SLOT_NS,
     REPLAY_FIRST_GAP_ABOVE_FRONTIER, REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING,
     REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT, REPLAY_LAG_SLOTS, REPLAY_PARENT_STALL,
@@ -125,6 +126,13 @@ enum ReplayFeedError {
         computed: Hash,
         cluster: Hash,
     },
+    /// Block verification failed: the PoH entry-hash chain, the tick structure,
+    /// or a transaction signature did not verify. Fatal, mirroring agave's
+    /// `confirm_slot_entries` (`ledger/src/blockstore_processor.rs:1734`), which
+    /// refuses to freeze a block whose entries fail verification
+    /// (`BlockError::InvalidEntryHash` / tick errors / sigverify failure).
+    #[error("block verification failed for slot {slot}: {reason}")]
+    BlockVerify { slot: Slot, reason: &'static str },
     #[error(transparent)]
     Transaction(#[from] solana_transaction_error::TransactionError),
     /// An entry's transactions conflict among themselves (a dead block). Fatal,
@@ -181,6 +189,14 @@ struct SlotProfile {
     execute_commit_ns: u64,
     commit_collect_ns: u64,
     apply_writes_ns: u64,
+    /// S5: wall time the feed thread spends in the dataflow dispatch loop
+    /// *excluding* the blocking `done_rx.recv()` (which is genuine parallel
+    /// handler time) — i.e. profile accumulation + `Scheduler::finish` +
+    /// `dispatch_runnable`. This is the residual feed-thread-serial cost after S2
+    /// moved commit onto the handlers; `feed_dispatch_ns / execute_ns` is the
+    /// fraction of the slot wall the single feed thread still serializes (the S4
+    /// cross-slot-pipeline target). 0 on the BSP path.
+    feed_dispatch_ns: u64,
     finalize_slot_ns: u64,
     execute_batches: u64,
     exec_groups: u64,
@@ -217,6 +233,7 @@ impl SlotProfile {
             .commit_collect_ns
             .saturating_add(other.commit_collect_ns);
         self.apply_writes_ns = self.apply_writes_ns.saturating_add(other.apply_writes_ns);
+        self.feed_dispatch_ns = self.feed_dispatch_ns.saturating_add(other.feed_dispatch_ns);
         self.finalize_slot_ns = self.finalize_slot_ns.saturating_add(other.finalize_slot_ns);
         self.execute_batches = self.execute_batches.saturating_add(other.execute_batches);
         self.exec_groups = self.exec_groups.saturating_add(other.exec_groups);
@@ -902,21 +919,29 @@ fn replay_slot(
     // by the SVM, so the intra-entry conflict guard must not reject it.
     let relax_intrabatch_locks = driver.relax_intrabatch_locks();
 
-    // Phase 1 — sanitize every entry, scan its votes for the oracle, and derive
-    // its account-lock set (under SIMD-83 intra-entry conflicts are legal and
-    // unioned; pre-SIMD-83 they hard-error as a dead block).
+    // Phase 1 — hash + sanitize every entry, scan its votes for the oracle, and
+    // derive its account-lock set (under SIMD-83 intra-entry conflicts are legal
+    // and unioned; pre-SIMD-83 they hard-error as a dead block). Signature
+    // verification is NOT done here — it is DEFERRED (the per-entry
+    // `unverified_signatures`) and, with the PoH entry-hash chain + tick
+    // verification, spawned to overlap execute below. This mirrors agave's
+    // `confirm_slot_entries` (blockstore_processor.rs:1734): only hash/sanitize is
+    // a serial prefix; sig-verify + PoH verify run async while `process_entries`
+    // executes, joined only before freeze.
     let mut votes = Vec::new();
     let mut entry_txs: Vec<Vec<SanitizedTransaction>> = Vec::new();
     let mut entry_locks: Vec<EntryLocks> = Vec::new();
-    for entry in entries {
+    let mut unverified: Vec<UnverifiedSignatures> = Vec::new();
+    for entry in &entries {
         if entry.transactions.is_empty() {
             continue;
         }
         let sanitize_start = Instant::now();
-        let txs = sanitize_and_verify_entry(entry, &address_loader, sanitize, pool)?;
+        let (txs, sigs) = sanitize_entry(entry, &address_loader, sanitize, pool)?;
         profile.sanitize_verify_ns = profile
             .sanitize_verify_ns
             .saturating_add(elapsed_ns(sanitize_start));
+        unverified.push(sigs);
         let vote_start = Instant::now();
         for tx in &txs {
             if let Some(pair) = oracle::vote_bank_hash(tx) {
@@ -928,53 +953,86 @@ fn replay_slot(
         entry_txs.push(txs);
     }
 
-    // Phase 2 — execute the slot's entries in parallel, committing each entry's
-    // writes in a way that reproduces the exact slot-ordered final state (the bank
-    // hash is over final account values, schedule-independent). Per-entry svm_ns
-    // in original entry order is the weight vector for the true-DAG critical path,
-    // computed once after the whole slot executes.
+    // Phase 2 — spawn block verification (deferred tx signatures + the PoH
+    // entry-hash chain + tick structure) to run CONCURRENTLY with execute, then
+    // join it before freeze. This hides the verify cost under execute (the serial
+    // `sanitize_verify` prefix is now hash/sanitize only) AND closes the 1:1
+    // fidelity gap — bm previously never checked the PoH chain or tick structure.
+    // A verify failure is fatal, exactly as agave refuses to freeze an unverified
+    // block.
+    let (ticks_per_slot, hashes_per_tick) = driver.tick_params();
+    let poh_start_hash = exec_env.poh_start_hash();
     let mut svm_ns_by_entry = vec![0u64; entry_locks.len()];
-    if use_dataflow {
-        // W4: dispatch entries continuously (no level barriers). An entry runs the
-        // instant its last conflicting predecessor commits, realizing the true-DAG
-        // ceiling instead of the bulk-synchronous sum-of-level-maxima.
-        execute_slot_dataflow(
-            slot,
-            driver,
-            &exec_env,
-            exec_threads,
-            entry_txs,
-            &entry_locks,
-            &mut svm_ns_by_entry,
-            &mut profile,
-        )?;
-    } else {
-        // BSP A/B baseline (REPLAY_SCHEDULER=bsp): schedule entries into dependency
-        // levels and execute each level in parallel on `exec_pool`, with a commit
-        // barrier between levels. Level L reads the overlay state committed by
-        // levels < L.
-        let levels = schedule_levels(&entry_locks);
-        let level_count = levels.iter().copied().max().map(|m| m + 1).unwrap_or(0);
-        profile.schedule_levels = profile.schedule_levels.saturating_add(level_count as u64);
-        let mut buckets: Vec<Vec<(usize, Vec<SanitizedTransaction>)>> =
-            vec![Vec::new(); level_count];
-        for (idx, (txs, &level)) in entry_txs.into_iter().zip(levels.iter()).enumerate() {
-            buckets[level].push((idx, txs));
-        }
-        for level_group in buckets {
-            if !level_group.is_empty() {
-                execute_and_commit_group(
-                    slot,
-                    driver,
-                    &exec_env,
-                    exec_pool,
-                    level_group,
-                    &mut svm_ns_by_entry,
-                    &mut profile,
-                )?;
+    std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
+        let entries_ref: &[Entry] = &entries;
+        let verify_handle = scope.spawn(move || {
+            verify_block(
+                slot,
+                parent_slot,
+                entries_ref,
+                &poh_start_hash,
+                ticks_per_slot,
+                hashes_per_tick,
+                &unverified,
+                pool,
+            )
+        });
+
+        // Execute the slot's entries in parallel, committing each entry's writes in
+        // a way that reproduces the exact slot-ordered final state (the bank hash
+        // is over final account values, schedule-independent). Per-entry svm_ns in
+        // original entry order is the weight vector for the true-DAG critical path.
+        if use_dataflow {
+            // W4: dispatch entries continuously (no level barriers). An entry runs
+            // the instant its last conflicting predecessor commits, realizing the
+            // true-DAG ceiling instead of the bulk-synchronous sum-of-level-maxima.
+            execute_slot_dataflow(
+                slot,
+                driver,
+                &exec_env,
+                exec_threads,
+                entry_txs,
+                &entry_locks,
+                &mut svm_ns_by_entry,
+                &mut profile,
+            )?;
+        } else {
+            // BSP A/B baseline (REPLAY_SCHEDULER=bsp): schedule entries into
+            // dependency levels and execute each level in parallel on `exec_pool`,
+            // with a commit barrier between levels. Level L reads the overlay state
+            // committed by levels < L.
+            let levels = schedule_levels(&entry_locks);
+            let level_count = levels.iter().copied().max().map(|m| m + 1).unwrap_or(0);
+            profile.schedule_levels = profile.schedule_levels.saturating_add(level_count as u64);
+            let mut buckets: Vec<Vec<(usize, Vec<SanitizedTransaction>)>> =
+                vec![Vec::new(); level_count];
+            for (idx, (txs, &level)) in entry_txs.into_iter().zip(levels.iter()).enumerate() {
+                buckets[level].push((idx, txs));
+            }
+            for level_group in buckets {
+                if !level_group.is_empty() {
+                    execute_and_commit_group(
+                        slot,
+                        driver,
+                        &exec_env,
+                        exec_pool,
+                        level_group,
+                        &mut svm_ns_by_entry,
+                        &mut profile,
+                    )?;
+                }
             }
         }
-    }
+
+        // Join block verification before freeze — agave joins its async verify
+        // (`confirm_full_slot:1190-1195`) before `bank.freeze()`. A verify-thread
+        // panic is itself a fatal halt (never a silent skip).
+        verify_handle.join().map_err(|_| ReplayFeedError::BlockVerify {
+            slot,
+            reason: "verify thread panicked",
+        })??;
+        Ok(())
+    })?;
     profile.critical_path_dag_ns = critical_path_dag_ns(&entry_locks, &svm_ns_by_entry);
 
     // Freeze the slot: distribute fees, run incinerator, mark SlotHistory, then
@@ -1070,10 +1128,25 @@ struct ExecJob {
     txs: Vec<SanitizedTransaction>,
 }
 
+/// A handler's result for one entry: the profile deltas from executing AND
+/// committing it (S2 — the handler commits before signalling done, so commit runs
+/// off the feed critical path). The feed only accumulates these + descheduling.
+struct EntryDone {
+    check_ns: u64,
+    svm_ns: u64,
+    load_ns: u64,
+    load_count: u64,
+    collect_ns: u64,
+    commit_ns: u64,
+    apply_ns: u64,
+    apply_calls: u64,
+    staged_writes: u64,
+}
+
 /// A handler's result for one entry.
 struct ExecDone {
     id: usize,
-    outcome: Result<EntryExec, ExecFail>,
+    outcome: Result<EntryDone, ExecFail>,
 }
 
 /// Why a handler failed to produce an `EntryExec`. Both are fatal — fidelity
@@ -1090,18 +1163,21 @@ enum ExecFail {
 /// A [`Scheduler`] (port of agave's unified scheduler, Fifo path) tracks per-
 /// address conflicts and yields an entry as runnable the instant its last
 /// conflicting predecessor finishes. `exec_threads` handler threads pull runnable
-/// entries off a channel, execute them with `driver.execute_entry`
-/// (`&self`-only, already safe to run concurrently — the level path does the same
-/// via rayon), and return their `EntryExec`. This thread (the feed) commits each
-/// finished entry **before** descheduling it (`Scheduler::finish`), so a
-/// dependent reader is unblocked only after the writer's writes are staged.
+/// entries off a channel, execute them with `driver.execute_entry`, then
+/// **commit them on the handler itself** (S2) before signalling done. The feed
+/// only accumulates the returned profile deltas and calls `Scheduler::finish`,
+/// which unblocks dependents — so a dependent is dispatched only after the
+/// writer's commit (the writes are staged before `done` is sent, which
+/// happens-before the feed's `finish`).
 ///
-/// Committing on this single thread serializes the commit step, which (a) keeps
-/// the overlay write path uncontended and (b) makes the slot-order commit of
-/// conflicting writers automatic: a conflicting later writer cannot even be
-/// dispatched until the earlier one descheduled, which happens after its commit.
-/// That is the invariant `driver::apply_writes`' first-/last-write-wins lattice
-/// capture depends on.
+/// Committing on the handlers (agave commits on its scheduler handler threads in
+/// relaxed order, `unified-scheduler-pool`) takes commit off the feed critical
+/// path: measured, serial feed-thread commit was ~51% of the realized-vs-DAG-
+/// ceiling gap. It is byte-identical because concurrently-committing entries touch
+/// disjoint accounts and same-account writers commit in slot order (the
+/// scheduler's dispatch discipline) — the exact invariant
+/// `driver::apply_writes`' first-/last-write-wins capture needs. See
+/// docs/design/wip-replay-execute-path.md (S2).
 ///
 /// Handler threads are scoped to this slot (`std::thread::scope`): they borrow
 /// `&driver`/`&exec_env` directly (no `Arc` plumbing) and are joined before the
@@ -1145,13 +1221,17 @@ fn execute_slot_dataflow(
                     while let Ok(ExecJob { id, txs }) = job_rx.recv() {
                         // A handler runs on its own thread, outside the feed's
                         // outer catch_unwind, so catch SVM panics here and report
-                        // them as fatal (never a silent skip).
+                        // them as fatal (never a silent skip). The handler both
+                        // EXECUTES and COMMITS the entry (S2), so commit runs off
+                        // the feed critical path; the commit is staged before
+                        // `done` is sent, which the feed observes before it
+                        // `finish`es the task and unblocks any dependent.
                         let outcome = match std::panic::catch_unwind(
                             std::panic::AssertUnwindSafe(|| {
-                                driver.execute_entry(exec_env, slot, &txs)
+                                execute_and_commit_entry(driver, exec_env, slot, &txs)
                             }),
                         ) {
-                            Ok(Ok(exec)) => Ok(exec),
+                            Ok(Ok(done)) => Ok(done),
                             Ok(Err(error)) => Err(ExecFail::Overlay(error)),
                             Err(_) => Err(ExecFail::Panicked),
                         };
@@ -1173,38 +1253,42 @@ fn execute_slot_dataflow(
 
         while sched.has_active() {
             let ExecDone { id, outcome } = done_rx.recv().expect("replay handler result channel");
-            let entry = match outcome {
-                Ok(entry) => entry,
+            // Everything from here to the next `recv` is feed-thread-serial work
+            // (S5): profile accumulation + finish + dispatch. The `recv` block
+            // itself is parallel handler time and is deliberately excluded.
+            let dispatch_start = Instant::now();
+            let done = match outcome {
+                Ok(done) => done,
                 Err(ExecFail::Overlay(error)) => return Err(ReplayFeedError::Overlay(error)),
                 Err(ExecFail::Panicked) => {
                     return Err(ReplayFeedError::SlotReplayPanicked { slot });
                 }
             };
 
-            // Accumulate per-entry execute profile before the entry is consumed
-            // by commit.
-            profile.execute_check_ns = profile.execute_check_ns.saturating_add(entry.check_ns);
-            profile.execute_svm_ns = profile.execute_svm_ns.saturating_add(entry.svm_ns);
-            profile.svm_load_ns = profile.svm_load_ns.saturating_add(entry.load_ns);
-            profile.svm_load_count = profile.svm_load_count.saturating_add(entry.load_count);
-            profile.commit_collect_ns = profile.commit_collect_ns.saturating_add(entry.collect_ns);
+            // Accumulate the per-entry execute + commit profile (the handler
+            // already did both). `execute_commit_ns` / `apply_writes_ns` are now
+            // summed across the parallel handlers — vs `execute_ns` (the slot wall)
+            // they show how much commit overlaps rather than serializing.
+            profile.execute_check_ns = profile.execute_check_ns.saturating_add(done.check_ns);
+            profile.execute_svm_ns = profile.execute_svm_ns.saturating_add(done.svm_ns);
+            profile.svm_load_ns = profile.svm_load_ns.saturating_add(done.load_ns);
+            profile.svm_load_count = profile.svm_load_count.saturating_add(done.load_count);
+            profile.commit_collect_ns = profile.commit_collect_ns.saturating_add(done.collect_ns);
+            profile.execute_commit_ns = profile.execute_commit_ns.saturating_add(done.commit_ns);
+            profile.apply_writes_ns = profile.apply_writes_ns.saturating_add(done.apply_ns);
+            profile.apply_writes_calls = profile.apply_writes_calls.saturating_add(done.apply_calls);
+            profile.staged_writes = profile.staged_writes.saturating_add(done.staged_writes);
             profile.execute_batches = profile.execute_batches.saturating_add(1);
-            svm_ns_by_entry[id] = entry.svm_ns;
-
-            // Commit this entry, then deschedule it (unblocking dependents only
-            // after its writes are staged).
-            let commit_start = Instant::now();
-            let applied = driver.commit_group(slot, vec![entry])?;
-            profile.execute_commit_ns = profile
-                .execute_commit_ns
-                .saturating_add(elapsed_ns(commit_start));
-            profile.apply_writes_ns = profile.apply_writes_ns.saturating_add(applied.ns);
-            profile.apply_writes_calls = profile.apply_writes_calls.saturating_add(applied.calls);
-            profile.staged_writes = profile.staged_writes.saturating_add(applied.staged_writes);
             profile.exec_groups = profile.exec_groups.saturating_add(1);
+            svm_ns_by_entry[id] = done.svm_ns;
 
+            // Deschedule now that the handler has committed — this unblocks any
+            // dependent, which the writer's now-staged writes make safe to run.
             sched.finish(id);
             dispatch_runnable(&mut sched, &mut payloads, &job_tx);
+            profile.feed_dispatch_ns = profile
+                .feed_dispatch_ns
+                .saturating_add(elapsed_ns(dispatch_start));
         }
         // All entries done — drop the sender so handlers exit and the scope joins.
         drop(job_tx);
@@ -1215,6 +1299,40 @@ fn execute_slot_dataflow(
     // execute_ns is the W4 headline (~2.0x BSP -> toward the ~4x dag_ceiling).
     profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(execute_start));
     result
+}
+
+/// Execute one entry and COMMIT it, on the handler thread (S2). Returns the
+/// combined execute + commit profile deltas for the feed to accumulate. Commit
+/// runs here (not on the feed) so it overlaps other handlers' execution; it is
+/// staged before the caller signals `done`, so a dependent — unblocked only by
+/// the feed's later `finish` — always observes the committed writes.
+fn execute_and_commit_entry(
+    driver: &ReplayDriver,
+    exec_env: &crate::driver::SlotExecEnv,
+    slot: Slot,
+    txs: &[SanitizedTransaction],
+) -> Result<EntryDone, OverlayError> {
+    let exec = driver.execute_entry(exec_env, slot, txs)?;
+    let (check_ns, svm_ns, load_ns, load_count, collect_ns) = (
+        exec.check_ns,
+        exec.svm_ns,
+        exec.load_ns,
+        exec.load_count,
+        exec.collect_ns,
+    );
+    let commit_start = Instant::now();
+    let applied = driver.commit_group(slot, vec![exec])?;
+    Ok(EntryDone {
+        check_ns,
+        svm_ns,
+        load_ns,
+        load_count,
+        collect_ns,
+        commit_ns: elapsed_ns(commit_start),
+        apply_ns: applied.ns,
+        apply_calls: applied.calls,
+        staged_writes: applied.staged_writes,
+    })
 }
 
 /// Dispatch every currently-runnable entry to a handler, up to the scheduler's
@@ -1233,15 +1351,26 @@ fn dispatch_runnable(
     }
 }
 
-fn sanitize_and_verify_entry(
-    entry: Entry,
+/// Hash + sanitize one entry's transactions, WITHOUT verifying signatures. The
+/// `unverified_signatures` are returned for the caller to verify asynchronously
+/// (overlapping execute) — agave's `confirm_slot_entries` defers sig-verify off
+/// the serial prefix the same way (blockstore_processor.rs:1892-1927). Borrows
+/// `&entry` (cloning only its transactions) so the raw entry stays available for
+/// the PoH entry-hash chain verify.
+fn sanitize_entry(
+    entry: &Entry,
     address_loader: &StoreAddressLoader,
     sanitize: &SanitizeParams,
     pool: &ThreadPool,
-) -> Result<Vec<SanitizedTransaction>, ReplayFeedError> {
+) -> Result<(Vec<SanitizedTransaction>, UnverifiedSignatures), ReplayFeedError> {
     let num_txs = entry.transactions.len();
+    let cloned = Entry {
+        num_hashes: entry.num_hashes,
+        hash: entry.hash,
+        transactions: entry.transactions.clone(),
+    };
     let validated = entry::validate_and_hash_transactions(
-        vec![entry],
+        vec![cloned],
         num_txs,
         pool,
         |versioned_tx, _serialized_message| {
@@ -1257,8 +1386,6 @@ fn sanitize_and_verify_entry(
         },
     )?;
 
-    validated.unverified_signatures.verify()?;
-
     let mut sanitized = Vec::with_capacity(num_txs);
     for entry in validated.entries {
         match entry {
@@ -1272,7 +1399,101 @@ fn sanitize_and_verify_entry(
             EntryType::Tick(_hash) => {}
         }
     }
-    Ok(sanitized)
+    Ok((sanitized, validated.unverified_signatures))
+}
+
+/// Block verification that runs CONCURRENTLY with execute and is joined before
+/// freeze — agave `confirm_slot_entries` (blockstore_processor.rs:1734). Three
+/// checks, each fatal on failure (bm previously did only sig-verify, and inline,
+/// so the PoH chain + tick structure were unverified 1:1 gaps):
+///   1. tick structure (`verify_ticks`),
+///   2. the PoH entry-hash chain (`EntrySlice::verify`, :1822-1846),
+///   3. the deferred transaction signatures (:1892-1927).
+#[allow(clippy::too_many_arguments)]
+fn verify_block(
+    slot: Slot,
+    parent_slot: Slot,
+    entries: &[Entry],
+    poh_start_hash: &Hash,
+    ticks_per_slot: u64,
+    hashes_per_tick: Option<u64>,
+    unverified: &[UnverifiedSignatures],
+    pool: &ThreadPool,
+) -> Result<(), ReplayFeedError> {
+    verify_ticks(slot, parent_slot, entries, ticks_per_slot, hashes_per_tick)?;
+
+    // PoH entry-hash chain from the parent slot's blockhash (agave's block start
+    // hash). `EntrySlice::verify` is agave's own routine, reused verbatim.
+    if !entries.verify(poh_start_hash, pool).status() {
+        return Err(ReplayFeedError::BlockVerify {
+            slot,
+            reason: "PoH entry-hash chain",
+        });
+    }
+
+    // Deferred transaction signatures — verify the per-entry batches in parallel.
+    let sigs_ok = pool.install(|| unverified.par_iter().all(|u| u.verify().is_ok()));
+    if !sigs_ok {
+        return Err(ReplayFeedError::BlockVerify {
+            slot,
+            reason: "transaction signature",
+        });
+    }
+    Ok(())
+}
+
+/// Port of agave `verify_ticks` (ledger/src/blockstore_processor.rs:1090) on the
+/// **cumulative PoH tick-height** model — NOT "exactly `ticks_per_slot` per slot".
+/// PoH is continuous across cluster-SKIPPED slots: a block whose parent is several
+/// slots back (the skipped slots produced no block) carries the skipped slots'
+/// ticks too, so its `tick_count` is `(slot - parent_slot) * ticks_per_slot`, not
+/// `ticks_per_slot`. agave checks `bank.tick_height() + entries.tick_count()`
+/// against `bank.max_tick_height()`, where a frozen bank's tick height is
+/// `(slot + 1) * ticks_per_slot`. bm replays only COMPLETE slots, so `slot_full`
+/// is implicitly true. (agave's alpenglow-migration early return is not reachable
+/// on mainnet-beta and is intentionally omitted — see wip-replay-execute-path.md.)
+fn verify_ticks(
+    slot: Slot,
+    parent_slot: Slot,
+    entries: &[Entry],
+    ticks_per_slot: u64,
+    hashes_per_tick: Option<u64>,
+) -> Result<(), ReplayFeedError> {
+    let tick_count = entries.tick_count();
+    // Parent (frozen) tick height + this block's ticks, vs this slot's max —
+    // exactly agave's `next_bank_tick_height` vs `max_bank_tick_height`.
+    let slot_start_tick_height = parent_slot.saturating_add(1).saturating_mul(ticks_per_slot);
+    let max_tick_height = slot.saturating_add(1).saturating_mul(ticks_per_slot);
+    let next_tick_height = slot_start_tick_height.saturating_add(tick_count);
+
+    if next_tick_height > max_tick_height {
+        return Err(ReplayFeedError::BlockVerify {
+            slot,
+            reason: "too many ticks",
+        });
+    }
+    // slot_full is always true for a taken (complete) slot → too few ticks is fatal.
+    if next_tick_height < max_tick_height {
+        return Err(ReplayFeedError::BlockVerify {
+            slot,
+            reason: "too few ticks",
+        });
+    }
+    // next == max: the last entry must be a tick (TrailingEntry).
+    if entries.last().map(|e| !e.is_tick()).unwrap_or(false) {
+        return Err(ReplayFeedError::BlockVerify {
+            slot,
+            reason: "slot did not end with a tick",
+        });
+    }
+    let mut tick_hash_count = 0u64;
+    if !entries.verify_tick_hash_count(&mut tick_hash_count, hashes_per_tick.unwrap_or(0)) {
+        return Err(ReplayFeedError::BlockVerify {
+            slot,
+            reason: "invalid tick hash count",
+        });
+    }
+    Ok(())
 }
 
 fn trim_slots(slots: &mut BTreeMap<Slot, Slot>, current_slot: Slot, stats: &mut FeedStats) {
@@ -1441,6 +1662,7 @@ fn maybe_log(
     counter!(REPLAY_EXECUTE_COMMIT_NS).increment(stats.profile.execute_commit_ns);
     counter!(REPLAY_COMMIT_COLLECT_NS).increment(stats.profile.commit_collect_ns);
     counter!(REPLAY_APPLY_WRITES_NS).increment(stats.profile.apply_writes_ns);
+    counter!(REPLAY_FEED_DISPATCH_NS).increment(stats.profile.feed_dispatch_ns);
     counter!(REPLAY_FINALIZE_SLOT_NS).increment(stats.profile.finalize_slot_ns);
     counter!(REPLAY_EXECUTE_BATCHES).increment(stats.profile.execute_batches);
     counter!(REPLAY_EXEC_GROUPS).increment(stats.profile.exec_groups);
@@ -1660,5 +1882,104 @@ mod tests {
         fc.lock().unwrap().insert(101, 100);
         confirm(&fc, 101, 6);
         assert_eq!(select_next(&fc, &slots, 100), None);
+    }
+
+    // --- verify_ticks (agave blockstore_processor.rs:1090) ---
+
+    // A real PoH tick chain: `ticks` ticks of `hashes_per_tick` hashes each,
+    // chained from `start`. Mirrors how a slot's trailing ticks are built, so it
+    // also passes `EntrySlice::verify`.
+    fn tick_run(start: &Hash, ticks: u64, hashes_per_tick: u64) -> (Vec<Entry>, Hash) {
+        let mut prev = *start;
+        let mut out = Vec::new();
+        for _ in 0..ticks {
+            let e = Entry::new(&prev, hashes_per_tick, vec![]);
+            prev = e.hash;
+            out.push(e);
+        }
+        (out, prev)
+    }
+
+    #[test]
+    fn verify_ticks_accepts_a_full_slot() {
+        // Contiguous: slot 2, parent 1 → exactly ticks_per_slot ticks.
+        let (entries, _) = tick_run(&Hash::default(), 64, 12_500);
+        assert!(verify_ticks(2, 1, &entries, 64, Some(12_500)).is_ok());
+    }
+
+    #[test]
+    fn verify_ticks_accepts_a_block_after_skipped_slots() {
+        // The mainnet case that halted the first soak: slots 2..=4 were skipped,
+        // so the block at slot 5 (parent 1) carries (5-1)*64 = 256 ticks — PoH is
+        // continuous across skips. The cumulative-height model must accept it.
+        let (entries, _) = tick_run(&Hash::default(), 256, 12_500);
+        assert!(verify_ticks(5, 1, &entries, 64, Some(12_500)).is_ok());
+        // One tick too many for that 4-slot span → too many.
+        let (over, _) = tick_run(&Hash::default(), 257, 12_500);
+        assert!(matches!(
+            verify_ticks(5, 1, &over, 64, Some(12_500)),
+            Err(ReplayFeedError::BlockVerify { reason: "too many ticks", .. })
+        ));
+    }
+
+    #[test]
+    fn verify_ticks_rejects_too_few_and_too_many() {
+        let (few, _) = tick_run(&Hash::default(), 63, 12_500);
+        assert!(matches!(
+            verify_ticks(2, 1, &few, 64, Some(12_500)),
+            Err(ReplayFeedError::BlockVerify { reason: "too few ticks", .. })
+        ));
+        let (many, _) = tick_run(&Hash::default(), 65, 12_500);
+        assert!(matches!(
+            verify_ticks(2, 1, &many, 64, Some(12_500)),
+            Err(ReplayFeedError::BlockVerify { reason: "too many ticks", .. })
+        ));
+    }
+
+    #[test]
+    fn verify_ticks_rejects_wrong_hashes_per_tick() {
+        // Right tick count, but each tick carries the wrong number of hashes.
+        let (entries, _) = tick_run(&Hash::default(), 64, 10_000);
+        assert!(matches!(
+            verify_ticks(2, 1, &entries, 64, Some(12_500)),
+            Err(ReplayFeedError::BlockVerify { reason: "invalid tick hash count", .. })
+        ));
+    }
+
+    #[test]
+    fn verify_ticks_rejects_non_tick_trailing_entry() {
+        // A full tick run then a trailing tx entry: tick_count stays 64 (== the
+        // 1-slot span) but the last entry is not a tick → TrailingEntry.
+        let (mut entries, last) = tick_run(&Hash::default(), 64, 12_500);
+        entries.push(Entry::new(&last, 1, vec![]).clone_with_dummy_tx());
+        assert!(matches!(
+            verify_ticks(2, 1, &entries, 64, Some(12_500)),
+            Err(ReplayFeedError::BlockVerify { reason: "slot did not end with a tick", .. })
+        ));
+    }
+
+    #[test]
+    fn verify_ticks_hashes_per_tick_none_disables_hash_check() {
+        // hashes_per_tick = None (0) ⇒ agave skips the per-tick hash count check.
+        let (entries, _) = tick_run(&Hash::default(), 64, 1);
+        assert!(verify_ticks(2, 1, &entries, 64, None).is_ok());
+    }
+}
+
+// Test-only helper: turn an entry into a non-tick (give it a transaction) so the
+// trailing-entry check can be exercised without constructing a full valid tx.
+#[cfg(test)]
+trait CloneWithDummyTx {
+    fn clone_with_dummy_tx(self) -> Entry;
+}
+#[cfg(test)]
+impl CloneWithDummyTx for Entry {
+    fn clone_with_dummy_tx(mut self) -> Entry {
+        // A tick is defined by `transactions.is_empty()`; push an (unverified)
+        // versioned transaction so `is_tick()` is false. verify_ticks never
+        // inspects the transaction, only tick-ness.
+        self.transactions
+            .push(solana_transaction::versioned::VersionedTransaction::default());
+        self
     }
 }

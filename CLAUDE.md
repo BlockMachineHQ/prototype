@@ -47,9 +47,20 @@ window is now a **frontier-anchored RAM-resident ring** (landed `70fbede`,
 frontier — the 2026-07-05 soak validated it under a 7.8k-slot lag excursion + a
 repair-only ~103k-slot catch-up after the Jito proxy crashed mid-run
 (`window_bytes=0`, `prefetch_faults=0`, `mismatched=0`; repair-only held the confirmed
-tip). The remaining throughput headroom is the dependency-level execute path (realized
-~2–3× of a ~2.5–4× DAG ceiling), which the remaining levers (W3 overlap verify, W4
-unified scheduler, W5 cross-slot pipeline) target — see the design doc.
+tip). The **W4 continuous-dataflow unified scheduler is landed and default-on**
+(`a96553d`, `REPLAY_SCHEDULER=bsp` keeps the old level-barrier path for A/B). The
+**wip-replay execute-path line (S1+S2+S3+S5+F3) has now LANDED and soaked**
+(`docs/design/wip-replay-execute-path.md`, `docs/reports/2026-07-05-wip-replay-s1-s2-soak.md`):
+**S1** moved sig-verify off the serial prefix and added the previously-absent PoH
+entry-hash chain + `verify_ticks` (the 125 ms/slot `sanitize_verify` prefix collapsed
+to ~10–40 ms), and **S2** moved commit onto the handler threads (off the feed critical
+path). A ~19 h / **170 k-slot live-mainnet soak held `lag=0` at the tip with
+`mismatched=0`**, and transient tx spikes were absorbed with bounded ~70-slot wobbles
+(vs a prior 7.8 k-slot excursion). The residual serial cost is now the **~10–13%
+feed-dispatch loop** (`bm_replay_feed_dispatch_ns_total`, S5) — the target of the next
+lever, **S4 cross-slot pipeline** (designed, gated on this soak's data). Replay is
+bit-faithful **only within the snapshot epoch** — it halts at an epoch boundary (no
+rewards / feature-activation / epoch-stake recompute yet).
 
 Bootstrap is a **pure-pipe streaming extract** — the `.tar.zst` never lands on disk
 (decode/land/scatter overlap the download, ~20 min off acquisition) — and it
@@ -167,7 +178,8 @@ counters, silent channel-drop `*_dropped_total`, channel-depth gauges, `*_heartb
 (`replay_current_slot`, `_buffered_slots`, `_parent_stall`, `_lag_slots`,
 `_slots_per_sec`, `_slots_total`, `_completed_seen_total`, catch-up `catchup_*`
 gauges; throughput `_svm_load_ns_total` + `_critical_path_dag_ns_total` →
-`load_fraction`/`dag_ceiling`); **tip proxy** (`tip_slot`, `_support_stake_fraction`,
+`load_fraction`/`dag_ceiling`, + `_feed_dispatch_ns_total` → the residual
+feed-thread-serial fraction after S2, the S4 target); **tip proxy** (`tip_slot`, `_support_stake_fraction`,
 `tip_slots_per_sec`); **bank hash** (`bankhash_matched_total`/`_mismatched_total`
 must stay 0/`_cluster_only_total`); **overlay** (`overlay_hot_accounts`,
 `_flush_backlog`, `_slots_committed_total`, read-path `_get_hot/_get_base_total` +
@@ -268,9 +280,19 @@ lib/
     src/sysvars.rs       SlotSysvars — per-slot Clock/SlotHashes/recent_blockhashes, mirroring agave prepare_for_block_execution.
     src/feed.rs          spawn_feed — consumes SlotComplete, buffers (slot→parent), commits ONLY the fork-choice
                          confirmed child of the frontier (harvest_votes peeks descendant blocks; select_next gates
-                         on the 52% latch). A slot that fails to replay is FATAL — see Fidelity discipline.
-    src/locks.rs         Account-lock conflict detection → dependency levels for group-parallel replay (ports agave
-                         try_lock_accounts to entry granularity; disjoint writable sets → parallel, commit in order).
+                         on the 52% latch). A slot that fails to replay is FATAL — see Fidelity discipline. replay_slot
+                         hash/sanitizes ALL entries (serial prefix) then executes via the dataflow scheduler (default)
+                         or the BSP level-barrier path (REPLAY_SCHEDULER=bsp). S1 (landed): spawns sig-verify + PoH
+                         entry-hash chain (EntrySlice::verify) + verify_ticks (cumulative tick-height, handles
+                         cluster-skipped slots) to OVERLAP execute, joined before freeze — fatal on failure.
+    src/scheduler.rs     Scheduler — W4 continuous-dataflow executor, a faithful port of agave unified-scheduler-logic
+                         (Fifo path) at entry granularity. Default-on. An entry-task runs the instant its last
+                         conflicting predecessor commits (no level barriers). (On the wip-replay line, S2 moved commit
+                         onto the handler threads — off the feed critical path; it was serial on the feed pre-S2.)
+                         The residual feed-serial cost is bm_replay_feed_dispatch_ns_total (~10-13%, the S4 target).
+    src/locks.rs         Account-lock conflict detection (ports agave try_lock_accounts to entry granularity; disjoint
+                         writable sets → parallel, commit in order). Feeds BOTH the dataflow scheduler (contexts) and
+                         the BSP path (schedule_levels); critical_path_dag_ns is the true-DAG ceiling measurement.
     src/callback.rs      StoreCallback — TransactionProcessingCallback loading accounts from the overlay; also
                          precompile is_precompile/process_precompile gating.
     src/alt.rs           StoreAddressLoader — resolves v0 ALT accounts; a missing ALT yields LookupTableAccountNotFound.
@@ -329,6 +351,19 @@ distribution + incinerator burn into a 2 KiB accumulator seeded from the manifes
 frozen `accounts_lt_hash`, byte-identical to agave 4.0.0-beta.7. The `oracle`
 cross-checks computed hashes for free against the hashes carried in replayed votes
 and **halts on the first reconciled mismatch** (see Fidelity discipline).
+
+**1:1 fidelity — landed + remaining.** bm now verifies (**S1, landed**) the PoH
+entry-hash chain + tick structure (`verify_ticks`, cumulative tick-height) alongside
+tx signatures, overlapping execute (agave `confirm_slot_entries`). Remaining gaps:
+(1) **no block cost-limit check** (`check_block_cost_limits`) — **deferred/blocked**:
+a faithful port needs each tx's actual `loaded_accounts_data_size`, which is
+`pub(crate)` on the raw SVM path bm drives (it's a non-hash gate that never fires on
+honest data); and (2) **no epoch-boundary handling** — `FeatureSet`, `epoch_stakes`,
+and `rent` are fixed once at construction, so replay is bit-faithful **only within the
+snapshot epoch** and will produce a wrong bank hash (→ oracle halt) at the first slot
+of a new epoch (no rewards / feature activation / epoch-stake recompute / rent
+collection yet). The epoch line is a separate `wip-replay-epoch`; see
+`docs/design/wip-replay-execute-path.md`.
 
 **Status: validated against mainnet host runs.** From snapshot slots (e.g.
 `427640926` / `428093711`), replay reconciled thousands of consecutive slots with

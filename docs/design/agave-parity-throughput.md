@@ -1,15 +1,31 @@
 # Replay throughput: the agave-faithful path to 5 slots/s
 
-> **Status: Phase 0 + Phase 1 (W1+W2) landed and host-validated.** Supersedes the
-> former `catchup-throughput.md`. Phase 0 instrumentation + W1 (lattice once at
-> freeze) + W2 (base read cache) are shipped (`631dc2b`) and measured on the
-> Nuremberg host with `mismatched=0`. **Result: replay went ~0.8 → ~3.45 slots/s
-> (~5×), past the ~2.5/s cluster rate — the catch-up gap closes in lighter-traffic
-> regions.** On 2026-06-29 a fresh Jito cold-start reached and held
-> `replay_lag_slots = 0` at the tip
-> (`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`). See "Phase 0 +
-> Phase 1 results (measured)" below; W3–W5 remain the forward proposal to widen the
-> margin over cluster pace.
+> **Status: Phase 0 + Phase 1 (W1+W2) + W4 landed and host-validated.** Supersedes
+> the former `catchup-throughput.md`. Phase 0 instrumentation + W1 (lattice once at
+> freeze) + W2 (base read cache) shipped (`631dc2b`); **W4 (the continuous-dataflow
+> unified scheduler) shipped and is default-on** (`a96553d`, 2026-06-28 —
+> `REPLAY_SCHEDULER=bsp` keeps the old level-barrier path only for A/B). All measured
+> on the Nuremberg host with `mismatched=0`. **W2 was the headline: replay ~0.8 →
+> ~3.45 slots/s (~5×), past the ~2.5/s cluster rate.** On 2026-06-29 a fresh Jito
+> cold-start reached and held `replay_lag_slots = 0` at the tip
+> (`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`).
+>
+> **W4 landed but UNDER-delivered its target and the remaining work is now
+> reordered.** A live 180,059-slot soak measures realized execute parallelism at
+> **2.40× of a 3.03× true-DAG ceiling** (0.79 realized) — the unified scheduler did
+> *not* reach the ~4× the arithmetic hoped, and every recent soak (2026-07-04/05)
+> already ran with it on. The dominant remaining cost is **not** intra-slot
+> execute parallelism — it is the **125 ms/slot serial `sanitize_verify` prefix**
+> (≈36% of the per-slot wall) that does not overlap execute, plus a **serial commit
+> on the feed thread** (~51% of the realized-vs-ceiling shortfall). The active work
+> line is `docs/design/wip-replay-execute-path.md`, ordered by these measurements:
+> **verify-overlap (S1) → commit-off-critical-path (S2) → read-cache sizing (S3) →
+> cross-slot pipeline (S4)**. **S1+S2+S3+S5+F3 have now LANDED and soaked** (~19 h /
+> 170 k slots, `mismatched=0`, held tip — `docs/reports/2026-07-05-wip-replay-s1-s2-soak.md`):
+> S1 collapsed the 125 ms serial verify prefix to ~10–40 ms and added the PoH/tick
+> verification; the residual serial cost is now the ~10–13% feed-dispatch loop, the S4
+> target. The 5/s bar and the levers framing still hold; the ordering below is
+> superseded by the measured reordering in that doc.
 >
 > **Framing constraint (load-bearing):** bm is a *bit-faithful* agave replayer
 > (CLAUDE.md "Fidelity discipline"). This document extends that discipline from
@@ -58,6 +74,7 @@ In dependency order. All committed, pushed, and host-validated with `mismatched=
 | `8f80c80` | repair frontier probe 128 → 512 | repair builds a deep lead; replay sawtooth → steady |
 | `9a42dbe` | per-slot critical-path + parallelism-ceiling instrumentation | the Front-C measurement below |
 | `631dc2b` | Phase 0 instrumentation + W1 (lattice once at freeze) + W2 (base read cache) | **~0.8 → ~3.45 slots/s**; load fraction 87% → 22%; `mismatched=0` |
+| `a96553d` | **W4 continuous-dataflow unified scheduler (default-on)** | realized/dag_ceiling 0.52 → **0.76**; `mismatched=0`. Under-delivered the ~4× target — see the measured reordering below |
 
 The bottleneck moved three times — repair-bound → replay-bound → repair↔replay
 coupling-bound — and each fix exposed the next. **Repair is no longer the
@@ -193,6 +210,31 @@ target. Two things that run settled, unconditionally:
   exactly what W3 (overlap the serial phases) + W4 (realize the DAG ceiling) + W5
   (cross-slot pipeline) target. Congested-region convergence is the unmet bar.
 
+## Measured per-slot wall (2026-07-05 live soak, W4 on)
+
+A live 180,059-slot soak (Jito ingress, 12 cores, at tip, `mismatched=0` across
+179,743 matched slots) gives the current per-slot serial breakdown — this is the
+data the `wip-replay-execute-path.md` reordering is built on. Cumulative totals ÷
+slots:
+
+| stage | ms/slot | overlaps execute today? | lever |
+|---|---|---|---|
+| `sanitize_verify` | **125.4** | **no — full serial prefix** | **S1 (verify-overlap)** |
+| execute wall (`execute_ns`) | 178.2 | — | S2 (commit off critical path) |
+| `finalize_slot` | 21.5 | no | S4 (cross-slot pipeline) |
+| `prepare_slot` | 14.1 | no | S4 |
+| `take_slot` | 5.4 | no | S4 |
+| **≈ per-slot wall** | **~408** (= 2.45 slots/s) | | |
+
+Execute internals: realized `execute_svm/execute_ns` = **2.40×**; true-DAG ceiling
+`execute_svm/critical_path_dag` = **3.03×** (0.79 realized); serial commit
+(`execute_commit_ns`) = **51%** of the realized-vs-ceiling gap; load fraction
+(`svm_load/execute_svm`) = **26%**; base read-cache hit **83.6%** with 290k evicts
+(under-sized → S3). **The single largest serial cost is `sanitize_verify` at
+125 ms/slot (≈36% of the wall)** — which is exactly where the missing PoH/tick
+verification belongs, so S1 is the #1 throughput lever *and* closes fidelity
+gaps #1+#2 in one change.
+
 ## The arithmetic of 5 slots/s
 
 > **Resolved by Phase 0.** The pre-W2 figure below assumed ~1.35 s of SVM work
@@ -279,7 +321,13 @@ post-flush eviction, so a written account is never served stale). **This was the
 headline win: 88% hit rate, load fraction 87% → 22%, replay ~0.7 → ~3.45
 slots/s.** Configurable via `--read-cache-bytes` (`0` disables).
 
-### W3 — Overlap verification with execution (+ restore PoH parity)
+### W3 — Overlap verification with execution (+ restore PoH parity) ✅ LANDED as S1 (`c7c1b24` + `2889690`)
+
+> **Landed + soaked** (`docs/design/wip-replay-execute-path.md` S1). Sig-verify
+> deferred off the serial prefix and, with the previously-absent PoH entry-hash chain
+> + `verify_ticks` (cumulative tick-height, handles cluster-skipped slots), spawned to
+> overlap execute and joined before freeze. The 125 ms/slot `sanitize_verify` prefix
+> collapsed to ~10–40 ms; `mismatched=0` over a 170 k-slot soak.
 
 In agave's `confirm_slot_entries` (`ledger/src/blockstore_processor.rs:1734`),
 only the tx **hash/sanitize** step is a serial prefix (`:1863`). PoH/entry-hash
@@ -301,7 +349,30 @@ hash/sanitize (sync) → spawn sig-verify + PoH verify async → execute immedia
 parity gap at near-zero marginal wall cost. *Effort: moderate. Risk: moderate
 (threading the verify join correctly).*
 
-### W4 — The unified scheduler (continuous dataflow, no level barriers)
+### W4 — The unified scheduler (continuous dataflow, no level barriers) ✅ LANDED (`a96553d`), UNDER-DELIVERED
+
+> **Landed 2026-06-28, default-on** (`lib/replay/src/scheduler.rs`, a faithful port
+> of agave's `unified-scheduler-logic` Fifo path at bm's entry granularity;
+> `REPLAY_SCHEDULER=bsp` keeps the old level-barrier path for A/B). It replaced the
+> level barriers exactly as proposed — and it is byte-faithful (`mismatched=0`) by
+> two invariants: entry-tasks buffer in slot order (per-address FIFO serializes
+> conflicting writers in slot order) and each entry commits before it deschedules
+> (a dependent reader only ever sees committed state). But the realized lift was
+> **modest, not the ~2× the arithmetic hoped**: a live 180,059-slot soak measures
+> realized parallelism **2.40× of a 3.03× true-DAG ceiling** (0.79 realized).
+>
+> **Why it under-delivered (measured):** the scheduler removes the level barriers,
+> but the feed thread still does **commit serially** in the dispatch loop
+> (`feed.rs` `execute_slot_dataflow`, the `done_rx.recv()` → `commit_group` →
+> `finish` cycle). `execute_commit_ns` = 3,406 s of the ~6,625 s gap between the
+> measured execute wall (32,079 s) and the DAG floor (25,454 s) — **~51% of the
+> realized-vs-ceiling shortfall is this serial commit**, which the DAG-ceiling
+> model (execute-only) does not count. Closing it is **S2** in
+> `wip-replay-execute-path.md`: move commit to the handlers in **relaxed order**
+> (agave commits on handler threads, `pool:1156-1305,2481-2564`) by making bm's
+> lattice pre/post capture **commit-order-independent** — the load-bearing fidelity
+> change. Crucially, the measurements also show intra-slot execute is **not** the
+> binding cost: the 125 ms/slot serial `sanitize_verify` prefix (W3/S1) dwarfs it.
 
 agave's unified scheduler is a **continuous dataflow dispatcher**, not a
 level/barrier scheduler. `unified-scheduler-logic` models per-address account
