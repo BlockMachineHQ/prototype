@@ -112,6 +112,12 @@ pub struct BankHashSeed {
     pub epoch_stakes: HashMap<Pubkey, (u64, ())>,
     /// Slot → leader identity pubkey (the fee-deposit recipient).
     pub leaders: Arc<HashMap<Slot, Pubkey>>,
+    /// Manifest bank `capitalization` (total lamport supply) at the snapshot
+    /// slot — the running-supply seed (fee burn ↓ / reward mint ↑ from here).
+    pub capitalization: u64,
+    /// Manifest bank `block_height` at the snapshot slot — the running
+    /// block-height seed (incremented per produced block).
+    pub block_height: u64,
     /// The real blockhash-validity window from the manifest's `blockhash_queue`
     /// (newest-first, `age <= MAX_PROCESSING_AGE` => 151 hashes). Seeds the
     /// check-stage recency window. The deprecated recent_blockhashes sysvar only
@@ -147,6 +153,11 @@ pub struct ResumeSeed {
     pub epoch_stakes: HashMap<Pubkey, (u64, ())>,
     /// Slot → leader identity pubkey (the fee-deposit recipient).
     pub leaders: Arc<HashMap<Slot, Pubkey>>,
+    /// Running `capitalization` + `block_height` at the RESUME slot, restored
+    /// from the checkpoint's `running_state` blob. `None` when the checkpoint
+    /// predates epoch-boundary support (then reseed from the manifest — valid
+    /// only if the resume slot has not crossed a boundary since the snapshot).
+    pub running_state: Option<(u64, u64)>,
 }
 
 /// How the driver seeds its bank-hash machinery at construction. A manifest is
@@ -179,6 +190,19 @@ impl DriverSeed {
         match self {
             DriverSeed::Manifest(seed) => seed.hashes_per_tick,
             DriverSeed::Resume(resume) => resume.hashes_per_tick,
+        }
+    }
+
+    /// Running `(capitalization, block_height)` seed. Manifest: the snapshot
+    /// bank's values. Resume: the checkpoint's persisted running state, falling
+    /// back to the manifest values when the checkpoint predates the running-state
+    /// blob (both threaded in from the binary).
+    fn running_state(&self) -> (u64, u64) {
+        match self {
+            DriverSeed::Manifest(seed) => (seed.capitalization, seed.block_height),
+            DriverSeed::Resume(resume) => resume
+                .running_state
+                .expect("resume running-state seed must be resolved by the binary"),
         }
     }
 }
@@ -229,6 +253,34 @@ pub struct SanitizeParams {
     pub enable_instruction_accounts_limit: bool,
 }
 
+/// Epoch-scoped execution state, replaced atomically at an epoch boundary. Held
+/// behind `RwLock<Arc<EpochContext>>` on the driver: readers clone the `Arc`
+/// (cheap pointer bump) so concurrent handler-thread executes never contend on a
+/// lock, and the boundary swap takes the write lock BETWEEN slots — no execute in
+/// flight — exactly the invariant the `processor.new_from` swap already relies on.
+/// Intra-epoch this is constant, so behavior is identical to the old frozen
+/// fields; the swap itself is the epoch-boundary line's job.
+struct EpochContext {
+    /// The epoch this context describes (the old `supported_epoch`).
+    epoch: u64,
+    /// Real cluster feature set active in this epoch (NOT `all_enabled`), used
+    /// for per-tx fee/compute-budget derivation + precompile gating in the
+    /// callback. `Arc` so the per-slot `StoreCallback` shares it without cloning.
+    feature_set: Arc<FeatureSet>,
+    /// SVM-side view of the same features, for the execution environment.
+    svm_feature_set: SVMFeatureSet,
+    /// Sanitize params (reserved keys + instruction-limit flags) from the real
+    /// feature set; `Arc` so a slot can borrow it without cloning the key set.
+    sanitize: Arc<SanitizeParams>,
+    /// Total active stake for this epoch (the manifest's `versioned_epoch_stakes`
+    /// total). Feeds `TransactionProcessingEnvironment` so the `sol_get_epoch_stake`
+    /// syscall sees a real value, not 0.
+    epoch_total_stake: u64,
+    /// On-chain Rent for this epoch. On mainnet-beta this equals the genesis
+    /// default byte-for-byte; it only moves if a rent-changing feature activates.
+    rent: solana_rent::Rent,
+}
+
 pub struct ReplayDriver {
     pub store: Arc<OverlayStore>,
     /// Behind an `RwLock` so a group of entries can execute concurrently under a
@@ -240,28 +292,21 @@ pub struct ReplayDriver {
     /// of the slot's entries execute, so it never overlaps a group execute.
     pub processor: RwLock<TransactionBatchProcessor<SingleForkGraph>>,
     pub fork_graph: SvmArc<SvmRwLock<SingleForkGraph>>,
-    /// Real cluster feature set at the snapshot epoch (NOT `all_enabled`), used
-    /// for per-tx fee/compute-budget derivation + precompile gating in the
-    /// callback. Constant intra-epoch. `Arc` so the per-slot `StoreCallback`
-    /// shares it without cloning the whole set.
-    feature_set: Arc<FeatureSet>,
-    /// SVM-side view of the same features, for the execution environment.
-    svm_feature_set: SVMFeatureSet,
-    /// Sanitize params (reserved keys + instruction-limit flags) from the real
-    /// feature set; passed to the feed's `RuntimeTransaction::try_create`.
-    sanitize: SanitizeParams,
+    /// Epoch-scoped state (`FeatureSet`, sanitize params, `epoch_total_stake`,
+    /// `rent`, epoch number), swapped atomically at an epoch boundary. Readers go
+    /// through `epoch_ctx()`; intra-epoch it never changes.
+    epoch: RwLock<Arc<EpochContext>>,
     epoch_schedule: EpochSchedule,
-    /// The epoch bm was constructed for (the snapshot/resume epoch). Everything
-    /// epoch-scoped — the leader schedule (shred sigverify), `FeatureSet`,
-    /// `epoch_stakes`, `rent` — is frozen for this epoch, so replay is bit-faithful
-    /// ONLY within it. Used to detect the epoch-boundary wall and halt cleanly
-    /// rather than wedge (no epoch-boundary handling yet; see `wip-replay-epoch`).
-    supported_epoch: u64,
-    /// Frozen total active stake for the snapshot's epoch (the manifest's
-    /// `versioned_epoch_stakes` total). Feeds `TransactionProcessingEnvironment`
-    /// so the `sol_get_epoch_stake` syscall sees a real value, not 0.
-    epoch_total_stake: u64,
-    rent: solana_rent::Rent,
+    /// Running total lamport supply — seeded from the manifest/checkpoint and
+    /// maintained every slot (fee burn ↓ at freeze; reward mint ↑ at a boundary).
+    /// The inflation-reward multiplicand at an epoch boundary, so it must be exact
+    /// by the time the first boundary is reached (the vote oracle validates it
+    /// there for free). Intra-epoch it feeds nothing bank-hash-affecting.
+    capitalization: AtomicU64,
+    /// Running block height — incremented once per PRODUCED block (every replayed
+    /// slot; cluster-skipped slots never enter the feed). Partitioned epoch-reward
+    /// distribution is indexed by block height, so this must be exact.
+    block_height: AtomicU64,
     /// Genesis PoH constants for `verify_ticks` (agave `blockstore_processor.rs`
     /// `verify_ticks:1090`). Constant intra-epoch, from the manifest.
     ticks_per_slot: u64,
@@ -400,6 +445,8 @@ impl ReplayDriver {
         let ns_per_slot = seed.ns_per_slot();
         let ticks_per_slot = seed.ticks_per_slot();
         let hashes_per_tick = seed.hashes_per_tick();
+        // Running supply + block height (fee burn ↓ / reward mint ↑; per-block).
+        let (capitalization, block_height) = seed.running_state();
         // F3: the REAL on-chain Rent, read from the store's Rent sysvar — not a
         // hardcoded `Rent::default()`. On mainnet-beta this equals the genesis
         // default byte-for-byte (so the bank hash is unchanged), but reading the
@@ -501,17 +548,23 @@ impl ReplayDriver {
             }
         };
 
+        let epoch_ctx = EpochContext {
+            epoch,
+            feature_set: Arc::new(feature_set),
+            svm_feature_set,
+            sanitize: Arc::new(sanitize),
+            epoch_total_stake,
+            rent,
+        };
+
         Self {
             store,
             processor: RwLock::new(processor),
             fork_graph,
-            feature_set: Arc::new(feature_set),
-            svm_feature_set,
-            sanitize,
+            epoch: RwLock::new(Arc::new(epoch_ctx)),
             epoch_schedule,
-            supported_epoch: epoch,
-            epoch_total_stake,
-            rent,
+            capitalization: AtomicU64::new(capitalization),
+            block_height: AtomicU64::new(block_height),
             ticks_per_slot,
             hashes_per_tick,
             slot: AtomicU64::new(slot),
@@ -520,6 +573,23 @@ impl ReplayDriver {
             vote_timestamp_ns: AtomicU64::new(0),
             recent_blockhashes: Mutex::new(recent_blockhashes),
         }
+    }
+
+    /// Clone the current epoch context (a cheap `Arc` bump). Readers use this so
+    /// concurrent handler-thread executes never contend on the epoch lock; the
+    /// boundary swap takes the write lock between slots.
+    fn epoch_ctx(&self) -> Arc<EpochContext> {
+        self.epoch.read().unwrap().clone()
+    }
+
+    /// Current running total lamport supply (capitalization).
+    pub fn capitalization(&self) -> u64 {
+        self.capitalization.load(Ordering::Relaxed)
+    }
+
+    /// Current running block height (produced blocks since genesis).
+    pub fn block_height(&self) -> u64 {
+        self.block_height.load(Ordering::Relaxed)
     }
 
     /// Cumulative WS1 vote-timestamp-filter nanoseconds since the last call,
@@ -531,8 +601,8 @@ impl ReplayDriver {
     /// Sanitize parameters derived from the real active feature set (reserved
     /// keys + instruction-limit flags), consumed by the feed's transaction
     /// sanitization so it matches agave's replay sanitize call site.
-    pub fn sanitize_params(&self) -> &SanitizeParams {
-        &self.sanitize
+    pub fn sanitize_params(&self) -> Arc<SanitizeParams> {
+        self.epoch_ctx().sanitize.clone()
     }
 
     /// Genesis PoH constants for agave's `verify_ticks` (`ticks_per_slot`,
@@ -548,7 +618,7 @@ impl ReplayDriver {
     /// The feed uses this to halt CLEANLY at an epoch boundary instead of wedging.
     pub fn epoch_beyond_support(&self, slot: Slot) -> Option<u64> {
         let epoch = self.epoch_schedule.get_epoch(slot);
-        (epoch > self.supported_epoch).then_some(epoch)
+        (epoch > self.epoch_ctx().epoch).then_some(epoch)
     }
 
     /// Build an ALT loader for `slot` (== agave's `ancestors.max_slot()`),
@@ -594,7 +664,7 @@ impl ReplayDriver {
             .iter()
             .map(|(vote_pubkey, (stake, _))| (*vote_pubkey, *stake))
             .collect();
-        (weights, self.epoch_total_stake)
+        (weights, self.epoch_ctx().epoch_total_stake)
     }
 
     /// Synthesize the per-slot sysvars for `slot`, mix them into the lattice,
@@ -657,12 +727,12 @@ impl ReplayDriver {
             parent_hash,
             &recent,
             &bh.epoch_stakes,
-            &self.rent,
+            &self.epoch_ctx().rent,
         )
     }
 
     pub fn refresh_sysvar_cache(&self) {
-        let cb = StoreCallback::new(self.store.clone(), self.feature_set.clone());
+        let cb = StoreCallback::new(self.store.clone(), self.epoch_ctx().feature_set.clone());
         let processor = self.processor.read().unwrap();
         processor.reset_sysvar_cache();
         processor.fill_missing_sysvar_cache_entries(&cb);
@@ -676,7 +746,8 @@ impl ReplayDriver {
     /// cache. The feed's intra-entry conflict guard must therefore not reject
     /// such entries when this is on.
     pub(crate) fn relax_intrabatch_locks(&self) -> bool {
-        self.feature_set
+        self.epoch_ctx()
+            .feature_set
             .is_active(&relax_intrabatch_account_locks::id())
     }
 
@@ -723,7 +794,8 @@ impl ReplayDriver {
         txs: &[SanitizedTransaction],
     ) -> Result<EntryExec, OverlayError> {
         self.set_slot(slot);
-        let cb = StoreCallback::new(self.store.clone(), self.feature_set.clone());
+        let ec = self.epoch_ctx();
+        let cb = StoreCallback::new(self.store.clone(), ec.feature_set.clone());
 
         // F3: every field set explicitly (no `..Default::default()` on a
         // protocol-execution config) so a new SVM field fails the build and forces
@@ -777,15 +849,15 @@ impl ReplayDriver {
                 // bm replays pre-alpenglow mainnet history; agave derives this
                 // from `get_alpenglow_genesis_certificate().is_some()`, false here.
                 alpenglow_migration_succeeded: false,
-                epoch_total_stake: self.epoch_total_stake,
-                feature_set: self.svm_feature_set,
+                epoch_total_stake: ec.epoch_total_stake,
+                feature_set: ec.svm_feature_set,
                 // agave 4.1: one paired execution+deployment env, mirroring
                 // Bank::load_and_execute_transactions.
                 program_runtime_environments: ProgramRuntimeEnvironments::new(
                     processor.program_runtime_environment.clone(),
                     processor.program_runtime_environment_for_epoch(effective_epoch_of_deployments),
                 ),
-                rent: self.rent.clone(),
+                rent: ec.rent.clone(),
             };
             processor.load_and_execute_sanitized_transactions(
                 &cb,
@@ -903,9 +975,10 @@ impl ReplayDriver {
         recent_set: &HashSet<Hash>,
         next_durable_nonce: &DurableNonce,
     ) -> TransactionCheckResult {
+        let ec = self.epoch_ctx();
         let limits = ComputeBudgetInstructionDetails::try_from(tx.program_instructions_iter())
             .and_then(|details| {
-                details.sanitize_and_convert_to_compute_budget_limits(&self.feature_set)
+                details.sanitize_and_convert_to_compute_budget_limits(&ec.feature_set)
             })?;
         // agave 4.1 refactored the fee/limits derivation: `calculate_fee_details`
         // dropped its leading bool, and the fee inputs come straight off
@@ -917,9 +990,9 @@ impl ReplayDriver {
             tx,
             LAMPORTS_PER_SIGNATURE,
             prioritization_fee,
-            FeeFeatures::from(&*self.feature_set),
+            FeeFeatures::from(&*ec.feature_set),
         );
-        let raise_cpi_limit = self
+        let raise_cpi_limit = ec
             .feature_set
             .is_active(&raise_cpi_nesting_limit_to_8::id());
         let budget_and_limits = limits.get_compute_budget_and_limits(
@@ -1000,13 +1073,16 @@ impl ReplayDriver {
             window.truncate(MAX_PROCESSING_AGE + 1);
         }
 
+        let ec = self.epoch_ctx();
+
         // Snapshot the per-slot state we need (release the lock before overlay
         // reads / apply_writes, which re-acquires it).
-        let (deposit, leader, signature_count, incinerator_touched, parent_hash) = {
+        let (deposit, burn, leader, signature_count, incinerator_touched, parent_hash) = {
             let bh = lock_recover(&self.bankhash);
-            let (deposit, _burn) = bh.fee_collector.deposit_and_burn();
+            let (deposit, burn) = bh.fee_collector.deposit_and_burn();
             (
                 deposit,
+                burn,
                 bh.leaders.get(&slot).copied(),
                 bh.signature_count,
                 bh.touched.contains(&incinerator::id()),
@@ -1019,23 +1095,57 @@ impl ReplayDriver {
             )
         };
 
+        // Running-supply accounting (agave `distribute_transaction_fee_details`
+        // + `run_incinerator`): capitalization drops by the burned base-fee half,
+        // by any leader deposit that could NOT be credited (no leader / non-system
+        // owner / rent-paying → agave adds it to the burn), and by the incinerator
+        // balance zeroed this slot. Leader-credited fees and the priority fee stay
+        // in supply (they just move), so they don't change capitalization.
+        let mut cap_burn = burn;
+
         let mut writes = Vec::new();
         // Leader fee credit (burned if no leader, non-system owner, or the
         // credit would leave the account rent-paying).
-        if let (true, Some(leader)) = (deposit > 0, leader) {
-            let account = self
-                .store
-                .get(&leader)?
-                .map(|overlay| overlay.account)
-                .unwrap_or_default();
-            if let Some(updated) = fees::deposit_to_leader(&account, deposit, &self.rent) {
-                writes.push((leader, updated));
+        if deposit > 0 {
+            let credited = if let Some(leader) = leader {
+                let account = self
+                    .store
+                    .get(&leader)?
+                    .map(|overlay| overlay.account)
+                    .unwrap_or_default();
+                match fees::deposit_to_leader(&account, deposit, &ec.rent) {
+                    Some(updated) => {
+                        writes.push((leader, updated));
+                        true
+                    }
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if !credited {
+                cap_burn = cap_burn.saturating_add(deposit);
             }
         }
-        // Incinerator: if credited this slot, its balance is burned to zero.
+        // Incinerator: if credited this slot, its balance is burned to zero — and
+        // that balance leaves the total supply.
         if incinerator_touched {
+            let incinerator_balance = self
+                .store
+                .get(&incinerator::id())?
+                .map(|overlay| overlay.account.lamports())
+                .unwrap_or(0);
+            cap_burn = cap_burn.saturating_add(incinerator_balance);
             writes.push((incinerator::id(), fees::incinerated()));
         }
+        if cap_burn > 0 {
+            self.capitalization.fetch_sub(cap_burn, Ordering::Relaxed);
+        }
+        // One produced block per finalized slot (cluster-skipped slots never
+        // reach the feed) — block height indexes partitioned epoch-reward
+        // distribution, so it advances exactly here.
+        self.block_height.fetch_add(1, Ordering::Relaxed);
+
         // SlotHistory marks the current slot present and RecentBlockhashes
         // registers this slot's blockhash (agave does both in freeze / at the
         // block boundary); the driver mixes both into the lattice below.
@@ -1043,7 +1153,7 @@ impl ReplayDriver {
             self.sysvars
                 .lock()
                 .unwrap()
-                .finalize(slot, last_blockhash, &self.rent),
+                .finalize(slot, last_blockhash, &ec.rent),
         );
 
         let _ = self.apply_writes(slot, writes)?;
@@ -1078,6 +1188,15 @@ impl ReplayDriver {
             bincode::serialize(&*window).expect("serialize recent-blockhash window")
         };
 
+        // Persist the running epoch-boundary state (capitalization + block height)
+        // as of this frozen slot, so a resume restores them exactly rather than
+        // reseeding stale snapshot-slot values.
+        let running_state = bincode::serialize(&(
+            self.capitalization.load(Ordering::Relaxed),
+            self.block_height.load(Ordering::Relaxed),
+        ))
+        .expect("serialize running epoch-boundary state");
+
         // Return the slot's checkpoint WITHOUT sealing. The durable seal is
         // deferred to the feed AFTER the oracle reconciles the bank hash
         // (`seal_slot` below), so a divergent slot is never committed and the
@@ -1088,6 +1207,7 @@ impl ReplayDriver {
                 lt_hash,
                 bank_hashes,
                 recent_blockhashes,
+                running_state,
             },
         ))
     }

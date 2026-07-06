@@ -80,6 +80,10 @@ pub struct Checkpoint {
     pub lt_hash: Vec<u8>,
     pub bank_hashes: Vec<u8>,
     pub recent_blockhashes: Vec<u8>,
+    /// Epoch-boundary running state (`bm_replay` encodes running `capitalization`
+    /// + `block_height`). Empty on a pre-epoch-boundary checkpoint; the reader
+    /// treats absent/empty as "reseed from manifest".
+    pub running_state: Vec<u8>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -87,6 +91,10 @@ struct StoredCheckpoint {
     lt_hash: Vec<u8>,
     bank_hashes: Vec<u8>,
     recent_blockhashes: Vec<u8>,
+    // `#[serde(default)]` so a state.bin written before this field existed still
+    // deserializes (empty => reseed running state from the manifest).
+    #[serde(default)]
+    running_state: Vec<u8>,
 }
 
 impl From<&Checkpoint> for StoredCheckpoint {
@@ -95,6 +103,7 @@ impl From<&Checkpoint> for StoredCheckpoint {
             lt_hash: c.lt_hash.clone(),
             bank_hashes: c.bank_hashes.clone(),
             recent_blockhashes: c.recent_blockhashes.clone(),
+            running_state: c.running_state.clone(),
         }
     }
 }
@@ -338,6 +347,17 @@ impl AccountsStore {
             .map(|c| c.recent_blockhashes.clone())
     }
 
+    /// The epoch-boundary running-state blob (running `capitalization` +
+    /// `block_height`). `None` when no checkpoint is present; an empty `Vec` when
+    /// the checkpoint predates epoch-boundary support (reseed from the manifest).
+    pub fn running_state_blob(&self) -> Option<Vec<u8>> {
+        self.checkpoint
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.running_state.clone())
+    }
+
     /// Finish a clean exit: msync the delta segments, then atomically write one
     /// `state.bin` carrying bank_slot + the resume checkpoint + the delta
     /// index/segments. Called once, after the flush worker has drained.
@@ -529,6 +549,7 @@ mod tests {
             lt_hash: vec![7u8; 2048],
             bank_hashes: b"chain-blob".to_vec(),
             recent_blockhashes: b"window-blob".to_vec(),
+            running_state: b"running-blob".to_vec(),
         };
         {
             let store = AccountsStore::open(dir.path()).unwrap();
@@ -560,6 +581,10 @@ mod tests {
         assert_eq!(
             store.recent_blockhashes_blob().unwrap(),
             checkpoint.recent_blockhashes
+        );
+        assert_eq!(
+            store.running_state_blob().unwrap(),
+            checkpoint.running_state
         );
         let view = store.get(&pk).unwrap().expect("survives reopen");
         assert_eq!(view.lamports, 100);
@@ -694,6 +719,7 @@ mod tests {
                             lt_hash: vec![0u8; 8],
                             bank_hashes: vec![],
                             recent_blockhashes: vec![],
+                            running_state: vec![],
                         }),
                     )
                     .unwrap();

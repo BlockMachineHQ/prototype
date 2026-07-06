@@ -967,7 +967,7 @@ fn replay_slot(
             continue;
         }
         let sanitize_start = Instant::now();
-        let (txs, sigs) = sanitize_entry(entry, &address_loader, sanitize, pool)?;
+        let (txs, sigs) = sanitize_entry(entry, &address_loader, &sanitize, pool)?;
         profile.sanitize_verify_ns = profile
             .sanitize_verify_ns
             .saturating_add(elapsed_ns(sanitize_start));

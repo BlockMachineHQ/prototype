@@ -394,6 +394,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             hashes_per_tick: manifest_seed.timing.hashes_per_tick,
             epoch_stakes: manifest_epoch_stakes(&manifest_seed, clock.epoch),
             leaders: leaders.clone(),
+            // Restore the running capitalization + block height from the
+            // checkpoint's `running_state` blob; fall back to the manifest's
+            // snapshot-slot values only when the checkpoint predates the blob
+            // (valid iff no epoch boundary has been crossed since the snapshot).
+            running_state: Some(resolve_resume_running_state(&store, &manifest_seed)),
         }))
     } else if manifest_seed.bank_slot == bank_slot {
         let last_blockhash = manifest_seed.blockhash_queue.last_hash.ok_or_else(|| {
@@ -414,6 +419,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             hashes_per_tick: manifest_seed.timing.hashes_per_tick,
             epoch_stakes: manifest_epoch_stakes(&manifest_seed, clock.epoch),
             leaders: leaders.clone(),
+            // Running-supply + block-height seed at the snapshot slot.
+            capitalization: manifest_seed.capitalization,
+            block_height: manifest_seed.timing.block_height,
             // The real 151-entry blockhash-validity window (age <=
             // MAX_PROCESSING_AGE) from the manifest's blockhash_queue — NOT
             // the truncated 150-entry recent_blockhashes sysvar.
@@ -881,6 +889,23 @@ fn start_spool(
 /// The frozen `(vote_pubkey → (delegated_stake, ()))` map for `epoch` from the
 /// manifest, shared by the pristine and resume driver seeds (stake-weighted
 /// timestamp + oracle weighting). Empty when the manifest lacks this epoch.
+/// Resolve the running `(capitalization, block_height)` for a resume: prefer the
+/// checkpoint's persisted `running_state` blob (exact at the resume slot), and
+/// fall back to the manifest's snapshot-slot values when the checkpoint predates
+/// the blob. The fallback is only correct if no epoch boundary was crossed since
+/// the snapshot — which holds today, since replay still halts at the first
+/// boundary (the epoch-boundary line lifts that).
+fn resolve_resume_running_state(
+    store: &AccountsStore,
+    manifest: &ManifestSeed,
+) -> (u64, u64) {
+    match store.running_state_blob() {
+        Some(blob) if !blob.is_empty() => bincode::deserialize::<(u64, u64)>(&blob)
+            .expect("deserialize running epoch-boundary state from checkpoint"),
+        _ => (manifest.capitalization, manifest.timing.block_height),
+    }
+}
+
 fn manifest_epoch_stakes(manifest: &ManifestSeed, epoch: u64) -> HashMap<Pubkey, (u64, ())> {
     manifest
         .epoch_vote_stakes
