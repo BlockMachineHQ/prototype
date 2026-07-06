@@ -245,9 +245,15 @@ data, not a stale estimate; the high-value form needs driver per-slot double-buf
   actual `loaded_accounts_data_size`, `pub(crate)` on the raw SVM path bm drives.
   Non-hash gate, never fires on honest data — no approximate port (fidelity discipline).
 - **Epoch-boundary (#4): bit-faithful only within the snapshot epoch.** `FeatureSet`,
-  `epoch_stakes`, `rent` fixed at construction → wrong hash (oracle halt) at a new
-  epoch. Separate `wip-replay-epoch` line (rewards / feature activation / epoch-stake
-  recompute / rent).
+  `epoch_stakes`, `rent`, and the leader schedule are fixed at construction; at a
+  boundary the next epoch's shreds can't even sigverify → replay **halts cleanly**
+  (`epoch_beyond_support`, landed on `wip-replay`). **Reached live on 2026-07-06**
+  (the S1+S2 soak ran the full length of epoch 997 and stopped at the 998 boundary —
+  first soak to cross one). **Now the active line: `wip-replay-epoch`** (off
+  `wip-replay`), scoped **full multi-epoch**, design in
+  `docs/design/epoch-boundary-replay.md` (E0 research → E1 ingest-across → E2
+  partitioned rewards → E3 feature activation → E4 stakes recompute → E5 soak).
+  Implementation starts in a fresh context.
 
 Robustness / productization (surfaced by the 2026-06-29 runs):
 
