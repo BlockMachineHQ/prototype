@@ -1040,7 +1040,18 @@ impl ReplayDriver {
         let num_partitions =
             rewards::reward_distribution_num_blocks(all_stake_rewards.len(), slots_per_epoch)
                 as usize;
-        let distribution_starting_block_height = self.block_height() + 1;
+        // agave (partitioned_epoch_rewards/calculation.rs:118):
+        //   distribution_starting_block_height = self.block_height() + REWARD_CALCULATION_NUM_BLOCKS
+        // where `REWARD_CALCULATION_NUM_BLOCKS == 1` (mod.rs:28) and `self` is the
+        // BOUNDARY bank, whose block_height was already incremented at
+        // `new_from_parent` construction (= parent_block_height + 1). bm instead
+        // increments block_height at FINALIZE, so during this pre-execution
+        // `begin` the counter still holds the PARENT's height; the boundary
+        // bank's canonical height is therefore `block_height() + 1`. This value
+        // is written verbatim into the hashed EpochRewards sysvar, so the +1
+        // convention shift is load-bearing for the boundary bank hash.
+        let current_block_height = self.block_height() + 1;
+        let distribution_starting_block_height = current_block_height + 1;
         // Seed = the boundary bank's last blockhash (== the parent slot's hash at
         // the front of the recency window, agave last_blockhash()).
         let parent_blockhash = *self
@@ -1098,7 +1109,13 @@ impl ReplayDriver {
         let RewardStatus::Active(active) = &mut *guard else {
             return Ok(());
         };
-        let block_height = self.block_height();
+        // Canonical current-bank block height. bm increments block_height at
+        // finalize (agave at construction), so the current bank's height during
+        // this pre-execution hook is `block_height() + 1` — the same convention
+        // used to set `distribution_starting_block_height` in `begin` above, so
+        // the comparison + `partition_index` below match agave
+        // (distribution.rs:55-56,110).
+        let block_height = self.block_height() + 1;
         if block_height < active.distribution_starting_block_height {
             return Ok(());
         }
