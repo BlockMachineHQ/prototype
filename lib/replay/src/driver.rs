@@ -901,6 +901,29 @@ impl ReplayDriver {
         let stake_id = solana_sdk_ids::stake::id();
         let vote_id = solana_sdk_ids::vote::id();
 
+        // Fidelity guard (fail loud, never silently diverge): two agave reward
+        // features change which stakes earn rewards / which commission value is
+        // used, and neither is ported here yet. Both are verified INACTIVE on
+        // mainnet at the epoch-998 boundary (num_partitions=304 == on-chain
+        // implies the full unfiltered stake set, so the min-delegation filter is
+        // off). If either ever activates, the reward calc below would produce a
+        // wrong bank hash — halt instead, exactly as agave aborts on divergence.
+        //   - `stake_minimum_delegation_for_rewards` (+ `upgrade_bpf_stake_program_to_v5`):
+        //     agave `filter_stake_delegations` drops sub-`max(min_delegation,1 SOL)`
+        //     stakes from rewards (calculation.rs:379).
+        //   - `delay_commission_updates`: agave splits with the PRIOR-epoch vote
+        //     commission snapshot, not the current vote account (calculation.rs:545).
+        assert!(
+            !feature_set.is_active(&agave_feature_set::stake_minimum_delegation_for_rewards::id()),
+            "stake_minimum_delegation_for_rewards active — filter_stake_delegations \
+             not ported; reward calc would diverge (agave calculation.rs:379)"
+        );
+        assert!(
+            !feature_set.is_active(&agave_feature_set::delay_commission_updates::id()),
+            "delay_commission_updates active — prior-epoch commission snapshot not \
+             sourced; reward split would diverge (agave calculation.rs:545)"
+        );
+
         // Enumerate every stake + vote account as of the end of the rewarded epoch.
         let accounts = self.store.accounts_by_owner(&[stake_id, vote_id])?;
         let mut vote_accounts: HashMap<Pubkey, VoteAccount> = HashMap::new();
