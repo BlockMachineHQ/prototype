@@ -1,12 +1,24 @@
 # Epoch-boundary replay: crossing epochs with a bit-faithful bank hash
 
-> **Status: PROPOSED (branch `wip-replay-epoch`, off `wip-replay` `8788728`).** The
-> remaining big 1:1 gap (audit gap #4). Today `bm` is bit-faithful **only within the
-> snapshot epoch** and **halts cleanly** at the first slot of a new epoch
-> (`ReplayDriver::epoch_beyond_support` + the feed's clean-halt, landed on
-> `wip-replay`). This line makes replay **cross epoch boundaries** — full multi-epoch,
-> arbitrary crossings — keeping `mismatched=0`. Scope decision: **full multi-epoch**
-> (not just a single N→N+1 boundary).
+> **Status: E1 + E2 LANDED; live-validating a real boundary (branch `wip-replay-epoch`
+> @ `edadabd`, off `wip-replay` `8788728`).** The remaining big 1:1 gap (audit gap #4).
+> `bm` was bit-faithful **only within the snapshot epoch** and **halted cleanly** at
+> the first slot of a new epoch (`ReplayDriver::epoch_beyond_support` + the feed's
+> clean-halt, landed on `wip-replay`). This line makes replay **cross epoch
+> boundaries** keeping `mismatched=0`. **E1 (cross-the-boundary ingest + advance) and
+> E2 (partitioned epoch rewards) are landed**; a fresh cold-start host soak is
+> live-validating the **998→999** crossing with correct running capitalization (no
+> override) — see `docs/reports/2026-07-08-epoch-boundary-live-soak.md`. Remaining:
+> E3 (feature-activation writes, a no-op at 998→999 — no pending activations), E4
+> (multi-epoch stakes recompute, for N+2+). Scope decision: **full multi-epoch** (not
+> just a single N→N+1 boundary); the current soak validates one boundary as the first
+> milestone.
+>
+> **Fixture learning (2026-07-08):** a static `state.bin` backup is **not** a durable
+> pre-boundary fixture — the bounded-delta store unlinks drained segments *during
+> replay*, so a restored `state.bin` references deleted segment files (`Segment::open`
+> ENOENT, `delta.rs:608`), and an old boundary drifts out of repair range. The durable
+> validation path is a **fresh cold-start live soak to the next boundary**.
 
 ## Why this is hard (and why it wedged live)
 
@@ -151,7 +163,7 @@ each with agave `file:line` — `Bank::new_from_parent` and callees in
 Deliverable: a severity-ordered list (mandatory-for-bit-faithful, hardest first) vs
 no-ops-on-current-mainnet, and the concrete driver frozen→dynamic refactor shape.
 
-### E1 — Ingest across the boundary (reach the divergence)
+### E1 — Ingest across the boundary (reach the divergence) — **LANDED**
 
 Make the wedge go away and get a *precise* signal on the hard part:
 
@@ -168,7 +180,20 @@ Make the wedge go away and get a *precise* signal on the hard part:
   instead of blind development. Fidelity discipline preserved: the oracle still halts
   on the divergence until E2 lands.
 
-### E2 — Partitioned epoch rewards (the bank-hash-affecting core)
+### E2 — Partitioned epoch rewards (the bank-hash-affecting core) — **LANDED**
+
+Ported in `driver.rs` (`begin_partitioned_rewards` / `distribute_partitioned_epoch_rewards`)
++ `rewards.rs` (pure math). **Resolved a load-bearing off-by-one**: bm increments
+`block_height` at *finalize* while agave increments it at `new_from_parent`
+construction, so during the pre-execution `begin` hook bm's counter held the parent's
+height — bm wrote `distribution_starting_block_height` one too low into the *hashed*
+`EpochRewards` sysvar. Fixed by using `block_height() + 1` as the canonical current-bank
+height in both `begin` and `distribute` (agave `calculation.rs:118`,
+`distribution.rs:55`; `REWARD_CALCULATION_NUM_BLOCKS == 1`, `mod.rs:28`). Also added a
+fail-loud guard: `begin` `assert!`s `stake_minimum_delegation_for_rewards` +
+`delay_commission_updates` are inactive (both verified off on mainnet 998;
+`num_partitions=304` == on-chain confirms the full unfiltered stake set) rather than
+silently diverging if they ever activate.
 
 Port agave's reward calculation + partitioned distribution, folding each written
 account into the accounts-delta lattice (`driver.rs` `apply_writes`/`mix_slot_delta`).
@@ -220,10 +245,14 @@ Recompute the epoch stake distribution from stake/vote accounts at each boundary
 N+2+ leader schedules + `epoch_stakes` — byte-exact warmup/cooldown. This is what
 lifts "one boundary" to "arbitrary epochs."
 
-### E5 — Validation
+### E5 — Validation — **IN PROGRESS**
 
 Host soak across ≥1 real epoch boundary: `mismatched=0` through the crossing, holds
-the tip. Report in `docs/reports/`.
+the tip. A fresh cold-start live soak to the **998→999** boundary is running with
+correct capitalization (no override); `mismatched=0` held across ~132k+ approach
+slots, and it survived a mid-soak Jito-proxy crash on repair-only. The crossing itself
+is the last datum. Report:
+`docs/reports/2026-07-08-epoch-boundary-live-soak.md`.
 
 ## Fidelity discipline
 
@@ -241,7 +270,12 @@ remains the fallback for any epoch bm cannot yet handle correctly.
 - **Running capitalization + block_height** (backbone): silent since bm never tracked
   them. A drift in either is invisible until the rewards boundary, where it becomes a
   bank-hash mismatch. Must be exact from the snapshot seed onward, and `block_height`
-  must count produced blocks (not slots — skipped slots don't advance it).
+  must count produced blocks (not slots — skipped slots don't advance it). **This bit
+  the `EpochRewards` sysvar** — the `distribution_starting_block_height` off-by-one
+  (bm's finalize-time increment vs agave's construction-time increment) — resolved in
+  E2 (`edadabd`). Capitalization is exact on a **fresh** run; a *resumed* pre-Phase-0
+  store mis-seeds it from a stale manifest (~2.2e-6 pool scaling), so validation uses
+  fresh cold-starts.
 - **Warmup/cooldown stakes recompute** (E4): a subtly-wrong effective-stake → wrong
   leader shuffle → total sigverify failure (loud, at least). Thread the correct
   `new_rate_activation_epoch` (from `reduce_stake_warmup_cooldown`).
