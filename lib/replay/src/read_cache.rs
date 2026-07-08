@@ -12,15 +12,20 @@
 //! (agave `read_only_accounts_cache.rs:38,151-213,287-420`) — with two
 //! architectural adaptations to bm's overlay, each non-protocol:
 //!
-//! 1. **Keyed by pubkey only, invalidated on write.** agave keys entries by
-//!    `(pubkey, slot)` because its AccountsDb holds many versions per account;
-//!    `load(pubkey, slot)` hits only on an exact slot match. bm's base store is
-//!    single-version (the latest durable value), and the overlay hot map already
-//!    shadows it for the in-flight slot, so the cache only ever holds the durable
-//!    base value. It is invalidated the instant an account is written
-//!    (`OverlayStore::stage_commit`); until its hot entry is evicted, reads are
-//!    served from the hot map and never consult the cache — so a written account
-//!    can never be served stale.
+//! 1. **Keyed by pubkey only, invalidated on write, re-seeded on eviction.**
+//!    agave keys entries by `(pubkey, slot)` because its AccountsDb holds many
+//!    versions per account; `load(pubkey, slot)` hits only on an exact slot
+//!    match. bm's base store is single-version (the latest durable value), and
+//!    the overlay hot map already shadows it for the in-flight slot, so the cache
+//!    only ever holds the durable base value. It is invalidated the instant an
+//!    account is written (`OverlayStore::stage_commit`); until its hot entry is
+//!    evicted, reads are served from the hot map and never consult the cache — so
+//!    a written account can never be served stale. When the hot entry is finally
+//!    evicted (post-flush, once durable), `mark_durable_and_evict` re-seeds the
+//!    cache directly with that durable value (the warm hand-off): a durable hot
+//!    entry is byte-identical to `base.get`, so this spares the next reader the
+//!    guaranteed miss + mmap fault + re-materialize a hot account would otherwise
+//!    churn through on its way back into the cache.
 //! 2. **Fewer shards.** agave uses 65 536 shards sized to mainnet account counts
 //!    across hundreds of threads; bm's replay pool is ~10–30 threads, so a
 //!    smaller power-of-two suffices for the same low contention. Shard count is

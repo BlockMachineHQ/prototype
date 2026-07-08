@@ -72,6 +72,10 @@ struct OverlayInner {
 struct ReadStats {
     get_hot: AtomicU64,
     get_base: AtomicU64,
+    /// Durable accounts seeded into the read cache on hot-map eviction (the warm
+    /// hand-off). Counted here because the seed originates in eviction code, not
+    /// in the cache's own load/miss path.
+    base_cache_seed: AtomicU64,
 }
 
 /// A snapshot of the overlay read-path counters accumulated since the last
@@ -83,6 +87,7 @@ pub struct ReadStatsSnapshot {
     pub base_cache_hit: u64,
     pub base_cache_miss: u64,
     pub base_cache_evicts: u64,
+    pub base_cache_seed: u64,
 }
 
 /// Net write-set buffered for the current slot until `seal_slot`. Keyed by
@@ -230,6 +235,7 @@ impl OverlayStore {
             base_cache_hit: cache.hits,
             base_cache_miss: cache.misses,
             base_cache_evicts: cache.evicts,
+            base_cache_seed: s.base_cache_seed.swap(0, Ordering::Relaxed),
         }
     }
 
@@ -261,9 +267,11 @@ impl OverlayStore {
         for (pubkey, account) in writes {
             // W2: invalidate the base read cache the instant an account is
             // written. While its hot entry lives, reads are served from `hot`
-            // (which shadows the cache); once the hot entry is evicted post-flush,
-            // the next base read repopulates the cache from the new durable value
-            // — so a written account can never be served stale.
+            // (which shadows the cache); when the hot entry is later evicted
+            // (post-flush, once durable), `mark_durable_and_evict` re-seeds the
+            // cache directly with that durable value — the warm hand-off — so the
+            // account never faults the mmap base on the way back and can never be
+            // served stale.
             if let Some(cache) = &self.inner.read_cache {
                 cache.remove(&pubkey);
             }
@@ -445,8 +453,27 @@ fn mark_durable_and_evict(
         })
         .collect();
     candidates.sort_unstable_by_key(|(slot, pubkey)| (*slot, *pubkey));
+    let mut seeded = 0u64;
     for (_, pubkey) in candidates.into_iter().take(over) {
-        hot.remove(&pubkey);
+        // Warm hand-off: an evicted durable Account holds exactly the value it
+        // was committed to base with (the hot map is pubkey-keyed, so a later
+        // write would have replaced this entry and reset durable=false). Seeding
+        // it into the read cache is byte-identical to a fresh base read, and
+        // spares the next reader a guaranteed miss + mmap fault + re-materialize.
+        // Durable Deleted tombstones seed nothing (base has no value) — a later
+        // read misses the cache and base.get returns None, which is correct.
+        if let Some(HotEntry::Account(evicted)) = hot.remove(&pubkey) {
+            if let Some(cache) = &inner.read_cache {
+                cache.store(pubkey, evicted.account);
+                seeded += 1;
+            }
+        }
+    }
+    if seeded > 0 {
+        inner
+            .read_stats
+            .base_cache_seed
+            .fetch_add(seeded, Ordering::Relaxed);
     }
 }
 
@@ -549,6 +576,67 @@ mod tests {
 
         drop(overlay);
         drop(rx);
+        drop(base);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn eviction_seeds_read_cache_no_miss_on_the_way_back() {
+        let dir = temp_store_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let owner = Pubkey::new_unique();
+        let pk_a = Pubkey::new_unique();
+        let pk_b = Pubkey::new_unique();
+
+        // A real read cache + max_hot_accounts = 1 so the second slot's flush
+        // evicts the older durable entry (A) and re-seeds the cache with it.
+        let (flush_tx, flush_rx) = crossbeam_channel::unbounded();
+        let inner = Arc::new(OverlayInner {
+            base: base.clone(),
+            max_hot_accounts: 1,
+            writes: RwLock::new(HashMap::new()),
+            pending: Mutex::new(PendingSlot::default()),
+            flush_error: Mutex::new(None),
+            read_cache: Some(ReadCache::new(1 << 20)),
+            read_stats: ReadStats::default(),
+            flush_commit_ns: AtomicU64::new(0),
+        });
+        let overlay = OverlayStore { inner, flush_tx };
+
+        // Slot 5: write A, flush. hot.len()==1 <= max, no eviction yet.
+        let mut a = AccountSharedData::new(10, 0, &owner);
+        a.set_data_from_slice(b"acct-a");
+        overlay.stage_commit(5, vec![(pk_a, a)]).unwrap();
+        overlay.seal_slot(5, None).unwrap();
+        flush_request(overlay.inner.as_ref(), flush_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(overlay.take_read_stats().base_cache_seed, 0, "no eviction yet");
+
+        // Slot 6: write B, flush. hot = {A(slot5), B(slot6)} > 1 → evict A (lower
+        // slot) and seed the read cache with A's durable value.
+        let mut b = AccountSharedData::new(20, 0, &owner);
+        b.set_data_from_slice(b"acct-b");
+        overlay.stage_commit(6, vec![(pk_b, b)]).unwrap();
+        overlay.seal_slot(6, None).unwrap();
+        flush_request(overlay.inner.as_ref(), flush_rx.try_recv().unwrap()).unwrap();
+
+        assert!(
+            !overlay.inner.writes.read().unwrap().contains_key(&pk_a),
+            "A evicted from hot"
+        );
+        let stats = overlay.take_read_stats();
+        assert_eq!(stats.base_cache_seed, 1, "evicted durable A seeds the cache");
+
+        // The next read of A is a read-cache HIT (no base miss), byte-identical
+        // to the value it was committed with — the churn is gone.
+        let got = overlay.get(&pk_a).unwrap().expect("A resolvable");
+        assert_eq!(got.account.lamports(), 10);
+        assert_eq!(got.account.data(), b"acct-a");
+        let stats = overlay.take_read_stats();
+        assert_eq!(stats.base_cache_hit, 1, "served from cache, not a base miss");
+        assert_eq!(stats.base_cache_miss, 0);
+
+        drop(overlay);
+        drop(flush_rx);
         drop(base);
         std::fs::remove_dir_all(dir).unwrap();
     }

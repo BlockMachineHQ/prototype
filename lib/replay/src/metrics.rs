@@ -108,6 +108,10 @@ pub const OVERLAY_GET_BASE: &str = "bm_overlay_get_base_total";
 pub const OVERLAY_BASE_CACHE_HIT: &str = "bm_overlay_base_cache_hit_total";
 pub const OVERLAY_BASE_CACHE_MISS: &str = "bm_overlay_base_cache_miss_total";
 pub const OVERLAY_BASE_CACHE_EVICTS: &str = "bm_overlay_base_cache_evicts_total";
+// base_cache_seed: durable accounts handed straight to the read cache when
+// evicted from the hot map (warm hand-off) — the value the account is written
+// with, so the next reader hits instead of faulting the mmap + re-materializing.
+pub const OVERLAY_BASE_CACHE_SEED: &str = "bm_overlay_base_cache_seed_total";
 
 /// Register HELP/TYPE metadata for every replay metric. Call once, after the
 /// global recorder is installed.
@@ -391,5 +395,9 @@ pub fn describe() {
     describe_counter!(
         OVERLAY_BASE_CACHE_EVICTS,
         "Entries evicted from the W2 read cache by the sampled-LRU evictor"
+    );
+    describe_counter!(
+        OVERLAY_BASE_CACHE_SEED,
+        "Durable accounts seeded into the read cache on hot-map eviction (warm hand-off)"
     );
 }
