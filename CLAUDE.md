@@ -88,6 +88,13 @@ Three tiers, promotion flows left→right as work hardens:
   `docs/design/` and the code until it's ready to merge into `wip`. Deleted once
   fully merged.
 
+The **`wip-replay-4.1`** line is the agave `4.0.0-beta.7` → `4.1.1` migration
+attempt (off `wip`): builds clean + unit-tested, **not yet host-soaked**. It carries
+its own agave fork (`BlockMachineHQ/agave` @ `bm-4.1-shred-exports`) to re-expose the
+FEC `recover` 4.1 sealed behind `Bank`. See `docs/design/agave-4.1-migration.md`.
+Everything else in this doc describing "byte-identical to agave 4.1.1" is the target
+of that line; `wip`/`main` remain at beta.7 until it soaks and merges.
+
 ## Build & run
 
 ```sh
@@ -244,14 +251,18 @@ lib/
   wire/                Wire-boundary crate (NO tokio): Yellowstone protobuf types only, no runtime client/server.
   shred/               TVU substrate + repair + on-disk shred window. bm_shred::spawn(...) → (ShredStage, Receiver<SlotComplete>).
     src/socket.rs        bind_tvu: multi-bind UDP (SO_REUSEPORT, one socket per receiver thread).
-    src/prefilter.rs     Port of agave ShredFetchStage::modify_packets (per-packet should_discard_shred).
+    src/prefilter.rs     Port of agave ShredFetchStage::modify_packets. agave 4.1 sealed should_discard_shred behind
+                         a Bank-coupled ShredFilterContext (+ pub(super) ShredFetchStats fields), so bm reproduces the
+                         reachable subset (version + (root,max_slot] slot window) via public layout getters; the deferred
+                         structural checks are non-hash and covered downstream (docs/design/agave-4.1-migration.md).
     src/sigverify.rs     Rayon pool + LRU cache + shared SlotPubkeys; solana_ledger::sigverify_shreds per batch.
     src/decode.rs        Parses verified data + coding packets → ShredWindow::insert_payload; sends SlotComplete.
     src/window.rs        ShredWindow — frontier-anchored RESIDENT RING (docs/design/frontier-anchored-shred-ring.md,
                          landed 70fbede). RAM working set [frontier, frontier+K] so take_slot never faults, an
                          incremental O(1) window index (no O(N)-under-lock scans), and disk as prefetch-OVERFLOW
                          only for the far-ahead spool lead. FEC: shreds grouped by fec_set_index; >= num_data →
-                         solana_ledger::shred::recover. take_slot → deshred + decode Vec<Entry>; repair_targets
+                         solana_ledger::shred::recover (the public wrapper 4.1 removed, re-exposed by the agave fork —
+                         docs/design/agave-4.1-migration.md). take_slot → deshred + decode Vec<Entry>; repair_targets
                          returns incomplete slots + frontier probe. This REPLACED the old disk-backed single-Mutex
                          window whose O(N) scans + page-cache eviction death-spiralled when replay lagged
                          (2026-07-04 RCA); the 2026-07-05 soak validated the ring (window_bytes=0, prefetch_faults=0,
@@ -299,9 +310,11 @@ lib/
     src/callback.rs      StoreCallback — TransactionProcessingCallback loading accounts from the overlay; also
                          precompile is_precompile/process_precompile gating.
     src/alt.rs           StoreAddressLoader — resolves v0 ALT accounts; a missing ALT yields LookupTableAccountNotFound.
-    src/bankhash.rs      Bank-hash byte-identical to agave 4.0.0-beta.7: the bank hash IS the accounts lattice hash
+    src/bankhash.rs      Bank-hash byte-identical to agave 4.1.1: the bank hash IS the accounts lattice hash
                          (no Merkle delta). One 2 KiB accumulator seeded from the manifest's accounts_lt_hash.
-    src/fees.rs          Per-slot fee distribution + incinerator, byte-exact to beta.7 (leader credit + 50% burn).
+    src/fees.rs          Per-slot fee distribution + incinerator, byte-exact to 4.1.1 (leader credit + 50% burn).
+                         NOTE: only the pre-SIMD-0232 path is ported — if custom_commission_collector is active in a
+                         replayed epoch the deposit target changes and the oracle halts loud (docs/design/agave-4.1-migration.md).
     src/features.rs      active_feature_set — reconstructs the real FeatureSet at the replay slot (not all_enabled).
     src/timestamp.rs     Stake-weighted timestamp estimate, ported verbatim from agave; feeds Clock.unix_timestamp.
     src/oracle.rs        Vote oracle — FREE bank-hash verification from replayed vote txs (no RPC). Stake-weighted
@@ -351,7 +364,7 @@ Replay executes each slot against synthesized per-slot sysvars (Clock / SlotHash
 estimate; the processor's effective-slot advances per-slot via `new_from`. The
 **incremental lattice bank-hash** mixes each slot's modified accounts + fee
 distribution + incinerator burn into a 2 KiB accumulator seeded from the manifest's
-frozen `accounts_lt_hash`, byte-identical to agave 4.0.0-beta.7. The `oracle`
+frozen `accounts_lt_hash`, byte-identical to agave 4.1.1. The `oracle`
 cross-checks computed hashes for free against the hashes carried in replayed votes
 and **halts on the first reconciled mismatch** (see Fidelity discipline).
 
@@ -479,18 +492,31 @@ file:line citations — **read these before re-implementing any pipeline stage:*
 
 The agave source tree itself is at `/Users/aniket/Projects/Solana/agave` (a full
 checkout, incl. `unified-scheduler-logic`/`-pool`, `svm`, `accounts-db`, `runtime`).
+On the `wip-replay-4.1` line the 4.1.1 reference lives in the worktree
+`/Users/aniket/Projects/Solana/agave-4.1` (tag `v4.1.1`), and the crates bm actually
+builds come from the `BlockMachineHQ/agave` fork branch `bm-4.1-shred-exports`
+(`d0c32ce4`) — see `docs/design/agave-4.1-migration.md`.
 
 ## "Verify before changing" rules
 
 - Don't add `litesvm` — it pulls a full 3.1.14 stack that reintroduces the dual
-  stack the workspace consolidated to `=4.0.0-beta.7`. `lib/replay` drives
+  stack the workspace consolidated to `=4.1.1`. `lib/replay` drives
   `solana-svm` directly; extend that.
 - Don't add a `solana-*` / `agave-*` crate at a version that duplicates an
   already-resolved version. Run `cargo tree -d` first; the per-crate pin reasoning
-  in `Cargo.toml` is source-of-truth.
+  in `Cargo.toml` is source-of-truth. NOTE the SDK crates (solana-pubkey, -account,
+  …) are pinned to the versions the `solana-svm 4.1.1` boundary uses, so bm's types
+  unify across the SVM boundary — don't bump them independently.
+- Don't drop the `[patch.crates-io]` agave-fork block. agave 4.1 sealed the shred
+  pipeline behind `Arc<Bank>` (both `should_discard_shred` and FEC `recover` became
+  Bank-coupled; internals `pub(super)`). bm has no Bank, so the whole agave 4.1.1
+  stack (75 crates) is built from the `BlockMachineHQ/agave` fork branch
+  `bm-4.1-shred-exports`, which re-exposes the public `shred::recover` wrapper
+  (a single +25-line additive commit). Rebase that one commit forward per 4.1.x and
+  bump the `rev` (runbook in `docs/design/agave-4.1-migration.md`).
 - Don't bump `rocksdb` off `=0.24.0` — bm-store no longer uses rocksdb (it's the
   mmap base+delta now), but rocksdb still arrives **transitively** via solana-ledger
-  4.0.0-beta.7, and `links = "rocksdb"` forbids a second version. The workspace pin
+  4.1.1, and `links = "rocksdb"` forbids a second version. The workspace pin
   stays to hold that single transitive resolution.
 - Don't introduce tokio inside `lib/wire` — keep the proto staging area runtime-free.
 - Don't write doc comments that paraphrase the code — comment WHY only when

@@ -12,6 +12,10 @@ observer during the run — `recover()` per erasure batch). #1 ingest-redesign
 item: add FEC recovery to `lib/shred`. See "Implementation notes" below.
 **Related:** `docs/reference/turbine-repair.md` (shred/FEC/repair concepts) and
 the prefilter-window discussion that motivated this spike.
+**4.1 note (`wip-replay-4.1`):** agave 4.1 removed the public `shred::recover`; the
+observer's `recover()` per erasure batch now resolves to the wrapper re-exposed by
+the agave fork. Any `beta.7`-era `layout`/visibility caveats below refer to the
+pre-4.1 API — see `docs/design/agave-4.1-migration.md`.
 
 ### Implementation notes / deviations from this plan
 

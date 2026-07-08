@@ -56,24 +56,23 @@ solana-keypair = "=3.1.2"
 solana-packet = "=4.1.0"
 solana-signer = "=3.0.1"
 solana-pubkey = "=4.2.0"
-# Pin solana-hash to 4.2.x — agave-votor-messages 4.0.0-beta.7 derives wincode 0.4 SchemaRead
-# but solana-hash 4.3.0 switched to wincode 0.5, breaking the derive across the gossip dep tree.
+# The whole 4.1.1 stack moved to wincode 0.5, so the beta.7-era hash/signature
+# version-gymnastics are gone: pin to the versions the 4.1.1 gossip/ledger tree
+# resolves (single wincode-0.5 derive chain).
 solana-hash = "=4.4.0"
-# solana-signature 3.4 switched to wincode 0.5 — keep on 3.3 to match solana-ledger's derives.
 solana-signature = "=3.4.1"
 thiserror = "2.0.18"
 # Already pulled in transitively by prost-derive at 1.0.102 — pin to keep a
 # single anyhow in tree.
 anyhow = "=1.0.102"
-# Consolidated on 4.0.0-beta.7 to match the gossip/streamer/net-utils stack
-# already pinned at that version. Dropping the 3.1.12 lineage avoids the
-# dual-version hazard. Wincode 0.4 derive chain is intact at beta.7.
-# See ~/.claude/projects/-Users-aniketprajapati-Projects-BlockMachine-prototype/memory/spike4_dep_tree_finding.md
+# Consolidated on 4.1.1 to match the gossip/streamer/net-utils stack. Built from
+# the BlockMachineHQ/agave fork via [patch.crates-io] below (re-exposes the public
+# shred::recover 4.1 sealed behind Bank — docs/design/agave-4.1-migration.md).
 solana-ledger = "=4.1.1"
 solana-entry = "=4.1.1"
 # Sysvar pubkey constants (CLOCK_ID, EPOCH_SCHEDULE_ID) + EpochSchedule layout
-# used by bin/bm's leader-schedule bootstrap. Both at the 3.1.x versions the
-# rest of the 4.0.0-beta.7 stack already resolves.
+# used by bin/bm's leader-schedule bootstrap. At the versions the rest of the
+# 4.1.1 stack resolves.
 solana-sdk-ids = "=3.1.0"
 solana-epoch-schedule = "=3.2.0"
 # AccountSharedData is what bin/bm hands `leaders::build` after materialising
@@ -84,13 +83,13 @@ solana-clock = { version = "=3.1.1", features = ["serde"] }
 # Leader-schedule sourcing without Bank (Spike #12 / unblocks MS5 sigverify).
 # Already in tree transitively via solana-ledger; pinning to that version.
 # agave-unstable-api needed because vote_keyed::LeaderSchedule lives behind
-# the same gate as everything else at beta.7.
+# the same gate as everything else.
 solana-leader-schedule = { version = "=4.1.1", features = ["agave-unstable-api"] }
 # `VoteAccount::try_from(AccountSharedData)` and `VoteAccountsHashMap` —
 # inputs to `LeaderSchedule::new`. Same gate.
 solana-vote = { version = "=4.1.1", features = ["agave-unstable-api"] }
 # SVM-direct replay stack. These are already resolved transitively through
-# solana-ledger/solana-runtime at beta.7; declaring them here lets bm-replay
+# solana-ledger/solana-runtime at 4.1.1; declaring them here lets bm-replay
 # use the same crates directly without introducing a second Solana stack.
 agave-feature-set = "=4.1.1"
 solana-syscalls = { version = "=4.1.1", features = ["agave-unstable-api"] }
@@ -185,8 +184,8 @@ bytemuck = { version = "=1.25.0", features = ["derive"] }
 # accounts, on-chain Sysvar::from_account_info). Already in tree transitively;
 # pinning to that version avoids duplicates.
 bincode = "=1.3.3"
-# Agave beta.7 shreds serialize Entry batches with wincode, not plain bincode.
-# Pin to the already-resolved 0.4 line used by solana-entry/ledger.
+# Agave shreds serialize Entry batches with wincode, not plain bincode. The 4.1.1
+# stack moved to the wincode 0.5 line used by solana-entry/ledger; pin to it.
 wincode = "=0.5.5"
 serde = { version = "=1.0.228", features = ["derive"] }
 # Hand-rolled JSON-RPC client in bin/shred-probe (getSlot / getSlotLeaders).
@@ -235,7 +234,7 @@ socket2 = "0.6.3"
 ureq = { version = "2", default-features = false }
 
 # Transitive-only now: bm-store is the mmap base+delta and no longer uses
-# rocksdb directly, but solana-ledger 4.0.0-beta.7 pulls rocksdb in for its
+# rocksdb directly, but solana-ledger 4.1.1 pulls rocksdb in for its
 # (unused-by-us) blockstore. librocksdb-sys uses `links = "rocksdb"` so the
 # C++ lib can only appear once — any other rocksdb pin would conflict. The
 # pin stays to hold that single transitive resolution.

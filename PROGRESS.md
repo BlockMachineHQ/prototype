@@ -4,7 +4,16 @@ Living status of the `bm` substrate prototype. This file is the **current plane
 state** of the work, so a fresh session starts here. For *how it is built* read
 [`CLAUDE.md`](CLAUDE.md); for *why* read `docs/design/` (design history, bannered).
 
-**Last updated:** 2026-07-06 (wip-replay S1+S2+S3+S5+F3 LANDED on wip — 19h/170k-slot soak PASS)
+**Last updated:** 2026-07-08 (wip-replay-4.1: agave 4.0.0-beta.7 → 4.1.1 migration — builds + unit-tested, NOT yet soaked)
+
+> **Branch note.** This checkout is `wip-replay-4.1`, the agave **4.1.1** migration
+> attempt (off `wip`). It **builds clean** (`cargo build --workspace`, 0 warnings)
+> and passes unit tests (`bm-replay` 58/58, window/FEC 11/11) against the whole agave
+> 4.1.1 stack, but has **not been host-soaked** — `mismatched=0` on mainnet is
+> unproven for 4.1. Everything below still describes the beta.7-validated `wip`/`main`
+> state. See **`docs/design/agave-4.1-migration.md`** for the full record + decision
+> log (the FEC-recovery fork, the fork-vs-vendor-vs-public-ABI analysis, and the open
+> SIMD-0232 fee-collector risk).
 
 ## Current state (one-liner)
 
@@ -195,6 +204,16 @@ min** from a wiped disk.
       catch-up was load-bound, not (only) repair-bound.
 
 ## Open decisions (next)
+
+**IN PROGRESS — agave 4.1.1 migration** (`wip-replay-4.1`;
+`docs/design/agave-4.1-migration.md`): whole agave stack `4.0.0-beta.7 → 4.1.1`.
+Builds clean + unit-tested; carries a `BlockMachineHQ/agave` fork (`bm-4.1-shred-exports`
+@ `d0c32ce4`) re-exposing the FEC `recover` that 4.1 sealed behind `Bank`. Next:
+- **Host soak** — the only proof of `mismatched=0` on 4.1 (not run).
+- **SIMD-0232 `custom_commission_collector`** fee-collector path — port only if a soak
+  shows the feature active in the target epoch (fail-loud until then).
+- **(optional)** upstream a `Bank`-free `recover` to anza → retire the fork.
+- **Merge direction** once soaked: epoch-onto-4.1 (recommended) vs 4.1-onto-epoch.
 
 **LANDED — replay execute-path line S1+S2+S3+S5+F3** (`wip` @ soak-validated;
 `docs/design/wip-replay-execute-path.md`, `docs/reports/2026-07-05-wip-replay-s1-s2-soak.md`):
