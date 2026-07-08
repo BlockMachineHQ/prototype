@@ -10,7 +10,7 @@ bm-store = { workspace = true }
 agave-feature-set = { workspace = true }
 agave-precompiles = { workspace = true }
 agave-reserved-account-keys = { workspace = true }
-agave-syscalls = { workspace = true }
+solana-syscalls = { workspace = true }
 solana-precompile-error = { workspace = true }
 solana-feature-gate-interface = { workspace = true }
 solana-account = { workspace = true }
@@ -31,7 +31,6 @@ solana-hash = { workspace = true }
 solana-inflation = { workspace = true }
 solana-instruction = { workspace = true }
 solana-lattice-hash = { workspace = true }
-solana-loader-v4-program = { workspace = true }
 solana-message = { workspace = true }
 solana-nonce = { workspace = true }
 solana-nonce-account = { workspace = true }

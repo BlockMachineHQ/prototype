@@ -5,12 +5,10 @@ use std::time::Instant;
 
 use agave_feature_set::{
     FeatureSet, limit_instruction_accounts, raise_cpi_nesting_limit_to_8,
-    relax_intrabatch_account_locks, require_static_nonce_account, static_instruction_limit,
+    relax_intrabatch_account_locks,
 };
 use agave_reserved_account_keys::ReservedAccountKeys;
-use agave_syscalls::{
-    create_program_runtime_environment_v1, create_program_runtime_environment_v2,
-};
+use solana_syscalls::create_program_runtime_environment;
 use solana_account::{AccountSharedData, ReadableAccount, accounts_equal};
 use solana_builtins::BUILTINS;
 use solana_clock::{Clock, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
@@ -18,14 +16,14 @@ use solana_compute_budget::compute_budget::ComputeBudget;
 use solana_compute_budget_instruction::compute_budget_instruction_details::ComputeBudgetInstructionDetails;
 use solana_epoch_schedule::EpochSchedule;
 use solana_fee::{FeeFeatures, calculate_fee_details};
-use solana_fee_structure::{FeeBudgetLimits, FeeDetails};
+use solana_fee_structure::FeeDetails;
 use solana_hash::Hash;
 use solana_nonce::state::DurableNonce;
 use solana_nonce_account::verify_nonce_account;
 use solana_program_runtime::loaded_programs::{
-    BlockRelation, DELAY_VISIBILITY_SLOT_OFFSET, ForkGraph, ProgramCacheEntry,
-    ProgramRuntimeEnvironments,
+    BlockRelation, ForkGraph, ProgramRuntimeEnvironments,
 };
+use solana_program_runtime::program_cache_entry::{DELAY_VISIBILITY_SLOT_OFFSET, ProgramCacheEntry};
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::{incinerator, sysvar};
 use solana_slot_hashes::SlotHashes;
@@ -227,8 +225,6 @@ struct BankHashState {
 pub struct SanitizeParams {
     /// `Bank::get_reserved_account_keys()` — the write-lock-demotion set.
     pub reserved_account_keys: HashSet<Pubkey>,
-    /// `static_instruction_limit` gate (SIMD-0160): cap top-level instructions.
-    pub enable_static_instruction_limit: bool,
     /// `limit_instruction_accounts` gate: cap accounts per instruction.
     pub enable_instruction_accounts_limit: bool,
 }
@@ -254,9 +250,6 @@ pub struct ReplayDriver {
     /// Sanitize params (reserved keys + instruction-limit flags) from the real
     /// feature set; passed to the feed's `RuntimeTransaction::try_create`.
     sanitize: SanitizeParams,
-    /// Whether `require_static_nonce_account` is active — gates
-    /// `SVMMessage::get_durable_nonce` during nonce detection.
-    require_static_nonce: bool,
     epoch_schedule: EpochSchedule,
     /// The epoch bm was constructed for (the snapshot/resume epoch). Everything
     /// epoch-scoped — the leader schedule (shred sigverify), `FeatureSet`,
@@ -371,28 +364,23 @@ impl ReplayDriver {
         };
         let sanitize = SanitizeParams {
             reserved_account_keys,
-            enable_static_instruction_limit: feature_set.is_active(&static_instruction_limit::id()),
             enable_instruction_accounts_limit: feature_set
                 .is_active(&limit_instruction_accounts::id()),
         };
-        let require_static_nonce = feature_set.is_active(&require_static_nonce_account::id());
 
-        let compute_budget = ComputeBudget::new_with_defaults(
-            svm_feature_set.raise_cpi_nesting_limit_to_8,
-            svm_feature_set.increase_cpi_account_info_limit,
-        );
+        // agave 4.1 collapsed the two feature bools into `simd_0268_active`
+        // (= raise_cpi_nesting_limit_to_8), mirroring Bank::load_execute.
+        let compute_budget =
+            ComputeBudget::new_with_defaults(svm_feature_set.raise_cpi_nesting_limit_to_8);
         let svm_budget = compute_budget.to_budget();
 
-        let environments = ProgramRuntimeEnvironments {
-            program_runtime_v1: SvmArc::new(
-                create_program_runtime_environment_v1(&svm_feature_set, &svm_budget, false, false)
-                    .expect("v1 syscall registration cannot fail with vetted feature set"),
-            ),
-            program_runtime_v2: SvmArc::new(create_program_runtime_environment_v2(
-                &svm_budget,
-                false,
-            )),
-        };
+        // agave 4.1 merged the separate v1/v2 loader environments into a single
+        // `create_program_runtime_environment` (svm/syscalls). The processor now
+        // holds one `program_runtime_environment` for the current epoch;
+        // deployment uses `program_runtime_environment_for_epoch` at execute time.
+        let program_runtime_environment =
+            create_program_runtime_environment(&svm_feature_set, &svm_budget, false, false)
+                .expect("syscall registration cannot fail with vetted feature set");
 
         let fork_graph = SvmArc::new(SvmRwLock::new(SingleForkGraph));
         let mut processor =
@@ -402,7 +390,7 @@ impl ReplayDriver {
             .write()
             .unwrap()
             .set_fork_graph(SvmArc::downgrade(&fork_graph));
-        processor.environments = environments;
+        processor.program_runtime_environment = program_runtime_environment;
         processor.set_execution_cost(compute_budget.to_cost());
 
         // Builtin program gates live in the full agave FeatureSet; SVMFeatureSet
@@ -520,7 +508,6 @@ impl ReplayDriver {
             feature_set: Arc::new(feature_set),
             svm_feature_set,
             sanitize,
-            require_static_nonce,
             epoch_schedule,
             supported_epoch: epoch,
             epoch_total_stake,
@@ -761,6 +748,9 @@ impl ReplayDriver {
             // agave replay does NOT drop-on-failure or all-or-nothing the batch.
             drop_on_failure: false,
             all_or_nothing: false,
+            // Leader-side durable-nonce size filter; agave: "must not be enabled
+            // for replay".
+            strict_nonce_size_check: false,
         };
 
         // Real per-tx fee + compute-budget limits, so the payer is debited the
@@ -784,11 +774,17 @@ impl ReplayDriver {
             let environment = TransactionProcessingEnvironment {
                 blockhash: env.exec_blockhash,
                 blockhash_lamports_per_signature: LAMPORTS_PER_SIGNATURE,
+                // bm replays pre-alpenglow mainnet history; agave derives this
+                // from `get_alpenglow_genesis_certificate().is_some()`, false here.
+                alpenglow_migration_succeeded: false,
                 epoch_total_stake: self.epoch_total_stake,
                 feature_set: self.svm_feature_set,
-                program_runtime_environments_for_execution: processor.environments.clone(),
-                program_runtime_environments_for_deployment: processor
-                    .get_environments_for_epoch(effective_epoch_of_deployments),
+                // agave 4.1: one paired execution+deployment env, mirroring
+                // Bank::load_and_execute_transactions.
+                program_runtime_environments: ProgramRuntimeEnvironments::new(
+                    processor.program_runtime_environment.clone(),
+                    processor.program_runtime_environment_for_epoch(effective_epoch_of_deployments),
+                ),
                 rent: self.rent.clone(),
             };
             processor.load_and_execute_sanitized_transactions(
@@ -911,19 +907,23 @@ impl ReplayDriver {
             .and_then(|details| {
                 details.sanitize_and_convert_to_compute_budget_limits(&self.feature_set)
             })?;
-        let fee_budget = FeeBudgetLimits::from(limits);
+        // agave 4.1 refactored the fee/limits derivation: `calculate_fee_details`
+        // dropped its leading bool, and the fee inputs come straight off
+        // `ComputeBudgetLimits` (no `FeeBudgetLimits` round-trip). We mirror the
+        // `else` branch of check_transactions.rs — bm has no Bank-configured
+        // compute budget, so the tx's own limits govern.
+        let prioritization_fee = limits.get_prioritization_fee();
         let fee_details = calculate_fee_details(
             tx,
-            false,
             LAMPORTS_PER_SIGNATURE,
-            fee_budget.prioritization_fee,
+            prioritization_fee,
             FeeFeatures::from(&*self.feature_set),
         );
         let raise_cpi_limit = self
             .feature_set
             .is_active(&raise_cpi_nesting_limit_to_8::id());
         let budget_and_limits = limits.get_compute_budget_and_limits(
-            fee_budget.loaded_accounts_data_size_limit,
+            limits.loaded_accounts_bytes,
             fee_details,
             raise_cpi_limit,
         );
@@ -966,10 +966,11 @@ impl ReplayDriver {
         if !nonce_is_advanceable {
             return None;
         }
-        // Disambiguate from SanitizedTransaction's 0-arg inherent method: the
-        // SVMMessage trait method is the one agave's check stage uses (it honors
-        // the `require_static_nonce_account` gate).
-        let nonce_address = SVMMessage::get_durable_nonce(message, self.require_static_nonce)?;
+        // agave 4.1's `SVMMessage::get_durable_nonce` takes no arg — it now
+        // enforces the writable-static-nonce-account requirement unconditionally
+        // (the `require_static_nonce_account` gate is permanent). Fully-qualified
+        // to select the trait method over any inherent one.
+        let nonce_address = SVMMessage::get_durable_nonce(message)?;
         // A StoreError here is FATAL (masking it as `None` would misclassify the
         // tx as non-nonce and diverge); a genuinely absent account returns None.
         let nonce_account = self
@@ -1352,7 +1353,7 @@ fn register_builtins(
         }
         processor.add_builtin(
             builtin.program_id,
-            ProgramCacheEntry::new_builtin(0, builtin.name.len(), builtin.entrypoint),
+            ProgramCacheEntry::new_builtin(0, builtin.name.len(), builtin.register_fn),
         );
     }
 }

@@ -5,9 +5,11 @@
 use std::collections::HashMap;
 
 use solana_account::AccountSharedData;
-use solana_clock::{Epoch, NUM_CONSECUTIVE_LEADER_SLOTS, Slot};
+use solana_clock::{Epoch, Slot};
 use solana_epoch_schedule::EpochSchedule;
-use solana_leader_schedule::LeaderSchedule;
+// agave 4.1 moved NUM_CONSECUTIVE_LEADER_SLOTS out of solana-clock into
+// solana-leader-schedule and retyped it as NonZeroUsize.
+use solana_leader_schedule::{LeaderSchedule, NUM_CONSECUTIVE_LEADER_SLOTS};
 use solana_ledger::sigverify_shreds::SlotPubkeys;
 use solana_nohash_hasher::BuildNoHashHasher;
 use solana_pubkey::Pubkey;
@@ -74,7 +76,12 @@ pub fn build_from_epoch_stakes(
         total_effective_stake: total,
         slots_per_epoch,
     };
-    let schedule = LeaderSchedule::new(&map, epoch, slots_per_epoch, NUM_CONSECUTIVE_LEADER_SLOTS);
+    let schedule = LeaderSchedule::new(
+        &map,
+        epoch,
+        slots_per_epoch as usize,
+        NUM_CONSECUTIVE_LEADER_SLOTS,
+    );
     Ok((schedule, stats))
 }
 
@@ -95,15 +102,19 @@ pub fn slot_pubkeys_for_range(
     let lo = start_slot.max(epoch_start);
     let hi = end_slot.min(epoch_end);
 
-    let leaders = schedule.get_slot_leaders();
+    // agave 4.1 replaced the `&[SlotLeader]` slice with an iterator + indexed
+    // accessors; `get_slot_leader_at_index` already expands the `repeat` factor,
+    // matching the old per-slot slice semantics. Guard on `num_slots` since the
+    // accessor wraps modulo the schedule length.
+    let num_slots = schedule.num_slots();
     let mut map: SlotPubkeys = SlotPubkeys::with_capacity_and_hasher(
         hi.saturating_sub(lo) as usize,
         BuildNoHashHasher::default(),
     );
     for slot in lo..hi {
         let idx = (slot - epoch_start) as usize;
-        if let Some(leader) = leaders.get(idx) {
-            map.insert(slot, leader.id);
+        if idx < num_slots {
+            map.insert(slot, schedule.get_slot_leader_at_index(idx).id);
         }
     }
     map

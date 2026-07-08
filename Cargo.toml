@@ -49,18 +49,18 @@ ctrlc = "3"
 clap = { version = "4", features = ["derive", "env"] }
 
 # solana
-solana-gossip = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-streamer = "=4.0.0-beta.7"
-solana-net-utils = "=4.0.0-beta.7"
+solana-gossip = { version = "=4.1.1", features = ["agave-unstable-api"] }
+solana-streamer = "=4.1.1"
+solana-net-utils = "=4.1.1"
 solana-keypair = "=3.1.2"
 solana-packet = "=4.1.0"
-solana-signer = "=3.0.0"
-solana-pubkey = "=4.1.0"
+solana-signer = "=3.0.1"
+solana-pubkey = "=4.2.0"
 # Pin solana-hash to 4.2.x — agave-votor-messages 4.0.0-beta.7 derives wincode 0.4 SchemaRead
 # but solana-hash 4.3.0 switched to wincode 0.5, breaking the derive across the gossip dep tree.
-solana-hash = "=4.2.0"
+solana-hash = "=4.4.0"
 # solana-signature 3.4 switched to wincode 0.5 — keep on 3.3 to match solana-ledger's derives.
-solana-signature = "=3.3.0"
+solana-signature = "=3.4.1"
 thiserror = "2.0.18"
 # Already pulled in transitively by prost-derive at 1.0.102 — pin to keep a
 # single anyhow in tree.
@@ -69,78 +69,77 @@ anyhow = "=1.0.102"
 # already pinned at that version. Dropping the 3.1.12 lineage avoids the
 # dual-version hazard. Wincode 0.4 derive chain is intact at beta.7.
 # See ~/.claude/projects/-Users-aniketprajapati-Projects-BlockMachine-prototype/memory/spike4_dep_tree_finding.md
-solana-ledger = "=4.0.0-beta.7"
-solana-entry = "=4.0.0-beta.7"
+solana-ledger = "=4.1.1"
+solana-entry = "=4.1.1"
 # Sysvar pubkey constants (CLOCK_ID, EPOCH_SCHEDULE_ID) + EpochSchedule layout
 # used by bin/bm's leader-schedule bootstrap. Both at the 3.1.x versions the
 # rest of the 4.0.0-beta.7 stack already resolves.
 solana-sdk-ids = "=3.1.0"
-solana-epoch-schedule = "=3.1.0"
+solana-epoch-schedule = "=3.2.0"
 # AccountSharedData is what bin/bm hands `leaders::build` after materialising
 # stake/vote owner scans from bm-store. Clock has the bincode layout we
 # deserialize from the sysvar account body.
-solana-account = "=3.4.0"
-solana-clock = { version = "=3.0.1", features = ["serde"] }
+solana-account = "=4.3.1"
+solana-clock = { version = "=3.1.1", features = ["serde"] }
 # Leader-schedule sourcing without Bank (Spike #12 / unblocks MS5 sigverify).
 # Already in tree transitively via solana-ledger; pinning to that version.
 # agave-unstable-api needed because vote_keyed::LeaderSchedule lives behind
 # the same gate as everything else at beta.7.
-solana-leader-schedule = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-leader-schedule = { version = "=4.1.1", features = ["agave-unstable-api"] }
 # `VoteAccount::try_from(AccountSharedData)` and `VoteAccountsHashMap` —
 # inputs to `LeaderSchedule::new`. Same gate.
-solana-vote = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-vote = { version = "=4.1.1", features = ["agave-unstable-api"] }
 # SVM-direct replay stack. These are already resolved transitively through
 # solana-ledger/solana-runtime at beta.7; declaring them here lets bm-replay
 # use the same crates directly without introducing a second Solana stack.
-agave-feature-set = "=4.0.0-beta.7"
-agave-syscalls = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-svm = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-svm-callback = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-svm-feature-set = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-svm-transaction = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-svm-type-overrides = "=4.0.0-beta.7"
-solana-program-runtime = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-runtime-transaction = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-compute-budget = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-compute-budget-instruction = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-fee = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-builtins = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
-solana-system-program = "=4.0.0-beta.7"
-solana-vote-program = "=4.0.0-beta.7"
-solana-bpf-loader-program = "=4.0.0-beta.7"
-solana-compute-budget-program = "=4.0.0-beta.7"
-solana-loader-v4-program = "=4.0.0-beta.7"
-solana-zk-token-proof-program = "=4.0.0-beta.7"
-solana-zk-elgamal-proof-program = "=4.0.0-beta.7"
+agave-feature-set = "=4.1.1"
+solana-syscalls = { version = "=4.1.1", features = ["agave-unstable-api"] }
+solana-svm = { version = "=4.1.1", features = ["agave-unstable-api"] }
+solana-svm-callback = { version = "=4.1.1", features = ["agave-unstable-api"] }
+solana-svm-feature-set = { version = "=4.1.1", features = ["agave-unstable-api"] }
+solana-svm-transaction = { version = "=4.1.1", features = ["agave-unstable-api"] }
+solana-svm-type-overrides = "=4.1.1"
+solana-program-runtime = { version = "=4.1.1", features = ["agave-unstable-api"] }
+solana-runtime-transaction = { version = "=4.1.1", features = ["agave-unstable-api"] }
+solana-compute-budget = { version = "=4.1.1", features = ["agave-unstable-api"] }
+solana-compute-budget-instruction = { version = "=4.1.1", features = ["agave-unstable-api"] }
+solana-fee = { version = "=4.1.1", features = ["agave-unstable-api"] }
+solana-builtins = { version = "=4.1.1", features = ["agave-unstable-api"] }
+solana-system-program = "=4.1.1"
+solana-vote-program = "=4.1.1"
+solana-bpf-loader-program = "=4.1.1"
+solana-compute-budget-program = "=4.1.1"
+solana-zk-token-proof-program = "=4.1.1"
+solana-zk-elgamal-proof-program = "=4.1.1"
 # Active reserved-account-keys set (write-lock demotion list), built from the
 # real FeatureSet so sanitize matches agave's `Bank::get_reserved_account_keys`.
-agave-reserved-account-keys = "=4.0.0-beta.7"
+agave-reserved-account-keys = "=4.1.1"
 # Precompile (Ed25519 / Secp256k1 / Secp256r1) recognition + verification, so the
 # replay callback mirrors agave `Bank::is_precompile` / `process_precompile`.
 # Versions match Cargo.lock's existing transitive resolution.
-agave-precompiles = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+agave-precompiles = { version = "=4.1.1", features = ["agave-unstable-api"] }
 solana-precompile-error = "=3.0.0"
 
 # SDK shapes needed by the SVM replay glue. Pins match the versions already
 # present in Cargo.lock, avoiding new duplicate solana-* nodes.
-solana-message = "=3.1.0"
+solana-message = "=4.2.4"
 solana-instruction = "=3.4.0"
-solana-system-interface = "=2.0.0"
-solana-system-transaction = "=3.0.0"
-solana-rent = "=3.1.0"
+solana-system-interface = "=3.2.0"
+solana-system-transaction = "=4.0.0"
+solana-rent = "=4.3.0"
 solana-fee-structure = "=3.0.0"
-solana-transaction = "=3.1.0"
-solana-transaction-error = "=3.2.0"
-solana-address-lookup-table-interface = { version = "=3.0.1", features = ["bincode", "bytemuck"] }
+solana-transaction = "=4.1.5"
+solana-transaction-error = "=3.3.1"
+solana-address-lookup-table-interface = { version = "=3.1.0", features = ["bincode", "bytemuck"] }
 # Durable-nonce detection in the check stage (mirrors agave's
 # `check_nonce_transaction_validity`): DurableNonce::from_blockhash + the
 # nonce-account verifier. Both already in the lockfile.
-solana-nonce = "=3.1.0"
-solana-nonce-account = "=3.0.0"
+solana-nonce = "=3.2.0"
+solana-nonce-account = "=4.1.0"
 
 # Verification / epoch-boundary leaf math. All are already in the lockfile;
 # these are type/math crates only and do not instantiate Bank/AccountsDb.
-solana-lattice-hash = { version = "=4.0.0-beta.7", features = ["agave-unstable-api"] }
+solana-lattice-hash = { version = "=4.1.1", features = ["agave-unstable-api"] }
 # Bank-hash retrofit: blake3 for the per-account lattice hash (matches agave's
 # pin; 1.8.5 already resolved transitively via solana-lattice-hash), and the
 # sha256 hashv agave uses to assemble the bank hash (3.1.0 already in lock).
@@ -148,19 +147,19 @@ blake3 = "1.8.3"
 solana-sha256-hasher = "=3.1.0"
 # Parse feature-gate accounts to reconstruct the real active FeatureSet at the
 # replay slot (vs all_enabled). Already in the lockfile.
-solana-feature-gate-interface = "=3.1.0"
-solana-inflation = "=3.1.0"
+solana-feature-gate-interface = "=4.0.0"
+solana-inflation = "=3.1.1"
 solana-epoch-rewards-hasher = "=3.1.0"
-solana-epoch-rewards = "=3.0.1"
-solana-slot-hashes = "=3.0.1"
-solana-slot-history = "=3.0.0"
-solana-sysvar = "=3.1.1"
+solana-epoch-rewards = "=3.1.0"
+solana-slot-hashes = "=3.1.0"
+solana-slot-history = "=3.1.0"
+solana-sysvar = "=4.1.0"
 # StakeStateV2 + Delegation. We bincode-deserialize stake-account data from
 # the snapshot to recover (voter_pubkey, stake) tuples and aggregate per
 # vote account. `serde` feature enables the serde derive on StakeStateV2.
 # Don't enable `bincode` — that pulls solana-cpi/system-interface bumps we
 # don't need (we deserialize via `bincode::deserialize` directly).
-solana-stake-interface = { version = "=2.0.2", features = ["serde"] }
+solana-stake-interface = { version = "=3.1.0", features = ["serde"] }
 # `SlotPubkeys = HashMap<Slot, Pubkey, BuildNoHashHasher<Slot>>` —
 # `solana_ledger::sigverify_shreds::verify_shreds` wants exactly this type,
 # so we construct it the same way agave does. Already in tree transitively.
@@ -188,7 +187,7 @@ bytemuck = { version = "=1.25.0", features = ["derive"] }
 bincode = "=1.3.3"
 # Agave beta.7 shreds serialize Entry batches with wincode, not plain bincode.
 # Pin to the already-resolved 0.4 line used by solana-entry/ledger.
-wincode = "=0.4.9"
+wincode = "=0.5.5"
 serde = { version = "=1.0.228", features = ["derive"] }
 # Hand-rolled JSON-RPC client in bin/shred-probe (getSlot / getSlotLeaders).
 # Already in the lockfile at 1.0.149 (pulled transitively by solana); pin to
@@ -241,3 +240,87 @@ ureq = { version = "2", default-features = false }
 # C++ lib can only appear once — any other rocksdb pin would conflict. The
 # pin stays to hold that single transitive resolution.
 rocksdb = "=0.24.0"
+
+# bm 4.1 migration patch — build the agave 4.1.1 stack from a local checkout
+# (branch bm-4.1-shred-exports) that re-exposes `shred::merkle::recover` as `pub`.
+# agave 4.1 moved the public shred `recover` into a `Bank`-coupled
+# `ShredRecoveryContext`; bm has no `Bank`. The full agave monorepo set is
+# patched to one source so path/registry copies of the same 4.1.1 crates never
+# duplicate. SDK crates (solana-pubkey, solana-hash, …) are a separate repo and
+# stay on crates.io.
+[patch.crates-io]
+agave-bls-cert-verify = { path = "/Users/aniket/Projects/Solana/agave-4.1/bls-cert-verify" }
+agave-feature-set = { path = "/Users/aniket/Projects/Solana/agave-4.1/feature-set" }
+agave-fs = { path = "/Users/aniket/Projects/Solana/agave-4.1/fs" }
+agave-io-uring = { path = "/Users/aniket/Projects/Solana/agave-4.1/io-uring" }
+agave-logger = { path = "/Users/aniket/Projects/Solana/agave-4.1/logger" }
+agave-precompiles = { path = "/Users/aniket/Projects/Solana/agave-4.1/precompiles" }
+agave-random = { path = "/Users/aniket/Projects/Solana/agave-4.1/random" }
+agave-reserved-account-keys = { path = "/Users/aniket/Projects/Solana/agave-4.1/reserved-account-keys" }
+agave-snapshots = { path = "/Users/aniket/Projects/Solana/agave-4.1/snapshots" }
+agave-transaction-view = { path = "/Users/aniket/Projects/Solana/agave-4.1/transaction-view" }
+agave-votor-messages = { path = "/Users/aniket/Projects/Solana/agave-4.1/votor-messages" }
+agave-xdp = { path = "/Users/aniket/Projects/Solana/agave-4.1/xdp" }
+agave-xdp-ebpf = { path = "/Users/aniket/Projects/Solana/agave-4.1/xdp-ebpf" }
+solana-account-decoder = { path = "/Users/aniket/Projects/Solana/agave-4.1/account-decoder" }
+solana-account-decoder-client-types = { path = "/Users/aniket/Projects/Solana/agave-4.1/account-decoder-client-types" }
+solana-accounts-db = { path = "/Users/aniket/Projects/Solana/agave-4.1/accounts-db" }
+solana-bloom = { path = "/Users/aniket/Projects/Solana/agave-4.1/bloom" }
+solana-bpf-loader-program = { path = "/Users/aniket/Projects/Solana/agave-4.1/programs/bpf_loader" }
+solana-bucket-map = { path = "/Users/aniket/Projects/Solana/agave-4.1/bucket_map" }
+solana-builtins = { path = "/Users/aniket/Projects/Solana/agave-4.1/builtins" }
+solana-builtins-default-costs = { path = "/Users/aniket/Projects/Solana/agave-4.1/builtins-default-costs" }
+solana-client = { path = "/Users/aniket/Projects/Solana/agave-4.1/client" }
+solana-compute-budget = { path = "/Users/aniket/Projects/Solana/agave-4.1/compute-budget" }
+solana-compute-budget-instruction = { path = "/Users/aniket/Projects/Solana/agave-4.1/compute-budget-instruction" }
+solana-compute-budget-program = { path = "/Users/aniket/Projects/Solana/agave-4.1/programs/compute-budget" }
+solana-connection-cache = { path = "/Users/aniket/Projects/Solana/agave-4.1/connection-cache" }
+solana-cost-model = { path = "/Users/aniket/Projects/Solana/agave-4.1/cost-model" }
+solana-download-utils = { path = "/Users/aniket/Projects/Solana/agave-4.1/download-utils" }
+solana-entry = { path = "/Users/aniket/Projects/Solana/agave-4.1/entry" }
+solana-fee = { path = "/Users/aniket/Projects/Solana/agave-4.1/fee" }
+solana-genesis-utils = { path = "/Users/aniket/Projects/Solana/agave-4.1/genesis-utils" }
+solana-gossip = { path = "/Users/aniket/Projects/Solana/agave-4.1/gossip" }
+solana-lattice-hash = { path = "/Users/aniket/Projects/Solana/agave-4.1/lattice-hash" }
+solana-leader-schedule = { path = "/Users/aniket/Projects/Solana/agave-4.1/leader-schedule" }
+solana-ledger = { path = "/Users/aniket/Projects/Solana/agave-4.1/ledger" }
+solana-measure = { path = "/Users/aniket/Projects/Solana/agave-4.1/measure" }
+solana-merkle-tree = { path = "/Users/aniket/Projects/Solana/agave-4.1/merkle-tree" }
+solana-metrics = { path = "/Users/aniket/Projects/Solana/agave-4.1/metrics" }
+solana-net-utils = { path = "/Users/aniket/Projects/Solana/agave-4.1/net-utils" }
+solana-perf = { path = "/Users/aniket/Projects/Solana/agave-4.1/perf" }
+solana-program-runtime = { path = "/Users/aniket/Projects/Solana/agave-4.1/program-runtime" }
+solana-pubsub-client = { path = "/Users/aniket/Projects/Solana/agave-4.1/pubsub-client" }
+solana-quic-client = { path = "/Users/aniket/Projects/Solana/agave-4.1/quic-client" }
+solana-rayon-threadlimit = { path = "/Users/aniket/Projects/Solana/agave-4.1/rayon-threadlimit" }
+solana-rpc-client = { path = "/Users/aniket/Projects/Solana/agave-4.1/rpc-client" }
+solana-rpc-client-api = { path = "/Users/aniket/Projects/Solana/agave-4.1/rpc-client-api" }
+solana-rpc-client-nonce-utils = { path = "/Users/aniket/Projects/Solana/agave-4.1/rpc-client-nonce-utils" }
+solana-rpc-client-types = { path = "/Users/aniket/Projects/Solana/agave-4.1/rpc-client-types" }
+solana-runtime = { path = "/Users/aniket/Projects/Solana/agave-4.1/runtime" }
+solana-runtime-transaction = { path = "/Users/aniket/Projects/Solana/agave-4.1/runtime-transaction" }
+solana-storage-bigtable = { path = "/Users/aniket/Projects/Solana/agave-4.1/storage-bigtable" }
+solana-storage-proto = { path = "/Users/aniket/Projects/Solana/agave-4.1/storage-proto" }
+solana-streamer = { path = "/Users/aniket/Projects/Solana/agave-4.1/streamer" }
+solana-svm = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm" }
+solana-svm-callback = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm-callback" }
+solana-svm-feature-set = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm-feature-set" }
+solana-svm-log-collector = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm-log-collector" }
+solana-svm-measure = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm-measure" }
+solana-svm-timings = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm-timings" }
+solana-svm-transaction = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm-transaction" }
+solana-svm-type-overrides = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm-type-overrides" }
+solana-syscalls = { path = "/Users/aniket/Projects/Solana/agave-4.1/syscalls" }
+solana-system-program = { path = "/Users/aniket/Projects/Solana/agave-4.1/programs/system" }
+solana-tls-utils = { path = "/Users/aniket/Projects/Solana/agave-4.1/tls-utils" }
+solana-tpu-client = { path = "/Users/aniket/Projects/Solana/agave-4.1/tpu-client" }
+solana-transaction-context = { path = "/Users/aniket/Projects/Solana/agave-4.1/transaction-context" }
+solana-transaction-status = { path = "/Users/aniket/Projects/Solana/agave-4.1/transaction-status" }
+solana-transaction-status-client-types = { path = "/Users/aniket/Projects/Solana/agave-4.1/transaction-status-client-types" }
+solana-udp-client = { path = "/Users/aniket/Projects/Solana/agave-4.1/udp-client" }
+solana-unified-scheduler-logic = { path = "/Users/aniket/Projects/Solana/agave-4.1/unified-scheduler-logic" }
+solana-version = { path = "/Users/aniket/Projects/Solana/agave-4.1/version" }
+solana-vote = { path = "/Users/aniket/Projects/Solana/agave-4.1/vote" }
+solana-vote-program = { path = "/Users/aniket/Projects/Solana/agave-4.1/programs/vote" }
+solana-zk-elgamal-proof-program = { path = "/Users/aniket/Projects/Solana/agave-4.1/programs/zk-elgamal-proof" }
+solana-zk-token-proof-program = { path = "/Users/aniket/Projects/Solana/agave-4.1/programs/zk-token-proof" }

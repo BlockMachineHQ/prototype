@@ -1410,7 +1410,6 @@ fn sanitize_entry(
                 None,
                 address_loader.clone(),
                 &sanitize.reserved_account_keys,
-                sanitize.enable_static_instruction_limit,
                 sanitize.enable_instruction_accounts_limit,
             )
         },

@@ -10,8 +10,8 @@ use std::{
 use ::metrics::{counter, gauge};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use solana_clock::Slot;
-use solana_ledger::shred::{ShredFetchStats, layout, should_discard_shred};
-use solana_streamer::packet::{PacketBatch, PacketRefMut};
+use solana_ledger::shred::layout;
+use solana_streamer::packet::PacketBatch;
 use solana_streamer::streamer::StreamerReceiveStats;
 
 use crate::metrics::{
@@ -21,7 +21,38 @@ use crate::metrics::{
 };
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
-const STATS_CADENCE: Duration = Duration::from_secs(2);
+
+/// bm-local shred discard gate.
+///
+/// agave 4.1 removed the public `should_discard_shred` free function: the logic
+/// moved into a `Bank`-coupled `ShredFilterContext` and its structural getters
+/// (`get_shred_variant`/`get_parent_offset`/`get_erasure_config`), the
+/// `verify_shred_slots` helper, and even `ShredFetchStats`'s counter fields are
+/// now `pub(super)`/`pub(crate)` — unreachable from a no-`Bank` crate like bm.
+/// We therefore reproduce the subset agave applies that IS reachable through the
+/// public `layout` API: the shred-version match (agave `layout::get_version`,
+/// offset 77..79) and the `(root, max_slot]` slot window (agave's
+/// `slot_out_of_range` / `verify_shred_slots` bounds, minus the code/data split
+/// which needs the private variant getter). The deferred structural checks
+/// (index bounds, FEC-set alignment, erasure config, parent offset) are non-hash
+/// defense-in-depth: a malformed shred that slips past here is rejected a stage
+/// later by sigverify (bad merkle root), FEC decode, or deshred, so it can never
+/// enter a replayed block. bm keeps its own `PREFILTER_*` counters for
+/// observability in place of the now-private `ShredFetchStats` fields.
+fn should_discard_shred(data: &[u8], root: Slot, max_slot: Slot, shred_version: u16) -> bool {
+    // Shred version must match our cluster (agave `layout::get_version`).
+    match data.get(77..79).map(|b| u16::from_le_bytes([b[0], b[1]])) {
+        Some(v) if v == shred_version => {}
+        _ => return true,
+    }
+    // Slot must fall in the forward window (root, max_slot]. agave discards
+    // `slot > max_slot` (out of range) and, per branch, `slot <= root`
+    // (already-rooted); both bounds hold here without the variant split.
+    match layout::get_slot(data) {
+        Some(slot) => slot > max_slot || slot <= root,
+        None => true,
+    }
+}
 
 /// Snapshot the prefilter's view of the world. Updated externally as we learn
 /// the rooted slot from snapshot load and (later) the replay frontier.
@@ -104,9 +135,6 @@ fn run(
     state: ShredFilterState,
     exit: Arc<AtomicBool>,
 ) {
-    // Single-threaded stage: the agave `ShredFetchStats` accumulator lives here
-    // (no sharing, so no lock) and self-submits to solana_metrics on its cadence.
-    let mut fetch_stats = ShredFetchStats::default();
     let mut last_log = Instant::now();
 
     // Hoist metric handles once (the registry lookup happens here, not per
@@ -152,9 +180,8 @@ fn run(
         };
 
         let (root, max_slot, shred_version) = state.snapshot();
-        // should_discard_shred panics on root>=max_slot via debug_assert. Keep
-        // the invariant explicit in case a future caller pokes set_max_slot
-        // backwards.
+        // Keep root < max_slot: the discard gate treats the window as
+        // (root, max_slot]. Guard in case a caller pokes set_max_slot backwards.
         let max_slot = max_slot.max(root.saturating_add(1));
 
         let mut batch_kept = 0usize;
@@ -168,7 +195,8 @@ fn run(
             // so they can't poison the monotone live-tip max. We must read even
             // soon-to-be-discarded packets: during catch-up the live tip runs far
             // above [root, max_slot], so the ABOVE-window discards ARE the tip.
-            if let Some(data) = pkt.as_ref().data(..) {
+            let data = pkt.as_ref().data(..);
+            if let Some(data) = data {
                 let version = data.get(77..79).map(|b| u16::from_le_bytes([b[0], b[1]]));
                 if version == Some(shred_version)
                     && let Some(slot) = layout::get_slot(data)
@@ -179,26 +207,8 @@ fn run(
                     }
                 }
             }
-            let discard = match &pkt {
-                PacketRefMut::Packet(p) => should_discard_shred(
-                    &**p,
-                    root,
-                    max_slot,
-                    shred_version,
-                    |_| false,
-                    |_| false,
-                    &mut fetch_stats,
-                ),
-                PacketRefMut::Bytes(p) => should_discard_shred(
-                    &**p,
-                    root,
-                    max_slot,
-                    shred_version,
-                    |_| false,
-                    |_| false,
-                    &mut fetch_stats,
-                ),
-            };
+            let discard =
+                data.map_or(true, |d| should_discard_shred(d, root, max_slot, shred_version));
             if discard {
                 m_discarded.increment(1);
                 pkt.meta_mut().set_discard(true);
@@ -206,7 +216,6 @@ fn run(
                 batch_kept += 1;
             }
         }
-        fetch_stats.maybe_submit("blockmachine_shred_prefilter", STATS_CADENCE);
 
         // Skip batches with nothing in-window: every packet was discarded (during
         // catch-up the live tip runs thousands of slots ahead of the replay window,
