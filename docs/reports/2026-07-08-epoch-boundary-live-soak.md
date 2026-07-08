@@ -1,4 +1,4 @@
-# Live soak: crossing an epoch boundary (998→999) with a bit-faithful bank hash (2026-07-08)
+# Live soak: crossing an epoch boundary (998→999) — E1 advance validated, E2 rewards blocked by an active `delay_commission_updates` (2026-07-08)
 
 The E5 validation for the `wip-replay-epoch` line (`docs/design/epoch-boundary-replay.md`):
 a fresh cold-start host soak riding live mainnet to the **998→999 epoch boundary**
@@ -6,11 +6,15 @@ a fresh cold-start host soak riding live mainnet to the **998→999 epoch bounda
 bank hash bit-for-bit (`mismatched=0`), with **correct running capitalization on a
 fresh run** (no override) so the inflation reward pool is exact.
 
-> **Status at write time: SOAK IN PROGRESS.** Replay is riding the tip at `lag=0`,
-> `mismatched=0` across **449 consecutive status samples** (~132,963 slots
-> reconciled), **~9,094 slots (~1 h) from the boundary**. The **"Boundary crossing"
-> section is PENDING** and will be finalized the moment it crosses. Everything up to
-> and including the approach is done; the crossing is the last datum.
+> **Status: CROSSING REACHED — BLOCKED at the first epoch-999 slot.** Replay advanced
+> into epoch 999 (`advance_epoch` succeeded) and then **hard-stopped on the E2 fail-loud
+> guard**: `delay_commission_updates` is **active at epoch 999** (contradicting the
+> pre-soak analysis in §2/§3 below, which the live run **falsified**), so
+> `begin_partitioned_rewards` refused to compute a would-be-divergent reward split.
+> `mismatched=0` held the whole way — bm halted **before** emitting any epoch-999 bank
+> hash. This is the discipline working (fail loud, not silent divergence), **not** a
+> clean crossing. See "Boundary crossing" below; the reward-crossing goal is now blocked
+> on porting `delay_commission_updates` (`calculation.rs:545`).
 
 ## Setup
 
@@ -58,13 +62,21 @@ called out in the design doc — now closed.
 Two agave reward features change which stakes earn rewards / which commission value is
 used, and neither is ported: `stake_minimum_delegation_for_rewards`
 (`filter_stake_delegations`, `calculation.rs:379`) and `delay_commission_updates`
-(prior-epoch commission snapshot, `calculation.rs:545`). Both are **verified inactive
-on mainnet epoch 998** — `num_partitions = 304` == on-chain implies the full
-*unfiltered* stake set (`div_ceil(1,244,652 rewards, 4096) = 304`; if the
-min-delegation filter were active, hundreds of thousands of sub-1-SOL stakes would
-drop and the count wouldn't be 304). Per fidelity discipline, `begin_partitioned_rewards`
-now `assert!`s both are inactive rather than silently diverging — if either ever
-activates, bm halts loud (these become the remaining reward-calc port).
+(prior-epoch commission snapshot, `calculation.rs:545`). Per fidelity discipline,
+`begin_partitioned_rewards` `assert!`s both are inactive rather than silently diverging
+— if either activates, bm halts loud (these are the remaining reward-calc port).
+
+> **CORRECTION (live run, 2026-07-08 10:09):** the pre-soak claim that both were
+> inactive was **wrong for the 998→999 boundary**. `stake_minimum_delegation_for_rewards`
+> was correctly off (`num_partitions = 304` == on-chain implies the full *unfiltered*
+> stake set: `div_ceil(1,244,652 rewards, 4096) = 304`; the min-delegation filter would
+> have dropped hundreds of thousands of sub-1-SOL stakes and broken that count). But
+> **`delay_commission_updates` is ACTIVE at epoch 999** — the reward calc runs at the
+> *first slot of 999* (`431,568,000`) and reads the feature set *as of that slot*, where
+> it is on. The guard fired exactly as designed (`driver.rs:932` panic → fatal halt),
+> `mismatched=0`. This is the "expected to kill bm — feature gate activation" case, and
+> it makes the prior-epoch commission snapshot a **mandatory** port for the crossing (see
+> Follow-ups).
 
 ### 3. Bit-exactness verifications
 
@@ -78,10 +90,13 @@ activates, bm halts loud (these become the remaining reward-calc port).
   `apply_writes`, which captures each pubkey's pre-slot value into `slot_initial` and
   post into `slot_final`, folded once at freeze (`mix_slot_delta`) — the boundary
   slot's bank hash includes the commission credits + sysvar create + partition credits.
-- **No pending feature activations at epoch 999** — `solana feature status` shows every
-  inactive feature at "Activation Slot: NA" (none staged), so the feature set is
-  unchanged across 998→999 and E3 (feature-activation writes) is not needed for this
-  crossing.
+- ~~**No pending feature activations at epoch 999**~~ — **FALSIFIED by the live run.**
+  The pre-soak `solana feature status` read ("every inactive feature at Activation Slot:
+  NA") missed `delay_commission_updates`, which is active as of the first slot of epoch
+  999 and changed the reward-commission path. The reconstructed `active_feature_set` at
+  slot `431,568,000` is the ground truth, and it disagreed with the pre-soak CLI read —
+  a reminder that the on-store feature accounts (what bm reconstructs), not an external
+  CLI snapshot, are authoritative for what activates.
 
 ## The fixture-corruption pivot
 
@@ -147,12 +162,14 @@ compulsory**. It splits into:
    re-deserializes. For frequently-written hot accounts this is a *self-inflicted*
    miss, not a compulsory one.
 
-**The next lever is therefore the write path, not more cache RAM** — a **write-through**
-on commit (`cache.store(pk, new_value)` using the already-deserialized written value,
-since the hot map shadows it until it's durable) instead of invalidate-then-re-read.
-This is folded into the `wip-replay-optimize` line (D4 "Overlay hot map" /
-single-owner commit, `docs/design/wip-replay-optimize.md`) — noted here because the
-soak is where the distinction (compulsory vs. self-inflicted misses) became measurable.
+**The next lever is therefore the write path, not more cache RAM** — this soak is where
+the distinction (compulsory vs. self-inflicted misses) became measurable. **This landed
+during the run** as `c1b440a` (read-cache warm hand-off), but as *seed-on-eviction*
+rather than write-through-on-commit: while an account is hot the overlay map already
+shadows the cache, so storing at commit is redundant — the only miss worth eliminating
+is the one *after* the hot entry is flushed and evicted, at which point the durable value
+(== `base.get`) is handed straight into the cache. See "Write-path … rode along" below;
+its seed path was not exercised this run (hot never reached the 1M eviction threshold).
 
 ### `load_fraction` is normal; repair is not the cost
 
@@ -165,26 +182,55 @@ the ~24 GiB RES is mostly reclaimable mmap page-cache of the base store).
 
 ## Boundary crossing (998→999 @ 431,568,000)
 
-**PENDING — to be finalized when replay reaches the boundary (~1 h out).** Success
-criteria:
+**Result: crossing reached, then halted at the reward guard — not a clean crossing.**
+The crossing was executed by the `c1b440a` write-path binary resumed from checkpoint
+`431,560,953` (see "Binary / resume caveat"). Exact sequence (UTC):
 
-- `advanced replay across the epoch boundary` — epoch-999 stakes swapped in from the
-  manifest (N+1), shred sigverify extended.
-- `partitioned-reward inputs (TEMP diagnostics)` — `total_points` matches the
-  on-chain value and the computed inflation pool is exact (correct cap, **no override**).
-- `begin partitioned epoch rewards` with **`num_partitions = 304`**.
-- **`bm_bankhash_mismatched_total = 0` through the boundary slot and all 304
-  distribution blocks** (the vote oracle is the arbiter).
-- RPC cross-check of the on-chain epoch-999 `EpochRewards` sysvar
-  (`distribution_starting_block_height`, `num_partitions`, `total_points`,
-  `total_rewards`, `distributed_rewards`) against bm's diagnostics.
-- At 999→1000 the manifest serves no stakes → **clean halt** (single-boundary
-  validation, by design).
+| time | event |
+| --- | --- |
+| 10:09:06 | `advanced replay across the epoch boundary new_epoch=999 first_slot=431568000 epoch_total_stake=429602625457212951` — **E1 advance succeeded** (epoch-999 stakes swapped in from the manifest N+1, shred sigverify extended). |
+| 10:09:09 | slot `431568000` begins → `begin_partitioned_rewards` hits the E2 fail-loud guard (`driver.rs:932`): **`delay_commission_updates active — prior-epoch commission snapshot not sourced; reward split would diverge (agave calculation.rs:545)`** → panic. |
+| 10:09:09 | `catch_unwind` → `replay feed halted — fatal divergence: slot 431568000 replay panicked`. |
+| 10:09:15 | `fatal replay divergence — store persisted at last valid slot, exiting non-zero bank_slot=431567999`, `BM_EXIT_1`. |
+
+**`bm_bankhash_mismatched_total = 0` the entire run**, up to and including the halt — bm
+stopped **before** computing any epoch-999 reward write or bank hash. So this is a
+*fail-loud stop on an unported, now-active feature*, not a bank-hash divergence. E1
+(cross-the-boundary ingest + advance) is validated live; E2 (bit-faithful rewards) is
+**blocked** on the `delay_commission_updates` port.
+
+### Binary / resume caveat
+
+The original E5 cold-start (pristine, correct fresh-run capitalization) was gracefully
+stopped at 09:18 (`bank_slot=431,560,953`, clean `state.bin`) to swap in the `c1b440a`
+write-path binary (read-cache warm hand-off, below), which **resumed from that
+checkpoint** and drove the crossing. Because bm halted at the guard **before** any
+reward math ran, the running-capitalization fresh-vs-resume distinction (§"The
+fixture-corruption pivot") never came into play — the crossing result (feature active →
+guard halt) is independent of it. The reward-math fidelity question is deferred to a
+future run once `delay_commission_updates` is ported.
+
+### Write-path (read-cache warm hand-off, `c1b440a`) — rode along, non-regressing
+
+The binary that crossed also carried the W2 refinement: on hot-map eviction, a durable
+account is **seeded into the read cache** instead of dropped (eliminating the
+self-inflicted write-invalidation re-read described in "Read-cache ceiling"). Over
+~7,000 slots (`431,560,954` → `431,567,999`) it held **`mismatched=0`** and ~90% cache
+hit — so the change **did not regress fidelity**. But its own seed path **never fired**:
+`bm_overlay_hot_accounts` peaked at ~797k, below the 1M eviction threshold, so
+`bm_overlay_base_cache_seed_total = 0` and `base_cache_evicts = 0` throughout. The seed
+mechanism is validated only by unit test so far; a dedicated fresh intra-epoch soak
+(next) is needed to exercise it on-host.
 
 ## Follow-ups
 
+- **Port `delay_commission_updates`** (prior-epoch commission snapshot,
+  `calculation.rs:545`) — now **mandatory** for the crossing, not hypothetical. It is
+  the E2 remainder; tracked in `docs/design/epoch-boundary-replay.md`.
 - Remove the TEMP `BM_POOL_OVERRIDE` knob + `partitioned-reward inputs` diagnostics
   before promotion (commit `95b5cf2`).
-- On a clean crossing: update `CLAUDE.md` ("halts cleanly at an epoch boundary" →
-  "crosses one boundary N→N+1 with `mismatched=0`; halts at N+1→N+2") and consider
-  promoting `wip-replay-epoch` → `wip`.
+- **Do NOT** relax `CLAUDE.md`'s "halts cleanly at an epoch boundary" language — the
+  crossing is not yet clean (guard halt). Revisit only once E2 completes a
+  `mismatched=0` reward crossing.
+- Validate the read-cache warm hand-off (`c1b440a`) seed path on a fresh intra-epoch
+  soak (a new write-path report), then consider promoting the write-path change.

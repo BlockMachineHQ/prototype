@@ -196,7 +196,8 @@ feed-thread-serial fraction after S2, the S4 target); **tip proxy** (`tip_slot`,
 `tip_slots_per_sec`); **bank hash** (`bankhash_matched_total`/`_mismatched_total`
 must stay 0/`_cluster_only_total`); **overlay** (`overlay_hot_accounts`,
 `_flush_backlog`, `_slots_committed_total`, read-path `_get_hot/_get_base_total` +
-`_base_cache_hit/_miss/_evicts_total`, delta tier `_delta_segments` +
+`_base_cache_hit/_miss/_evicts/_seed_total` (`_seed` = durable accounts handed to the
+read cache on hot-map eviction — the warm hand-off), delta tier `_delta_segments` +
 `_delta_alive_bytes` + `_delta_capacity_bytes` + bounded-delta health
 `_delta_occupied_slot_bytes`/`_delta_pending_free_bytes`/`_delta_allocations_total`/
 `_delta_reused_allocations_total`/`_delta_read_retries_total` + `flush_commit_ns_total`
@@ -287,7 +288,8 @@ lib/
                          get() reads hot-then-W2-cache-then-base; stage_commit queues a slot (zero-lamport write =
                          delete) and invalidates the read cache for each written pubkey.
     src/read_cache.rs    W2 base read cache — agave ReadOnlyAccountsCache port (sharded map + byte budget +
-                         background sampled-LRU evictor). Keyed by pubkey, invalidated on write (hot map shadows it).
+                         background sampled-LRU evictor). Keyed by pubkey, invalidated on write, re-seeded on
+                         hot-map eviction (the warm hand-off: durable == base, so no miss on the way back).
                          Serves Arc-clones, not re-deserializes. --read-cache-bytes (0 disables). 88% hit on mainnet.
     src/driver.rs        ReplayDriver — a solana-svm TransactionBatchProcessor (real active FeatureSet, NOT
                          all_enabled). execute_entry → load_and_execute; commit_group stages to overlay in entry

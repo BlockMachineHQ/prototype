@@ -1,18 +1,21 @@
 # Epoch-boundary replay: crossing epochs with a bit-faithful bank hash
 
-> **Status: E1 + E2 LANDED; live-validating a real boundary (branch `wip-replay-epoch`
-> @ `edadabd`, off `wip-replay` `8788728`).** The remaining big 1:1 gap (audit gap #4).
-> `bm` was bit-faithful **only within the snapshot epoch** and **halted cleanly** at
-> the first slot of a new epoch (`ReplayDriver::epoch_beyond_support` + the feed's
-> clean-halt, landed on `wip-replay`). This line makes replay **cross epoch
-> boundaries** keeping `mismatched=0`. **E1 (cross-the-boundary ingest + advance) and
-> E2 (partitioned epoch rewards) are landed**; a fresh cold-start host soak is
-> live-validating the **998→999** crossing with correct running capitalization (no
-> override) — see `docs/reports/2026-07-08-epoch-boundary-live-soak.md`. Remaining:
-> E3 (feature-activation writes, a no-op at 998→999 — no pending activations), E4
-> (multi-epoch stakes recompute, for N+2+). Scope decision: **full multi-epoch** (not
-> just a single N→N+1 boundary); the current soak validates one boundary as the first
-> milestone.
+> **Status: E1 LANDED + live-validated; E2 rewards BLOCKED on an active
+> `delay_commission_updates` (branch `wip-replay-epoch`).** The remaining big 1:1 gap
+> (audit gap #4). `bm` was bit-faithful **only within the snapshot epoch** and **halted
+> cleanly** at the first slot of a new epoch (`ReplayDriver::epoch_beyond_support` + the
+> feed's clean-halt, landed on `wip-replay`). This line makes replay **cross epoch
+> boundaries** keeping `mismatched=0`. **E1 (cross-the-boundary ingest + advance) is
+> landed and live-validated:** the 2026-07-08 host soak crossed **998→999** —
+> `advanced replay across the epoch boundary` succeeded, `mismatched=0`. **E2
+> (partitioned epoch rewards) is landed but did NOT complete the crossing:** the reward
+> calc at the first 999 slot hit the E2 fail-loud guard because **`delay_commission_updates`
+> is active at epoch 999** (the "feature activates at the boundary" risk, realized — see
+> E2b below and `docs/reports/2026-07-08-epoch-boundary-live-soak.md`). bm halted loud
+> at `431,567,999` with `mismatched=0` (no divergence — the discipline working).
+> Remaining: **E2b** (prior-epoch commission snapshot, `calculation.rs:545` — now
+> mandatory), E3 (feature-activation writes), E4 (multi-epoch stakes recompute, for
+> N+2+). Scope decision: **full multi-epoch** (not just a single N→N+1 boundary).
 >
 > **Fixture learning (2026-07-08):** a static `state.bin` backup is **not** a durable
 > pre-boundary fixture — the bounded-delta store unlinks drained segments *during
@@ -191,9 +194,30 @@ height — bm wrote `distribution_starting_block_height` one too low into the *h
 height in both `begin` and `distribute` (agave `calculation.rs:118`,
 `distribution.rs:55`; `REWARD_CALCULATION_NUM_BLOCKS == 1`, `mod.rs:28`). Also added a
 fail-loud guard: `begin` `assert!`s `stake_minimum_delegation_for_rewards` +
-`delay_commission_updates` are inactive (both verified off on mainnet 998;
-`num_partitions=304` == on-chain confirms the full unfiltered stake set) rather than
-silently diverging if they ever activate.
+`delay_commission_updates` are inactive rather than silently diverging if they activate.
+
+> **LIVE RESULT (2026-07-08):** the guard **fired** at the first slot of epoch 999
+> (`431,568,000`, `driver.rs:932`) — **`delay_commission_updates` is active at 999**, so
+> the reward split would use the prior-epoch commission snapshot bm doesn't source.
+> `stake_minimum_delegation_for_rewards` was correctly off (`num_partitions=304` ==
+> on-chain), but the pre-soak "both inactive" reading was wrong for the boundary. bm
+> halted loud, `mismatched=0`. **E2 cannot complete the 998→999 reward crossing until
+> E2b (below) is ported.** This is the intended behavior — fail loud, not diverge — but
+> it means the reward-math fidelity (points, inflation pool, partition hashing) is
+> **not yet validated end-to-end** on a real boundary.
+
+### E2b — `delay_commission_updates`: prior-epoch commission snapshot — **REQUIRED (blocks E2)**
+
+`delay_commission_updates` (active mainnet epoch 999+) makes reward redemption use each
+vote account's **commission as of the start of the rewards epoch**, not its current
+value — agave snapshots commissions into `EpochRewardStatus`/the reward calc inputs
+before any commission change in the epoch can take effect
+(`partitioned_epoch_rewards/calculation.rs:545`, `redeem_rewards` commission source).
+bm must capture the prior-epoch commission per vote account (from the store's vote
+accounts at the epoch's first-slot state, before the boundary writes) and feed it into
+`redeem_rewards` instead of the live commission. Until then the guard halts the crossing.
+This is a mandatory reward-calc port, severity: **blocks the 998→999 (and every later)
+boundary bit-faithful crossing**.
 
 Port agave's reward calculation + partitioned distribution, folding each written
 account into the accounts-delta lattice (`driver.rs` `apply_writes`/`mix_slot_delta`).
@@ -245,14 +269,14 @@ Recompute the epoch stake distribution from stake/vote accounts at each boundary
 N+2+ leader schedules + `epoch_stakes` — byte-exact warmup/cooldown. This is what
 lifts "one boundary" to "arbitrary epochs."
 
-### E5 — Validation — **IN PROGRESS**
+### E5 — Validation — **PARTIAL: E1 crossing validated, E2 rewards blocked**
 
-Host soak across ≥1 real epoch boundary: `mismatched=0` through the crossing, holds
-the tip. A fresh cold-start live soak to the **998→999** boundary is running with
-correct capitalization (no override); `mismatched=0` held across ~132k+ approach
-slots, and it survived a mid-soak Jito-proxy crash on repair-only. The crossing itself
-is the last datum. Report:
-`docs/reports/2026-07-08-epoch-boundary-live-soak.md`.
+Host soak to the **998→999** boundary (2026-07-08): `mismatched=0` held across ~132k+
+approach slots and through the E1 advance into epoch 999; it survived a mid-soak
+Jito-proxy crash on repair-only. **The crossing then halted at the E2 guard** —
+`delay_commission_updates` active at 999 (see E2b) — with `mismatched=0` (no
+divergence). So E1 is live-validated; a `mismatched=0` **reward** crossing awaits E2b.
+Report: `docs/reports/2026-07-08-epoch-boundary-live-soak.md`.
 
 ## Fidelity discipline
 
@@ -279,7 +303,12 @@ remains the fallback for any epoch bm cannot yet handle correctly.
 - **Warmup/cooldown stakes recompute** (E4): a subtly-wrong effective-stake → wrong
   leader shuffle → total sigverify failure (loud, at least). Thread the correct
   `new_rate_activation_epoch` (from `reduce_stake_warmup_cooldown`).
-- **Feature activations mid-run**: a feature that activates at the boundary can change
-  execution semantics for *all* subsequent slots — must match agave's activation slot
-  exactly. Builtin/core-BPF migrations also write program + programdata accounts and
-  must (de)register in the SVM processor, or execution diverges thereafter.
+- **Feature activations mid-run** — **OBSERVED, not hypothetical.** At 998→999,
+  `delay_commission_updates` activated and changed the reward-commission path, halting
+  the crossing at the E2 guard (2026-07-08). A feature that activates at the boundary can
+  change execution semantics for *all* subsequent slots — must match agave's activation
+  slot exactly, and the authoritative source is the **on-store feature accounts** bm
+  reconstructs (`active_feature_set` at the epoch's first slot), NOT an external
+  `solana feature status` CLI read (which missed this one pre-soak). Builtin/core-BPF
+  migrations also write program + programdata accounts and must (de)register in the SVM
+  processor, or execution diverges thereafter.

@@ -321,6 +321,24 @@ post-flush eviction, so a written account is never served stale). **This was the
 headline win: 88% hit rate, load fraction 87% → 22%, replay ~0.7 → ~3.45
 slots/s.** Configurable via `--read-cache-bytes` (`0` disables).
 
+**W2.1 — warm hand-off on eviction (`c1b440a`, `wip-replay-epoch`).** Plain
+invalidate-on-write leaves a *self-inflicted* miss: a written account is removed
+from the cache, and after its hot entry flushes + evicts, the next base read has
+to re-fault the mmap + re-deserialize before repopulating the cache — so hot
+accounts churn through a guaranteed miss on the way back. The fix seeds the
+durable value straight into the cache **at hot-map eviction** (`overlay.rs`
+`mark_durable_and_evict`) rather than dropping it. It's *seed-on-eviction*, not
+write-through-on-commit: while an account is hot the overlay map already shadows
+the cache, so the only miss worth removing is the post-eviction one, and the
+evicted durable value is provably byte-identical to `base.get` (the hot map is
+pubkey-keyed — a later write would have replaced the entry and reset
+`durable=false`), so cache hits stay identical to fresh base reads. New signal:
+`bm_overlay_base_cache_seed_total`. **Status: unit-validated + non-regressing on
+host (`mismatched=0` over ~7k slots, 2026-07-08), but the seed path was NOT
+exercised on that run** — the hot map never reached its 1M eviction threshold
+(peaked ~797k), so seeds stayed 0. A dedicated fresh intra-epoch soak (long enough
+for the hot map to saturate) is needed to confirm seeds rise + miss-growth flattens.
+
 ### W3 — Overlap verification with execution (+ restore PoH parity) ✅ LANDED as S1 (`c7c1b24` + `2889690`)
 
 > **Landed + soaked** (`docs/design/wip-replay-execute-path.md` S1). Sig-verify
