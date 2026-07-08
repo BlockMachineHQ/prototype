@@ -241,86 +241,86 @@ ureq = { version = "2", default-features = false }
 # pin stays to hold that single transitive resolution.
 rocksdb = "=0.24.0"
 
-# bm 4.1 migration patch — build the agave 4.1.1 stack from a local checkout
-# (branch bm-4.1-shred-exports) that re-exposes `shred::merkle::recover` as `pub`.
-# agave 4.1 moved the public shred `recover` into a `Bank`-coupled
-# `ShredRecoveryContext`; bm has no `Bank`. The full agave monorepo set is
-# patched to one source so path/registry copies of the same 4.1.1 crates never
-# duplicate. SDK crates (solana-pubkey, solana-hash, …) are a separate repo and
-# stay on crates.io.
+# bm 4.1 migration patch — build the agave 4.1.1 stack from the BlockMachineHQ
+# fork (branch bm-4.1-shred-exports, pinned by rev) which re-exposes the public
+# `shred::recover` wrapper. agave 4.1 moved the public shred `recover` into a
+# `Bank`-coupled `ShredRecoveryContext` and left only the internal
+# `merkle::recover`; bm has no `Bank`. The full agave monorepo set is patched to
+# one source so registry copies of the same 4.1.1 crates never duplicate. SDK
+# crates (solana-pubkey, solana-hash, …) are a separate repo and stay on crates.io.
 [patch.crates-io]
-agave-bls-cert-verify = { path = "/Users/aniket/Projects/Solana/agave-4.1/bls-cert-verify" }
-agave-feature-set = { path = "/Users/aniket/Projects/Solana/agave-4.1/feature-set" }
-agave-fs = { path = "/Users/aniket/Projects/Solana/agave-4.1/fs" }
-agave-io-uring = { path = "/Users/aniket/Projects/Solana/agave-4.1/io-uring" }
-agave-logger = { path = "/Users/aniket/Projects/Solana/agave-4.1/logger" }
-agave-precompiles = { path = "/Users/aniket/Projects/Solana/agave-4.1/precompiles" }
-agave-random = { path = "/Users/aniket/Projects/Solana/agave-4.1/random" }
-agave-reserved-account-keys = { path = "/Users/aniket/Projects/Solana/agave-4.1/reserved-account-keys" }
-agave-snapshots = { path = "/Users/aniket/Projects/Solana/agave-4.1/snapshots" }
-agave-transaction-view = { path = "/Users/aniket/Projects/Solana/agave-4.1/transaction-view" }
-agave-votor-messages = { path = "/Users/aniket/Projects/Solana/agave-4.1/votor-messages" }
-agave-xdp = { path = "/Users/aniket/Projects/Solana/agave-4.1/xdp" }
-agave-xdp-ebpf = { path = "/Users/aniket/Projects/Solana/agave-4.1/xdp-ebpf" }
-solana-account-decoder = { path = "/Users/aniket/Projects/Solana/agave-4.1/account-decoder" }
-solana-account-decoder-client-types = { path = "/Users/aniket/Projects/Solana/agave-4.1/account-decoder-client-types" }
-solana-accounts-db = { path = "/Users/aniket/Projects/Solana/agave-4.1/accounts-db" }
-solana-bloom = { path = "/Users/aniket/Projects/Solana/agave-4.1/bloom" }
-solana-bpf-loader-program = { path = "/Users/aniket/Projects/Solana/agave-4.1/programs/bpf_loader" }
-solana-bucket-map = { path = "/Users/aniket/Projects/Solana/agave-4.1/bucket_map" }
-solana-builtins = { path = "/Users/aniket/Projects/Solana/agave-4.1/builtins" }
-solana-builtins-default-costs = { path = "/Users/aniket/Projects/Solana/agave-4.1/builtins-default-costs" }
-solana-client = { path = "/Users/aniket/Projects/Solana/agave-4.1/client" }
-solana-compute-budget = { path = "/Users/aniket/Projects/Solana/agave-4.1/compute-budget" }
-solana-compute-budget-instruction = { path = "/Users/aniket/Projects/Solana/agave-4.1/compute-budget-instruction" }
-solana-compute-budget-program = { path = "/Users/aniket/Projects/Solana/agave-4.1/programs/compute-budget" }
-solana-connection-cache = { path = "/Users/aniket/Projects/Solana/agave-4.1/connection-cache" }
-solana-cost-model = { path = "/Users/aniket/Projects/Solana/agave-4.1/cost-model" }
-solana-download-utils = { path = "/Users/aniket/Projects/Solana/agave-4.1/download-utils" }
-solana-entry = { path = "/Users/aniket/Projects/Solana/agave-4.1/entry" }
-solana-fee = { path = "/Users/aniket/Projects/Solana/agave-4.1/fee" }
-solana-genesis-utils = { path = "/Users/aniket/Projects/Solana/agave-4.1/genesis-utils" }
-solana-gossip = { path = "/Users/aniket/Projects/Solana/agave-4.1/gossip" }
-solana-lattice-hash = { path = "/Users/aniket/Projects/Solana/agave-4.1/lattice-hash" }
-solana-leader-schedule = { path = "/Users/aniket/Projects/Solana/agave-4.1/leader-schedule" }
-solana-ledger = { path = "/Users/aniket/Projects/Solana/agave-4.1/ledger" }
-solana-measure = { path = "/Users/aniket/Projects/Solana/agave-4.1/measure" }
-solana-merkle-tree = { path = "/Users/aniket/Projects/Solana/agave-4.1/merkle-tree" }
-solana-metrics = { path = "/Users/aniket/Projects/Solana/agave-4.1/metrics" }
-solana-net-utils = { path = "/Users/aniket/Projects/Solana/agave-4.1/net-utils" }
-solana-perf = { path = "/Users/aniket/Projects/Solana/agave-4.1/perf" }
-solana-program-runtime = { path = "/Users/aniket/Projects/Solana/agave-4.1/program-runtime" }
-solana-pubsub-client = { path = "/Users/aniket/Projects/Solana/agave-4.1/pubsub-client" }
-solana-quic-client = { path = "/Users/aniket/Projects/Solana/agave-4.1/quic-client" }
-solana-rayon-threadlimit = { path = "/Users/aniket/Projects/Solana/agave-4.1/rayon-threadlimit" }
-solana-rpc-client = { path = "/Users/aniket/Projects/Solana/agave-4.1/rpc-client" }
-solana-rpc-client-api = { path = "/Users/aniket/Projects/Solana/agave-4.1/rpc-client-api" }
-solana-rpc-client-nonce-utils = { path = "/Users/aniket/Projects/Solana/agave-4.1/rpc-client-nonce-utils" }
-solana-rpc-client-types = { path = "/Users/aniket/Projects/Solana/agave-4.1/rpc-client-types" }
-solana-runtime = { path = "/Users/aniket/Projects/Solana/agave-4.1/runtime" }
-solana-runtime-transaction = { path = "/Users/aniket/Projects/Solana/agave-4.1/runtime-transaction" }
-solana-storage-bigtable = { path = "/Users/aniket/Projects/Solana/agave-4.1/storage-bigtable" }
-solana-storage-proto = { path = "/Users/aniket/Projects/Solana/agave-4.1/storage-proto" }
-solana-streamer = { path = "/Users/aniket/Projects/Solana/agave-4.1/streamer" }
-solana-svm = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm" }
-solana-svm-callback = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm-callback" }
-solana-svm-feature-set = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm-feature-set" }
-solana-svm-log-collector = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm-log-collector" }
-solana-svm-measure = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm-measure" }
-solana-svm-timings = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm-timings" }
-solana-svm-transaction = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm-transaction" }
-solana-svm-type-overrides = { path = "/Users/aniket/Projects/Solana/agave-4.1/svm-type-overrides" }
-solana-syscalls = { path = "/Users/aniket/Projects/Solana/agave-4.1/syscalls" }
-solana-system-program = { path = "/Users/aniket/Projects/Solana/agave-4.1/programs/system" }
-solana-tls-utils = { path = "/Users/aniket/Projects/Solana/agave-4.1/tls-utils" }
-solana-tpu-client = { path = "/Users/aniket/Projects/Solana/agave-4.1/tpu-client" }
-solana-transaction-context = { path = "/Users/aniket/Projects/Solana/agave-4.1/transaction-context" }
-solana-transaction-status = { path = "/Users/aniket/Projects/Solana/agave-4.1/transaction-status" }
-solana-transaction-status-client-types = { path = "/Users/aniket/Projects/Solana/agave-4.1/transaction-status-client-types" }
-solana-udp-client = { path = "/Users/aniket/Projects/Solana/agave-4.1/udp-client" }
-solana-unified-scheduler-logic = { path = "/Users/aniket/Projects/Solana/agave-4.1/unified-scheduler-logic" }
-solana-version = { path = "/Users/aniket/Projects/Solana/agave-4.1/version" }
-solana-vote = { path = "/Users/aniket/Projects/Solana/agave-4.1/vote" }
-solana-vote-program = { path = "/Users/aniket/Projects/Solana/agave-4.1/programs/vote" }
-solana-zk-elgamal-proof-program = { path = "/Users/aniket/Projects/Solana/agave-4.1/programs/zk-elgamal-proof" }
-solana-zk-token-proof-program = { path = "/Users/aniket/Projects/Solana/agave-4.1/programs/zk-token-proof" }
+agave-bls-cert-verify = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+agave-feature-set = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+agave-fs = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+agave-io-uring = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+agave-logger = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+agave-precompiles = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+agave-random = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+agave-reserved-account-keys = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+agave-snapshots = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+agave-transaction-view = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+agave-votor-messages = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+agave-xdp = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+agave-xdp-ebpf = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-account-decoder = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-account-decoder-client-types = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-accounts-db = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-bloom = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-bpf-loader-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-bucket-map = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-builtins = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-builtins-default-costs = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-compute-budget = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-compute-budget-instruction = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-compute-budget-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-connection-cache = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-cost-model = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-download-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-entry = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-fee = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-genesis-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-gossip = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-lattice-hash = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-leader-schedule = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-ledger = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-measure = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-merkle-tree = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-metrics = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-net-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-perf = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-program-runtime = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-pubsub-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-quic-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-rayon-threadlimit = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-rpc-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-rpc-client-api = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-rpc-client-nonce-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-rpc-client-types = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-runtime = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-runtime-transaction = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-storage-bigtable = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-storage-proto = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-streamer = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-svm = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-svm-callback = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-svm-feature-set = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-svm-log-collector = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-svm-measure = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-svm-timings = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-svm-transaction = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-svm-type-overrides = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-syscalls = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-system-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-tls-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-tpu-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-transaction-context = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-transaction-status = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-transaction-status-client-types = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-udp-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-unified-scheduler-logic = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-version = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-vote = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-vote-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-zk-elgamal-proof-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
+solana-zk-token-proof-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "d0c32ce410c9bd97cf976ae8124abbd96a030101" }
