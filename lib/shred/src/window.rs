@@ -140,6 +140,12 @@ struct WindowInner {
     /// promotion race). A nonzero rate means `ram_slots` is too small for the
     /// current lag/throughput — the K-ahead prefetch is not landing before replay.
     prefetch_faults: u64,
+    /// Slots that crossed into Zone H (root advanced) but are still spilled —
+    /// queued by `prune_below` (feed thread, index-only) and drained by
+    /// `promote_pending` (decode thread), so the promotion DISK READS never run
+    /// on the feed's critical path. Lossless: hints persist until promoted or
+    /// the slot leaves the window; `take_slot`'s disk fallback covers any race.
+    pending_promotions: BTreeSet<Slot>,
 }
 
 #[derive(Debug, Default)]
@@ -226,7 +232,7 @@ struct FecBatch {
     resolved: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ShredLocation {
     segment: u64,
     offset: u64,
@@ -266,6 +272,7 @@ impl ShredWindow {
                 recovered_shreds: 0,
                 promotions: 0,
                 prefetch_faults: 0,
+                pending_promotions: BTreeSet::new(),
             })),
             rs_cache: Arc::new(ReedSolomonCache::default()),
         })
@@ -463,11 +470,89 @@ impl ShredWindow {
             }
         }
         // Root advanced: any slot that just crossed `root + K` from Zone C into
-        // Zone H must be promoted disk→RAM. This read is a prefetch — the slot is
-        // K slots ahead of what replay consumes next — so it never blocks the
-        // frontier's own `take_slot`. See docs/design/frontier-anchored-shred-ring.md.
-        inner.promote_new_zone_h(old_root)?;
+        // Zone H must be promoted disk→RAM. QUEUE the candidates only — the
+        // disk reads run on the decode thread via `promote_pending`, never here
+        // on the feed's critical path (pre-audit they ran synchronously inside
+        // this lock, serializing the feed during exactly the spill/burst-recovery
+        // regime). See docs/design/frontier-anchored-shred-ring.md.
+        inner.queue_new_zone_h(old_root);
         Ok(())
+    }
+
+    /// Promote up to `max_slots` queued Zone-H crossings disk→RAM. Runs on the
+    /// decode thread (NOT the feed): candidates + locations are snapshotted
+    /// under a short lock, the payload read happens UNLOCKED, and the install
+    /// re-checks the location set (a shred appended during the read requeues
+    /// the slot rather than losing the new payload's pointer). A slot the feed
+    /// reaches before its promotion lands is served by `take_slot`'s disk
+    /// fallback (`prefetch_faults` counts those — the design's restoring force).
+    pub fn promote_pending(&self, max_slots: usize) -> Result<()> {
+        for _ in 0..max_slots {
+            let (slot, locations, segments_dir) = {
+                let mut inner = self.inner.lock().unwrap();
+                let Some(slot) = inner.pending_promotions.pop_first() else {
+                    return Ok(());
+                };
+                match inner.slots.get(&slot) {
+                    Some(meta) if meta.store.is_spilled() => {
+                        let locations = meta.store.locations();
+                        if locations.is_empty() {
+                            // Spilled bookkeeping with no persisted payloads
+                            // (e.g. a coding-only slot) — flip inline, no disk.
+                            if let Some(meta) = inner.slots.get_mut(&slot) {
+                                meta.store = SlotStore::Resident(BTreeMap::new());
+                            }
+                            inner.resident_slots.insert(slot);
+                            continue;
+                        }
+                        // Payloads must be durable before the unlocked read.
+                        inner.writer.flush()?;
+                        (slot, locations, inner.segments_dir.clone())
+                    }
+                    // Taken, pruned, or already resident — hint expired.
+                    _ => continue,
+                }
+            };
+
+            let payloads = read_payloads(&segments_dir, &locations)?;
+
+            let mut inner = self.inner.lock().unwrap();
+            let Some(meta) = inner.slots.get(&slot) else {
+                continue; // taken/pruned during the read
+            };
+            if !meta.store.is_spilled() {
+                continue;
+            }
+            if meta.store.locations() != locations {
+                // A shred landed on disk during the unlocked read; installing
+                // the stale set would drop its pointer. Requeue and retry —
+                // a slot's shred set is finite, so this converges.
+                inner.pending_promotions.insert(slot);
+                continue;
+            }
+            let mut map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+            let mut bytes = 0u64;
+            for payload in payloads {
+                let Some(index) = layout::get_index(&payload) else {
+                    continue;
+                };
+                bytes += payload.len() as u64;
+                map.insert(index, payload);
+            }
+            inner.remove_slot_locations(&locations)?;
+            if let Some(meta) = inner.slots.get_mut(&slot) {
+                meta.store = SlotStore::Resident(map);
+            }
+            inner.resident_bytes = inner.resident_bytes.saturating_add(bytes);
+            inner.resident_slots.insert(slot);
+            inner.promotions = inner.promotions.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Zone-H crossings still awaiting promotion (spill-regime gauge).
+    pub fn pending_promotions(&self) -> usize {
+        self.inner.lock().unwrap().pending_promotions.len()
     }
 
     /// `confirmed_chain` is the fork-choice confirmed chain from root upward
@@ -942,14 +1027,14 @@ impl WindowInner {
         Ok(())
     }
 
-    /// Promote every spilled slot that just crossed `root + K` into Zone H after
-    /// the root advanced from `old_root`. Reads each slot's payloads disk→RAM (a
-    /// K-ahead prefetch, off the frontier's `take_slot` hot path).
-    fn promote_new_zone_h(&mut self, old_root: Slot) -> Result<()> {
+    /// Queue every spilled slot that just crossed `root + K` into Zone H after
+    /// the root advanced from `old_root`. Index-only (no I/O) — the disk reads
+    /// happen in [`ShredWindow::promote_pending`] on the decode thread.
+    fn queue_new_zone_h(&mut self, old_root: Slot) {
         let old_top = old_root.saturating_add(self.ram_slots);
         let new_top = self.root.saturating_add(self.ram_slots);
         if new_top <= old_top {
-            return Ok(());
+            return;
         }
         let candidates: Vec<Slot> = self
             .slots
@@ -957,45 +1042,7 @@ impl WindowInner {
             .filter(|(_, meta)| meta.store.is_spilled())
             .map(|(&slot, _)| slot)
             .collect();
-        for slot in candidates {
-            self.promote_slot(slot)?;
-        }
-        Ok(())
-    }
-
-    fn promote_slot(&mut self, slot: Slot) -> Result<()> {
-        let locations = match self.slots.get(&slot) {
-            Some(meta) if meta.store.is_spilled() => meta.store.locations(),
-            _ => return Ok(()),
-        };
-        if locations.is_empty() {
-            // Spilled bookkeeping with no persisted payloads (e.g. a coding-only
-            // slot) — just flip it back to resident so future data lands in RAM.
-            if let Some(meta) = self.slots.get_mut(&slot) {
-                meta.store = SlotStore::Resident(BTreeMap::new());
-            }
-            self.resident_slots.insert(slot);
-            return Ok(());
-        }
-        self.writer.flush()?;
-        let payloads = read_payloads(&self.segments_dir, &locations)?;
-        let mut map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-        let mut bytes = 0u64;
-        for payload in payloads {
-            let Some(index) = layout::get_index(&payload) else {
-                continue;
-            };
-            bytes += payload.len() as u64;
-            map.insert(index, payload);
-        }
-        self.remove_slot_locations(&locations)?;
-        if let Some(meta) = self.slots.get_mut(&slot) {
-            meta.store = SlotStore::Resident(map);
-        }
-        self.resident_bytes = self.resident_bytes.saturating_add(bytes);
-        self.resident_slots.insert(slot);
-        self.promotions = self.promotions.saturating_add(1);
-        Ok(())
+        self.pending_promotions.extend(candidates);
     }
 
     /// Adjust the maintained indexes for a slot being removed from the window
@@ -1433,14 +1480,45 @@ mod tests {
         assert!(window.disk_bytes() > 0, "slot 105 should spill in Zone C");
         assert_eq!(window.promotions_total(), 0);
 
-        // Advance the frontier so 105 enters Zone H.
+        // Advance the frontier so 105 enters Zone H. prune_below only QUEUES the
+        // promotion (index-only, feed-thread-cheap); the disk read runs in
+        // promote_pending — in bm that's the decode thread's loop.
         window.prune_below(104).unwrap();
+        assert_eq!(window.pending_promotions(), 1, "105 queued for promotion");
+        assert_eq!(window.promotions_total(), 0, "no I/O on the prune path");
+        window.promote_pending(usize::MAX).unwrap();
         assert_eq!(window.promotions_total(), 1, "105 should promote to Zone H");
+        assert_eq!(window.pending_promotions(), 0);
 
         let (_, decoded) = window.take_slot(105).unwrap().unwrap();
         assert_eq!(decoded, entries);
         // A resident take never counts a prefetch fault.
         assert_eq!(window.prefetch_faults_total(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unpromoted_zone_h_slot_is_served_by_the_take_slot_disk_fallback() {
+        let dir = temp_dir();
+        let config = WindowConfig {
+            ram_slots: 2,
+            ram_bytes: 1,
+        };
+        let window = ShredWindow::open(&dir, config, 100).unwrap();
+        let (_, data, entries) = build_shreds(105, 104, true, 0);
+        for shred in &data {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        window.prune_below(104).unwrap();
+        // Promotion queued but NOT drained (decode never ran): replay reaching
+        // the slot first must still get it, via the disk fallback + a counted
+        // prefetch fault (the design's restoring force).
+        let (_, decoded) = window.take_slot(105).unwrap().unwrap();
+        assert_eq!(decoded, entries);
+        assert_eq!(window.prefetch_faults_total(), 1);
+        // The stale hint expires harmlessly.
+        window.promote_pending(usize::MAX).unwrap();
+        assert_eq!(window.promotions_total(), 0);
         fs::remove_dir_all(dir).unwrap();
     }
 

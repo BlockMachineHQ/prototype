@@ -16,13 +16,18 @@ use crate::metrics::{
     DECODE_COMPLETED, DECODE_COMPLETION_DEPTH, DECODE_COMPLETION_DROPPED, DECODE_DUPLICATE,
     DECODE_HEARTBEAT, DECODE_IGNORED, DECODE_INSERTED, DECODE_PARSE_ERRORS, REPAIR_COMPLETED,
     REPAIR_COMPLETION_DROPPED, REPAIR_INSERTED, REPAIR_WINDOW_ERRORS, WINDOW_BYTES,
-    WINDOW_COMPLETE_SLOTS, WINDOW_INCOMPLETE_SLOTS, WINDOW_PREFETCH_FAULTS, WINDOW_PROMOTIONS,
-    WINDOW_RECOVERED, WINDOW_RESIDENT_BYTES, WINDOW_RESIDENT_SLOTS, WINDOW_SPAN_SLOTS,
+    WINDOW_COMPLETE_SLOTS, WINDOW_INCOMPLETE_SLOTS, WINDOW_PENDING_PROMOTIONS,
+    WINDOW_PREFETCH_FAULTS, WINDOW_PROMOTIONS, WINDOW_RECOVERED, WINDOW_RESIDENT_BYTES,
+    WINDOW_RESIDENT_SLOTS, WINDOW_SPAN_SLOTS,
 };
 use crate::window::{InsertResult, ShredWindow, SlotComplete, WindowError};
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const LOG_CADENCE: Duration = Duration::from_secs(5);
+/// Zone-H promotions drained per decode-loop iteration. Small so one pass never
+/// parks this thread on disk for long; the queue is lossless, so throughput
+/// comes from iteration frequency (per batch / per 500 ms tick), not batch size.
+const PROMOTE_PER_ITERATION: usize = 4;
 /// Bound on the repair->decode verified-shred hand-off. Sized like the socket
 /// EvictingSender (~1.2 KB/shred, ~80 MB worst-case): deep enough to absorb a
 /// response flood between decode iterations, bounded so a flood sheds at the
@@ -97,6 +102,7 @@ fn run(
     let g_window_resident_slots = gauge!(WINDOW_RESIDENT_SLOTS);
     let m_window_promotions = counter!(WINDOW_PROMOTIONS);
     let m_window_prefetch_faults = counter!(WINDOW_PREFETCH_FAULTS);
+    let g_window_pending_promotions = gauge!(WINDOW_PENDING_PROMOTIONS);
     let m_repair_inserted = counter!(REPAIR_INSERTED);
     let m_repair_completed = counter!(REPAIR_COMPLETED);
     let m_repair_window_errors = counter!(REPAIR_WINDOW_ERRORS);
@@ -133,6 +139,7 @@ fn run(
             g_window_resident_slots.set(resident_slots as f64);
             m_window_promotions.absolute(promotions);
             m_window_prefetch_faults.absolute(prefetch_faults);
+            g_window_pending_promotions.set(window.pending_promotions() as f64);
             tracing::info!(
                 window_bytes = disk_bytes,
                 resident_bytes,
@@ -209,6 +216,13 @@ fn run(
                 }
             }
             default(RECV_TIMEOUT) => {}
+        }
+
+        // Drain queued Zone-H promotions (disk→RAM prefetch) here — off the
+        // feed's critical path (prune_below only queues candidates now). Cheap
+        // when the queue is empty (one brief lock); active only in spill regimes.
+        if let Err(error) = window.promote_pending(PROMOTE_PER_ITERATION) {
+            tracing::warn!(%error, "zone-H promotion failed");
         }
     }
 }

@@ -87,6 +87,9 @@ pub const REPAIR_COMPLETION_DROPPED: &str = "bm_repair_completion_dropped_total"
 /// (bounded; full = shed — the shred is re-requested after the cooldown).
 pub const REPAIR_INSERT_DROPPED: &str = "bm_repair_insert_dropped_total";
 pub const REPAIR_INSERT_DEPTH: &str = "bm_repair_insert_channel_depth";
+/// Zone-H crossings queued by the feed's prune, awaiting the decode thread's
+/// disk->RAM promotion (spill-regime backlog; 0 in the soaked steady state).
+pub const WINDOW_PENDING_PROMOTIONS: &str = "bm_shred_pending_promotions";
 pub const REPAIR_IN_FLIGHT: &str = "bm_repair_in_flight";
 pub const REPAIR_VERIFIED_PEERS: &str = "bm_repair_verified_peers";
 pub const REPAIR_HEARTBEAT: &str = "bm_repair_heartbeat_total";
@@ -219,6 +222,10 @@ pub fn describe() {
     describe_counter!(
         WINDOW_PREFETCH_FAULTS,
         "take_slot disk faults for a not-yet-promoted Zone-H slot (should stay ~0)"
+    );
+    describe_gauge!(
+        WINDOW_PENDING_PROMOTIONS,
+        "Zone-H crossings queued for the decode thread's disk->RAM promotion (spill-regime backlog)"
     );
 
     describe_counter!(REPAIR_REQUESTS, "Repair requests sent");
