@@ -175,8 +175,16 @@ impl Segment {
     fn open(dir: &Path, id: u32, capacity: usize) -> Result<Self> {
         let path = dir.join(Self::filename(id));
         let file = OpenOptions::new().read(true).write(true).open(&path)?;
-        if file.metadata()?.len() < capacity as u64 {
-            file.set_len(capacity as u64)?;
+        // Segments are fully sized + fallocated at create, so a shorter file on
+        // restore is a torn/corrupt store — fail loud here (the store is a
+        // derived artifact; rebuild) instead of zero-extending and surfacing as
+        // a Malformed record mid-replay, far from the cause.
+        let on_disk = file.metadata()?.len();
+        if on_disk < capacity as u64 {
+            return Err(StoreError::Corrupt(format!(
+                "segment {} shorter than recorded capacity ({on_disk} < {capacity})",
+                path.display()
+            )));
         }
         // SAFETY: the store owns the segment files exclusively while open.
         let mut mmap = unsafe { MmapOptions::new().map_mut(&file)? };
@@ -739,8 +747,10 @@ impl Delta {
     }
 
     /// Write an account record and point `pubkey` at it, freeing the previous
-    /// slot (if any) after the repoint.
-    pub(crate) fn put(&self, pubkey: &[u8; 32], record: &[u8]) -> Result<()> {
+    /// slot (if any) after the repoint. Returns the pre-write index state
+    /// (`Some(true)` live, `Some(false)` tombstoned, `None` absent from the
+    /// delta) so the caller's len bookkeeping needs no second index probe.
+    pub(crate) fn put(&self, pubkey: &[u8; 32], record: &[u8]) -> Result<Option<bool>> {
         let (seg_arc, off, loc) = {
             let mut state = self.alloc.lock().unwrap();
             let (seg, off, loc) = state.alloc(&self.segments, record.len())?;
@@ -758,10 +768,11 @@ impl Delta {
             .write()
             .unwrap()
             .insert(*pubkey, loc);
+        let was_live = prev.as_ref().map(|loc| matches!(loc, Loc::Live { .. }));
         if let Some(prev) = prev {
             self.free_old(prev);
         }
-        Ok(())
+        Ok(was_live)
     }
 
     /// Tombstone `pubkey` (delete). The caller only calls this for a currently

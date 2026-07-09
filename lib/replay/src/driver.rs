@@ -1394,9 +1394,11 @@ impl ReplayDriver {
         // malformed compute-budget instruction set yields Err, dropping the tx
         // (not processed) exactly as agave's check does.
         let check_start = Instant::now();
+        // `ec` is hoisted once per entry — check_result previously re-acquired
+        // the epoch RwLock + Arc-bumped per transaction.
         let check_results: Vec<TransactionCheckResult> = txs
             .iter()
-            .map(|tx| self.check_result(tx, &env.recent_set, &env.next_durable_nonce))
+            .map(|tx| self.check_result(&ec, tx, &env.recent_set, &env.next_durable_nonce))
             .collect();
         let check_ns = elapsed_ns(check_start);
 
@@ -1534,11 +1536,11 @@ impl ReplayDriver {
     /// durable-nonce (nonce_address=Some), else `BlockhashNotFound`.
     fn check_result(
         &self,
+        ec: &EpochContext,
         tx: &SanitizedTransaction,
         recent_set: &HashSet<Hash>,
         next_durable_nonce: &DurableNonce,
     ) -> TransactionCheckResult {
-        let ec = self.epoch_ctx();
         let limits = ComputeBudgetInstructionDetails::try_from(tx.program_instructions_iter())
             .and_then(|details| {
                 details.sanitize_and_convert_to_compute_budget_limits(&ec.feature_set)
@@ -1815,25 +1817,37 @@ impl ReplayDriver {
         // and it lets the parent-value read (`store.get`, potentially a base/cache
         // miss — the dominant commit cost) run OUTSIDE the bankhash lock, in
         // parallel across handlers, instead of serializing every commit under it.
-        for (pubkey, new) in &writes {
-            let need_capture = {
-                let mut bh = lock_recover(&self.bankhash);
+        // Batched per ENTRY (not per write): one lock acquisition inserts the
+        // whole write-set into slot_final/touched and collects the first-writer
+        // subset, the parent-value reads (the dominant commit cost) run outside
+        // the lock, then one second acquisition records all captures. The old
+        // per-write form took the global bankhash Mutex 1-2x per account across
+        // all handlers (~5-10k lock ops/slot of cache-line ping-pong).
+        let mut need_capture: Vec<Pubkey> = Vec::new();
+        {
+            let mut bh = lock_recover(&self.bankhash);
+            for (pubkey, new) in &writes {
                 bh.slot_final.insert(*pubkey, new.clone());
                 bh.touched.insert(*pubkey);
-                !bh.slot_initial.contains_key(pubkey)
-            };
-            // First writer of this account this slot: capture its pre-slot value.
-            // Nothing is staged for it yet (this handler stages below, and no
-            // concurrent handler shares the pubkey), so the overlay read returns
-            // the parent value. A later same-account writer finds the key present
-            // and skips (the `entry`/`or_insert` guard is belt-and-suspenders —
-            // same-account writers never run concurrently).
-            if need_capture {
-                let prev = self.store.get(pubkey)?.map(|overlay| overlay.account);
-                lock_recover(&self.bankhash)
-                    .slot_initial
-                    .entry(*pubkey)
-                    .or_insert(prev);
+                if !bh.slot_initial.contains_key(pubkey) {
+                    need_capture.push(*pubkey);
+                }
+            }
+        }
+        // First writer of each account this slot: capture its pre-slot value.
+        // Nothing is staged for it yet (this handler stages below, and no
+        // concurrent handler shares a pubkey — same-account writers never run
+        // concurrently), so the overlay read returns the parent value. The
+        // `entry`/`or_insert` guard stays as belt-and-suspenders.
+        if !need_capture.is_empty() {
+            let mut prevs: Vec<(Pubkey, Option<AccountSharedData>)> =
+                Vec::with_capacity(need_capture.len());
+            for pubkey in &need_capture {
+                prevs.push((*pubkey, self.store.get(pubkey)?.map(|overlay| overlay.account)));
+            }
+            let mut bh = lock_recover(&self.bankhash);
+            for (pubkey, prev) in prevs {
+                bh.slot_initial.entry(pubkey).or_insert(prev);
             }
         }
         self.store.stage_commit(slot, writes)?;

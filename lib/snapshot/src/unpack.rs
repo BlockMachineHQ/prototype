@@ -28,6 +28,13 @@ use crate::manifest::parse_manifest_path;
 
 const LOG_EVERY_BYTES: u64 = 512 * 1024 * 1024;
 const LOG_EVERY_FILES: u64 = 500;
+/// Cap on the `Vec::with_capacity` pre-reservation for a single tar entry.
+/// The claimed `size` comes from the REMOTE peer's tar header — a hostile or
+/// corrupt value must not abort the process on allocation (the retry machinery
+/// exists to fail over to the next peer). Honest entries (append-vecs ≤ tens
+/// of MB, bank manifests ≤ a few hundred MB) stay under it, so the no-realloc
+/// behavior is unchanged; `read_to_end` grows as needed past the hint.
+const MAX_ENTRY_PREALLOC: u64 = 512 * 1024 * 1024;
 
 /// What a single archive walk yields beyond the scattered append-vec rows:
 /// the bank slot (max `snapshots/<slot>/`) and the raw bytes of the
@@ -83,7 +90,7 @@ pub(super) fn unpack_archive<R: Read>(
         // highest-slot one (the incremental archive's manifest wins over the
         // full's). Validation is deferred to the caller (parse_manifest_bytes).
         if let Some(manifest_slot) = parse_manifest_path(&path) {
-            let mut bytes = Vec::with_capacity(size as usize);
+            let mut bytes = Vec::with_capacity(size.min(MAX_ENTRY_PREALLOC) as usize);
             entry.read_to_end(&mut bytes)?;
             manifest = Some(match manifest {
                 Some((old_slot, old)) if old_slot >= manifest_slot => (old_slot, old),
@@ -96,7 +103,7 @@ pub(super) fn unpack_archive<R: Read>(
             continue;
         };
 
-        let mut bytes = Vec::with_capacity(size as usize);
+        let mut bytes = Vec::with_capacity(size.min(MAX_ENTRY_PREALLOC) as usize);
         entry.read_to_end(&mut bytes)?;
 
         sink.send((slot, id, bytes))

@@ -450,19 +450,17 @@ impl ShredWindow {
     /// `incomplete_above_root` index, so the resident working set `(root, root+K]`
     /// is served before any far-ahead Zone C slot, and leftover budget then
     /// pre-completes the nearest Zone C — all in O(max_slots·log N), never the old
-    /// O(N) whole-map scan under the lock. `heaviest_chain` is accepted for
-    /// caller-compatibility but no longer reorders targets: ascending-from-frontier
-    /// already prioritizes the canonical near-frontier chain. Pass empty slices
+    /// O(N) whole-map scan under the lock. Ascending-from-frontier already
+    /// prioritizes the canonical near-frontier chain (the old heaviest-chain
+    /// reorder was retired with the ring). Pass an empty `confirmed_chain`
     /// (bootstrap, no fork choice) for the legacy root-anchored blind probe.
     pub fn repair_targets(
         &self,
         max_slots: usize,
         max_missing_per_slot: usize,
         frontier_probe: usize,
-        heaviest_chain: &[Slot],
         confirmed_chain: &[Slot],
     ) -> Vec<RepairTarget> {
-        let _ = heaviest_chain;
         let inner = self.inner.lock().unwrap();
 
         // Provably-skipped interior of the confirmed chain + the confirmed tip
@@ -1271,11 +1269,11 @@ mod tests {
         let window = ShredWindow::open(&dir, ram_only(1024), 100).unwrap();
 
         // Without a probe an empty window has nothing to repair → no bootstrap.
-        assert!(window.repair_targets(128, 16, 0, &[], &[]).is_empty());
+        assert!(window.repair_targets(128, 16, 0, &[]).is_empty());
 
         // With a probe, the next N unknown slots above root become targets, each
         // a HighestWindowIndex(slot, 0) request to discover whether it exists.
-        let targets = window.repair_targets(128, 16, 4, &[], &[]);
+        let targets = window.repair_targets(128, 16, 4, &[]);
         let slots: Vec<_> = targets.iter().map(|target| target.slot).collect();
         assert_eq!(slots, vec![101, 102, 103, 104]);
         assert!(
@@ -1286,7 +1284,7 @@ mod tests {
 
         // max_slots still caps the total fan-out.
         let capped: Vec<_> = window
-            .repair_targets(2, 16, 4, &[], &[])
+            .repair_targets(2, 16, 4, &[])
             .iter()
             .map(|target| target.slot)
             .collect();
@@ -1304,7 +1302,7 @@ mod tests {
 
         // Probe targets the next unknown slots ABOVE the confirmed tip (105),
         // never re-probing the skipped 101-104.
-        let targets = window.repair_targets(128, 16, 4, &confirmed, &confirmed);
+        let targets = window.repair_targets(128, 16, 4, &confirmed);
         let slots: Vec<_> = targets.iter().map(|target| target.slot).collect();
         assert_eq!(slots, vec![106, 107, 108, 109]);
 
@@ -1322,7 +1320,7 @@ mod tests {
             let (_, data, _) = build_shreds(slot, slot - 1, false, 0);
             window.insert_payload(data[0].payload()).unwrap();
         }
-        let targets = window.repair_targets(3, 16, 1, &[], &[]);
+        let targets = window.repair_targets(3, 16, 1, &[]);
         let slots: Vec<_> = targets.iter().map(|t| t.slot).collect();
         // 101 (probe, just above root) then 105 then 140 — strictly ascending.
         assert_eq!(slots, vec![101, 105, 140]);

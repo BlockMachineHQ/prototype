@@ -381,9 +381,18 @@ where
     let join_res = writer.join();
     bm_metrics::set_stage(bm_metrics::stage::EXTRACT, false);
 
+    // Surface the scatter thread's error FIRST: when the consumer dies (e.g.
+    // disk full landing an append-vec), the feeder's `send` fails with the
+    // uninformative "extract sink closed" — evaluating feed_res first shadowed
+    // the root cause and sent the operator retrying peers against a full disk.
+    let (total, registry) = match join_res {
+        Err(_) => anyhow::bail!("scatter writer panicked"),
+        Ok(Err(scatter_err)) => {
+            return Err(scatter_err).context("scatter thread failed (root cause)");
+        }
+        Ok(Ok(ok)) => ok,
+    };
     let (bank_slot, manifest) = feed_res?;
-    let (total, registry) = join_res
-        .map_err(|_| anyhow::anyhow!("scatter writer panicked"))??;
 
     bm_metrics::set_phase(bm_metrics::Phase::BaseIndex);
     bm_metrics::set_stage(bm_metrics::stage::BASE_INDEX, true);

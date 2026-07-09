@@ -308,8 +308,15 @@ impl AccountsStore {
                 write.executable,
                 write.data,
             );
-            let present_before = self.present(&write.pubkey);
-            self.delta.put(write.pubkey.as_array(), &encoded)?;
+            // `put` returns the pre-write delta state, so the old per-write
+            // `present()` probe (an extra shard read-lock + a base bisect for
+            // every delta-absent key) is gone; only a key absent from the delta
+            // consults the base.
+            let prev = self.delta.put(write.pubkey.as_array(), &encoded)?;
+            let present_before = match prev {
+                Some(live) => live,
+                None => self.base_contains(&write.pubkey),
+            };
             if !present_before {
                 self.delta.add_extra_len(1);
             }

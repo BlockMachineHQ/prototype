@@ -157,7 +157,7 @@ fn report(
     }
 
     // Snapshot fork-choice state.
-    let (root, confirmed_tip, heaviest_tip, tracked, confirmed_chain, heaviest_chain, threshold) = {
+    let (root, confirmed_tip, heaviest_tip, tracked, confirmed_chain, threshold) = {
         let fc = fork_choice.lock().unwrap();
         (
             fc.root(),
@@ -165,7 +165,6 @@ fn report(
             fc.heaviest_tip(),
             fc.tracked_slots(),
             fc.confirmed_chain_from_root(),
-            fc.heaviest_chain_from_root(),
             fc.threshold(),
         )
     };
@@ -188,14 +187,13 @@ fn report(
     // construction (confirmed_child is unique); assert to catch any regression.
     debug_assert!(confirmed_chain.windows(2).all(|w| w[0] < w[1]));
 
-    // What repair WOULD request right now (sent nowhere) — shows the heaviest /
+    // What repair WOULD request right now (sent nowhere) — shows the
     // confirmed-chain steering in action.
     let would_be_targets = window
         .repair_targets(
             REPAIR_TARGET_SLOTS,
             REPAIR_MAX_MISSING,
             REPAIR_FRONTIER_PROBE,
-            &heaviest_chain,
             &confirmed_chain,
         )
         .len();

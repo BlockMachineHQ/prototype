@@ -861,15 +861,22 @@ fn harvest_votes(
         }
         match window.peek_entries(slot) {
             Ok(Some(entries)) => {
+                // Parse first, lock last: vote-tx parsing deep-clones ~0.5-1 KB
+                // per candidate vote (oracle.rs's owned-Transaction bridge) and a
+                // block is majority votes — doing it under the fork-choice mutex
+                // held the repair thread's 10 Hz tick behind bincode work. The
+                // vote set and its order are identical either way.
+                let votes: Vec<(Pubkey, Slot)> = entries
+                    .iter()
+                    .flat_map(|entry| entry.transactions.iter())
+                    .filter_map(|tx| {
+                        oracle::vote_bank_hash_versioned(tx)
+                            .map(|(voter, voted_slot, _hash)| (voter, voted_slot))
+                    })
+                    .collect();
                 let mut fc = fork_choice.lock().unwrap();
-                for entry in &entries {
-                    for tx in &entry.transactions {
-                        if let Some((voter, voted_slot, _hash)) =
-                            oracle::vote_bank_hash_versioned(tx)
-                        {
-                            fc.add_vote(voter, voted_slot);
-                        }
-                    }
+                for (voter, voted_slot) in votes {
+                    fc.add_vote(voter, voted_slot);
                 }
                 drop(fc);
                 harvested.insert(slot);

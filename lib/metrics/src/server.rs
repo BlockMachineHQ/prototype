@@ -3,7 +3,7 @@
 //! serially, so no thread-per-connection). HTTP/1.0, `Connection: close`.
 //! Read/write timeouts keep a slow scraper from parking the accept thread.
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,7 +77,11 @@ fn handle(stream: TcpStream, collector: &Collector) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
 
-    let mut reader = BufReader::new(stream.try_clone()?);
+    // Cap total request bytes: this port defaults to 0.0.0.0, and an unbounded
+    // read_line would let a client streaming bytes without '\n' (staying under
+    // the per-read timeout) grow the String without bound. A real scrape
+    // request is <100 bytes; past the cap the connection is dropped.
+    let mut reader = BufReader::new(stream.try_clone()?.take(8192));
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
 

@@ -47,9 +47,30 @@ impl GossipTable {
         let id_pk = id_kp.pubkey();
         tracing::info!(id = %id_pk, "identity");
 
-        // Fetch the shred version
-        let shred_version = solana_net_utils::get_cluster_shred_version(&entrypoints[0])
-            .map_err(|e| std::io::Error::other(format!("version: {e}")))?;
+        // Fetch the shred version. Try every entrypoint in order (agave's
+        // validator does the same): with the default 3-entry mainnet list, one
+        // dead entrypoint must not fail bootstrap while the others are up.
+        if entrypoints.is_empty() {
+            return Err(std::io::Error::other(
+                "no gossip entrypoints provided; cannot discover the cluster shred version",
+            ));
+        }
+        let shred_version = entrypoints
+            .iter()
+            .find_map(|entrypoint| {
+                match solana_net_utils::get_cluster_shred_version(entrypoint) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        tracing::warn!(%entrypoint, error = %e, "shred-version probe failed");
+                        None
+                    }
+                }
+            })
+            .ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "no entrypoint answered the shred-version probe (tried {entrypoints:?})"
+                ))
+            })?;
 
         tracing::info!(shred_version, "discovered cluster shred_version");
 

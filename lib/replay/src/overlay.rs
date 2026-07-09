@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{Builder, JoinHandle};
 
 use ::metrics::counter;
 use bm_store::{AccountView, AccountWrite, AccountsStore, Checkpoint, Result as StoreResult};
 use crossbeam_channel::{Receiver, Sender};
-use solana_account::{AccountSharedData, ReadableAccount, WritableAccount};
+use solana_account::{AccountSharedData, ReadableAccount};
 use solana_clock::Slot;
 use solana_pubkey::Pubkey;
 use thiserror::Error;
@@ -54,6 +54,9 @@ struct OverlayInner {
     /// commits to one `commit_slot` per slot. Only the single feed thread
     /// touches it.
     pending: Mutex<PendingSlot>,
+    /// Fast-path flag for `check_flush_error` (checked per entry commit): the
+    /// worker stores the message under `flush_error` FIRST, then sets this.
+    flush_failed: AtomicBool,
     flush_error: Mutex<Option<String>>,
     /// W2 base read cache (agave `ReadOnlyAccountsCache`). `None` disables it —
     /// the A/B baseline. Caches durable base-store values, invalidated on write.
@@ -134,6 +137,7 @@ impl OverlayStore {
             max_hot_accounts,
             writes: RwLock::new(HashMap::new()),
             pending: Mutex::new(PendingSlot::default()),
+            flush_failed: AtomicBool::new(false),
             flush_error: Mutex::new(None),
             read_cache,
             read_stats: ReadStats::default(),
@@ -257,7 +261,9 @@ impl OverlayStore {
             None => pending.slot = Some(slot),
             // The feed replays one slot at a time and seals it before preparing
             // the next, so every stage between two seals is for the same slot.
-            Some(current) => debug_assert_eq!(
+            // Slot-granular durability is the resume-safety boundary — a
+            // violation here is a bm bug that must halt, not proceed silently.
+            Some(current) => assert_eq!(
                 current, slot,
                 "stage_commit for slot {slot} while slot {current} is unsealed"
             ),
@@ -311,7 +317,7 @@ impl OverlayStore {
         self.check_flush_error()?;
 
         let mut pending = self.inner.pending.lock().unwrap();
-        debug_assert!(
+        assert!(
             pending.slot.is_none() || pending.slot == Some(slot),
             "seal_slot({slot}) but pending slot is {:?}",
             pending.slot
@@ -338,6 +344,11 @@ impl OverlayStore {
     }
 
     pub fn check_flush_error(&self) -> Result<()> {
+        // Called per entry commit — the steady state is "no error", which must
+        // stay a single atomic load, not a mutex round-trip.
+        if !self.inner.flush_failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
         match self.inner.flush_error.lock().unwrap().clone() {
             Some(error) => Err(OverlayError::FlushFailed(error)),
             None => Ok(()),
@@ -383,7 +394,10 @@ fn run_flush_worker(inner: Arc<OverlayInner>, rx: Receiver<FlushRequest>) {
     // no periodic shrink/repack pass — capacity plateaus toward the live set.
     while let Ok(request) = rx.recv() {
         if let Err(error) = flush_request(&inner, request) {
+            // Message first, flag second (Release pairs with the Acquire load
+            // in check_flush_error's fast path).
             *inner.flush_error.lock().unwrap() = Some(error.to_string());
+            inner.flush_failed.store(true, Ordering::Release);
             break;
         }
     }
@@ -478,14 +492,18 @@ fn mark_durable_and_evict(
 }
 
 fn account_from_view(view: AccountView, slot: Slot) -> OverlayAccount {
-    let mut account = AccountSharedData::new_rent_epoch(
-        view.lamports,
-        view.data.len(),
-        &view.owner,
-        view.rent_epoch,
-    );
-    account.set_data_from_slice(&view.data);
-    account.set_executable(view.executable);
+    // Move the store's owned data Vec straight into the account — one memcpy
+    // total on the read path. The previous new_rent_epoch + set_data_from_slice
+    // form paid three passes (store copy, zero-fill alloc, re-copy) per read.
+    // Field-for-field identical result: From<Account> wraps the Vec and sets
+    // exactly lamports/data/owner/executable/rent_epoch.
+    let account = AccountSharedData::from(solana_account::Account {
+        lamports: view.lamports,
+        data: view.data,
+        owner: view.owner,
+        executable: view.executable,
+        rent_epoch: view.rent_epoch,
+    });
     OverlayAccount {
         account,
         slot,
@@ -496,6 +514,8 @@ fn account_from_view(view: AccountView, slot: Slot) -> OverlayAccount {
 #[cfg(test)]
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    use solana_account::WritableAccount;
 
     use super::*;
 
@@ -596,6 +616,7 @@ mod tests {
             max_hot_accounts: 1,
             writes: RwLock::new(HashMap::new()),
             pending: Mutex::new(PendingSlot::default()),
+            flush_failed: AtomicBool::new(false),
             flush_error: Mutex::new(None),
             read_cache: Some(ReadCache::new(1 << 20)),
             read_stats: ReadStats::default(),
@@ -648,6 +669,7 @@ mod tests {
             max_hot_accounts: 1024,
             writes: RwLock::new(HashMap::new()),
             pending: Mutex::new(PendingSlot::default()),
+            flush_failed: AtomicBool::new(false),
             flush_error: Mutex::new(None),
             read_cache: None,
             read_stats: ReadStats::default(),

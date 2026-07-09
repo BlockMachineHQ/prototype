@@ -612,20 +612,16 @@ fn send_repair_requests(
     // skipped slot number forever. The two locks never nest: we drop fork choice
     // before `repair_targets` takes the window lock. Empty when fork choice is
     // absent (bootstrap repair), preserving the legacy root-anchored blind probe.
-    let (heaviest_chain, confirmed_chain) = fork_choice
-        .map(|fc| {
-            let guard = fc.lock().unwrap();
-            (
-                guard.heaviest_chain_from_root(),
-                guard.confirmed_chain_from_root(),
-            )
-        })
+    // (The old heaviest_chain_from_root() walk here was dead weight: its result
+    // was ignored by repair_targets, and the walk is O(lag-depth) tree hops under
+    // the mutex the feed contends — removed by the 2026-07-09 audit.)
+    let confirmed_chain = fork_choice
+        .map(|fc| fc.lock().unwrap().confirmed_chain_from_root())
         .unwrap_or_default();
     let targets = window.repair_targets(
         config.max_target_slots,
         MAX_MISSING_PER_SLOT,
         config.frontier_probe_slots,
-        &heaviest_chain,
         &confirmed_chain,
     );
     record_repair_targets(&targets, stats);

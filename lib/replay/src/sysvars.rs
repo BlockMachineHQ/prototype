@@ -268,8 +268,16 @@ fn sysvar_account<T: serde::Serialize>(
     size_of: usize,
     rent: &Rent,
 ) -> AccountSharedData {
-    let serialized = bincode::serialize(value).expect("serialize sysvar");
-    sysvar_account_from_bytes(template, &serialized, size_of, rent)
+    // Serialize straight into the zero-filled golden-size buffer (bincode
+    // writes from offset 0, the tail stays zero), then MOVE the buffer into
+    // the account. The old serialize → copy-into-zeroed → set_data_from_slice
+    // chain paid three passes over the bytes (131 KB × 3 per slot for
+    // SlotHistory alone); the produced account bytes are identical.
+    let serialized_len =
+        bincode::serialized_size(value).expect("serialize sysvar") as usize;
+    let mut data = vec![0u8; size_of.max(serialized_len)];
+    bincode::serialize_into(&mut data[..serialized_len], value).expect("serialize sysvar");
+    finish_sysvar_account(template, data, rent)
 }
 
 /// As `sysvar_account`, but for a value already serialized to bytes (the
@@ -283,16 +291,30 @@ fn sysvar_account_from_bytes(
     let data_len = size_of.max(serialized.len());
     let mut data = vec![0u8; data_len];
     data[..serialized.len()].copy_from_slice(serialized);
+    finish_sysvar_account(template, data, rent)
+}
 
+/// Shared tail of `create_account_with_fields`: wrap the finished data buffer
+/// (moved, not re-copied) with the rent-adjusted lamports + sysvar owner.
+fn finish_sysvar_account(
+    template: &AccountSharedData,
+    data: Vec<u8>,
+    rent: &Rent,
+) -> AccountSharedData {
     // A pre-existing account would never be missing here (the snapshot carries
     // every sysvar), so the template's lamports/rent_epoch are the inherited
     // fields; `1` is agave's RENT_UNADJUSTED_INITIAL_BALANCE fallback.
     let inherited_lamports = template.lamports().max(1);
-    let lamports = rent.minimum_balance(data_len).max(inherited_lamports);
+    let lamports = rent.minimum_balance(data.len()).max(inherited_lamports);
 
-    let mut account = AccountSharedData::new(lamports, 0, &sysvar::id());
-    account.set_data_from_slice(&data);
-    account
+    // rent_epoch 0 as before (the lattice does not hash it); executable false.
+    AccountSharedData::from(solana_account::Account {
+        lamports,
+        data,
+        owner: sysvar::id(),
+        executable: false,
+        rent_epoch: 0,
+    })
 }
 
 /// Parse the RecentBlockhashes sysvar account into a newest-first ring of

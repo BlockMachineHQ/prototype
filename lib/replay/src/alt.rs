@@ -63,25 +63,42 @@ impl StoreAddressLoader {
         let lookup_table = AddressLookupTable::deserialize(account.data())
             .map_err(|_| AddressLoaderError::InvalidAccountData)?;
 
-        // `lookup` runs is_active + active-addresses-len gating, then maps each
-        // index, returning InvalidLookupIndex if any is out of the active range.
-        let mut writable = lookup_table
-            .lookup(
+        // agave 4.1 `load_lookup_table_addresses_into` shape
+        // (accounts-db/src/accounts.rs:124-157): `lookup_iter` runs the same
+        // is_active + active-addresses-len gating as `lookup`, then reserve +
+        // push straight into the output — no intermediate Vec per index list,
+        // and identical InvalidLookupIndex semantics on any out-of-range index.
+        let writable_addresses = lookup_table
+            .lookup_iter(
                 self.current_slot,
                 &lookup.writable_indexes,
                 &self.slot_hashes,
             )
             .map_err(into_address_loader_error)?;
-        let mut readonly = lookup_table
-            .lookup(
+        let readonly_addresses = lookup_table
+            .lookup_iter(
                 self.current_slot,
                 &lookup.readonly_indexes,
                 &self.slot_hashes,
             )
             .map_err(into_address_loader_error)?;
 
-        loaded.writable.append(&mut writable);
-        loaded.readonly.append(&mut readonly);
+        loaded.writable.reserve(lookup.writable_indexes.len());
+        loaded.readonly.reserve(lookup.readonly_indexes.len());
+        for address in writable_addresses {
+            loaded.writable.push(
+                address
+                    .ok_or(AddressLookupError::InvalidLookupIndex)
+                    .map_err(into_address_loader_error)?,
+            );
+        }
+        for address in readonly_addresses {
+            loaded.readonly.push(
+                address
+                    .ok_or(AddressLookupError::InvalidLookupIndex)
+                    .map_err(into_address_loader_error)?,
+            );
+        }
         Ok(())
     }
 }

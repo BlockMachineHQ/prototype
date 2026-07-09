@@ -177,8 +177,19 @@ impl Store {
             let unaligned = STORE_META_OVERHEAD
                 .checked_add(data_len_usize)
                 .ok_or_else(|| anyhow::anyhow!("av {slot}.{av_id}: data_len overflow"))?;
+            // A record whose header passed the zero-sentinel check but whose
+            // data runs past EOF is a truncated/corrupt append-vec, NOT a
+            // legitimate end (the preallocated tail is zero-filled and already
+            // caught by the sentinel above). Silently stopping here would lose
+            // this account and every one after it, surfacing much later as a
+            // bank-hash divergence far from the cause (the 2026-07-03 RCA
+            // class) — fail loud so the fetch retries the next peer instead.
             if off + unaligned > buf.len() {
-                break;
+                anyhow::bail!(
+                    "av {slot}.{av_id}: record at offset {off} claims {data_len} data bytes \
+                     past end of file ({} bytes)",
+                    buf.len()
+                );
             }
             let stored_size = bytes::u64_align(unaligned);
 

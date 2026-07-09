@@ -163,8 +163,10 @@ impl ReadCache {
         let new_size = account_size(&account);
         let ts = self.inner.timestamp();
         let mut shard = self.inner.shard(&pubkey).lock().unwrap();
-        let old_size = shard.get(&pubkey).map(|e| account_size(&e.account));
-        shard.insert(
+        // Single hash lookup (agave uses the entry API the same way,
+        // read_only_accounts_cache.rs:206-219): the returned old entry gives the
+        // size delta, and its Arc drop happens after the guard is released.
+        let old = shard.insert(
             pubkey,
             CacheEntry {
                 account,
@@ -172,6 +174,7 @@ impl ReadCache {
             },
         );
         drop(shard);
+        let old_size = old.map(|e| account_size(&e.account));
         match old_size {
             Some(old) => {
                 // Net delta; avoids underflow on the AtomicUsize.
