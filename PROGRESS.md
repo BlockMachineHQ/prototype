@@ -4,7 +4,7 @@ Living status of the `bm` substrate prototype. This file is the **current plane
 state** of the work, so a fresh session starts here. For *how it is built* read
 [`CLAUDE.md`](CLAUDE.md); for *why* read `docs/design/` (design history, bannered).
 
-**Last updated:** 2026-07-09 (agave 4.0.0-beta.7 → 4.1.1 migration — soaked + PROMOTED to `wip`)
+**Last updated:** 2026-07-10 (D1 parent-capture-at-load landed + soaking; epoch line E0–E2 and the 2026-07-09 audit batches on `wip`; serving layer moved to the `wip-yellowstone` line)
 
 > **Branch note.** The agave **4.1.1** migration has **LANDED on `wip`**: it builds
 > clean (`cargo build --workspace`, 0 warnings), passes unit tests (`bm-replay`
@@ -30,7 +30,11 @@ at the tip with `mismatched = 0`** (`docs/reports/2026-07-05-wip-replay-s1-s2-so
 and transient tx spikes were absorbed with bounded **~70-slot** wobbles — the prior
 7.8 k-slot death spiral is gone. The serial `sanitize_verify` prefix collapsed from
 125 ms → ~10–40 ms/slot; the residual serial cost is the **~10–13% feed-dispatch
-loop** (S5 instrument), the **S4 cross-slot-pipeline** target. The shred window is a
+loop** (S5 instrument), the **S4 cross-slot-pipeline** target. **D1** (parent capture
+at SVM load — the agave `inspect_account` port, `6e3a901`, soaking) has since deleted
+the commit path's parent `store.get`s (~13% of all store reads). Replay **crosses
+epoch boundaries** (E0–E2 + the E2b commission snapshot; unported reward gates halt
+loud, never diverge). The shred window is a
 **frontier-anchored RAM-resident ring** (`70fbede`) that never disk-spills at the
 frontier.
 
@@ -132,6 +136,31 @@ min** from a wiped disk.
 
 ## Recent
 
+- [x] **D1 — parent capture at load LANDED** (`6e3a901`, 2026-07-09, soaking):
+      `StoreCallback::inspect_account` is a verbatim port of agave
+      `inspect_account_for_accounts_lt_hash` (`accounts_lt_hash.rs:284`) — each
+      writable loaded account's pre-slot state is captured first-seen-wins during
+      SVM loading, and commit reads the lattice parent from the capture instead of
+      a per-write `store.get` (~13% of all store reads deleted; one bankhash-lock
+      acquisition per SVM entry; a capture miss is a fail-loud panic). Salvaged
+      from the retired `wip-replay-optimize` line — its D2 (single-owner commit)
+      was **rejected** (agave commits on handlers; it would grow the feed-dispatch
+      residual) and its D3/S4 findings folded into `wip-replay-execute-path.md`.
+      The soak rides to the **999→1000** boundary — also the first live E2b crossing.
+- [x] **2026-07-09 cleanup/contention audit + hot-path batches** (`wip`,
+      `docs/reports/2026-07-09-cleanup-audit.md`): overlay incremental eviction
+      index (no O(hot) scan under the write lock), RS-recovery outside the window
+      mutex + the agave `consumed` completion counter, bounded repair→decode
+      hand-off (decode is the single window inserter), Zone-H promotions off the
+      feed thread, `apply_writes` bankhash-lock batching, plus dead-code removal
+      and stale-docs corrections.
+- [x] **Epoch-boundary line E0–E2 PROMOTED to `wip`** (rebased onto 4.1.1 as
+      `wip-replay-epoch-41`, fast-forwarded, lineage branches deleted): swappable
+      per-epoch `EpochContext`, cross-boundary ingest + `advance_epoch`,
+      partitioned epoch rewards; a **live 998→999 crossing replayed with
+      `mismatched=0`** (`docs/reports/2026-07-08-epoch-boundary-live-soak.md`).
+      **E2b (`delay_commission_updates`) PORTED** (`a429527`) — awaiting the 999+
+      boundary soak.
 - [x] **Replay execute-path line S1+S2+S3+S5+F3 LANDED + soaked** (`wip`, 2026-07-06,
       `docs/reports/2026-07-05-wip-replay-s1-s2-soak.md`). **S1** — verify-overlap +
       PoH entry-hash chain + `verify_ticks` (cumulative tick-height, handles skipped
@@ -216,8 +245,8 @@ behind `Bank`. A ~20.5 h Jito cold-start soak held `lag=0` with `mismatched=0` a
 - **SIMD-0232 `custom_commission_collector`** fee-collector path — port only if a soak
   shows the feature active in the target epoch (fail-loud until then).
 - **(optional)** upstream a `Bank`-free `recover` to anza → retire the fork.
-- **Re-integrate `wip-replay-epoch`** onto the 4.1.1 baseline (rebase the epoch line
-  forward now that 4.1 is the `wip` state).
+- **Re-integrate `wip-replay-epoch`** — **DONE**: rebased as `wip-replay-epoch-41`
+  and promoted to `wip` (E0–E2; lineage branches deleted).
 
 **LANDED — replay execute-path line S1+S2+S3+S5+F3** (`wip` @ soak-validated;
 `docs/design/wip-replay-execute-path.md`, `docs/reports/2026-07-05-wip-replay-s1-s2-soak.md`):
@@ -252,11 +281,16 @@ data, not a stale estimate; the high-value form needs driver per-slot double-buf
    E1 ingest-across → E2 partitioned rewards → E3 feature activation → E4 stakes recompute
    → E5 soak). Within-epoch replay stays bit-faithful; at a boundary that still needs an
    unported reward feature gate the reward calc **halts loud** rather than diverging.
-   **E2 is blocked by `delay_commission_updates`** (active at epoch 999+; the prior-epoch
-   commission snapshot isn't sourced yet — agave `calculation.rs:545`), so a boundary
-   crossing halts at the E2 fail-loud guard. A fresh 4.1.1 cold-start soak riding to the
-   **999→1000** boundary (slot 432,000,000) is validating E1 live; a clean crossing waits
-   on the `delay_commission_updates` port (next line).
+   A **live 998→999 crossing replayed with `mismatched=0`**
+   (`docs/reports/2026-07-08-epoch-boundary-live-soak.md`). **E2b
+   (`delay_commission_updates`, active at epoch 999+) is PORTED** (`a429527` — the
+   prior-epoch commission snapshot feeding the reward split, agave
+   `calculation.rs:487-501`) but not yet soak-validated across a 999+ boundary; the
+   guard now halts only if the manifest lacks epoch stakes for the rewarded epoch,
+   and the one remaining unported reward gate is
+   `stake_minimum_delegation_for_rewards` (fail-loud assert in `driver.rs`). The D1
+   soak (2026-07-09→10) is riding to the **999→1000** boundary (slot 432,000,000) —
+   the first live E2b crossing.
 
 Robustness / productization (surfaced by the 2026-06-29 runs):
 
@@ -268,9 +302,12 @@ Robustness / productization (surfaced by the 2026-06-29 runs):
    single mis-sent `send-keys C-c`, as happened 2026-06-29) loses everything since
    the last clean exit and re-catches-up. A periodic `state.bin` flush + a graceful
    drain signal make restarts cheap and safe.
-6. **Serving layer (gRPC)** — stand up the Yellowstone streaming server over the
-   confirmed frontier (proto types compile in `lib/wire`; nothing serves them). The
-   "becomes a product" surface.
+6. **Serving layer (gRPC)** — now the **`wip-yellowstone` line**: Yellowstone
+   `geyser.proto` egress over the oracle-verified `seal_slot` tap + a
+   processed-commitment tip hybrid (design doc on that branch). Supersedes the
+   retired `wip-wire` `bm.stream.v1` line, inheriting its tap/transport mechanisms
+   (`docs/design/bm-stream-egress.md`; the unmerged implementation is archived at
+   the local tag `archive/wip-wire`). The "becomes a product" surface.
 
 Deferred: a shred-derived tip metric (today the tip is a gossip-vote stake-weighted
 proxy).

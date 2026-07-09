@@ -56,8 +56,12 @@ entry-hash chain + `verify_ticks` (the 125 ms/slot `sanitize_verify` prefix coll
 to ~10–40 ms), and **S2** moved commit onto the handler threads (off the feed critical
 path). A ~19 h / **170 k-slot live-mainnet soak held `lag=0` at the tip with
 `mismatched=0`**, and transient tx spikes were absorbed with bounded ~70-slot wobbles
-(vs a prior 7.8 k-slot excursion). The residual serial cost is now the **~10–13%
-feed-dispatch loop** (`bm_replay_feed_dispatch_ns_total`, S5) — the target of the next
+(vs a prior 7.8 k-slot excursion). **D1 then removed the commit path's parent reads**
+(`6e3a901`, soak-gated): each writable account's pre-slot state is captured at SVM
+load via the agave `inspect_account` port, deleting the per-write parent `store.get`
+(~13% of all store reads) — salvaged from the retired `wip-replay-optimize` line. The
+residual serial cost is the **~10–13% feed-dispatch loop**
+(`bm_replay_feed_dispatch_ns_total`, S5) — the target of the next
 lever, **S4 cross-slot pipeline** (designed, gated on this soak's data). Replay now
 **crosses epoch boundaries** (E0–E2 landed: swappable per-epoch `EpochContext`,
 cross-boundary shred ingest + `advance_epoch`, partitioned rewards incl. the E2b
@@ -71,8 +75,12 @@ Bootstrap is a **pure-pipe streaming extract** — the `.tar.zst` never lands on
 **re-resolves the freshest incremental after the full extracts** (dodges the
 discovery-incremental 404 + lands replay near tip; see "Runtime phases" + the
 2026-06-29 report). Cold-start-to-live ≈ **~40 min** from a wiped disk. There is no
-gRPC server today; the Yellowstone proto types still compile via `lib/wire` for an
-eventual streaming binary, but nothing serves them.
+gRPC server today; the Yellowstone proto types still compile via `lib/wire`, but
+nothing serves them. The serving layer is the **`wip-yellowstone` line**: Yellowstone
+`geyser.proto` egress over the oracle-verified `seal_slot` tap + a
+processed-commitment tip hybrid (design doc on that branch; it supersedes the
+retired `wip-wire` line's `bm.stream.v1` surface while inheriting its
+tap/transport mechanisms — see `docs/design/bm-stream-egress.md`).
 
 ## Branch structure
 
@@ -85,9 +93,11 @@ Three tiers, promotion flows left→right as work hardens:
   liveness/throughput regression is allowed to surface here (that's the point) and
   is documented in `docs/reports/` before promotion to `main`.
 - **`wip-<feature>`** — **implementation + design-in-progress** for one feature
-  line (e.g. the retired `wip-storage`, `wip-wire`). Carries the design doc under
-  `docs/design/` and the code until it's ready to merge into `wip`. Deleted once
-  fully merged.
+  line (currently `wip-yellowstone`; retired: `wip-storage`, `wip-wire`,
+  `wip-replay-optimize`). Carries the design doc under `docs/design/` and the code
+  until it's ready to merge into `wip`. Deleted once fully merged (or, if
+  superseded, once anything worth salvaging has been — `wip-wire`'s unmerged
+  lib/stream + seal_slot-tap code survives at the local tag `archive/wip-wire`).
 
 The agave `4.0.0-beta.7` → `4.1.1` migration has **LANDED on `wip`** (host-soaked,
 `mismatched=0`). It carries its own agave fork (`BlockMachineHQ/agave` @
@@ -319,7 +329,9 @@ lib/
                          Serves Arc-clones, not re-deserializes. --read-cache-bytes (0 disables). 88% hit on mainnet.
     src/driver.rs        ReplayDriver — a solana-svm TransactionBatchProcessor (real active FeatureSet, NOT
                          all_enabled). execute_entry → load_and_execute; commit_group stages to overlay in entry
-                         order + captures each account's pre/post state. mix_slot_delta folds the accounts-delta
+                         order + records each account's net post-state (the pre-slot parent comes from D1's
+                         load-time capture — no commit-path store.get; non-SVM sysvar/fee/reward writes keep a
+                         store.get fallback). mix_slot_delta folds the accounts-delta
                          lattice ONCE at freeze (W1, agave calculate_delta_lt_hash). prepare_slot synthesizes
                          sysvars + advances the processor's (slot,epoch) via new_from (bpf-loader slot assert).
     src/sysvars.rs       SlotSysvars — per-slot Clock/SlotHashes/recent_blockhashes, mirroring agave prepare_for_block_execution.
@@ -339,7 +351,10 @@ lib/
                          writable sets → parallel, commit in order). Feeds BOTH the dataflow scheduler (contexts) and
                          the BSP path (schedule_levels); critical_path_dag_ns is the true-DAG ceiling measurement.
     src/callback.rs      StoreCallback — TransactionProcessingCallback loading accounts from the overlay; also
-                         precompile is_precompile/process_precompile gating.
+                         precompile is_precompile/process_precompile gating. D1: inspect_account captures each
+                         writable loaded account's pre-slot state first-seen-wins (verbatim agave
+                         inspect_account_for_accounts_lt_hash, accounts_lt_hash.rs:284) — the lattice parent,
+                         harvested into EntryExec so commit needs no parent store.get.
     src/alt.rs           StoreAddressLoader — resolves v0 ALT accounts; a missing ALT yields LookupTableAccountNotFound.
     src/bankhash.rs      Bank-hash byte-identical to agave 4.1.1: the bank hash IS the accounts lattice hash
                          (no Merkle delta). One 2 KiB accumulator seeded from the manifest's accounts_lt_hash.
@@ -495,9 +510,13 @@ Prose docs live under `docs/`:
    near-frontier shred ring + disk prefetch-overflow + repair aligned to the working
    set — fixed the 2026-07-04 shred-window death-spiral so replay never starves,
    validated by the 2026-07-05 soak), `wip-replay-execute-path.md` (S1–S5 execute-path
-   line, S1+S2 landed + soaked), `agave-4.1-migration.md` (the landed 4.1.1 migration +
+   line, S1+S2+D1 landed + soaked; its S4 section carries the salvaged
+   `wip-replay-optimize` findings), `agave-4.1-migration.md` (the landed 4.1.1 migration +
    fork runbook), `epoch-boundary-replay.md` (the E0–E4 epoch line, E0–E2 landed),
-   `bm-stream-egress.md` (the `wip-wire` confirmed-state gRPC egress line),
+   `bm-stream-egress.md` (the confirmed-state gRPC egress — its `bm.stream.v1`
+   surface is SUPERSEDED by the `wip-yellowstone` line's Yellowstone-surface design,
+   which inherits the tap/transport mechanisms; the retired `wip-wire`
+   implementation survives at the local tag `archive/wip-wire`),
    `reception-probe.md` (the `shred-probe` diagnostic).
 - **`docs/reference/`** — external Solana/agave background (not bm-specific):
   `agave-memory.md`, `poh.md`, `turbine-repair.md`.

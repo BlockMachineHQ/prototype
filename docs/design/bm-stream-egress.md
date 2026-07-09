@@ -1,5 +1,16 @@
 # bm-stream — confirmed account-state egress + an independent lag/correctness verifier
 
+> **Status: SUPERSEDED (2026-07-08) by the `wip-yellowstone` line.** Its
+> Yellowstone-surface design (`docs/design/yellowstone-surface.md` on that branch)
+> serves the **Yellowstone `geyser.proto`** surface — reversing this doc's "own
+> mini-proto, retire `lib/wire`" scope decision — and adds a processed-commitment
+> tip hybrid. Everything else here **stands and is inherited**: `--stream-bind`,
+> the zero-copy `seal_slot` tap, the `bmStreamPump` thread, the isolation
+> contract, and the `bin/stream-check` verifier. The implementation branch
+> `wip-wire` (steps 1/2a/2b built: `lib/stream` + the tap wiring) was retired
+> 2026-07-10; its unmerged code survives at the **local tag `archive/wip-wire`**
+> (pre-4.1.1 base — expect overlay/driver conflicts when porting the tap wiring).
+
 bm replays mainnet to bit-identical confirmed account state (`bankhash_mismatched=0`
 across the 2026-06-30 soak's 75,863 slots), and the storage soak fix
 (`docs/design/bounded-slab-delta.md`) removes the last thing that stopped it holding
