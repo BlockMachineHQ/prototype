@@ -22,6 +22,8 @@
 //! hence the `dead_code` allow until those call sites land.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
+
 use solana_clock::Epoch;
 use solana_epoch_rewards_hasher::EpochRewardsHasher;
 use solana_hash::Hash;
@@ -319,6 +321,26 @@ pub fn commission_bps(vote_state: &VoteStateView, commission_rate_in_basis_point
     }
 }
 
+/// Commission precedence when `delay_commission_updates` is active — agave
+/// `calculation.rs:487-492`. The reward split uses the commission from the
+/// lagged epoch-stakes snapshot rather than the live vote account: prefer the
+/// `snapshot`-epoch value (`snapshot_epoch_vote_accounts`), then the
+/// `rewarded`-epoch value (`rewarded_epoch_vote_accounts`), then `live_bps` (a
+/// vote account absent from both snapshots — e.g. created mid-epoch — legitimately
+/// uses its live commission). All values are already-resolved `commission_bps`.
+pub fn delayed_commission_bps(
+    snapshot: &HashMap<Pubkey, u16>,
+    rewarded: &HashMap<Pubkey, u16>,
+    vote_pubkey: &Pubkey,
+    live_bps: u16,
+) -> u16 {
+    snapshot
+        .get(vote_pubkey)
+        .or_else(|| rewarded.get(vote_pubkey))
+        .copied()
+        .unwrap_or(live_bps)
+}
+
 /// The epoch's total validator inflation reward pool, agave `bank.rs:2526-2527`:
 /// `(validator_rate * capitalization as f64 * epoch_duration_in_years) as u64`
 /// — the f64→u64 truncation is load-bearing. `slot_in_year` and
@@ -463,5 +485,26 @@ mod tests {
         assert_eq!(a.len(), 8);
         let total: usize = a.iter().map(|p| p.len()).sum();
         assert_eq!(total, 1000, "every reward lands in exactly one partition");
+    }
+
+    // agave calculation.rs:487-492 — commission precedence under
+    // `delay_commission_updates`: snapshot > rewarded > live, per vote pubkey.
+    #[test]
+    fn delayed_commission_prefers_snapshot_then_rewarded_then_live() {
+        let in_both = Pubkey::new_unique();
+        let rewarded_only = Pubkey::new_unique();
+        let live_only = Pubkey::new_unique();
+        let mut snapshot = HashMap::new();
+        snapshot.insert(in_both, 111u16);
+        let mut rewarded = HashMap::new();
+        rewarded.insert(in_both, 222u16);
+        rewarded.insert(rewarded_only, 333u16);
+
+        // Present in the snapshot → snapshot wins over rewarded.
+        assert_eq!(delayed_commission_bps(&snapshot, &rewarded, &in_both, 999), 111);
+        // Absent from snapshot, present in rewarded → rewarded.
+        assert_eq!(delayed_commission_bps(&snapshot, &rewarded, &rewarded_only, 999), 333);
+        // Absent from both → live fallback.
+        assert_eq!(delayed_commission_bps(&snapshot, &rewarded, &live_only, 999), 999);
     }
 }

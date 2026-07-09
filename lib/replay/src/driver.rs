@@ -292,6 +292,14 @@ pub trait EpochSource: Send + Sync {
     /// what the manifest bootstraps and not yet recomputable) — the driver then
     /// declines to advance and the feed clean-halts.
     fn epoch_stakes(&self, epoch: u64) -> Option<EpochStakes>;
+    /// The FROZEN vote accounts (keyed by vote pubkey) for `epoch` — agave's
+    /// `EpochStakes(epoch).stakes().vote_accounts()`. Their `commission` field is
+    /// the value as of that epoch-stake's computation (the START of epoch-1), which
+    /// is exactly the lagged commission `delay_commission_updates` splits rewards
+    /// with (`begin_partitioned_rewards`). `None` when the manifest doesn't carry
+    /// `epoch`. Returns raw accounts (parsed to `VoteAccount` at the call site) so
+    /// this trait stays free of `solana_vote`.
+    fn epoch_vote_accounts(&self, epoch: u64) -> Option<HashMap<Pubkey, AccountSharedData>>;
     /// Extend the shred-sigverify leader schedule to cover `epoch`, so its shreds
     /// pass sigverify. Called once, AFTER the driver has advanced into `epoch`.
     fn extend_sigverify(&self, epoch: u64);
@@ -901,27 +909,18 @@ impl ReplayDriver {
         let stake_id = solana_sdk_ids::stake::id();
         let vote_id = solana_sdk_ids::vote::id();
 
-        // Fidelity guard (fail loud, never silently diverge): two agave reward
-        // features change which stakes earn rewards / which commission value is
-        // used, and neither is ported here yet. Both are verified INACTIVE on
-        // mainnet at the epoch-998 boundary (num_partitions=304 == on-chain
-        // implies the full unfiltered stake set, so the min-delegation filter is
-        // off). If either ever activates, the reward calc below would produce a
-        // wrong bank hash — halt instead, exactly as agave aborts on divergence.
-        //   - `stake_minimum_delegation_for_rewards` (+ `upgrade_bpf_stake_program_to_v5`):
-        //     agave `filter_stake_delegations` drops sub-`max(min_delegation,1 SOL)`
-        //     stakes from rewards (calculation.rs:379).
-        //   - `delay_commission_updates`: agave splits with the PRIOR-epoch vote
-        //     commission snapshot, not the current vote account (calculation.rs:545).
+        // Fidelity guard (fail loud, never silently diverge): agave's
+        // `filter_stake_delegations` (SIMD, `stake_minimum_delegation_for_rewards`)
+        // drops sub-`max(min_delegation,1 SOL)` stakes from rewards
+        // (calculation.rs:379) — NOT ported here. Verified INACTIVE on mainnet
+        // through the epoch-998 boundary (num_partitions=304 == on-chain implies
+        // the full unfiltered stake set), and features never deactivate. If it ever
+        // activates the reward calc below would produce a wrong bank hash — halt
+        // instead, exactly as agave aborts on divergence.
         assert!(
             !feature_set.is_active(&agave_feature_set::stake_minimum_delegation_for_rewards::id()),
             "stake_minimum_delegation_for_rewards active — filter_stake_delegations \
              not ported; reward calc would diverge (agave calculation.rs:379)"
-        );
-        assert!(
-            !feature_set.is_active(&agave_feature_set::delay_commission_updates::id()),
-            "delay_commission_updates active — prior-epoch commission snapshot not \
-             sourced; reward split would diverge (agave calculation.rs:545)"
         );
 
         // Enumerate every stake + vote account as of the end of the rewarded epoch.
@@ -943,6 +942,54 @@ impl ReplayDriver {
         let new_rate = feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
         let commission_in_bps =
             feature_set.is_active(&agave_feature_set::commission_rate_in_basis_points::id());
+
+        // E2b — `delay_commission_updates` (agave calculation.rs:487-492). When
+        // active, the reward split uses each vote account's commission from a
+        // LAGGED epoch-stakes snapshot, not the live vote account (only the
+        // commission source moves; the reward math still reads the live vote
+        // state). Per-vote precedence: `snapshot(rewarded_epoch)` (= vote state at
+        // the START of `rewarded_epoch-1`, agave `snapshot_epoch_vote_accounts`)
+        // → `rewarded(rewarded_epoch+1)` (start of `rewarded_epoch`,
+        // `rewarded_epoch_vote_accounts`) → live. The maps are the frozen
+        // `EpochStakes.vote_accounts()` from the manifest, keyed by vote pubkey.
+        let delay_commission = feature_set.is_active(&agave_feature_set::delay_commission_updates::id());
+        let (snapshot_commissions, rewarded_commissions) = if delay_commission {
+            // Snapshot(rewarded_epoch) is REQUIRED: absent it, every vote would
+            // fall through to the live commission (== the inactive behavior) and
+            // the bank hash would diverge. Fail loud instead, exactly as agave
+            // aborts on divergence.
+            let source = self.epoch_source.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "delay_commission_updates active but no EpochSource wired — cannot \
+                     source the prior-epoch commission snapshot (agave calculation.rs:487)"
+                )
+            });
+            let commissions_for = |epoch: u64| -> Option<HashMap<Pubkey, u16>> {
+                let accounts = source.epoch_vote_accounts(epoch)?;
+                Some(
+                    accounts
+                        .into_iter()
+                        .filter_map(|(pk, acct)| {
+                            let va = VoteAccount::try_from(acct).ok()?;
+                            Some((pk, rewards::commission_bps(va.vote_state_view(), commission_in_bps)))
+                        })
+                        .collect(),
+                )
+            };
+            let snapshot = commissions_for(rewarded_epoch).unwrap_or_else(|| {
+                panic!(
+                    "delay_commission_updates active but manifest lacks epoch-stakes for \
+                     rewarded_epoch {rewarded_epoch} — cannot source the commission snapshot \
+                     (agave calculation.rs:487)"
+                )
+            });
+            // `rewarded_epoch+1` is the fallback tier; best-effort (agave falls to
+            // the live vote state per-account when it's absent too).
+            let rewarded = commissions_for(rewarded_epoch + 1).unwrap_or_default();
+            (snapshot, rewarded)
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
 
         // Total points across all stake delegations (agave
         // calculate_reward_points_partitioned).
@@ -991,7 +1038,20 @@ impl ReplayDriver {
                 continue;
             };
             let vsv = va.vote_state_view();
-            let cbps = rewards::commission_bps(vsv, commission_in_bps);
+            // E2b: with `delay_commission_updates` active, split with the lagged
+            // snapshot commission (snapshot → rewarded → live), else the live
+            // commission (agave calculation.rs:487-501). The reward MATH below
+            // still uses the live `vsv` (agave calculation.rs:507).
+            let cbps = if delay_commission {
+                rewards::delayed_commission_bps(
+                    &snapshot_commissions,
+                    &rewarded_commissions,
+                    &vote_pubkey,
+                    rewards::commission_bps(vsv, commission_in_bps),
+                )
+            } else {
+                rewards::commission_bps(vsv, commission_in_bps)
+            };
             let dvs = DelegatedVoteState::from(vsv);
             let Some(redeemed) = rewards::redeem_rewards(
                 rewarded_epoch,

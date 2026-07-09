@@ -951,6 +951,23 @@ impl bm_replay::EpochSource for ManifestEpochSource {
         })
     }
 
+    fn epoch_vote_accounts(
+        &self,
+        epoch: u64,
+    ) -> Option<HashMap<Pubkey, solana_account::AccountSharedData>> {
+        // The frozen `(vote_pubkey, stake, account)` tuples for `epoch` from the
+        // manifest's `versioned_epoch_stakes`. The `account` carries the vote state
+        // (incl. commission) as of that epoch-stake's computation — the lagged
+        // commission `delay_commission_updates` splits rewards with.
+        let vote_stakes = self.epoch_vote_stakes.get(&epoch)?;
+        Some(
+            vote_stakes
+                .iter()
+                .map(|(pk, _stake, account)| (*pk, account.clone()))
+                .collect(),
+        )
+    }
+
     fn extend_sigverify(&self, epoch: u64) {
         let Some((sp, _)) = self.build_slot_pubkeys(epoch) else {
             tracing::warn!(epoch, "extend_sigverify: no manifest stakes for epoch");
