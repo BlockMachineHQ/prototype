@@ -6,16 +6,17 @@
 
 From a **wiped disk to caught-up at the live mainnet tip in ~40 minutes**, `bm`
 then **holds `replay_lag_slots = 0`** while replaying every slot **byte-identical to
-agave 4.0.0-beta.7** — cross-checked *for free* against the bank hashes carried in
-cluster vote transactions, with **zero mismatches** across thousands of consecutive
-slots. One thread-based Rust process. No validator, no RocksDB blockstore, no tokio
-in the hot path.
+agave 4.1.1** — cross-checked *for free* against the bank hashes carried in
+cluster vote transactions, with **zero mismatches** across hundreds of thousands of
+consecutive slots. One thread-based Rust process. No validator, no RocksDB
+blockstore, no tokio in the hot path.
 
 ### By the numbers — host-measured, 12-core box, live mainnet
 
 | | |
 |---|---|
-| **Bank-hash mismatches** | **0** — bit-faithful to agave 4.0.0-beta.7 (incl. a **~19 h / 170 k-slot** S1+S2 soak) |
+| **Bank-hash mismatches** | **0** — bit-faithful to agave 4.1.1 (incl. a **~20.5 h / 178 k-slot** cold-start promotion soak) |
+| **Epoch boundaries** | **crossed live** — swappable per-epoch context + partitioned epoch rewards (E0–E2); a 998→999 boundary replayed with `mismatched=0` |
 | **Block verification** | **PoH entry-hash chain + tick structure + signatures**, verified overlapping execute (agave `confirm_slot_entries` parity) |
 | **Tip tracking** | **holds `lag = 0`** at the live tip on Jito ShredStream; transient tx spikes absorbed with bounded **~70-slot** wobbles (vs a prior 7.8 k excursion) |
 | **Wiped disk → live** | **~25–40 min** to `lag = 0` at the tip — download-bound; the replay **catch-up itself is ~10–15 min** (the rest is the one-time snapshot download) |
@@ -35,7 +36,7 @@ A Rust workspace prototype that turns a Solana snapshot + live shred stream into
 downloads a snapshot into a persistent mmap'd `AccountsStore` (immutable snapshot
 append-vec base + a bounded slab/free-list delta), builds the leader
 schedule from the snapshot's frozen epoch stakes, ingests shreds (gossip → receive
-→ prefilter → sigverify → FEC decode → on-disk window), pulls the chain forward
+→ prefilter → sigverify → FEC decode → resident shred ring), pulls the chain forward
 with UDP **repair**, and **replays** completed slots through `solana-svm` —
 computing a per-slot bank hash that is cross-checked, for free, against the bank
 hashes carried in replayed vote transactions.
@@ -55,7 +56,18 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
 
 - **Fidelity**: every oracle-reconciled slot matches the cluster bank hash —
   `bm_bankhash_mismatched_total = 0` across all runs. A reconciled mismatch is
-  fatal (the feed halts like agave's `freeze_and_verify_bank_hash`).
+  fatal (the feed halts like agave's `freeze_and_verify_bank_hash`). The baseline
+  is **agave 4.1.1** (migrated from 4.0.0-beta.7 via the `BlockMachineHQ/agave`
+  fork that re-exposes the Bank-sealed shred internals): a ~20.5 h Jito cold-start
+  soak held `lag=0` with `mismatched=0` across **178 k slots**
+  ([report](docs/reports/2026-07-09-agave-4.1-jito-soak.md)).
+- **Epoch boundaries**: replay **crosses epochs** (E0–E2 landed — swappable
+  per-epoch `EpochContext`, cross-boundary shred ingest, partitioned epoch rewards
+  incl. the delayed-commission snapshot); a live 998→999 crossing replayed with
+  `mismatched=0` ([report](docs/reports/2026-07-08-epoch-boundary-live-soak.md)).
+  At a boundary needing a still-unported reward feature gate it **halts loud**,
+  never diverges. E3 feature activation / E4 epoch-stake + leader-schedule
+  recompute remain ([design](docs/design/epoch-boundary-replay.md)).
 - **Fork choice**: vote-driven, confirmation-gated selection commits only the
   cluster-confirmed canonical child of the frontier (agave's 52%
   `DUPLICATE_THRESHOLD`), so dead/abandoned branches and cluster-skipped slots are
@@ -75,10 +87,13 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
   `sanitize_verify` prefix fell to ~10–40 ms, and **S2 moved commit onto the handler
   threads**. A ~19 h / 170 k-slot soak held `lag = 0` at the tip with `mismatched = 0`
   and **absorbed heavy-traffic spikes with bounded ~70-slot wobbles** — vs a prior
-  7.8 k-slot excursion — with the death spiral gone. The residual serial cost is now
-  the **~10–13% feed-dispatch loop**, the target of the next lever (**S4**, a
-  cross-slot pipeline) to widen the sustained-heavy margin
-  ([report](docs/reports/2026-07-05-wip-replay-s1-s2-soak.md)).
+  7.8 k-slot excursion — with the death spiral gone
+  ([report](docs/reports/2026-07-05-wip-replay-s1-s2-soak.md)). **D1 then removed
+  the commit path's parent reads** (parent state captured at SVM load via the
+  agave `inspect_account` port — ~13% of all store reads deleted, one bankhash-lock
+  acquisition per entry). The residual serial cost is the **~10–13% feed-dispatch
+  loop**, the target of the next lever (**S4**, a cross-slot pipeline) to widen
+  the sustained-heavy margin.
 - **Repair**: decoupled and pool-scaled (per-tick budget grows with the verified-peer
   pool); a deep-frontier bootstrap config backfills `[snapshot, tip]` during the
   download, a shallow steady-state config coexists with replay.
@@ -104,11 +119,11 @@ Landed + host-validated:
 - [x] Snapshot acquisition — streaming pure-pipe extract (archive never lands on disk)
 - [x] mmap account store — immutable base + **bounded slab/free-list delta** (no RocksDB)
 - [x] Leader schedule from frozen epoch stakes; TVU substrate (prefilter/sigverify/FEC)
-- [x] Incremental lattice bank hash — byte-identical to agave 4.0.0-beta.7
+- [x] Incremental lattice bank hash — byte-identical to agave 4.1.1
 - [x] Free vote oracle — cluster-attested vs computed hash; mismatch = fatal halt
 - [x] Vote-driven confirmation-gated fork choice (52% subtree latch)
 - [x] Dependency-level parallel replay + W1 lattice-at-freeze + W2 base read cache
-- [x] **W4 — continuous-dataflow unified scheduler** (`a96553d`, default-on; `mismatched=0`). Landed, but realized only **2.40× of a 3.03× DAG ceiling** — serial commit on the feed thread is ~51% of the gap
+- [x] **W4 — continuous-dataflow unified scheduler** (`a96553d`, default-on; `mismatched=0`); its serial-commit gap was closed by S2
 - [x] Repair decoupling (pool-scaled budget, redundancy, probe-first)
 - [x] Jito ShredStream ingress; resumable replay from a lattice checkpoint
 - [x] **Bounded delta soak — 24 h / 112 k slots, 98.8% slot reuse, `mismatched=0`**
@@ -117,14 +132,18 @@ Landed + host-validated:
 - [x] **S2 — commit off the feed critical path** — commit runs on the handler threads (byte-identical by the scheduler's disjoint-dispatch discipline)
 - [x] **S3/S5/F3** — read-cache 4 GiB default, `feed_dispatch_ns` instrumentation, fail-loud protocol defaults
 - [x] **wip-replay S1+S2 soak — ~19 h / 170 k slots, `mismatched=0`, held tip; transient spikes absorbed with bounded ~70-slot wobbles** ([report](docs/reports/2026-07-05-wip-replay-s1-s2-soak.md))
+- [x] **agave 4.0.0-beta.7 → 4.1.1 migration** — whole stack from the `BlockMachineHQ/agave` fork (`bm-4.1-shred-exports`, re-exposes the Bank-sealed FEC `recover`); **~20.5 h / 178 k-slot promotion soak, `mismatched=0`** ([design](docs/design/agave-4.1-migration.md), [report](docs/reports/2026-07-09-agave-4.1-jito-soak.md))
+- [x] **Epoch-boundary line E0–E2** — swappable per-epoch `EpochContext`, cross-boundary ingest + `advance_epoch`, partitioned epoch rewards (incl. the E2b prior-epoch commission snapshot, awaiting a 999+ boundary soak); live 998→999 crossing `mismatched=0` ([design](docs/design/epoch-boundary-replay.md), [report](docs/reports/2026-07-08-epoch-boundary-live-soak.md))
+- [x] **2026-07-09 cleanup/contention audit + hot-path batches** — overlay incremental eviction index, RS-recovery outside the window mutex, bounded repair→decode hand-off (decode is the single window inserter), Zone-H promotions off the feed thread ([audit](docs/reports/2026-07-09-cleanup-audit.md))
+- [x] **D1 — parent capture at load** — `inspect_account` port (agave `accounts_lt_hash.rs`) captures each writable account's pre-slot state during SVM loading, deleting the commit path's parent `store.get`s (~13% of all store reads) — soaking now
 
 In flight / next ([design](docs/design/wip-replay-execute-path.md)):
 
 - [ ] S4 — W5 cross-slot pipeline (overlap the residual ~10–13% feed-dispatch + finalize/prepare; the off-tip sustained-margin lever)
-- [ ] Fidelity: block cost-limit check (**blocked** — SVM `loaded_accounts_data_size` is `pub(crate)`); **epoch-boundary** support (own `wip-replay-epoch` line — bit-faithful intra-epoch only today)
+- [ ] Fidelity: block cost-limit check (**blocked** — SVM `loaded_accounts_data_size` is `pub(crate)`); epoch line **E3 feature activation / E4 epoch-stake + leader-schedule recompute** (bit-faithful within + across E0–E2 boundaries today; unported reward gates halt loud)
 - [ ] Lazy mmap-resident base index (near-instant cold reopen vs ~3.9 min)
 - [ ] Periodic durable checkpoint (durability is Ctrl+C-only today)
-- [ ] Serving layer (Yellowstone gRPC streaming) — proto types compile, nothing serves them
+- [ ] Serving layer — the `wip-yellowstone` line: Yellowstone `geyser.proto` egress over the oracle-verified `seal_slot` tap + a processed-commitment tip hybrid (design on that branch; nothing serves yet)
 
 **Shred-window liveness — fixed.** The old disk-backed, single-`Mutex` window
 death-spiralled when replay fell behind (O(N)-under-lock + page-cache eviction) —
@@ -185,7 +204,7 @@ lib/gossip/         ClusterInfo + GossipService wrapper
 lib/rpc/            hand-rolled JSON-RPC client + tip tracker (bootstrap only)
 lib/snapshot/       discover / fetch / unpack a snapshot into the store base
 lib/store/          mmap AccountsStore: snapshot append-vec base + bounded slab/free-list delta
-lib/shred/          TVU substrate + FEC + repair + on-disk shred window
+lib/shred/          TVU substrate + FEC + repair + frontier-anchored resident shred ring
 lib/replay/         solana-svm replay, bank hash, fees, sysvars, vote oracle
 lib/metrics/        Prometheus recorder + std-only HTTP responder
 lib/wire/           Yellowstone protobuf types (no runtime server yet)
