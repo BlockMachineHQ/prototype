@@ -413,6 +413,13 @@ pub(crate) struct EntryExec {
     /// deduped per pubkey in entry order (last writable tx wins, matching the
     /// previous `commit_results` collection).
     writes: Vec<(Pubkey, solana_account::AccountSharedData)>,
+    /// D1: the pre-slot ("parent") value of every writable account this entry
+    /// loaded, captured first-seen-wins by `StoreCallback::inspect_account`
+    /// during loading (`None` == did not exist). A superset of `writes` (every
+    /// writable loaded account, incl. failed-tx rollback accounts), so the
+    /// commit's lattice pre-slot capture reads it directly instead of issuing a
+    /// separate parent `store.get`.
+    initial_states: HashMap<Pubkey, Option<solana_account::AccountSharedData>>,
     /// Sum of transaction signatures over PROCESSED txs (folded into the bank
     /// hash's signature count).
     signature_count: u64,
@@ -811,7 +818,9 @@ impl ReplayDriver {
     /// `prepare_for_block_execution` / sysvar updates in `new_from_parent`).
     pub fn prepare_slot(&self, slot: Slot, parent_slot: Slot) -> Result<(), OverlayError> {
         let writes = self.advance_sysvars(slot, parent_slot);
-        self.apply_writes(slot, writes)?;
+        // Non-SVM sysvar writes: no `inspect_account` capture, so the parent
+        // value comes from `store.get` (a handful per slot).
+        self.apply_writes(slot, writes, None)?;
 
         // Epoch-boundary partitioned rewards (agave `process_new_epoch`'s
         // `begin_partitioned_rewards` + `distribute_partitioned_epoch_rewards`, run
@@ -1132,7 +1141,7 @@ impl ReplayDriver {
             sysvar::epoch_rewards::id(),
             self.build_epoch_rewards_account(&epoch_rewards),
         ));
-        self.apply_writes(boundary_slot, writes)?;
+        self.apply_writes(boundary_slot, writes, None)?;
 
         tracing::info!(
             rewarded_epoch,
@@ -1247,7 +1256,7 @@ impl ReplayDriver {
             sysvar::epoch_rewards::id(),
             self.build_epoch_rewards_account(&epoch_rewards),
         ));
-        self.apply_writes(slot, writes)?;
+        self.apply_writes(slot, writes, None)?;
         if is_last {
             *guard = RewardStatus::Inactive;
         }
@@ -1484,6 +1493,7 @@ impl ReplayDriver {
 
         Ok(EntryExec {
             writes: writes.into_iter().collect(),
+            initial_states: cb.take_initial_states(),
             signature_count,
             fee: FeeDetails::new(transaction_fee, prioritization_fee),
             check_ns,
@@ -1506,6 +1516,10 @@ impl ReplayDriver {
     ///     folded counters are pure-additive (order-independent) and the per-account
     ///     lattice capture is disjoint — so the cumulative result is identical to a
     ///     serial in-order commit (the vote oracle confirms `mismatched=0`).
+    ///
+    /// D1: the lattice pre-slot ("parent") value comes from each entry's captured
+    /// `initial_states` (harvested at load via `inspect_account`), so the commit
+    /// no longer issues a separate parent `store.get`.
     pub(crate) fn commit_group(
         &self,
         slot: Slot,
@@ -1521,7 +1535,7 @@ impl ReplayDriver {
 
         let mut profile = ApplyWritesProfile::default();
         for entry in group {
-            let applied = self.apply_writes(slot, entry.writes)?;
+            let applied = self.apply_writes(slot, entry.writes, Some(&entry.initial_states))?;
             profile.ns = profile.ns.saturating_add(applied.ns);
             profile.calls = profile.calls.saturating_add(applied.calls);
             profile.staged_writes = profile.staged_writes.saturating_add(applied.staged_writes);
@@ -1721,7 +1735,8 @@ impl ReplayDriver {
                 .finalize(slot, last_blockhash, &ec.rent),
         );
 
-        let _ = self.apply_writes(slot, writes)?;
+        // Non-SVM leader-fee / incinerator / sysvar writes: parent from `store.get`.
+        let _ = self.apply_writes(slot, writes, None)?;
 
         // Freeze: fold this slot's net account delta into the lattice ONCE (agave
         // update_accounts_lt_hash), then assemble the bank hash from it.
@@ -1791,63 +1806,96 @@ impl ReplayDriver {
 
     /// The single chokepoint for staged account writes. Under W1 the lattice mix
     /// is **deferred to freeze** (`mix_slot_delta`): here we only capture each
-    /// account's pre-slot state ONCE (its parent value, read from the overlay
-    /// before this slot's first write to it — mirroring agave
+    /// account's pre-slot state ONCE (its parent value — mirroring agave
     /// `inspect_account_for_accounts_lt_hash`'s first-seen-wins,
-    /// accounts_lt_hash.rs:295) and record its net post-slot value, then stage.
+    /// accounts_lt_hash.rs:284) and record its net post-slot value, then stage.
     /// This replaces the old O(writes) per-write blake3 with agave's O(distinct
     /// accounts) net delta computed once at freeze.
+    ///
+    /// S2: `apply_writes` runs concurrently on the handler threads (the dataflow
+    /// path commits each entry on the handler that executed it, off the feed
+    /// critical path). The continuous-dataflow scheduler dispatches an entry
+    /// only once its conflicting predecessors have finished, so:
+    ///   - concurrently-running entries touch DISJOINT writable sets, and
+    ///   - same-account writers run STRICTLY SEQUENTIALLY, in slot order.
+    ///
+    /// That is exactly the invariant the first-/last-write-wins capture needs.
+    ///
+    /// `initials` is D1's captured parent map for an SVM entry (`Some`) — the
+    /// pre-slot value of every writable loaded account, harvested at load via
+    /// `inspect_account`, so no separate parent `store.get` is needed and the
+    /// whole entry commits under ONE bankhash-lock acquisition (the map lookup is
+    /// a cheap Arc-backed clone). `None` for the non-SVM sysvar/fee/incinerator/
+    /// reward writes, which never pass through the SVM: those read the parent
+    /// from the overlay, outside the lock (a handful per slot).
     fn apply_writes(
         &self,
         slot: Slot,
         writes: Vec<(Pubkey, AccountSharedData)>,
+        initials: Option<&HashMap<Pubkey, Option<AccountSharedData>>>,
     ) -> Result<ApplyWritesProfile, OverlayError> {
         if writes.is_empty() {
             return Ok(ApplyWritesProfile::default());
         }
         let start = Instant::now();
         let staged_writes = writes.len() as u64;
-        // S2: `apply_writes` runs concurrently on the handler threads (the dataflow
-        // path commits each entry on the handler that executed it, off the feed
-        // critical path). The continuous-dataflow scheduler dispatches an entry
-        // only once its conflicting predecessors have finished, so:
-        //   - concurrently-running entries touch DISJOINT writable sets, and
-        //   - same-account writers run STRICTLY SEQUENTIALLY, in slot order.
-        // That is exactly the invariant this first-/last-write-wins capture needs,
-        // and it lets the parent-value read (`store.get`, potentially a base/cache
-        // miss — the dominant commit cost) run OUTSIDE the bankhash lock, in
-        // parallel across handlers, instead of serializing every commit under it.
-        // Batched per ENTRY (not per write): one lock acquisition inserts the
-        // whole write-set into slot_final/touched and collects the first-writer
-        // subset, the parent-value reads (the dominant commit cost) run outside
-        // the lock, then one second acquisition records all captures. The old
-        // per-write form took the global bankhash Mutex 1-2x per account across
-        // all handlers (~5-10k lock ops/slot of cache-line ping-pong).
-        let mut need_capture: Vec<Pubkey> = Vec::new();
-        {
+        if let Some(map) = initials {
             let mut bh = lock_recover(&self.bankhash);
             for (pubkey, new) in &writes {
                 bh.slot_final.insert(*pubkey, new.clone());
                 bh.touched.insert(*pubkey);
-                if !bh.slot_initial.contains_key(pubkey) {
-                    need_capture.push(*pubkey);
+                if bh.slot_initial.contains_key(pubkey) {
+                    // A later same-account writer this slot; the parent was
+                    // captured by the first writer (first-seen-wins).
+                    continue;
+                }
+                // A written account is always a writable loaded account, so it
+                // MUST be in the captured map — a miss is a fidelity bug (fail
+                // loud, never guess; the feed's catch_unwind converts the panic
+                // into a fatal halt).
+                let prev = map
+                    .get(pubkey)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "written account {pubkey} missing from the entry's \
+                             inspect_account capture while committing slot {slot}"
+                        )
+                    })
+                    .clone();
+                bh.slot_initial.insert(*pubkey, prev);
+            }
+        } else {
+            // Batched per CALL (not per write): one lock acquisition inserts the
+            // whole write-set into slot_final/touched and collects the
+            // first-writer subset, the parent-value reads (`store.get`,
+            // potentially a base/cache miss) run outside the lock, then one
+            // second acquisition records all captures.
+            let mut need_capture: Vec<Pubkey> = Vec::new();
+            {
+                let mut bh = lock_recover(&self.bankhash);
+                for (pubkey, new) in &writes {
+                    bh.slot_final.insert(*pubkey, new.clone());
+                    bh.touched.insert(*pubkey);
+                    if !bh.slot_initial.contains_key(pubkey) {
+                        need_capture.push(*pubkey);
+                    }
                 }
             }
-        }
-        // First writer of each account this slot: capture its pre-slot value.
-        // Nothing is staged for it yet (this handler stages below, and no
-        // concurrent handler shares a pubkey — same-account writers never run
-        // concurrently), so the overlay read returns the parent value. The
-        // `entry`/`or_insert` guard stays as belt-and-suspenders.
-        if !need_capture.is_empty() {
-            let mut prevs: Vec<(Pubkey, Option<AccountSharedData>)> =
-                Vec::with_capacity(need_capture.len());
-            for pubkey in &need_capture {
-                prevs.push((*pubkey, self.store.get(pubkey)?.map(|overlay| overlay.account)));
-            }
-            let mut bh = lock_recover(&self.bankhash);
-            for (pubkey, prev) in prevs {
-                bh.slot_initial.entry(pubkey).or_insert(prev);
+            // First writer of each account this slot: capture its pre-slot value.
+            // Nothing is staged for it yet (this call stages below, and no
+            // concurrent handler shares a pubkey — same-account writers never run
+            // concurrently), so the overlay read returns the parent value. The
+            // `entry`/`or_insert` guard stays as belt-and-suspenders.
+            if !need_capture.is_empty() {
+                let mut prevs: Vec<(Pubkey, Option<AccountSharedData>)> =
+                    Vec::with_capacity(need_capture.len());
+                for pubkey in &need_capture {
+                    prevs.push((*pubkey, self.store.get(pubkey)?.map(|overlay| overlay.account)));
+                }
+                let mut bh = lock_recover(&self.bankhash);
+                for (pubkey, prev) in prevs {
+                    bh.slot_initial.entry(pubkey).or_insert(prev);
+                }
             }
         }
         self.store.stage_commit(slot, writes)?;

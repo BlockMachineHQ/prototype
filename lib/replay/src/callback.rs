@@ -1,5 +1,6 @@
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use agave_feature_set::FeatureSet;
@@ -24,6 +25,17 @@ pub struct StoreCallback {
     /// callback per entry per thread, so `Relaxed` is uncontended.
     pub load_ns: AtomicU64,
     pub load_count: AtomicU64,
+    /// D1: the pre-slot ("parent") value of every WRITABLE account this entry
+    /// loads, captured first-seen-wins during account loading via
+    /// `inspect_account` — a verbatim analog of agave
+    /// `inspect_account_for_accounts_lt_hash` (`runtime/src/bank/accounts_lt_hash.rs:284`).
+    /// `None` == the account did not exist (agave `AccountState::Dead`). This is
+    /// the lattice initial-state, harvested by `execute_entry` into `EntryExec`
+    /// so commit no longer needs a separate parent `store.get`. One callback per
+    /// entry, but the trait requires `Sync` and the SVM may load under its
+    /// internal pool, so a `Mutex` guards it (taken only on writable loads — a
+    /// few per tx — so it is effectively uncontended).
+    initial_states: Mutex<HashMap<Pubkey, Option<AccountSharedData>>>,
 }
 
 impl StoreCallback {
@@ -33,7 +45,15 @@ impl StoreCallback {
             feature_set,
             load_ns: AtomicU64::new(0),
             load_count: AtomicU64::new(0),
+            initial_states: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Drain the captured first-seen writable-account parent states. Called once
+    /// by `execute_entry` after `load_and_execute` returns, to fold into
+    /// `EntryExec` for the lattice pre-slot capture.
+    pub fn take_initial_states(&self) -> HashMap<Pubkey, Option<AccountSharedData>> {
+        std::mem::take(&mut self.initial_states.lock().unwrap())
     }
 }
 
@@ -86,6 +106,93 @@ impl TransactionProcessingCallback for StoreCallback {
         Some((entry.account, entry.slot))
     }
 
-    fn inspect_account(&self, _address: &Pubkey, _account_state: AccountState, _is_writable: bool) {
+    /// D1 — capture the pre-slot ("parent") value of each writable account the
+    /// first time it is loaded this entry, mirroring agave
+    /// `inspect_account_for_accounts_lt_hash` (`accounts_lt_hash.rs:284`):
+    /// read-only accounts cannot be modified (skip), and only the *first*
+    /// sighting is kept — the value *before* any modification (within an entry
+    /// the SVM's `AccountLoader` caches writes, so a later tx's load would see
+    /// the modified value). The SVM inspects every account that can end up in
+    /// the write set — regular loads, the fee payer, and the durable-nonce
+    /// account all go through `load_transaction_account`
+    /// (`svm/src/account_loader.rs:219`). agave's frozen-bank guard does not
+    /// apply — bm inspects strictly mid-execute, before freeze. Agave's cache is
+    /// slot-wide; bm's is per-entry, and the slot-wide first-seen-wins is
+    /// enforced at commit by `slot_initial` (same-account entries commit in slot
+    /// order by scheduler discipline).
+    fn inspect_account(&self, address: &Pubkey, account_state: AccountState, is_writable: bool) {
+        if !is_writable {
+            return;
+        }
+        self.initial_states
+            .lock()
+            .unwrap()
+            .entry(*address)
+            .or_insert_with(|| match account_state {
+                AccountState::Dead => None,
+                AccountState::Alive(account) => Some(account.clone()),
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use bm_store::AccountsStore;
+
+    use super::*;
+    use crate::overlay::OverlayStore;
+
+    fn temp_dir() -> std::path::PathBuf {
+        // Unique per call: parallel tests can observe the same nanosecond clock,
+        // so a monotonic counter avoids two stores sharing a directory.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "bm-callback-test-{}-{nanos}-{seq}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn inspect_captures_first_seen_writable_only() {
+        let dir = temp_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let (overlay, _worker) = OverlayStore::spawn(base, 1024, 0);
+        let cb = StoreCallback::new(Arc::new(overlay), Arc::new(FeatureSet::default()));
+
+        let owner = Pubkey::new_unique();
+        let alive = Pubkey::new_unique();
+        let dead = Pubkey::new_unique();
+        let readonly = Pubkey::new_unique();
+
+        let parent = AccountSharedData::new(10, 0, &owner);
+        let modified = AccountSharedData::new(999, 0, &owner);
+
+        // First sighting of `alive` (writable) captures its parent value.
+        cb.inspect_account(&alive, AccountState::Alive(&parent), true);
+        // A later sighting of the SAME account with a modified value is IGNORED
+        // (first-seen-wins keeps the parent).
+        cb.inspect_account(&alive, AccountState::Alive(&modified), true);
+        // A writable account that does not exist yet captures `None` (Dead).
+        cb.inspect_account(&dead, AccountState::Dead, true);
+        // A read-only account is never captured (cannot be modified).
+        cb.inspect_account(&readonly, AccountState::Alive(&parent), false);
+
+        let captured = cb.take_initial_states();
+        assert_eq!(captured.len(), 2, "only writable accounts are captured");
+        assert_eq!(captured.get(&alive), Some(&Some(parent)));
+        assert_eq!(captured.get(&dead), Some(&None));
+        assert!(!captured.contains_key(&readonly));
+
+        // Draining leaves the map empty for the next entry's reuse.
+        assert!(cb.take_initial_states().is_empty());
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }

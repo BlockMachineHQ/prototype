@@ -216,6 +216,37 @@ execute before N commits, so it stays 1:1.
    stage is `take_slot` (deshred, 5.4 ms), and even prefetching it is speculative
    (N+1 is chosen by confirmation-gated fork choice only after N commits).
 
+**Inputs salvaged from the retired `wip-replay-optimize` line** (its D3 was this
+same cross-slot pipeline; branch tip `969b1d4`, 2026-07-05, deleted after salvage):
+
+- **The verify-look-ahead premise is measured-stale.** That branch recorded that
+  post-S1 the `sanitize_verify` serial prefix had already collapsed 125 → ~12
+  ms/slot, and explicitly deferred its verify-pipeline on that basis. An S4 scope
+  must target the *actual* serial residue (`feed_dispatch`, `take_slot`/deshred,
+  `finalize`/`harvest_votes`) — pipelining verification ahead buys almost nothing.
+- **Only stateless prep may pipeline ahead.** Block verification is stateless
+  w.r.t. account state — it needs a slot's deshredded entries plus its parent's
+  blockhash (derivable from deshredded entries alone) — so prep can run ahead on
+  parent-contiguous slots into a *bounded* look-ahead channel. A
+  prepped-but-non-canonical slot is discarded, never fatal; only a verify failure
+  on a *committed* slot halts. Execute consumes only the fork-choice-confirmed
+  child (`replay_ready_slots` gate unchanged).
+- **Execute/commit/freeze stay strictly serial across slots** (parent-hash chain +
+  overlay dependency), so the per-slot capture state
+  (`slot_initial`/`slot_final`/`touched`/`fee_collector`/`signature_count`) is only
+  ever touched by one slot at a time and needs no per-slot keying. Only prep
+  pipelines.
+- Its pre-D baseline (2026-07-05, pre-4.1.1) for reference: 3.61 slots/s catch-up
+  ceiling, realized 2.11× of a 2.78× DAG ceiling, `apply_writes` 27 ms/slot,
+  base-cache 86.5% hit / 0 evicts.
+
+(The branch's D1 — parent capture at load via `inspect_account`, deleting the
+commit path's per-write parent `store.get` — was salvaged separately and landed on
+`wip`. Its D2 — single-owner commit, reverting S2 — was rejected: agave commits on
+handler threads, the audit batch already collapsed the S2 lock cost to ~2
+acquisitions per entry, and moving commit back onto the feed thread would grow the
+very `feed_dispatch` residual S4 targets.)
+
 **Sequencing:** land S1+S2 on `wip` after a host soak proves `mismatched=0` and
 measures the realized/dag_ceiling + `feed_dispatch_fraction` lift; then re-scope S4
 against that fresh data (it may shrink to just deshred prefetch, or grow into the
