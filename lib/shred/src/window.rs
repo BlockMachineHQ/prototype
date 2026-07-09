@@ -44,6 +44,12 @@ pub struct WindowConfig {
 #[derive(Clone)]
 pub struct ShredWindow {
     inner: Arc<Mutex<WindowInner>>,
+    /// Reed-Solomon cache for FEC recovery. Lives OUTSIDE the window mutex so
+    /// the ms-class RS decode never runs inside the critical section the feed's
+    /// `take_slot`/`prune_below` contend (it did pre-2026-07-09-audit; agave's
+    /// blockstore also recovers under its insert lock, but agave's *readers*
+    /// don't share that lock — bm's do). The cache is internally synchronized.
+    rs_cache: Arc<ReedSolomonCache>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +140,6 @@ struct WindowInner {
     /// promotion race). A nonzero rate means `ram_slots` is too small for the
     /// current lag/throughput — the K-ahead prefetch is not landing before replay.
     prefetch_faults: u64,
-    rs_cache: ReedSolomonCache,
 }
 
 #[derive(Debug, Default)]
@@ -187,6 +192,10 @@ struct SlotMeta {
     last_index: Option<u32>,
     highest_seen: u32,
     received: BTreeSet<u32>,
+    /// Length of the contiguous received prefix (`0..consumed` all present) —
+    /// agave `SlotMeta.consumed`. Advanced incrementally in `record_data` so
+    /// `is_complete` is two integer compares, never an O(received) walk.
+    consumed: u32,
     completed_data_indexes: BTreeSet<u32>,
     store: SlotStore,
     /// Erasure (FEC) sets keyed by `fec_set_index`, used only to drive
@@ -257,8 +266,8 @@ impl ShredWindow {
                 recovered_shreds: 0,
                 promotions: 0,
                 prefetch_faults: 0,
-                rs_cache: ReedSolomonCache::default(),
             })),
+            rs_cache: Arc::new(ReedSolomonCache::default()),
         })
     }
 
@@ -324,7 +333,30 @@ impl ShredWindow {
     }
 
     pub fn insert_payload(&self, payload: &[u8]) -> Result<InsertResult> {
-        self.inner.lock().unwrap().insert_payload(payload)
+        // Record under the lock; if the shred makes its erasure set recoverable,
+        // take the buffered set out (the set is marked resolved first, so a
+        // racing inserter can't take it twice), run the Reed-Solomon decode
+        // OUTSIDE the mutex, then re-lock to store the reconstructed shreds and
+        // decide completion. The common no-recovery path is one lock section,
+        // exactly as before.
+        let (slot, fec_set_index, buffered) = {
+            let mut inner = self.inner.lock().unwrap();
+            let (slot, fec_set_index, status) = inner.record_payload(payload)?;
+            match status {
+                RecordStatus::Duplicate => return Ok(InsertResult::Duplicate),
+                RecordStatus::Ignored => return Ok(InsertResult::Ignored),
+                RecordStatus::New => {}
+            }
+            match inner.take_recoverable(slot, fec_set_index) {
+                Some(buffered) => (slot, fec_set_index, buffered),
+                None => return inner.finish_insert(slot),
+            }
+        };
+
+        let recovered = recover_data_payloads(buffered, &self.rs_cache, slot, fec_set_index);
+        let mut inner = self.inner.lock().unwrap();
+        inner.record_recovered(slot, fec_set_index, recovered)?;
+        inner.finish_insert(slot)
     }
 
     pub fn take_slot(&self, slot: Slot) -> Result<Option<(Slot, Vec<Entry>)>> {
@@ -550,10 +582,12 @@ impl ShredWindow {
 }
 
 impl WindowInner {
-    fn insert_payload(&mut self, payload: &[u8]) -> Result<InsertResult> {
+    /// Parse + record one incoming shred (data or coding). Returns the slot,
+    /// the erasure-set index, and whether window state actually changed.
+    fn record_payload(&mut self, payload: &[u8]) -> Result<(Slot, u32, RecordStatus)> {
         let slot = layout::get_slot(payload).ok_or(WindowError::InvalidShred("missing slot"))?;
         if slot <= self.root {
-            return Ok(InsertResult::Ignored);
+            return Ok((slot, 0, RecordStatus::Ignored));
         }
         let index = layout::get_index(payload).ok_or(WindowError::InvalidShred("missing index"))?;
         let fec_set_index = layout::get_fec_set_index(payload)
@@ -568,23 +602,20 @@ impl WindowInner {
             }
             Err(error) => return Err(WindowError::Shred(error.to_string())),
         };
-        match status {
-            RecordStatus::Duplicate => return Ok(InsertResult::Duplicate),
-            RecordStatus::Ignored => return Ok(InsertResult::Ignored),
-            RecordStatus::New => {}
-        }
+        Ok((slot, fec_set_index, status))
+    }
 
-        // A newly recorded shred may complete its erasure set — reconstruct the
-        // missing data shreds and store them like received ones.
-        self.try_recover(slot, fec_set_index)?;
-
-        let meta = self.slots.get_mut(&slot).expect("slot recorded above");
+    /// Completion transition + RAM-budget enforcement — the tail of an insert.
+    /// Tolerates the slot having been taken/pruned by a racing thread while a
+    /// recovery ran unlocked (the racing path already signaled completion).
+    fn finish_insert(&mut self, slot: Slot) -> Result<InsertResult> {
+        let Some(meta) = self.slots.get_mut(&slot) else {
+            return Ok(InsertResult::Inserted);
+        };
         let completed_now = meta.is_complete() && !meta.completion_sent;
         let parent_slot = meta.parent_slot;
         if completed_now {
             meta.completion_sent = true;
-        }
-        if completed_now {
             // incomplete → complete transition (maintains the O(1) gauges).
             if self.incomplete_above_root.remove(&slot) {
                 self.complete_above_root = self.complete_above_root.saturating_add(1);
@@ -616,6 +647,7 @@ impl WindowInner {
             last_index: None,
             highest_seen: 0,
             received: BTreeSet::new(),
+            consumed: 0,
             completed_data_indexes: BTreeSet::new(),
             store: SlotStore::Resident(BTreeMap::new()),
             batches: BTreeMap::new(),
@@ -685,6 +717,14 @@ impl WindowInner {
         }
         meta.highest_seen = meta.highest_seen.max(index);
         meta.received.insert(index);
+        // Advance the contiguous received prefix (agave SlotMeta.consumed):
+        // amortized O(1) per shred — each index advances the cursor at most once.
+        if index == meta.consumed {
+            meta.consumed = meta.consumed.saturating_add(1);
+            while meta.received.contains(&meta.consumed) {
+                meta.consumed = meta.consumed.saturating_add(1);
+            }
+        }
         if flags.contains(ShredFlags::DATA_COMPLETE_SHRED) {
             meta.completed_data_indexes.insert(index);
         }
@@ -731,55 +771,48 @@ impl WindowInner {
         Ok(RecordStatus::New)
     }
 
-    /// Reed-Solomon recover an erasure set's missing data shreds once enough of
-    /// its shreds (data + coding) have arrived, then store each reconstructed data
-    /// shred via [`Self::record_data`]. A no-op until the set is both recoverable
-    /// and actually missing data.
-    fn try_recover(&mut self, slot: Slot, fec_set_index: u32) -> Result<()> {
-        let recovered: Vec<Vec<u8>> = {
-            let Some(meta) = self.slots.get_mut(&slot) else {
-                return Ok(());
-            };
-            let Some(batch) = meta.batches.get_mut(&fec_set_index) else {
-                return Ok(());
-            };
-            if batch.resolved {
-                return Ok(());
-            }
-            let Some(num_data) = batch.num_data else {
-                return Ok(());
-            };
-            let have_data = batch.data_count;
-            if have_data >= num_data {
-                // Every data shred already in hand — nothing to recover; free RAM.
-                batch.resolved = true;
-                batch.buffered = Vec::new();
-                return Ok(());
-            }
-            if have_data + (batch.coding_indexes.len() as u32) < num_data {
-                return Ok(()); // not yet recoverable
-            }
-
-            // Move the buffered payloads out instead of cloning the whole set —
-            // the batch is resolved either way, so the source is dead after this.
-            let shreds: Vec<Shred> = std::mem::take(&mut batch.buffered)
-                .into_iter()
-                .filter_map(|p| Shred::new_from_serialized_shred(p).ok())
-                .collect();
+    /// If the erasure set became recoverable-and-missing-data, mark it resolved
+    /// and hand its buffered payloads out for an UNLOCKED Reed-Solomon decode
+    /// (the caller re-locks and feeds the result to [`Self::record_recovered`]).
+    /// Marking `resolved` before releasing the lock is what makes the unlocked
+    /// window race-free: a concurrent inserter sees the set resolved and skips.
+    /// Returns `None` when there is nothing to recover (also freeing the buffer
+    /// once every data shred arrived, as before).
+    fn take_recoverable(&mut self, slot: Slot, fec_set_index: u32) -> Option<Vec<Vec<u8>>> {
+        let meta = self.slots.get_mut(&slot)?;
+        let batch = meta.batches.get_mut(&fec_set_index)?;
+        if batch.resolved {
+            return None;
+        }
+        let num_data = batch.num_data?;
+        let have_data = batch.data_count;
+        if have_data >= num_data {
+            // Every data shred already in hand — nothing to recover; free RAM.
             batch.resolved = true;
-            match recover(shreds, &self.rs_cache) {
-                Ok(iter) => iter
-                    .flatten()
-                    .filter(Shred::is_data)
-                    .map(|shred| shred.payload().to_vec())
-                    .collect(),
-                Err(error) => {
-                    tracing::debug!(slot, fec_set_index, %error, "FEC recover failed");
-                    Vec::new()
-                }
-            }
-        };
+            batch.buffered = Vec::new();
+            return None;
+        }
+        if have_data + (batch.coding_indexes.len() as u32) < num_data {
+            return None; // not yet recoverable
+        }
+        batch.resolved = true;
+        Some(std::mem::take(&mut batch.buffered))
+    }
 
+    /// Store data shreds reconstructed by an unlocked FEC recovery via the
+    /// normal [`Self::record_data`] path. If the slot was taken (completed by a
+    /// racing insert) or pruned while the decode ran, the reconstruction is
+    /// dropped — a taken slot was complete, so recovery adds nothing, and
+    /// re-creating it would resurrect a committed slot.
+    fn record_recovered(
+        &mut self,
+        slot: Slot,
+        fec_set_index: u32,
+        recovered: Vec<Vec<u8>>,
+    ) -> Result<()> {
+        if slot <= self.root || !self.slots.contains_key(&slot) {
+            return Ok(());
+        }
         let mut count = 0u64;
         for payload in &recovered {
             let Some(index) = layout::get_index(payload) else {
@@ -1015,18 +1048,41 @@ impl WindowInner {
 }
 
 impl SlotMeta {
+    /// O(1): all of `0..=last_index` present ⇔ the contiguous received prefix
+    /// (`consumed`, agave `SlotMeta.consumed` / `is_full`) has passed the last
+    /// index. The old form re-walked `received` from 0 on every call — O(n²)
+    /// per slot when repair's discovery probe lands `last_index` first.
     fn is_complete(&self) -> bool {
-        let Some(last_index) = self.last_index else {
-            return false;
-        };
-        let mut expected = 0;
-        for index in self.received.range(..=last_index) {
-            if *index != expected {
-                return false;
-            }
-            expected = expected.saturating_add(1);
+        match self.last_index {
+            Some(last_index) => self.consumed > last_index,
+            None => false,
         }
-        expected == last_index.saturating_add(1)
+    }
+}
+
+/// Reed-Solomon decode an erasure set's buffered payloads into the missing
+/// DATA shred payloads. Pure — runs with NO window lock held (the ms-class
+/// decode was the largest remaining critical-section cost after the ring).
+fn recover_data_payloads(
+    buffered: Vec<Vec<u8>>,
+    rs_cache: &ReedSolomonCache,
+    slot: Slot,
+    fec_set_index: u32,
+) -> Vec<Vec<u8>> {
+    let shreds: Vec<Shred> = buffered
+        .into_iter()
+        .filter_map(|p| Shred::new_from_serialized_shred(p).ok())
+        .collect();
+    match recover(shreds, rs_cache) {
+        Ok(iter) => iter
+            .flatten()
+            .filter(Shred::is_data)
+            .map(|shred| shred.payload().to_vec())
+            .collect(),
+        Err(error) => {
+            tracing::debug!(slot, fec_set_index, %error, "FEC recover failed");
+            Vec::new()
+        }
     }
 }
 
