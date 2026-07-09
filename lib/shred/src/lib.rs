@@ -32,6 +32,10 @@ pub struct ShredStage {
     pub filter: ShredFilterState,
     pub slot_pubkeys: SharedSlotPubkeys,
     completion_tx: crossbeam_channel::Sender<SlotComplete>,
+    /// Producer half of the repair->decode hand-off (decode is the single
+    /// window inserter). Held here so the channel stays connected for the
+    /// stage's lifetime whether or not repair runs.
+    repair_insert_tx: crossbeam_channel::Sender<Vec<u8>>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -74,6 +78,7 @@ pub fn spawn(
         filter,
         slot_pubkeys,
         completion_tx: dec.downstream_tx,
+        repair_insert_tx: dec.repair_insert_tx,
         threads,
     };
     Ok((stage, dec.downstream))
@@ -99,5 +104,11 @@ impl ShredStage {
 
     pub fn completion_sender(&self) -> crossbeam_channel::Sender<SlotComplete> {
         self.completion_tx.clone()
+    }
+
+    /// Sender for repair's verified shreds into decode (the single window
+    /// inserter) — hand this to `repair::spawn`.
+    pub fn repair_insert_sender(&self) -> crossbeam_channel::Sender<Vec<u8>> {
+        self.repair_insert_tx.clone()
     }
 }

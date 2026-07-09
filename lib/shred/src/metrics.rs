@@ -83,6 +83,10 @@ pub const REPAIR_INSERTED: &str = "bm_repair_inserted_total";
 pub const REPAIR_COMPLETED: &str = "bm_repair_completed_total";
 pub const REPAIR_WINDOW_ERRORS: &str = "bm_repair_window_errors_total";
 pub const REPAIR_COMPLETION_DROPPED: &str = "bm_repair_completion_dropped_total";
+/// Verified repair shreds dropped at the repair->decode hand-off channel
+/// (bounded; full = shed — the shred is re-requested after the cooldown).
+pub const REPAIR_INSERT_DROPPED: &str = "bm_repair_insert_dropped_total";
+pub const REPAIR_INSERT_DEPTH: &str = "bm_repair_insert_channel_depth";
 pub const REPAIR_IN_FLIGHT: &str = "bm_repair_in_flight";
 pub const REPAIR_VERIFIED_PEERS: &str = "bm_repair_verified_peers";
 pub const REPAIR_HEARTBEAT: &str = "bm_repair_heartbeat_total";
@@ -240,13 +244,24 @@ pub fn describe() {
     );
     describe_counter!(
         REPAIR_INSERTED,
-        "Shreds inserted into the window via repair"
+        "Repair-sourced shreds inserted into the window (by decode — the single window inserter)"
     );
-    describe_counter!(REPAIR_COMPLETED, "Slots completed via repair");
-    describe_counter!(REPAIR_WINDOW_ERRORS, "Window insert errors during repair");
+    describe_counter!(REPAIR_COMPLETED, "Slots completed via repair-sourced shreds");
+    describe_counter!(
+        REPAIR_WINDOW_ERRORS,
+        "Window insert errors for repair-sourced shreds"
+    );
     describe_counter!(
         REPAIR_COMPLETION_DROPPED,
-        "SlotComplete send failed repair->replay (receiver disconnected, shutdown only; channel is unbounded)"
+        "SlotComplete send failed for a repair-completed slot (receiver disconnected, shutdown only; channel is unbounded)"
+    );
+    describe_counter!(
+        REPAIR_INSERT_DROPPED,
+        "Verified repair shreds dropped at the bounded repair->decode channel (shed under flood; re-requested after cooldown)"
+    );
+    describe_gauge!(
+        REPAIR_INSERT_DEPTH,
+        "Pending verified shreds in the repair->decode channel"
     );
     describe_gauge!(REPAIR_IN_FLIGHT, "In-flight repair requests");
     describe_gauge!(REPAIR_VERIFIED_PEERS, "Pong-verified repair peers");

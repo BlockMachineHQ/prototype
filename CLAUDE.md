@@ -283,7 +283,8 @@ lib/
                          reachable subset (version + (root,max_slot] slot window) via public layout getters; the deferred
                          structural checks are non-hash and covered downstream (docs/design/agave-4.1-migration.md).
     src/sigverify.rs     Rayon pool + LRU cache + shared SlotPubkeys; solana_ledger::sigverify_shreds per batch.
-    src/decode.rs        Parses verified data + coding packets → ShredWindow::insert_payload; sends SlotComplete.
+    src/decode.rs        The SINGLE window inserter: turbine-verified packets + repair-verified payloads
+                         (bounded repair->decode hand-off) → ShredWindow::insert_payload; sends SlotComplete.
     src/window.rs        ShredWindow — frontier-anchored RESIDENT RING (docs/design/frontier-anchored-shred-ring.md,
                          landed 70fbede). RAM working set [frontier, frontier+K] so take_slot never faults, an
                          incremental O(1) window index (no O(N)-under-lock scans), and disk as prefetch-OVERFLOW
@@ -294,11 +295,13 @@ lib/
                          window whose O(N) scans + page-cache eviction death-spiralled when replay lagged
                          (2026-07-04 RCA); the 2026-07-05 soak validated the ring (window_bytes=0, prefetch_faults=0,
                          mismatched=0 under a 7.8k-slot excursion + repair-only ~103k-slot catch-up).
-    src/repair.rs        UDP repair (single bmRepair thread). repair_targets = heaviest/confirmed-chain-first (via
-                         fork choice). Budget SCALES with the verified-peer pool; each missing shred fanned to
-                         REQUEST_REDUNDANCY peers (first wins). Single ::steady_state config, fork-choice-driven,
-                         coexists with replay. (No bootstrap-phase repair: the [S, tip] interior is
-                         un-repairable during the download — see docs/design/continuous-spool-to-tip.md.)
+    src/repair.rs        UDP repair (single bmRepair thread). repair_targets = confirmed-chain-first (via fork
+                         choice). Budget SCALES with the verified-peer pool; each missing shred fanned to
+                         REQUEST_REDUNDANCY peers (first wins). Verified responses are FORWARDED to decode
+                         over a bounded channel (repair never touches the window mutex per shred; overflow
+                         sheds + re-requests after cooldown — bm_repair_insert_dropped_total). Single
+                         ::steady_state config, coexists with replay. (No bootstrap-phase repair: the [S, tip]
+                         interior is un-repairable during the download — docs/design/continuous-spool-to-tip.md.)
     src/fork_choice.rs   ForkChoice — slot-keyed HeaviestSubtreeForkChoice minus Tower. Commit GATE is a monotone
                          latch: a child confirms once its stake_voted_subtree crosses 52% (child's OR any
                          descendant's). A prior exact-slot (slot,hash) 52% tally WEDGED mainnet (newest votes

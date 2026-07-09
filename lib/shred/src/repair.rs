@@ -34,19 +34,19 @@ use solana_signer::Signer;
 
 use crate::{
     metrics::{
-        REPAIR_COMPLETED, REPAIR_COMPLETION_DROPPED, REPAIR_HEARTBEAT, REPAIR_IN_FLIGHT,
-        REPAIR_INSERTED, REPAIR_LAST_TARGET_FIRST_SLOT, REPAIR_LAST_TARGET_LAST_SLOT,
+        REPAIR_CANDIDATE_PEERS, REPAIR_HEARTBEAT, REPAIR_IN_FLIGHT, REPAIR_INSERT_DEPTH,
+        REPAIR_INSERT_DROPPED, REPAIR_LAST_TARGET_FIRST_SLOT, REPAIR_LAST_TARGET_LAST_SLOT,
         REPAIR_LAST_TARGET_MISSING_SHREDS, REPAIR_LAST_TARGET_SLOTS,
         REPAIR_LAST_TARGET_UNKNOWN_SLOTS, REPAIR_NO_PEERS, REPAIR_NONCE_MISMATCHES,
         REPAIR_NONCE_MISSES, REPAIR_PINGS, REPAIR_PONGS, REPAIR_REQUEST_ERRORS, REPAIR_REQUESTS,
         REPAIR_REQUESTS_EXPIRED, REPAIR_REQUESTS_PER_TICK_BUDGET, REPAIR_REQUESTS_SENT_PER_TICK,
         REPAIR_RESPONSES, REPAIR_SIGVERIFY_FAILED, REPAIR_TARGET_HIGHEST_REQUESTS,
         REPAIR_TARGET_MISSING_SHREDS, REPAIR_TARGET_SLOTS, REPAIR_TARGET_UNKNOWN_SLOTS,
-        REPAIR_CANDIDATE_PEERS, REPAIR_UNVERIFIED_PEERS, REPAIR_VERIFIED_PEERS, REPAIR_WINDOW_ERRORS,
+        REPAIR_UNVERIFIED_PEERS, REPAIR_VERIFIED_PEERS,
     },
     fork_choice::ForkChoice,
     sigverify::SharedSlotPubkeys,
-    window::{InsertResult, RepairTarget, ShredWindow, SlotComplete, WindowError},
+    window::{RepairTarget, ShredWindow},
 };
 
 const REPAIR_TICK: Duration = Duration::from_millis(100);
@@ -158,7 +158,7 @@ pub fn spawn(
     identity: Arc<Keypair>,
     window: ShredWindow,
     slot_pubkeys: SharedSlotPubkeys,
-    complete_tx: Sender<SlotComplete>,
+    insert_tx: Sender<Vec<u8>>,
     fork_choice: Option<Arc<Mutex<ForkChoice>>>,
     exit: Arc<AtomicBool>,
 ) -> std::io::Result<JoinHandle<()>> {
@@ -180,7 +180,7 @@ pub fn spawn(
                 identity,
                 window,
                 slot_pubkeys,
-                complete_tx,
+                insert_tx,
                 fork_choice,
                 cache,
                 exit,
@@ -268,10 +268,8 @@ struct RepairStats {
     nonce_misses: u64,
     nonce_mismatches: u64,
     sigverify_failed: u64,
-    inserted: u64,
-    completed: u64,
-    window_errors: u64,
-    completion_dropped: u64,
+    forwarded: u64,
+    insert_dropped: u64,
     target_slots: u64,
     target_unknown_slots: u64,
     target_missing_shreds: u64,
@@ -296,7 +294,7 @@ fn run(
     identity: Arc<Keypair>,
     window: ShredWindow,
     slot_pubkeys: SharedSlotPubkeys,
-    complete_tx: Sender<SlotComplete>,
+    insert_tx: Sender<Vec<u8>>,
     fork_choice: Option<Arc<Mutex<ForkChoice>>>,
     cache: RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
     exit: Arc<AtomicBool>,
@@ -356,13 +354,12 @@ fn run(
             }
         }
 
-        verify_and_insert_batch(
+        verify_and_forward_batch(
             pending,
             &pool,
-            &window,
             &slot_pubkeys,
             &cache,
-            &complete_tx,
+            &insert_tx,
             &mut stats,
         );
 
@@ -401,10 +398,8 @@ fn run(
             counter!(REPAIR_NONCE_MISSES).increment(stats.nonce_misses);
             counter!(REPAIR_NONCE_MISMATCHES).increment(stats.nonce_mismatches);
             counter!(REPAIR_SIGVERIFY_FAILED).increment(stats.sigverify_failed);
-            counter!(REPAIR_INSERTED).increment(stats.inserted);
-            counter!(REPAIR_COMPLETED).increment(stats.completed);
-            counter!(REPAIR_WINDOW_ERRORS).increment(stats.window_errors);
-            counter!(REPAIR_COMPLETION_DROPPED).increment(stats.completion_dropped);
+            counter!(REPAIR_INSERT_DROPPED).increment(stats.insert_dropped);
+            gauge!(REPAIR_INSERT_DEPTH).set(insert_tx.len() as f64);
             counter!(REPAIR_TARGET_SLOTS).increment(stats.target_slots);
             counter!(REPAIR_TARGET_UNKNOWN_SLOTS).increment(stats.target_unknown_slots);
             counter!(REPAIR_TARGET_MISSING_SHREDS).increment(stats.target_missing_shreds);
@@ -431,9 +426,9 @@ fn run(
                 nonce_misses = stats.nonce_misses,
                 nonce_mismatches = stats.nonce_mismatches,
                 sigverify_failed = stats.sigverify_failed,
-                inserted = stats.inserted,
-                completed = stats.completed,
-                window_errors = stats.window_errors,
+                forwarded = stats.forwarded,
+                insert_dropped = stats.insert_dropped,
+                insert_channel_depth = insert_tx.len(),
                 in_flight = in_flight.len(),
                 verified_peers = verified.len(),
                 target_slots = stats.target_slots,
@@ -535,16 +530,18 @@ fn prepare_response(
     Some(packet)
 }
 
-/// Sigverify a drained batch of nonce-matched responses in parallel, then insert
-/// the verified shreds into the window. Inserts stay sequential — the window
-/// mutex makes them cheap relative to the (now parallelized) crypto.
-fn verify_and_insert_batch(
+/// Sigverify a drained batch of nonce-matched responses in parallel, then
+/// FORWARD the verified shreds to the decode thread — the single window
+/// inserter — over the bounded hand-off channel. Repair no longer touches the
+/// window mutex per shred, so a response flood contends a channel (which sheds:
+/// a dropped shred is re-requested after the cooldown) instead of the critical
+/// section the feed's take_slot needs. Completion signals now come from decode.
+fn verify_and_forward_batch(
     pending: Vec<Packet>,
     pool: &ThreadPool,
-    window: &ShredWindow,
     slot_pubkeys: &SharedSlotPubkeys,
     cache: &RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
-    complete_tx: &Sender<SlotComplete>,
+    insert_tx: &Sender<Vec<u8>>,
     stats: &mut RepairStats,
 ) {
     if pending.is_empty() {
@@ -567,26 +564,12 @@ fn verify_and_insert_batch(
             continue;
         };
         stats.responses += 1;
-        match window.insert_payload(shred) {
-            Ok(InsertResult::Inserted) => stats.inserted += 1,
-            Ok(InsertResult::Completed(complete)) => {
-                stats.inserted += 1;
-                stats.completed += 1;
-                // Unbounded completion channel: errors only on receiver
-                // disconnect (shutdown), never a silent drop under load.
-                if complete_tx.send(complete).is_err() {
-                    stats.completion_dropped += 1;
-                }
-            }
-            Ok(InsertResult::Duplicate | InsertResult::Ignored) => {}
-            Err(WindowError::Io(e)) => {
-                stats.window_errors += 1;
-                tracing::warn!(%e, "repair shred disk insert failed");
-            }
-            Err(e) => {
-                stats.window_errors += 1;
-                tracing::debug!(%e, "repair shred insert failed");
-            }
+        // Ownership moves with the message (the payload borrows the packet).
+        match insert_tx.try_send(shred.to_vec()) {
+            Ok(()) => stats.forwarded += 1,
+            // Full or disconnected: shed. Best-effort transport by design —
+            // the window's missing-index tracking re-requests after cooldown.
+            Err(_) => stats.insert_dropped += 1,
         }
     }
 }

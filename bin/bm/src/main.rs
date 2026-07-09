@@ -666,7 +666,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             identity.clone(),
             shred_window.clone(),
             stage.slot_pubkeys.clone(),
-            stage.completion_sender(),
+            stage.repair_insert_sender(),
             Some(fork_choice.clone()),
             exit.clone(),
         )?;

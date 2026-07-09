@@ -176,6 +176,38 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             root,
         )?;
         let (complete_tx, complete_rx) = crossbeam_channel::unbounded::<SlotComplete>();
+        // Repair forwards verified shreds over a bounded hand-off to a single
+        // window inserter (in bm that's the decode thread; the probe has no
+        // decode stage, so a tiny dedicated inserter fills the role).
+        let (insert_tx, insert_rx) = crossbeam_channel::bounded::<Vec<u8>>(64 * 1024);
+        {
+            let window = window.clone();
+            let exit = exit.clone();
+            handles.push(
+                std::thread::Builder::new()
+                    .name("probeRepairIns".into())
+                    .spawn(move || {
+                        while !exit.load(Ordering::Relaxed) {
+                            match insert_rx.recv_timeout(Duration::from_millis(500)) {
+                                Ok(payload) => {
+                                    match window.insert_payload(&payload) {
+                                        Ok(bm_shred::window::InsertResult::Completed(c)) => {
+                                            let _ = complete_tx.send(c);
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            tracing::debug!(%e, "probe repair insert failed")
+                                        }
+                                    }
+                                }
+                                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    })
+                    .expect("spawn probe repair inserter"),
+            );
+        }
         let cluster_info = Arc::clone(&*gossip_table);
         let repair_handle = bm_shred::repair::spawn(
             bm_shred::repair::RepairConfig::steady_state(repair_port, Vec::new()),
@@ -183,7 +215,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             identity.clone(),
             window.clone(),
             slot_pubkeys.clone(),
-            complete_tx,
+            insert_tx,
             // Observe-only probe: no replay, no fork choice — blind frontier probe.
             None,
             exit.clone(),

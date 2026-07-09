@@ -8,24 +8,35 @@ use std::{
 };
 
 use ::metrics::{counter, gauge};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
 use solana_ledger::shred::layout;
 use solana_streamer::packet::PacketBatch;
 
 use crate::metrics::{
     DECODE_COMPLETED, DECODE_COMPLETION_DEPTH, DECODE_COMPLETION_DROPPED, DECODE_DUPLICATE,
-    DECODE_HEARTBEAT, DECODE_IGNORED, DECODE_INSERTED, DECODE_PARSE_ERRORS, WINDOW_BYTES,
+    DECODE_HEARTBEAT, DECODE_IGNORED, DECODE_INSERTED, DECODE_PARSE_ERRORS, REPAIR_COMPLETED,
+    REPAIR_COMPLETION_DROPPED, REPAIR_INSERTED, REPAIR_WINDOW_ERRORS, WINDOW_BYTES,
     WINDOW_COMPLETE_SLOTS, WINDOW_INCOMPLETE_SLOTS, WINDOW_PREFETCH_FAULTS, WINDOW_PROMOTIONS,
     WINDOW_RECOVERED, WINDOW_RESIDENT_BYTES, WINDOW_RESIDENT_SLOTS, WINDOW_SPAN_SLOTS,
 };
-use crate::window::{InsertResult, ShredWindow, SlotComplete};
+use crate::window::{InsertResult, ShredWindow, SlotComplete, WindowError};
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const LOG_CADENCE: Duration = Duration::from_secs(5);
+/// Bound on the repair->decode verified-shred hand-off. Sized like the socket
+/// EvictingSender (~1.2 KB/shred, ~80 MB worst-case): deep enough to absorb a
+/// response flood between decode iterations, bounded so a flood sheds at the
+/// channel (dropped shreds are re-requested after the repair cooldown) instead
+/// of growing without bound.
+const REPAIR_INSERT_CHANNEL_SIZE: usize = 64 * 1024;
 
 pub struct ShredDecode {
     pub downstream: Receiver<SlotComplete>,
     pub downstream_tx: Sender<SlotComplete>,
+    /// Producer half of the repair->decode hand-off: repair sigverifies its
+    /// responses and forwards the payloads here, making decode the SINGLE
+    /// window inserter (repair no longer contends the window mutex per shred).
+    pub repair_insert_tx: Sender<Vec<u8>>,
     pub thread: JoinHandle<()>,
 }
 
@@ -39,20 +50,23 @@ pub fn spawn(
     // completion stream must never drop. The window itself is disk-capped, so this
     // queue can't grow the on-disk footprint; only tiny tuples buffer here.
     let (downstream_tx, downstream) = unbounded::<SlotComplete>();
+    let (repair_insert_tx, repair_insert_rx) = bounded::<Vec<u8>>(REPAIR_INSERT_CHANNEL_SIZE);
     let thread_tx = downstream_tx.clone();
     let thread = Builder::new()
         .name("solBlockMShredDec".into())
-        .spawn(move || run(inbox, window, thread_tx, exit))
+        .spawn(move || run(inbox, repair_insert_rx, window, thread_tx, exit))
         .expect("spawn shred decode");
     ShredDecode {
         downstream,
         downstream_tx,
+        repair_insert_tx,
         thread,
     }
 }
 
 fn run(
     inbox: Receiver<PacketBatch>,
+    repair_inbox: Receiver<Vec<u8>>,
     window: ShredWindow,
     downstream: Sender<SlotComplete>,
     exit: Arc<AtomicBool>,
@@ -83,6 +97,10 @@ fn run(
     let g_window_resident_slots = gauge!(WINDOW_RESIDENT_SLOTS);
     let m_window_promotions = counter!(WINDOW_PROMOTIONS);
     let m_window_prefetch_faults = counter!(WINDOW_PREFETCH_FAULTS);
+    let m_repair_inserted = counter!(REPAIR_INSERTED);
+    let m_repair_completed = counter!(REPAIR_COMPLETED);
+    let m_repair_window_errors = counter!(REPAIR_WINDOW_ERRORS);
+    let m_repair_completion_dropped = counter!(REPAIR_COMPLETION_DROPPED);
 
     let mut last_log = Instant::now();
 
@@ -129,40 +147,68 @@ fn run(
             last_log = Instant::now();
         }
 
-        let batch = match inbox.recv_timeout(RECV_TIMEOUT) {
-            Ok(b) => b,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
+        // Single-inserter select: turbine batches (sigverify) and repair-verified
+        // payloads both land here, so only this thread ever inserts into the
+        // window — repair floods queue in their bounded channel instead of
+        // contending the window mutex against the feed. Both receivers stay
+        // connected for the stage's lifetime (ShredStage holds a sender clone),
+        // so a disconnect means teardown.
+        select! {
+            recv(inbox) -> msg => {
+                let Ok(batch) = msg else { break };
+                for pkt in batch.iter() {
+                    if pkt.meta().discard() {
+                        continue;
+                    }
+                    let Some(payload) = layout::get_shred(pkt) else {
+                        m_parse_errors.increment(1);
+                        continue;
+                    };
 
-        for pkt in batch.iter() {
-            if pkt.meta().discard() {
-                continue;
-            }
-            let Some(payload) = layout::get_shred(pkt) else {
-                m_parse_errors.increment(1);
-                continue;
-            };
-
-            match window.insert_payload(payload) {
-                Ok(InsertResult::Ignored) => m_ignored.increment(1),
-                Ok(InsertResult::Duplicate) => m_duplicate.increment(1),
-                Ok(InsertResult::Inserted) => m_inserted.increment(1),
-                Ok(InsertResult::Completed(complete)) => {
-                    m_inserted.increment(1);
-                    m_completed.increment(1);
-                    // Unbounded send: only errors once every receiver has dropped
-                    // (process shutdown). Counted so the metric still surfaces a
-                    // genuinely disconnected feed.
-                    if downstream.send(complete).is_err() {
-                        m_completion_dropped.increment(1);
+                    match window.insert_payload(payload) {
+                        Ok(InsertResult::Ignored) => m_ignored.increment(1),
+                        Ok(InsertResult::Duplicate) => m_duplicate.increment(1),
+                        Ok(InsertResult::Inserted) => m_inserted.increment(1),
+                        Ok(InsertResult::Completed(complete)) => {
+                            m_inserted.increment(1);
+                            m_completed.increment(1);
+                            // Unbounded send: only errors once every receiver has
+                            // dropped (process shutdown). Counted so the metric
+                            // still surfaces a genuinely disconnected feed.
+                            if downstream.send(complete).is_err() {
+                                m_completion_dropped.increment(1);
+                            }
+                        }
+                        Err(error) => {
+                            m_parse_errors.increment(1);
+                            tracing::debug!(%error, "shred window insert failed");
+                        }
                     }
                 }
-                Err(error) => {
-                    m_parse_errors.increment(1);
-                    tracing::debug!(%error, "shred window insert failed");
+            }
+            recv(repair_inbox) -> msg => {
+                let Ok(payload) = msg else { break };
+                match window.insert_payload(&payload) {
+                    Ok(InsertResult::Inserted) => m_repair_inserted.increment(1),
+                    Ok(InsertResult::Completed(complete)) => {
+                        m_repair_inserted.increment(1);
+                        m_repair_completed.increment(1);
+                        if downstream.send(complete).is_err() {
+                            m_repair_completion_dropped.increment(1);
+                        }
+                    }
+                    Ok(InsertResult::Duplicate | InsertResult::Ignored) => {}
+                    Err(WindowError::Io(error)) => {
+                        m_repair_window_errors.increment(1);
+                        tracing::warn!(%error, "repair shred disk insert failed");
+                    }
+                    Err(error) => {
+                        m_repair_window_errors.increment(1);
+                        tracing::debug!(%error, "repair shred insert failed");
+                    }
                 }
             }
+            default(RECV_TIMEOUT) => {}
         }
     }
 }
