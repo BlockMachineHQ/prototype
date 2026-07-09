@@ -219,16 +219,52 @@ fail-loud guard: `begin` `assert!`s `stake_minimum_delegation_for_rewards` +
 
 ### E2b — `delay_commission_updates`: prior-epoch commission snapshot — **REQUIRED (blocks E2)**
 
-`delay_commission_updates` (active mainnet epoch 999+) makes reward redemption use each
-vote account's **commission as of the start of the rewards epoch**, not its current
-value — agave snapshots commissions into `EpochRewardStatus`/the reward calc inputs
-before any commission change in the epoch can take effect
-(`partitioned_epoch_rewards/calculation.rs:545`, `redeem_rewards` commission source).
-bm must capture the prior-epoch commission per vote account (from the store's vote
-accounts at the epoch's first-slot state, before the boundary writes) and feed it into
-`redeem_rewards` instead of the live commission. Until then the guard halts the crossing.
-This is a mandatory reward-calc port, severity: **blocks the 998→999 (and every later)
-boundary bit-faithful crossing**.
+`delay_commission_updates` (feature `76dHtohc2s5dR3ahJyBxs7eJJVipFkaPdih9CLgTTb4B`,
+`feature-set/src/lib.rs:1369`; active mainnet epoch 999+) changes **only which vote
+account's `commission_bps` splits the stake reward** between the voter (commission) and
+its delegators. The reward *math* (`redeem_rewards` over `DelegatedVoteState`) still uses
+the **live** vote state (`calculation.rs:507`); only the commission source moves.
+
+**Exact agave mechanism** (`runtime/src/bank/partitioned_epoch_rewards/`):
+- Read once at `calculation.rs:557` (`feature_snapshot.delay_commission_updates`), threaded
+  into `redeem_delegation_rewards` (`calculation.rs:588`), branched at `calculation.rs:487`.
+- **Inactive:** `commission_bps` from the **live** `distribution_epoch_vote_accounts`
+  (vote account at the boundary) — `calculation.rs:498-501`.
+- **Active:** `commission_bps` from a **lagged snapshot** with a 3-step fallback —
+  `snapshot_epoch_vote_accounts` → `rewarded_epoch_vote_accounts` → live `vote_state`
+  (`calculation.rs:487-492`).
+- The snapshots are the cached epoch-stakes `VoteAccounts` maps, built in
+  `Bank::get_cached_vote_accounts` (`bank.rs:1659-1681`): `snapshot_epoch_vote_accounts =
+  epoch_stakes(rewarded_epoch).stakes().vote_accounts()` (= vote state at the **start of
+  epoch `rewarded_epoch−1`**), `rewarded_epoch_vote_accounts = epoch_stakes(rewarded_epoch+1)`
+  (= start of `rewarded_epoch`). NOT a sysvar, not recomputed — the standard `EpochStakes`
+  cache carried in the snapshot manifest.
+- `commission_rate_in_basis_points` selects `inflation_rewards_commission()` vs
+  `commission()*100` (`calculation.rs:493-497`) — bm already gates this (`driver.rs:944`).
+
+**Epoch indexing (999→1000):** `rewarded_epoch = 999`, `self.epoch() = 1000`, so the
+commission used is `epoch_stakes(999)` = vote state at the start of **epoch 998**.
+
+**bm port (data is already in hand):** the epoch source already retains the full vote
+account per epoch — `epoch_vote_stakes: HashMap<u64, Vec<(Pubkey, u64, AccountSharedData)>>`
+(`bin/bm/src/main.rs:916`), and agave's `EpochStakes.vote_accounts()` carry the full vote
+account (commission included). So E2b is: (1) expose a per-vote-pubkey commission snapshot
+for a given epoch from `epoch_vote_stakes` (parse `commission`/`inflation_rewards_commission`
+via `VoteStateView`), with the `snapshot(rewarded_epoch) → rewarded(rewarded_epoch+1) → live`
+fallback; (2) in `begin_partitioned_rewards`, when `delay_commission_updates` is active,
+look up `commission_bps` from that snapshot instead of the live `vsv` (`driver.rs:994`);
+(3) **replace the E2 fail-loud guard** (`driver.rs:922`) with the lookup. Keep the guard's
+spirit for E4 (see below).
+
+**Data-availability check (do first):** confirm the manifest's `epoch_vote_stakes` contains
+`rewarded_epoch` (=999 for the 999→1000 crossing — the start-of-998 snapshot). Snapshots
+carry a bounded window of `EpochStakes`; if `epoch_stakes(rewarded_epoch)` is absent the
+fallback to `epoch_stakes(rewarded_epoch+1)` applies, and if *both* are absent E2b is
+blocked pending an E4-style stakes source. For a **second** boundary crossed after
+`advance_epoch` (N+2), the original manifest will NOT carry that epoch's snapshot — that is
+the E4 recompute concern, not E2b.
+
+Severity: **blocks the 999→1000 (and every later) boundary bit-faithful crossing.**
 
 Port agave's reward calculation + partitioned distribution, folding each written
 account into the accounts-delta lattice (`driver.rs` `apply_writes`/`mix_slot_delta`).
