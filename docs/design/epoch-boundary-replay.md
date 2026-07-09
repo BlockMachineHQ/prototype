@@ -1,7 +1,18 @@
 # Epoch-boundary replay: crossing epochs with a bit-faithful bank hash
 
+> **Rebased onto the 4.1.1 baseline and PROMOTED to `wip` (2026-07-09).** The epoch
+> line (E0–E2) was rebased off `wip-replay-epoch` onto the agave-4.1.1 `wip` baseline as
+> `wip-replay-epoch-41`, fast-forwarded into `wip`, and its lineage branches deleted. The
+> two TEMP commits from the old line (the `BM_POOL_OVERRIDE` fixture crutch + the
+> `StoredStateV1` resume shim) were **dropped** in the rebase — the running capitalization
+> is now exact by construction from a fresh manifest. A fresh 4.1.1 cold-start soak is
+> riding live to the **999→1000** boundary (slot `432,000,000`) to re-validate E1 on the
+> 4.1.1 stack; because `delay_commission_updates` is active at epoch 999+ it will halt at
+> the E2 guard until E2b lands (below). The 998→999 detail below is the original
+> 4.0-beta.7 validation and is retained as history.
+>
 > **Status: E1 LANDED + live-validated; E2 rewards BLOCKED on an active
-> `delay_commission_updates` (branch `wip-replay-epoch`).** The remaining big 1:1 gap
+> `delay_commission_updates` (landed on `wip`, atop 4.1.1).** The remaining big 1:1 gap
 > (audit gap #4). `bm` was bit-faithful **only within the snapshot epoch** and **halted
 > cleanly** at the first slot of a new epoch (`ReplayDriver::epoch_beyond_support` + the
 > feed's clean-halt, landed on `wip-replay`). This line makes replay **cross epoch

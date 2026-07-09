@@ -244,16 +244,19 @@ data, not a stale estimate; the high-value form needs driver per-slot double-buf
 - **F2 — block cost-limit check: DEFERRED (blocked).** A faithful port needs each tx's
   actual `loaded_accounts_data_size`, `pub(crate)` on the raw SVM path bm drives.
   Non-hash gate, never fires on honest data — no approximate port (fidelity discipline).
-- **Epoch-boundary (#4): bit-faithful only within the snapshot epoch.** `FeatureSet`,
-  `epoch_stakes`, `rent`, and the leader schedule are fixed at construction; at a
-  boundary the next epoch's shreds can't even sigverify → replay **halts cleanly**
-  (`epoch_beyond_support`, landed on `wip-replay`). **Reached live on 2026-07-06**
-  (the S1+S2 soak ran the full length of epoch 997 and stopped at the 998 boundary —
-  first soak to cross one). **Now the active line: `wip-replay-epoch`** (off
-  `wip-replay`), scoped **full multi-epoch**, design in
-  `docs/design/epoch-boundary-replay.md` (E0 research → E1 ingest-across → E2
-  partitioned rewards → E3 feature activation → E4 stakes recompute → E5 soak).
-  Implementation starts in a fresh context.
+ - **Epoch-boundary (#4): E0–E2 LANDED on `wip` (rebased onto the 4.1.1 baseline).**
+   The epoch line — dynamic `EpochContext` swap, cross-boundary ingest + `advance_epoch`,
+   and the partitioned-reward math (agave `calculate_delta_lt_hash` / inflation pool /
+   hash-partitioned distribution) — merged into `wip` (the `wip-replay-epoch-41` branch,
+   deleted post-merge). Design in `docs/design/epoch-boundary-replay.md` (E0 research →
+   E1 ingest-across → E2 partitioned rewards → E3 feature activation → E4 stakes recompute
+   → E5 soak). Within-epoch replay stays bit-faithful; at a boundary that still needs an
+   unported reward feature gate the reward calc **halts loud** rather than diverging.
+   **E2 is blocked by `delay_commission_updates`** (active at epoch 999+; the prior-epoch
+   commission snapshot isn't sourced yet — agave `calculation.rs:545`), so a boundary
+   crossing halts at the E2 fail-loud guard. A fresh 4.1.1 cold-start soak riding to the
+   **999→1000** boundary (slot 432,000,000) is validating E1 live; a clean crossing waits
+   on the `delay_commission_updates` port (next line).
 
 Robustness / productization (surfaced by the 2026-06-29 runs):
 

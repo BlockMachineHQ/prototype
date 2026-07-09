@@ -98,6 +98,18 @@ cold-start soak held `lag=0` at the tip with `mismatched=0` across 178 k slots
 `docs/design/agave-4.1-migration.md`. (`main` stays at beta.7 until this `wip` state
 soaks further and is promoted.)
 
+On top of that 4.1.1 baseline, the **epoch-boundary line (E0–E2) has LANDED on `wip`**
+(the `wip-replay-epoch` line was rebased onto 4.1.1 as `wip-replay-epoch-41`, promoted
+by fast-forward, and its lineage branches — `wip-replay-4.1`, `wip-replay-epoch`,
+`wip-replay-epoch-41` — deleted). It adds a swappable per-epoch `EpochContext`,
+cross-boundary shred ingest + `advance_epoch`, and the partitioned-reward machinery.
+Replay stays bit-faithful **within** an epoch; at a boundary needing an unported reward
+feature gate it **halts loud** (not diverges). The remaining gap is **E2**:
+`delay_commission_updates` (active at epoch 999+) needs the prior-epoch commission
+snapshot before the reward split is byte-exact (agave `calculation.rs:545`) — until it's
+ported a boundary crossing halts at the E2 fail-loud guard. See
+`docs/design/epoch-boundary-replay.md`.
+
 ## Build & run
 
 ```sh
@@ -379,14 +391,18 @@ tx signatures, overlapping execute (agave `confirm_slot_entries`). Remaining gap
 (1) **no block cost-limit check** (`check_block_cost_limits`) — **deferred/blocked**:
 a faithful port needs each tx's actual `loaded_accounts_data_size`, which is
 `pub(crate)` on the raw SVM path bm drives (it's a non-hash gate that never fires on
-honest data); and (2) **no epoch-boundary handling** — `FeatureSet`, `epoch_stakes`,
-and `rent` are fixed once at construction, so replay is bit-faithful **only within the
-snapshot epoch**. At the boundary the next epoch's shreds can't sigverify against the
-frozen leader schedule, so the feed **detects it and halts cleanly** at the last valid
-slot (`ReplayDriver::epoch_beyond_support`) rather than wedging — `mismatched=0`, not a
-divergence. Full support (rewards / feature activation / epoch-stake + leader-schedule
-recompute / rent) is the separate `wip-replay-epoch` line; see
-`docs/design/wip-replay-execute-path.md`.
+honest data); and (2) **partial epoch-boundary handling (E0–E2 landed)** — a
+swappable per-epoch `EpochContext` (`FeatureSet`/`epoch_stakes`/`rent`/leaders),
+cross-boundary shred ingest + `advance_epoch`, and the partitioned-reward machinery
+now cross a boundary rather than clean-halting on shred sigverify. Within an epoch
+replay is bit-faithful; at a boundary that needs an **unported reward feature gate**
+the reward calc **halts loud** (fail-loud guard) instead of diverging — still
+`mismatched=0`, not a divergence. The open gap is **E2**: `delay_commission_updates`
+(active at epoch 999+) needs the prior-epoch commission snapshot before the reward
+split is byte-exact (agave `calculation.rs:545`); until it's ported a boundary
+crossing halts at the E2 guard. Full support (E3 feature activation / E4 epoch-stake +
+leader-schedule recompute / rent) continues on the epoch line; see
+`docs/design/epoch-boundary-replay.md`.
 
 **Status: validated against mainnet host runs.** From snapshot slots (e.g.
 `427640926` / `428093711`), replay reconciled thousands of consecutive slots with
@@ -497,7 +513,7 @@ file:line citations — **read these before re-implementing any pipeline stage:*
 
 The agave source tree itself is at `/Users/aniket/Projects/Solana/agave` (a full
 checkout, incl. `unified-scheduler-logic`/`-pool`, `svm`, `accounts-db`, `runtime`).
-On the `wip-replay-4.1` line the 4.1.1 reference lives in the worktree
+For the 4.1.1 baseline (now on `wip`) the 4.1.1 reference lives in the worktree
 `/Users/aniket/Projects/Solana/agave-4.1` (tag `v4.1.1`), and the crates bm actually
 builds come from the `BlockMachineHQ/agave` fork branch `bm-4.1-shred-exports`
 (`d0c32ce4`) — see `docs/design/agave-4.1-migration.md`.

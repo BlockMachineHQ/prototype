@@ -1,5 +1,13 @@
 # Live soak: crossing an epoch boundary (998→999) — E1 advance validated, E2 rewards blocked by an active `delay_commission_updates` (2026-07-08)
 
+> **Historical (pre-4.1.1).** This run was on the 4.0.0-beta.7 `wip-replay-epoch` line,
+> before the epoch line was rebased onto the agave-4.1.1 baseline and promoted to `wip`
+> (2026-07-09). The `BM_POOL_OVERRIDE` knob and `partitioned-reward inputs` diagnostics
+> referenced here were **removed** in that rebase (the two TEMP commits were dropped);
+> running capitalization is now exact by construction. The findings (E1 validated, E2
+> blocked by an active `delay_commission_updates`) still hold — the follow-up 4.1.1
+> soak targets the **999→1000** boundary and will get its own report.
+
 The E5 validation for the `wip-replay-epoch` line (`docs/design/epoch-boundary-replay.md`):
 a fresh cold-start host soak riding live mainnet to the **998→999 epoch boundary**
 (slot `431,568,000`), to prove partitioned epoch rewards reproduce agave's boundary
