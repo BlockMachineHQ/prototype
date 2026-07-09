@@ -1,9 +1,6 @@
 // tonic-build runs prost-build under the hood. We compile the geyser +
 // solana-storage protos into one OUT_DIR so the future gRPC binary can
-// `include_proto!` them via `bm_wire::pb`. The snapshot wire protocol does
-// NOT use a .proto — it lives in src/snapshot/ as hand-rolled types so the
-// crate can compile/link without protoc on hosts that only consume the
-// snapshot client.
+// `include_proto!` them via `bm_wire::pb`.
 fn main() -> std::io::Result<()> {
     println!("cargo:rerun-if-changed=proto/geyser.proto");
     println!("cargo:rerun-if-changed=proto/solana-storage.proto");

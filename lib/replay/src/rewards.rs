@@ -1,4 +1,5 @@
-//! Partitioned epoch-reward math — a verbatim port of agave 4.0.0-beta.7's
+//! Partitioned epoch-reward math — a verbatim port of agave's (ported at
+//! 4.0.0-beta.7, running baseline 4.1.1)
 //! `pub(crate)` inflation-reward functions (not callable from outside
 //! `solana-runtime`, so re-ported here), plus the SDK-backed partition hasher +
 //! inflation total. Cross-referenced to agave `file:line` throughout; the

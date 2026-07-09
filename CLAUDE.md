@@ -5,7 +5,7 @@ mmap'd `AccountsStore` (an immutable snapshot append-vec **base** + a bounded
 slab/free-list **delta**, replacing the old rocksdb store — see
 `docs/design/bm-accounts-store.md` and `docs/design/bounded-slab-delta.md`),
 builds the leader schedule from the manifest's frozen epoch stakes, ingests shreds
-(gossip → receive → prefilter → sigverify → FEC decode → on-disk window), pulls the
+(gossip → receive → prefilter → sigverify → FEC decode → resident shred ring), pulls the
 chain forward with UDP **repair**, and **replays** the resulting blocks through
 `solana-svm` — all in one process.
 
@@ -58,12 +58,13 @@ path). A ~19 h / **170 k-slot live-mainnet soak held `lag=0` at the tip with
 `mismatched=0`**, and transient tx spikes were absorbed with bounded ~70-slot wobbles
 (vs a prior 7.8 k-slot excursion). The residual serial cost is now the **~10–13%
 feed-dispatch loop** (`bm_replay_feed_dispatch_ns_total`, S5) — the target of the next
-lever, **S4 cross-slot pipeline** (designed, gated on this soak's data). Replay is
-bit-faithful **only within the snapshot epoch** — it **halts cleanly at an epoch
-boundary** (the feed detects when the frontier needs a slot beyond the snapshot
-epoch — whose shreds can't even sigverify against the frozen leader schedule — and
-stops at the last valid slot with a clear message; no rewards / feature-activation /
-epoch-stake recompute yet, the `wip-replay-epoch` line).
+lever, **S4 cross-slot pipeline** (designed, gated on this soak's data). Replay now
+**crosses epoch boundaries** (E0–E2 landed: swappable per-epoch `EpochContext`,
+cross-boundary shred ingest + `advance_epoch`, partitioned rewards incl. the E2b
+prior-epoch commission snapshot); it **halts cleanly** only when an epoch can't be
+advanced (no manifest epoch stakes) or an unported reward feature gate is active
+(fail-loud, never diverges). E3 feature activation / E4 epoch-stake + leader-schedule
+recompute remain (see "Replay fidelity").
 
 Bootstrap is a **pure-pipe streaming extract** — the `.tar.zst` never lands on disk
 (decode/land/scatter overlap the download, ~20 min off acquisition) — and it
@@ -104,10 +105,12 @@ by fast-forward, and its lineage branches — `wip-replay-4.1`, `wip-replay-epoc
 `wip-replay-epoch-41` — deleted). It adds a swappable per-epoch `EpochContext`,
 cross-boundary shred ingest + `advance_epoch`, and the partitioned-reward machinery.
 Replay stays bit-faithful **within** an epoch; at a boundary needing an unported reward
-feature gate it **halts loud** (not diverges). The remaining gap is **E2**:
-`delay_commission_updates` (active at epoch 999+) needs the prior-epoch commission
-snapshot before the reward split is byte-exact (agave `calculation.rs:545`) — until it's
-ported a boundary crossing halts at the E2 fail-loud guard. See
+feature gate it **halts loud** (not diverges). **E2b (`delay_commission_updates`, active
+at epoch 999+) is PORTED** (`a429527`: the prior-epoch commission snapshot feeding the
+reward split, agave `calculation.rs:487-501`) but **not yet soak-validated** across a
+999+ boundary; the guard now halts only if the manifest lacks epoch stakes for the
+rewarded epoch. The remaining unported reward gate is
+`stake_minimum_delegation_for_rewards` (guarded fail-loud in `driver.rs`). See
 `docs/design/epoch-boundary-replay.md`.
 
 ## Build & run
@@ -122,7 +125,7 @@ GOSSIP_HOST=<public_ip>:8001 RUST_LOG=info cargo run -p bm --release
 
 `bm` defaults `--identity` to `~/.config/solana/id.json` and `--entrypoints` to
 mainnet-beta. Flags are in `bin/bm/src/cli.rs`, grouped as **Gossip** / **Snapshot**
-/ **TVU**. Reuse is implicit: if `<ledger_dir>/extracted/db/` holds a populated
+/ **TVU** / **Spool** / **Observability**. Reuse is implicit: if `<ledger_dir>/extracted/db/` holds a populated
 store, `bm` skips gossip + download + unpack and reopens it directly.
 
 **`--gossip-host` defaults to `0.0.0.0:0`**, which makes the self-advertised
@@ -198,8 +201,13 @@ extract→base-index→store-open — show as parallel rows not one linearized v
 streaming-extract throughput, `base_accounts_kept`/`base_appendvecs`/`base_mmap_ms`,
 `bank_slot`, `spool_seed_slots`); **ingest** (`prefilter_*`/`sigverify_*`/`decode_*`
 counters, silent channel-drop `*_dropped_total`, channel-depth gauges, `*_heartbeat_total`);
-**disk window** (`shred_window_bytes`, `_recovered_total`, `_cap_evicted_total`,
-`_incomplete_slots`); **repair** (`repair_*` effectiveness); **replay**
+**shred window (resident ring)** (`shred_window_bytes` disk-overflow bytes,
+`shred_resident_bytes`/`_resident_slots`, `shred_zone_h_resident_slots`,
+`shred_promotions_total`, `shred_prefetch_faults_total` must stay 0,
+`shred_window_recovered_total`, `_incomplete_slots`/`_complete_slots`/`_span_slots`);
+**repair** (`repair_*` effectiveness); **fork choice** (`forkchoice_confirmed_tip`/
+`_heaviest_tip`/`_tracked_slots`/`_threshold_stake`, `replay_gate_waiting`,
+`replay_frontier_stall_seconds`); **replay**
 (`replay_current_slot`, `_buffered_slots`, `_parent_stall`, `_lag_slots`,
 `_slots_per_sec`, `_slots_total`, `_completed_seen_total`, catch-up `catchup_*`
 gauges; throughput `_svm_load_ns_total` + `_critical_path_dag_ns_total` →
@@ -225,7 +233,7 @@ RPC, and it ends at hand-off.
 bin/
   bm/                  Single substrate binary, thread-based (no tokio). See "Runtime phases".
     src/main.rs          The five phases: snapshot → leader schedule → driver → re-connect → ingest+replay+repair.
-    src/cli.rs           CliArgs (clap): Gossip/Snapshot/TVU. Defaults ~/.blockmachine/{snapshots,ledger}, repair ON.
+    src/cli.rs           CliArgs (clap): Gossip/Snapshot/TVU/Spool/Observability. Defaults ~/.blockmachine/{snapshots,ledger}, repair ON.
     src/leaders.rs       build_from_epoch_stakes: vote-keyed LeaderSchedule from the manifest's frozen stakes.
     src/tip.rs           Gossip-vote tip proxy (no RPC) for the replay lag/ETA gauges.
     src/metrics.rs       bm-binary metric names + the coarse bm_phase gauge.
@@ -250,6 +258,8 @@ lib/
                          Rows (pubkey → av_id, offset, slot — NO account-data copy) across 256 shards by pubkey[0].
                          merge.rs: per-shard sort+dedup (max-slot wins) → write the base .idx shard index (no SST).
     src/manifest.rs      extract_manifest_blob: pull the snapshot manifest out of the tar → persisted <db>/manifest.bin.
+    src/discover.rs      Gossip-peer snapshot discovery (parallel probe pools) → ranked (full, incremental) candidates.
+    src/unpack.rs        Shared tar-walk extract pipeline (streaming AND local-archive paths feed it).
   store/               Persistent mmap account store: immutable snapshot append-vec base + bounded slab/free-list delta.
                        NO rocksdb. Public API (open/get/bank_slot/commit_slot/checkpoint) preserved across the swap.
     src/base.rs          Immutable base: AVs mmap'd at open + 256 sorted .idx shard files (48-byte IndexEntry) +
@@ -263,10 +273,11 @@ lib/
                          persistence (free-lists rebuilt on restore, not serialized).
     src/store.rs         Facade: get = delta→base; commit_slot writes to the delta; persist_on_shutdown msyncs +
                          atomically writes one <db>/state.bin (bank_slot + checkpoint blobs + delta snapshot).
-    src/encode.rs        Lean bm delta record (48-byte header + data, NO legacy AccountHash / write_version).
+    src/encode.rs        Lean bm delta record (56-byte header + data, NO legacy AccountHash / write_version).
   wire/                Wire-boundary crate (NO tokio): Yellowstone protobuf types only, no runtime client/server.
-  shred/               TVU substrate + repair + on-disk shred window. bm_shred::spawn(...) → (ShredStage, Receiver<SlotComplete>).
+  shred/               TVU substrate + repair + resident shred ring. bm_shred::spawn(...) → (ShredStage, Receiver<SlotComplete>).
     src/socket.rs        bind_tvu: multi-bind UDP (SO_REUSEPORT, one socket per receiver thread).
+    src/receiver.rs      solana_streamer receiver bridge: 1 ms coalesce → bounded EvictingSender (drop-oldest).
     src/prefilter.rs     Port of agave ShredFetchStage::modify_packets. agave 4.1 sealed should_discard_shred behind
                          a Bank-coupled ShredFilterContext (+ pub(super) ShredFetchStats fields), so bm reproduces the
                          reachable subset (version + (root,max_slot] slot window) via public layout getters; the deferred
@@ -334,6 +345,8 @@ lib/
                          replayed epoch the deposit target changes and the oracle halts loud (docs/design/agave-4.1-migration.md).
     src/features.rs      active_feature_set — reconstructs the real FeatureSet at the replay slot (not all_enabled).
     src/timestamp.rs     Stake-weighted timestamp estimate, ported verbatim from agave; feeds Clock.unix_timestamp.
+    src/rewards.rs       E2 partitioned epoch rewards: points/redeem/commission split (incl. E2b delayed commission),
+                         hash_rewards_into_partitions — verbatim agave reward math, driven by driver.rs advance_epoch.
     src/oracle.rs        Vote oracle — FREE bank-hash verification from replayed vote txs (no RPC). Stake-weighted
                          per (slot,hash); reconciles once a hash crosses 52% (mirrors VoteStakeTracker, not
                          first-vote-wins). A reconciled mismatch is FATAL.
@@ -342,7 +355,8 @@ lib/
 
 ## Runtime phases (`bin/bm/src/main.rs`)
 
-The `bm_phase` gauge tracks these (0 Idle → 6 Replay).
+The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
+`lib/metrics/src/lib.rs` adds sub-phases — Extract/BaseIndex/StoreOpen/InitReplay/Handoff).
 
 1. **Snapshot acquisition.** Probe `<ledger_dir>/extracted/db/`; if `bank_slot != 0`,
    reuse the store. Else if a local `snapshot-*.tar.zst` pair exists, unpack it.
@@ -397,10 +411,10 @@ cross-boundary shred ingest + `advance_epoch`, and the partitioned-reward machin
 now cross a boundary rather than clean-halting on shred sigverify. Within an epoch
 replay is bit-faithful; at a boundary that needs an **unported reward feature gate**
 the reward calc **halts loud** (fail-loud guard) instead of diverging — still
-`mismatched=0`, not a divergence. The open gap is **E2**: `delay_commission_updates`
-(active at epoch 999+) needs the prior-epoch commission snapshot before the reward
-split is byte-exact (agave `calculation.rs:545`); until it's ported a boundary
-crossing halts at the E2 guard. Full support (E3 feature activation / E4 epoch-stake +
+`mismatched=0`, not a divergence. **E2b (`delay_commission_updates`) is ported**
+(`a429527`, agave `calculation.rs:487-501`) but awaits a live 999+ boundary soak; the
+remaining unported reward gate is `stake_minimum_delegation_for_rewards` (fail-loud
+assert in `driver.rs`). Full support (E3 feature activation / E4 epoch-stake +
 leader-schedule recompute / rent) continues on the epoch line; see
 `docs/design/epoch-boundary-replay.md`.
 
@@ -469,6 +483,7 @@ Prose docs live under `docs/`:
   `vote-driven-fork-choice.md` (the landed subtree-weight confirmation gate + why
   the exact-slot 52% tally wedged mainnet), `bm-accounts-store.md` (the landed mmap
   snapshot base + append delta that replaced the rocksdb store + the SST unpack),
+   `bounded-slab-delta.md` (the landed slab/free-list delta + its reader-safety proof),
    `agave-parity-throughput.md` (the replay throughput record + the agave-faithful
    path to 5 slots/s — W1–W5 + hardware envelope), `multicore-replay.md`,
    `resumable-replay-checkpoint.md`, `fast-catchup-bootstrap.md` (parallel-bootstrap
@@ -476,7 +491,11 @@ Prose docs live under `docs/`:
    repair), `frontier-anchored-shred-ring.md` (LANDED `70fbede`: RAM-resident
    near-frontier shred ring + disk prefetch-overflow + repair aligned to the working
    set — fixed the 2026-07-04 shred-window death-spiral so replay never starves,
-   validated by the 2026-07-05 soak), `reception-probe.md` (the `shred-probe` diagnostic).
+   validated by the 2026-07-05 soak), `wip-replay-execute-path.md` (S1–S5 execute-path
+   line, S1+S2 landed + soaked), `agave-4.1-migration.md` (the landed 4.1.1 migration +
+   fork runbook), `epoch-boundary-replay.md` (the E0–E4 epoch line, E0–E2 landed),
+   `bm-stream-egress.md` (the `wip-wire` confirmed-state gRPC egress line),
+   `reception-probe.md` (the `shred-probe` diagnostic).
 - **`docs/reference/`** — external Solana/agave background (not bm-specific):
   `agave-memory.md`, `poh.md`, `turbine-repair.md`.
 - **`docs/reports/`** — `2026-06-20-parallel-spool-soak.md` (the zero-mismatch
@@ -500,23 +519,26 @@ Prose docs live under `docs/`:
    shred ring PASSED — `window_bytes=0`, `prefetch_faults=0`, no death-spiral under a
    7.8k-slot lag excursion; the Jito proxy crashed mid-soak and repair-only carried
    ~103 k slots forward, absorbed the lag peak, and held the confirmed tip at `lag=0`,
-   `mismatched=0` across 170 k+ slots).
+   `mismatched=0` across 170 k+ slots),
+   `2026-07-05-wip-replay-s1-s2-soak.md` (the S1+S2 execute-path soak: ~19 h / 170 k
+   slots, `lag=0`, `mismatched=0`, tx spikes absorbed as ~70-slot wobbles),
+   `2026-07-08-epoch-boundary-live-soak.md` (the E1/E2 boundary-crossing validation),
+   `2026-07-09-agave-4.1-jito-soak.md` (the 4.1.1 promotion soak: ~20.5 h / 178 k
+   slots, `lag=0`, `mismatched=0`),
+   `2026-07-09-cleanup-audit.md` (full-codebase cleanup/contention audit: ranked
+   findings, burst-resilience channel redesigns, DO-NOT-TOUCH list).
 
-Outside this repo, the user maintains exhaustive agave pipeline maps with
-file:line citations — **read these before re-implementing any pipeline stage:**
-
-- `/Users/aniket/Projects/Solana/agave/gossip_to_accounts_pipeline.md` — control
-  plane: ip-echo, gossip, CRDS, snapshot download, bank reconstruction, AccountsDb.
-- `/Users/aniket/Projects/Solana/agave/shred_ingestion_pipeline.md` — data plane:
-  TVU sockets, ShredFetchStage, sigverify, FEC recovery, deshred, repair,
-  blockstore_processor.
-
-The agave source tree itself is at `/Users/aniket/Projects/Solana/agave` (a full
-checkout, incl. `unified-scheduler-logic`/`-pool`, `svm`, `accounts-db`, `runtime`).
-For the 4.1.1 baseline (now on `wip`) the 4.1.1 reference lives in the worktree
-`/Users/aniket/Projects/Solana/agave-4.1` (tag `v4.1.1`), and the crates bm actually
-builds come from the `BlockMachineHQ/agave` fork branch `bm-4.1-shred-exports`
-(`d0c32ce4`) — see `docs/design/agave-4.1-migration.md`.
+Before re-implementing any pipeline stage, **read the agave source first**. The
+agave tree is at `/Users/aniket/Projects/Solana/agave` (a full checkout, incl.
+`unified-scheduler-logic`/`-pool`, `svm`, `accounts-db`, `runtime`). For the 4.1.1
+baseline (now on `wip`) the reference lives in the worktree
+`/Users/aniket/Projects/Solana/agave-4.1` (checked out at the fork branch
+`bm-4.1-shred-exports` @ `d0c32ce4` = the v4.1.1 version bump + the one shred-exports
+commit; no `v4.1.1` tag exists in that clone), and the crates bm actually builds come
+from that same `BlockMachineHQ/agave` fork branch — see
+`docs/design/agave-4.1-migration.md`. (The old standalone pipeline-map documents
+`gossip_to_accounts_pipeline.md` / `shred_ingestion_pipeline.md` are no longer on
+disk — 2026-07-09 audit; restore them or rely on the source + `docs/reference/`.)
 
 ## "Verify before changing" rules
 

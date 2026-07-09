@@ -1,4 +1,5 @@
-//! Per-slot sysvar synthesis, byte-exact to agave `v4.0.0-beta.7`.
+//! Per-slot sysvar synthesis, byte-exact to agave (ported at `v4.0.0-beta.7`,
+//! running baseline 4.1.1 — soak-validated `mismatched=0`).
 //!
 //! A bank rewrites a small set of sysvar accounts as it crosses each slot
 //! boundary, and those rewritten accounts are part of the slot's

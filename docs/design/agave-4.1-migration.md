@@ -1,9 +1,9 @@
 # Design: agave 4.0.0-beta.7 → 4.1.1 migration
 
-**Branch:** `wip-replay-4.1` (attempt off `wip`).
-**Status:** BUILDS CLEAN, unit-tested (`bm-replay` 58/58, window/FEC 11/11), **NOT
-yet host-soaked** — a `mismatched=0` mainnet soak is the acceptance bar and has not
-run.
+**Branch:** landed on `wip` (the `wip-replay-4.1` line was fast-forwarded in and deleted).
+**Status:** **LANDED + HOST-SOAKED PASS** — a ~20.5 h Jito cold-start soak held `lag=0`
+at the tip with `mismatched=0` across 178 k slots
+(`docs/reports/2026-07-09-agave-4.1-jito-soak.md`); this is now the running baseline.
 **Touches:** `Cargo.toml` (all agave pins + a new `[patch.crates-io]`), `Cargo.lock`,
 `lib/replay/src/driver.rs`, `lib/replay/src/feed.rs`, `lib/shred/src/prefilter.rs`,
 `bin/bm/src/leaders.rs`; plus a one-function fork of agave
@@ -237,8 +237,9 @@ assembly, and `calculate_delta_lt_hash` are **unchanged** at 4.1 — so bm's
 - [x] Shred discard subset + forked `recover`.
 - [x] SVM/fee/nonce/leader-schedule adaptations.
 - [x] `cargo build --workspace` clean, 0 warnings; `bm-replay` 58/58, window/FEC 11/11.
-- [ ] **Host soak** — the only proof of `mismatched=0`. Not run.
-- [ ] SIMD-0232 collector path — soak-gated.
+- [x] **Host soak** — PASS: ~20.5 h / 178 k slots, `lag=0`, `mismatched=0`
+  (`docs/reports/2026-07-09-agave-4.1-jito-soak.md`).
+- [ ] SIMD-0232 collector path — still open (halts loud via the oracle if it activates).
 - [ ] (optional) Upstream a `Bank`-free `recover` to anza → retire the fork.
 
 ### Rebasing the fork onto a later 4.1.x

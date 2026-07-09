@@ -164,12 +164,15 @@ pub fn describe() {
         "Shreds inserted into the disk window via turbine decode"
     );
     describe_counter!(DECODE_COMPLETED, "Slots completed via turbine decode");
-    describe_counter!(DECODE_IGNORED, "Shreds ignored (below root) by decode");
+    describe_counter!(
+        DECODE_IGNORED,
+        "Shreds ignored by decode (below root, or coding shred for an already-resolved FEC set)"
+    );
     describe_counter!(DECODE_PARSE_ERRORS, "Decode parse/window-insert errors");
     describe_counter!(DECODE_DUPLICATE, "Duplicate shreds seen by decode");
     describe_counter!(
         DECODE_COMPLETION_DROPPED,
-        "SlotComplete signals dropped decode->replay (channel full)"
+        "SlotComplete send failed decode->replay (receiver disconnected, shutdown only; channel is unbounded)"
     );
     describe_gauge!(
         DECODE_COMPLETION_DEPTH,
@@ -243,7 +246,7 @@ pub fn describe() {
     describe_counter!(REPAIR_WINDOW_ERRORS, "Window insert errors during repair");
     describe_counter!(
         REPAIR_COMPLETION_DROPPED,
-        "SlotComplete signals dropped repair->replay (channel full)"
+        "SlotComplete send failed repair->replay (receiver disconnected, shutdown only; channel is unbounded)"
     );
     describe_gauge!(REPAIR_IN_FLIGHT, "In-flight repair requests");
     describe_gauge!(REPAIR_VERIFIED_PEERS, "Pong-verified repair peers");

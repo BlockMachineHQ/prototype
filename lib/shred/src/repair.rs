@@ -78,8 +78,9 @@ const MAX_REQUESTS_PER_TICK: usize = 2048;
 /// Applied to data only; one discovery probe per slot is enough.
 const REQUEST_REDUNDANCY: usize = 3;
 /// Default for the repair target-slot cap. Tight on purpose: with vote-driven
-/// fork choice steering repair onto the heaviest/confirmed chain
-/// (`window.repair_targets` orders heaviest-fork-first), a small per-tick budget
+/// fork choice steering repair onto the confirmed chain
+/// (`window.repair_targets` prioritizes confirmed-chain gaps; it no longer
+/// reorders by heaviest fork), a small per-tick budget
 /// is spent on the likely-canonical fork rather than chasing dead-fork remnants.
 const DEFAULT_MAX_REPAIR_TARGET_SLOTS: usize = 128;
 /// Default number of unknown slots above root to proactively probe each tick so

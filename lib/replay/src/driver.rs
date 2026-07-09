@@ -891,11 +891,10 @@ impl ReplayDriver {
     /// vote/commission accounts immediately, create the `EpochRewards` sysvar, and
     /// record the per-stake rewards for block-by-block distribution.
     ///
-    /// NOTE (pending soak validation): the commission + points are read from the
-    /// CURRENT (distribution-epoch) vote accounts. agave's one-epoch commission
-    /// DELAY (`delay_commission_updates`, a prior-epoch vote snapshot) is not yet
-    /// sourced — if that feature is active on the target, validators that changed
-    /// commission last epoch will diverge and the oracle will flag exactly them.
+    /// NOTE (pending live 999+ boundary validation): when `delay_commission_updates`
+    /// is active, the commission comes from the E2b prior-epoch snapshot below
+    /// (`snapshot → rewarded → live` fallback, agave `calculation.rs:487-501`);
+    /// points always use the live vote state (`calculation.rs:507`).
     fn begin_partitioned_rewards(
         &self,
         rewarded_epoch: u64,

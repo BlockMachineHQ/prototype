@@ -147,11 +147,11 @@ pub(super) fn open_stream(
     })
 }
 
-/// A `Read` wrapper over an HTTP body that enforces the `min_kbps` floor on the
-/// same `SPEED_CHECK_INTERVAL` cadence as the disk path's `download_full`
-/// watchdog, and emits the periodic progress gauge/log. On a sub-floor
-/// interval it returns an `io::Error` so the streaming decoder aborts and the
-/// caller fails over to the next peer.
+/// A `Read` wrapper over an HTTP body that enforces the `min_kbps` floor every
+/// `SPEED_CHECK_INTERVAL`, and emits the periodic progress gauge/log. On a
+/// sub-floor interval it returns an `io::Error` so the streaming decoder aborts
+/// and the caller fails over to the next peer. (The old disk-download path and
+/// its `download_full` watchdog were retired by the streaming extract.)
 pub(super) struct WatchdogReader {
     inner: Box<dyn Read + Send + Sync>,
     min_kbps: u64,

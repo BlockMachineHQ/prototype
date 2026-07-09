@@ -1,11 +1,12 @@
 //! `AccountsStore` — single-version account store over an immutable mmap'd
-//! snapshot base (`base.rs`) plus an append-only delta (`delta.rs`). No
-//! rocksdb, no fork/version machinery: bm's confirmation-gated linear fork
+//! snapshot base (`base.rs`) plus a bounded slab/free-list delta (`delta.rs`).
+//! No rocksdb, no fork/version machinery: bm's confirmation-gated linear fork
 //! choice hands the store only canonical-chain slots, so exactly one version
 //! per pubkey suffices.
 //!
 //! Read path: `delta` (live record or tombstone) then `base`. Write path:
-//! append to the delta. Durability is Ctrl+C-only — `persist_on_shutdown`
+//! write into a delta slab slot (recycling freed slots). Durability is
+//! Ctrl+C-only — `persist_on_shutdown`
 //! writes one atomic `state.bin` (bank_slot + resume checkpoint + the delta
 //! index/segments); `kill -9` loses everything since the last clean exit and
 //! resumes from the prior `state.bin` (or, if none, the bootstrap base).

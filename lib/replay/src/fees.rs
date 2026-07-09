@@ -1,6 +1,7 @@
 //! Per-slot transaction-fee distribution + incinerator, byte-exact to agave
-//! `v4.0.0-beta.7` (`runtime/src/bank/fee_distribution.rs`,
-//! `runtime/src/bank.rs::run_incinerator`).
+//! `v4.1.1` (`runtime/src/bank/fee_distribution.rs`,
+//! `runtime/src/bank.rs::run_incinerator`; ported at v4.0.0-beta.7, verified
+//! unchanged at 4.1.1 incl. burn math + deposit guard order — 2026-07-09 audit).
 //!
 //! The SVM debits each payer's fee during execution (so the debit lands in the
 //! transaction's writable-account post-state, captured by `commit_results`),
@@ -11,7 +12,7 @@
 //!
 //! Split (agave `calculate_reward_and_burn_fee_details`): only the base
 //! `transaction_fee` is split — `burn = transaction_fee * 50 / 100`
-//! (`DEFAULT_BURN_PERCENT`, hardcoded in beta.7, not read from FeeRateGovernor);
+//! (`DEFAULT_BURN_PERCENT`, hardcoded in agave, not read from FeeRateGovernor);
 //! the entire priority fee is deposited. `deposit = priority_fee +
 //! (transaction_fee - burn)`, credited to the slot leader iff its account is
 //! system-owned and the credit keeps it out of a rent-paying state — otherwise
@@ -21,9 +22,9 @@ use solana_account::{AccountSharedData, ReadableAccount, WritableAccount};
 use solana_fee_structure::FeeDetails;
 use solana_rent::Rent;
 
-/// `solana_fee_calculator::DEFAULT_BURN_PERCENT`, inlined: beta.7's
-/// `Bank::burn_percent` returns this constant directly rather than consulting
-/// the FeeRateGovernor.
+/// `solana_fee_calculator::DEFAULT_BURN_PERCENT`, inlined: agave's
+/// `Bank::burn_percent` (beta.7 through 4.1.1) returns this constant directly
+/// rather than consulting the FeeRateGovernor.
 const DEFAULT_BURN_PERCENT: u64 = 50;
 
 /// Slot-lifetime accumulator, mirroring `Bank::collector_fee_details`. Summed

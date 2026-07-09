@@ -43,7 +43,8 @@ pub enum TvuIngress {
 /// source. The prefilter's `shred_version` is taken from `cluster_info` by the
 /// caller in both modes (gossip is connected either way).
 ///
-/// Note: beta.7 does NOT advertise a separate TVU-forwards endpoint in
+/// Note: agave (beta.7 and 4.1.1 alike) does NOT advertise a separate
+/// TVU-forwards endpoint in
 /// ContactInfo (`set_tvu` exists, `set_tvu_forwards` does not). Leaders broadcast
 /// directly to TVU; TVU-forwards is only used by retransmit relayers, which we
 /// don't run.

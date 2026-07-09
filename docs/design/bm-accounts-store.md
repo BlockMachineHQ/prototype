@@ -148,7 +148,7 @@ Disk ≈ base (fixed, ~300 GB) + bounded delta.
 - **Base:** parse the agave append-vec byte layout (mandatory — the snapshot *is*
   agave-format; `av.rs` already decodes 48 B StoredMeta + 56 B AccountMeta + 32 B
   legacy hash + data + 8 B align).
-- **Delta:** bm's own lean record (`bm_store::encode`) — 48 B header + data, **no**
+- **Delta:** bm's own lean record (`bm_store::encode`) — 56 B header + data, **no**
   32 B legacy `AccountHash`, no `write_version`. Two trivial parse paths, both
   already in the tree.
 

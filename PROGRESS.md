@@ -21,8 +21,8 @@ state** of the work, so a fresh session starts here. For *how it is built* read
 
 `bm` is a **confirmed-commitment linear replayer**: from a mainnet snapshot + a
 live shred stream (turbine or Jito ShredStream), it replays slots **bit-faithfully**
-to agave 4.0.0-beta.7 (`bm_bankhash_mismatched_total = 0`) under **vote-driven
-subtree-weight fork choice**. It now **independently verifies each block** — the PoH
+to agave 4.1.1 on `wip` (`bm_bankhash_mismatched_total = 0`; `main` remains at
+4.0.0-beta.7) under **vote-driven subtree-weight fork choice**. It now **independently verifies each block** — the PoH
 entry-hash chain + tick structure + tx signatures, overlapping execute (agave
 `confirm_slot_entries` parity, **S1**) — and commits on the handler threads off the
 feed critical path (**S2**). A **~19 h / 170 k-slot live-mainnet soak held `lag = 0`

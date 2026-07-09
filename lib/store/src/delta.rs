@@ -245,8 +245,10 @@ struct SegInfo {
 /// Writer-side allocation state. Mutated by the single writer under `put`/
 /// `tombstone`, and by epoch-deferred reclaim closures returning quiesced slots
 /// to their class free-list. Shared via `Arc<Mutex<_>>` so those `'static`
-/// closures can reach it. Readers never touch it (they use `segments` +
-/// `index`).
+/// closures can reach it. NOTE: reader threads CAN execute the deferred reclaim
+/// closures (crossbeam-epoch runs collection on whichever thread pins next), so
+/// a reader may briefly take this Mutex mid-`get` — keep holds short and never
+/// hold it across segment-creation syscalls longer than necessary.
 struct AllocState {
     dir: PathBuf,
     seg_capacity: usize,

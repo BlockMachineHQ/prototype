@@ -883,9 +883,10 @@ fn start_spool(
     );
 
     // Collector drains decode completions into a (slot → parent) map while there
-    // is no replay driver yet — decode `try_send`s onto a bounded channel, so an
-    // undrained channel silently drops completions. Takes a clone of the receiver;
-    // the original goes to the replay feed at hand-off for later completions.
+    // is no replay driver yet (the completion channel is unbounded; the collector
+    // keeps the spool seed current rather than letting a backlog sit unseen).
+    // Takes a clone of the receiver; the original goes to the replay feed at
+    // hand-off for later completions.
     let collector_stop = Arc::new(AtomicBool::new(false));
     let collector = bm_replay::spawn_spool_collector(decoded_rx.clone(), collector_stop.clone());
 

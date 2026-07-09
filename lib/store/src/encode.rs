@@ -1,5 +1,6 @@
-//! AccountRecord byte layout. The only place in the crate that touches
-//! the on-disk value format for the `accounts` CF.
+//! AccountRecord byte layout. The only place in the crate that touches the
+//! on-disk delta record format (schema v6 — persisted in slab segments; any
+//! layout change requires a `SCHEMA_VERSION` bump + rebuild).
 //!
 //! ```text
 //! off  size  field
@@ -33,8 +34,9 @@ pub struct RecordView<'a> {
     pub data: &'a [u8],
 }
 
-/// Append a full record into `out`. Pre-sizes the buffer so callers can
-/// reuse a single `Vec<u8>` across many writes without reallocating.
+/// Encode a full record into `out`, REPLACING its contents (the buffer is
+/// cleared first — callers reuse a single `Vec<u8>` across many writes
+/// without reallocating; `commit_slot` relies on the clearing).
 pub fn write_record(
     out: &mut Vec<u8>,
     lamports: u64,

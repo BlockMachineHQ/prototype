@@ -39,8 +39,11 @@ use crate::metrics::{
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const LOG_CADENCE: Duration = Duration::from_secs(5);
-/// 64k entries — matches what agave's shred sigverifier uses. Each entry is
-/// `(Signature, Pubkey, Hash)` ≈ 128 bytes; ~8 MiB of cache is fine.
+/// 64k entries. NOTE: agave uses `SIGVERIFY_LRU_CACHE_CAPACITY = 1 << 18`
+/// (256 Ki, `turbine/src/sigverify_shreds.rs:45` at 4.1.1) — bm runs a quarter
+/// of that. Capacity is perf-only (a miss re-verifies, never mis-verifies);
+/// bump to `1 << 18` for parity if hit-rate profiling warrants the ~32 MiB.
+/// Each entry is `(Signature, Pubkey, Hash)` ≈ 128 bytes; ~8 MiB at 64k.
 const SIGVERIFY_CACHE_CAPACITY: usize = 64 * 1024;
 /// Rayon pool size for sigverify. Tiny — sigverify is signature-bound, not
 /// memory-bound, and oversubscribing the host's cores hurts when shred

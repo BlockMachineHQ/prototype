@@ -7,12 +7,16 @@
 > `StoredStateV1` resume shim) were **dropped** in the rebase — the running capitalization
 > is now exact by construction from a fresh manifest. A fresh 4.1.1 cold-start soak is
 > riding live to the **999→1000** boundary (slot `432,000,000`) to re-validate E1 on the
-> 4.1.1 stack; because `delay_commission_updates` is active at epoch 999+ it will halt at
-> the E2 guard until E2b lands (below). The 998→999 detail below is the original
-> 4.0-beta.7 validation and is retained as history.
+> 4.1.1 stack. **E2b LANDED (`a429527`)** while that soak rides: the prior-epoch
+> commission snapshot now feeds the reward split (steps (1)–(3) below are implemented —
+> `ManifestEpochSource` sources per-vote-pubkey commission from the manifest's
+> `versioned_epoch_stakes`; the E2 guard now halts only if the manifest lacks epoch
+> stakes for the rewarded epoch). The 999→1000 crossing is the E2b validation gate.
+> The 998→999 detail below is the original 4.0-beta.7 validation, retained as history.
 >
-> **Status: E1 LANDED + live-validated; E2 rewards BLOCKED on an active
-> `delay_commission_updates` (landed on `wip`, atop 4.1.1).** The remaining big 1:1 gap
+> **Status: E1 LANDED + live-validated; E2 rewards LANDED incl. E2b
+> (`delay_commission_updates` snapshot, `a429527`) — awaiting a live 999+ boundary
+> crossing for validation.** The remaining big 1:1 gap
 > (audit gap #4). `bm` was bit-faithful **only within the snapshot epoch** and **halted
 > cleanly** at the first slot of a new epoch (`ReplayDriver::epoch_beyond_support` + the
 > feed's clean-halt, landed on `wip-replay`). This line makes replay **cross epoch
@@ -24,9 +28,9 @@
 > is active at epoch 999** (the "feature activates at the boundary" risk, realized — see
 > E2b below and `docs/reports/2026-07-08-epoch-boundary-live-soak.md`). bm halted loud
 > at `431,567,999` with `mismatched=0` (no divergence — the discipline working).
-> Remaining: **E2b** (prior-epoch commission snapshot, `calculation.rs:545` — now
-> mandatory), E3 (feature-activation writes), E4 (multi-epoch stakes recompute, for
-> N+2+). Scope decision: **full multi-epoch** (not just a single N→N+1 boundary).
+> **E2b has since landed (`a429527`)**; remaining: the 999+ crossing validation, E3
+> (feature-activation writes), E4 (multi-epoch stakes recompute, for N+2+). Scope
+> decision: **full multi-epoch** (not just a single N→N+1 boundary).
 >
 > **Fixture learning (2026-07-08):** a static `state.bin` backup is **not** a durable
 > pre-boundary fixture — the bounded-delta store unlinks drained segments *during
@@ -217,7 +221,13 @@ fail-loud guard: `begin` `assert!`s `stake_minimum_delegation_for_rewards` +
 > it means the reward-math fidelity (points, inflation pool, partition hashing) is
 > **not yet validated end-to-end** on a real boundary.
 
-### E2b — `delay_commission_updates`: prior-epoch commission snapshot — **REQUIRED (blocks E2)**
+### E2b — `delay_commission_updates`: prior-epoch commission snapshot — **LANDED (`a429527`)**
+
+> Steps (1)–(3) below are implemented: the per-vote-pubkey commission snapshot with the
+> `snapshot → rewarded → live` fallback, the `begin_partitioned_rewards` lookup, and the
+> guard replacement (the guard now fires only when the manifest lacks epoch stakes for
+> the rewarded epoch). Awaiting the live 999→1000 crossing for byte-exact validation.
+> The plan text is retained below as the port's specification.
 
 `delay_commission_updates` (feature `76dHtohc2s5dR3ahJyBxs7eJJVipFkaPdih9CLgTTb4B`,
 `feature-set/src/lib.rs:1369`; active mainnet epoch 999+) changes **only which vote
@@ -264,7 +274,8 @@ blocked pending an E4-style stakes source. For a **second** boundary crossed aft
 `advance_epoch` (N+2), the original manifest will NOT carry that epoch's snapshot — that is
 the E4 recompute concern, not E2b.
 
-Severity: **blocks the 999→1000 (and every later) boundary bit-faithful crossing.**
+Severity (pre-port): **blocked the 999→1000 (and every later) boundary bit-faithful
+crossing** — resolved by the `a429527` port, pending live validation.
 
 Port agave's reward calculation + partitioned distribution, folding each written
 account into the accounts-delta lattice (`driver.rs` `apply_writes`/`mix_slot_delta`).

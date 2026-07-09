@@ -309,8 +309,9 @@ impl CatchupStats {
 /// return the accumulated map. Used during the parallel bootstrap to collect
 /// every slot the window completes *while the snapshot is still downloading* —
 /// the replay driver doesn't exist yet, but the completion signals must not be
-/// dropped (decode `try_send`s onto a bounded channel, so an undrained channel
-/// silently loses them). At hand-off the caller joins this and feeds the map to
+/// dropped (the decode→feed completion channel is unbounded, but an undrained
+/// backlog would otherwise sit unseen until hand-off — the collector keeps the
+/// (slot → parent) seed current). At hand-off the caller joins this and feeds the map to
 /// [`spawn_feed`] as its `initial` seed, so replay knows about the whole spool.
 /// Takes a *clone* of the decode receiver; the original is handed to `spawn_feed`
 /// for live completions that arrive after the hand-off.
@@ -610,8 +611,9 @@ fn run(
                 // leaders + extend shred sigverify). On success the loop continues
                 // and the new epoch's shreds begin verifying (repair refills the
                 // ones dropped before the schedule extended); replay then attempts
-                // the first new-epoch slot, where the vote oracle catches the
-                // partitioned-rewards divergence until Phase 2 lands.
+                // the first new-epoch slot, running the partitioned-reward calc
+                // (E2, incl. the E2b delayed-commission snapshot) — any residual
+                // reward divergence is caught by the vote oracle.
                 if driver.advance_epoch(new_epoch) {
                     tracing::info!(
                         current_slot = current,

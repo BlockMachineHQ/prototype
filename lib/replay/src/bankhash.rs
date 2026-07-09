@@ -1,4 +1,5 @@
-//! Bank-hash computation, byte-identical to agave `v4.0.0-beta.7`.
+//! Bank-hash computation, byte-identical to agave `v4.1.1` (ported at
+//! v4.0.0-beta.7; verified unchanged at 4.1.1 — 2026-07-09 audit).
 //!
 //! At this version the bank hash is purely the **accounts lattice hash** (the
 //! older Merkle accounts-delta-hash is gone). The lattice hash is homomorphic,
@@ -8,7 +9,8 @@
 //! manifest's `accounts_lt_hash` (`bm_snapshot::ManifestSeed`), never by
 //! re-hashing the full account set.
 //!
-//! Reference (agave v4.0.0-beta.7):
+//! Reference (agave v4.1.1, `runtime/src/bank.rs:4783-4809` — structure
+//! identical to the beta.7 original):
 //! - `runtime/src/bank.rs::hash_internal_state`
 //! - `accounts-db/src/accounts_db.rs::{lt_hash_account, hash_account_helper}`
 

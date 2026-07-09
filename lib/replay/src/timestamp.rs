@@ -1,5 +1,6 @@
 //! Stake-weighted timestamp estimate, ported verbatim from agave
-//! `runtime/src/stake_weighted_timestamp.rs` (v4.0.0-beta.7). Used to compute
+//! `runtime/src/stake_weighted_timestamp.rs` (ported at v4.0.0-beta.7,
+//! unchanged at the 4.1.1 baseline). Used to compute
 //! `Clock.unix_timestamp` exactly as a validator does, so the Clock sysvar
 //! account bytes — and therefore the bank hash — match. The function body is a
 //! byte-for-byte port; a representative subset of agave's own unit tests is

@@ -12,9 +12,9 @@ use solana_streamer::{
     streamer::{StreamerReceiveStats, receiver},
 };
 
-/// Matches agave's `SHRED_FETCH_CHANNEL_SIZE` (`turbine/src/cluster_nodes.rs`
-/// uses the same magic number; the const itself is not exported from any of
-/// our pinned crates). Tuned to absorb bursty turbine deliveries without
+/// Matches agave's `SHRED_FETCH_CHANNEL_SIZE` (`pub(crate)` at
+/// `core/src/shred_fetch_stage.rs:34` in 4.1.1 — same value, not exported from
+/// any of our pinned crates). Tuned to absorb bursty turbine deliveries without
 /// applying backpressure to the kernel's UDP receive buffer.
 pub const SHRED_FETCH_CHANNEL_SIZE: usize = 1024 * 64;
 

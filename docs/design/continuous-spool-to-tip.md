@@ -1,7 +1,8 @@
 # Plan: continuous turbine spool to the tip (remove bootstrap repair)
 
-**Branch:** `wip-storage`
-**Status:** PLANNED → LANDING.
+**Branch:** `wip-storage` (retired — landed).
+**Status:** LANDED (default behavior, validated by the 2026-07-05 soak — the feed keeps
+the forward prefilter window open to the live tip each iteration, `feed.rs::forward_prefilter_max`).
 **Supersedes:** the "run deep-frontier bootstrap repair during the download" piece
 of `docs/design/fast-catchup-bootstrap.md` (§5.6, §6). The turbine-spool-during-
 download premise from that doc stands; only its repair-during-download component
