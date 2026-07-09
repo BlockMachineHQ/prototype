@@ -88,12 +88,15 @@ Three tiers, promotion flows left→right as work hardens:
   `docs/design/` and the code until it's ready to merge into `wip`. Deleted once
   fully merged.
 
-The **`wip-replay-4.1`** line is the agave `4.0.0-beta.7` → `4.1.1` migration
-attempt (off `wip`): builds clean + unit-tested, **not yet host-soaked**. It carries
-its own agave fork (`BlockMachineHQ/agave` @ `bm-4.1-shred-exports`) to re-expose the
-FEC `recover` 4.1 sealed behind `Bank`. See `docs/design/agave-4.1-migration.md`.
-Everything else in this doc describing "byte-identical to agave 4.1.1" is the target
-of that line; `wip`/`main` remain at beta.7 until it soaks and merges.
+The agave `4.0.0-beta.7` → `4.1.1` migration has **LANDED on `wip`** (host-soaked,
+`mismatched=0`). It carries its own agave fork (`BlockMachineHQ/agave` @
+`bm-4.1-shred-exports`) to re-expose the FEC `recover` 4.1 sealed behind `Bank`; the
+whole 4.1.1 stack builds from that fork via `[patch.crates-io]`. A ~20.5 h Jito
+cold-start soak held `lag=0` at the tip with `mismatched=0` across 178 k slots
+(`docs/reports/2026-07-09-agave-4.1-jito-soak.md`), so every "byte-identical to agave
+4.1.1" claim in this doc is now the running baseline. See
+`docs/design/agave-4.1-migration.md`. (`main` stays at beta.7 until this `wip` state
+soaks further and is promoted.)
 
 ## Build & run
 
