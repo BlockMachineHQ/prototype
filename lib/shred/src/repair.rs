@@ -369,6 +369,10 @@ fn run(
         let now = Instant::now();
         if now.duration_since(last_tick) >= REPAIR_TICK {
             expire_requests(&mut in_flight, &mut stats, now);
+            // GC expired cooldowns per tick, not per log cadence: at full tilt
+            // (2048 req/tick) the map otherwise accumulates ~200k stale entries
+            // between 10 s sweeps, inflating every try_send_request probe.
+            cooldowns.retain(|_, last| last.elapsed() < REQUEST_COOLDOWN);
             send_repair_requests(
                 &socket,
                 &config,
@@ -388,7 +392,6 @@ fn run(
 
         if last_log.elapsed() >= LOG_CADENCE {
             verified.retain(|_, since| since.elapsed() < VERIFIED_TTL);
-            cooldowns.retain(|_, last| last.elapsed() < REQUEST_COOLDOWN);
             counter!(REPAIR_REQUESTS).increment(stats.requests_sent);
             counter!(REPAIR_REQUEST_ERRORS).increment(stats.request_errors);
             counter!(REPAIR_NO_PEERS).increment(stats.no_peers);
@@ -564,8 +567,7 @@ fn verify_and_insert_batch(
             continue;
         };
         stats.responses += 1;
-        let shred = shred.to_vec();
-        match window.insert_payload(&shred) {
+        match window.insert_payload(shred) {
             Ok(InsertResult::Inserted) => stats.inserted += 1,
             Ok(InsertResult::Completed(complete)) => {
                 stats.inserted += 1;

@@ -7,8 +7,8 @@ mod merge;
 pub mod metrics;
 mod unpack;
 
-pub use bm_store::{AccountView, AccountsStore};
-pub use manifest::{ManifestSeed, parse_manifest_bytes, parse_manifest_seed};
+pub use bm_store::AccountsStore;
+pub use manifest::{ManifestSeed, parse_manifest_seed};
 
 /// The persisted manifest blob, kept alongside the extracted store so the
 /// runtime can rebuild the `ManifestSeed` after the `.tar.zst` is deleted.
@@ -403,7 +403,7 @@ where
     let (manifest_slot, blob) =
         manifest.ok_or_else(|| anyhow::anyhow!("no snapshots/<slot>/<slot> manifest in archive"))?;
     // Validate before persisting (mirrors the old extract_manifest_blob check).
-    parse_manifest_bytes(manifest_slot, &blob)
+    manifest::parse_manifest_bytes(manifest_slot, &blob)
         .with_context(|| format!("validate captured manifest slot {manifest_slot}"))?;
     persist_manifest_bytes(&db_dir, manifest_slot, &blob)?;
 
@@ -458,7 +458,7 @@ pub fn load_manifest_seed(extract_dir: &Path) -> anyhow::Result<ManifestSeed> {
         .with_context(|| format!("read persisted manifest {}", path.display()))?;
     anyhow::ensure!(bytes.len() > 8, "persisted manifest too short");
     let slot = Slot::from_le_bytes(bytes[..8].try_into().expect("checked len"));
-    parse_manifest_bytes(slot, &bytes[8..])
+    manifest::parse_manifest_bytes(slot, &bytes[8..])
 }
 
 /// Reopen a previously-built store at `extract_dir/db/`. Returns an

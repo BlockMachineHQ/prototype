@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-// TODO: move this out to config
+// 16 concurrent discovery probes: enough to sweep the peer list quickly
+// without drowning the downlink (same sizing rationale as PROBE_PARALLELISM
+// in fetch.rs — symmetric contention preserves the relative ranking).
 const DISCOVERY_PARALLELISM: usize = 16;
 
 /// A resolved incremental file plus the peers serving that exact `(slot, hash)`.

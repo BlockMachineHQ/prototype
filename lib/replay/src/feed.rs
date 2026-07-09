@@ -261,7 +261,6 @@ struct FeedStats {
     /// instant the frontier advances in `replay_ready_slots`; NOT reset per log
     /// interval. A long elapsed here is a benign confirmation wait, or — near
     /// `STALL_WEDGE_TIMEOUT` — a genuine wedge.
-    last_advance_slot: Slot,
     last_advance_at: Instant,
 }
 
@@ -277,7 +276,6 @@ impl FeedStats {
             profile: SlotProfile::default(),
             last_log: Instant::now(),
             catchup: CatchupStats::new(initial_slot),
-            last_advance_slot: initial_slot,
             last_advance_at: Instant::now(),
         }
     }
@@ -780,7 +778,6 @@ fn replay_ready_slots(
         driver.set_slot(slot);
         // Frontier advanced: stamp the single-source advance tracker (drives both
         // the stall metric and the run-loop wedge check).
-        stats.last_advance_slot = slot;
         stats.last_advance_at = Instant::now();
         driver.store.check_flush_error()?;
         // Commit owns `root` (prune the window + advance the fork-choice root as
@@ -1545,7 +1542,9 @@ fn verify_ticks(
 }
 
 fn trim_slots(slots: &mut BTreeMap<Slot, Slot>, current_slot: Slot, stats: &mut FeedStats) {
-    slots.retain(|slot, _| *slot > current_slot);
+    // O(log n + kept) split instead of an O(n) retain — this runs per received
+    // completion against a buffer of up to MAX_BUFFERED_SLOTS entries.
+    *slots = slots.split_off(&(current_slot + 1));
     // On overflow drop the HIGHEST (furthest-ahead) slots, never the lowest.
     // Under confirmation gating the feed holds completed slots above the frontier
     // longer while their child confirms; the lowest of those is exactly the next

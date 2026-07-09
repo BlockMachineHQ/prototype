@@ -17,11 +17,10 @@
 //! affects a computed value) is intentionally dropped; every value-producing
 //! line is preserved exactly.
 //!
-//! Phase 2a: the pure, offline-unit-tested math lives here. The orchestration
-//! that consumes it (the boundary begin + per-block distribution, wired into the
-//! slot lifecycle, with the multi-epoch vote-account snapshots) is Phase 2b —
-//! hence the `dead_code` allow until those call sites land.
-#![allow(dead_code)]
+//! The pure, offline-unit-tested math lives here; the orchestration that
+//! consumes it (boundary begin + per-block distribution + the E2b commission
+//! snapshot) is in `driver.rs` (`begin_partitioned_rewards` /
+//! `distribute_partitioned_epoch_rewards`).
 
 use std::collections::HashMap;
 
@@ -411,7 +410,10 @@ pub struct StakeRewardItem {
     pub new_stake: Stake,
     /// Lamports added to the account at distribution.
     pub stake_reward: u64,
-    /// Vote commission bps — recorded in the reward history only.
+    /// Vote commission bps. Mirrors agave `PartitionedStakeReward`'s field; in
+    /// agave it only feeds `RewardInfo` (RPC block-rewards history), which bm
+    /// doesn't serve — kept for struct-shape parity with the port source.
+    #[allow(dead_code)]
     pub commission_bps: u16,
 }
 

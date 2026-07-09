@@ -349,7 +349,7 @@ impl ShredWindow {
             let parent_slot = meta
                 .parent_slot
                 .expect("complete slot has data shred 0, which carries the parent");
-            let completed_data_indexes = meta.completed_data_indexes.clone();
+            let completed_data_indexes = meta.completed_data_indexes;
             let source = match meta.store {
                 SlotStore::Resident(map) => Source::Ram(map.into_values().collect()),
                 SlotStore::Spilled(map) => {
@@ -501,14 +501,12 @@ impl ShredWindow {
         // discovering forward. These are the lowest-numbered targets, so merging
         // them into `wanted` and taking `max_slots` ascending keeps them ahead of
         // any far-ahead known-incomplete slot — frontier-first by construction.
-        let mut probe: BTreeSet<Slot> = BTreeSet::new();
         let mut slot = confirmed_tip.saturating_add(1);
         let mut probed = 0usize;
         let mut scanned = 0usize;
         let max_scan = frontier_probe.saturating_mul(4);
         while probed < frontier_probe && scanned < max_scan {
             if !inner.slots.contains_key(&slot) {
-                probe.insert(slot);
                 wanted.insert(slot);
                 probed += 1;
             }
@@ -542,7 +540,6 @@ impl ShredWindow {
                 } else {
                     // Probe target (unknown slot): a HighestWindowIndex(slot, 0)
                     // request discovers whether it exists + its last index.
-                    let _ = probe.contains(&slot);
                     RepairTarget {
                         slot,
                         highest_request_index: Some(0),
@@ -765,13 +762,13 @@ impl WindowInner {
                 return Ok(()); // not yet recoverable
             }
 
-            let shreds: Vec<Shred> = batch
-                .buffered
-                .iter()
-                .filter_map(|p| Shred::new_from_serialized_shred(p.clone()).ok())
+            // Move the buffered payloads out instead of cloning the whole set —
+            // the batch is resolved either way, so the source is dead after this.
+            let shreds: Vec<Shred> = std::mem::take(&mut batch.buffered)
+                .into_iter()
+                .filter_map(|p| Shred::new_from_serialized_shred(p).ok())
                 .collect();
             batch.resolved = true;
-            batch.buffered = Vec::new();
             match recover(shreds, &self.rs_cache) {
                 Ok(iter) => iter
                     .flatten()

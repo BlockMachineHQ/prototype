@@ -835,7 +835,6 @@ impl ReplayDriver {
         // rebuild via `new_from`. Without this the bpf-loader deploy/upgrade
         // path's `assert_eq!(clock.slot, program_cache_for_tx_batch.slot())`
         // panics, and the program cache's effective-slot gating stays frozen.
-        let epoch = self.epoch_schedule.get_epoch(slot);
         {
             let mut guard = self.processor.write().unwrap();
             let advanced = guard.new_from(slot, epoch);
@@ -2004,7 +2003,6 @@ fn read_sysvar_required<T: serde::de::DeserializeOwned>(
     id: &Pubkey,
     what: &str,
 ) -> T {
-    use solana_account::ReadableAccount;
     let account = store
         .get(id)
         .unwrap_or_else(|e| panic!("fatal store error reading required sysvar {what} ({id}): {e}"))
@@ -2017,7 +2015,6 @@ fn read_sysvar_required<T: serde::de::DeserializeOwned>(
 /// agave's stored sysvars are zero-padded past the live bytes, so this mirrors
 /// agave's own `from_account` (plain bincode, trailing bytes ignored).
 fn read_sysvar<T: serde::de::DeserializeOwned + Default>(store: &OverlayStore, id: &Pubkey) -> T {
-    use solana_account::ReadableAccount;
     // A StoreError is FATAL; genuine absence (or a short/padded value) defaults,
     // mirroring agave's `from_account`.
     store

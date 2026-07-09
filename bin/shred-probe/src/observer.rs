@@ -89,7 +89,6 @@ struct SlotObs {
     /// Data shred indexes present after FEC recovery (received ∪ recovered).
     data_present: BTreeSet<u32>,
     batches: BTreeMap<u32, Batch>,
-    coding_indexes: BTreeSet<u32>,
     seen: HashMap<(u32, bool), u64>,
     first_seen: Instant,
     completed_recv_only: bool,
@@ -104,7 +103,6 @@ impl SlotObs {
             data_received: BTreeSet::new(),
             data_present: BTreeSet::new(),
             batches: BTreeMap::new(),
-            coding_indexes: BTreeSet::new(),
             seen: HashMap::new(),
             first_seen: now,
             completed_recv_only: false,
@@ -287,7 +285,6 @@ fn process_batch(
         let batch_obs = obs.batches.entry(fec).or_insert_with(Batch::new);
         if is_coding {
             iv.coding += 1;
-            obs.coding_indexes.insert(index);
             batch_obs.coding_recv += 1;
             // Learn the batch's data count from the coding header — reliable even
             // when the data_complete data shred was lost.

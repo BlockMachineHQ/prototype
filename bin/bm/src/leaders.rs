@@ -27,8 +27,6 @@ pub enum BuildError {
 
 #[derive(Debug)]
 pub struct LeaderScheduleStats {
-    pub stake_accounts_walked: usize,
-    pub stake_accounts_decoded: usize,
     pub vote_accounts_in_store: usize,
     pub vote_accounts_with_stake: usize,
     pub vote_accounts_rejected: usize,
@@ -68,8 +66,6 @@ pub fn build_from_epoch_stakes(
     }
 
     let stats = LeaderScheduleStats {
-        stake_accounts_walked: 0,
-        stake_accounts_decoded: 0,
         vote_accounts_in_store: vote_stakes.len(),
         vote_accounts_with_stake: map.len(),
         vote_accounts_rejected: rejected,

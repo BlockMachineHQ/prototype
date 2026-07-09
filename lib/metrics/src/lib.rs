@@ -193,39 +193,35 @@ impl Recorder for Collector {
             .insert(key.as_str().to_owned(), description);
     }
 
+    // NOTE: the `metrics` 0.24 macros call register_* on EVERY counter!/gauge!
+    // emit, so registration is the per-emit path. The get-first fast path avoids
+    // the owned `key.clone()` that `entry()` forces on the (steady-state) hit.
+    // INVARIANT: emits stay at log cadence — never put a non-hoisted emit in a
+    // per-shred/per-account loop, or this Mutex becomes a global hot lock.
     fn register_counter(&self, key: &Key, _metadata: &Metadata<'_>) -> Counter {
-        let arc = self
-            .registry
-            .counters
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_default()
-            .clone();
+        let mut map = self.registry.counters.lock().unwrap();
+        let arc = match map.get(key) {
+            Some(arc) => arc.clone(),
+            None => map.entry(key.clone()).or_default().clone(),
+        };
         Counter::from_arc(Arc::new(CounterSlot(arc)))
     }
 
     fn register_gauge(&self, key: &Key, _metadata: &Metadata<'_>) -> Gauge {
-        let arc = self
-            .registry
-            .gauges
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_default()
-            .clone();
+        let mut map = self.registry.gauges.lock().unwrap();
+        let arc = match map.get(key) {
+            Some(arc) => arc.clone(),
+            None => map.entry(key.clone()).or_default().clone(),
+        };
         Gauge::from_arc(Arc::new(GaugeSlot(arc)))
     }
 
     fn register_histogram(&self, key: &Key, _metadata: &Metadata<'_>) -> Histogram {
-        let arc = self
-            .registry
-            .histograms
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_default()
-            .clone();
+        let mut map = self.registry.histograms.lock().unwrap();
+        let arc = match map.get(key) {
+            Some(arc) => arc.clone(),
+            None => map.entry(key.clone()).or_default().clone(),
+        };
         Histogram::from_arc(arc)
     }
 }
@@ -282,20 +278,44 @@ fn add_f64(bits: &AtomicU64, delta: f64) {
 
 impl Registry {
     fn render(&self) -> String {
-        let descriptions = self.descriptions.lock().unwrap();
+        // Snapshot each family under its lock (key clones + relaxed value
+        // loads), then drop the guard BEFORE formatting — string formatting
+        // must not block concurrent register_*/emit calls.
+        let descriptions = self.descriptions.lock().unwrap().clone();
+        let counters: Vec<(Key, u64)> = {
+            let map = self.counters.lock().unwrap();
+            map.iter()
+                .map(|(k, v)| (k.clone(), v.load(Ordering::Relaxed)))
+                .collect()
+        };
+        let gauges: Vec<(Key, f64)> = {
+            let map = self.gauges.lock().unwrap();
+            map.iter()
+                .map(|(k, v)| (k.clone(), f64::from_bits(v.load(Ordering::Relaxed))))
+                .collect()
+        };
+        let histograms: Vec<(Key, u64, f64)> = {
+            let map = self.histograms.lock().unwrap();
+            map.iter()
+                .map(|(k, h)| {
+                    (
+                        k.clone(),
+                        h.count.load(Ordering::Relaxed),
+                        f64::from_bits(h.sum.load(Ordering::Relaxed)),
+                    )
+                })
+                .collect()
+        };
+
         let mut out = String::new();
 
         // Group samples by metric-family name so each family's HELP/TYPE
         // header and its samples stay contiguous, as the exposition format
         // requires. BTreeMap gives a stable, sorted output for diffing.
         {
-            let map = self.counters.lock().unwrap();
             let mut by_name: BTreeMap<&str, Vec<(&Key, u64)>> = BTreeMap::new();
-            for (k, v) in map.iter() {
-                by_name
-                    .entry(k.name())
-                    .or_default()
-                    .push((k, v.load(Ordering::Relaxed)));
+            for (k, v) in &counters {
+                by_name.entry(k.name()).or_default().push((k, *v));
             }
             for (name, samples) in by_name {
                 write_header(&mut out, name, "counter", &descriptions);
@@ -306,13 +326,9 @@ impl Registry {
         }
 
         {
-            let map = self.gauges.lock().unwrap();
             let mut by_name: BTreeMap<&str, Vec<(&Key, f64)>> = BTreeMap::new();
-            for (k, v) in map.iter() {
-                by_name
-                    .entry(k.name())
-                    .or_default()
-                    .push((k, f64::from_bits(v.load(Ordering::Relaxed))));
+            for (k, v) in &gauges {
+                by_name.entry(k.name()).or_default().push((k, *v));
             }
             for (name, samples) in by_name {
                 write_header(&mut out, name, "gauge", &descriptions);
@@ -323,14 +339,9 @@ impl Registry {
         }
 
         {
-            let map = self.histograms.lock().unwrap();
             let mut by_name: BTreeMap<&str, Vec<(&Key, u64, f64)>> = BTreeMap::new();
-            for (k, h) in map.iter() {
-                by_name.entry(k.name()).or_default().push((
-                    k,
-                    h.count.load(Ordering::Relaxed),
-                    f64::from_bits(h.sum.load(Ordering::Relaxed)),
-                ));
+            for (k, count, sum) in &histograms {
+                by_name.entry(k.name()).or_default().push((k, *count, *sum));
             }
             for (name, samples) in by_name {
                 write_header(&mut out, name, "summary", &descriptions);

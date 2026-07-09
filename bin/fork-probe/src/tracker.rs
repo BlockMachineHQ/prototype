@@ -102,7 +102,6 @@ fn record(t: &mut Tracker, fork_choice: &Mutex<ForkChoice>, c: SlotComplete) {
     }
     t.completed.entry(slot).or_insert(parent);
     t.children.entry(parent).or_default().insert(slot);
-    t.children.entry(slot).or_default();
     fork_choice.lock().unwrap().insert(slot, parent);
 }
 

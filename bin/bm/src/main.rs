@@ -316,8 +316,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!(
         epoch = clock.epoch,
         slots_per_epoch = stats.slots_per_epoch,
-        stake_walked = stats.stake_accounts_walked,
-        stake_decoded = stats.stake_accounts_decoded,
         vote_in_store = stats.vote_accounts_in_store,
         vote_with_stake = stats.vote_accounts_with_stake,
         vote_rejected = stats.vote_accounts_rejected,

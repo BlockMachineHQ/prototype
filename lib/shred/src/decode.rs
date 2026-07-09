@@ -93,25 +93,37 @@ fn run(
         // even with no batch — repair fills the window during catch-up while
         // decode is starved). The cumulative window totals use `absolute`.
         if last_log.elapsed() >= LOG_CADENCE {
+            // Read each accessor once (one lock acquisition each) and feed both
+            // the gauges and the log line from the locals — the log previously
+            // re-locked the window mutex for every field.
+            let disk_bytes = window.disk_bytes();
+            let recovered = window.recovered_total();
+            let incomplete = window.incomplete_slots();
+            let complete = window.complete_slots_above_root();
+            let span = window.span_slots();
+            let resident_bytes = window.resident_bytes();
+            let resident_slots = window.resident_slots();
+            let promotions = window.promotions_total();
+            let prefetch_faults = window.prefetch_faults_total();
             g_completion_depth.set(downstream.len() as f64);
-            g_window_bytes.set(window.disk_bytes() as f64);
-            m_window_recovered.absolute(window.recovered_total());
-            g_window_incomplete.set(window.incomplete_slots() as f64);
-            g_window_complete.set(window.complete_slots_above_root() as f64);
-            g_window_span.set(window.span_slots() as f64);
-            g_window_resident_bytes.set(window.resident_bytes() as f64);
-            g_window_resident_slots.set(window.resident_slots() as f64);
-            m_window_promotions.absolute(window.promotions_total());
-            m_window_prefetch_faults.absolute(window.prefetch_faults_total());
+            g_window_bytes.set(disk_bytes as f64);
+            m_window_recovered.absolute(recovered);
+            g_window_incomplete.set(incomplete as f64);
+            g_window_complete.set(complete as f64);
+            g_window_span.set(span as f64);
+            g_window_resident_bytes.set(resident_bytes as f64);
+            g_window_resident_slots.set(resident_slots as f64);
+            m_window_promotions.absolute(promotions);
+            m_window_prefetch_faults.absolute(prefetch_faults);
             tracing::info!(
-                window_bytes = window.disk_bytes(),
-                resident_bytes = window.resident_bytes(),
-                resident_slots = window.resident_slots(),
-                incomplete_slots = window.incomplete_slots(),
-                complete_slots = window.complete_slots_above_root(),
-                span_slots = window.span_slots(),
-                promotions = window.promotions_total(),
-                prefetch_faults = window.prefetch_faults_total(),
+                window_bytes = disk_bytes,
+                resident_bytes,
+                resident_slots,
+                incomplete_slots = incomplete,
+                complete_slots = complete,
+                span_slots = span,
+                promotions,
+                prefetch_faults,
                 "shred window"
             );
             last_log = Instant::now();

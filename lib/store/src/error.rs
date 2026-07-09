@@ -11,14 +11,6 @@ pub enum StoreError {
     },
     #[error("schema version mismatch: on-disk {found}, expected {expected}")]
     SchemaMismatch { found: u32, expected: u32 },
-    #[error(
-        "torn checkpoint: durable bank_slot {bank_slot} != checkpoint_slot {checkpoint_slot} \
-         (the accounts + checkpoint must persist together)"
-    )]
-    TornCheckpoint {
-        bank_slot: u64,
-        checkpoint_slot: u64,
-    },
     /// On-disk state that doesn't reconcile on open (missing/short index, a
     /// state file referencing an absent segment, a corrupt serialized blob).
     /// bm-store is a derived artifact with no crash recovery — re-extract.

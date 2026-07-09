@@ -46,7 +46,10 @@ const READ_BUF: usize = 1024 * 1024;
 // downlink. Under contention each probe under-reports absolute throughput,
 // but the relative ranking is preserved as long as contention is symmetric,
 // which is what we need for picking the fastest peer.
-fn probe_peers(
+/// Probe + rank the peers for `filename`, dropping any below `min_kbps`.
+/// Fastest first. The streaming download path then opens a live body per peer
+/// via [`open_stream`] instead of writing to disk.
+pub(super) fn rank_peers(
     agent: &ureq::Agent,
     peers: &[(Pubkey, SocketAddr)],
     filename: &str,
@@ -95,19 +98,6 @@ fn probe_peers(
     });
     results.sort_by_key(|&(_, _, kbps)| std::cmp::Reverse(kbps));
     results
-}
-
-/// Probe + rank the peers for `filename`, dropping any below `min_kbps`.
-/// Fastest first. Exposed for the streaming download path, which then opens a
-/// live body per peer via [`open_stream`] instead of writing to disk.
-pub(super) fn rank_peers(
-    agent: &ureq::Agent,
-    peers: &[(Pubkey, SocketAddr)],
-    filename: &str,
-    min_kbps: u64,
-    kind: &str,
-) -> Vec<(Pubkey, SocketAddr, u64)> {
-    probe_peers(agent, peers, filename, min_kbps, kind)
 }
 
 /// Open the response body for `filename` at `addr` and wrap it in a
