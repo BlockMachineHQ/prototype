@@ -15,7 +15,7 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 |---|---|---|---|
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
 | `wip` | `6da63dc` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | Integration baseline: 4.1.1 migration, E0–E2b, D1, 2026-07-09 batches, docs truth pass. |
-| `wip-core` | `this commit` | 4.1.1 | **Active.** Phase 2 + zero-RPC baseline, now with the verified gossip-vote supplement: 100 ms CRDS drain, sanitized simple-vote tx sigverify + supported-epoch authorized-signer/window gates, 100 ms tip sampling, and idle feed gate rechecks. Workspace tests pass; host soak pending. P0-2 remains open because descendant-block harvest votes are still execution-unverified. |
+| `wip-core` | `b5ea3ca` | 4.1.1 | **Active; host-soaking (`vote-soak`).** Verified gossip-vote supplement: 100 ms CRDS drain, sanitized simple-vote tx sigverify + supported-epoch authorized-signer/window gates, 100 ms tip sampling, idle feed gate rechecks. Launch smoke passed: warm resume, lag 271→0, exact vote-outcome accounting, `mismatched=0` among oracle-reconciled slots. P0-2 remains open because descendant-block harvest votes are still execution-unverified ([report](docs/reports/2026-07-14-verified-gossip-vote-smoke.md)). |
 | `wip-core-norpc` | `ee9b2b2` | 4.1.1 | Merged into `wip-core` (fast-forward); retire once nothing further is pending. |
 | `wip-norpc` | `ca32a9e` | 4.1.1 | Preserved source line for the zero-RPC bootstrap, probe/RPC deletion, and terminal download-progress fix. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
@@ -51,7 +51,8 @@ restored the pending oracle state, and continued without divergence
 `wip-core` promotion matrix (multi-hour hold, repair-only recovery, the
 persistence-step/Nth-write fault matrix, CI suite) still remains.
 
-**Verified gossip votes now supplement the fork-choice gate (host soak next).**
+**Verified gossip votes now supplement the fork-choice gate; launch smoke PASSED
+and `vote-soak` continues.**
 Phase 5 drains CRDS votes at agave's 100 ms cadence, sanitizes the simple-vote
 shape, fully verifies transaction signatures, requires the supported replay
 epoch's authorized voter to be a signer, and feeds only votes in
@@ -61,8 +62,16 @@ dropped + counted so they cannot be weighted with stale epoch stakes or poison
 the existing descendant-block harvest remains the catch-up source. The tip proxy
 also samples at 100 ms (was 5 s), and the idle feed rechecks the gate every 100 ms
 so asynchronous confirmation does not wait for another `SlotComplete`. Unit +
-workspace tests pass. This narrows but does **not** close P0-2: raw,
-execution-unverified descendant votes still weight the gate.
+workspace tests pass. Host `b5ea3ca` warm-resumed at reconciled frontier
+`432735704`, caught lag `271→0`, then held tip at ~2.41 slots/s while the 100 ms
+listener applied verified votes as soon as lag entered the 128-slot window. The
+sample accounted all 664,762 drained votes (`397,833 applied`, `251,451
+out-of-window`, `5,632 unauthorized`, `9,846 unsupported-epoch`) with zero
+sigverify/parse failures, `28,299 matched / 0 mismatched` among
+oracle-reconciled slots, and zero prefetch faults
+([report](docs/reports/2026-07-14-verified-gossip-vote-smoke.md)). This narrows
+but does **not** close P0-2: raw, execution-unverified descendant votes still
+weight the gate. The multi-hour promotion hold remains running.
 
 ## Backlog (living)
 
