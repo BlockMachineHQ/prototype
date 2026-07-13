@@ -8,7 +8,9 @@ use agave_feature_set::{
     relax_intrabatch_account_locks,
 };
 use agave_reserved_account_keys::ReservedAccountKeys;
+use rayon::prelude::*;
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount, accounts_equal};
+use solana_lattice_hash::lt_hash::LtHash;
 use solana_builtins::BUILTINS;
 use solana_clock::{Clock, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
 use solana_compute_budget::compute_budget::ComputeBudget;
@@ -1673,12 +1675,16 @@ impl ReplayDriver {
 
     /// Distribute the slot's fees, run the incinerator, mark the slot in
     /// SlotHistory, then compute + chain the bank hash. Returns the computed hash
-    /// (the feed compares it against the vote oracle).
+    /// (the feed compares it against the vote oracle). `pool` is the exec pool
+    /// the T1 parallel lattice fold runs on (idle at freeze — the slot's
+    /// handlers have joined), bm's analog of agave's `thread_pool_foreground`
+    /// (accounts_lt_hash.rs:192-197).
     pub fn finalize_slot(
         &self,
         slot: Slot,
         parent_slot: Slot,
         last_blockhash: Hash,
+        pool: &rayon::ThreadPool,
     ) -> Result<(Hash, bm_store::Checkpoint), OverlayError> {
         // Register this slot's blockhash into the recency window — agave does
         // this at the boundary tick, after all batches; the next slot then reads
@@ -1779,7 +1785,7 @@ impl ReplayDriver {
         // update_accounts_lt_hash), then assemble the bank hash from it.
         let mut guard = lock_recover(&self.bankhash);
         let bh = &mut *guard;
-        Self::mix_slot_delta(bh);
+        Self::mix_slot_delta(bh, pool);
         let bank_hash = bankhash::bank_hash(
             &parent_hash,
             signature_count,
@@ -1959,26 +1965,58 @@ impl ReplayDriver {
     /// a deletion correctly contributes only `mix_out(prev)`. The cumulative
     /// result is identical to the old per-write mixing (the lattice is
     /// homomorphic) but costs O(distinct accounts), not O(writes).
-    fn mix_slot_delta(bh: &mut BankHashState) {
+    ///
+    /// T1 (docs/design/replay-seal-throughput.md): the fold runs in PARALLEL
+    /// 128-pubkey chunks, exactly as agave computes it — `par_iter()` +
+    /// `fold_chunks(128, LtHash::identity, ..)` + `reduce(mix_in)` on the
+    /// foreground pool (accounts_lt_hash.rs:102-197), then the slot's delta
+    /// mixes into the accumulator once (`update_accounts_lt_hash`, :27-31).
+    /// Byte-identical to the serial fold: the lattice is element-wise
+    /// wrapping-add (commutative + associative), so chunking/reduction order
+    /// cannot change the result — the same property agave's own parallelism
+    /// relies on. This was the dominant serial cost inside `finalize_slot`
+    /// (~24 ms/slot on the feed thread, 2026-07-14 live sample).
+    fn mix_slot_delta(bh: &mut BankHashState, pool: &rayon::ThreadPool) {
         let slot_final = std::mem::take(&mut bh.slot_final);
-        let mut slot_initial = std::mem::take(&mut bh.slot_initial);
-        for (pubkey, curr) in slot_final {
-            // WS1: mirror committed vote-program writes into the resident
-            // vote-timestamp map, in replay commit order (net value per slot).
-            if bh.epoch_stakes.contains_key(&pubkey) {
-                update_vote_timestamp(&mut bh.vote_timestamps, &pubkey, &curr);
+        let slot_initial = std::mem::take(&mut bh.slot_initial);
+        // WS1: mirror committed vote-program writes into the resident
+        // vote-timestamp map (the net value per slot; the map is keyed per
+        // pubkey and `slot_final` holds one net entry per pubkey, so iteration
+        // order across distinct pubkeys is irrelevant). Serial: it mutates
+        // `bh` and only touches the staked-vote-account subset.
+        for (pubkey, curr) in &slot_final {
+            if bh.epoch_stakes.contains_key(pubkey) {
+                update_vote_timestamp(&mut bh.vote_timestamps, pubkey, curr);
             }
-            let prev = slot_initial.remove(&pubkey).flatten();
-            // Unmodified this slot (alive before AND byte-equal now) contributes
-            // nothing — agave skips it (accounts_lt_hash.rs:159-163).
-            if prev
-                .as_ref()
-                .is_some_and(|prev| accounts_equal(prev, &curr))
-            {
-                continue;
-            }
-            bh.accumulator.apply(&pubkey, prev.as_ref(), Some(&curr));
         }
+        // Agave works chunks of 128 pubkeys = 4 KiB (accounts_lt_hash.rs:107).
+        const CHUNK_SIZE: usize = 128;
+        let items: Vec<(Pubkey, AccountSharedData)> = slot_final.into_iter().collect();
+        let delta = pool.install(|| {
+            items
+                .par_iter()
+                .fold_chunks(CHUNK_SIZE, LtHash::identity, |mut accum, (pubkey, curr)| {
+                    let prev = slot_initial.get(pubkey).and_then(|prev| prev.as_ref());
+                    if let Some(prev) = prev {
+                        // Unmodified this slot (alive before AND byte-equal now)
+                        // contributes nothing — agave skips it
+                        // (accounts_lt_hash.rs:159-163).
+                        if accounts_equal(prev, curr) {
+                            return accum;
+                        }
+                        accum.mix_out(&bankhash::account_lt_hash(pubkey, prev));
+                    }
+                    // A zero-lamport `curr` hashes to the lattice identity, so a
+                    // deletion correctly contributes only the `mix_out` above.
+                    accum.mix_in(&bankhash::account_lt_hash(pubkey, curr));
+                    accum
+                })
+                .reduce(LtHash::identity, |mut accum, elem| {
+                    accum.mix_in(&elem);
+                    accum
+                })
+        });
+        bh.accumulator.mix_in_delta(&delta);
     }
 }
 

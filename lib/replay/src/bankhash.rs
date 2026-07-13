@@ -64,6 +64,18 @@ impl AccountsLtHash {
         }
     }
 
+    /// Fold one slot's already-computed net delta lattice hash into the
+    /// cumulative accumulator — agave `update_accounts_lt_hash`
+    /// (`runtime/src/bank/accounts_lt_hash.rs:27-31`): the delta is computed
+    /// separately (in parallel 128-pubkey chunks there, and in
+    /// `ReplayDriver::mix_slot_delta` here since T1) and mixed in exactly once.
+    /// Byte-identity is guaranteed by the lattice's element-wise wrapping-add:
+    /// commutative + associative, so folding partials is the same as mixing each
+    /// account directly.
+    pub fn mix_in_delta(&mut self, delta: &LtHash) {
+        self.0.mix_in(delta);
+    }
+
     /// The 2048-byte little-endian serialization the bank hash mixes in
     /// (agave casts the `[u16; 1024]` via bytemuck on LE platforms).
     fn lt_bytes(&self) -> [u8; LtHash::NUM_ELEMENTS * 2] {

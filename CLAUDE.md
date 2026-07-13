@@ -560,7 +560,11 @@ Prose docs live under `docs/`:
    set — fixed the 2026-07-04 shred-window death-spiral so replay never starves,
    validated by the 2026-07-05 soak),    `wip-replay-execute-path.md` (S1–S5 execute-path
    line: S1+S2 landed + soaked, D1 landed — not separately host-soaked; S4 is
-   deferred until `wip-core` proves the current baseline), `agave-4.1-migration.md` (the landed 4.1.1 migration + fork runbook),
+   deferred until `wip-core` proves the current baseline),
+   `replay-seal-throughput.md` (the `wip-replay-seal` T-line: fresh 2026-07-14
+   wall measurement + agave re-audit; T0 tx-granularity DAG ceiling + feed-residue
+   itemization, T1 parallel freeze lattice fold, T2 per-tx scheduler [T0-gated],
+   T3 = the re-scoped S4, T4 config parity), `agave-4.1-migration.md` (the landed 4.1.1 migration + fork runbook),
    `epoch-boundary-replay.md` (the E0–E4 epoch line, E0–E2 landed; the 1000→1001
    `StakeHistory` miss is now the P0 future epoch fix), `bm-stream-egress.md` (the
    confirmed-state gRPC egress — its `bm.stream.v1` surface is SUPERSEDED by a future

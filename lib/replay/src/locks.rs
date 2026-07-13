@@ -178,6 +178,107 @@ pub fn schedule_levels(entries: &[EntryLocks]) -> Vec<usize> {
     levels
 }
 
+/// One transaction's account-lock set (writable / read-only keys), for the T0
+/// tx-granularity DAG-ceiling measurement
+/// (`docs/design/replay-seal-throughput.md`). Account keys are unique within a
+/// single sanitized message, so plain `Vec`s suffice (no intra-tx dedup), and a
+/// key is classified exactly once (writable XOR read-only) — a key can never
+/// appear in both sets.
+#[derive(Debug)]
+pub struct TxLocks {
+    writes: Vec<Pubkey>,
+    reads: Vec<Pubkey>,
+}
+
+impl TxLocks {
+    /// Derive one transaction's lock set. Same source of truth as
+    /// [`EntryLocks::from_entry`]: the sanitized message's `is_writable`, which
+    /// already applies the active reserved-account-keys demotion.
+    pub fn from_tx(tx: &SanitizedTransaction) -> Self {
+        let message = tx.message();
+        let keys = message.account_keys();
+        let mut writes = Vec::new();
+        let mut reads = Vec::new();
+        for (index, key) in keys.iter().enumerate() {
+            if message.is_writable(index) {
+                writes.push(*key);
+            } else {
+                reads.push(*key);
+            }
+        }
+        Self { writes, reads }
+    }
+}
+
+/// The tx-granularity true-DAG critical path: [`critical_path_dag_ns`] computed
+/// with per-TRANSACTION tasks instead of per-entry lock-set unions — the
+/// granularity agave's unified scheduler actually schedules at ("takes new
+/// tasks (= transactions)", `unified-scheduler-logic/src/lib.rs:3-7`).
+/// Measurement-only (T0 in `docs/design/replay-seal-throughput.md`): the ratio
+/// `execute_svm_ns / critical_path_txdag_ns` is the ceiling a per-tx scheduler
+/// could chase, and its gap over the entry-granularity `dag_ceiling` is exactly
+/// what the per-entry union of lock sets gives away (false inter-entry
+/// conflicts). Sizes the T2 structural port BEFORE it is built.
+///
+/// bm measures execution time per ENTRY (one SVM batch), not per transaction,
+/// so each entry's weight is split uniformly across its transactions, with the
+/// remainder spread one ns at a time so the per-entry weights still sum exactly
+/// to `entry_weights[i]`. `sum(weights)` is therefore identical to the
+/// entry-DAG computation and the two ceilings are directly comparable. Uniform
+/// splitting is an approximation (a heavy tx inside a mixed entry is smeared
+/// across its siblings); the metric HELP says so.
+pub fn critical_path_tx_dag_ns(entry_tx_locks: &[Vec<TxLocks>], entry_weights: &[u64]) -> u64 {
+    debug_assert_eq!(entry_tx_locks.len(), entry_weights.len());
+    // Same RAW/WAW/WAR finish-time bookkeeping as `critical_path_dag_ns`, at tx
+    // granularity. Intra-entry conflicts (legal under SIMD-83) become ordinary
+    // cross-tx hazards here — exactly how agave's per-address FIFO usage queues
+    // serialize them.
+    let mut last_write: HashMap<Pubkey, u64> = HashMap::new();
+    let mut last_read: HashMap<Pubkey, u64> = HashMap::new();
+    let mut max_finish = 0u64;
+
+    for (txs, &entry_weight) in entry_tx_locks.iter().zip(entry_weights) {
+        if txs.is_empty() {
+            continue;
+        }
+        let n = txs.len() as u64;
+        let base = entry_weight / n;
+        let rem = entry_weight % n;
+        for (i, tx) in txs.iter().enumerate() {
+            let weight = base + u64::from((i as u64) < rem);
+            let mut start = 0u64;
+            // Writer hazards: WAW (last writer) + WAR (latest reader since it).
+            for w in &tx.writes {
+                if let Some(&f) = last_write.get(w) {
+                    start = start.max(f);
+                }
+                if let Some(&f) = last_read.get(w) {
+                    start = start.max(f);
+                }
+            }
+            // Reader hazards: RAW (last writer).
+            for r in &tx.reads {
+                if let Some(&f) = last_write.get(r) {
+                    start = start.max(f);
+                }
+            }
+            let finish = start.saturating_add(weight);
+            // Publish accesses at this tx's finish time; a write supersedes
+            // earlier readers (their WAR hazard is resolved).
+            for w in &tx.writes {
+                last_write.insert(*w, finish);
+                last_read.remove(w);
+            }
+            for r in &tx.reads {
+                let slot = last_read.entry(*r).or_insert(finish);
+                *slot = (*slot).max(finish);
+            }
+            max_finish = max_finish.max(finish);
+        }
+    }
+    max_finish
+}
+
 /// The true-DAG critical path: the longest **weighted** write-conflict chain
 /// through the slot, where `weights[i]` is entry `i`'s measured execution time
 /// (`svm_ns`). This is the execute-time floor a continuous-dataflow scheduler
@@ -346,6 +447,71 @@ mod tests {
             })
             .collect();
         assert_eq!(critical_path_dag_ns(&entries, &[10, 50, 30]), 50);
+    }
+
+    #[test]
+    fn tx_dag_splits_disjoint_txs_within_one_entry() {
+        // One entry, two DISJOINT transfers, entry weight 100. The entry-DAG
+        // treats the entry as one 100ns task; the tx-DAG splits it into two 50ns
+        // tasks that run in parallel → critical path 50. This is exactly the
+        // ceiling the per-entry lock union gives away.
+        let txs = [
+            transfer(&Keypair::new(), &Pubkey::new_unique()),
+            transfer(&Keypair::new(), &Pubkey::new_unique()),
+        ];
+        let entry = EntryLocks::from_entry(&txs, true).unwrap();
+        let tx_locks: Vec<TxLocks> = txs.iter().map(TxLocks::from_tx).collect();
+        assert_eq!(critical_path_dag_ns(&[entry], &[100]), 100);
+        assert_eq!(critical_path_tx_dag_ns(&[tx_locks], &[100]), 50);
+    }
+
+    #[test]
+    fn tx_dag_serializes_conflicting_txs_within_one_entry() {
+        // One SIMD-83 entry whose two txs share a payer (write/write): the tx-DAG
+        // must chain them (25 + 25 = 50), same as the entry-DAG's single 50.
+        let payer = Keypair::new();
+        let txs = [
+            transfer(&payer, &Pubkey::new_unique()),
+            transfer(&payer, &Pubkey::new_unique()),
+        ];
+        let tx_locks: Vec<TxLocks> = txs.iter().map(TxLocks::from_tx).collect();
+        assert_eq!(critical_path_tx_dag_ns(&[tx_locks], &[50]), 50);
+    }
+
+    #[test]
+    fn tx_dag_weight_remainder_sums_exactly() {
+        // Entry weight 101 over two conflicting txs: 51 + 50 = 101 — the split
+        // must preserve the entry's total weight exactly.
+        let payer = Keypair::new();
+        let txs = [
+            transfer(&payer, &Pubkey::new_unique()),
+            transfer(&payer, &Pubkey::new_unique()),
+        ];
+        let tx_locks: Vec<TxLocks> = txs.iter().map(TxLocks::from_tx).collect();
+        assert_eq!(critical_path_tx_dag_ns(&[tx_locks], &[101]), 101);
+    }
+
+    #[test]
+    fn tx_dag_removes_false_inter_entry_conflict() {
+        // Entry A = {tx on payer1, tx on payer2}; entry B = {tx on payer1}.
+        // Entry-DAG: B conflicts with A's UNION → serial 100 + 40 = 140.
+        // Tx-DAG: B's tx chains only behind A's payer1 tx (50) → 50 + 40 = 90.
+        let payer1 = Keypair::new();
+        let payer2 = Keypair::new();
+        let a_txs = [
+            transfer(&payer1, &Pubkey::new_unique()),
+            transfer(&payer2, &Pubkey::new_unique()),
+        ];
+        let b_txs = [transfer(&payer1, &Pubkey::new_unique())];
+        let a_entry = EntryLocks::from_entry(&a_txs, true).unwrap();
+        let b_entry = EntryLocks::from_entry(&b_txs, true).unwrap();
+        let a_locks: Vec<TxLocks> = a_txs.iter().map(TxLocks::from_tx).collect();
+        let b_locks: Vec<TxLocks> = b_txs.iter().map(TxLocks::from_tx).collect();
+        assert_eq!(critical_path_dag_ns(&[a_entry, b_entry], &[100, 40]), 140);
+        assert_eq!(
+            critical_path_tx_dag_ns(&[a_locks, b_locks], &[100, 40]),
+            90
+        );
     }
 
     #[test]

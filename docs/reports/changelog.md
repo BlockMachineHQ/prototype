@@ -49,6 +49,17 @@ compact live-status page.
   ([report](2026-07-14-verified-gossip-vote-smoke.md),
   [design](../design/vote-driven-fork-choice.md)).
 
+- **Seal-throughput T-line opened (`wip-replay-seal`, rebased onto `wip-core`) — T0+T1
+  landed** — a fresh 224-slot live sample (execute wall 84% of a ~250 ms timed
+  wall; realized 2.49× of a 3.40× entry-DAG ceiling; finalize 23.7 ms serial) plus
+  an agave-4.1.1 re-audit reordered the throughput work: T0 adds the
+  tx-granularity DAG ceiling (`critical_path_txdag_ns`, sizes the per-tx scheduler
+  port before building it) and itemizes the previously-untimed feed residue
+  (harvest/locks/oracle/checkpoint-seal/housekeeping); T1 parallelizes the freeze
+  lattice fold in agave's exact `fold_chunks(128)`+`reduce(mix_in)` shape
+  (`calculate_delta_lt_hash`, accounts_lt_hash.rs:102-197). Suite green; host A/B
+  pending (`docs/design/replay-seal-throughput.md`).
+
 - **Zero-RPC bootstrap merged into `wip-core` (fast-forward from `wip-core-norpc`
   @ `ee9b2b2`)** — the exact combined build (Phase-2 crash/oracle containment +
   the manifest-hook zero-RPC bootstrap, `142d1ff0…74bc39`) PASSED the basic

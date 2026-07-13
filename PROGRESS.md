@@ -215,10 +215,10 @@ linked reports. Every `mismatched=0` claim = among oracle-reconciled slots (P0-1
 
 Not scheduled in the Backlog; detailed plans live in the linked docs.
 
-- **S4 cross-slot pipeline** — the ~10–13% feed-dispatch residual; deferred until
-  `wip-core` proves the post-D1 baseline. T3's bounded stateless-prep form is
-  implemented on `wip-replay-seal` (`d03bc0d`) but remains host-A/B pending and
-  unmerged → `docs/design/wip-replay-execute-path.md`.
+- **S4 cross-slot pipeline** — T3's bounded stateless-prep form is implemented
+  on `wip-replay-seal` (`d03bc0d`) but remains host-A/B pending and unmerged.
+  Current plan + measurements: `docs/design/replay-seal-throughput.md`; lineage:
+  `docs/design/wip-replay-execute-path.md`.
 - **`wip-epoch`** (branch after core soaks): `StakeHistory` boundary write, full
   boundary write-set audit, proactive epoch sigverify extension, E3/E4, the
   audit §6 salvage list (owner-scan fix `a2a342b`, StakesCache line, 1000→1001

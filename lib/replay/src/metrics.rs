@@ -60,6 +60,24 @@ pub const REPLAY_CRITICAL_PATH_DAG_NS: &str = "bm_replay_critical_path_dag_ns_to
 pub const REPLAY_SVM_LOAD_NS: &str = "bm_replay_svm_load_ns_total";
 pub const REPLAY_SVM_LOAD_COUNT: &str = "bm_replay_svm_load_count_total";
 pub const REPLAY_SCHEDULE_LEVELS: &str = "bm_replay_schedule_levels_total";
+// T0 (docs/design/replay-seal-throughput.md): the tx-granularity true-DAG
+// critical path — per-transaction tasks (agave's actual unified-scheduler
+// granularity) instead of per-entry lock unions. txdag ceiling =
+// rate(execute_svm_ns)/rate(critical_path_txdag_ns); its gap over dag_ceiling
+// sizes the T2 per-tx scheduler port. Per-tx weights are each entry's svm_ns
+// split uniformly across its transactions (bm measures per-entry batches), so
+// a heavy tx inside a mixed entry is smeared — an approximation, but the
+// weight totals match the entry-DAG exactly.
+pub const REPLAY_CRITICAL_PATH_TXDAG_NS: &str = "bm_replay_critical_path_txdag_ns_total";
+// T0: previously-untimed feed-thread-serial residue, itemized. Together with
+// the existing take/prepare/sanitize/execute/finalize counters these should
+// account for ~the whole per-slot wall; what remains is genuine idle/gate wait.
+pub const REPLAY_ENTRY_LOCKS_NS: &str = "bm_replay_entry_locks_ns_total";
+pub const REPLAY_DAG_CALC_NS: &str = "bm_replay_dag_calc_ns_total";
+pub const REPLAY_HARVEST_VOTES_NS: &str = "bm_replay_harvest_votes_ns_total";
+pub const REPLAY_ORACLE_RECONCILE_NS: &str = "bm_replay_oracle_reconcile_ns_total";
+pub const REPLAY_CHECKPOINT_SEAL_NS: &str = "bm_replay_checkpoint_seal_ns_total";
+pub const REPLAY_HOUSEKEEPING_NS: &str = "bm_replay_housekeeping_ns_total";
 pub const REPLAY_EXEC_POOL_THREADS: &str = "bm_replay_exec_pool_threads";
 // Fatal-halt flag, labeled by cause (`bm_fatal{reason=...}`). Set to 1 the
 // moment the feed declares a fatal divergence — BEFORE process exit — so the
@@ -272,6 +290,34 @@ pub fn describe() {
     describe_counter!(
         REPLAY_SCHEDULE_LEVELS,
         "Dependency levels the parallel scheduler produced (summed across slots); more levels per slot = more serialization, less parallelism"
+    );
+    describe_counter!(
+        REPLAY_CRITICAL_PATH_TXDAG_NS,
+        "Nanoseconds on the tx-granularity true-DAG critical path (per-transaction tasks, agave's unified-scheduler granularity, vs bm's per-entry lock unions). txdag ceiling = rate(execute_svm_ns)/rate(critical_path_txdag_ns); the gap over the entry dag_ceiling sizes the T2 per-tx scheduler port. Per-tx weights = entry svm_ns split uniformly (approximation; totals match the entry DAG)"
+    );
+    describe_counter!(
+        REPLAY_ENTRY_LOCKS_NS,
+        "Nanoseconds building per-entry + per-tx account-lock sets in the serial Phase-1 prefix (T0 residue itemization)"
+    );
+    describe_counter!(
+        REPLAY_DAG_CALC_NS,
+        "Nanoseconds computing the entry- and tx-granularity DAG critical paths after execute (measurement overhead, serial on the feed thread)"
+    );
+    describe_counter!(
+        REPLAY_HARVEST_VOTES_NS,
+        "Nanoseconds harvesting confirming votes from buffered descendant blocks (second deshred + vote parse), serial on the feed thread; accumulates across selection passes including Wait passes"
+    );
+    describe_counter!(
+        REPLAY_ORACLE_RECONCILE_NS,
+        "Nanoseconds recording the computed bank hash + tallying this block's votes in the oracle after each slot (serial on the feed thread)"
+    );
+    describe_counter!(
+        REPLAY_CHECKPOINT_SEAL_NS,
+        "Nanoseconds serializing the pending-oracle checkpoint blob and handing the sealed slot to the flush worker (serial on the feed thread; the durability itself is async)"
+    );
+    describe_counter!(
+        REPLAY_HOUSEKEEPING_NS,
+        "Nanoseconds of post-commit housekeeping per slot (set_slot, flush-error check, prefilter root, window prune, fork-choice root, harvested retain)"
     );
     describe_gauge!(
         REPLAY_EXEC_POOL_THREADS,

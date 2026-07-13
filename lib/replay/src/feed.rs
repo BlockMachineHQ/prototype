@@ -22,7 +22,9 @@ use thiserror::Error;
 
 use crate::alt::StoreAddressLoader;
 use crate::driver::{EntryExec, ReplayDriver, SanitizeParams};
-use crate::locks::{EntryLocks, LockError, critical_path_dag_ns, schedule_levels};
+use crate::locks::{
+    EntryLocks, LockError, TxLocks, critical_path_dag_ns, critical_path_tx_dag_ns, schedule_levels,
+};
 use crate::metrics::{
     BANKHASH_CLUSTER_ONLY, BANKHASH_COMPUTED, BANKHASH_COMPUTED_UNRECONCILED,
     BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED, BANKHASH_OLDEST_UNRECONCILED,
@@ -36,17 +38,20 @@ use crate::metrics::{
     OVERLAY_DELTA_SEGMENTS, OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_COMMIT_NS, OVERLAY_FLUSH_ERROR,
     OVERLAY_GET_BASE, OVERLAY_GET_HOT, OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS,
     REPLAY_APPLY_WRITES_NS, REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS,
-    REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN, REPLAY_CRITICAL_PATH_DAG_NS,
-    REPLAY_CRITICAL_PATH_SVM_NS, REPLAY_CURRENT_SLOT, REPLAY_DURABLE_FRONTIER, REPLAY_ENTRIES,
-    REPLAY_EXEC_GROUPS, REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS,
-    REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS, REPLAY_EXECUTED_FRONTIER,
-    REPLAY_FEED_DISPATCH_NS, REPLAY_FINALIZE_SLOT_NS, REPLAY_FIRST_GAP_ABOVE_FRONTIER,
-    REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING, REPLAY_HARVEST_WINDOW_BUFFERED,
-    REPLAY_HEARTBEAT, REPLAY_LAG_SLOTS, REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL,
-    REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SCHEDULE_LEVELS, REPLAY_SLOTS,
-    REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT,
-    REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS,
-    REPLAY_VOTE_TIMESTAMP_NS, STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
+    REPLAY_CHECKPOINT_SEAL_NS, REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN,
+    REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_CRITICAL_PATH_SVM_NS, REPLAY_CRITICAL_PATH_TXDAG_NS,
+    REPLAY_CURRENT_SLOT, REPLAY_DAG_CALC_NS, REPLAY_DURABLE_FRONTIER, REPLAY_ENTRIES,
+    REPLAY_ENTRY_LOCKS_NS, REPLAY_EXEC_GROUPS, REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES,
+    REPLAY_EXECUTE_CHECK_NS, REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS,
+    REPLAY_EXECUTED_FRONTIER, REPLAY_FEED_DISPATCH_NS, REPLAY_FINALIZE_SLOT_NS,
+    REPLAY_FIRST_GAP_ABOVE_FRONTIER, REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING,
+    REPLAY_HARVEST_VOTES_NS, REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT,
+    REPLAY_HOUSEKEEPING_NS, REPLAY_LAG_SLOTS, REPLAY_ORACLE_RECONCILE_NS,
+    REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS,
+    REPLAY_SANITIZE_VERIFY_NS, REPLAY_SCHEDULE_LEVELS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC,
+    REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS,
+    REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS,
+    STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -190,6 +195,33 @@ struct SlotProfile {
     /// level-barrier scheme is bounded by. True-DAG ceiling =
     /// execute_svm_ns / critical_path_dag_ns.
     critical_path_dag_ns: u64,
+    /// T0 (replay-seal-throughput.md): the tx-granularity true-DAG critical
+    /// path — per-TRANSACTION tasks (agave's actual unified-scheduler
+    /// granularity) instead of bm's per-entry lock unions. txdag_ceiling =
+    /// execute_svm_ns / critical_path_txdag_ns; its gap over `dag_ceiling` is
+    /// the parallelism the entry-level union gives away (false inter-entry
+    /// conflicts) — what the T2 per-tx scheduler port would reclaim. Sizes T2
+    /// before it is built. Per-tx weights are the entry's svm_ns split
+    /// uniformly (see `critical_path_tx_dag_ns`).
+    critical_path_txdag_ns: u64,
+    /// T0: previously-untimed feed-thread-serial residue, itemized so the
+    /// timed stages sum to ~the whole slot wall (what's left is genuine idle /
+    /// gate wait). entry_locks_ns: Phase-1 per-entry + per-tx lock-set builds.
+    /// dag_calc_ns: computing both DAG critical paths after execute.
+    entry_locks_ns: u64,
+    dag_calc_ns: u64,
+    /// T0: per-pass feed-loop residue outside `replay_slot`. harvest_votes_ns
+    /// accumulates across selection passes (including Wait passes), so per-slot
+    /// division is amortized. oracle_reconcile_ns: `reconcile_oracle` (hash
+    /// record + vote tally + retro reconciliation). checkpoint_seal_ns: the
+    /// pending-oracle `checkpoint_blob` bincode + `seal_slot` handoff (added by
+    /// Backlog #6 — measured here for the first time). housekeeping_ns:
+    /// set_slot / flush-error check / prefilter root / window prune /
+    /// fork-choice root / harvested retain.
+    harvest_votes_ns: u64,
+    oracle_reconcile_ns: u64,
+    checkpoint_seal_ns: u64,
+    housekeeping_ns: u64,
     execute_commit_ns: u64,
     commit_collect_ns: u64,
     apply_writes_ns: u64,
@@ -230,6 +262,19 @@ impl SlotProfile {
         self.critical_path_dag_ns = self
             .critical_path_dag_ns
             .saturating_add(other.critical_path_dag_ns);
+        self.critical_path_txdag_ns = self
+            .critical_path_txdag_ns
+            .saturating_add(other.critical_path_txdag_ns);
+        self.entry_locks_ns = self.entry_locks_ns.saturating_add(other.entry_locks_ns);
+        self.dag_calc_ns = self.dag_calc_ns.saturating_add(other.dag_calc_ns);
+        self.harvest_votes_ns = self.harvest_votes_ns.saturating_add(other.harvest_votes_ns);
+        self.oracle_reconcile_ns = self
+            .oracle_reconcile_ns
+            .saturating_add(other.oracle_reconcile_ns);
+        self.checkpoint_seal_ns = self
+            .checkpoint_seal_ns
+            .saturating_add(other.checkpoint_seal_ns);
+        self.housekeeping_ns = self.housekeeping_ns.saturating_add(other.housekeeping_ns);
         self.execute_commit_ns = self
             .execute_commit_ns
             .saturating_add(other.execute_commit_ns);
@@ -887,8 +932,15 @@ fn replay_ready_slots(
         let parent = driver.current_slot();
         // Confirmation-gated: harvest the confirming votes that live in buffered
         // descendant blocks before deciding, so the canonical child can cross 52%
-        // and be selected this pass.
+        // and be selected this pass. (T0: timed — this is a second deshred +
+        // vote parse per buffered descendant, serial on the feed thread and
+        // previously invisible; accumulates across Wait passes too.)
+        let harvest_start = Instant::now();
         harvest_votes(parent, window, slots, fork_choice, harvested);
+        stats.profile.harvest_votes_ns = stats
+            .profile
+            .harvest_votes_ns
+            .saturating_add(elapsed_ns(harvest_start));
         let slot = match next_action(fork_choice, slots, parent, |s| {
             driver.epoch_beyond_support(s)
         }) {
@@ -940,13 +992,21 @@ fn replay_ready_slots(
             transactions = outcome.tx_count,
             "slot replayed"
         );
+        let reconcile_start = Instant::now();
         reconcile_oracle(slot, &outcome, oracle, driver)?;
+        stats.profile.oracle_reconcile_ns = stats
+            .profile
+            .oracle_reconcile_ns
+            .saturating_add(elapsed_ns(reconcile_start));
 
         // Executed and oracle-reconciled are deliberately separate frontiers:
         // confirming votes normally arrive in descendants, so execution/seal
         // must continue while the oracle retains pending hashes. Persist that
         // pending state in the SAME slot checkpoint so a restart forgets no
-        // validation work (audit P0-1 / Backlog #6).
+        // validation work (audit P0-1 / Backlog #6). (T0: timed — the pending
+        // blob is a per-seal bincode of the oracle's pending maps, serial on
+        // the feed thread.)
+        let seal_start = Instant::now();
         if let Some(mut checkpoint) = outcome.checkpoint.take() {
             checkpoint.sections.push((
                 oracle::CHECKPOINT_SECTION.to_string(),
@@ -954,7 +1014,12 @@ fn replay_ready_slots(
             ));
             driver.seal_slot(slot, checkpoint)?;
         }
+        stats.profile.checkpoint_seal_ns = stats
+            .profile
+            .checkpoint_seal_ns
+            .saturating_add(elapsed_ns(seal_start));
 
+        let housekeeping_start = Instant::now();
         driver.set_slot(slot);
         // Frontier advanced: stamp the single-source advance tracker (drives both
         // the stall metric and the run-loop wedge check).
@@ -969,6 +1034,10 @@ fn replay_ready_slots(
         window.prune_below(slot)?;
         fork_choice.lock().unwrap().set_root(slot);
         harvested.retain(|s| *s > slot);
+        stats.profile.housekeeping_ns = stats
+            .profile
+            .housekeeping_ns
+            .saturating_add(elapsed_ns(housekeeping_start));
 
         // Emit periodic metrics from inside the replay loop, not just the outer
         // recv loop. A parallel-bootstrap hand-off seeds thousands of contiguous
@@ -1202,6 +1271,7 @@ fn replay_slot(
     let mut votes = Vec::new();
     let mut entry_txs: Vec<Vec<SanitizedTransaction>> = Vec::new();
     let mut entry_locks: Vec<EntryLocks> = Vec::new();
+    let mut tx_locks: Vec<Vec<TxLocks>> = Vec::new();
     let mut unverified: Vec<UnverifiedSignatures> = Vec::new();
     for entry in &entries {
         if entry.transactions.is_empty() {
@@ -1213,7 +1283,14 @@ fn replay_slot(
             .sanitize_verify_ns
             .saturating_add(elapsed_ns(sanitize_start));
         unverified.push(sigs);
+        // T0: the lock-set builds were serial-but-untimed; the per-tx sets feed
+        // the tx-granularity DAG ceiling (measurement only).
+        let locks_start = Instant::now();
         entry_locks.push(EntryLocks::from_entry(&txs, relax_intrabatch_locks)?);
+        tx_locks.push(txs.iter().map(TxLocks::from_tx).collect());
+        profile.entry_locks_ns = profile
+            .entry_locks_ns
+            .saturating_add(elapsed_ns(locks_start));
         entry_txs.push(txs);
     }
 
@@ -1300,15 +1377,22 @@ fn replay_slot(
             })??;
         Ok(())
     })?;
+    // T0: both DAG floors, timed (previously untimed serial feed work). The
+    // tx-granularity floor uses the same per-entry svm_ns weights, split
+    // uniformly per tx, so the two ceilings are directly comparable.
+    let dag_start = Instant::now();
     profile.critical_path_dag_ns = critical_path_dag_ns(&entry_locks, &svm_ns_by_entry);
+    profile.critical_path_txdag_ns = critical_path_tx_dag_ns(&tx_locks, &svm_ns_by_entry);
+    profile.dag_calc_ns = elapsed_ns(dag_start);
 
     // Freeze the slot: distribute fees, run incinerator, mark SlotHistory, then
     // compute + chain the bank hash. `block_hash` is the slot's last entry hash
-    // (== agave's `last_blockhash`).
+    // (== agave's `last_blockhash`). T1: the lattice fold inside runs on
+    // `exec_pool` (idle here — the slot's handlers joined at scope exit).
     let finalize_start = Instant::now();
     let (computed_hash, checkpoint) = match block_hash {
         Some(last_blockhash) => {
-            let (hash, cp) = driver.finalize_slot(slot, parent_slot, last_blockhash)?;
+            let (hash, cp) = driver.finalize_slot(slot, parent_slot, last_blockhash, exec_pool)?;
             (Some(hash), Some(cp))
         }
         None => (None, None),
@@ -2014,6 +2098,13 @@ fn emit_log(
     counter!(REPLAY_STAGED_WRITES).increment(stats.profile.staged_writes);
     counter!(REPLAY_CRITICAL_PATH_SVM_NS).increment(stats.profile.critical_path_svm_ns);
     counter!(REPLAY_CRITICAL_PATH_DAG_NS).increment(stats.profile.critical_path_dag_ns);
+    counter!(REPLAY_CRITICAL_PATH_TXDAG_NS).increment(stats.profile.critical_path_txdag_ns);
+    counter!(REPLAY_ENTRY_LOCKS_NS).increment(stats.profile.entry_locks_ns);
+    counter!(REPLAY_DAG_CALC_NS).increment(stats.profile.dag_calc_ns);
+    counter!(REPLAY_HARVEST_VOTES_NS).increment(stats.profile.harvest_votes_ns);
+    counter!(REPLAY_ORACLE_RECONCILE_NS).increment(stats.profile.oracle_reconcile_ns);
+    counter!(REPLAY_CHECKPOINT_SEAL_NS).increment(stats.profile.checkpoint_seal_ns);
+    counter!(REPLAY_HOUSEKEEPING_NS).increment(stats.profile.housekeeping_ns);
     counter!(REPLAY_SVM_LOAD_NS).increment(stats.profile.svm_load_ns);
     counter!(REPLAY_SVM_LOAD_COUNT).increment(stats.profile.svm_load_count);
     counter!(REPLAY_SCHEDULE_LEVELS).increment(stats.profile.schedule_levels);
@@ -2109,6 +2200,18 @@ fn emit_log(
         critical_path_dag_ms = ns_to_ms(stats.profile.critical_path_dag_ns),
         dag_ceiling = (stats.profile.execute_svm_ns as f64
             / (stats.profile.critical_path_dag_ns.max(1) as f64)),
+        // T0: the per-tx-task ceiling agave's unified scheduler schedules
+        // against; txdag_ceiling - dag_ceiling is what per-entry unions give
+        // away (sizes the T2 port).
+        critical_path_txdag_ms = ns_to_ms(stats.profile.critical_path_txdag_ns),
+        txdag_ceiling = (stats.profile.execute_svm_ns as f64
+            / (stats.profile.critical_path_txdag_ns.max(1) as f64)),
+        entry_locks_ms = ns_to_ms(stats.profile.entry_locks_ns),
+        dag_calc_ms = ns_to_ms(stats.profile.dag_calc_ns),
+        harvest_votes_ms = ns_to_ms(stats.profile.harvest_votes_ns),
+        oracle_reconcile_ms = ns_to_ms(stats.profile.oracle_reconcile_ns),
+        checkpoint_seal_ms = ns_to_ms(stats.profile.checkpoint_seal_ns),
+        housekeeping_ms = ns_to_ms(stats.profile.housekeeping_ns),
         // W4 headline: summed SVM work / parallel execute wall. The level-barrier
         // scheme realized ~2.0x of the ~4x dag_ceiling; the dataflow scheduler
         // should lift this toward dag_ceiling.
