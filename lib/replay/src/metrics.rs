@@ -75,6 +75,11 @@ pub const REPLAY_CRITICAL_PATH_TXDAG_NS: &str = "bm_replay_critical_path_txdag_n
 pub const REPLAY_ENTRY_LOCKS_NS: &str = "bm_replay_entry_locks_ns_total";
 pub const REPLAY_DAG_CALC_NS: &str = "bm_replay_dag_calc_ns_total";
 pub const REPLAY_HARVEST_VOTES_NS: &str = "bm_replay_harvest_votes_ns_total";
+pub const REPLAY_PREP_WORKER_NS: &str = "bm_replay_prep_worker_ns_total";
+pub const REPLAY_PREP_HITS: &str = "bm_replay_prep_hits_total";
+pub const REPLAY_PREP_MISSES: &str = "bm_replay_prep_misses_total";
+pub const REPLAY_PREP_DISCARDED: &str = "bm_replay_prep_discarded_total";
+pub const REPLAY_PREP_DEPTH: &str = "bm_replay_prep_depth";
 pub const REPLAY_ORACLE_RECONCILE_NS: &str = "bm_replay_oracle_reconcile_ns_total";
 pub const REPLAY_CHECKPOINT_SEAL_NS: &str = "bm_replay_checkpoint_seal_ns_total";
 pub const REPLAY_HOUSEKEEPING_NS: &str = "bm_replay_housekeeping_ns_total";
@@ -217,7 +222,7 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_SANITIZE_VERIFY_NS,
-        "Nanoseconds spent sanitizing entries and verifying transaction signatures"
+        "Feed-thread nanoseconds spent sanitizing entries; on prep hits this is exact dynamic ALT loading only because static sanitize/signature verification already ran on bmReplayPrep"
     );
     describe_counter!(
         REPLAY_VOTE_SCAN_NS,
@@ -301,11 +306,31 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_DAG_CALC_NS,
-        "Nanoseconds computing the entry- and tx-granularity DAG critical paths after execute (measurement overhead, serial on the feed thread)"
+        "Nanoseconds computing the entry- and tx-granularity DAG critical paths after execute; bmReplayStats worker time by default, feed-serial with REPLAY_DAG_CALC=inline or queue saturation"
     );
     describe_counter!(
         REPLAY_HARVEST_VOTES_NS,
-        "Nanoseconds harvesting confirming votes from buffered descendant blocks (second deshred + vote parse), serial on the feed thread; accumulates across selection passes including Wait passes"
+        "Nanoseconds harvesting confirming votes from buffered descendant blocks (second deshred + vote parse); worker time by default, feed-serial with REPLAY_HARVEST=inline"
+    );
+    describe_counter!(
+        REPLAY_PREP_WORKER_NS,
+        "Nanoseconds the cross-slot prep worker spent deshredding, statically sanitizing, and verifying future slots"
+    );
+    describe_counter!(
+        REPLAY_PREP_HITS,
+        "Selected slots served by cross-slot prep without feed-side deshred/static sanitize/verify"
+    );
+    describe_counter!(
+        REPLAY_PREP_MISSES,
+        "Selected slots not ready in cross-slot prep and replayed through the inline path"
+    );
+    describe_counter!(
+        REPLAY_PREP_DISCARDED,
+        "Prepared slots discarded because the frontier passed them or a newer prep replaced them"
+    );
+    describe_gauge!(
+        REPLAY_PREP_DEPTH,
+        "Prepared future slots currently cached for the replay feed"
     );
     describe_counter!(
         REPLAY_ORACLE_RECONCILE_NS,

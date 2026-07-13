@@ -212,8 +212,9 @@ must stay 0, `shred_window_recovered_total`,
 `_slots_total`, `_completed_seen_total`, catch-up `catchup_*`
 gauges; throughput `_svm_load_ns_total` + `_critical_path_dag_ns_total` →
 `load_fraction`/`dag_ceiling`, + `_feed_dispatch_ns_total` → the residual
-feed-thread-serial fraction after S2, the S4 target); **tip proxy** (`tip_slot`,
-`tip_recent_voters`, `tip_support_voters`, `tip_support_stake_fraction`,
+feed-thread-serial fraction after S2, plus T3 `_prep_{worker_ns,hits,misses,
+discarded,depth}`); **tip proxy** (`tip_slot`, `tip_recent_voters`,
+`tip_support_voters`, `tip_support_stake_fraction`,
 `tip_slots_per_sec`); **verified vote listener** (`votelistener_{drained,
 sigverify_failed,parse_failed,unauthorized,unsupported_epoch,applied,
 out_of_window,heartbeat}_total`); three frontiers (`replay_executed_frontier`,
@@ -360,11 +361,13 @@ lib/
                          lattice ONCE at freeze (W1, agave calculate_delta_lt_hash). prepare_slot synthesizes
                          sysvars + advances the processor's (slot,epoch) via new_from (bpf-loader slot assert).
     src/sysvars.rs       SlotSysvars — per-slot Clock/SlotHashes/recent_blockhashes, mirroring agave prepare_for_block_execution.
-    src/feed.rs          spawn_feed — consumes SlotComplete, buffers (slot→parent), commits ONLY the child released
-                         by the 52% fork-choice latch. Raw harvest_votes peeks execution-unverified descendant blocks
-                         (P0-2); the phase-5 listener supplements it asynchronously, and an idle 100 ms timeout
-                         rechecks the gate between completions. A slot that fails to replay is FATAL. replay_slot
-                         hash/sanitizes ALL entries (serial prefix) then executes via the dataflow scheduler (default)
+    src/feed.rs          spawn_feed — consumes SlotComplete, buffers (slot→parent), commits ONLY the fork-choice
+                         child released by the 52% latch. T3: a bounded worker parses raw, execution-unverified
+                         descendant votes (P0-2) and wakes the feed, whose 100 ms idle tick also observes the verified
+                         gossip supplement; another worker preps future deshred + static RuntimeTransaction +
+                         PoH/ticks/signatures while exact ALT loading/locks stay after real prepare_slot. A bounded
+                         stats worker moves DAG measurement off-wall. A slot failure is FATAL. replay_slot
+                         completes dynamic sanitize then executes via the dataflow scheduler (default)
                          or the BSP level-barrier path (REPLAY_SCHEDULER=bsp). S1 (landed): spawns sig-verify + PoH
                          entry-hash chain (EntrySlice::verify) + verify_ticks (cumulative tick-height, handles
                          cluster-skipped slots) to OVERLAP execute, joined before freeze — fatal on failure.
@@ -473,8 +476,8 @@ in the audit. Load-bearing for day-to-day replay work: exact oracle coverage is
 explicitly bounded at 8192 slots (P0-1); fork choice has a verified gossip-vote
 supplement but still counts raw, execution-unverified descendant votes (P0-2); the
 status cache is absent — no `AlreadyProcessed`/lock/v1/cost checks (P0-3);
-`limit_to_load_programs: true` where agave replay uses `false` (P1,
-`driver.rs:1384`); block cost limits unported (F2 — unblocked in 4.1.1,
+`limit_to_load_programs=false` is implemented on `wip-replay-seal` but not yet
+host-A/B'd; block cost limits remain unported (F2 — unblocked in 4.1.1,
 non-hash); epoch-stake SVM callbacks return trait defaults. The **epoch
 boundary is UNSUPPORTED**: the feed halts CLEANLY **before** any boundary
 attempt (`feed.rs::halt_at_epoch_boundary` — a select-time guard plus a
@@ -495,9 +498,8 @@ divergence the oracle caught) — institutional knowledge, do not regress:
 - **Precompiles must be recognized + verified in the SVM callback** (`callback.rs`);
   an empty `InvokeContextCallback` turns every Ed25519/Secp256k1/Secp256r1 tx into
   a fees-only failure.
-- **SVM `TransactionProcessingConfig`** was historically aligned for deployment slot
-  checks and environment visibility; the fresh 4.1 audit flagged
-  `limit_to_load_programs` for re-check because Agave replay uses `false`.
+- **SVM `TransactionProcessingConfig`** uses Agave replay's
+  `limit_to_load_programs=false`; `true` is the banking/scheduler path.
 - **Builtin gating uses the full agave `FeatureSet`** (not `SVMFeatureSet`), so
   feature-gated builtins (e.g. `ZkTokenProof`) register exactly as on-cluster.
 

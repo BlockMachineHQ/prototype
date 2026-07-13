@@ -1382,6 +1382,18 @@ impl ReplayDriver {
         }
     }
 
+    /// Current chain head's PoH blockhash. Cross-slot prep needs only this start
+    /// hash; avoid cloning the full 151-entry execution validity set until the
+    /// selected child actually executes.
+    pub(crate) fn poh_start_hash(&self) -> Hash {
+        *self
+            .recent_blockhashes
+            .lock()
+            .unwrap()
+            .front()
+            .expect("blockhash-validity window is empty — cannot derive PoH start hash")
+    }
+
     /// Execute one entry's transactions and collect the result, WITHOUT touching
     /// the bank-hash accumulator or staging to the overlay. `&self`-only and
     /// free of driver-shared mutation, so a group of mutually non-conflicting
@@ -1410,11 +1422,10 @@ impl ReplayDriver {
             check_program_deployment_slot: true,
             // Replay does not record logs.
             log_messages_bytes_limit: None,
-            // KNOWN PARITY BUG (2026-07-13 audit, P1): agave REPLAY uses
-            // `false` here (`true` is its scheduler/banking path) — `true` can
-            // fail a tx that agave would execute after a cache re-load. Fix is
-            // wip-core backlog; kept as-is in this docs-only pass.
-            limit_to_load_programs: true,
+            // Agave replay uses false (`runtime/src/bank.rs:4164`): failed
+            // cooperative program-cache assignment retries loading instead of
+            // failing the transaction as the banking path may.
+            limit_to_load_programs: false,
             recording_config: ExecutionRecordingConfig {
                 enable_log_recording: false,
                 enable_return_data_recording: false,

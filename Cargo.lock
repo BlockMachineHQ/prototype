@@ -1240,6 +1240,7 @@ dependencies = [
  "solana-system-transaction",
  "solana-sysvar",
  "solana-transaction",
+ "solana-transaction-context",
  "solana-transaction-error",
  "solana-vote",
  "solana-vote-program",

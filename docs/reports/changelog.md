@@ -49,6 +49,14 @@ compact live-status page.
   ([report](2026-07-14-verified-gossip-vote-smoke.md),
   [design](../design/vote-driven-fork-choice.md)).
 
+- **T3 static cross-slot prep + bounded harvest/DAG workers and T4 config parity
+  implemented on `wip-replay-seal`; host A/B pending** — prep uses Agave's
+  static→dynamic RuntimeTransaction boundary (no predicted ALT/SlotHashes state),
+  exact ALT/locks remain after `prepare_slot`, selected predecoded slots are
+  consumed before seal, and `limit_to_load_programs=false` now matches Agave
+  replay. Local gate: `cargo check -p bm`, 81 replay tests, focused window test
+  (`docs/design/replay-seal-throughput.md`).
+
 - **T-line host A/B: T1 confirmed, T2 NO-GO; `seal-soak` now runs `wip-replay-seal`
   (`e884be4`) on the host** — live swap on the warm store (core soak clean-stopped
   rc=0 @ `432717879`, seal build clean-resumed, ~295-slot gap caught up in ~280 s,

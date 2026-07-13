@@ -1,7 +1,8 @@
 # Replay seal throughput: the T-line (measure, then port what agave ships)
 
-> **Status: T0 (instrumentation) + T1 (parallel lattice fold at freeze) landed on
-> `wip-replay-seal`; host A/B pending.** This is the design doc for the
+> **Status: T0+T1 host-validated; T2 NO-GO; T3 + the
+> `limit_to_load_programs=false` T4 rider implemented and locally verified on
+> `wip-replay-seal`; T3/T4 host A/B pending.** This is the design doc for the
 > `wip-replay-seal` feature branch (cut from `wip-core` @ `8f851fb` so it carries
 > the Phase-2 feed code it must measure — the per-seal pending-oracle checkpoint
 > blob, three frontiers). It merges into `wip` only after `wip-core` promotes.
@@ -75,13 +76,14 @@ Reference worktree `/Users/aniket/Projects/Solana/agave-4.1`
    (`replay_stage.rs:1459-1534`, fetch `blockstore_processor.rs:1725-1737`) — a
    bank replays across many loop iterations while its shreds arrive. bm replays
    only complete slots. The linear-chain analog is the deferred S4 prep pipeline
-   (stateless deshred/sanitize/locks/verify-spawn ahead; execute/commit/freeze
+   (stateless deshred/static-sanitize/verify ahead; execute/commit/freeze
    stay serial — agave itself freezes the parent before the child exists,
    `bank.rs:1287`).
 4. **Config parity.** Replay uses `limit_to_load_programs = false`
    (`bank.rs:4164`; failed cache-slot assignment retries instead of aborting the
-   batch) — bm still passes `true` (P1, `driver.rs`). agave's read-cache default
-   budget is 3.0/3.1 GB lo/hi (`accounts_db.rs:1034-1049`) vs bm's 2 GiB default.
+   batch) — T4 now matches it. agave's read-cache default budget is 3.0/3.1 GB
+   lo/hi (`accounts_db.rs:1034-1049`); bm already defaults to 4 GiB (S3), so no
+   downward retune was needed.
 
 ## The plan (measured order, each step host-A/B-gated, `mismatched=0`)
 
@@ -148,29 +150,59 @@ at tip; cumulative 156.3 vs 165.8 ms/slot critical path over 1,135 slots). The
 more than that ceiling gap. NO-GO; revisit only if mainnet entry batching
 changes materially.**
 
-### T3 — S4 cross-slot prep pipeline (PROMOTED — next up, re-scoped from T0 data)
+### T3 — S4 cross-slot prep pipeline — IMPLEMENTED, host A/B pending
 
-Prep-ahead of **stateless** work only, on parent-contiguous buffered slots into
-a bounded look-ahead: deshred, hash/sanitize, lock-set builds, verify spawn.
-Execute/commit/freeze stay strictly serial across slots (fidelity: agave freezes
-the parent first, `bank.rs:1287` — no execute overlap). A prepped
-non-canonical slot is discarded, never fatal. Hides take (4.0) + sanitize (11.2)
-+ locks + part of the harvest residue. Inherits the salvage notes in
-`wip-replay-execute-path.md` S4.
+Prep-ahead of **state-independent** work only, on the fork-choice preferred,
+parent-contiguous buffered chain into a bounded look-ahead (`REPLAY_PREP_DEPTH`,
+default 16, max 64, 0 = inline A/B): non-destructive deshred, Agave's statically
+loaded `RuntimeTransaction<SanitizedVersionedTransaction>` state, raw signatures,
+PoH, and ticks. The cache is retained only for the active chain and one bounded
+request may be in flight. A prepped non-canonical slot is discarded, never fatal.
+
+The Agave source audit tightened the original scope: **dynamic v0 ALT loading is
+not stateless**. It reads parent account state and the exact child `SlotHashes`,
+which do not exist until the parent freezes (`bank.rs:1287`). T3 therefore uses
+Agave's existing two-state RuntimeTransaction boundary: static construction runs
+ahead; after the real `prepare_slot`, exact ALT loading transitions each tx to
+`SanitizedTransaction`, then lock sets are built. No predicted SlotHashes, ALT
+fingerprints, or future account-state guesses exist. Execute/commit/freeze remain
+strictly serial across slots.
+
+The selected prepared slot is explicitly consumed from the shred window before
+oracle reconciliation/seal (without decoding it again), preserving the old
+pre-persistence window-error boundary. Worker cancellation is bounded; worker
+spawn/exit degrades loudly to the retained inline paths.
+
+Two measured residues move off the feed independently:
+
+- `bmReplayHarvest` parses the bounded 128-slot descendant window and wakes the
+  feed; only the feed applies votes after rechecking the exact fork-choice root.
+  `REPLAY_HARVEST=inline` is the A/B/fallback path.
+- `bmReplayStats` computes both DAG ceilings after successful finalize. The
+  complete slot profile travels with the DAG job so numerator/denominators cannot
+  split across metric intervals; its queue is bounded and saturation calculates
+  inline. `REPLAY_DAG_CALC=inline` is the A/B path.
+
+New signals: `bm_replay_prep_{worker_ns,hits,misses,discarded,depth}`. Local
+verification: `cargo check -p bm`, 81 `bm-replay` tests, and the focused
+`ShredWindow::consume_slot` test. Host throughput and bank-hash evidence remain
+pending.
 
 T0 sharpened the target list (per-slot, at tip): sanitize 14.9 + `dag_calc` 5.9
-+ take 5.0 + `entry_locks` 3.9 = **~30 ms/slot of stateless prep** T3 can hide,
++ take 5.0 + `entry_locks` 3.9 = ~30 ms/slot. Exact ALT/lock completion leaves
+the 3.9 ms lock build on the feed; T3 targets the remaining **~26 ms/slot**,
 plus the harvest finding below: `harvest_votes` scales with buffered depth
 (9.5 ms/slot at tip → **24–27 ms/slot during deep catch-up**, exactly when
 capacity matters most) — bounding/amortizing the descendant peek belongs in T3's
 scope.
 
-### T4 — Config-parity riders
+### T4 — Config-parity riders — PARTIAL, host A/B pending
 
-`limit_to_load_programs = false` (agave `bank.rs:4164`; also the P1 fidelity
-item, Backlog #15); read-cache budget toward agave's 3.0/3.1 GB default where
-host RAM allows; confirm the W2.1 seed path on a saturating soak
-(`base_cache_seed_total` is still 0 on every run to date).
+`limit_to_load_programs = false` is implemented (agave `bank.rs:4164`; also the
+P1 fidelity item in Backlog #15). The read-cache rider required no change: S3
+already made bm's default 4 GiB, above agave's 3.0/3.1 GB lo/hi. The remaining
+host observation is to confirm the W2.1 seed path on a saturating soak
+(`base_cache_seed_total` has stayed 0 on prior runs).
 
 ## Host A/B (2026-07-14): T0 verdict + T1 validation
 
@@ -211,8 +243,8 @@ buffered depth, the one new structural finding); `dag_calc` 5.8 / 5.9;
 against the 2026-07-14 warm-cache ~4.0 slots/s sample; the T1 gain shows up in
 the finalize wall, not yet in net catch-up rate.
 
-**Re-ranked plan:** T2 out; **T3 is next** (~30 ms/slot of stateless prep +
-the harvest catch-up scaling); T4 riders unchanged.
+**Re-ranked plan:** T2 out; T3/T4 are now implemented as above; their combined
+host A/B + exit-gate soak is next.
 
 ## Exit gate
 
@@ -220,7 +252,7 @@ S5 criterion, re-cited with the P0-1 qualification: on a heavy-traffic host soak
 — sustained sealing ≥ 1.5× observed cluster peak, `buffered_slots` deep/stable,
 `mismatched=0` among oracle-reconciled slots, reported with commit / hardware /
 ingress / slot range. Rough arithmetic (revised post-A/B, T2 out): warm cache
-(~26% load fraction) + T1 (measured −16 ms) + T3 (~30 ms of hidden prep + the
+(~26% load fraction) + T1 (measured −16 ms) + T3 (~26 ms of hidden prep + the
 harvest catch-up scaling) ⇒ timed wall ~180–200 ms ≈ **5 slots/s** on the
 12-core box. T0 measured the tx-DAG ceiling at ~3.5× (not ≳5×), so the
 24–32-core envelope (`agave-parity-throughput.md` "Hardware envelope") is

@@ -19,6 +19,7 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `wip-core-norpc` | `6d6517a` (validated code `ee9b2b2`) | 4.1.1 | Merged into `wip-core` (fast-forward); retire once nothing further is pending. |
 | `wip-norpc` | `ca32a9e` | 4.1.1 | Preserved source line for the zero-RPC bootstrap, probe/RPC deletion, and terminal download-progress fix. |
 | `wip-replay-seal` | `6e8a23c` (implementation `d03bc0d`) | 4.1.1 | **Active parallel line.** T1 parallel freeze fold confirmed (~3.3× finalize reduction); T2 per-tx scheduler NO-GO (~5–6% ceiling gap). T3 bounded static prep/harvest/DAG offload + T4 `limit_to_load_programs=false` are implemented and locally green; host A/B is next after `vote-soak` frees the single Jito loopback. Merge only after that validation passes. |
+| `wip-replay-seal-core-rebase` | worktree | 4.1.1 | **Review candidate.** Rebase of the T-line onto `wip@6d92601`; T3/T4 are present and the prune-safe harvest correction + combined verification are pending. `wip-replay-seal` remains untouched until review → `docs/design/replay-seal-throughput.md`. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
@@ -111,6 +112,15 @@ NO-GO (tx-DAG ceiling only ~5–6% above entry-DAG), T3 promoted — numbers in
 returned to the `wip-core` `vote-soak`; only one bm consumes the Jito loopback at
 a time.
 
+**T3 + the first T4 rider are present on the isolated core-rebase candidate;
+combined verification and host A/B are pending.** T3 keeps exact ALT/lock work after the real child
+`prepare_slot` and moves only state-independent deshred/static sanitize/block
+verify ahead; descendant vote parsing and DAG measurement moved to bounded
+workers with inline A/B/fallback paths. T4 sets Agave replay's
+`limit_to_load_programs=false`; the read cache was already 4 GiB by default.
+The pre-rebase implementation passed `cargo check -p bm`, 81 replay tests, and
+the focused window-consume test; the combined candidate is being re-verified.
+
 ## Backlog (living)
 
 Seeded from [audit §9](docs/reports/2026-07-13-full-implementation-audit.md)
@@ -139,7 +149,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 **Phase 4 — transaction admission (P0-3)**
 - [ ] 13. Preserve/restore/maintain/checkpoint the snapshot status cache
 - [ ] 14. `AlreadyProcessed`, same-batch dup-hash, lock limits, v1 gate
-- [ ] 15. `limit_to_load_programs=false`; port block cost limits (F2, unblocked); real epoch-stake callbacks; real account-modification slots
+- [ ] 15. `limit_to_load_programs=false` (**implemented on `wip-replay-seal`, host A/B pending**); port block cost limits (F2, unblocked); real epoch-stake callbacks; real account-modification slots
 - [ ] 16. Fail-loud guards for every known-unported active-feature path (SIMD-0232, Alpenglow, hard forks)
 
 **Phase 5 — snapshot trust (P0-5)**
@@ -193,9 +203,9 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | P0-9 | Unsupervised workers — a dead stage is silent, not fatal |
 | P0-10 | Slot-only block identity — hash-blind window/fork-choice/repair |
 
-P1s: `limit_to_load_programs: true` (agave replay uses `false`, `driver.rs:1384`);
-F2 block cost limits unported (unblocked, non-hash); epoch-stake SVM callbacks
-return trait defaults. All scheduled in the Backlog above.
+P1s: `limit_to_load_programs=false` is implemented on `wip-replay-seal` but not
+host-A/B'd; F2 block cost limits remain unported (unblocked, non-hash), and
+epoch-stake SVM callbacks return trait defaults. All tracked in the Backlog above.
 
 ## Landed capabilities
 
@@ -225,9 +235,9 @@ linked reports. Every `mismatched=0` claim = among oracle-reconciled slots (P0-1
 Not scheduled in the Backlog; detailed plans live in the linked docs.
 
 - **S4 cross-slot pipeline** — T3's bounded stateless-prep form is implemented
-  on `wip-replay-seal` (`d03bc0d`) but remains host-A/B pending and unmerged.
-  Current plan + measurements: `docs/design/replay-seal-throughput.md`; lineage:
-  `docs/design/wip-replay-execute-path.md`.
+  on `wip-replay-seal` with exact ALT/locks retained post-`prepare_slot`, but
+  remains host-A/B pending and unmerged. Current plan + measurements:
+  `docs/design/replay-seal-throughput.md`; lineage: `docs/design/wip-replay-execute-path.md`.
 - **`wip-epoch`** (branch after core soaks): `StakeHistory` boundary write, full
   boundary write-set audit, proactive epoch sigverify extension, E3/E4, the
   audit §6 salvage list (owner-scan fix `a2a342b`, StakesCache line, 1000→1001

@@ -9,7 +9,9 @@ use ::metrics::{counter, gauge};
 // once in `bm_shred::fork_choice`, shared with the gossip vote listener's gate.
 use bm_shred::fork_choice::HARVEST_WINDOW;
 use bm_shred::{ForkChoice, ShredFilterState, ShredWindow, SlotComplete};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
+use crossbeam_channel::{
+    Receiver, RecvTimeoutError, Sender, TrySendError, bounded, never, unbounded,
+};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_clock::Slot;
@@ -18,6 +20,7 @@ use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use solana_runtime_transaction::runtime_transaction::RuntimeTransaction;
 use solana_transaction::sanitized::{MessageHash, SanitizedTransaction};
+use solana_transaction::versioned::sanitized::SanitizedVersionedTransaction;
 use thiserror::Error;
 
 use crate::alt::StoreAddressLoader;
@@ -47,11 +50,12 @@ use crate::metrics::{
     REPLAY_FIRST_GAP_ABOVE_FRONTIER, REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING,
     REPLAY_HARVEST_VOTES_NS, REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT,
     REPLAY_HOUSEKEEPING_NS, REPLAY_LAG_SLOTS, REPLAY_ORACLE_RECONCILE_NS,
-    REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS,
-    REPLAY_SANITIZE_VERIFY_NS, REPLAY_SCHEDULE_LEVELS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC,
-    REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS,
-    REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS,
-    STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
+    REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL, REPLAY_PREP_DEPTH,
+    REPLAY_PREP_DISCARDED, REPLAY_PREP_HITS, REPLAY_PREP_MISSES, REPLAY_PREP_WORKER_NS,
+    REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SCHEDULE_LEVELS, REPLAY_SLOTS,
+    REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT,
+    REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS,
+    REPLAY_VOTE_TIMESTAMP_NS, STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -100,6 +104,674 @@ const STALL_WEDGE_TIMEOUT: Duration = Duration::from_secs(180);
 /// Rate-limit for the "stalled on an unobtainable slot" warning (the non-fork
 /// case, where repair might still recover the slot, so we warn but don't halt).
 const WEDGE_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+struct HarvestRequest {
+    frontier: Slot,
+    slots: Vec<Slot>,
+}
+
+struct ParsedHarvest {
+    slot: Slot,
+    votes: Vec<(Pubkey, Slot)>,
+}
+
+struct HarvestResult {
+    frontier: Slot,
+    elapsed_ns: u64,
+    parsed: Vec<ParsedHarvest>,
+    retryable: bool,
+}
+
+struct HarvestWorker {
+    request_tx: Option<Sender<HarvestRequest>>,
+    result_rx: Receiver<HarvestResult>,
+    thread: Option<JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl HarvestWorker {
+    fn spawn(window: ShredWindow) -> std::io::Result<Self> {
+        // Exactly one request may be queued while one is being parsed. The feed
+        // tracks one in-flight request, so this is normally empty; the bound is
+        // defense in depth against retaining window snapshots during shutdown.
+        let (request_tx, request_rx) = bounded::<HarvestRequest>(1);
+        let (result_tx, result_rx) = unbounded::<HarvestResult>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let thread = Builder::new()
+            .name("bmReplayHarvest".into())
+            .spawn(move || {
+                while let Ok(request) = request_rx.recv() {
+                    let start = Instant::now();
+                    let frontier = request.frontier;
+                    let mut parsed = Vec::with_capacity(request.slots.len());
+                    let mut retryable = false;
+                    for slot in request.slots {
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        match window.peek_entries(slot) {
+                            Ok(Some(entries)) => {
+                                let votes: Vec<(Pubkey, Slot)> = entries
+                                    .iter()
+                                    .flat_map(|entry| entry.transactions.iter())
+                                    .filter_map(|tx| {
+                                        oracle::vote_bank_hash_versioned(tx)
+                                            .map(|(voter, voted_slot, _)| (voter, voted_slot))
+                                    })
+                                    .collect();
+                                parsed.push(ParsedHarvest { slot, votes });
+                            }
+                            Ok(None) => retryable = true,
+                            Err(error) => {
+                                tracing::debug!(slot, %error, "vote-harvest peek failed");
+                                retryable = true;
+                            }
+                        }
+                    }
+
+                    if result_tx
+                        .send(HarvestResult {
+                            frontier,
+                            elapsed_ns: elapsed_ns(start),
+                            parsed,
+                            retryable,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            request_tx: Some(request_tx),
+            result_rx,
+            thread: Some(thread),
+            cancel,
+        })
+    }
+
+    fn request(&mut self, request: HarvestRequest) -> Result<(), ()> {
+        self.request_tx
+            .as_ref()
+            .ok_or(())?
+            .try_send(request)
+            .map_err(|_| ())
+    }
+}
+
+impl Drop for HarvestWorker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.request_tx.take();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::error!("replay vote-harvest worker panicked; inline fallback was enabled");
+        }
+    }
+}
+
+struct HarvestState {
+    worker: Option<HarvestWorker>,
+    harvested: HashSet<Slot>,
+    in_flight: bool,
+    retry_not_before: Option<Instant>,
+}
+
+struct DagJob {
+    entry_locks: Vec<EntryLocks>,
+    tx_locks: Vec<Vec<TxLocks>>,
+    svm_ns_by_entry: Vec<u64>,
+}
+
+struct DagResult {
+    entry_ns: u64,
+    tx_ns: u64,
+    calc_ns: u64,
+}
+
+struct DagWork {
+    job: DagJob,
+    profile: SlotProfile,
+}
+
+fn calculate_dag(job: DagJob) -> DagResult {
+    let start = Instant::now();
+    let entry_ns = critical_path_dag_ns(&job.entry_locks, &job.svm_ns_by_entry);
+    let tx_ns = critical_path_tx_dag_ns(&job.tx_locks, &job.svm_ns_by_entry);
+    DagResult {
+        entry_ns,
+        tx_ns,
+        calc_ns: elapsed_ns(start),
+    }
+}
+
+struct DagWorker {
+    job_tx: Option<Sender<DagWork>>,
+    result_rx: Receiver<SlotProfile>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DagWorker {
+    fn spawn() -> std::io::Result<Self> {
+        let (job_tx, job_rx) = bounded::<DagWork>(1);
+        let (result_tx, result_rx) = unbounded::<SlotProfile>();
+        let thread = Builder::new().name("bmReplayStats".into()).spawn(move || {
+            while let Ok(mut work) = job_rx.recv() {
+                let result = calculate_dag(work.job);
+                work.profile.critical_path_dag_ns = result.entry_ns;
+                work.profile.critical_path_txdag_ns = result.tx_ns;
+                work.profile.dag_calc_ns = result.calc_ns;
+                if result_tx.send(work.profile).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self {
+            job_tx: Some(job_tx),
+            result_rx,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for DagWorker {
+    fn drop(&mut self) {
+        self.job_tx.take();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::error!("replay stats worker panicked; inline DAG calculation was enabled");
+        }
+    }
+}
+
+struct DagState {
+    worker: Option<DagWorker>,
+}
+
+type StaticTransaction = RuntimeTransaction<SanitizedVersionedTransaction>;
+type StaticTransactionResult =
+    Result<StaticTransaction, solana_transaction_error::TransactionError>;
+
+struct PreparedSlot {
+    slot: Slot,
+    parent: Slot,
+    entries: Vec<Entry>,
+    transactions: Vec<Vec<StaticTransactionResult>>,
+    verify_error: Option<&'static str>,
+    prep_ns: u64,
+}
+
+struct PrepRequest {
+    chain: Vec<(Slot, Slot)>,
+    poh_start_hash: Hash,
+    sanitize: Arc<SanitizeParams>,
+    ticks_per_slot: u64,
+    hashes_per_tick: Option<u64>,
+}
+
+enum PrepMessage {
+    Slot(PreparedSlot),
+    Done,
+}
+
+struct PrepWorker {
+    request_tx: Option<Sender<PrepRequest>>,
+    result_rx: Receiver<PrepMessage>,
+    thread: Option<JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl PrepWorker {
+    fn spawn(window: ShredWindow, pool: Arc<ThreadPool>) -> std::io::Result<Self> {
+        let (request_tx, request_rx) = bounded::<PrepRequest>(1);
+        // At most one depth-bounded request is active, so this queue is bounded
+        // by configuration even though it must not block worker shutdown.
+        let (result_tx, result_rx) = unbounded::<PrepMessage>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let thread = Builder::new().name("bmReplayPrep".into()).spawn(move || {
+            while let Ok(request) = request_rx.recv() {
+                let mut poh_start_hash = request.poh_start_hash;
+                for (slot, parent) in request.chain {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let start = Instant::now();
+                    let entries = match window.peek_entries(slot) {
+                        Ok(Some(entries)) => entries,
+                        Ok(None) => break,
+                        Err(error) => {
+                            tracing::debug!(slot, %error, "replay prep peek failed");
+                            break;
+                        }
+                    };
+                    let next_poh_start = entries.last().map(|entry| entry.hash);
+                    let (transactions, verify_error) = prepare_transactions_static(
+                        slot,
+                        parent,
+                        &entries,
+                        &poh_start_hash,
+                        request.ticks_per_slot,
+                        request.hashes_per_tick,
+                        &request.sanitize,
+                        &pool,
+                    );
+                    if result_tx
+                        .send(PrepMessage::Slot(PreparedSlot {
+                            slot,
+                            parent,
+                            entries,
+                            transactions,
+                            verify_error,
+                            prep_ns: elapsed_ns(start),
+                        }))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let Some(next_poh_start) = next_poh_start else {
+                        break;
+                    };
+                    poh_start_hash = next_poh_start;
+                }
+                if result_tx.send(PrepMessage::Done).is_err() {
+                    return;
+                }
+            }
+        })?;
+        Ok(Self {
+            request_tx: Some(request_tx),
+            result_rx,
+            thread: Some(thread),
+            cancel,
+        })
+    }
+}
+
+impl Drop for PrepWorker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.request_tx.take();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::error!("replay prep worker panicked; inline replay remains active");
+        }
+    }
+}
+
+#[derive(Default)]
+struct PrepDrain {
+    worker_ns: u64,
+    discarded: u64,
+}
+
+struct PrepState {
+    worker: Option<PrepWorker>,
+    in_flight: bool,
+    depth: usize,
+    ready: BTreeMap<Slot, PreparedSlot>,
+    active: HashSet<Slot>,
+}
+
+impl PrepState {
+    fn new(window: ShredWindow, pool: Arc<ThreadPool>) -> Self {
+        let depth = std::env::var("REPLAY_PREP_DEPTH")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(16)
+            .min(64);
+        let worker = if depth == 0 {
+            None
+        } else {
+            match PrepWorker::spawn(window, pool) {
+                Ok(worker) => Some(worker),
+                Err(error) => {
+                    tracing::error!(%error, "could not spawn replay prep worker; using inline replay");
+                    None
+                }
+            }
+        };
+        tracing::info!(
+            prep_depth = depth,
+            prep = if worker.is_some() { "worker" } else { "inline" },
+            "replay cross-slot prep ready"
+        );
+        Self {
+            worker,
+            in_flight: false,
+            depth,
+            ready: BTreeMap::new(),
+            active: HashSet::new(),
+        }
+    }
+
+    fn drain(&mut self, frontier: Slot) -> PrepDrain {
+        let mut drained = PrepDrain::default();
+        let mut disconnected = false;
+        if let Some(worker) = &self.worker {
+            loop {
+                match worker.result_rx.try_recv() {
+                    Ok(PrepMessage::Slot(prepared)) => {
+                        drained.worker_ns = drained.worker_ns.saturating_add(prepared.prep_ns);
+                        if prepared.slot > frontier && self.active.contains(&prepared.slot) {
+                            if self.ready.insert(prepared.slot, prepared).is_some() {
+                                drained.discarded = drained.discarded.saturating_add(1);
+                            }
+                        } else {
+                            drained.discarded = drained.discarded.saturating_add(1);
+                        }
+                    }
+                    Ok(PrepMessage::Done) => self.in_flight = false,
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            tracing::error!("replay prep worker stopped; using inline replay");
+            self.worker.take();
+            self.in_flight = false;
+        }
+        let stale = self.ready.range(..=frontier).count() as u64;
+        self.ready = self.ready.split_off(&frontier.saturating_add(1));
+        drained.discarded = drained.discarded.saturating_add(stale);
+        drained
+    }
+
+    fn request(
+        &mut self,
+        chain: &[(Slot, Slot)],
+        mut poh_start_hash: Hash,
+        sanitize: Arc<SanitizeParams>,
+        ticks_per_slot: u64,
+        hashes_per_tick: Option<u64>,
+    ) {
+        if self.in_flight || chain.is_empty() {
+            return;
+        }
+        let Some(worker) = &mut self.worker else {
+            return;
+        };
+        let mut first_missing = None;
+        for (index, &(slot, parent)) in chain.iter().enumerate() {
+            match self.ready.get(&slot) {
+                Some(prepared) if prepared.parent == parent => {
+                    let Some(last) = prepared.entries.last() else {
+                        first_missing = Some(index);
+                        break;
+                    };
+                    poh_start_hash = last.hash;
+                }
+                _ => {
+                    first_missing = Some(index);
+                    break;
+                }
+            }
+        }
+        let Some(first_missing) = first_missing else {
+            return;
+        };
+        match worker
+            .request_tx
+            .as_ref()
+            .expect("live worker has sender")
+            .try_send(PrepRequest {
+                chain: chain[first_missing..].to_vec(),
+                poh_start_hash,
+                sanitize,
+                ticks_per_slot,
+                hashes_per_tick,
+            }) {
+            Ok(()) => self.in_flight = true,
+            Err(TrySendError::Full(_)) => {}
+            Err(TrySendError::Disconnected(_)) => {
+                tracing::error!("replay prep worker stopped; using inline replay");
+                self.worker.take();
+            }
+        }
+    }
+
+    fn take(&mut self, slot: Slot, parent: Slot) -> Option<PreparedSlot> {
+        self.ready
+            .remove(&slot)
+            .filter(|prepared| prepared.parent == parent)
+    }
+
+    fn cache_len(&self) -> usize {
+        self.ready.len()
+    }
+
+    fn enabled(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    fn set_chain(&mut self, chain: &[(Slot, Slot)]) -> u64 {
+        self.active.clear();
+        self.active.extend(chain.iter().map(|(slot, _)| *slot));
+        let before = self.ready.len();
+        self.ready.retain(|slot, prepared| {
+            self.active.contains(slot)
+                && chain
+                    .iter()
+                    .any(|(chain_slot, parent)| *chain_slot == *slot && *parent == prepared.parent)
+        });
+        before.saturating_sub(self.ready.len()) as u64
+    }
+}
+
+impl DagState {
+    fn new() -> (Self, Receiver<SlotProfile>) {
+        let inline = matches!(
+            std::env::var("REPLAY_DAG_CALC").ok().as_deref(),
+            Some("inline")
+        );
+        tracing::info!(
+            dag_calc = if inline { "inline" } else { "worker" },
+            "replay stats worker ready"
+        );
+        let worker = if inline {
+            None
+        } else {
+            match DagWorker::spawn() {
+                Ok(worker) => Some(worker),
+                Err(error) => {
+                    tracing::error!(%error, "could not spawn replay stats worker; using inline DAG calculation");
+                    None
+                }
+            }
+        };
+        let results = worker
+            .as_ref()
+            .map(|worker| worker.result_rx.clone())
+            .unwrap_or_else(never);
+        (Self { worker }, results)
+    }
+
+    fn submit(&mut self, job: DagJob, profile: SlotProfile) -> Option<SlotProfile> {
+        if let Some(worker) = &mut self.worker {
+            match worker
+                .job_tx
+                .as_ref()
+                .expect("live worker has sender")
+                .try_send(DagWork { job, profile })
+            {
+                Ok(()) => return None,
+                Err(TrySendError::Full(mut work)) => {
+                    let result = calculate_dag(work.job);
+                    work.profile.critical_path_dag_ns = result.entry_ns;
+                    work.profile.critical_path_txdag_ns = result.tx_ns;
+                    work.profile.dag_calc_ns = result.calc_ns;
+                    return Some(work.profile);
+                }
+                Err(TrySendError::Disconnected(mut work)) => {
+                    tracing::error!(
+                        "replay stats worker stopped; falling back to inline DAG calculation"
+                    );
+                    self.worker.take();
+                    let result = calculate_dag(work.job);
+                    work.profile.critical_path_dag_ns = result.entry_ns;
+                    work.profile.critical_path_txdag_ns = result.tx_ns;
+                    work.profile.dag_calc_ns = result.calc_ns;
+                    return Some(work.profile);
+                }
+            }
+        }
+        let result = calculate_dag(job);
+        let mut profile = profile;
+        profile.critical_path_dag_ns = result.entry_ns;
+        profile.critical_path_txdag_ns = result.tx_ns;
+        profile.dag_calc_ns = result.calc_ns;
+        Some(profile)
+    }
+
+    fn finish(&mut self) {
+        self.worker.take();
+    }
+}
+
+impl HarvestState {
+    fn new(window: ShredWindow) -> Self {
+        let inline = matches!(
+            std::env::var("REPLAY_HARVEST").ok().as_deref(),
+            Some("inline")
+        );
+        tracing::info!(
+            harvest = if inline { "inline" } else { "worker" },
+            "replay vote harvester ready"
+        );
+        let worker = if inline {
+            None
+        } else {
+            match HarvestWorker::spawn(window) {
+                Ok(worker) => Some(worker),
+                Err(error) => {
+                    tracing::error!(%error, "could not spawn replay vote harvester; using inline harvest");
+                    None
+                }
+            }
+        };
+        Self {
+            worker,
+            harvested: HashSet::new(),
+            in_flight: false,
+            retry_not_before: None,
+        }
+    }
+
+    fn results(&self) -> Receiver<HarvestResult> {
+        self.worker
+            .as_ref()
+            .map(|worker| worker.result_rx.clone())
+            .unwrap_or_else(never)
+    }
+
+    fn disable_worker(&mut self) {
+        self.in_flight = false;
+        if self.worker.take().is_some() {
+            tracing::error!("replay vote-harvest worker stopped; falling back to inline harvest");
+        }
+    }
+
+    fn run_or_request(
+        &mut self,
+        frontier: Slot,
+        window: &ShredWindow,
+        slots: &BTreeMap<Slot, Slot>,
+        fork_choice: &Mutex<ForkChoice>,
+    ) -> u64 {
+        let hi = frontier.saturating_add(HARVEST_WINDOW);
+        let window_slots: Vec<(Slot, Slot)> = slots
+            .range(frontier.saturating_add(1)..=hi)
+            .map(|(&slot, &parent)| (slot, parent))
+            .collect();
+
+        // Keep edge repair synchronous and atomic with selection. Parsing is the
+        // expensive part; these idempotent inserts are cheap and must precede
+        // next_action so a worker result can never relink stale edges after root
+        // advance.
+        {
+            let mut fc = fork_choice.lock().unwrap();
+            for &(slot, parent) in &window_slots {
+                fc.insert(slot, parent);
+            }
+        }
+
+        if let Some(worker) = &mut self.worker {
+            if self.in_flight
+                || self
+                    .retry_not_before
+                    .is_some_and(|not_before| Instant::now() < not_before)
+            {
+                return 0;
+            }
+            let candidates: Vec<Slot> = window_slots
+                .iter()
+                .map(|(slot, _)| *slot)
+                .filter(|slot| !self.harvested.contains(slot))
+                .collect();
+            if candidates.is_empty() {
+                return 0;
+            }
+            match worker.request(HarvestRequest {
+                frontier,
+                slots: candidates,
+            }) {
+                Ok(()) => {
+                    self.in_flight = true;
+                    return 0;
+                }
+                Err(()) => self.disable_worker(),
+            }
+        }
+
+        let start = Instant::now();
+        harvest_votes_inline(
+            frontier,
+            window,
+            &window_slots,
+            fork_choice,
+            &mut self.harvested,
+        );
+        elapsed_ns(start)
+    }
+
+    fn apply_result(
+        &mut self,
+        result: HarvestResult,
+        frontier: Slot,
+        fork_choice: &Mutex<ForkChoice>,
+    ) -> u64 {
+        self.in_flight = false;
+        self.retry_not_before = result.retryable.then(|| Instant::now() + RECV_TIMEOUT);
+        if result.frontier != frontier {
+            return result.elapsed_ns;
+        }
+        for parsed in result.parsed {
+            let mut fc = fork_choice.lock().unwrap();
+            if fc.root() != frontier {
+                return result.elapsed_ns;
+            }
+            for (voter, voted_slot) in parsed.votes {
+                fc.add_vote(voter, voted_slot);
+            }
+            drop(fc);
+            self.harvested.insert(parsed.slot);
+        }
+        result.elapsed_ns
+    }
+
+    fn frontier_advanced(&mut self, frontier: Slot) {
+        self.harvested.retain(|slot| *slot > frontier);
+        self.retry_not_before = None;
+    }
+}
 
 /// Forward extent of the prefilter window: keep accepting live turbine all the way
 /// to the observed tip (+ margin) so the `[frontier, tip]` gap spools continuously
@@ -171,6 +843,7 @@ struct SlotOutcome {
     /// `(vote_account, voted_slot, attested_bank_hash)` harvested from this
     /// slot's vote txs. The vote account is the oracle's stake-weight key.
     votes: Vec<(Pubkey, Slot, Hash)>,
+    dag_job: Option<DagJob>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -210,6 +883,7 @@ struct SlotProfile {
     /// dag_calc_ns: computing both DAG critical paths after execute.
     entry_locks_ns: u64,
     dag_calc_ns: u64,
+    prep_worker_ns: u64,
     /// T0: per-pass feed-loop residue outside `replay_slot`. harvest_votes_ns
     /// accumulates across selection passes (including Wait passes), so per-slot
     /// division is amortized. oracle_reconcile_ns: `reconcile_oracle` (hash
@@ -267,6 +941,7 @@ impl SlotProfile {
             .saturating_add(other.critical_path_txdag_ns);
         self.entry_locks_ns = self.entry_locks_ns.saturating_add(other.entry_locks_ns);
         self.dag_calc_ns = self.dag_calc_ns.saturating_add(other.dag_calc_ns);
+        self.prep_worker_ns = self.prep_worker_ns.saturating_add(other.prep_worker_ns);
         self.harvest_votes_ns = self.harvest_votes_ns.saturating_add(other.harvest_votes_ns);
         self.oracle_reconcile_ns = self
             .oracle_reconcile_ns
@@ -301,9 +976,14 @@ struct FeedStats {
     entries_replayed: u64,
     transactions_replayed: u64,
     buffered_slots_dropped: u64,
+    prep_hits: u64,
+    prep_misses: u64,
+    prep_discarded: u64,
+    prep_depth: usize,
     profile: SlotProfile,
     last_log: Instant,
     catchup: CatchupStats,
+    async_profiles: Receiver<SlotProfile>,
     /// Frontier-advance tracker (single source of truth, shared by the periodic
     /// `frontier_stall_seconds` metric AND the run-loop wedge check). Updated the
     /// instant the frontier advances in `replay_ready_slots`; NOT reset per log
@@ -313,7 +993,7 @@ struct FeedStats {
 }
 
 impl FeedStats {
-    fn new(initial_slot: Slot) -> Self {
+    fn new(initial_slot: Slot, async_profiles: Receiver<SlotProfile>) -> Self {
         Self {
             completed_slots_seen: 0,
             stale_sets: 0,
@@ -321,10 +1001,21 @@ impl FeedStats {
             entries_replayed: 0,
             transactions_replayed: 0,
             buffered_slots_dropped: 0,
+            prep_hits: 0,
+            prep_misses: 0,
+            prep_discarded: 0,
+            prep_depth: 0,
             profile: SlotProfile::default(),
             last_log: Instant::now(),
             catchup: CatchupStats::new(initial_slot),
+            async_profiles,
             last_advance_at: Instant::now(),
+        }
+    }
+
+    fn drain_async_profiles(&mut self) {
+        while let Ok(profile) = self.async_profiles.try_recv() {
+            self.profile.add(profile);
         }
     }
 }
@@ -432,11 +1123,13 @@ fn run(
     fatal: Arc<AtomicBool>,
     exec_threads: usize,
 ) {
-    let pool = ThreadPoolBuilder::new()
-        .num_threads(REPLAY_VERIFY_THREADS)
-        .thread_name(|i| format!("bmReplayVerify{i:02}"))
-        .build()
-        .expect("build replay verification thread pool");
+    let pool = Arc::new(
+        ThreadPoolBuilder::new()
+            .num_threads(REPLAY_VERIFY_THREADS)
+            .thread_name(|i| format!("bmReplayVerify{i:02}"))
+            .build()
+            .expect("build replay verification thread pool"),
+    );
     // Parallel SVM execution pool: a non-conflicting entry group is executed
     // across these threads, then committed in entry order. Auto-size to the box
     // minus a small reserve for gossip/ingest/repair when the operator doesn't
@@ -475,7 +1168,8 @@ fn run(
     // slot the window completed while the snapshot downloaded. Empty on a plain
     // (serial) start.
     let mut slots: BTreeMap<Slot, Slot> = initial;
-    let mut stats = FeedStats::new(driver.current_slot());
+    let (mut dag, async_profiles) = DagState::new();
+    let mut stats = FeedStats::new(driver.current_slot(), async_profiles);
 
     // Vote oracle: cluster-attested bank hashes vs bm's computed ones, weighted
     // by the frozen epoch stakes so a slot reconciles only once vote accounts
@@ -534,8 +1228,8 @@ fn run(
             guard.insert(slot, parent);
         }
     }
-    // Completed slots already peeked for votes (peek each at most once).
-    let mut harvested: HashSet<Slot> = HashSet::new();
+    let mut harvest = HarvestState::new(window.clone());
+    let mut prep = PrepState::new(window.clone(), pool.clone());
 
     // Drop any seeded slots at/below the snapshot slot + cap the buffer, then
     // replay whatever is already parent-contiguous from the snapshot slot before
@@ -555,19 +1249,37 @@ fn run(
         &mut stats,
         &mut oracle,
         &fork_choice,
-        &mut harvested,
+        &mut harvest,
+        &mut prep,
+        &mut dag,
         &tip,
     ) {
         Ok(FeedControl::Continue) => {}
         Ok(FeedControl::EpochBoundary { slot, epoch }) => {
             halt_at_epoch_boundary(&driver, slot, epoch, &exit);
-            flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
+            flush_metrics(
+                &mut stats,
+                &slots,
+                &driver,
+                &oracle,
+                &fork_choice,
+                &tip,
+                &mut dag,
+            );
             return;
         }
         Err(error) => {
             tracing::error!(%error, "replay feed halted — fatal divergence");
             fatal_halt(&exit, &fatal, fatal_reason(&error));
-            flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
+            flush_metrics(
+                &mut stats,
+                &slots,
+                &driver,
+                &oracle,
+                &fork_choice,
+                &tip,
+                &mut dag,
+            );
             return;
         }
     }
@@ -593,11 +1305,30 @@ fn run(
         let frontier_next = driver.current_slot().saturating_add(1);
         if let Some(epoch) = driver.epoch_beyond_support(frontier_next) {
             halt_at_epoch_boundary(&driver, frontier_next, epoch, &exit);
-            flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
+            flush_metrics(
+                &mut stats,
+                &slots,
+                &driver,
+                &oracle,
+                &fork_choice,
+                &tip,
+                &mut dag,
+            );
             return;
         }
-        match rx.recv_timeout(RECV_TIMEOUT) {
-            Ok(complete) => {
+        let harvest_results = harvest.results();
+        enum FeedEvent {
+            Complete(Result<SlotComplete, crossbeam_channel::RecvError>),
+            Harvest(Result<HarvestResult, crossbeam_channel::RecvError>),
+            Timeout,
+        }
+        let event = crossbeam_channel::select! {
+            recv(rx) -> result => FeedEvent::Complete(result),
+            recv(harvest_results) -> result => FeedEvent::Harvest(result),
+            default(RECV_TIMEOUT) => FeedEvent::Timeout,
+        };
+        match event {
+            FeedEvent::Complete(Ok(complete)) => {
                 stats.completed_slots_seen += 1;
                 if complete.slot <= driver.current_slot() {
                     stats.stale_sets += 1;
@@ -614,7 +1345,15 @@ fn run(
                             "replay feed halted — slot reported two parents (ambiguous chain)"
                         );
                         fatal_halt(&exit, &fatal, "ambiguous_parent");
-                        flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
+                        flush_metrics(
+                            &mut stats,
+                            &slots,
+                            &driver,
+                            &oracle,
+                            &fork_choice,
+                            &tip,
+                            &mut dag,
+                        );
                         return;
                     }
                 } else {
@@ -638,65 +1377,197 @@ fn run(
                     &mut stats,
                     &mut oracle,
                     &fork_choice,
-                    &mut harvested,
+                    &mut harvest,
+                    &mut prep,
+                    &mut dag,
                     &tip,
                 ) {
                     Ok(FeedControl::Continue) => {}
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
                         halt_at_epoch_boundary(&driver, slot, epoch, &exit);
-                        flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
+                        flush_metrics(
+                            &mut stats,
+                            &slots,
+                            &driver,
+                            &oracle,
+                            &fork_choice,
+                            &tip,
+                            &mut dag,
+                        );
                         return;
                     }
                     Err(error) => {
                         tracing::error!(%error, "replay feed halted — fatal divergence");
                         fatal_halt(&exit, &fatal, fatal_reason(&error));
-                        flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
+                        flush_metrics(
+                            &mut stats,
+                            &slots,
+                            &driver,
+                            &oracle,
+                            &fork_choice,
+                            &tip,
+                            &mut dag,
+                        );
                         return;
                     }
                 }
             }
-            // Idle tick: re-check the commit gate anyway. Confirmation no longer
-            // arrives only via SlotComplete-triggered harvests — the gossip vote
-            // listener feeds fork choice asynchronously (100 ms cadence), so the
-            // frontier's child can confirm BETWEEN completions; without this pass
-            // a tip-hold commit would wait for the next completion (~a slot time).
-            // Bounded: this arm only fires when the channel was idle for
-            // RECV_TIMEOUT — never during catch-up (busy channel), where
-            // harvest_votes scales with buffered depth (T0 finding, 24-27 ms/slot
-            // deep) — and `harvested` guards every re-peek at tip-hold.
-            Err(RecvTimeoutError::Timeout) => {
-                if !slots.is_empty() {
-                    match replay_ready_slots(
-                        &mut slots,
-                        &window,
-                        &driver,
-                        &filter,
-                        &pool,
-                        &exec_pool,
-                        exec_thread_count,
-                        use_dataflow,
-                        &mut stats,
-                        &mut oracle,
-                        &fork_choice,
-                        &mut harvested,
-                        &tip,
-                    ) {
-                        Ok(FeedControl::Continue) => {}
-                        Ok(FeedControl::EpochBoundary { slot, epoch }) => {
-                            halt_at_epoch_boundary(&driver, slot, epoch, &exit);
-                            flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
-                            return;
-                        }
-                        Err(error) => {
-                            tracing::error!(%error, "replay feed halted — fatal divergence");
-                            fatal_halt(&exit, &fatal, fatal_reason(&error));
-                            flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
-                            return;
-                        }
+            FeedEvent::Complete(Err(_)) => break,
+            FeedEvent::Harvest(Ok(result)) => {
+                let elapsed_ns = harvest.apply_result(result, driver.current_slot(), &fork_choice);
+                stats.profile.harvest_votes_ns =
+                    stats.profile.harvest_votes_ns.saturating_add(elapsed_ns);
+                match replay_ready_slots(
+                    &mut slots,
+                    &window,
+                    &driver,
+                    &filter,
+                    &pool,
+                    &exec_pool,
+                    exec_thread_count,
+                    use_dataflow,
+                    &mut stats,
+                    &mut oracle,
+                    &fork_choice,
+                    &mut harvest,
+                    &mut prep,
+                    &mut dag,
+                    &tip,
+                ) {
+                    Ok(FeedControl::Continue) => {}
+                    Ok(FeedControl::EpochBoundary { slot, epoch }) => {
+                        halt_at_epoch_boundary(&driver, slot, epoch, &exit);
+                        flush_metrics(
+                            &mut stats,
+                            &slots,
+                            &driver,
+                            &oracle,
+                            &fork_choice,
+                            &tip,
+                            &mut dag,
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "replay feed halted — fatal divergence");
+                        fatal_halt(&exit, &fatal, fatal_reason(&error));
+                        flush_metrics(
+                            &mut stats,
+                            &slots,
+                            &driver,
+                            &oracle,
+                            &fork_choice,
+                            &tip,
+                            &mut dag,
+                        );
+                        return;
                     }
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+            FeedEvent::Harvest(Err(_)) => {
+                harvest.disable_worker();
+                // Run the retained inline path immediately so a worker failure
+                // cannot strand a child whose confirming votes are already on disk.
+                match replay_ready_slots(
+                    &mut slots,
+                    &window,
+                    &driver,
+                    &filter,
+                    &pool,
+                    &exec_pool,
+                    exec_thread_count,
+                    use_dataflow,
+                    &mut stats,
+                    &mut oracle,
+                    &fork_choice,
+                    &mut harvest,
+                    &mut prep,
+                    &mut dag,
+                    &tip,
+                ) {
+                    Ok(FeedControl::Continue) => {}
+                    Ok(FeedControl::EpochBoundary { slot, epoch }) => {
+                        halt_at_epoch_boundary(&driver, slot, epoch, &exit);
+                        flush_metrics(
+                            &mut stats,
+                            &slots,
+                            &driver,
+                            &oracle,
+                            &fork_choice,
+                            &tip,
+                            &mut dag,
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "replay feed halted — fatal divergence");
+                        fatal_halt(&exit, &fatal, fatal_reason(&error));
+                        flush_metrics(
+                            &mut stats,
+                            &slots,
+                            &driver,
+                            &oracle,
+                            &fork_choice,
+                            &tip,
+                            &mut dag,
+                        );
+                        return;
+                    }
+                }
+            }
+            FeedEvent::Timeout => {
+                // Retry a transient harvest peek and re-check the commit gate
+                // even when no new completion arrives. The verified gossip vote
+                // listener mutates fork choice asynchronously at the same 100 ms
+                // cadence; `retry_not_before` keeps deterministic peek failures
+                // from spinning this loop.
+                match replay_ready_slots(
+                    &mut slots,
+                    &window,
+                    &driver,
+                    &filter,
+                    &pool,
+                    &exec_pool,
+                    exec_thread_count,
+                    use_dataflow,
+                    &mut stats,
+                    &mut oracle,
+                    &fork_choice,
+                    &mut harvest,
+                    &mut prep,
+                    &mut dag,
+                    &tip,
+                ) {
+                    Ok(FeedControl::Continue) => {}
+                    Ok(FeedControl::EpochBoundary { slot, epoch }) => {
+                        halt_at_epoch_boundary(&driver, slot, epoch, &exit);
+                        flush_metrics(
+                            &mut stats,
+                            &slots,
+                            &driver,
+                            &oracle,
+                            &fork_choice,
+                            &tip,
+                            &mut dag,
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "replay feed halted — fatal divergence");
+                        fatal_halt(&exit, &fatal, fatal_reason(&error));
+                        flush_metrics(
+                            &mut stats,
+                            &slots,
+                            &driver,
+                            &oracle,
+                            &fork_choice,
+                            &tip,
+                            &mut dag,
+                        );
+                        return;
+                    }
+                }
+            }
         }
 
         // Keep the forward prefilter window open to the live tip every iteration —
@@ -766,7 +1637,15 @@ fn run(
                     new_epoch,
                     &exit,
                 );
-                flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
+                flush_metrics(
+                    &mut stats,
+                    &slots,
+                    &driver,
+                    &oracle,
+                    &fork_choice,
+                    &tip,
+                    &mut dag,
+                );
                 return;
             }
 
@@ -815,7 +1694,15 @@ fn run(
     // Terminal flush for the remaining exit paths (external `exit` — Ctrl+C /
     // watchdog — and a disconnected completion channel): final counter deltas
     // must not die with the thread (Backlog #5).
-    flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
+    flush_metrics(
+        &mut stats,
+        &slots,
+        &driver,
+        &oracle,
+        &fork_choice,
+        &tip,
+        &mut dag,
+    );
 }
 
 /// Signal a fatal replay divergence and stop the feed. Mirrors agave:
@@ -925,22 +1812,37 @@ fn replay_ready_slots(
     stats: &mut FeedStats,
     oracle: &mut Oracle,
     fork_choice: &Mutex<ForkChoice>,
-    harvested: &mut HashSet<Slot>,
+    harvest: &mut HarvestState,
+    prep: &mut PrepState,
+    dag: &mut DagState,
     tip: &AtomicU64,
 ) -> Result<FeedControl, ReplayFeedError> {
     loop {
         let parent = driver.current_slot();
         // Confirmation-gated: harvest the confirming votes that live in buffered
-        // descendant blocks before deciding, so the canonical child can cross 52%
-        // and be selected this pass. (T0: timed — this is a second deshred +
-        // vote parse per buffered descendant, serial on the feed thread and
-        // previously invisible; accumulates across Wait passes too.)
-        let harvest_start = Instant::now();
-        harvest_votes(parent, window, slots, fork_choice, harvested);
-        stats.profile.harvest_votes_ns = stats
+        // descendant blocks before deciding. T3 moves the second deshred + vote
+        // parse off the feed thread; the first pass may wait, then the worker's
+        // result wakes the feed immediately. REPLAY_HARVEST=inline keeps the old
+        // path for A/B and is the loud fallback if the worker exits.
+        let harvest_ns = harvest.run_or_request(parent, window, slots, fork_choice);
+        stats.profile.harvest_votes_ns = stats.profile.harvest_votes_ns.saturating_add(harvest_ns);
+        let drained = prep.drain(parent);
+        stats.profile.prep_worker_ns = stats
             .profile
-            .harvest_votes_ns
-            .saturating_add(elapsed_ns(harvest_start));
+            .prep_worker_ns
+            .saturating_add(drained.worker_ns);
+        stats.prep_discarded = stats.prep_discarded.saturating_add(drained.discarded);
+        stats.prep_depth = prep.cache_len();
+        let (ticks_per_slot, hashes_per_tick) = driver.tick_params();
+        let chain = prep_chain(fork_choice, slots, parent, prep.depth);
+        stats.prep_discarded = stats.prep_discarded.saturating_add(prep.set_chain(&chain));
+        prep.request(
+            &chain,
+            driver.poh_start_hash(),
+            driver.sanitize_params(),
+            ticks_per_slot,
+            hashes_per_tick,
+        );
         let slot = match next_action(fork_choice, slots, parent, |s| {
             driver.epoch_beyond_support(s)
         }) {
@@ -952,11 +1854,38 @@ fn replay_ready_slots(
         };
 
         slots.remove(&slot).expect("ready slot exists");
-        let take_slot_start = Instant::now();
-        let (_, entries) = window
-            .take_slot(slot)?
-            .ok_or(ReplayFeedError::MissingCompletedSlot { slot })?;
-        let take_slot_ns = elapsed_ns(take_slot_start);
+        let (entries, prepared, take_slot_ns, consume_after_replay) = match prep.take(slot, parent)
+        {
+            Some(prepared) => {
+                stats.prep_hits = stats.prep_hits.saturating_add(1);
+                (
+                    prepared.entries,
+                    Some((prepared.transactions, prepared.verify_error)),
+                    0,
+                    true,
+                )
+            }
+            None => {
+                stats.prep_misses = stats.prep_misses.saturating_add(1);
+                let take_slot_start = Instant::now();
+                // Keep the slot in the window while the worker finishes this
+                // request's deeper chain. The normal post-commit prune removes
+                // it; depth=0 retains the destructive take path for exact A/B.
+                let prep_enabled = prep.enabled();
+                let entries = if prep_enabled {
+                    window
+                        .peek_entries(slot)?
+                        .ok_or(ReplayFeedError::MissingCompletedSlot { slot })?
+                } else {
+                    window
+                        .take_slot(slot)?
+                        .ok_or(ReplayFeedError::MissingCompletedSlot { slot })?
+                        .1
+                };
+                (entries, None, elapsed_ns(take_slot_start), prep_enabled)
+            }
+        };
+        stats.prep_depth = prep.cache_len();
         // Fidelity discipline (CLAUDE.md): a slot that does not replay to the
         // protocol-correct result is a HARD HALT, not a skip — pressing past it
         // (an unresolvable ALT, an execution divergence) builds every later slot
@@ -978,14 +1907,32 @@ fn replay_ready_slots(
                 exec_threads,
                 use_dataflow,
                 take_slot_ns,
+                prepared,
             )
         }))
         .map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })??;
 
+        if consume_after_replay {
+            let window_parent = window
+                .consume_slot(slot)?
+                .ok_or(ReplayFeedError::MissingCompletedSlot { slot })?;
+            assert_eq!(
+                window_parent, parent,
+                "prepared slot parent must match authoritative window parent"
+            );
+        }
+
         stats.slots_replayed += 1;
         stats.entries_replayed += outcome.entry_count;
         stats.transactions_replayed += outcome.tx_count;
-        stats.profile.add(outcome.profile);
+        let dag_job = outcome
+            .dag_job
+            .take()
+            .expect("replayed slot has DAG inputs");
+        if let Some(profile) = dag.submit(dag_job, std::mem::take(&mut outcome.profile)) {
+            stats.profile.add(profile);
+        }
+        stats.drain_async_profiles();
         tracing::info!(
             slot,
             entries = outcome.entry_count,
@@ -1033,7 +1980,7 @@ fn replay_ready_slots(
         filter.set_root(slot);
         window.prune_below(slot)?;
         fork_choice.lock().unwrap().set_root(slot);
-        harvested.retain(|s| *s > slot);
+        harvest.frontier_advanced(slot);
         stats.profile.housekeeping_ns = stats
             .profile
             .housekeeping_ns
@@ -1067,6 +2014,39 @@ fn select_next(
     slots.contains_key(&child).then_some(child)
 }
 
+fn prep_chain(
+    fork_choice: &Mutex<ForkChoice>,
+    slots: &BTreeMap<Slot, Slot>,
+    frontier: Slot,
+    depth: usize,
+) -> Vec<(Slot, Slot)> {
+    let fc = fork_choice.lock().unwrap();
+    let mut chain = Vec::with_capacity(depth);
+    let mut parent = frontier;
+    for _ in 0..depth {
+        let preferred = fc
+            .confirmed_child(parent)
+            .or_else(|| fc.heaviest_child(parent));
+        let child = preferred
+            .filter(|child| slots.get(child) == Some(&parent))
+            .or_else(|| {
+                slots
+                    .iter()
+                    .find_map(|(&slot, &p)| (p == parent).then_some(slot))
+            });
+        let Some(child) = child else {
+            break;
+        };
+        assert!(
+            child > parent,
+            "completed-slot parent edge must be monotone"
+        );
+        chain.push((child, parent));
+        parent = child;
+    }
+    chain
+}
+
 /// Peek completed buffered blocks in `(frontier, frontier + HARVEST_WINDOW]` and
 /// fold their vote transactions into fork choice, so the canonical child of the
 /// frontier can cross 52% SUBTREE stake before bm commits it. Each completed slot
@@ -1082,19 +2062,13 @@ fn select_next(
 /// gossip listener now supplies a second, signature-verified + authorized-signer
 /// stream at 100 ms cadence, but this raw harvest remains the catch-up path;
 /// replacing it with successfully executed replay votes is still P0-2 backlog.
-fn harvest_votes(
-    frontier: Slot,
+fn harvest_votes_inline(
+    _frontier: Slot,
     window: &ShredWindow,
-    slots: &BTreeMap<Slot, Slot>,
+    window_slots: &[(Slot, Slot)],
     fork_choice: &Mutex<ForkChoice>,
     harvested: &mut HashSet<Slot>,
 ) {
-    let hi = frontier.saturating_add(HARVEST_WINDOW);
-    let window_slots: Vec<(Slot, Slot)> = slots
-        .range(frontier.saturating_add(1)..=hi)
-        .map(|(&slot, &parent)| (slot, parent))
-        .collect();
-
     // Re-link the window's buffered (slot → parent) edges into fork choice every
     // pass. `set_root` prunes the tree to the new root's subtree on each commit,
     // but a completed slot is delivered (and inserted) only ONCE — so a slot that
@@ -1105,12 +2079,12 @@ fn harvest_votes(
     // each pass heals the tree as repair fills gaps, at negligible cost.
     {
         let mut fc = fork_choice.lock().unwrap();
-        for &(slot, parent) in &window_slots {
+        for &(slot, parent) in window_slots {
             fc.insert(slot, parent);
         }
     }
 
-    for (slot, _) in window_slots {
+    for &(slot, _) in window_slots {
         if harvested.contains(&slot) {
             continue;
         }
@@ -1230,6 +2204,7 @@ fn replay_slot(
     exec_threads: usize,
     use_dataflow: bool,
     take_slot_ns: u64,
+    prepared: Option<(Vec<Vec<StaticTransactionResult>>, Option<&'static str>)>,
 ) -> Result<SlotOutcome, ReplayFeedError> {
     let mut profile = SlotProfile {
         take_slot_ns,
@@ -1259,39 +2234,61 @@ fn replay_slot(
     // by the SVM, so the intra-entry conflict guard must not reject it.
     let relax_intrabatch_locks = driver.relax_intrabatch_locks();
 
-    // Phase 1 — hash + sanitize every entry and derive its account-lock set
-    // (under SIMD-83 intra-entry conflicts are legal
-    // and unioned; pre-SIMD-83 they hard-error as a dead block). Signature
-    // verification is NOT done here — it is DEFERRED (the per-entry
-    // `unverified_signatures`) and, with the PoH entry-hash chain + tick
-    // verification, spawned to overlap execute below. This mirrors agave's
-    // `confirm_slot_entries` (blockstore_processor.rs:1734): only hash/sanitize is
-    // a serial prefix; sig-verify + PoH verify run async while `process_entries`
-    // executes, joined only before freeze.
+    // Phase 1 — finish transaction sanitization and derive account locks. A prep
+    // hit already performed deshred, static RuntimeTransaction construction, and
+    // block verification while the parent executed. Dynamic ALT loading remains
+    // here, after exact prepare_slot populated the child SlotHashes, exactly as
+    // Agave transitions static -> dynamically-loaded RuntimeTransaction.
     let mut votes = Vec::new();
     let mut entry_txs: Vec<Vec<SanitizedTransaction>> = Vec::new();
     let mut entry_locks: Vec<EntryLocks> = Vec::new();
     let mut tx_locks: Vec<Vec<TxLocks>> = Vec::new();
-    let mut unverified: Vec<UnverifiedSignatures> = Vec::new();
-    for entry in &entries {
-        if entry.transactions.is_empty() {
-            continue;
+    let mut deferred_verify: Option<Vec<UnverifiedSignatures>> = None;
+    let mut prepared_verify_error = None;
+    if let Some((transactions, verify_error)) = prepared {
+        prepared_verify_error = verify_error;
+        for static_entry in transactions {
+            let sanitize_start = Instant::now();
+            let txs = static_entry
+                .into_iter()
+                .map(|tx| {
+                    RuntimeTransaction::<SanitizedTransaction>::try_from(
+                        tx?,
+                        address_loader.clone(),
+                        &sanitize.reserved_account_keys,
+                    )
+                    .map(RuntimeTransaction::into_inner_transaction)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            profile.sanitize_verify_ns = profile
+                .sanitize_verify_ns
+                .saturating_add(elapsed_ns(sanitize_start));
+            entry_txs.push(txs);
         }
-        let sanitize_start = Instant::now();
-        let (txs, sigs) = sanitize_entry(entry, &address_loader, &sanitize, pool)?;
-        profile.sanitize_verify_ns = profile
-            .sanitize_verify_ns
-            .saturating_add(elapsed_ns(sanitize_start));
-        unverified.push(sigs);
-        // T0: the lock-set builds were serial-but-untimed; the per-tx sets feed
-        // the tx-granularity DAG ceiling (measurement only).
+    } else {
+        let mut unverified = Vec::new();
+        for entry in &entries {
+            if entry.transactions.is_empty() {
+                continue;
+            }
+            let sanitize_start = Instant::now();
+            let (txs, sigs) = sanitize_entry(entry, &address_loader, &sanitize, pool)?;
+            profile.sanitize_verify_ns = profile
+                .sanitize_verify_ns
+                .saturating_add(elapsed_ns(sanitize_start));
+            unverified.push(sigs);
+            entry_txs.push(txs);
+        }
+        deferred_verify = Some(unverified);
+    }
+
+    for txs in &entry_txs {
         let locks_start = Instant::now();
-        entry_locks.push(EntryLocks::from_entry(&txs, relax_intrabatch_locks)?);
+        entry_locks.push(EntryLocks::from_entry(txs, relax_intrabatch_locks)?);
         tx_locks.push(txs.iter().map(TxLocks::from_tx).collect());
         profile.entry_locks_ns = profile
             .entry_locks_ns
             .saturating_add(elapsed_ns(locks_start));
-        entry_txs.push(txs);
     }
 
     // Phase 2 — spawn block verification (deferred tx signatures + the PoH
@@ -1306,17 +2303,19 @@ fn replay_slot(
     let mut svm_ns_by_entry = vec![0u64; entry_locks.len()];
     std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
         let entries_ref: &[Entry] = &entries;
-        let verify_handle = scope.spawn(move || {
-            verify_block(
-                slot,
-                parent_slot,
-                entries_ref,
-                &poh_start_hash,
-                ticks_per_slot,
-                hashes_per_tick,
-                &unverified,
-                pool,
-            )
+        let verify_handle = deferred_verify.map(|unverified| {
+            scope.spawn(move || {
+                verify_block(
+                    slot,
+                    parent_slot,
+                    entries_ref,
+                    &poh_start_hash,
+                    ticks_per_slot,
+                    hashes_per_tick,
+                    &unverified,
+                    pool,
+                )
+            })
         });
 
         // Execute the slot's entries in parallel, committing each entry's writes in
@@ -1369,21 +2368,24 @@ fn replay_slot(
         // Join block verification before freeze — agave joins its async verify
         // (`confirm_full_slot:1190-1195`) before `bank.freeze()`. A verify-thread
         // panic is itself a fatal halt (never a silent skip).
-        verify_handle
-            .join()
-            .map_err(|_| ReplayFeedError::BlockVerify {
-                slot,
-                reason: "verify thread panicked",
-            })??;
+        if let Some(verify_handle) = verify_handle {
+            verify_handle
+                .join()
+                .map_err(|_| ReplayFeedError::BlockVerify {
+                    slot,
+                    reason: "verify thread panicked",
+                })??;
+        }
         Ok(())
     })?;
-    // T0: both DAG floors, timed (previously untimed serial feed work). The
-    // tx-granularity floor uses the same per-entry svm_ns weights, split
-    // uniformly per tx, so the two ceilings are directly comparable.
-    let dag_start = Instant::now();
-    profile.critical_path_dag_ns = critical_path_dag_ns(&entry_locks, &svm_ns_by_entry);
-    profile.critical_path_txdag_ns = critical_path_tx_dag_ns(&tx_locks, &svm_ns_by_entry);
-    profile.dag_calc_ns = elapsed_ns(dag_start);
+    if let Some(reason) = prepared_verify_error {
+        return Err(ReplayFeedError::BlockVerify { slot, reason });
+    }
+    let dag_job = DagJob {
+        entry_locks,
+        tx_locks,
+        svm_ns_by_entry,
+    };
 
     // Freeze the slot: distribute fees, run incinerator, mark SlotHistory, then
     // compute + chain the bank hash. `block_hash` is the slot's last entry hash
@@ -1406,6 +2408,7 @@ fn replay_slot(
         computed_hash,
         checkpoint,
         votes,
+        dag_job: Some(dag_job),
     })
 }
 
@@ -1747,6 +2750,34 @@ fn dispatch_runnable(
     }
 }
 
+fn create_static_transaction(
+    versioned_tx: solana_transaction::versioned::VersionedTransaction,
+    sanitize: &SanitizeParams,
+) -> Result<StaticTransaction, solana_transaction_error::TransactionError> {
+    if versioned_tx.message.instructions().len()
+        > solana_transaction_context::MAX_INSTRUCTION_TRACE_LENGTH
+    {
+        return Err(solana_transaction_error::TransactionError::SanitizeFailure);
+    }
+    if sanitize.enable_instruction_accounts_limit
+        && versioned_tx
+            .message
+            .instructions()
+            .iter()
+            .any(|instruction| {
+                instruction.accounts.len()
+                    > solana_transaction_context::MAX_ACCOUNTS_PER_INSTRUCTION
+            })
+    {
+        return Err(solana_transaction_error::TransactionError::SanitizeFailure);
+    }
+    RuntimeTransaction::<SanitizedVersionedTransaction>::try_from(
+        SanitizedVersionedTransaction::try_from(versioned_tx)?,
+        MessageHash::Compute,
+        None,
+    )
+}
+
 /// Hash + sanitize one entry's transactions, WITHOUT verifying signatures. The
 /// `unverified_signatures` are returned for the caller to verify asynchronously
 /// (overlapping execute) — agave's `confirm_slot_entries` defers sig-verify off
@@ -1770,13 +2801,10 @@ fn sanitize_entry(
         num_txs,
         pool,
         |versioned_tx, _serialized_message| {
-            RuntimeTransaction::<SanitizedTransaction>::try_create(
-                versioned_tx,
-                MessageHash::Compute,
-                None,
+            RuntimeTransaction::<SanitizedTransaction>::try_from(
+                create_static_transaction(versioned_tx, sanitize)?,
                 address_loader.clone(),
                 &sanitize.reserved_account_keys,
-                sanitize.enable_instruction_accounts_limit,
             )
         },
     )?;
@@ -1795,6 +2823,92 @@ fn sanitize_entry(
         }
     }
     Ok((sanitized, validated.unverified_signatures))
+}
+
+/// Build Agave's statically-loaded `RuntimeTransaction` state without touching
+/// account state. Dynamic ALT loading is intentionally deferred until after the
+/// real child `prepare_slot`, matching runtime-transaction's two-state model
+/// (`runtime_transaction.rs`: statically loaded, then dynamically loaded).
+fn prepare_transactions_static(
+    slot: Slot,
+    parent_slot: Slot,
+    entries: &[Entry],
+    poh_start_hash: &Hash,
+    ticks_per_slot: u64,
+    hashes_per_tick: Option<u64>,
+    sanitize: &SanitizeParams,
+    pool: &ThreadPool,
+) -> (Vec<Vec<StaticTransactionResult>>, Option<&'static str>) {
+    let mut entry_txs = Vec::new();
+    let mut signatures_ok = true;
+    let mut sanitize_failed = false;
+    for entry in entries {
+        if entry.transactions.is_empty() {
+            continue;
+        }
+        // `validate_and_hash_transactions` requires dynamically loaded
+        // TransactionWithMeta. Reproduce its raw signature capture here while
+        // constructing RuntimeTransaction's public statically-loaded state.
+        // `par_iter().collect()` preserves ledger order for first-error parity.
+        let prepared: Vec<
+            Result<(StaticTransaction, bool), solana_transaction_error::TransactionError>,
+        > = pool.install(|| {
+            entry
+                .transactions
+                .par_iter()
+                .map(|versioned_tx| {
+                    let num_signers =
+                        usize::from(versioned_tx.message.header().num_required_signatures);
+                    let static_keys = versioned_tx.message.static_account_keys();
+                    if static_keys.len() < num_signers {
+                        return Err(solana_transaction_error::TransactionError::SanitizeFailure);
+                    }
+                    let serialized_message = versioned_tx.message.serialize();
+                    let signature_ok = versioned_tx
+                        .signatures
+                        .iter()
+                        .zip(&static_keys[..num_signers])
+                        .all(|(signature, pubkey)| {
+                            signature.verify(pubkey.as_ref(), &serialized_message)
+                        });
+                    let transaction = create_static_transaction(versioned_tx.clone(), sanitize)?;
+                    Ok((transaction, signature_ok))
+                })
+                .collect()
+        });
+        let mut txs = Vec::with_capacity(prepared.len());
+        for result in prepared {
+            match result {
+                Ok((transaction, signature_ok)) => {
+                    signatures_ok &= signature_ok;
+                    txs.push(Ok(transaction));
+                }
+                Err(error) => {
+                    sanitize_failed = true;
+                    txs.push(Err(error));
+                }
+            }
+        }
+        entry_txs.push(txs);
+    }
+
+    // The inline path does not spawn block verification when sanitization
+    // fails. Keep verification provisional and absent in that case; consume
+    // walks static + dynamic transaction results in ledger order first.
+    let verify_error = if sanitize_failed {
+        None
+    } else {
+        match verify_ticks(slot, parent_slot, entries, ticks_per_slot, hashes_per_tick) {
+            Ok(()) if !entries.verify(poh_start_hash, pool).status() => {
+                Some("PoH entry-hash chain")
+            }
+            Ok(()) if !signatures_ok => Some("transaction signature"),
+            Ok(()) => None,
+            Err(ReplayFeedError::BlockVerify { reason, .. }) => Some(reason),
+            Err(_) => unreachable!("tick verification returns only BlockVerify"),
+        }
+    };
+    (entry_txs, verify_error)
 }
 
 /// Block verification that runs CONCURRENTLY with execute and is joined before
@@ -1921,7 +3035,10 @@ fn flush_metrics(
     oracle: &Oracle,
     fork_choice: &Mutex<ForkChoice>,
     tip: &AtomicU64,
+    dag: &mut DagState,
 ) {
+    dag.finish();
+    stats.drain_async_profiles();
     emit_log(stats, slots, driver, oracle, fork_choice, tip, true);
 }
 
@@ -1949,6 +3066,10 @@ fn emit_log(
     if !force && stats.last_log.elapsed() < LOG_CADENCE {
         return;
     }
+
+    // Async profiles carry their execute numerator and both DAG denominators as
+    // one record, so cadence boundaries cannot split a ceiling ratio.
+    stats.drain_async_profiles();
 
     let interval = stats.last_log.elapsed();
     let interval_secs = interval.as_secs_f64().max(f64::EPSILON);
@@ -2102,6 +3223,11 @@ fn emit_log(
     counter!(REPLAY_ENTRY_LOCKS_NS).increment(stats.profile.entry_locks_ns);
     counter!(REPLAY_DAG_CALC_NS).increment(stats.profile.dag_calc_ns);
     counter!(REPLAY_HARVEST_VOTES_NS).increment(stats.profile.harvest_votes_ns);
+    counter!(REPLAY_PREP_WORKER_NS).increment(stats.profile.prep_worker_ns);
+    counter!(REPLAY_PREP_HITS).increment(stats.prep_hits);
+    counter!(REPLAY_PREP_MISSES).increment(stats.prep_misses);
+    counter!(REPLAY_PREP_DISCARDED).increment(stats.prep_discarded);
+    gauge!(REPLAY_PREP_DEPTH).set(stats.prep_depth as f64);
     counter!(REPLAY_ORACLE_RECONCILE_NS).increment(stats.profile.oracle_reconcile_ns);
     counter!(REPLAY_CHECKPOINT_SEAL_NS).increment(stats.profile.checkpoint_seal_ns);
     counter!(REPLAY_HOUSEKEEPING_NS).increment(stats.profile.housekeeping_ns);
@@ -2209,6 +3335,11 @@ fn emit_log(
         entry_locks_ms = ns_to_ms(stats.profile.entry_locks_ns),
         dag_calc_ms = ns_to_ms(stats.profile.dag_calc_ns),
         harvest_votes_ms = ns_to_ms(stats.profile.harvest_votes_ns),
+        prep_worker_ms = ns_to_ms(stats.profile.prep_worker_ns),
+        prep_hits = stats.prep_hits,
+        prep_misses = stats.prep_misses,
+        prep_discarded = stats.prep_discarded,
+        prep_depth = stats.prep_depth,
         oracle_reconcile_ms = ns_to_ms(stats.profile.oracle_reconcile_ns),
         checkpoint_seal_ms = ns_to_ms(stats.profile.checkpoint_seal_ns),
         housekeeping_ms = ns_to_ms(stats.profile.housekeeping_ns),
@@ -2256,6 +3387,9 @@ fn emit_log(
     stats.entries_replayed = 0;
     stats.transactions_replayed = 0;
     stats.buffered_slots_dropped = 0;
+    stats.prep_hits = 0;
+    stats.prep_misses = 0;
+    stats.prep_discarded = 0;
     stats.profile = SlotProfile::default();
     stats.last_log = Instant::now();
 }
@@ -2288,7 +3422,11 @@ mod tests {
 
     use std::collections::HashMap;
 
+    use solana_keypair::Keypair;
+    use solana_message::SimpleAddressLoader;
     use solana_pubkey::Pubkey;
+    use solana_system_transaction::transfer;
+    use solana_transaction::versioned::VersionedTransaction;
 
     fn stakes_10() -> (HashMap<Pubkey, u64>, u64) {
         let mut m = HashMap::new();
@@ -2385,6 +3523,120 @@ mod tests {
             next_action(&fc, &slots, 100, supported),
             NextAction::Replay(101)
         );
+    }
+
+    #[test]
+    fn stale_harvest_result_cannot_mutate_new_root() {
+        let (stakes, total) = stakes_10();
+        let fc = Mutex::new(ForkChoice::new(101, stakes, total));
+        fc.lock().unwrap().insert(102, 101);
+        let mut harvest = HarvestState {
+            worker: None,
+            harvested: HashSet::new(),
+            in_flight: true,
+            retry_not_before: None,
+        };
+        let result = HarvestResult {
+            frontier: 100,
+            elapsed_ns: 7,
+            parsed: vec![ParsedHarvest {
+                slot: 103,
+                votes: vec![(Pubkey::new_from_array([0; 32]), 103)],
+            }],
+            retryable: false,
+        };
+        assert_eq!(harvest.apply_result(result, 101, &fc), 7);
+        assert_eq!(fc.lock().unwrap().subtree_stake(102), 0);
+        assert!(harvest.harvested.is_empty());
+    }
+
+    #[test]
+    fn accepted_harvest_result_applies_and_marks_slot_once() {
+        let (stakes, total) = stakes_10();
+        let fc = Mutex::new(ForkChoice::new(100, stakes, total));
+        fc.lock().unwrap().insert(101, 100);
+        let voter = Pubkey::new_from_array([0; 32]);
+        let mut harvest = HarvestState {
+            worker: None,
+            harvested: HashSet::new(),
+            in_flight: true,
+            retry_not_before: None,
+        };
+        harvest.apply_result(
+            HarvestResult {
+                frontier: 100,
+                elapsed_ns: 1,
+                parsed: vec![ParsedHarvest {
+                    slot: 101,
+                    votes: vec![(voter, 101)],
+                }],
+                retryable: false,
+            },
+            100,
+            &fc,
+        );
+        assert_eq!(fc.lock().unwrap().subtree_stake(101), 10);
+        assert!(harvest.harvested.contains(&101));
+    }
+
+    #[test]
+    fn prep_cache_is_bounded_to_active_chain() {
+        let mut prep = PrepState {
+            worker: None,
+            in_flight: false,
+            depth: 2,
+            ready: BTreeMap::new(),
+            active: HashSet::new(),
+        };
+        for (slot, parent) in [(101, 100), (999, 998)] {
+            prep.ready.insert(
+                slot,
+                PreparedSlot {
+                    slot,
+                    parent,
+                    entries: vec![Entry::new(&Hash::default(), 1, vec![])],
+                    transactions: Vec::new(),
+                    verify_error: None,
+                    prep_ns: 1,
+                },
+            );
+        }
+        assert_eq!(prep.set_chain(&[(101, 100), (102, 101)]), 1);
+        assert_eq!(prep.cache_len(), 1);
+        assert!(prep.ready.contains_key(&101));
+    }
+
+    #[test]
+    fn static_then_dynamic_legacy_transaction_matches_inline_creation() {
+        let payer = Keypair::new();
+        let versioned = VersionedTransaction::from(transfer(
+            &payer,
+            &Pubkey::new_unique(),
+            1,
+            Hash::new_unique(),
+        ));
+        let sanitize = SanitizeParams {
+            reserved_account_keys: HashSet::new(),
+            enable_instruction_accounts_limit: true,
+        };
+        let prepared = RuntimeTransaction::<SanitizedTransaction>::try_from(
+            create_static_transaction(versioned.clone(), &sanitize).unwrap(),
+            SimpleAddressLoader::Disabled,
+            &sanitize.reserved_account_keys,
+        )
+        .unwrap()
+        .into_inner_transaction();
+        let inline = RuntimeTransaction::<SanitizedTransaction>::try_create(
+            versioned,
+            MessageHash::Compute,
+            None,
+            SimpleAddressLoader::Disabled,
+            &sanitize.reserved_account_keys,
+            sanitize.enable_instruction_accounts_limit,
+        )
+        .unwrap()
+        .into_inner_transaction();
+        assert_eq!(prepared, inline);
     }
 
     // --- Backlog #5: fatal-path metrics truthfulness ---
