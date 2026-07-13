@@ -35,9 +35,14 @@ const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 /// `slot_out_of_range` / `verify_shred_slots` bounds, minus the code/data split
 /// which needs the private variant getter). The deferred structural checks
 /// (index bounds, FEC-set alignment, erasure config, parent offset) are non-hash
-/// defense-in-depth: a malformed shred that slips past here is rejected a stage
-/// later by sigverify (bad merkle root), FEC decode, or deshred, so it can never
-/// enter a replayed block. bm keeps its own `PREFILTER_*` counters for
+/// defense-in-depth: a MALFORMED shred that slips past here is rejected a stage
+/// later by sigverify (bad merkle root), FEC decode, or deshred. CAUTION (audit
+/// §3.4): that downstream net does NOT replace agave's structural checks for
+/// leader-signed-but-inconsistent shreds — the window still accepts a data index
+/// past an established `last_index`, a first `LAST_SHRED_IN_SLOT` below
+/// `highest_seen`, and conflicting coding erasure configs (parity backlog, see
+/// docs/reports/2026-07-13-full-implementation-audit.md). bm keeps its own
+/// `PREFILTER_*` counters for
 /// observability in place of the now-private `ShredFetchStats` fields.
 fn should_discard_shred(data: &[u8], root: Slot, max_slot: Slot, shred_version: u16) -> bool {
     // Shred version must match our cluster (agave `layout::get_version`).

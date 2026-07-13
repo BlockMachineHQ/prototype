@@ -8,8 +8,11 @@
 //! write into a delta slab slot (recycling freed slots). Durability is
 //! Ctrl+C-only — `persist_on_shutdown`
 //! writes one atomic `state.bin` (bank_slot + resume checkpoint + the delta
-//! index/segments); `kill -9` loses everything since the last clean exit and
-//! resumes from the prior `state.bin` (or, if none, the bootstrap base).
+//! index/segments). After an UNCLEAN exit (`kill -9`, crash) the prior
+//! `state.bin` is stale/UNSAFE to resume from (audit P0-4): delta slot reuse +
+//! segment unlink mutate the mmap state underneath it, and `commit_slot` is not
+//! failure-atomic — the safe fallback is a pristine open of the bootstrap base
+//! (or re-extract).
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};

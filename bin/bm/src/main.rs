@@ -367,11 +367,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
 
     // Driver-seed decision: RESUME from a persisted checkpoint, fresh from the
-    // manifest (PRISTINE), or no bank-hash tracking. A checkpointing replay
-    // writes the checkpoint atomically with each slot's accounts, so a forward
-    // store has `checkpoint_slot == bank_slot` (guaranteed by `open`); paired
-    // with the kept manifest (epoch stakes + leaders, valid in this epoch) we
-    // resume in seconds — no re-extract, no re-replay.
+    // manifest (PRISTINE), or no bank-hash tracking. The checkpoint + accounts
+    // are persisted together in one atomic `state.bin`, but ONLY at clean
+    // shutdown (Ctrl+C `persist_on_shutdown`) — there is no per-slot durable
+    // commit, and a `state.bin` surviving an UNCLEAN exit is stale/unsafe
+    // (bounded-delta slot reuse + segment unlink invalidate it; audit P0-4).
+    // On a clean checkpoint `checkpoint_slot == bank_slot` (guaranteed by
+    // `open`); paired with the kept manifest (epoch stakes + leaders, valid in
+    // this epoch) we resume in seconds — no re-extract, no re-replay.
     let resume_ready = store.checkpoint_slot() == Some(bank_slot)
         && store.lt_hash_blob().is_some()
         && store.bank_hashes_blob().is_some()
@@ -434,8 +437,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "extracted store is at slot {bank_slot} but the snapshot manifest froze at slot \
              {} and no valid resume checkpoint exists at {bank_slot} — refusing to pair a \
              forward store with a stale manifest seed (replay would diverge on the first \
-             slot). Clear {}/db to re-extract a pristine store from the local snapshot archive \
-             (no re-download).",
+             slot). Clear {}/db to re-extract a pristine store (from a local snapshot archive \
+             if one is still on disk — the streaming-fetch path keeps none — else a fresh \
+             download).",
             manifest_seed.bank_slot,
             extract_dir.display(),
         )
@@ -619,8 +623,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // Set by the feed on a fatal replay divergence: unlike a raw process::exit,
     // it flips `exit` and returns so main's graceful shutdown drains the flush
-    // worker and persists the store at the last VALID slot (the divergent slot is
-    // never sealed). `fatal` then makes main exit non-zero after persisting.
+    // worker and persists the store. The store lands at the last VALID slot only
+    // when the mismatch was detected before that slot sealed — a retroactively
+    // reconciled divergence halts after the diverged slot already sealed (audit
+    // P0-1). `fatal` then makes main exit non-zero after persisting.
     let fatal = Arc::new(AtomicBool::new(false));
 
     // Wire the epoch-advance source so the feed crosses epoch boundaries instead
@@ -741,9 +747,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     gossip_table.shutdown();
 
-    // A fatal replay divergence persists the store at the last VALID slot above,
-    // THEN exits non-zero (fidelity discipline: never press past a divergence —
-    // but never discard the valid progress either; a resume re-replays the bad slot).
+    // A fatal replay divergence persists the store above, THEN exits non-zero
+    // (fidelity discipline: never press past a divergence — but never discard
+    // the progress either). NOTE (audit P0-1): the persisted state is the last
+    // SEALED slot, which is the last valid slot only if the mismatch was caught
+    // pre-seal; a retroactive reconcile can leave the diverged slot sealed.
     if fatal.load(Ordering::Relaxed) {
         tracing::error!(
             bank_slot = store.bank_slot(),
@@ -990,9 +998,11 @@ impl bm_replay::EpochSource for ManifestEpochSource {
 /// Resolve the running `(capitalization, block_height)` for a resume: prefer the
 /// checkpoint's persisted `running_state` blob (exact at the resume slot), and
 /// fall back to the manifest's snapshot-slot values when the checkpoint predates
-/// the blob. The fallback is only correct if no epoch boundary was crossed since
-/// the snapshot — which holds today, since replay still halts at the first
-/// boundary (the epoch-boundary line lifts that).
+/// the blob. CAUTION (audit P0-6): the fallback is only correct if no epoch
+/// boundary was crossed since the snapshot. That justification predates E0–E2 —
+/// replay CAN now cross into boundary code paths, so a legacy (pre-blob) forward
+/// checkpoint that crossed a boundary would silently reseed stale snapshot
+/// values here rather than fail.
 fn resolve_resume_running_state(
     store: &AccountsStore,
     manifest: &ManifestSeed,

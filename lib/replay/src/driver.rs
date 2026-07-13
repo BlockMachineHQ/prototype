@@ -283,10 +283,11 @@ pub struct EpochStakes {
 
 /// Supplies the per-epoch stakes/leaders the driver needs to cross an epoch
 /// boundary, and extends shred sigverify so the new epoch's shreds verify.
-/// Implemented by the binary: for the manifest-bootstrapped epoch (N+1) it reads
-/// the frozen `versioned_epoch_stakes`; beyond that it recomputes from the store
-/// (the multi-epoch line). Kept as a trait so `lib/replay` stays free of the
-/// manifest + shred-stage wiring.
+/// Implemented by the binary (`ManifestEpochSource`): it reads ONLY the frozen
+/// `versioned_epoch_stakes` the manifest carries — recomputing later epochs from
+/// the store is the unimplemented E4 line (`epoch_stakes` returns `None` beyond
+/// the manifest, and the feed clean-halts). Kept as a trait so `lib/replay`
+/// stays free of the manifest + shred-stage wiring.
 pub trait EpochSource: Send + Sync {
     /// Frozen stakes + leaders for `epoch`, or `None` when unavailable (beyond
     /// what the manifest bootstraps and not yet recomputable) — the driver then
@@ -648,11 +649,16 @@ impl ReplayDriver {
     /// before. Called by the feed BETWEEN slots (no execute in flight), the same
     /// invariant `prepare_slot`'s `new_from` swap relies on.
     ///
-    /// NOTE (fidelity): this reaches the new epoch's first slot and lets it
-    /// execute, but it does NOT yet apply the boundary's account writes
-    /// (partitioned rewards = Phase 2, feature-activation writes = Phase 3). Until
-    /// those land, the first new-epoch slot's bank hash diverges and the vote
-    /// oracle halts fatally — the intended precise target for Phase 2.
+    /// NOTE (fidelity): partitioned rewards (E2 incl. the E2b commission
+    /// snapshot) are applied, but the boundary write set is still incomplete —
+    /// the `StakeHistory` sysvar write is missing (the 1000→1001 live mismatch,
+    /// audit P0-6A) and feature-activation writes (E3) are unported, so the
+    /// first new-epoch slot's bank hash diverges and the vote oracle halts
+    /// fatally. Also P0-6B: this swap rotates DRIVER-internal state only — the
+    /// oracle, fork choice, and gossip-tip estimator keep the startup epoch's
+    /// stakes (no update API), and the SVM epoch-stake callbacks still return
+    /// trait defaults. No epoch-boundary bank hash has ever matched; full
+    /// support is the `wip-epoch` line.
     pub fn advance_epoch(&self, new_epoch: u64) -> bool {
         let Some(source) = self.epoch_source.clone() else {
             return false;
@@ -1381,6 +1387,10 @@ impl ReplayDriver {
             check_program_deployment_slot: true,
             // Replay does not record logs.
             log_messages_bytes_limit: None,
+            // KNOWN PARITY BUG (2026-07-13 audit, P1): agave REPLAY uses
+            // `false` here (`true` is its scheduler/banking path) — `true` can
+            // fail a tx that agave would execute after a cache re-load. Fix is
+            // wip-core backlog; kept as-is in this docs-only pass.
             limit_to_load_programs: true,
             recording_config: ExecutionRecordingConfig {
                 enable_log_recording: false,
@@ -1777,10 +1787,11 @@ impl ReplayDriver {
         ))
         .expect("serialize running epoch-boundary state");
 
-        // Return the slot's checkpoint WITHOUT sealing. The durable seal is
-        // deferred to the feed AFTER the oracle reconciles the bank hash
-        // (`seal_slot` below), so a divergent slot is never committed and the
-        // store stays at the last VALID slot on a fatal halt.
+        // Return the slot's checkpoint WITHOUT sealing. The feed seals after
+        // its `reconcile_oracle` call — but reconciliation there is NOT
+        // guaranteed (audit P0-1): it fires only if the cluster already
+        // duplicate-confirmed this slot's hash, so a slot can seal unverified
+        // and a late-detected divergence halts after the diverged slot sealed.
         Ok((
             bank_hash,
             bm_store::Checkpoint {
@@ -1793,9 +1804,11 @@ impl ReplayDriver {
     }
 
     /// Durably seal a finalized slot's writes + resume checkpoint. Called by the
-    /// feed only AFTER the bank hash reconciles against the oracle — so a
-    /// divergent slot is never sealed, the store persists at the last valid slot
-    /// on halt, and a resume re-replays the bad slot.
+    /// feed after its `reconcile_oracle` pass — which reconciles only when the
+    /// cluster has ALREADY confirmed this slot's hash (audit P0-1). A mismatch
+    /// detected at that point is never sealed; a slot whose confirming votes
+    /// arrive later seals unverified (retroactive reconcile still halts fatally,
+    /// but after the seal).
     pub fn seal_slot(
         &self,
         slot: Slot,

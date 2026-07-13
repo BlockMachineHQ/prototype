@@ -48,7 +48,9 @@ pub enum Phase {
     Gossip = 1,
     /// Probing RPC peers for the consensus snapshot pair.
     Discover = 2,
-    /// Spawning the live-shred spool + deep-frontier bootstrap repair.
+    /// Spawning the live-shred spool. (No bootstrap-phase repair: the
+    /// `[snapshot, tip]` interior is un-repairable during the download —
+    /// docs/design/continuous-spool-to-tip.md.)
     Spool = 3,
     /// Streaming the snapshot straight into extract (download + zstd decode +
     /// land/scatter, all overlapped); also the local-archive unpack.

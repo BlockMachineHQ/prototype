@@ -689,10 +689,12 @@ fn run(
 /// Unlike a raw `process::exit`, this flips `exit` (halting sibling
 /// ingest/repair) AND `fatal`, then RETURNS so the caller can drop out of `run`.
 /// The feed thread ending lets main's graceful shutdown drain the flush worker
-/// and `persist_on_shutdown` — which lands the store at the last VALID slot,
-/// because the divergent slot was never sealed (seal is deferred past
-/// reconciliation). `fatal` tells main to exit non-zero after persisting. The
-/// fatal log was already emitted by the caller.
+/// and `persist_on_shutdown`. NOTE (audit P0-1): the store lands at the last
+/// valid slot only when the mismatch was detected BEFORE the slot sealed —
+/// reconciliation is not guaranteed pre-seal (confirming votes can arrive
+/// later), so a divergence detected retroactively halts AFTER the diverged
+/// slot was already sealed. `fatal` tells main to exit non-zero after
+/// persisting. The fatal log was already emitted by the caller.
 fn fatal_halt(exit: &Arc<AtomicBool>, fatal: &Arc<AtomicBool>) {
     fatal.store(true, Ordering::Relaxed);
     exit.store(true, Ordering::Relaxed);
@@ -767,10 +769,13 @@ fn replay_ready_slots(
         );
         reconcile_oracle(slot, &outcome, oracle)?;
 
-        // Durable seal is deferred to HERE — only after the oracle confirms the
-        // bank hash. A divergent slot returns above via `?` and is NEVER sealed,
-        // so the store persists at the last valid slot on halt and a resume
-        // re-replays the bad slot (rather than committing diverged state).
+        // Durable seal happens HERE, after `reconcile_oracle` — but that call
+        // reconciles only if the cluster has ALREADY duplicate-confirmed this
+        // slot's hash (audit P0-1). When confirming votes arrive later, the
+        // slot seals unverified and reconciliation is retroactive (still fatal
+        // on mismatch, but after the diverged slot was sealed); a slot whose
+        // votes never arrive is pruned uncounted. So "never seals a divergent
+        // slot" holds only for mismatches detectable at this point.
         if let Some(checkpoint) = outcome.checkpoint.take() {
             driver.seal_slot(slot, checkpoint)?;
         }
@@ -827,6 +832,11 @@ fn select_next(
 /// ALT-free (votes carry their account in static keys, legacy AND v0), so peeking
 /// a slot bm has not yet prepared sysvars/ALTs for is safe. The window lock is
 /// released by `peek_entries` before fork choice is locked, so the two never nest.
+///
+/// NOTE (audit P0-2): these votes are RAW and execution-unverified — the peeked
+/// blocks have not been replayed, so neither tx signatures nor vote-state
+/// transitions are checked before the vote weights fork choice. Agave weights
+/// fork choice from replayed (verified) votes; closing this is wip-core backlog.
 fn harvest_votes(
     frontier: Slot,
     window: &ShredWindow,

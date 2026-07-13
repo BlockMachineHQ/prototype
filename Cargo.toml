@@ -10,9 +10,11 @@ bm-metrics = { path = "lib/metrics" }
 bm-shred = { path = "lib/shred" }
 bm-snapshot = { path = "lib/snapshot" }
 # Persistent mmap account store: an immutable snapshot append-vec base (built by
-# bm-snapshot at unpack: landed AVs + per-shard sorted location index) plus an
-# append-only delta the replay layer commits per-slot writebacks against. No
-# rocksdb, no SST ingest — see docs/design/bm-accounts-store.md.
+# bm-snapshot at unpack: landed AVs + per-shard sorted location index) plus a
+# bounded slab/free-list delta the replay layer commits per-slot writebacks
+# against (overwrites recycle slots, so capacity plateaus toward the live set).
+# No rocksdb, no SST ingest — see docs/design/bm-accounts-store.md +
+# docs/design/bounded-slab-delta.md.
 bm-store = { path = "lib/store" }
 # SVM-direct replay layer: consumes decoded FEC sets, executes transactions
 # against bm-store via solana-svm, and produces verified bit-identical state.
@@ -171,14 +173,15 @@ rand = "=0.9.4"
 # Plain LRU for the SnapshotTable's open-AppendVec cache (separate from
 # lazy-lru above, which is the agave-flavored cache used inside sigverify).
 lru = "=0.18.0"
-# 4-file columnar snapshot store: mmap the per-shard keys/meta/data/owner_index
-# files for zero-copy binary search at serve time, and mmap-rw the transient
-# row.tmp files for in-place external sort. memmap2 over the raw libc mmap to
-# get Drop/error handling without pulling another runtime.
+# mmap for the account store + extract: the base append-vecs + sorted .idx
+# shard files (read path bisects the mmap in place) and the delta's slab
+# segment files (single-writer/many-reader). memmap2 over the raw libc mmap to
+# get Drop/error handling without pulling another runtime. (The old "4-file
+# columnar store" comment described the retired pre-mmap-store design.)
 memmap2 = "=0.9.10"
-# Zero-copy reinterpretation of the on-disk row layouts: 32B keys, 64B
-# DiskMetadata, 64B OwnerIndexEntry, 120B Row. `derive` for Pod/Zeroable on
-# our own structs. Tiny dep with no transitive bloat.
+# Zero-copy reinterpretation of the on-disk layouts: the base's 48B IndexEntry
+# (base.rs) and the extract scatter's 72B Row (av.rs). `derive` for
+# Pod/Zeroable on our own structs. Tiny dep with no transitive bloat.
 bytemuck = { version = "=1.25.0", features = ["derive"] }
 # bincode v1 is what Solana sysvars are serialized with on the wire (snapshot
 # accounts, on-chain Sysvar::from_account_info). Already in tree transitively;
@@ -212,12 +215,14 @@ rustix = { version = "=1.1.4", features = ["fs"] }
 tar = "=0.4.45"
 zstd = "=0.13.3"
 
-# gRPC server (MS6). Versions match what `solana-storage-bigtable` /
-# `solana-storage-proto` / `solana-ledger` already pull in transitively, so we
-# don't fork the dep tree. tonic 0.10+ would introduce a duplicate of tonic +
-# prost across the build, which both burns compile time and bloats the binary.
-# Yellowstone wire compat is preserved at the proto level (see
-# proto/geyser.proto) — the tonic version is irrelevant to gRPC clients.
+# Protobuf codegen for lib/wire's Yellowstone proto TYPES only — there is NO
+# runtime gRPC server on the core baseline (serving is the future
+# wip-yellowstone product line). The old "versions match the
+# solana-storage-* transitive pulls" rationale is historical (beta.7-era);
+# run `cargo tree -d` before bumping — a tonic/prost bump that duplicates a
+# transitive copy burns compile time and bloats the binary. Yellowstone wire
+# compat is preserved at the proto level (see proto/geyser.proto) — the tonic
+# version is irrelevant to gRPC clients.
 tonic = "=0.9.2"
 prost = "=0.11.9"
 prost-types = "=0.11.9"

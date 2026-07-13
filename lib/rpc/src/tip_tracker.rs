@@ -36,9 +36,11 @@ pub struct Params {
     pub initial_covered: (Slot, Slot),
     /// Hard lower bound for leader-map coverage, regardless of how far the tip
     /// slides ahead. The bootstrap path sets this to the snapshot slot `S` so the
-    /// map covers the whole `[S, tip]` backfill range — bootstrap repair
-    /// sigverifies responses against this same map, so a tip-centered map would
-    /// reject every shred below the live band. `None` keeps the legacy
+    /// map covers the whole `[S, tip]` range — the spool's shred sigverify checks
+    /// leaders against this same map, so a tip-centered map would reject every
+    /// shred below the live band. (There is no bootstrap-phase repair anymore —
+    /// docs/design/continuous-spool-to-tip.md; steady-state repair starts after
+    /// hand-off, when this tracker has been retired.) `None` keeps the legacy
     /// tip-centered behavior (observe-only probes, no backfill below the band).
     pub floor: Option<Slot>,
 }

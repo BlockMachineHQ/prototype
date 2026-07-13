@@ -22,13 +22,15 @@ pub const PREFILTER_FORWARD_DROPPED: &str = "bm_prefilter_forward_dropped_total"
 pub const PREFILTER_DOWNSTREAM_DEPTH: &str = "bm_prefilter_downstream_depth";
 pub const PREFILTER_HEARTBEAT: &str = "bm_prefilter_heartbeat_total";
 /// Highest shred slot the prefilter has SEEN (pre-window-clamp). Under Jito
-/// ingress this is the true live mainnet tip; lag = this - replay frontier, and
-/// direct live-shred consumption begins once that lag drops below the 1024-slot
-/// prefilter window.
+/// ingress this is the true live mainnet tip; lag = this - replay frontier.
+/// (Since continuous-spool-to-tip the feed keeps the forward window open to
+/// `tip + margin`, so live shreds spool at any lag — the old "consumption
+/// begins under 1024 slots of lag" behavior is gone.)
 pub const INGEST_LIVE_TIP_SLOT: &str = "bm_ingest_live_tip_slot";
-/// Shreds discarded for being ABOVE the prefilter window (slot > max_slot) — the
-/// wasted live-tip ingest during deep catch-up (repair, not the live stream,
-/// must close the gap).
+/// Shreds discarded for being ABOVE the prefilter window (slot > max_slot).
+/// With the forward window tracking `tip + margin`
+/// (docs/design/continuous-spool-to-tip.md) this is the far-future spam guard;
+/// a sustained nonzero rate means the forward window is NOT tracking the tip.
 pub const PREFILTER_SLOT_ABOVE_WINDOW: &str = "bm_prefilter_slot_above_window_total";
 
 // ---- sigverify ----

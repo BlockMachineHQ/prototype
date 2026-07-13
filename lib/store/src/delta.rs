@@ -15,7 +15,10 @@
 //! until it drops its `Arc<Segment>`.
 //!
 //! Persistence is Ctrl+C-only (`snapshot`/`restore`); there is no per-write
-//! durability and no crash recovery — see the store docs. Free-lists are NOT
+//! durability and no crash recovery — see the store docs. A snapshot is valid
+//! ONLY for the mmap state it was taken against: in-place slot reuse + segment
+//! unlink invalidate any older snapshot (audit P0-4), so `restore` after an
+//! unclean exit must be refused in favor of a pristine open. Free-lists are NOT
 //! serialized; `restore` rebuilds them by scanning each class-homogeneous
 //! segment's slot grid against the index's occupied slots.
 
