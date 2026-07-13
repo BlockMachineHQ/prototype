@@ -15,8 +15,8 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 |---|---|---|---|
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
 | `wip` | `6da63dc` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | Integration baseline: 4.1.1 migration, E0–E2b, D1, 2026-07-09 batches, docs truth pass. |
-| `wip-core` | `ccc328b` | 4.1.1 | **Active.** Backlog Phase 2 implemented (three frontiers, persisted oracle state, schema-v8 transactional/COW store, jump sidecars; item #10 rider). Local suite green; host smoke passed clean + literal SIGKILL recovery (3.17–4.22s reopen). Long Jito `phase2-soak` remains healthy but catch-up is execution-margin-limited; full promotion gates remain. |
-| `wip-core-norpc` | `8f851fb`+ | 4.1.1 | **Active integration.** Rebase the zero-RPC manifest-hook spool + gossip-tip anchor and terminal per-archive progress onto Phase 2, then pass a fresh cold-start/catch-up/tip-hold/clean-resume gate before fast-forwarding `wip-core`. |
+| `wip-core` | `8f851fb` | 4.1.1 | **Active.** Backlog Phase 2 implemented (three frontiers, persisted oracle state, schema-v8 transactional/COW store, jump sidecars; item #10 rider). Local suite green; host smoke passed clean + literal SIGKILL recovery (3.17–4.22s reopen). The later Jito run confirmation-stalled and is not promotion evidence; full gates remain. |
+| `wip-core-norpc` | `a5bd616` | 4.1.1 | **Active integration.** Zero-RPC manifest-hook spool + gossip-tip anchor, probe/RPC deletion, and terminal per-archive progress rebased onto Phase 2. Basic merge gate: fresh cold start, `lag=0`, 30-minute tip hold, clean shutdown + warm resume, zero fatal/mismatch. |
 | `wip-norpc` | `ca32a9e` | 4.1.1 | Preserved source line for the zero-RPC bootstrap, probe/RPC deletion, and terminal download-progress fix. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
@@ -31,14 +31,12 @@ Phase-3 item 10 folded in because it shares the oracle path). The smoke proved a
 rc=0 shutdown, and literal `kill -9` recovery at durable `432671914` in 3.71s
 ([report](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md)).
 
-Do **not** wait on the current Jito run as a catch-up gate: it started ~8.9k slots
-behind and is execution-margin-limited, not wedged. At the 2026-07-13 18:26 UTC
-sample it replayed 2.67–2.83 slots/s against a ~2.45 slots/s tip, remained ~8.0k
-behind, had 2.8k complete blocks buffered, `parent_stall=0`, 1,725 spill
-promotions / zero prefetch faults, `mismatched=0`, and three explicitly counted
-unreconciled age-outs. That is expected P0-1 visibility, not a mismatch. Proceed
-to the remaining fresh-snapshot, tip-hold, repair-only, fault-matrix, and
-epoch-halt gates after landing this implementation.
+The continuing Phase-2 Jito run later confirmation-stalled at `432690360`: the
+child was on disk but remained at zero subtree stake for over 26 minutes while
+4.8k completed slots buffered and lag widened past 11.4k. It still reported
+19,577 reconciled matches, zero mismatches, three explicit unreconciled age-outs,
+1,725 promotions, and zero prefetch faults. Preserve that as liveness evidence,
+not a catch-up or promotion pass; a recurrence blocks the integration merge.
 
 **In flight on `wip-core-norpc`** (worktree `../prototype-norpc`): zero-RPC
 bootstrap — the spool leader schedule now comes from the manifest captured
@@ -46,8 +44,11 @@ mid-stream, the live tip from the gossip vote-tip proxy (adopted by phase 5 at
 hand-off); `lib/rpc` + `shred-probe` + `fork-probe` are deleted. Merge gate: a
 fresh cold start on the host (network-fetch path) with time-to-first-tip in
 seconds at spool start, `sigverify_no_leader`≈0 after the manifest lands, and
-a clean hand-off. The `e4a7b33` host run passed those bootstrap/handoff checks
-and is catching up; promotion waits for `lag=0`, tip hold, and clean resume.
+a clean hand-off. The `e4a7b33` host run passed bootstrap/handoff, reached
+`lag=0` with 8,833 reconciled matches and zero mismatches, then exited `rc=1`
+after gossip detected a duplicate running identity; it did not prove clean
+resume. The exact combined `a5bd616` code now needs a fresh basic soak: cold
+bootstrap, `lag=0`, 30-minute tip hold, clean shutdown, and warm resume.
 
 ## Backlog (living)
 
@@ -154,7 +155,7 @@ linked reports. Every `mismatched=0` claim = among oracle-reconciled slots (P0-1
 | Resumable replay (~9 s clean baseline) + schema-v8 periodic COW/oracle crash recovery (3.17–4.22s store reopen smoke) | [2026-06-29 baseline](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md), [2026-07-13 fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md) | `resumable-replay-checkpoint.md` |
 | Epoch E0–E2+E2b (boundary UNSUPPORTED: no boundary hash has ever matched; 998→999 = E1 only; 1000→1001 mismatched on `StakeHistory`) | [2026-07-08](docs/reports/2026-07-08-epoch-boundary-live-soak.md) | `epoch-boundary-replay.md` |
 | agave 4.1.1 migration (~20.5 h / 178 k-slot soak) | [2026-07-09](docs/reports/2026-07-09-agave-4.1-jito-soak.md) | `agave-4.1-migration.md` |
-| Jito ingress, fork-probe, metrics endpoint | [2026-06-27](docs/reports/2026-06-27-jito-ingress-catchup.md) | — |
+| Jito ingress + metrics endpoint (the snapshot-free `fork-probe` was later retired with `lib/rpc`) | [2026-06-27](docs/reports/2026-06-27-jito-ingress-catchup.md) | — |
 
 ## Parked / deferred
 

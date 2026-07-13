@@ -10,6 +10,16 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **Phase 2 + zero-RPC integration rebased on `wip-core-norpc`** — code head
+  `a5bd616` combines `wip-core@8f851fb` with the three `wip-norpc` commits. The
+  prior `e4a7b33` cold run reached `lag=0` with 8,833 reconciled matches and zero
+  mismatches but exited `rc=1` on duplicate-identity detection; the later
+  Phase-2 Jito run confirmation-stalled at `432690360`. Neither is promotion
+  evidence for the combined build; its fresh basic soak is now the merge gate.
+  The integration gate also serialized three test-only global-epoch reclamation
+  cases after the default parallel suite exposed a nondeterministic extra-segment
+  assertion; production delta behavior is unchanged.
+
 - **Backlog Phase 2 implemented; host fault smoke passed** — executed / exact-oracle /
   durable frontiers; pending-oracle checkpointing + successful-execution vote filter;
   transactional schema-v8 store with lifecycle/open-store locks, dirty/poison
@@ -32,8 +42,9 @@ compact live-status page.
 
 - **`lib/rpc` + `shred-probe` + `fork-probe` deleted** (`wip-norpc`, follow-up
   to the zero-RPC bootstrap) — the probes were snapshot-free and RPC was their
-  only leader/stake source; `bm` no longer links any JSON-RPC client. The
-  workspace `serde_json` pin (only lib/rpc used it) went with them.
+  only leader/stake source; `bm` makes no JSON-RPC calls and has no direct
+  JSON-RPC client crate. The workspace `serde_json` pin (only lib/rpc used it)
+  went with them.
   `docs/design/reception-probe.md` carries the retirement banner + preserved
   reception evidence.
 

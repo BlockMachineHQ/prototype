@@ -1049,6 +1049,10 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    // Crossbeam's collector is process-global. Tests that require an exact
+    // reclamation point must not overlap the sustained pinned readers below.
+    static EPOCH_RECLAMATION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn record(byte: u8, len: usize) -> Vec<u8> {
         let mut out = Vec::new();
         encode::write_record(&mut out, 1, 0, &[byte; 32], false, &vec![byte; len]);
@@ -1116,6 +1120,7 @@ mod tests {
 
     #[test]
     fn overwrite_reuses_slot_and_bounds_capacity() {
+        let _epoch_test_guard = EPOCH_RECLAMATION_TEST_LOCK.lock().unwrap();
         let dir = tempdir().unwrap();
         // Small segments so churn would rotate under the old append model.
         let d = Delta::create_with_capacity(dir.path(), 64 * 1024).unwrap();
@@ -1149,6 +1154,7 @@ mod tests {
 
     #[test]
     fn drained_segment_is_unlinked() {
+        let _epoch_test_guard = EPOCH_RECLAMATION_TEST_LOCK.lock().unwrap();
         let dir = tempdir().unwrap();
         // One 4 KiB segment holds a handful of 600B (1 KiB-class) slots.
         let d = Delta::create_with_capacity(dir.path(), 4 * 1024).unwrap();
@@ -1174,6 +1180,7 @@ mod tests {
 
     #[test]
     fn concurrent_readers_during_churn() {
+        let _epoch_test_guard = EPOCH_RECLAMATION_TEST_LOCK.lock().unwrap();
         use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tempdir().unwrap();
         let d = Arc::new(Delta::create_with_capacity(dir.path(), 128 * 1024).unwrap());

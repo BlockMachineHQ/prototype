@@ -125,8 +125,10 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
 - **Bootstrap**: a **pure-pipe streaming extract** (the `.tar.zst` never lands on
   disk; ~470 GB decode fully overlaps the download, ~20 min off acquisition) that
   **re-resolves the freshest incremental after the full extracts** (+1.7–3.2 k slots
-  of head-start, dodging the discovery-incremental 404). Cold-start-to-live ≈ **~40
-  min** from a wiped disk
+  of head-start, dodging the discovery-incremental 404). On the zero-RPC line,
+  the manifest is handed to the spool mid-stream for the frozen leader schedule,
+  while the gossip vote-tip proxy anchors its prefilter; `bm` makes no JSON-RPC
+  calls. Cold-start-to-live ≈ **~40 min** from a wiped disk
   ([`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md)).
 
 W1 (lattice-once-at-freeze) + W2 (base read cache) + W4 (the unified scheduler)
@@ -180,6 +182,7 @@ Landed + host-validated:
 In flight / next:
 
 - [ ] **`wip-core` soak** — prove plain confirmed replay first: fresh cold start, catch-up, tip hold, repair-only recovery, clean resume, and explicit safe handling of the known epoch-boundary edge
+- [ ] **`wip-core-norpc` basic merge gate** — exact combined build: zero-RPC cold bootstrap, catch-up to `lag=0`, 30-minute tip hold, clean shutdown + warm resume, zero fatal/mismatch
 - [ ] S4 — W5 cross-slot pipeline (defer until `wip-core` proves the post-D1 replay baseline and metrics justify the extra pipeline state)
 - [ ] Fidelity: block cost-limit check (**deferred** — the old "blocked: `loaded_accounts_data_size` is `pub(crate)`" rationale is obsolete; the accessor is public in 4.1.1). The full parity backlog (status cache, tx-admission checks, verified fork-choice votes, `limit_to_load_programs=false`, epoch-stake callbacks) is in the [2026-07-13 audit](docs/reports/2026-07-13-full-implementation-audit.md)
 - [ ] Epoch continuation — later `wip-epoch` branch from `wip-core`: `StakeHistory` sysvar write, full boundary write audit, E3 feature activation, E4 epoch-stake + leader-schedule recompute
@@ -208,7 +211,8 @@ GOSSIP_HOST=<public_ip>:8001 RUST_LOG=info cargo run -p bm --release
 
 `bm` defaults `--identity` to `~/.config/solana/id.json` and `--entrypoints` to
 mainnet-beta; ledger/snapshot dirs default under `~/.blockmachine`. Flags live in
-`bin/bm/src/cli.rs` (grouped **Gossip** / **Snapshot** / **TVU** in `--help`).
+`bin/bm/src/cli.rs` (grouped **Gossip** / **Snapshot** / **TVU** / **Spool** /
+**Observability** in `--help`).
 
 **Reuse is implicit.** If `<ledger_dir>/extracted/db/` holds a populated store, `bm`
 skips gossip + download + unpack and reopens it — resuming replay from the
@@ -240,10 +244,7 @@ stay 0), `bm_repair_*` effectiveness, and the per-stage replay profile. See the
 
 ```
 bin/bm/             single substrate binary (straight-line phases, thread-based)
-bin/shred-probe/    snapshot-free TVU shred-reception diagnostic
-bin/fork-probe/     snapshot-free, replay-free fork-choice diagnostic
 lib/gossip/         ClusterInfo + GossipService wrapper
-lib/rpc/            hand-rolled JSON-RPC client + tip tracker (bootstrap only)
 lib/snapshot/       discover / fetch / unpack a snapshot into the store base
 lib/store/          mmap AccountsStore: snapshot append-vec base + bounded slab/free-list delta
 lib/shred/          TVU substrate + FEC + repair + frontier-anchored resident shred ring
@@ -251,6 +252,10 @@ lib/replay/         solana-svm replay, bank hash, fees, sysvars, vote oracle
 lib/metrics/        Prometheus recorder + std-only HTTP responder
 lib/wire/           Yellowstone protobuf types (no runtime server yet)
 ```
+
+The retired snapshot-free `shred-probe` / `fork-probe` diagnostics and
+`lib/rpc` were deleted on the zero-RPC line; their design and reception evidence
+remain in `docs/design/reception-probe.md`.
 
 See [`CLAUDE.md`](CLAUDE.md) for the exhaustive per-module map and the runtime
 phases.
