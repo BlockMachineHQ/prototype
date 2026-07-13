@@ -249,17 +249,20 @@ phases.
 
 ## Documentation
 
-- [`PROGRESS.md`](PROGRESS.md) — **current plane state**: what's landed, what's in
-  flight, and the open decisions. Start here for status.
+- [`PROGRESS.md`](PROGRESS.md) — **the single owner of current state**: branch
+  table, NOW, the living backlog, gates, known-broken register, landed
+  capabilities. Start here for status.
 - [`CLAUDE.md`](CLAUDE.md) — architecture, module map, runtime phases, replay
   fidelity, and the non-negotiable fidelity discipline.
+- [`docs/reports/changelog.md`](docs/reports/changelog.md) — newest-first
+  history trail; deep evidence in the per-event reports.
 - [`docs/reports/2026-07-13-full-implementation-audit.md`](docs/reports/2026-07-13-full-implementation-audit.md)
   — **the authoritative gap register**: 10 confirmed P0 blockers, subsystem
   inventories, the doc-truth ledger, and the ordered `wip-core` backlog. All
   fidelity/durability claims in this repo are qualified against it.
 - [`docs/reports/2026-07-13-core-before-epoch-plan.md`](docs/reports/2026-07-13-core-before-epoch-plan.md)
   — the `wip-core` stabilization plan and the 1000→1001 `StakeHistory` RCA.
-- `docs/architecture/` — how `bm` is built today (`replay-index.md`).
+- `docs/architecture/` — `replay-index.md` (superseded; kept for history).
 - `docs/design/` — design proposals + reasoning, including
   [`bm-accounts-store.md`](docs/design/bm-accounts-store.md) +
   [`bounded-slab-delta.md`](docs/design/bounded-slab-delta.md) (the mmap base +

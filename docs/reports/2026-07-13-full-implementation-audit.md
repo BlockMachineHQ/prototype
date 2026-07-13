@@ -648,6 +648,11 @@ wip  ea126f7      (agave 4.1.1 baseline; E0-E2b; D1; 2026-07-09 batches)
 
 ### 7.3 Missing documents (create before/with wip-core implementation)
 
+> **Amended 2026-07-13:** items 1 and 8 are absorbed by the rewritten
+> `PROGRESS.md` (single volatile status owner: branch table, NOW, living
+> backlog, gates, known-broken register, capability matrix); the chronological
+> trail lives in `docs/reports/changelog.md`. The remaining items stand.
+
 1. `docs/status/current.md` — branch, commit, Agave rev; implemented / validated /
    unvalidated / known-broken, per subsystem. (This report seeds it.)
 2. `docs/status/fidelity-matrix.md` — every Agave mechanism → parity state →
@@ -700,6 +705,10 @@ E2b fallback matrix; pending-activation guard.
 protected paths; SIGINT/SIGTERM during each bootstrap phase; metrics slow-client.
 
 ## 9. Ordered `wip-core` backlog
+
+> **Amended 2026-07-13:** the **living** backlog now lives in `PROGRESS.md`
+> (checkboxes, owned there since this date); this section is the frozen seed +
+> rationale. Do not tick items here.
 
 Phases are ordered so nothing later invalidates earlier soak evidence. P0 refs in
 parentheses.
