@@ -15,6 +15,14 @@ use thiserror::Error;
 use wincode::{Deserialize as _, containers::Vec as WincodeVec};
 
 const SEGMENT_TARGET_BYTES: u64 = 256 * 1024 * 1024;
+/// Dedicated deletable child of the operator-supplied shreds dir. `open` only
+/// ever recursively deletes THIS directory, never the supplied path itself
+/// (P0-8: `--shreds-dir` is operator-controlled — a typo must not destroy an
+/// arbitrary tree).
+const WINDOW_SUBDIR: &str = "window";
+/// Ownership marker written when bm creates the window subdirectory; `open`
+/// wipes an existing non-empty window dir only when the marker proves bm made it.
+const OWNERSHIP_MARKER: &str = ".bm-shred-window";
 const RECORD_HEADER_LEN: u64 = 8 + 4 + 1 + 4;
 const DATA_SHRED_PARENT_OFFSET_START: usize = 83;
 const DATA_SHRED_PARENT_OFFSET_END: usize = 85;
@@ -101,6 +109,13 @@ pub enum WindowError {
     IncompleteSlot { slot: Slot },
     #[error("entry decode failed: {0}")]
     EntryDecode(String),
+    #[error(
+        "refusing shreds dir {}: {reason} (bm recursively deletes the `window/` \
+         subdirectory it creates inside this path at startup; point \
+         --shreds-dir/SHREDS_DIR at a dedicated, disposable directory)",
+        dir.display()
+    )]
+    ShredsDirRefused { dir: PathBuf, reason: &'static str },
 }
 
 type Result<T> = std::result::Result<T, WindowError>;
@@ -239,14 +254,58 @@ struct ShredLocation {
     len: u32,
 }
 
+/// Refuse obviously mis-set shreds dirs (P0-8 defense in depth): a filesystem
+/// root or the user's home directory can only be a typo'd `--shreds-dir`.
+/// Canonicalized so symlinks/`..` cannot dress up a protected target; a path
+/// that does not exist yet cannot be `/` or `$HOME`.
+fn refuse_protected_shreds_dir(base: &Path) -> Result<()> {
+    if !base.exists() {
+        return Ok(());
+    }
+    let canon = base.canonicalize()?;
+    if canon.parent().is_none() {
+        return Err(WindowError::ShredsDirRefused {
+            dir: base.to_path_buf(),
+            reason: "path is a filesystem root",
+        });
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() && canon == Path::new(&home) {
+            return Err(WindowError::ShredsDirRefused {
+                dir: base.to_path_buf(),
+                reason: "path is the home directory",
+            });
+        }
+    }
+    Ok(())
+}
+
 impl ShredWindow {
+    /// Open (create) the transient shred window under `path`.
+    ///
+    /// P0-8 containment (the supplied path is operator-controlled, so a typo
+    /// must never destroy an arbitrary tree): the path itself is refused when
+    /// it resolves to a filesystem root or `$HOME`; only the dedicated
+    /// `window/` child is ever recursively deleted; and an existing non-empty
+    /// `window/` is wiped only when it carries the ownership marker bm wrote
+    /// when it created it.
     pub fn open(path: impl AsRef<Path>, config: WindowConfig, root: Slot) -> Result<Self> {
-        let dir = path.as_ref().to_path_buf();
+        let base = path.as_ref();
+        refuse_protected_shreds_dir(base)?;
+        let dir = base.join(WINDOW_SUBDIR);
         if dir.exists() {
+            let owned = dir.join(OWNERSHIP_MARKER).exists();
+            if !owned && fs::read_dir(&dir)?.next().is_some() {
+                return Err(WindowError::ShredsDirRefused {
+                    dir: dir.clone(),
+                    reason: "existing non-empty directory lacks bm's ownership marker",
+                });
+            }
             fs::remove_dir_all(&dir)?;
         }
         let segments_dir = dir.join("segments");
         fs::create_dir_all(&segments_dir)?;
+        fs::write(dir.join(OWNERSHIP_MARKER), b"")?;
 
         let active_segment = 0;
         let writer = open_segment_writer(&segments_dir, active_segment)?;
@@ -1226,6 +1285,68 @@ mod tests {
             ram_slots,
             ram_bytes: 0,
         }
+    }
+
+    #[test]
+    fn open_refuses_unowned_nonempty_window_dir() {
+        let dir = temp_dir();
+        let window_dir = dir.join(WINDOW_SUBDIR);
+        fs::create_dir_all(&window_dir).unwrap();
+        let precious = window_dir.join("precious.txt");
+        fs::write(&precious, b"not bm's data").unwrap();
+
+        let result = ShredWindow::open(&dir, ram_only(1024), 0);
+        assert!(matches!(
+            result,
+            Err(WindowError::ShredsDirRefused { .. })
+        ));
+        // Nothing was deleted.
+        assert_eq!(fs::read(&precious).unwrap(), b"not bm's data");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn open_wipes_owned_window_dir_and_never_touches_siblings() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        // Sibling content in the SUPPLIED dir must survive every open.
+        let sibling = dir.join("sibling.txt");
+        fs::write(&sibling, b"survives").unwrap();
+
+        // First open creates + marks the window dir.
+        drop(ShredWindow::open(&dir, ram_only(1024), 0).unwrap());
+        let window_dir = dir.join(WINDOW_SUBDIR);
+        assert!(window_dir.join(OWNERSHIP_MARKER).exists());
+
+        // Plant stale state inside the OWNED window dir: a re-open wipes it.
+        let stale = window_dir.join("segments").join("stale.log");
+        fs::write(&stale, b"old run").unwrap();
+        drop(ShredWindow::open(&dir, ram_only(1024), 0).unwrap());
+        assert!(!stale.exists());
+        assert!(window_dir.join(OWNERSHIP_MARKER).exists());
+        assert_eq!(fs::read(&sibling).unwrap(), b"survives");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn open_adopts_empty_window_dir() {
+        let dir = temp_dir();
+        fs::create_dir_all(dir.join(WINDOW_SUBDIR)).unwrap();
+        drop(ShredWindow::open(&dir, ram_only(1024), 0).unwrap());
+        assert!(dir.join(WINDOW_SUBDIR).join(OWNERSHIP_MARKER).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn open_refuses_filesystem_root() {
+        let result = ShredWindow::open("/", ram_only(1024), 0);
+        assert!(matches!(
+            result,
+            Err(WindowError::ShredsDirRefused {
+                reason: "path is a filesystem root",
+                ..
+            })
+        ));
     }
 
     #[test]

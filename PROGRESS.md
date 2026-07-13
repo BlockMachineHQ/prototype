@@ -22,12 +22,13 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 ## NOW
 
-Docs restructure (this commit) is done. Next up — Backlog Phase 1, in order:
+Backlog Phase 1 in progress. Remaining, in order:
 
-1. Guard `--shreds-dir` against recursive delete of an arbitrary path (P0-8).
-2. Proactive explicit epoch halt — stop **before** any unsupported boundary
+1. Proactive explicit epoch halt — stop **before** any unsupported boundary
    attempt: no 180 s stall, no `advance_epoch`, no boundary hash (P0-6).
-3. Reject forward checkpoints lacking `running_state`; bump checkpoint schema (P0-6).
+2. Reject forward checkpoints lacking `running_state`; bump checkpoint schema (P0-6).
+3. Emit mismatch counter at reconciliation time + `bm_fatal{reason}`; flush
+   terminal counters on feed exit.
 
 ## Backlog (living)
 
@@ -37,7 +38,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 [changelog](docs/reports/changelog.md) with the completing commit/report.
 
 **Phase 1 — contain immediate hazards**
-- [ ] 1. `--shreds-dir` guard: marker file + dedicated child dir + protected-path refusal (P0-8)
+- [x] 1. `--shreds-dir` guard: marker file + dedicated child dir + protected-path refusal (P0-8)
 - [ ] 2. Proactive explicit epoch halt before any boundary attempt (P0-6; plan gate 7)
 - [ ] 3. Reject forward checkpoints lacking `running_state`; bump checkpoint schema (P0-6)
 - [x] 4. Correct the §7.1 docs + code comments before any new soak claim (`97fa368`/`df5a155`/`b141d26`)
@@ -105,7 +106,7 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | P0-5 | Snapshot download + manifest trusted, not verified |
 | P0-6 | Epoch: missing `StakeHistory` boundary write; external stake consumers never rotate (oracle/fork-choice/tip keep startup stakes; SVM callbacks return trait defaults); reactive-deadlock advance |
 | P0-7 | Completion-hint trimming can wedge a slot (lossy one-shot hints) |
-| P0-8 | `--shreds-dir` recursively deletes an arbitrary user-supplied path |
+| P0-8 | **FIXED 2026-07-13** (Backlog #1): `open` deletes only its marked `window/` child; root/`$HOME`/unmarked dirs refused |
 | P0-9 | Unsupervised workers — a dead stage is silent, not fatal |
 | P0-10 | Slot-only block identity — hash-blind window/fork-choice/repair |
 

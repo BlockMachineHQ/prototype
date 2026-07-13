@@ -198,7 +198,10 @@ pub struct CliArgs {
     pub tvu_recv_buffer_bytes: Option<usize>,
 
     /// Directory for transient disk-backed shreds. Defaults to
-    /// `<ledger_dir>/shreds` when unset.
+    /// `<ledger_dir>/shreds` when unset. bm only ever deletes the `window/`
+    /// subdirectory it creates (and marks) inside this path — an existing
+    /// unmarked non-empty `window/`, a filesystem root, or `$HOME` is refused
+    /// at startup.
     #[arg(
         long,
         env = "SHREDS_DIR",

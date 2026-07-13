@@ -10,6 +10,12 @@ compact live-status page.
 
 ## 2026-07-13
 
+- **P0-8 `--shreds-dir` delete guard landed** (Backlog Phase 1 #1) —
+  `ShredWindow::open` now only ever deletes a dedicated `window/` child it
+  created (proven by an ownership marker); filesystem-root/`$HOME` paths and
+  unmarked non-empty `window/` dirs are refused at startup. One-time operator
+  note: a pre-guard `<shreds_dir>/segments` layout is left in place (stale) —
+  delete it manually.
 - **Docs restructure** — PROGRESS.md rewritten as the single volatile status
   owner (branch table / NOW / living backlog / gates / known-broken / capability
   matrix); history moved here; CLAUDE.md trimmed to stable operational
