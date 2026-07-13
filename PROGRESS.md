@@ -73,6 +73,13 @@ oracle-reconciled slots, and zero prefetch faults
 but does **not** close P0-2: raw, execution-unverified descendant votes still
 weight the gate. The multi-hour promotion hold remains running.
 
+**Grafana dashboard v11 now reflects the current trust and liveness surface.**
+The single-instance dashboard promotes `bm_fatal`, executed / latest-exact-match /
+durable frontiers, COW rollback exposure, bounded oracle coverage, and the verified
+gossip-vote listener into the hero and detailed rows. Its PromQL no longer derives
+a fake received head, rates a gauge, mixes instances, or floors low-rate ratio
+denominators to one; delta flushes are also distinguished from COW durability.
+
 ## Backlog (living)
 
 Seeded from [audit §9](docs/reports/2026-07-13-full-implementation-audit.md)

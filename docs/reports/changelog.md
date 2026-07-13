@@ -10,6 +10,12 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **Grafana dashboard v11 reconciled with the current metric surface** — the
+  single-instance hero now exposes fatal state, executed / latest-exact-match /
+  durable frontiers, rollback exposure, bounded oracle coverage, and verified
+  gossip-vote flow; stale durability/confirmation wording and misleading PromQL
+  derivations were corrected ([dashboard](../../ops/grafana/bm-dashboard.json)).
+
 - **Verified gossip votes supplement the `wip-core` fork-choice gate** — phase 5
   now drains CRDS votes at agave's 100 ms cadence, sanitizes + full-sigverifies
   each simple-vote tx, checks the supported replay epoch's authorized signer,
