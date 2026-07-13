@@ -396,10 +396,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             epoch_stakes: manifest_epoch_stakes(&manifest_seed, clock.epoch),
             leaders: leaders.clone(),
             // Restore the running capitalization + block height from the
-            // checkpoint's `running_state` blob; fall back to the manifest's
-            // snapshot-slot values only when the checkpoint predates the blob
-            // (valid iff no epoch boundary has been crossed since the snapshot).
-            running_state: Some(resolve_resume_running_state(&store, &manifest_seed)),
+            // checkpoint's `running_state` blob — mandatory (schema v7); a
+            // checkpoint lacking it is refused, never reseeded from the manifest.
+            running_state: Some(resolve_resume_running_state(&store)?),
             inflation: manifest_inflation(&manifest_seed),
             slots_per_year: manifest_seed.timing.slots_per_year,
         }))
@@ -995,23 +994,29 @@ impl bm_replay::EpochSource for ManifestEpochSource {
     }
 }
 
-/// Resolve the running `(capitalization, block_height)` for a resume: prefer the
-/// checkpoint's persisted `running_state` blob (exact at the resume slot), and
-/// fall back to the manifest's snapshot-slot values when the checkpoint predates
-/// the blob. CAUTION (audit P0-6): the fallback is only correct if no epoch
-/// boundary was crossed since the snapshot. That justification predates E0–E2 —
-/// replay CAN now cross into boundary code paths, so a legacy (pre-blob) forward
-/// checkpoint that crossed a boundary would silently reseed stale snapshot
-/// values here rather than fail.
-fn resolve_resume_running_state(
-    store: &AccountsStore,
-    manifest: &ManifestSeed,
-) -> (u64, u64) {
-    match store.running_state_blob() {
-        Some(blob) if !blob.is_empty() => bincode::deserialize::<(u64, u64)>(&blob)
-            .expect("deserialize running epoch-boundary state from checkpoint"),
-        _ => (manifest.capitalization, manifest.timing.block_height),
-    }
+/// Resolve the running `(capitalization, block_height)` for a resume from the
+/// checkpoint's persisted `running_state` blob (exact at the resume slot).
+///
+/// No manifest fallback (audit P0-6, Backlog #3): the old fallback reseeded
+/// snapshot-slot values, which are wrong for any checkpoint whose running state
+/// has moved since the snapshot — a silent divergence. `running_state` is
+/// mandatory in every checkpoint as of store schema v7 (pre-blob checkpoints
+/// are rejected at open by the version bump), so a missing/empty blob here is
+/// corruption: refuse the resume — the safe recovery is a pristine open or
+/// re-extract, not a guessed seed.
+fn resolve_resume_running_state(store: &AccountsStore) -> Result<(u64, u64), String> {
+    decode_running_state(store.running_state_blob())
+}
+
+fn decode_running_state(blob: Option<Vec<u8>>) -> Result<(u64, u64), String> {
+    let blob = blob.filter(|blob| !blob.is_empty()).ok_or_else(|| {
+        "checkpoint has no running_state blob (capitalization + block height) — refusing \
+         to resume from it (reseeding snapshot values would silently diverge). Recover \
+         with a pristine open or re-extract."
+            .to_string()
+    })?;
+    bincode::deserialize::<(u64, u64)>(&blob)
+        .map_err(|e| format!("deserialize running epoch-boundary state from checkpoint: {e}"))
 }
 
 /// Build a `solana_inflation::Inflation` from the manifest's genesis inflation
@@ -1074,4 +1079,30 @@ fn build_leader_schedule(
         slots_per_epoch,
         vote_stakes,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_running_state;
+
+    /// P0-6 (Backlog #3): a resume must REFUSE a checkpoint without running
+    /// state — the old manifest fallback silently reseeded snapshot-slot
+    /// capitalization/block-height, wrong for any checkpoint whose running
+    /// state had moved since the snapshot.
+    #[test]
+    fn resume_refuses_missing_or_empty_running_state() {
+        assert!(decode_running_state(None).is_err());
+        assert!(decode_running_state(Some(Vec::new())).is_err());
+        // Truncated/corrupt blob is refused too, never guessed.
+        assert!(decode_running_state(Some(vec![1, 2, 3])).is_err());
+    }
+
+    #[test]
+    fn resume_decodes_a_valid_running_state_blob() {
+        let blob = bincode::serialize(&(123_456_789u64, 42u64)).unwrap();
+        assert_eq!(
+            decode_running_state(Some(blob)).unwrap(),
+            (123_456_789, 42)
+        );
+    }
 }

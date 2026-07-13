@@ -22,10 +22,9 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 ## NOW
 
-Backlog Phase 1 in progress. Remaining, in order:
+Backlog Phase 1 in progress. Remaining:
 
-1. Reject forward checkpoints lacking `running_state`; bump checkpoint schema (P0-6).
-2. Emit mismatch counter at reconciliation time + `bm_fatal{reason}`; flush
+1. Emit mismatch counter at reconciliation time + `bm_fatal{reason}`; flush
    terminal counters on feed exit.
 
 ## Backlog (living)
@@ -38,7 +37,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 **Phase 1 — contain immediate hazards**
 - [x] 1. `--shreds-dir` guard: marker file + dedicated child dir + protected-path refusal (P0-8)
 - [x] 2. Proactive explicit epoch halt before any boundary attempt (P0-6; plan gate 7)
-- [ ] 3. Reject forward checkpoints lacking `running_state`; bump checkpoint schema (P0-6)
+- [x] 3. Reject forward checkpoints lacking `running_state`; bump checkpoint schema (P0-6)
 - [x] 4. Correct the §7.1 docs + code comments before any new soak claim (`97fa368`/`df5a155`/`b141d26`)
 - [ ] 5. Emit mismatch counter at reconciliation time + `bm_fatal{reason}`; flush terminal counters on feed exit
 

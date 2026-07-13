@@ -10,6 +10,12 @@ compact live-status page.
 
 ## 2026-07-13
 
+- **Checkpoints without `running_state` are now rejected** (Backlog Phase 1 #3,
+  P0-6) — store schema bumped v6→v7 (`running_state` mandatory; a pre-v7
+  `state.bin` fails at open → rebuild), and the resume path refuses a
+  missing/empty/corrupt blob instead of silently reseeding snapshot-slot
+  capitalization/block-height from the manifest. One-time operator note: v7
+  triggers a re-extract on the remote host's existing store.
 - **Proactive epoch halt landed** (Backlog Phase 1 #2, P0-6 containment) — the
   feed now stops CLEANLY **before** any unsupported boundary attempt: a
   select-time guard refuses to take/prepare a beyond-support slot, a

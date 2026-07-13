@@ -35,7 +35,10 @@ use crate::error::{Result, StoreError};
 /// v5: mmap base + append delta (replaces the rocksdb-of-accounts store).
 /// v6: bounded slab/free-list delta (in-place slot reuse; new segment/`Loc`
 /// layout — a v5 store's persisted delta is incompatible, so fail fast + rebuild).
-pub(crate) const SCHEMA_VERSION: u32 = 6;
+/// v7: checkpoint `running_state` (running capitalization + block height) is
+/// MANDATORY — a forward checkpoint lacking it silently reseeded snapshot-slot
+/// values on resume (audit P0-6). A v6 `state.bin` fails at open → rebuild.
+pub(crate) const SCHEMA_VERSION: u32 = 7;
 
 const STATE_FILE: &str = "state.bin";
 
@@ -95,9 +98,9 @@ struct StoredCheckpoint {
     lt_hash: Vec<u8>,
     bank_hashes: Vec<u8>,
     recent_blockhashes: Vec<u8>,
-    // `#[serde(default)]` so a state.bin written before this field existed still
-    // deserializes (empty => reseed running state from the manifest).
-    #[serde(default)]
+    // MANDATORY as of schema v7 (no `#[serde(default)]` leniency): a checkpoint
+    // without running state cannot be resumed safely — the old manifest fallback
+    // silently reseeded snapshot-slot capitalization/block-height (audit P0-6).
     running_state: Vec<u8>,
 }
 
@@ -386,8 +389,10 @@ impl AccountsStore {
     }
 
     /// The epoch-boundary running-state blob (running `capitalization` +
-    /// `block_height`). `None` when no checkpoint is present; an empty `Vec` when
-    /// the checkpoint predates epoch-boundary support (reseed from the manifest).
+    /// `block_height`). `None` when no checkpoint is present. Mandatory in every
+    /// checkpoint as of schema v7 (pre-blob checkpoints are rejected at open by
+    /// the version bump); an empty blob on a present checkpoint is a corruption
+    /// signal the caller must refuse, never a "reseed from manifest" hint.
     pub fn running_state_blob(&self) -> Option<Vec<u8>> {
         self.checkpoint
             .lock()
@@ -454,6 +459,25 @@ mod tests {
             Err(StoreError::SchemaMismatch { found, expected }) => {
                 assert_eq!(found, 99);
                 assert_eq!(expected, SCHEMA_VERSION);
+            }
+            Err(other) => panic!("expected SchemaMismatch, got error {other:?}"),
+            Ok(_) => panic!("expected SchemaMismatch, got Ok(_)"),
+        }
+    }
+
+    /// Schema v7 exists to reject pre-`running_state` checkpoints at open
+    /// (audit P0-6 / Backlog #3): a v6 store's state.bin may carry a forward
+    /// checkpoint without running capitalization/block-height, which cannot be
+    /// resumed safely — rebuild, never migrate.
+    #[test]
+    fn v6_store_fails_open_running_state_now_mandatory() {
+        let dir = tempdir().unwrap();
+        AccountsStore::open(dir.path()).unwrap();
+        fs::write(meta_dir(dir.path()).join("version"), 6u32.to_le_bytes()).unwrap();
+        match AccountsStore::open(dir.path()) {
+            Err(StoreError::SchemaMismatch { found, expected }) => {
+                assert_eq!(found, 6);
+                assert_eq!(expected, 7);
             }
             Err(other) => panic!("expected SchemaMismatch, got error {other:?}"),
             Ok(_) => panic!("expected SchemaMismatch, got Ok(_)"),
