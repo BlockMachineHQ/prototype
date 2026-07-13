@@ -10,6 +10,11 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **Grafana dashboard v12 classifies oracle age-outs as coverage gaps** — the
+  cumulative counter remains visible, but nonzero values are now yellow and
+  explicitly nonfatal rather than a permanent red health state
+  ([dashboard](../../ops/grafana/bm-dashboard.json)).
+
 - **Grafana dashboard v11 reconciled with the current metric surface** — the
   single-instance hero now exposes fatal state, executed / latest-exact-match /
   durable frontiers, rollback exposure, bounded oracle coverage, and verified

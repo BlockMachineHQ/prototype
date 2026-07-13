@@ -78,7 +78,7 @@
  "timezone": "",
  "title": "BlockMachine bm — substrate health & fidelity",
  "uid": "bm-substrate",
- "version": 11,
+ "version": 12,
  "weekStart": "",
  "panels": [
   {
@@ -1604,8 +1604,8 @@
   },
   {
    "type": "stat",
-   "title": "Unreconciled age-outs",
-   "description": "Computed hashes dropped only after the explicit 8192-slot oracle retention bound without exact reconciliation. Must stay 0 for complete retained coverage.",
+   "title": "Oracle coverage age-outs",
+   "description": "Computed bank hashes that received no 52%-stake cluster attestation within the 8192-slot oracle window. Nonzero is not a mismatch or fatal, but indicates incomplete verification coverage.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -1631,7 +1631,7 @@
         "value": null
        },
        {
-        "color": "red",
+        "color": "yellow",
         "value": 1
        }
       ]
@@ -1641,7 +1641,7 @@
     "overrides": []
    },
    "options": {
-    "colorMode": "background",
+    "colorMode": "value",
     "graphMode": "none",
     "justifyMode": "auto",
     "orientation": "auto",
@@ -6411,7 +6411,7 @@
     {
      "type": "timeseries",
      "title": "Per-slot cost — flush commit & vote-timestamp (µs/slot)",
-      "description": "Amortized µs per relevant slot: flush_commit divides delta commit time by delta-flushed slots; vote_timestamp divides the WS1 in-RAM timestamp path by replayed slots. The vote path should stay near zero now that the old per-slot account-store scan is gone.",
+     "description": "Amortized µs per relevant slot: flush_commit divides delta commit time by delta-flushed slots; vote_timestamp divides the WS1 in-RAM timestamp path by replayed slots. The vote path should stay near zero now that the old per-slot account-store scan is gone.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -6808,8 +6808,8 @@
     },
     {
      "type": "timeseries",
-     "title": "Oracle coverage rate - computed, reconciled, and aged out",
-     "description": "Computed bank hashes are the coverage denominator; reconciled hashes matched an exact cluster-attested hash; aged_out crossed the explicit 8192-slot retention bound without exact reconciliation. mismatched must remain 0 and is fatal. cluster_only means the cluster attested a slot bm never computed.",
+     "title": "Oracle coverage rate - computed, reconciled, and age-outs",
+     "description": "Computed bank hashes are the coverage denominator; reconciled hashes matched an exact cluster-attested hash. aged_out means no 52%-stake attestation arrived within the 8192-slot oracle window: a nonfatal verification-coverage gap, not a mismatch. mismatched is fatal; cluster_only means the cluster attested a slot bm never computed.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -6886,7 +6886,7 @@
           "id": "color",
           "value": {
            "mode": "fixed",
-           "fixedColor": "orange"
+           "fixedColor": "yellow"
           }
          }
         ]
