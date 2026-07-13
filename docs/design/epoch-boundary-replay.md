@@ -1,22 +1,35 @@
 # Epoch-boundary replay: crossing epochs with a bit-faithful bank hash
 
+> **UPDATE (2026-07-13) — first boundary-bank-hash validation found the missing
+> `StakeHistory` write.** The 1000→1001 attempt reached slot `432432000`, computed
+> the boundary slot's bank hash, and halted fatally with a mismatch. Root cause: BM
+> reads `StakeHistory` for reward math (`driver.rs`) but never writes the boundary
+> `StakeHistory` sysvar account. Agave writes it at every epoch boundary via
+> `Bank::update_stake_history` (`runtime/src/bank.rs:2512-2523`), fed by
+> `Stakes::calculate_activated_stake` / `activate_epoch` (`runtime/src/stakes.rs`).
+> The halt was correct fail-loud behavior. It also changes prioritization: the next
+> line is **not more epoch implementation immediately**. First stabilize
+> `wip-core`, the plain confirmed replay substrate; then branch `wip-epoch` from a
+> soaked core to port `StakeHistory`, audit every boundary account write, and retry.
+>
 > **Rebased onto the 4.1.1 baseline and PROMOTED to `wip` (2026-07-09).** The epoch
 > line (E0–E2) was rebased off `wip-replay-epoch` onto the agave-4.1.1 `wip` baseline as
 > `wip-replay-epoch-41`, fast-forwarded into `wip`, and its lineage branches deleted. The
 > two TEMP commits from the old line (the `BM_POOL_OVERRIDE` fixture crutch + the
 > `StoredStateV1` resume shim) were **dropped** in the rebase — the running capitalization
-> is now exact by construction from a fresh manifest. A fresh 4.1.1 cold-start soak is
-> riding live to the **999→1000** boundary (slot `432,000,000`) to re-validate E1 on the
-> 4.1.1 stack. **E2b LANDED (`a429527`)** while that soak rides: the prior-epoch
+> is now exact by construction from a fresh manifest. **E2b LANDED (`a429527`)** after
+> the rebase: the prior-epoch
 > commission snapshot now feeds the reward split (steps (1)–(3) below are implemented —
 > `ManifestEpochSource` sources per-vote-pubkey commission from the manifest's
 > `versioned_epoch_stakes`; the E2 guard now halts only if the manifest lacks epoch
-> stakes for the rewarded epoch). The 999→1000 crossing is the E2b validation gate.
+> stakes for the rewarded epoch). The later 1000→1001 crossing reached the first
+> actual boundary hash and exposed the missing `StakeHistory` write instead of an E2b
+> provenance issue.
 > The 998→999 detail below is the original 4.0-beta.7 validation, retained as history.
 >
 > **Status: E1 LANDED + live-validated; E2 rewards LANDED incl. E2b
-> (`delay_commission_updates` snapshot, `a429527`) — awaiting a live 999+ boundary
-> crossing for validation.** The remaining big 1:1 gap
+> (`delay_commission_updates` snapshot, `a429527`) — but the first live boundary-hash
+> validation halted on missing `StakeHistory`.** The remaining big 1:1 gap
 > (audit gap #4). `bm` was bit-faithful **only within the snapshot epoch** and **halted
 > cleanly** at the first slot of a new epoch (`ReplayDriver::epoch_beyond_support` + the
 > feed's clean-halt, landed on `wip-replay`). This line makes replay **cross epoch
@@ -94,7 +107,48 @@ boundary (grep confirms neither exists in `lib/replay/src` today):
 
 Plus the **epoch-boundary account writes** the lattice must fold: partitioned
 rewards, feature-activation account writes (incl. builtin/core-BPF migration
-program + programdata accounts), `EpochRewards`/`StakeHistory`/`Clock` sysvars.
+program + programdata accounts), `EpochRewards`/`StakeHistory`/`Clock` sysvars. The
+1000→1001 mismatch proved that `StakeHistory` is not optional future polish — it is
+the first missing write that prevents a boundary bank hash from matching.
+
+## 1000→1001 RCA — missing StakeHistory sysvar write
+
+The first boundary slot whose bank hash BM computed was `432432000` (1000→1001). It
+halted with a reconciled bank-hash mismatch. The single known missing write is the
+`StakeHistory` sysvar account.
+
+Agave ordering:
+
+1. `Bank::new_from_parent` calls `process_new_epoch` at the first slot of a new epoch.
+2. `process_new_epoch` calls `compute_new_epoch_caches_and_rewards`.
+3. `compute_new_epoch_caches_and_rewards` calls `Stakes::calculate_activated_stake`,
+   which sums effective/activating/deactivating stake across live delegations and
+   returns an updated `StakeHistory`.
+4. `process_new_epoch` calls `stakes_cache.activate_epoch` with that updated history.
+5. `new_from_parent` then calls `update_stake_history(Some(parent.epoch()))` before
+   transaction execution, storing the `StakeHistory` sysvar account.
+
+BM currently performs reward math using a read of the old `StakeHistory` but has no
+equivalent boundary write. Since the bank hash is the accounts lattice over the slot's
+account writes, omitting a sysvar write is a deterministic mismatch.
+
+Ruled out in the run:
+
+- Feature activations: mainnet activated zero features at `432432000`; the pending
+  feature accounts observed were old inert accounts.
+- E2b commission snapshot provenance: the manifest's frozen `versioned_epoch_stakes`
+  source matched the intended delayed-commission inputs.
+- Stake-reward distribution writes: they do not land in the boundary slot's hash.
+
+Collateral findings for the future epoch line:
+
+- Next-epoch shreds failed sigverify for roughly 180 s until the wedge-timeout path
+  fired `advance_epoch`; epoch sigverify extension should be tip-triggered before a
+  retry.
+- A diverged boundary slot can be sealed and later discovered by the oracle, so fatal
+  mismatch handling must not persist it as a clean checkpoint.
+- Agave loads current commission accounts before storing commission rewards; BM's
+  boundary commission write path must be audited byte-exact before retry.
 
 ## Stakes sourcing — the multi-epoch invariant
 
@@ -226,7 +280,9 @@ fail-loud guard: `begin` `assert!`s `stake_minimum_delegation_for_rewards` +
 > Steps (1)–(3) below are implemented: the per-vote-pubkey commission snapshot with the
 > `snapshot → rewarded → live` fallback, the `begin_partitioned_rewards` lookup, and the
 > guard replacement (the guard now fires only when the manifest lacks epoch stakes for
-> the rewarded epoch). Awaiting the live 999→1000 crossing for byte-exact validation.
+> the rewarded epoch). The later live boundary-hash attempt got past this guard and
+> exposed the missing `StakeHistory` write instead; E2b provenance was not the observed
+> divergence cause.
 > The plan text is retained below as the port's specification.
 
 `delay_commission_updates` (feature `76dHtohc2s5dR3ahJyBxs7eJJVipFkaPdih9CLgTTb4B`,
@@ -275,7 +331,8 @@ blocked pending an E4-style stakes source. For a **second** boundary crossed aft
 the E4 recompute concern, not E2b.
 
 Severity (pre-port): **blocked the 999→1000 (and every later) boundary bit-faithful
-crossing** — resolved by the `a429527` port, pending live validation.
+crossing**. The `a429527` port resolved the guard/provenance issue; the next live
+boundary attempt then exposed the separate missing `StakeHistory` write.
 
 Port agave's reward calculation + partitioned distribution, folding each written
 account into the accounts-delta lattice (`driver.rs` `apply_writes`/`mix_slot_delta`).
@@ -321,20 +378,28 @@ BPF program & programdata accounts** — all bank-hash-affecting — plus precom
 processor's builtin registry must be (de)registered to match, or *every subsequent
 slot* diverges. Higher-risk than a single account write.
 
-### E4 — Multi-epoch stakes recompute (warmup/cooldown)
+### E4 — StakeHistory + multi-epoch stakes recompute (warmup/cooldown)
 
-Recompute the epoch stake distribution from stake/vote accounts at each boundary for
-N+2+ leader schedules + `epoch_stakes` — byte-exact warmup/cooldown. This is what
-lifts "one boundary" to "arbitrary epochs."
+P0 for the next epoch branch is now the Agave `StakeHistory` boundary write, not an
+optional later recompute. The port must compute the just-ended epoch's
+`StakeActivationStatus`, add it to `StakeHistory`, store the `StakeHistory` sysvar in
+the boundary slot, and activate the replay-side stake cache with the updated history.
+Only after that does the broader E4 work continue: recompute the epoch stake
+distribution from stake/vote accounts at each boundary for N+2+ leader schedules +
+`epoch_stakes` — byte-exact warmup/cooldown. This is what lifts "one boundary" to
+"arbitrary epochs."
 
-### E5 — Validation — **PARTIAL: E1 crossing validated, E2 rewards blocked**
+### E5 — Validation — **PARTIAL: E1 crossed, first boundary hash exposed StakeHistory**
 
 Host soak to the **998→999** boundary (2026-07-08): `mismatched=0` held across ~132k+
 approach slots and through the E1 advance into epoch 999; it survived a mid-soak
 Jito-proxy crash on repair-only. **The crossing then halted at the E2 guard** —
 `delay_commission_updates` active at 999 (see E2b) — with `mismatched=0` (no
-divergence). So E1 is live-validated; a `mismatched=0` **reward** crossing awaits E2b.
-Report: `docs/reports/2026-07-08-epoch-boundary-live-soak.md`.
+divergence). So E1 is live-validated. A later 1000→1001 run got past the E2b guard and
+computed the first boundary hash; that run halted on the missing `StakeHistory` sysvar
+write described above. The next validation target belongs on a future `wip-epoch`
+branch cut from a soaked `wip-core`, not on the core stabilization branch. Report:
+`docs/reports/2026-07-08-epoch-boundary-live-soak.md` plus the 2026-07-13 core plan.
 
 ## Fidelity discipline
 
@@ -361,6 +426,10 @@ remains the fallback for any epoch bm cannot yet handle correctly.
 - **Warmup/cooldown stakes recompute** (E4): a subtly-wrong effective-stake → wrong
   leader shuffle → total sigverify failure (loud, at least). Thread the correct
   `new_rate_activation_epoch` (from `reduce_stake_warmup_cooldown`).
+- **StakeHistory sysvar write** (E4 P0): a missing boundary `StakeHistory` account
+  write already caused the first boundary-bank-hash mismatch at 1000→1001. The write
+  must be generated before boundary-slot transaction execution and folded through the
+  normal accounts lattice path.
 - **Feature activations mid-run** — **OBSERVED, not hypothetical.** At 998→999,
   `delay_commission_updates` activated and changed the reward-commission path, halting
   the crossing at the E2 guard (2026-07-08). A feature that activates at the boundary can

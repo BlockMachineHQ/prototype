@@ -16,7 +16,7 @@ blockstore, no tokio in the hot path.
 | | |
 |---|---|
 | **Bank-hash mismatches** | **0** — bit-faithful to agave 4.1.1 (incl. a **~20.5 h / 178 k-slot** cold-start promotion soak) |
-| **Epoch boundaries** | **crossed live** — swappable per-epoch context + partitioned epoch rewards (E0–E2); a 998→999 boundary replayed with `mismatched=0` |
+| **Epoch boundaries** | **known non-core edge** — E0–E2 ingest/reward work reaches the boundary, but the first boundary-bank-hash validation exposed a missing `StakeHistory` sysvar write; `wip-core` treats epoch continuation as out of scope |
 | **Block verification** | **PoH entry-hash chain + tick structure + signatures**, verified overlapping execute (agave `confirm_slot_entries` parity) |
 | **Tip tracking** | **holds `lag = 0`** at the live tip on Jito ShredStream; transient tx spikes absorbed with bounded **~70-slot** wobbles (vs a prior 7.8 k excursion) |
 | **Wiped disk → live** | **~25–40 min** to `lag = 0` at the tip — download-bound; the replay **catch-up itself is ~10–15 min** (the rest is the one-time snapshot download) |
@@ -61,13 +61,16 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
   fork that re-exposes the Bank-sealed shred internals): a ~20.5 h Jito cold-start
   soak held `lag=0` with `mismatched=0` across **178 k slots**
   ([report](docs/reports/2026-07-09-agave-4.1-jito-soak.md)).
-- **Epoch boundaries**: replay **crosses epochs** (E0–E2 landed — swappable
-  per-epoch `EpochContext`, cross-boundary shred ingest, partitioned epoch rewards
-  incl. the delayed-commission snapshot); a live 998→999 crossing replayed with
-  `mismatched=0` ([report](docs/reports/2026-07-08-epoch-boundary-live-soak.md)).
-  At a boundary needing a still-unported reward feature gate it **halts loud**,
-  never diverges. E3 feature activation / E4 epoch-stake + leader-schedule
-  recompute remain ([design](docs/design/epoch-boundary-replay.md)).
+- **Epoch boundaries**: E0–E2 on `wip` made replay reach and attempt boundary
+  execution (swappable per-epoch `EpochContext`, cross-boundary shred ingest,
+  partitioned epoch rewards incl. the delayed-commission snapshot). A live 998→999
+  crossing advanced with `mismatched=0` before halting loud on the then-unported
+  E2b guard ([report](docs/reports/2026-07-08-epoch-boundary-live-soak.md)). The
+  later 1000→1001 attempt was the first boundary slot whose bank hash was actually
+  computed; it halted fatally because BM missed Agave's boundary `StakeHistory`
+  sysvar write. That is correct fail-loud behavior and is now explicit
+  `wip-epoch` scope, not part of the `wip-core` stabilization target
+  ([design](docs/design/epoch-boundary-replay.md)).
 - **Fork choice**: vote-driven, confirmation-gated selection commits only the
   cluster-confirmed canonical child of the frontier (agave's 52%
   `DUPLICATE_THRESHOLD`), so dead/abandoned branches and cluster-skipped slots are
@@ -107,10 +110,26 @@ Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
   ([`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md)).
 
 W1 (lattice-once-at-freeze) + W2 (base read cache) + W4 (the unified scheduler)
-have landed and are host-validated; the remaining ceiling and the agave-faithful
-path to 5 slots/s (overlapped verification + PoH/tick parity, commit off the
-critical path, and a cross-slot pipeline) are analysed in
+have landed and are host-validated; S1/S2/D1 then moved verification and commit off
+the feed critical path. The remaining throughput work is deliberately sequenced
+after a `wip-core` soak: first prove the plain confirmed replay core, then decide
+whether to branch into S4, epoch completion, or Yellowstone product work. The
+agave-faithful path to more headroom is analysed in
 [`docs/design/agave-parity-throughput.md`](docs/design/agave-parity-throughput.md).
+
+## Core-first branch plan
+
+The next stabilization target is **`wip-core`**, cut from `wip` and intentionally
+excluding both Yellowstone and new epoch-boundary implementation work. `wip-core`
+is the plain confirmed-replay substrate: snapshot/extract, mmap base+bounded delta,
+Jito/turbine ingest, repair, resident shred ring, SVM replay, fork choice, bank-hash
+oracle, read cache, scheduler, D1, and all landed replay/storage/repair optimizations.
+
+Epoch continuation remains acknowledged but out of scope for `wip-core`: the known
+1000→1001 failure is a missing `StakeHistory` boundary sysvar write plus associated
+boundary-write audit work. Yellowstone streaming and processed speculation are also
+out of scope. After `wip-core` soaks cleanly, branch either `wip-epoch` from it for
+`StakeHistory`/E3/E4, or `wip-yellowstone` from it for serving.
 
 ## Progress tracker
 
@@ -133,17 +152,19 @@ Landed + host-validated:
 - [x] **S3/S5/F3** — read-cache 4 GiB default, `feed_dispatch_ns` instrumentation, fail-loud protocol defaults
 - [x] **wip-replay S1+S2 soak — ~19 h / 170 k slots, `mismatched=0`, held tip; transient spikes absorbed with bounded ~70-slot wobbles** ([report](docs/reports/2026-07-05-wip-replay-s1-s2-soak.md))
 - [x] **agave 4.0.0-beta.7 → 4.1.1 migration** — whole stack from the `BlockMachineHQ/agave` fork (`bm-4.1-shred-exports`, re-exposes the Bank-sealed FEC `recover`); **~20.5 h / 178 k-slot promotion soak, `mismatched=0`** ([design](docs/design/agave-4.1-migration.md), [report](docs/reports/2026-07-09-agave-4.1-jito-soak.md))
-- [x] **Epoch-boundary line E0–E2** — swappable per-epoch `EpochContext`, cross-boundary ingest + `advance_epoch`, partitioned epoch rewards (incl. the E2b prior-epoch commission snapshot, awaiting a 999+ boundary soak); live 998→999 crossing `mismatched=0` ([design](docs/design/epoch-boundary-replay.md), [report](docs/reports/2026-07-08-epoch-boundary-live-soak.md))
+- [x] **Epoch-boundary line E0–E2** — swappable per-epoch `EpochContext`, cross-boundary ingest + `advance_epoch`, partitioned epoch rewards (incl. the E2b prior-epoch commission snapshot); live 998→999 crossing advanced with `mismatched=0`, while the later 1000→1001 boundary-bank-hash attempt exposed the missing `StakeHistory` sysvar write that is now `wip-epoch` scope ([design](docs/design/epoch-boundary-replay.md), [report](docs/reports/2026-07-08-epoch-boundary-live-soak.md))
 - [x] **2026-07-09 cleanup/contention audit + hot-path batches** — overlay incremental eviction index, RS-recovery outside the window mutex, bounded repair→decode hand-off (decode is the single window inserter), Zone-H promotions off the feed thread ([audit](docs/reports/2026-07-09-cleanup-audit.md))
-- [x] **D1 — parent capture at load** — `inspect_account` port (agave `accounts_lt_hash.rs`) captures each writable account's pre-slot state during SVM loading, deleting the commit path's parent `store.get`s (~13% of all store reads) — soaking now
+- [x] **D1 — parent capture at load** — `inspect_account` port (agave `accounts_lt_hash.rs`) captures each writable account's pre-slot state during SVM loading, deleting the commit path's parent `store.get`s (~13% of all store reads)
 
-In flight / next ([design](docs/design/wip-replay-execute-path.md)):
+In flight / next:
 
-- [ ] S4 — W5 cross-slot pipeline (overlap the residual ~10–13% feed-dispatch + finalize/prepare; the off-tip sustained-margin lever)
-- [ ] Fidelity: block cost-limit check (**blocked** — SVM `loaded_accounts_data_size` is `pub(crate)`); epoch line **E3 feature activation / E4 epoch-stake + leader-schedule recompute** (bit-faithful within + across E0–E2 boundaries today; unported reward gates halt loud)
+- [ ] **`wip-core` soak** — prove plain confirmed replay first: fresh cold start, catch-up, tip hold, repair-only recovery, clean resume, and explicit safe handling of the known epoch-boundary edge
+- [ ] S4 — W5 cross-slot pipeline (defer until `wip-core` proves the post-D1 replay baseline and metrics justify the extra pipeline state)
+- [ ] Fidelity: block cost-limit check (**blocked** — SVM `loaded_accounts_data_size` is `pub(crate)`); fresh Agave audit items are tracked in `PROGRESS.md` and the core report)
+- [ ] Epoch continuation — later `wip-epoch` branch from `wip-core`: `StakeHistory` sysvar write, full boundary write audit, E3 feature activation, E4 epoch-stake + leader-schedule recompute
 - [ ] Lazy mmap-resident base index (near-instant cold reopen vs ~3.9 min)
 - [ ] Periodic durable checkpoint (durability is Ctrl+C-only today)
-- [ ] Serving layer — the `wip-yellowstone` line: Yellowstone `geyser.proto` egress over the oracle-verified `seal_slot` tap + a processed-commitment tip hybrid (design on that branch; nothing serves yet)
+- [ ] Serving layer — later `wip-yellowstone` branch from `wip-core`: Yellowstone `geyser.proto` egress over the oracle-verified `seal_slot` tap + a processed-commitment tip hybrid
 
 **Shred-window liveness — fixed.** The old disk-backed, single-`Mutex` window
 death-spiralled when replay fell behind (O(N)-under-lock + page-cache eviction) —
@@ -219,6 +240,8 @@ phases.
   flight, and the open decisions. Start here for status.
 - [`CLAUDE.md`](CLAUDE.md) — architecture, module map, runtime phases, replay
   fidelity, and the non-negotiable fidelity discipline.
+- [`docs/reports/2026-07-13-core-before-epoch-plan.md`](docs/reports/2026-07-13-core-before-epoch-plan.md)
+  — the `wip-core` stabilization plan and the 1000→1001 `StakeHistory` RCA.
 - `docs/architecture/` — how `bm` is built today (`replay-index.md`).
 - `docs/design/` — design proposals + reasoning, including
   [`bm-accounts-store.md`](docs/design/bm-accounts-store.md) +

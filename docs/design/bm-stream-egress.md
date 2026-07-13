@@ -1,6 +1,8 @@
 # bm-stream — confirmed account-state egress + an independent lag/correctness verifier
 
-> **Status: SUPERSEDED (2026-07-08) by the `wip-yellowstone` line.** Its
+> **Status: PRODUCT LINE, not `wip-core`.** This design is superseded by the future
+> `wip-yellowstone` line's Yellowstone-surface design. That branch should be cut from
+> a soaked `wip-core`, not mixed into core replay stabilization. Its
 > Yellowstone-surface design (`docs/design/yellowstone-surface.md` on that branch)
 > serves the **Yellowstone `geyser.proto`** surface — reversing this doc's "own
 > mini-proto, retire `lib/wire`" scope decision — and adds a processed-commitment

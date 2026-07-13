@@ -2,8 +2,12 @@
 
 > **Status: S1+S2+S3+S5+F3 LANDED on `wip` and soaked** (~19 h / 170 k slots,
 > `mismatched=0`, held tip — `docs/reports/2026-07-05-wip-replay-s1-s2-soak.md`).
-> **S4 is next** (designed below, now grounded in the soak's measured ~10–13%
-> feed-dispatch residual); **F2 deferred (blocked)**; epoch-boundary is its own line.
+> **S4 is designed but deferred behind `wip-core`.** The immediate next work is to
+> stabilize the plain confirmed replay substrate with all landed optimizations: fresh
+> cold start, catch-up, tip hold, repair-only recovery, clean resume, and explicit safe
+> handling of the known epoch-boundary edge. Only after that soak should S4 be scoped
+> from fresh measurements. **F2 remains deferred (blocked)**; epoch-boundary completion
+> is its own future `wip-epoch` line.
 > Supersedes the forward proposal in `agave-parity-throughput.md` (the measured
 > record + arithmetic); this doc is the ordered execution plan. W1+W2+W4 landed
 > earlier.
@@ -190,7 +194,7 @@ moved off the wall.
 and adds burst headroom (a tx spike touches more cold accounts). Cheap, pure tuning;
 measure hit-rate + load-fraction vs RAM footprint. No fidelity surface.
 
-### S4 — W5 cross-slot pipeline (the off-tip spike absorber) — NEXT (grounded in the soak's ~10–13% feed-dispatch residual)
+### S4 — W5 cross-slot pipeline (the off-tip spike absorber) — DEFERRED until `wip-core` passes
 
 The remaining serial phases — `finalize_slot` (21.5 ms), `prepare_slot` (14 ms),
 `take_slot` (5.4 ms) — do not overlap execute. bm's chain is a single linear fork,
@@ -247,11 +251,13 @@ handler threads, the audit batch already collapsed the S2 lock cost to ~2
 acquisitions per entry, and moving commit back onto the feed thread would grow the
 very `feed_dispatch` residual S4 targets.)
 
-**Sequencing:** land S1+S2 on `wip` after a host soak proves `mismatched=0` and
-measures the realized/dag_ceiling + `feed_dispatch_fraction` lift; then re-scope S4
-against that fresh data (it may shrink to just deshred prefetch, or grow into the
-double-buffer, depending on what the wall looks like). Until then S4 is designed,
-not built.
+**Sequencing update (2026-07-13):** S1+S2+D1 are already on `wip`. Do not build S4
+next. First cut `wip-core` from `wip` and soak the current baseline, including every
+landed replay/storage/repair optimization. Once `wip-core` proves fresh cold start,
+tip hold, repair-only recovery, clean resume, and safe epoch-boundary behavior, re-scope
+S4 against fresh `feed_dispatch_fraction`, `sanitize_verify_ns`, and true-DAG metrics.
+It may shrink to deshred/prep prefetch, or grow into driver double-buffering, depending
+on what the wall actually looks like.
 
 ### Interleaved fidelity (rides alongside S1–S4)
 
@@ -275,6 +281,13 @@ not built.
   burn percent (`fees.rs:27`); tighten `TransactionProcessingConfig`
   (`driver.rs:676`). Each: fail-loud if the real value is unavailable, per Fidelity
   discipline.
+- **Fresh 4.1 audit backlog before promotion:** fork-choice vote harvest should count
+  only verified descendant votes; tx sanitize/check-stage parity needs the Agave
+  `Bank::verify_transaction_with_serialized_message` gates (tx-v1, serialized size,
+  duplicate/status-cache/lock behavior); `TransactionProcessingConfig` must be checked
+  against Agave replay's `limit_to_load_programs=false`; and `StoreCallback` must
+  implement real epoch-stake syscalls instead of trait defaults returning zero. These
+  are tracked as core replay parity backlog, separate from S4 throughput mechanics.
 
 ### S5 — Permanent instrumentation + the exit gate — LANDED (`aa0277d`)
 

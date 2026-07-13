@@ -23,9 +23,12 @@
 > cross-slot pipeline (S4)**. **S1+S2+S3+S5+F3 have now LANDED and soaked** (~19 h /
 > 170 k slots, `mismatched=0`, held tip — `docs/reports/2026-07-05-wip-replay-s1-s2-soak.md`):
 > S1 collapsed the 125 ms serial verify prefix to ~10–40 ms and added the PoH/tick
-> verification; the residual serial cost is now the ~10–13% feed-dispatch loop, the S4
-> target. The 5/s bar and the levers framing still hold; the ordering below is
-> superseded by the measured reordering in that doc.
+> verification; the residual serial cost is now the ~10–13% feed-dispatch loop. S4
+> remains the candidate throughput lever, but as of 2026-07-13 it is deferred behind
+> `wip-core`: first soak the plain confirmed replay baseline and every landed
+> replay/storage/repair optimization, then re-scope S4 from fresh metrics. The 5/s bar
+> and the levers framing still hold; the ordering below is superseded by the measured
+> reordering in `wip-replay-execute-path.md` and by the core-first branch plan.
 >
 > **Framing constraint (load-bearing):** bm is a *bit-faithful* agave replayer
 > (CLAUDE.md "Fidelity discipline"). This document extends that discipline from

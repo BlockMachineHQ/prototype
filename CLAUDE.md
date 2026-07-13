@@ -61,40 +61,46 @@ path). A ~19 h / **170 k-slot live-mainnet soak held `lag=0` at the tip with
 load via the agave `inspect_account` port, deleting the per-write parent `store.get`
 (~13% of all store reads) — salvaged from the retired `wip-replay-optimize` line. The
 residual serial cost is the **~10–13% feed-dispatch loop**
-(`bm_replay_feed_dispatch_ns_total`, S5) — the target of the next
-lever, **S4 cross-slot pipeline** (designed, gated on this soak's data). Replay now
-**crosses epoch boundaries** (E0–E2 landed: swappable per-epoch `EpochContext`,
-cross-boundary shred ingest + `advance_epoch`, partitioned rewards incl. the E2b
-prior-epoch commission snapshot); it **halts cleanly** only when an epoch can't be
-advanced (no manifest epoch stakes) or an unported reward feature gate is active
-(fail-loud, never diverges). E3 feature activation / E4 epoch-stake + leader-schedule
-recompute remain (see "Replay fidelity").
+(`bm_replay_feed_dispatch_ns_total`, S5). **S4 cross-slot pipeline is designed but
+deferred**: the next target is `wip-core`, a stabilization branch that soaks the
+plain confirmed replay substrate and every landed replay/storage/repair optimization
+before more feature work. Epoch-boundary code can now reach and attempt boundary
+execution (E0–E2 landed: swappable per-epoch `EpochContext`, cross-boundary shred
+ingest + `advance_epoch`, partitioned rewards incl. the E2b prior-epoch commission
+snapshot), but the first boundary slot whose bank hash was computed exposed a real
+gap: BM missed Agave's `StakeHistory` sysvar write at the 1000→1001 boundary. That
+fatal mismatch was correct fail-loud behavior and is `wip-epoch` scope, not
+`wip-core` scope.
 
 Bootstrap is a **pure-pipe streaming extract** — the `.tar.zst` never lands on disk
 (decode/land/scatter overlap the download, ~20 min off acquisition) — and it
 **re-resolves the freshest incremental after the full extracts** (dodges the
 discovery-incremental 404 + lands replay near tip; see "Runtime phases" + the
 2026-06-29 report). Cold-start-to-live ≈ **~40 min** from a wiped disk. There is no
-gRPC server today; the Yellowstone proto types still compile via `lib/wire`, but
-nothing serves them. The serving layer is the **`wip-yellowstone` line**: Yellowstone
+gRPC server on the core baseline today; the Yellowstone proto types still compile via
+`lib/wire`, but nothing serves them from `wip-core`. The serving layer is a later
+product branch (`wip-yellowstone` / processed experiments): Yellowstone
 `geyser.proto` egress over the oracle-verified `seal_slot` tap + a
-processed-commitment tip hybrid (design doc on that branch; it supersedes the
-retired `wip-wire` line's `bm.stream.v1` surface while inheriting its
-tap/transport mechanisms — see `docs/design/bm-stream-egress.md`).
+processed-commitment tip hybrid. Do not mix it into core replay stabilization.
 
 ## Branch structure
 
-Three tiers, promotion flows left→right as work hardens:
+Core-first branch model, promotion flows left→right as work hardens:
 
 - **`main`** — **tested + soaked.** Only merges that have survived a long host soak
   on `wip` land here. This is the trustworthy baseline.
-- **`wip`** — **the nightly / testing branch.** Feature lines merge here to be
-  exercised on multi-hour host soaks. Fidelity must hold (`mismatched=0`); a
-  liveness/throughput regression is allowed to surface here (that's the point) and
-  is documented in `docs/reports/` before promotion to `main`.
+- **`wip`** — **the integration baseline.** It contains the 4.1.1 replay baseline,
+  E0–E2 epoch attempts, S1/S2/D1, and the 2026-07-09 optimization batches. It is not
+  automatically the next promotion candidate.
+- **`wip-core`** — **the next stabilization target.** Cut from `wip`, excluding new
+  epoch implementation and Yellowstone/product code. It must prove fresh cold start,
+  catch-up, tip hold, repair-only recovery, clean resume, and all landed plain-replay
+  optimizations with `mismatched=0`. The epoch boundary is a known unsupported edge in
+  core and must be explicit/safe, not silently treated as success.
 - **`wip-<feature>`** — **implementation + design-in-progress** for one feature
-  line (currently `wip-yellowstone`; retired: `wip-storage`, `wip-wire`,
-  `wip-replay-optimize`). Carries the design doc under `docs/design/` and the code
+  line. After `wip-core` soaks, branch **`wip-epoch`** for `StakeHistory`/E3/E4 or
+  **`wip-yellowstone`** for serving. Retired examples: `wip-storage`, `wip-wire`,
+  `wip-replay-optimize`. Carries the design doc under `docs/design/` and the code
   until it's ready to merge into `wip`. Deleted once fully merged (or, if
   superseded, once anything worth salvaging has been — `wip-wire`'s unmerged
   lib/stream + seal_slot-tap code survives at the local tag `archive/wip-wire`).
@@ -120,7 +126,10 @@ at epoch 999+) is PORTED** (`a429527`: the prior-epoch commission snapshot feedi
 reward split, agave `calculation.rs:487-501`) but **not yet soak-validated** across a
 999+ boundary; the guard now halts only if the manifest lacks epoch stakes for the
 rewarded epoch. The remaining unported reward gate is
-`stake_minimum_delegation_for_rewards` (guarded fail-loud in `driver.rs`). See
+`stake_minimum_delegation_for_rewards` (guarded fail-loud in `driver.rs`). The later
+1000→1001 boundary attempt was the first boundary slot whose bank hash was computed;
+it halted because the `StakeHistory` sysvar write was missing. Treat this as known
+`wip-epoch` work. `wip-core` should not claim multi-epoch replay. See
 `docs/design/epoch-boundary-replay.md`.
 
 ## Build & run
@@ -432,9 +441,20 @@ the reward calc **halts loud** (fail-loud guard) instead of diverging — still
 `mismatched=0`, not a divergence. **E2b (`delay_commission_updates`) is ported**
 (`a429527`, agave `calculation.rs:487-501`) but awaits a live 999+ boundary soak; the
 remaining unported reward gate is `stake_minimum_delegation_for_rewards` (fail-loud
-assert in `driver.rs`). Full support (E3 feature activation / E4 epoch-stake +
-leader-schedule recompute / rent) continues on the epoch line; see
-`docs/design/epoch-boundary-replay.md`.
+assert in `driver.rs`). The 1000→1001 run proved boundary hashing still needs the
+Agave `StakeHistory` sysvar write (`Bank::update_stake_history`, fed by
+`Stakes::calculate_activated_stake` / `activate_epoch`), plus a full boundary write
+audit before retry. Full support (StakeHistory, E3 feature activation / E4
+epoch-stake + leader-schedule recompute / rent) continues on the future `wip-epoch`
+line; see `docs/design/epoch-boundary-replay.md`.
+
+Fresh Agave 4.1 replay audit items to keep visible while `wip-core` soaks: fork-choice
+vote harvest should not count raw, unverified descendant vote txs; transaction
+prefilters need parity with `Bank::verify_transaction_with_serialized_message` and
+check-stage duplicate/lock behavior; replay config must be checked against Agave's
+`limit_to_load_programs=false`; and `TransactionProcessingCallback` epoch-stake
+syscalls must return real stake values instead of trait defaults. These are not new
+feature work; they are parity backlog for the core or the next replay-fidelity pass.
 
 **Status: validated against mainnet host runs.** From snapshot slots (e.g.
 `427640926` / `428093711`), replay reconciled thousands of consecutive slots with
@@ -448,9 +468,9 @@ that got the first slots bit-identical (each a real divergence the oracle caught
 - **Precompiles must be recognized + verified in the SVM callback** (`callback.rs`);
   an empty `InvokeContextCallback` turns every Ed25519/Secp256k1/Secp256r1 tx into
   a fees-only failure.
-- **SVM `TransactionProcessingConfig`** matches agave startup replay:
-  `check_program_deployment_slot` + `limit_to_load_programs`, deployment env keyed
-  by `get_environments_for_epoch(slot + DELAY_VISIBILITY_SLOT_OFFSET)`.
+- **SVM `TransactionProcessingConfig`** was historically aligned for deployment slot
+  checks and environment visibility; the fresh 4.1 audit flagged
+  `limit_to_load_programs` for re-check because Agave replay uses `false`.
 - **Builtin gating uses the full agave `FeatureSet`** (not `SVMFeatureSet`), so
   feature-gated builtins (e.g. `ZkTokenProof`) register exactly as on-cluster.
 
@@ -510,13 +530,14 @@ Prose docs live under `docs/`:
    near-frontier shred ring + disk prefetch-overflow + repair aligned to the working
    set — fixed the 2026-07-04 shred-window death-spiral so replay never starves,
    validated by the 2026-07-05 soak), `wip-replay-execute-path.md` (S1–S5 execute-path
-   line, S1+S2+D1 landed + soaked; its S4 section carries the salvaged
-   `wip-replay-optimize` findings), `agave-4.1-migration.md` (the landed 4.1.1 migration +
-   fork runbook), `epoch-boundary-replay.md` (the E0–E4 epoch line, E0–E2 landed),
-   `bm-stream-egress.md` (the confirmed-state gRPC egress — its `bm.stream.v1`
-   surface is SUPERSEDED by the `wip-yellowstone` line's Yellowstone-surface design,
-   which inherits the tap/transport mechanisms; the retired `wip-wire`
-   implementation survives at the local tag `archive/wip-wire`),
+   line, S1+S2+D1 landed + soaked; S4 is deferred until `wip-core` proves the current
+   baseline), `agave-4.1-migration.md` (the landed 4.1.1 migration + fork runbook),
+   `epoch-boundary-replay.md` (the E0–E4 epoch line, E0–E2 landed; the 1000→1001
+   `StakeHistory` miss is now the P0 future epoch fix), `bm-stream-egress.md` (the
+   confirmed-state gRPC egress — its `bm.stream.v1` surface is SUPERSEDED by a future
+   `wip-yellowstone` line's Yellowstone-surface design, which inherits the
+   tap/transport mechanisms; the retired `wip-wire` implementation survives at the
+   local tag `archive/wip-wire`),
    `reception-probe.md` (the `shred-probe` diagnostic).
 - **`docs/reference/`** — external Solana/agave background (not bm-specific):
   `agave-memory.md`, `poh.md`, `turbine-repair.md`.
@@ -548,7 +569,9 @@ Prose docs live under `docs/`:
    `2026-07-09-agave-4.1-jito-soak.md` (the 4.1.1 promotion soak: ~20.5 h / 178 k
    slots, `lag=0`, `mismatched=0`),
    `2026-07-09-cleanup-audit.md` (full-codebase cleanup/contention audit: ranked
-   findings, burst-resilience channel redesigns, DO-NOT-TOUCH list).
+   findings, burst-resilience channel redesigns, DO-NOT-TOUCH list),
+   `2026-07-13-core-before-epoch-plan.md` (the `wip-core` stabilization plan and the
+   1000→1001 boundary `StakeHistory` RCA).
 
 Before re-implementing any pipeline stage, **read the agave source first**. The
 agave tree is at `/Users/aniket/Projects/Solana/agave` (a full checkout, incl.
