@@ -1181,6 +1181,7 @@ dependencies = [
  "agave-reserved-account-keys",
  "bincode",
  "blake3",
+ "bm-metrics",
  "bm-shred",
  "bm-store",
  "crossbeam-channel",

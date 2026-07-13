@@ -22,7 +22,7 @@ use crate::driver::{EntryExec, ReplayDriver, SanitizeParams};
 use crate::locks::{EntryLocks, LockError, critical_path_dag_ns, schedule_levels};
 use crate::metrics::{
     BANKHASH_CLUSTER_ONLY, BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED,
-    BANKHASH_PENDING, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO, CATCHUP_SECONDS,
+    BANKHASH_PENDING, BM_FATAL, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO, CATCHUP_SECONDS,
     FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE, FORKCHOICE_HEAVIEST_TIP,
     FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS, OVERLAY_BASE_CACHE_HIT,
     OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_MISS, OVERLAY_BASE_CACHE_SEED,
@@ -477,11 +477,13 @@ fn run(
         Ok(FeedControl::Continue) => {}
         Ok(FeedControl::EpochBoundary { slot, epoch }) => {
             halt_at_epoch_boundary(&driver, slot, epoch, &exit);
+            flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
             return;
         }
         Err(error) => {
             tracing::error!(%error, "replay feed halted — fatal divergence");
-            fatal_halt(&exit, &fatal);
+            fatal_halt(&exit, &fatal, fatal_reason(&error));
+            flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
             return;
         }
     }
@@ -507,6 +509,7 @@ fn run(
         let frontier_next = driver.current_slot().saturating_add(1);
         if let Some(epoch) = driver.epoch_beyond_support(frontier_next) {
             halt_at_epoch_boundary(&driver, frontier_next, epoch, &exit);
+            flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
             return;
         }
         match rx.recv_timeout(RECV_TIMEOUT) {
@@ -526,7 +529,8 @@ fn run(
                             second = complete.parent_slot,
                             "replay feed halted — slot reported two parents (ambiguous chain)"
                         );
-                        fatal_halt(&exit, &fatal);
+                        fatal_halt(&exit, &fatal, "ambiguous_parent");
+                        flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
                         return;
                     }
                 } else {
@@ -553,11 +557,13 @@ fn run(
                     Ok(FeedControl::Continue) => {}
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
                         halt_at_epoch_boundary(&driver, slot, epoch, &exit);
+                        flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
                         return;
                     }
                     Err(error) => {
                         tracing::error!(%error, "replay feed halted — fatal divergence");
-                        fatal_halt(&exit, &fatal);
+                        fatal_halt(&exit, &fatal, fatal_reason(&error));
+                        flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
                         return;
                     }
                 }
@@ -633,6 +639,7 @@ fn run(
                     new_epoch,
                     &exit,
                 );
+                flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
                 return;
             }
 
@@ -677,6 +684,11 @@ fn run(
             last_wedge_warn = Some(Instant::now());
         }
     }
+
+    // Terminal flush for the remaining exit paths (external `exit` — Ctrl+C /
+    // watchdog — and a disconnected completion channel): final counter deltas
+    // must not die with the thread (Backlog #5).
+    flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
 }
 
 /// Signal a fatal replay divergence and stop the feed. Mirrors agave:
@@ -693,9 +705,27 @@ fn run(
 /// later), so a divergence detected retroactively halts AFTER the diverged
 /// slot was already sealed. `fatal` tells main to exit non-zero after
 /// persisting. The fatal log was already emitted by the caller.
-fn fatal_halt(exit: &Arc<AtomicBool>, fatal: &Arc<AtomicBool>) {
+///
+/// Sets `bm_fatal{reason=…}` FIRST (Backlog #5): the periodic emission may
+/// never run again, so the cause must be scrapeable from the terminal state.
+fn fatal_halt(exit: &Arc<AtomicBool>, fatal: &Arc<AtomicBool>, reason: &'static str) {
+    gauge!(BM_FATAL, "reason" => reason).set(1.0);
     fatal.store(true, Ordering::Relaxed);
     exit.store(true, Ordering::Relaxed);
+}
+
+/// Stable, low-cardinality `bm_fatal{reason=…}` label for a feed error.
+fn fatal_reason(error: &ReplayFeedError) -> &'static str {
+    match error {
+        ReplayFeedError::BankHashMismatch { .. } => "bank_hash_mismatch",
+        ReplayFeedError::SlotReplayPanicked { .. } => "svm_panic",
+        ReplayFeedError::MissingCompletedSlot { .. } => "missing_completed_slot",
+        ReplayFeedError::BlockVerify { .. } => "block_verify",
+        ReplayFeedError::Transaction(_) => "transaction",
+        ReplayFeedError::Locks(_) => "entry_locks",
+        ReplayFeedError::Overlay(_) => "overlay",
+        ReplayFeedError::Window(_) => "window",
+    }
 }
 
 /// How a `replay_ready_slots` pass ended: nothing more is ready (keep running),
@@ -975,17 +1005,17 @@ fn reconcile_oracle(
         .computed_hash
         .and_then(|hash| oracle.observe_computed(slot, hash))
     {
-        check_reconcile(r)?;
+        check_reconcile(r, oracle)?;
     }
     for (voter, voted_slot, hash) in &outcome.votes {
         if let Some(r) = oracle.observe_cluster_vote(*voter, *voted_slot, *hash) {
-            check_reconcile(r)?;
+            check_reconcile(r, oracle)?;
         }
     }
     Ok(())
 }
 
-fn check_reconcile(r: Reconcile) -> Result<(), ReplayFeedError> {
+fn check_reconcile(r: Reconcile, oracle: &Oracle) -> Result<(), ReplayFeedError> {
     match r {
         Reconcile::Match(slot) => {
             tracing::debug!(slot, "bank-hash match");
@@ -995,11 +1025,19 @@ fn check_reconcile(r: Reconcile) -> Result<(), ReplayFeedError> {
             slot,
             computed,
             cluster,
-        } => Err(ReplayFeedError::BankHashMismatch {
-            slot,
-            computed,
-            cluster,
-        }),
+        } => {
+            // Emit the headline counter AT reconciliation time (Backlog #5):
+            // this error is fatal, so the next periodic emission may never run
+            // — a mismatch must be scrapeable immediately, not sit at 0 on the
+            // terminal scrape. The oracle already counted it (`stats.mismatched`
+            // increments before `Reconcile::Mismatch` is returned).
+            counter!(BANKHASH_MISMATCHED).absolute(oracle.stats().mismatched);
+            Err(ReplayFeedError::BankHashMismatch {
+                slot,
+                computed,
+                cluster,
+            })
+        }
     }
 }
 
@@ -1637,6 +1675,22 @@ fn trim_slots(slots: &mut BTreeMap<Slot, Slot>, current_slot: Slot, stats: &mut 
     }
 }
 
+/// Force-emit the periodic metrics + log line, bypassing the cadence limiter.
+/// The feed's terminal flush (Backlog #5): counter deltas accumulated since the
+/// last cadence tick — and the terminal oracle counters — must reach the
+/// registry before the thread ends, on EVERY exit path (fatal, epoch halt,
+/// external exit, channel disconnect).
+fn flush_metrics(
+    stats: &mut FeedStats,
+    slots: &BTreeMap<Slot, Slot>,
+    driver: &ReplayDriver,
+    oracle: &Oracle,
+    fork_choice: &Mutex<ForkChoice>,
+    tip: &AtomicU64,
+) {
+    emit_log(stats, slots, driver, oracle, fork_choice, tip, true);
+}
+
 fn maybe_log(
     stats: &mut FeedStats,
     slots: &BTreeMap<Slot, Slot>,
@@ -1645,7 +1699,20 @@ fn maybe_log(
     fork_choice: &Mutex<ForkChoice>,
     tip: &AtomicU64,
 ) {
-    if stats.last_log.elapsed() < LOG_CADENCE {
+    emit_log(stats, slots, driver, oracle, fork_choice, tip, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_log(
+    stats: &mut FeedStats,
+    slots: &BTreeMap<Slot, Slot>,
+    driver: &ReplayDriver,
+    oracle: &Oracle,
+    fork_choice: &Mutex<ForkChoice>,
+    tip: &AtomicU64,
+    force: bool,
+) {
+    if !force && stats.last_log.elapsed() < LOG_CADENCE {
         return;
     }
 
@@ -2049,6 +2116,54 @@ mod tests {
         assert_eq!(
             next_action(&fc, &slots, 100, supported),
             NextAction::Replay(101)
+        );
+    }
+
+    // --- Backlog #5: fatal-path metrics truthfulness ---
+
+    #[test]
+    fn mismatch_counter_is_emitted_at_reconciliation_time() {
+        // A fatal mismatch must be scrapeable IMMEDIATELY — the feed dies before
+        // the next periodic emission, so the old cadence-only path could leave
+        // the headline counter at 0 on the terminal scrape.
+        let (stakes, total) = stakes_10();
+        let mut oracle = Oracle::new(0, stakes, total);
+        let computed = Hash::new_from_array([2; 32]);
+        let cluster = Hash::new_from_array([1; 32]);
+        oracle.observe_computed(5, computed);
+        let mut reconcile = None;
+        for i in 0..6u8 {
+            reconcile = oracle.observe_cluster_vote(Pubkey::new_from_array([i; 32]), 5, cluster);
+        }
+        let r = reconcile.expect("6 of 10 voters (> 52%) reconciles");
+
+        let collector = bm_metrics::Collector::default();
+        let result = ::metrics::with_local_recorder(&collector, || check_reconcile(r, &oracle));
+        assert!(matches!(
+            result,
+            Err(ReplayFeedError::BankHashMismatch { slot: 5, .. })
+        ));
+        let out = collector.render();
+        assert!(
+            out.contains("bm_bankhash_mismatched_total 1"),
+            "mismatch counter must be emitted at reconciliation time, got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn fatal_halt_sets_bm_fatal_reason_and_both_flags() {
+        let exit = Arc::new(AtomicBool::new(false));
+        let fatal = Arc::new(AtomicBool::new(false));
+        let collector = bm_metrics::Collector::default();
+        ::metrics::with_local_recorder(&collector, || {
+            fatal_halt(&exit, &fatal, "bank_hash_mismatch");
+        });
+        assert!(exit.load(Ordering::Relaxed));
+        assert!(fatal.load(Ordering::Relaxed));
+        let out = collector.render();
+        assert!(
+            out.contains("bm_fatal{reason=\"bank_hash_mismatch\"} 1"),
+            "bm_fatal must carry the reason label, got:\n{out}"
         );
     }
 

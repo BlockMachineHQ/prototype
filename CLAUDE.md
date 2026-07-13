@@ -190,9 +190,12 @@ gauges; throughput `_svm_load_ns_total` + `_critical_path_dag_ns_total` →
 `load_fraction`/`dag_ceiling`, + `_feed_dispatch_ns_total` → the residual
 feed-thread-serial fraction after S2, the S4 target); **tip proxy** (`tip_slot`, `_support_stake_fraction`,
 `tip_slots_per_sec`); **bank hash** (`bankhash_matched_total`, `_mismatched_total`
-must stay 0, `_cluster_only_total`, `_pending`, `_cluster_disagreements_total` —
-NOTE: a slot computed but never reconciled is counted nowhere, the audit P0-1
-coverage gap); **overlay** (`overlay_hot_accounts`,
+must stay 0 — emitted AT reconciliation time so a fatal mismatch is scrapeable
+on the terminal state, `_cluster_only_total`, `_pending`,
+`_cluster_disagreements_total` — NOTE: a slot computed but never reconciled is
+counted nowhere, the audit P0-1 coverage gap); **fatal flag** (`bm_fatal{reason}`
+set to 1 the moment the feed declares a fatal halt; the feed also force-flushes
+all counters on every exit path); **overlay** (`overlay_hot_accounts`,
 `_flush_backlog`, `_slots_committed_total`, read-path `_get_hot/_get_base_total` +
 `_base_cache_hit/_miss/_evicts/_seed_total` (`_seed` = durable accounts handed to the
 read cache on hot-map eviction — the warm hand-off), delta tier `_delta_segments` +

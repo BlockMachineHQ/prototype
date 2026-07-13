@@ -150,13 +150,18 @@ pub fn install(addr: SocketAddr) -> std::io::Result<MetricsServer> {
     MetricsServer::spawn(addr, collector)
 }
 
+/// The atomic-registry `Recorder`. Public so other bm crates' TESTS can drive
+/// the real facade path deterministically (`metrics::with_local_recorder` +
+/// [`Collector::render`]) — e.g. asserting a fatal-path counter is scrapeable
+/// (Backlog #5). Production use is only ever via [`install`].
 #[derive(Clone, Default)]
-pub(crate) struct Collector {
+pub struct Collector {
     registry: Arc<Registry>,
 }
 
 impl Collector {
-    pub(crate) fn render(&self) -> String {
+    /// Render the Prometheus exposition text for the current registry state.
+    pub fn render(&self) -> String {
         self.registry.render()
     }
 }

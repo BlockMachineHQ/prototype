@@ -10,6 +10,14 @@ compact live-status page.
 
 ## 2026-07-13
 
+- **Fatal-path metrics truthfulness landed** (Backlog Phase 1 #5 — Phase 1
+  complete) — `bm_bankhash_mismatched_total` is emitted AT reconciliation time
+  (not only at the 10 s cadence, where a fatal halt could scrape as 0), a new
+  `bm_fatal{reason}` gauge is set the moment the feed declares a fatal halt
+  (bank_hash_mismatch / svm_panic / ambiguous_parent / …), and the feed
+  force-flushes all periodic counters on every exit path (fatal, epoch halt,
+  external exit, channel disconnect). `bm-metrics::Collector` is now public
+  for deterministic cross-crate metric tests.
 - **Checkpoints without `running_state` are now rejected** (Backlog Phase 1 #3,
   P0-6) — store schema bumped v6→v7 (`running_state` mandatory; a pre-v7
   `state.bin` fails at open → rebuild), and the resume path refuses a

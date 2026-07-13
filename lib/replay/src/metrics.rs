@@ -58,6 +58,11 @@ pub const REPLAY_SVM_LOAD_NS: &str = "bm_replay_svm_load_ns_total";
 pub const REPLAY_SVM_LOAD_COUNT: &str = "bm_replay_svm_load_count_total";
 pub const REPLAY_SCHEDULE_LEVELS: &str = "bm_replay_schedule_levels_total";
 pub const REPLAY_EXEC_POOL_THREADS: &str = "bm_replay_exec_pool_threads";
+// Fatal-halt flag, labeled by cause (`bm_fatal{reason=...}`). Set to 1 the
+// moment the feed declares a fatal divergence — BEFORE process exit — so the
+// final scrape shows WHY even though the headline counters' periodic emission
+// may never run again (audit Backlog #5).
+pub const BM_FATAL: &str = "bm_fatal";
 
 // ---- vote-driven fork choice (confirmation-gated selection) ----
 pub const FORKCHOICE_CONFIRMED_TIP: &str = "bm_forkchoice_confirmed_tip";
@@ -291,13 +296,17 @@ pub fn describe() {
         "Seconds since the replay frontier last advanced (benign during confirmation waits; a wedge near STALL_WEDGE_TIMEOUT=180s)"
     );
 
+    describe_gauge!(
+        BM_FATAL,
+        "1 when the replay feed declared a fatal halt, labeled by reason (bank_hash_mismatch, svm_panic, ambiguous_parent, ...); absent otherwise"
+    );
     describe_counter!(
         BANKHASH_MATCHED,
         "Bank hashes reconciled against cluster votes"
     );
     describe_counter!(
         BANKHASH_MISMATCHED,
-        "Bank-hash mismatches (must stay 0; fatal)"
+        "Bank-hash mismatches (must stay 0; fatal). Emitted AT reconciliation time on the fatal path, not only at the periodic cadence"
     );
     describe_counter!(
         BANKHASH_CLUSTER_ONLY,

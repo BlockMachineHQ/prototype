@@ -71,5 +71,8 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Local Collector for asserting fatal-path metric emission (Backlog #5) via
+# `metrics::with_local_recorder` — no global recorder, tests stay independent.
+bm-metrics = { workspace = true }
 solana-keypair = { workspace = true }
 solana-signer = { workspace = true }

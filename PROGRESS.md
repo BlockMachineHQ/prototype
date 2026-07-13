@@ -22,10 +22,11 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 ## NOW
 
-Backlog Phase 1 in progress. Remaining:
-
-1. Emit mismatch counter at reconciliation time + `bm_fatal{reason}`; flush
-   terminal counters on feed exit.
+**Backlog Phase 1 is complete** (items 1–5, this change-set). Next up —
+Phase 2 (trustworthy frontiers), starting with the executed /
+oracle-reconciled / durable frontier split (P0-1), or a fresh baseline soak on
+the hardened head (promotion gates 3–6) to re-scope S4 — decide at session
+start.
 
 ## Backlog (living)
 
@@ -39,7 +40,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 - [x] 2. Proactive explicit epoch halt before any boundary attempt (P0-6; plan gate 7)
 - [x] 3. Reject forward checkpoints lacking `running_state`; bump checkpoint schema (P0-6)
 - [x] 4. Correct the §7.1 docs + code comments before any new soak claim (`97fa368`/`df5a155`/`b141d26`)
-- [ ] 5. Emit mismatch counter at reconciliation time + `bm_fatal{reason}`; flush terminal counters on feed exit
+- [x] 5. Emit mismatch counter at reconciliation time + `bm_fatal{reason}`; flush terminal counters on feed exit
 
 **Phase 2 — trustworthy frontiers**
 - [ ] 6. Executed / oracle-reconciled / durable frontiers; retain computed hashes until reconciled; poison store on mismatch beyond durable-valid (P0-1)
