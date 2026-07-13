@@ -49,6 +49,16 @@ compact live-status page.
   ([report](2026-07-14-verified-gossip-vote-smoke.md),
   [design](../design/vote-driven-fork-choice.md)).
 
+- **T-line host A/B: T1 confirmed, T2 NO-GO; `seal-soak` now runs `wip-replay-seal`
+  (`e884be4`) on the host** — live swap on the warm store (core soak clean-stopped
+  rc=0 @ `432717879`, seal build clean-resumed, ~295-slot gap caught up in ~280 s,
+  `mismatched=0` with oracle state carried over). T1: finalize 22–25 → 7.4 ms/slot
+  (~3.3× down, byte-identity oracle-proven). T0: tx-DAG ceiling only ~5–6% above
+  the entry-DAG ceiling (3.53 vs 3.32 at tip) → the per-tx scheduler port is not
+  justified; T3 prep pipeline promoted (~30 ms/slot stateless prep + the new
+  `harvest_votes` catch-up-scaling finding, 9.5 → 24–27 ms/slot when buffered
+  deep). Numbers: `docs/design/replay-seal-throughput.md` "Host A/B (2026-07-14)".
+
 - **Seal-throughput T-line opened (`wip-replay-seal`, rebased onto `wip-core`) — T0+T1
   landed** — a fresh 224-slot live sample (execute wall 84% of a ~250 ms timed
   wall; realized 2.49× of a 3.40× entry-DAG ceiling; finalize 23.7 ms serial) plus

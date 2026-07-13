@@ -103,9 +103,10 @@ Reference worktree `/Users/aniket/Projects/Solana/agave-4.1`
   pending-oracle bincode.
 
 Exit gate: one host run; re-rank T1–T3 from `txdag_ceiling` and the residue
-split.
+split. **Done — see "Host A/B (2026-07-14)" below; verdict: T2 NO-GO, T3
+promoted.**
 
-### T1 — Parallel lattice fold at freeze ✅ LANDED (host A/B pending)
+### T1 — Parallel lattice fold at freeze ✅ LANDED + host-validated (2026-07-14)
 
 `driver.rs::mix_slot_delta` now computes the slot's delta lt-hash in parallel
 128-pubkey chunks on the exec pool (idle at freeze — the slot's handlers have
@@ -115,14 +116,17 @@ vote-timestamp mirror stays a serial pre-pass (per-pubkey net values; order
 across distinct pubkeys is irrelevant). **Byte-identical by the lattice's
 commutative/associative element-wise wrapping add — the same property agave's
 own parallelism relies on**; the vote oracle proves it on host. Expected:
-`finalize_slot` 23.7 → single-digit ms/slot.
+`finalize_slot` 23.7 → single-digit ms/slot. **Measured: 7.4 ms/slot at tip
+(~3.3× reduction, ~16 ms/slot recovered), `mismatched=0` — byte-identity
+oracle-proven.**
 
 Rider (T0-gated): if `checkpoint_seal_ns` or the finalize-internal checkpoint
 serialization (full bincode of the ≤512-entry bank-hash chain per slot,
 `driver.rs::finalize_slot`) measures large, make it incremental — bm-own
-persistence, no protocol surface.
+persistence, no protocol surface. **Measured small (0.6–1.2 ms/slot) — rider
+not needed.**
 
-### T2 — Per-transaction task granularity (the structural lever, T0-gated)
+### T2 — Per-transaction task granularity — ❌ NO-GO (T0 measured the gap at ~5–6%)
 
 Align the scheduler to agave's actual granularity (§1 above): per-tx tasks with
 monotone ids; per-address usage queues pre-built during the Phase-1 sanitize
@@ -137,7 +141,14 @@ for A/B. Proceed **only if** T0's measured `txdag_ceiling` gap justifies the
 risk; watch per-batch overhead multiply (program-cache replenish per single-tx
 batch — agave pays this too, with cooperative loading).
 
-### T3 — S4 cross-slot prep pipeline (re-scoped from T0/T2 data)
+**Verdict (2026-07-14 host measurement, below): the per-entry lock unions give
+away only ~5–6% of DAG parallelism (`txdag_ceiling` 3.53 vs `dag_ceiling` 3.32
+at tip; cumulative 156.3 vs 165.8 ms/slot critical path over 1,135 slots). The
+1.39 tx/entry prediction held — a structural port of per-tx tasks cannot buy
+more than that ceiling gap. NO-GO; revisit only if mainnet entry batching
+changes materially.**
+
+### T3 — S4 cross-slot prep pipeline (PROMOTED — next up, re-scoped from T0 data)
 
 Prep-ahead of **stateless** work only, on parent-contiguous buffered slots into
 a bounded look-ahead: deshred, hash/sanitize, lock-set builds, verify spawn.
@@ -147,6 +158,13 @@ non-canonical slot is discarded, never fatal. Hides take (4.0) + sanitize (11.2)
 + locks + part of the harvest residue. Inherits the salvage notes in
 `wip-replay-execute-path.md` S4.
 
+T0 sharpened the target list (per-slot, at tip): sanitize 14.9 + `dag_calc` 5.9
++ take 5.0 + `entry_locks` 3.9 = **~30 ms/slot of stateless prep** T3 can hide,
+plus the harvest finding below: `harvest_votes` scales with buffered depth
+(9.5 ms/slot at tip → **24–27 ms/slot during deep catch-up**, exactly when
+capacity matters most) — bounding/amortizing the descendant peek belongs in T3's
+scope.
+
 ### T4 — Config-parity riders
 
 `limit_to_load_programs = false` (agave `bank.rs:4164`; also the P1 fidelity
@@ -154,13 +172,56 @@ item, Backlog #15); read-cache budget toward agave's 3.0/3.1 GB default where
 host RAM allows; confirm the W2.1 seed path on a saturating soak
 (`base_cache_seed_total` is still 0 on every run to date).
 
+## Host A/B (2026-07-14): T0 verdict + T1 validation
+
+Nuremberg host (12 cores, Jito loopback ingress), same warm store, live swap:
+**A** = the promoted zero-RPC wip-core build (`ee9b2b2`, docs-only delta from
+`6d6517a`), **B** = `wip-replay-seal` `e884be4`. A was clean-stopped
+(`soak_finish rc=0`, final slot 432,717,879); B clean-resumed at the exact same
+slot, caught up the ~295-slot swap gap in ~280 s, and continues as the T-line
+soak (`seal-soak` tmux). B evidence window: slots ~432,717,880–432,719,014+
+(epoch 1001), 1,135 slots at sample time, `mismatched=0` among oracle-reconciled
+(10,418 matched cumulative — the persisted oracle state carried across the swap).
+
+**A-side (at tip, gate-limited, 16×10 s windows):** 2.40–2.51 slots/s; per-slot
+execute 165–200 ms, **finalize 22–25 ms**, sanitize 10–12, take 4–6, prepare
+~0.5; `dag_ceiling` 3.1–4.6, realized 2.3–3.0, load_fraction 0.29–0.33;
+feed_dispatch 17.8–23.5 ms/slot.
+
+**T1 (parallel freeze fold): CONFIRMED.** finalize 6.7 ms/slot mid-catch-up,
+7.4 ms/slot at tip — ~3.3× down, ~16 ms/slot recovered; bank hashes
+byte-identical by oracle.
+
+**T0 (tx-DAG ceiling): T2 NO-GO.** Cumulative critical path over 1,135 slots:
+tx-DAG 156.3 ms/slot vs entry-DAG 165.8 ms/slot — the per-entry lock unions
+give away only **~5.7%** (at-tip window `txdag_ceiling` 3.53 vs `dag_ceiling`
+3.32, +6.2%; mid-catch-up 3.90 vs 3.77, +3.4%). The 1.39 tx/entry prediction
+held: agave's per-tx task granularity has almost nothing to recover on mainnet
+entry shapes at entry-batch execution.
+
+**T0 (residue itemization), per-slot [cumulative / at-tip window]:**
+`harvest_votes` 10.3 / 9.5 (but 24–27 during deep catch-up — scales with
+buffered depth, the one new structural finding); `dag_calc` 5.8 / 5.9;
+`entry_locks` 3.5 / 3.9; `oracle_reconcile` 1.4 / 1.2; `checkpoint_seal`
+0.6 / 1.2 (Backlog #6 cost is real but small — no T1 rider needed);
+`housekeeping` ~0.06.
+
+**Caveat:** B's catch-up ran 2.7→3.4 slots/s on a cold-restarted read cache
+(higher `svm_load`), so this swap is **not** a like-for-like capacity A/B
+against the 2026-07-14 warm-cache ~4.0 slots/s sample; the T1 gain shows up in
+the finalize wall, not yet in net catch-up rate.
+
+**Re-ranked plan:** T2 out; **T3 is next** (~30 ms/slot of stateless prep +
+the harvest catch-up scaling); T4 riders unchanged.
+
 ## Exit gate
 
 S5 criterion, re-cited with the P0-1 qualification: on a heavy-traffic host soak
 — sustained sealing ≥ 1.5× observed cluster peak, `buffered_slots` deep/stable,
 `mismatched=0` among oracle-reconciled slots, reported with commit / hardware /
-ingress / slot range. Rough arithmetic: warm cache (~26% load fraction) + T1 +
-T2 + T3 ⇒ timed wall ~160–190 ms ≈ **5–6 slots/s** on the 12-core box; if T0
-measures a tx-DAG ceiling ≳5×, the 24–32-core envelope
-(`agave-parity-throughput.md` "Hardware envelope") becomes the remaining
-multiplier.
+ingress / slot range. Rough arithmetic (revised post-A/B, T2 out): warm cache
+(~26% load fraction) + T1 (measured −16 ms) + T3 (~30 ms of hidden prep + the
+harvest catch-up scaling) ⇒ timed wall ~180–200 ms ≈ **5 slots/s** on the
+12-core box. T0 measured the tx-DAG ceiling at ~3.5× (not ≳5×), so the
+24–32-core envelope (`agave-parity-throughput.md` "Hardware envelope") is
+bounded by the same entry-DAG ceiling, not unlocked by per-tx granularity.

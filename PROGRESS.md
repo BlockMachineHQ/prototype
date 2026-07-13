@@ -102,6 +102,15 @@ override.** The ongoing `vote-soak` was healthy at the latest one-hour aligned
 sample, but the unchecked validation gates below remain unchecked. This is not a
 core-soak pass and does not authorize promotion to `main`.
 
+**T-line T0/T1 host A/B completed on pre-rebase build `e884be4`.** The
+`core-norpc` soak was clean-stopped (rc=0, slot `432717879`) and the seal build
+clean-resumed the same store (oracle state carried over, ~295-slot gap caught up
+in ~280 s, `mismatched=0`). T1 confirmed (finalize ~3.3× down), T2 measured
+NO-GO (tx-DAG ceiling only ~5–6% above entry-DAG), T3 promoted — numbers in
+`docs/design/replay-seal-throughput.md` "Host A/B (2026-07-14)". The host later
+returned to the `wip-core` `vote-soak`; only one bm consumes the Jito loopback at
+a time.
+
 ## Backlog (living)
 
 Seeded from [audit §9](docs/reports/2026-07-13-full-implementation-audit.md)
