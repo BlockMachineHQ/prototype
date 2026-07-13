@@ -9,11 +9,10 @@ oracle state, clean shutdown, and clean restart.
 ## Build and setup
 
 - Validated source: local `wip-core` `d632efd` plus the Phase-2 worktree patch;
-  the exact executable hashes below pin both deployed binaries. The landed source
-  is the implementation commit containing this report. Its final pre-commit
-  hardening (bootstrap-lifecycle lock, deterministic oracle-vote ordering,
-  attempt-all poison evidence, and oracle stake-context binding) is locally
-  tested but was not in these host binaries.
+  the exact executable hashes below pin both deployed binaries. Landed source:
+  `ccc328b`. Its final pre-commit hardening (bootstrap-lifecycle lock,
+  deterministic oracle-vote ordering, attempt-all poison evidence, and oracle
+  stake-context binding) is locally tested but was not in these host binaries.
 - Initial smoke release SHA-256:
   `018f825a00bac51d7f4019d8ea5dbf9be79a35be88c5f7b2fcb6f3056a3d96b2`.
 - Final exact-SIGKILL/Jito release SHA-256 (same functional patch plus the final

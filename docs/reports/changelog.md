@@ -20,7 +20,8 @@ compact live-status page.
   and literal SIGKILL recovery with `mismatched=0`. A continuing Jito sample
   exercised 1,725 promotions / zero prefetch faults and explicitly counted three
   unreconciled age-outs; its ~0.3 slots/s catch-up margin is throughput evidence,
-  not a completed catch-up gate ([report](2026-07-13-phase2-cow-oracle-smoke.md)).
+  not a completed catch-up gate (`ccc328b`,
+  [report](2026-07-13-phase2-cow-oracle-smoke.md)).
 
 ## 2026-07-13
 
