@@ -42,6 +42,13 @@ const PROBE_PARALLELISM: usize = 4;
 const SPEED_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const READ_BUF: usize = 1024 * 1024;
 
+/// Publish terminal progress as soon as an archive has been consumed
+/// successfully. The periodic reader update can miss 100% when a small stream
+/// finishes between its two-second samples.
+pub(super) fn mark_download_complete(kind: &'static str) {
+    gauge!(DOWNLOAD_PCT, "kind" => kind).set(100.0);
+}
+
 // PROBE_PARALLELISM caps concurrent probes so we don't drown the local
 // downlink. Under contention each probe under-reports absolute throughput,
 // but the relative ranking is preserved as long as contention is symmetric,
@@ -224,3 +231,19 @@ fn probe_one(agent: &ureq::Agent, url: &str) -> Option<u64> {
     Some((bytes as f64 / secs / 1024.0) as u64)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completed_download_is_reported_at_100_percent() {
+        let collector = bm_metrics::Collector::default();
+        ::metrics::with_local_recorder(&collector, || mark_download_complete("incremental"));
+
+        assert!(
+            collector
+                .render()
+                .contains("bm_download_pct{kind=\"incremental\"} 100\n")
+        );
+    }
+}

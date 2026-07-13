@@ -25,6 +25,11 @@ compact live-status page.
 
 ## 2026-07-13
 
+- **Snapshot progress terminal-sample fix on `wip-norpc`** — successful full
+  and incremental stream consumption now publishes `bm_download_pct=100`
+  immediately, instead of leaving a stale sub-100 value through base indexing
+  when EOF fell between the reader's two-second samples.
+
 - **`lib/rpc` + `shred-probe` + `fork-probe` deleted** (`wip-norpc`, follow-up
   to the zero-RPC bootstrap) — the probes were snapshot-free and RPC was their
   only leader/stake source; `bm` no longer links any JSON-RPC client. The

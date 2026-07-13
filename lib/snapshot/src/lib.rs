@@ -280,6 +280,7 @@ pub fn fetch_and_unpack(
             // consumer, merge dedups max-slot across them.
             let full = fetch::open_stream(&agent, *addr, &full_filename, min_kbps, "full")?;
             let out_full = unpack::unpack_archive(full, tx, manifest_tx.as_ref())?;
+            fetch::mark_download_complete("full");
             // Now that the full is in hand, re-resolve the FRESHEST incremental
             // (base_slot == full.slot) and stream that — not the file named at
             // discovery, which has typically rolled away ~17 min later. This
@@ -372,7 +373,9 @@ fn stream_latest_incremental(
                         incremental_slot = name.slot,
                         "streaming freshest incremental",
                     );
-                    return unpack::unpack_archive(reader, tx, None);
+                    let out = unpack::unpack_archive(reader, tx, None)?;
+                    fetch::mark_download_complete("incremental");
+                    return Ok(out);
                 }
                 Err(e) => {
                     tracing::warn!(peer = %pubkey, %addr, error = %e, "incremental not served here; trying next peer/bucket");
