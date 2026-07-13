@@ -19,7 +19,7 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `wip-core-norpc` | `6d6517a` (validated code `ee9b2b2`) | 4.1.1 | Merged into `wip-core` (fast-forward); retire once nothing further is pending. |
 | `wip-norpc` | `ca32a9e` | 4.1.1 | Preserved source line for the zero-RPC bootstrap, probe/RPC deletion, and terminal download-progress fix. |
 | `wip-replay-seal` | `6e8a23c` (implementation `d03bc0d`) | 4.1.1 | **Active parallel line.** T1 parallel freeze fold confirmed (~3.3× finalize reduction); T2 per-tx scheduler NO-GO (~5–6% ceiling gap). T3 bounded static prep/harvest/DAG offload + T4 `limit_to_load_programs=false` are implemented and locally green; host A/B is next after `vote-soak` frees the single Jito loopback. Merge only after that validation passes. |
-| `wip-replay-seal-core-rebase` | worktree | 4.1.1 | **Review candidate.** Rebase of the T-line onto `wip@6d92601`; T3/T4 are present and the prune-safe harvest correction + combined verification are pending. `wip-replay-seal` remains untouched until review → `docs/design/replay-seal-throughput.md`. |
+| `wip-replay-seal-core-rebase` | `db108ff` | 4.1.1 | **Review candidate.** Rebase of the T-line onto `wip@6d92601`; T3/T4 are present and the prune-safe harvest correction + combined verification are pending. `wip-replay-seal` remains untouched until review → `docs/design/replay-seal-throughput.md`. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
