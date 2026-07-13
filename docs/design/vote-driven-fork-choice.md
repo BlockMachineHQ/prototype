@@ -6,6 +6,21 @@ consolidated into `lib/shred/src/fork_choice.rs`). The original design + researc
 below is preserved; the "Implementation as landed" section at the end records
 what was actually built and where it deviated from this plan.
 
+> **As-built corrections (2026-07-13,
+> `../reports/2026-07-13-full-implementation-audit.md`):**
+> - The confirmation gate counts **raw, execution-unverified vote transactions**
+>   harvested from buffered descendant blocks (P0-2) — signatures and vote-state
+>   are not verified before they weight fork choice.
+> - The landed identity is **slot-only** (P0-10): there is no per-`(slot, hash)`
+>   tally in the live gate (the early exact-`(slot,hash)` latch wedged mainnet and
+>   was replaced by the hash-agnostic subtree-weight latch), so duplicate block
+>   *versions* of a slot cannot be represented or disambiguated.
+> - Fork choice and the manifest are **mandatory** today — the "Optional, not
+>   mandatory" deviation below is obsolete; there is no legacy lowest-child
+>   fallback path.
+> - "Confirmed" throughout means bm's **52% duplicate-confirmation latch**, not
+>   Solana's ~2/3-stake `confirmed` commitment level.
+
 Branch history: `vote-driven-fork-choice` carried only the wedge-detection
 backstop (commit `f70b218`); the fork-choice work landed on
 `fork-choice-confirmed-replay`.
@@ -324,7 +339,9 @@ buffered).
 
 - **`lib/shred/src/fork_choice.rs` (new).** Slot-keyed `ForkChoice`: latest-vote
   subtree weight with subtract-on-change + lower-slot tiebreak, plus a monotone
-  per-`(slot, hash)` 52% duplicate-confirmation tally mirroring `oracle.rs`. API:
+  per-`(slot, hash)` 52% duplicate-confirmation tally mirroring `oracle.rs`
+  *(historical — the landed gate is hash-agnostic/slot-only; see the as-built
+  corrections banner above)*. API:
   `insert`, `add_vote`, `set_root`, `confirmed_child`, `heaviest_child`,
   `is_confirmed`, `confirmed_chain_from_root`, `confirmed_tip`. 10 unit tests.
 - **`lib/shred/src/window.rs`.** `peek_entries(slot)` decodes a complete slot
@@ -356,9 +373,10 @@ buffered).
 - **Confirmation tally is self-contained** in `fork_choice.rs` rather than
   factored out of the oracle, leaving the validated oracle byte-untouched
   (§5.5).
-- **Optional, not mandatory.** Fork choice is `Option`: when stake/bank-hash
-  data is absent (no manifest), there is nothing to confirm against, so the feed
-  falls back to legacy lowest-child selection and repair to the blind probe.
+- **Optional, not mandatory.** *(Obsolete — fork choice and the manifest are
+  mandatory today; the legacy lowest-child fallback was removed.)* Fork choice
+  was `Option`: when stake/bank-hash data was absent (no manifest), the feed
+  fell back to legacy lowest-child selection and repair to the blind probe.
 - **Vote source** is buffered descendant blocks only (the gossip supplement of
   §3b was not added). Streaming the confirmed-state output (lib/wire) is out of
   scope — the confirmed-slot point is internal, observable via metrics/logs.

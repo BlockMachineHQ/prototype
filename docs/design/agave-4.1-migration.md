@@ -4,6 +4,10 @@
 **Status:** **LANDED + HOST-SOAKED PASS** — a ~20.5 h Jito cold-start soak held `lag=0`
 at the tip with `mismatched=0` across 178 k slots
 (`docs/reports/2026-07-09-agave-4.1-jito-soak.md`); this is now the running baseline.
+*(Scope: `mismatched=0` means zero mismatches among **oracle-reconciled** slots on
+that build — coverage is not total, and replay config still carries a P1 parity bug:
+`limit_to_load_programs: true` at `driver.rs:1384` where Agave replay uses `false`.
+See `../reports/2026-07-13-full-implementation-audit.md`, P0-1 + §5.)*
 **Touches:** `Cargo.toml` (all agave pins + a new `[patch.crates-io]`), `Cargo.lock`,
 `lib/replay/src/driver.rs`, `lib/replay/src/feed.rs`, `lib/shred/src/prefilter.rs`,
 `bin/bm/src/leaders.rs`; plus a one-function fork of agave
@@ -122,7 +126,12 @@ can never enter a replayed block. bm reproduces the reachable subset agave appli
 via the **public** `layout` getters: the shred-version match + the `(root, max_slot]`
 slot window (`lib/shred/src/prefilter.rs`, `should_discard_shred` local fn). The
 deferred structural checks (variant/index-bounds/FEC-set/erasure/parent-offset) need
-the sealed getters and are covered downstream. bm keeps its own `PREFILTER_*`
+the sealed getters. **Correction (2026-07-13 audit §3.4): they are NOT covered
+downstream** — the window accepts a data index past an established `last_index`,
+accepts a first `LAST_SHRED_IN_SLOT` below `highest_seen`, and does not check
+conflicting coding erasure configs. Sigverify/FEC/deshred still reject anything
+hash-affecting, but the structural-filter parity gap is real and tracked in
+`../reports/2026-07-13-full-implementation-audit.md`. bm keeps its own `PREFILTER_*`
 counters in place of the now-private `ShredFetchStats` fields.
 
 ### 4.2 FEC recover → forked public wrapper (essential, so no subset)

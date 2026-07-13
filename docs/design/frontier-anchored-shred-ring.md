@@ -15,6 +15,22 @@ death-spiral did **not** recur under a 7.8k-slot lag excursion + a repair-only
 (spool-to-tip is PRESERVED) and `docs/design/agave-parity-throughput.md` (the
 throughput-margin lever, W3/W5).
 
+> **As-built corrections (2026-07-13,
+> `../reports/2026-07-13-full-implementation-audit.md`):**
+> - **"Bounded" bounds only the primary data map**: `ram_bytes` excludes FEC
+>   buffers/coding payloads/metadata/channel envelopes, and Zone H can exceed the
+>   budget without limit; there is no disk cap.
+> - **The disk spill/promotion tier is host-unvalidated**: the 2026-07-05 soak
+>   held `window_bytes=0` throughout, so the overflow path never exercised under
+>   load. Window I/O transitions are not transactional (`take_slot` removes
+>   metadata before the disk read; promotion pops its hint before I/O and doesn't
+>   requeue on error).
+> - The `bm_shred_zone_c_disk_bytes` gauge below **does not exist**; the actual
+>   disk-overflow gauge is `bm_shred_window_bytes`.
+> - **P0-7:** completion-hint trimming can permanently strand complete blocks
+>   (`feed.rs` trim vs `window.rs` hint set).
+> - **P0-8:** `--shreds-dir` is recursively deleted on open, unchecked.
+
 ---
 
 ## 1. The invariant

@@ -2,10 +2,15 @@
 
 **Subject:** what indexes a replay stage actually needs from a shred store, expressed as pseudo-code over the read path. This is the requirement that motivated the shred-store design — but pinned down to the *minimum* replay touches, so we don't rebuild more of Agave's Blockstore than replay needs.
 
-**Status:** design note (still useful as the index-requirements rationale). The
-indexes it distills were implemented in `lib/shred/src/window.rs` (`ShredWindow`);
-fork choice and rooting — listed below as "a later milestone" — have since landed
-(always-on, `lib/shred/src/fork_choice.rs`). Pseudo-code is illustrative, distilled
+**Status: SUPERSEDED — archived as the index-requirements rationale**
+(2026-07-13). The durable shred store this note motivated was retired: the
+current window (`lib/shred/src/window.rs`, the frontier-anchored resident ring —
+`../design/frontier-anchored-shred-ring.md`) is **ephemeral** — it deletes its
+`--shreds-dir` directory on open and persists nothing across restarts. The
+*index requirements* distilled below remain valid and are implemented by
+`ShredWindow`; fork choice and rooting — listed below as "a later milestone" —
+have since landed (always-on, `lib/shred/src/fork_choice.rs`). Pseudo-code is
+illustrative, distilled
 from Agave 4.x (`agave/ledger/src/blockstore.rs`, `blockstore_meta.rs`,
 `core/src/replay_stage.rs`). File:line citations are to the local agave checkout.
 

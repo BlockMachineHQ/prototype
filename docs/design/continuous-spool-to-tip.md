@@ -3,6 +3,14 @@
 **Branch:** `wip-storage` (retired — landed).
 **Status:** LANDED (default behavior, validated by the 2026-07-05 soak — the feed keeps
 the forward prefilter window open to the live tip each iteration, `feed.rs::forward_prefilter_max`).
+
+> **As-built notes (2026-07-13,
+> `../reports/2026-07-13-full-implementation-audit.md`):** the `--shred-disk-cap`
+> flag referenced in §3 **no longer exists** (the resident-ring window replaced the
+> disk-capped window). Known handoff gap (audit §3.4): at spool→feed handoff only
+> the *prefilter* root advances; if `bank_slot < window.root()` the window warns but
+> `record_payload` permanently ignores slots ≤ its root, leaving that gap
+> unrepairable in the window.
 **Supersedes:** the "run deep-frontier bootstrap repair during the download" piece
 of `docs/design/fast-catchup-bootstrap.md` (§5.6, §6). The turbine-spool-during-
 download premise from that doc stands; only its repair-during-download component
@@ -116,7 +124,9 @@ lags the true shred tip by only a few slots); tightening it is a one-const chang
 
 ### Deliberately NOT done
 
-- **No disk-cap coupling / auto-sizing.** The spool does not approach the disk cap
+- **No disk-cap coupling / auto-sizing.** *(Historical — `--shred-disk-cap` was
+  retired with the disk-capped window; the resident ring has no disk cap.)* The
+  spool does not approach the disk cap
   during bootstrap, so the forward window is left free; `--shred-disk-cap` is
   whatever the operator sets. The disk-cap guard is already frontier-safe (tolerates
   overage, never evicts above `root`), so if we ever *do* approach the cap that is

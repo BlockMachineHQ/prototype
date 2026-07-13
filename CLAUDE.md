@@ -62,7 +62,8 @@ to ~10–40 ms), and **S2** moved commit onto the handler threads (off the feed 
 path). A ~19 h / **170 k-slot live-mainnet soak held `lag=0` at the tip with
 `mismatched=0`**, and transient tx spikes were absorbed with bounded ~70-slot wobbles
 (vs a prior 7.8 k-slot excursion). **D1 then removed the commit path's parent reads**
-(`6e3a901`, soak-gated): each writable account's pre-slot state is captured at SVM
+(`6e3a901` — implemented + unit-tested, NOT yet separately host-soaked at current
+head): each writable account's pre-slot state is captured at SVM
 load via the agave `inspect_account` port, deleting the per-write parent `store.get`
 (~13% of all store reads) — salvaged from the retired `wip-replay-optimize` line. The
 residual serial cost is the **~10–13% feed-dispatch loop**

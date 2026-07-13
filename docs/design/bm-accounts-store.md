@@ -13,8 +13,18 @@
 > single atomic `<db>/state.bin` (bank_slot + checkpoint blobs + delta snapshot)
 > written **only at SIGINT** (`persist_on_shutdown`), with `meta/` marker files for
 > the reuse probe; the manifest is persisted as a raw blob to `<db>/manifest.bin`.
-> Store schema is **v5**. `bin/store-lt-check` was deleted; rocksdb survives only as
+> `bin/store-lt-check` was deleted; rocksdb survives only as
 > a transitive `solana-ledger` dep (the `=0.24.0` pin stays, now inert).
+>
+> **Superseded since (2026-07-13):** the **append-only delta described below is
+> retired** — it grew unbounded (419 GB SIGBUS) and was replaced by the **bounded
+> slab/free-list delta** (`bounded-slab-delta.md`), which reuses slots in place
+> and unlinks drained segments. Store schema is now **v6** (not v5). Consequence
+> (audit P0-4, `../reports/2026-07-13-full-implementation-audit.md`): because the
+> live delta mutates in place, a `state.bin` older than the current mmap state is
+> **unsafe to resume from** after an unclean exit — durability is strictly
+> Ctrl+C-only. Also note: the "pure-pipe" streaming extract is the **network**
+> path; the local-archive path still lands and deletes archives.
 
 ## The problem
 

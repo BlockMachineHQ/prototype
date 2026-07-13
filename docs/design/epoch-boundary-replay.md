@@ -50,6 +50,25 @@
 > replay*, so a restored `state.bin` references deleted segment files (`Segment::open`
 > ENOENT, `delta.rs:608`), and an old boundary drifts out of repair range. The durable
 > validation path is a **fresh cold-start live soak to the next boundary**.
+>
+> **Audit corrections (2026-07-13,
+> `../reports/2026-07-13-full-implementation-audit.md`, P0-6).** **No
+> epoch-boundary bank hash has ever matched** — 998→999 validated E1 ingest only
+> (it halted at the E2b guard before computing any epoch-999 hash), and 1000→1001
+> mismatched on `StakeHistory`. Treat `StakeHistory` as the *single known* cause,
+> not the proven-only cause, until a full boundary write-set audit passes. Beyond
+> it, three confirmed defects: **(B)** `advance_epoch` rotates only driver-internal
+> state — the **oracle**, **fork choice**, and **gossip-tip estimator** keep the
+> startup epoch's stakes (wrong weights + denominator after a boundary — a
+> protocol-safety issue), the SVM epoch-stake callbacks return zero-valued trait
+> defaults, and the driver's `epoch_total_stake` uses the leader-schedule epoch's
+> map where Agave uses `epoch_stakes[E+1]`. **(C)** the advance fires only inside
+> the 180 s wedge branch, which requires a non-empty completion buffer — at a
+> boundary with an empty buffer, next-epoch shreds fail sigverify and the condition
+> never becomes true (circular wait; 1000→1001 avoided it only via stale buffered
+> hints). Also: active partitioned rewards do **not** survive resume
+> (`RewardStatus` always resets to `Inactive`), and legacy checkpoints without
+> `running_state` silently fall back to snapshot capitalization/block-height.
 
 ## Why this is hard (and why it wedged live)
 

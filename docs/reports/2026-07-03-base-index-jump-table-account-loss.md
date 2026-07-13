@@ -1,5 +1,14 @@
 # Bank-hash divergence RCA: base-index jump-table silently drops accounts (2026-07-03)
 
+> **Correction (2026-07-13,
+> `2026-07-13-full-implementation-audit.md` P0-1):** the "Fallout" claim below
+> that the durable seal is deferred past oracle reconciliation — "a divergent
+> slot is **never committed**" — does not describe the code as it stands. Seal
+> can precede reconciliation (reconcile is retroactive when votes arrive late),
+> a slot can seal without ever being reconciled, and computed-only hashes are
+> pruned silently. The RCA itself (the jump-table account-loss bug + the `narrow`
+> fix) stands unchanged.
+
 A Jito-ingress cold-start replay **halted on a bank-hash mismatch at slot
 `430321630`** (`actual=75iaq…`, `expected=5pwy4…`). The divergence is
 **deterministic** — it reproduced the identical wrong hash on every re-replay —

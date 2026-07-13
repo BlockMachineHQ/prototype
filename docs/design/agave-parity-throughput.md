@@ -5,7 +5,10 @@
 > freeze) + W2 (base read cache) shipped (`631dc2b`); **W4 (the continuous-dataflow
 > unified scheduler) shipped and is default-on** (`a96553d`, 2026-06-28 —
 > `REPLAY_SCHEDULER=bsp` keeps the old level-barrier path only for A/B). All measured
-> on the Nuremberg host with `mismatched=0`. **W2 was the headline: replay ~0.8 →
+> on the Nuremberg host with `mismatched=0` (zero mismatches among
+> **oracle-reconciled** slots on those builds — coverage is not total, see
+> `../reports/2026-07-13-full-implementation-audit.md` P0-1). **W2 was the headline:
+> replay ~0.8 →
 > ~3.45 slots/s (~5×), past the ~2.5/s cluster rate.** On 2026-06-29 a fresh Jito
 > cold-start reached and held `replay_lag_slots = 0` at the tip
 > (`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`).

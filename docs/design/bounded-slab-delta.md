@@ -1,5 +1,17 @@
 # Bounded slab delta — the storage soak fix
 
+> **Status (2026-07-13): LANDED** (branch `wip-storage`, retired; store schema
+> **v6**; 24 h host soak 2026-07-04 — capacity plateaued, 98.8% slot reuse).
+> Two as-built qualifications (audit
+> `../reports/2026-07-13-full-implementation-audit.md`):
+> **(1)** "bounded" is a **workload reuse-plateau**, not a hard capacity bound —
+> a workload with an ever-growing live set still grows the delta (the disk-runway
+> guard is the actual hard stop). **(2)** The `state.bin` snapshot/restore is
+> valid **only across a clean Ctrl+C exit** (P0-4): in-place slot reuse + segment
+> unlink invalidate any older snapshot, and `commit_slot` is not failure-atomic,
+> so an unclean exit must fall back to a pristine open — the persisted snapshot is
+> not a crash checkpoint.
+
 Implementation branch: `wip-storage`.
 
 This is intended as a one-shot implementation plan: land the bounded delta,

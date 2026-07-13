@@ -1,5 +1,16 @@
 # Soak: frontier-anchored shred ring PASSES; repair-only survives a Jito crash (2026-07-05)
 
+> **Corrections (2026-07-13,
+> `2026-07-13-full-implementation-audit.md`):** (1) bm's repair is **not** "a
+> verbatim agave port" — it is a faithful subset (wire format + sign-then-splice
+> match agave and are test-pinned) that omits agave's block-id/duplicate-version
+> protocol and ancestor-hash service (P0-10). (2) `mismatched=0` below means zero
+> mismatches among **oracle-reconciled** slots on that build; it does not prove
+> canonical coverage of every replayed slot (P0-1 — slots can seal without ever
+> reconciling). (3) The soak also never exercised the ring's disk spill/promotion
+> tier (`window_bytes=0` throughout). The liveness result — no death-spiral,
+> repair-only carrying the full ingest load — stands unchanged.
+
 A ~19 h Jito-ingress soak on `wip @ b5c0288` (the frontier-anchored resident shred
 ring, `70fbede`). **The soak's primary goal — validate that the resident ring kills
 the 2026-07-04 shred-window death-spiral — PASSED.** It also, unplanned, exercised

@@ -12,6 +12,13 @@
 > `wip-wire` (steps 1/2a/2b built: `lib/stream` + the tap wiring) was retired
 > 2026-07-10; its unmerged code survives at the **local tag `archive/wip-wire`**
 > (pre-4.1.1 base — expect overlay/driver conflicts when porting the tap wiring).
+>
+> **Correction (2026-07-13 audit, P0-1):** the `seal_slot` tap fires **before**
+> oracle reconciliation — a sealed slot's hash may never be reconciled at all —
+> so state served off this tap is **not oracle-verified** until P0-1 is fixed.
+> Any "verified stream" claim must wait on that. Fidelity figures in this doc
+> (`bankhash_mismatched=0`) mean zero mismatches among oracle-reconciled slots
+> (`../reports/2026-07-13-full-implementation-audit.md`).
 
 bm replays mainnet to bit-identical confirmed account state (`bankhash_mismatched=0`
 across the 2026-06-30 soak's 75,863 slots), and the storage soak fix

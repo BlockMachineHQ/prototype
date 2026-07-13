@@ -1,5 +1,13 @@
 # 2026-07-09 — Full-codebase cleanup & contention audit
 
+> **Scope correction (2026-07-13):** the "**no fidelity bugs**" verdict below is
+> scoped to what this audit examined (line-level protocol-port review of
+> `fees.rs`/`bankhash.rs` etc. at `a429527`, pre-D1). It is superseded by
+> `2026-07-13-full-implementation-audit.md`, which confirmed 10 P0 blockers —
+> several fidelity-relevant (oracle coverage P0-1, unverified fork-choice votes
+> P0-2, missing status cache P0-3) — that were outside this audit's
+> cleanup/contention scope.
+
 **Scope:** all ~23k lines on `wip` @ `a429527` (6 crate sweeps + a dedicated
 concurrency deep-dive + a docs-vs-code audit), cross-referenced against
 `/Users/aniket/Projects/Solana/agave-4.1` before judging any protocol path.

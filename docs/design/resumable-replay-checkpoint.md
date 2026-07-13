@@ -7,10 +7,18 @@
 > `{accounts(K), checkpoint(K)}` is gone with rocksdb. The mmap store persists the
 > checkpoint blobs + delta snapshot in a single atomic `<db>/state.bin` written
 > **only at SIGINT** (`persist_on_shutdown`), i.e. durability is **Ctrl+C-only** —
-> there is no per-slot durable commit. A `kill -9` resumes from the last clean
-> `state.bin`, else re-extracts. Store schema landed at **v5** (the "v4" note below,
-> and the whole §"Design" `WriteBatch`/CF-keys plan, are historical). The *resume
-> seed selection* (checkpoint vs pristine vs fail-fast, §5) survives unchanged.
+> there is no per-slot durable commit. **A `kill -9` does NOT safely resume from
+> the last clean `state.bin`** (P0-4 in
+> `../reports/2026-07-13-full-implementation-audit.md`): with the bounded
+> slab/free-list delta, slot reuse + segment unlink mutate the mmap state
+> underneath any older `state.bin`, and `commit_slot` is not failure-atomic — so
+> after an unclean exit the prior `state.bin` is stale/unsafe and the only safe
+> fallback is a pristine open or re-extract. The ~9 s restart figure is a
+> **warm-cache** measurement; a cold reopen still eagerly maps ~500 k files.
+> Store schema is now **v6** (bounded slab delta; the "v4" note below, the v5
+> reference, and the whole §"Design" `WriteBatch`/CF-keys plan are historical).
+> The *resume seed selection* (checkpoint vs pristine vs fail-fast, §5) survives
+> unchanged.
 
 ## Objective
 

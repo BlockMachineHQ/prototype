@@ -6,7 +6,9 @@
 > stabilize the plain confirmed replay substrate with all landed optimizations: fresh
 > cold start, catch-up, tip hold, repair-only recovery, clean resume, and explicit safe
 > handling of the known epoch-boundary edge. Only after that soak should S4 be scoped
-> from fresh measurements. **F2 remains deferred (blocked)**; epoch-boundary completion
+> from fresh measurements. **F2 remains deferred** (the "blocked" rationale below is
+> obsolete — `loaded_accounts_data_size()` is public in the 4.1.1 SVM, 2026-07-13
+> audit §5); epoch-boundary completion
 > is its own future `wip-epoch` line.
 > Supersedes the forward proposal in `agave-parity-throughput.md` (the measured
 > record + arithmetic); this doc is the ordered execution plan. W1+W2+W4 landed
@@ -261,7 +263,10 @@ on what the wall actually looks like.
 
 ### Interleaved fidelity (rides alongside S1–S4)
 
-- **F2 — block cost-limit check** (audit gap #3): **DEFERRED (blocked, documented).**
+- **F2 — block cost-limit check** (audit gap #3): **DEFERRED.** *(Correction,
+  2026-07-13 audit §5: the "blocked" rationale below is obsolete — the
+  `loaded_accounts_data_size()` accessor is public in the 4.1.1 SVM, so a faithful
+  port is unblocked; it stays deferred as a non-hash gate.)*
   A faithful port of agave's `check_block_cost_limits` uses
   `CostModel::calculate_cost_for_executed_transaction`, which needs each tx's
   **actual `loaded_accounts_data_size`**. In agave that value is surfaced only via

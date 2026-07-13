@@ -216,8 +216,13 @@ wrong hashes count       -> InvalidTickHashCount
 ```
 
 Because both constants are cluster-wide, the sum of `num_hashes` values across all entries
-in a slot equals `hashes_per_tick * ticks_per_slot`. This fixed total is "one slot of
-elapsed time," checkable by any validator.
+in a slot equals `hashes_per_tick * ticks_per_slot` — **when the slot immediately
+follows its parent**. The accounting is actually **cumulative tick height**, not a
+fixed per-slot sum: a block built after K skipped slots carries the ticks for those
+skipped slots too (its tick count covers `(K+1) * ticks_per_slot`), which is what
+agave's `verify_ticks` checks against `bank.tick_height()`. (bm's S1 port originally
+assumed the fixed per-slot sum and false-halted on a cluster-skipped slot; the fix
+adopted the cumulative model — `lib/replay/src/feed.rs` `verify_ticks`.)
 
 Timing is approximate — it is tuned so one slot ≈ 400 ms at mainnet. The hash rate of the
 leader's CPU governs real latency, but correctness only cares about the cryptographic
