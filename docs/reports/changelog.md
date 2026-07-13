@@ -10,15 +10,25 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **Zero-RPC bootstrap merged into `wip-core` (fast-forward from `wip-core-norpc`
+  @ `ee9b2b2`)** — the exact combined build (Phase-2 crash/oracle containment +
+  the manifest-hook zero-RPC bootstrap, `142d1ff0…74bc39`) PASSED the basic
+  integration soak on the host: zero-RPC cold network fetch, mid-stream manifest
+  leader map, catch-up to `lag=0` pacing the cluster with `frontier_stall≈0`,
+  `mismatched=0`, clean Ctrl+C (`rc=0`, checkpoint persisted, no dirty marker) at
+  slot `432714812`, and warm resume with restored oracle state and no divergence
+  ([report](2026-07-14-core-norpc-integration-soak.md)). The full `wip-core`
+  promotion matrix (multi-hour hold, repair-only, fault matrix, CI) remains.
+
 - **Phase 2 + zero-RPC integration rebased on `wip-core-norpc`** — code head
   `a5bd616` combines `wip-core@8f851fb` with the three `wip-norpc` commits. The
   prior `e4a7b33` cold run reached `lag=0` with 8,833 reconciled matches and zero
   mismatches but exited `rc=1` on duplicate-identity detection; the later
-  Phase-2 Jito run confirmation-stalled at `432690360`. Neither is promotion
-  evidence for the combined build; its fresh basic soak is now the merge gate.
-  The integration gate also serialized three test-only global-epoch reclamation
-  cases after the default parallel suite exposed a nondeterministic extra-segment
-  assertion; production delta behavior is unchanged.
+  Phase-2 Jito run confirmation-stalled at `432690360`. Neither was promotion
+  evidence for the combined build. The integration gate also serialized three
+  test-only global-epoch reclamation cases after the default parallel suite
+  exposed a nondeterministic extra-segment assertion; production delta behavior
+  is unchanged.
 
 - **Backlog Phase 2 implemented; host fault smoke passed** — executed / exact-oracle /
   durable frontiers; pending-oracle checkpointing + successful-execution vote filter;

@@ -15,8 +15,8 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 |---|---|---|---|
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
 | `wip` | `6da63dc` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | Integration baseline: 4.1.1 migration, E0–E2b, D1, 2026-07-09 batches, docs truth pass. |
-| `wip-core` | `8f851fb` | 4.1.1 | **Active.** Backlog Phase 2 implemented (three frontiers, persisted oracle state, schema-v8 transactional/COW store, jump sidecars; item #10 rider). Local suite green; host smoke passed clean + literal SIGKILL recovery (3.17–4.22s reopen). The later Jito run confirmation-stalled and is not promotion evidence; full gates remain. |
-| `wip-core-norpc` | `a5bd616` | 4.1.1 | **Active integration.** Zero-RPC manifest-hook spool + gossip-tip anchor, probe/RPC deletion, and terminal per-archive progress rebased onto Phase 2. Basic merge gate: fresh cold start, `lag=0`, 30-minute tip hold, clean shutdown + warm resume, zero fatal/mismatch. |
+| `wip-core` | `ee9b2b2` | 4.1.1 | **Active.** Phase 2 crash/oracle containment + the zero-RPC manifest-hook bootstrap (fast-forwarded from `wip-core-norpc`). Basic integration soak PASSED (cold start → `lag=0` → stall-free tip hold → clean Ctrl+C rc=0 → warm resume, `mismatched=0`; [report](docs/reports/2026-07-14-core-norpc-integration-soak.md)). Full promotion gates (multi-hour hold, repair-only, fault matrix, CI) remain. |
+| `wip-core-norpc` | `ee9b2b2` | 4.1.1 | Merged into `wip-core` (fast-forward); retire once nothing further is pending. |
 | `wip-norpc` | `ca32a9e` | 4.1.1 | Preserved source line for the zero-RPC bootstrap, probe/RPC deletion, and terminal download-progress fix. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
@@ -38,17 +38,18 @@ child was on disk but remained at zero subtree stake for over 26 minutes while
 1,725 promotions, and zero prefetch faults. Preserve that as liveness evidence,
 not a catch-up or promotion pass; a recurrence blocks the integration merge.
 
-**In flight on `wip-core-norpc`** (worktree `../prototype-norpc`): zero-RPC
-bootstrap — the spool leader schedule now comes from the manifest captured
-mid-stream, the live tip from the gossip vote-tip proxy (adopted by phase 5 at
-hand-off); `lib/rpc` + `shred-probe` + `fork-probe` are deleted. Merge gate: a
-fresh cold start on the host (network-fetch path) with time-to-first-tip in
-seconds at spool start, `sigverify_no_leader`≈0 after the manifest lands, and
-a clean hand-off. The `e4a7b33` host run passed bootstrap/handoff, reached
-`lag=0` with 8,833 reconciled matches and zero mismatches, then exited `rc=1`
-after gossip detected a duplicate running identity; it did not prove clean
-resume. The exact combined `a5bd616` code now needs a fresh basic soak: cold
-bootstrap, `lag=0`, 30-minute tip hold, clean shutdown, and warm resume.
+**Zero-RPC bootstrap merged into `wip-core`** — the spool leader schedule comes
+from the manifest captured mid-stream, the live tip from the gossip vote-tip
+proxy (adopted by phase 5 at hand-off); `lib/rpc` + `shred-probe` + `fork-probe`
+are deleted. The combined build `ee9b2b2` PASSED the basic integration soak on
+the host (`142d1ff0…74bc39`): zero-RPC cold network fetch, manifest map installed
+mid-stream (`epochs=[1001, 1002]`), catch-up to `lag=0` pacing the cluster with
+`frontier_stall≈0`, `mismatched=0`, clean Ctrl+C (`rc=0`, checkpoint persisted,
+no dirty marker) at slot `432714812`, and a warm resume that reused the store,
+restored the pending oracle state, and continued without divergence
+([report](docs/reports/2026-07-14-core-norpc-integration-soak.md)). The full
+`wip-core` promotion matrix (multi-hour hold, repair-only recovery, the
+persistence-step/Nth-write fault matrix, CI suite) still remains.
 
 ## Backlog (living)
 
