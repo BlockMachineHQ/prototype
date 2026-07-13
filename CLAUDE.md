@@ -405,12 +405,15 @@ status cache is absent — no `AlreadyProcessed`/lock/v1/cost checks (P0-3);
 `limit_to_load_programs: true` where agave replay uses `false` (P1,
 `driver.rs:1384`); block cost limits unported (F2 — unblocked in 4.1.1,
 non-hash); epoch-stake SVM callbacks return trait defaults. The **epoch
-boundary is UNSUPPORTED**: the E0–E2+E2b machinery (swappable per-epoch
+boundary is UNSUPPORTED**: the feed halts CLEANLY **before** any boundary
+attempt (`feed.rs::halt_at_epoch_boundary` — a select-time guard plus a
+top-of-loop `frontier+1` check; no `advance_epoch`, no boundary hash, no stall,
+exit zero with reason). The E0–E2+E2b machinery (swappable per-epoch
 `EpochContext`, cross-boundary ingest + `advance_epoch`, partitioned rewards)
-exists and a boundary needing an unported reward gate halts loud, but boundary
-hashing still lacks at least the `StakeHistory` sysvar write
-(`Bank::update_stake_history`) plus a full boundary write-set audit — `wip-epoch`
-scope, `docs/design/epoch-boundary-replay.md`.
+exists but is unreachable from the feed; boundary hashing still lacks at least
+the `StakeHistory` sysvar write (`Bank::update_stake_history`) plus a full
+boundary write-set audit — `wip-epoch` scope,
+`docs/design/epoch-boundary-replay.md`.
 
 The four agave-parity fixes that got the first slots bit-identical (each a real
 divergence the oracle caught) — institutional knowledge, do not regress:

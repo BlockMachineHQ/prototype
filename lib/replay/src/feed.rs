@@ -459,7 +459,7 @@ fn run(
     // (the `[S, T0]` seed gap gates progress until repair fills it), but a seed
     // with no gap replays immediately rather than stalling until the next signal.
     trim_slots(&mut slots, driver.current_slot(), &mut stats);
-    if let Err(error) = replay_ready_slots(
+    match replay_ready_slots(
         &mut slots,
         &window,
         &driver,
@@ -474,9 +474,16 @@ fn run(
         &mut harvested,
         &tip,
     ) {
-        tracing::error!(%error, "replay feed halted — fatal divergence");
-        fatal_halt(&exit, &fatal);
-        return;
+        Ok(FeedControl::Continue) => {}
+        Ok(FeedControl::EpochBoundary { slot, epoch }) => {
+            halt_at_epoch_boundary(&driver, slot, epoch, &exit);
+            return;
+        }
+        Err(error) => {
+            tracing::error!(%error, "replay feed halted — fatal divergence");
+            fatal_halt(&exit, &fatal);
+            return;
+        }
     }
 
     // Wedge detection: the frontier's last-advance time lives in `stats` (updated
@@ -491,6 +498,17 @@ fn run(
 
     while !exit.load(Ordering::Relaxed) {
         counter!(REPLAY_HEARTBEAT).increment(1);
+        // Proactive epoch halt (audit P0-6): when the very next slot the frontier
+        // needs lies beyond the supported epoch, NO further supported work exists
+        // — halt now, empty completion buffer or not. Next-epoch shreds fail
+        // sigverify against the frozen leader schedule, so the old reactive path
+        // (which required a non-empty buffer AND a 180 s stall before even
+        // looking) could deadlock waiting on a completion that can never arrive.
+        let frontier_next = driver.current_slot().saturating_add(1);
+        if let Some(epoch) = driver.epoch_beyond_support(frontier_next) {
+            halt_at_epoch_boundary(&driver, frontier_next, epoch, &exit);
+            return;
+        }
         match rx.recv_timeout(RECV_TIMEOUT) {
             Ok(complete) => {
                 stats.completed_slots_seen += 1;
@@ -517,7 +535,7 @@ fn run(
                 }
 
                 trim_slots(&mut slots, driver.current_slot(), &mut stats);
-                if let Err(error) = replay_ready_slots(
+                match replay_ready_slots(
                     &mut slots,
                     &window,
                     &driver,
@@ -532,9 +550,16 @@ fn run(
                     &mut harvested,
                     &tip,
                 ) {
-                    tracing::error!(%error, "replay feed halted — fatal divergence");
-                    fatal_halt(&exit, &fatal);
-                    return;
+                    Ok(FeedControl::Continue) => {}
+                    Ok(FeedControl::EpochBoundary { slot, epoch }) => {
+                        halt_at_epoch_boundary(&driver, slot, epoch, &exit);
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "replay feed halted — fatal divergence");
+                        fatal_halt(&exit, &fatal);
+                        return;
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -591,50 +616,23 @@ fn run(
             let buffered_in_window = slots.range(current.saturating_add(1)..=hi).count();
             let first_gap = (current.saturating_add(1)..=hi).find(|s| !slots.contains_key(s));
 
-            // Epoch-boundary wall. If the slots the frontier needs to advance are in
-            // an epoch AFTER the snapshot epoch, bm cannot proceed: the leader
-            // schedule / FeatureSet / epoch stakes / rent are frozen for the snapshot
-            // epoch, so the next epoch's shreds don't even sigverify (they pile up as
-            // repair `sigverify_failed`, never inserting) and — even if ingested —
-            // would produce a wrong bank hash (no rewards / feature activation /
-            // epoch-stake recompute yet). This is the documented epoch-boundary limit
-            // (`wip-replay-epoch`), NOT a fidelity divergence (`mismatched=0`). Halt
-            // CLEANLY — set `exit` (not `fatal`) so main persists the last valid slot
-            // and exits ZERO — instead of wedging here indefinitely.
-            let boundary_epoch = driver
-                .epoch_beyond_support(current.saturating_add(1))
-                .or_else(|| first_gap.and_then(|g| driver.epoch_beyond_support(g)));
-            if let Some(new_epoch) = boundary_epoch {
-                // Try to ADVANCE the epoch (recompute feature set / stakes /
-                // leaders + extend shred sigverify). On success the loop continues
-                // and the new epoch's shreds begin verifying (repair refills the
-                // ones dropped before the schedule extended); replay then attempts
-                // the first new-epoch slot, running the partitioned-reward calc
-                // (E2, incl. the E2b delayed-commission snapshot) — any residual
-                // reward divergence is caught by the vote oracle.
-                if driver.advance_epoch(new_epoch) {
-                    tracing::info!(
-                        current_slot = current,
-                        new_epoch,
-                        "advanced replay to epoch {new_epoch}; extending ingest + attempting the \
-                         first slot (rewards/feature-activation writes pending)",
-                    );
-                    continue;
-                }
-                // No epoch-advance support wired (or stakes unavailable): fall back
-                // to the clean halt — set `exit` (not `fatal`) so main persists the
-                // last valid slot and exits ZERO. mismatched=0, NOT a divergence.
-                tracing::warn!(
-                    current_slot = current,
+            // Epoch-boundary wall, defense in depth (audit P0-6). The proactive
+            // top-of-loop guard already halts the moment `current + 1` crosses the
+            // boundary, and the select-time guard halts before a beyond-support
+            // slot is ever taken. This catches the residual stall shape: the first
+            // MISSING slot above the frontier lies in the next epoch (its shreds
+            // fail sigverify against the frozen leader schedule, so it can never
+            // arrive). Halt CLEANLY — no `advance_epoch` attempt (the E0–E2
+            // machinery stays parked for `wip-epoch`; attempting a boundary
+            // computes a bank hash that has never matched and turns a clean stop
+            // into a fatal mismatch).
+            if let Some(new_epoch) = first_gap.and_then(|g| driver.epoch_beyond_support(g)) {
+                halt_at_epoch_boundary(
+                    &driver,
+                    first_gap.expect("first_gap is Some when boundary detected"),
                     new_epoch,
-                    supported_epoch = new_epoch.saturating_sub(1),
-                    first_gap_above_frontier = ?first_gap,
-                    stalled_secs = stats.last_advance_at.elapsed().as_secs(),
-                    "replay reached an EPOCH BOUNDARY (epoch {new_epoch}) it cannot advance across \
-                     (no epoch source, or stakes unavailable). Halting CLEANLY at the last valid \
-                     slot; mismatched=0, NOT a divergence.",
+                    &exit,
                 );
-                exit.store(true, Ordering::Relaxed);
                 return;
             }
 
@@ -700,6 +698,63 @@ fn fatal_halt(exit: &Arc<AtomicBool>, fatal: &Arc<AtomicBool>) {
     exit.store(true, Ordering::Relaxed);
 }
 
+/// How a `replay_ready_slots` pass ended: nothing more is ready (keep running),
+/// or replay hit a protocol edge it must stop at CLEANLY (exit zero — not a
+/// divergence, so distinct from the `Err` fatal path).
+#[derive(Debug, PartialEq, Eq)]
+enum FeedControl {
+    Continue,
+    /// P0-6 proactive epoch halt: the confirmed canonical next slot lies in an
+    /// epoch beyond the supported one. Reported BEFORE the slot was taken or
+    /// prepared, so no `advance_epoch` ran and no boundary hash was computed.
+    EpochBoundary { slot: Slot, epoch: u64 },
+}
+
+/// The feed's next move at frontier `parent`: replay the duplicate-confirmed
+/// buffered child, stop at an epoch boundary bm cannot cross, or wait.
+/// `beyond` is `ReplayDriver::epoch_beyond_support`, injected so the decision
+/// composition (gate first, THEN the P0-6 boundary guard on the selected slot)
+/// is unit-testable without a driver.
+#[derive(Debug, PartialEq, Eq)]
+enum NextAction {
+    Replay(Slot),
+    EpochBoundary { slot: Slot, epoch: u64 },
+    Wait,
+}
+
+fn next_action(
+    fork_choice: &Mutex<ForkChoice>,
+    slots: &BTreeMap<Slot, Slot>,
+    parent: Slot,
+    beyond: impl Fn(Slot) -> Option<u64>,
+) -> NextAction {
+    match select_next(fork_choice, slots, parent) {
+        Some(slot) => match beyond(slot) {
+            Some(epoch) => NextAction::EpochBoundary { slot, epoch },
+            None => NextAction::Replay(slot),
+        },
+        None => NextAction::Wait,
+    }
+}
+
+/// Clean halt at an epoch boundary bm cannot cross (audit P0-6). Fires BEFORE
+/// the boundary slot is taken or prepared: no `advance_epoch` runs and no
+/// boundary bank hash is ever computed (none has ever matched — the
+/// `StakeHistory` boundary write is missing; multi-epoch replay is the future
+/// `wip-epoch` line). Sets `exit` (NOT `fatal`) so main persists the last
+/// valid slot and exits ZERO — `mismatched=0`, NOT a divergence.
+fn halt_at_epoch_boundary(driver: &ReplayDriver, slot: Slot, new_epoch: u64, exit: &AtomicBool) {
+    tracing::warn!(
+        current_slot = driver.current_slot(),
+        boundary_slot = slot,
+        new_epoch,
+        "replay reached an EPOCH BOUNDARY it cannot cross (boundary write set \
+         incomplete — wip-epoch scope). Halting CLEANLY at the last valid slot \
+         BEFORE any boundary attempt; mismatched=0, NOT a divergence.",
+    );
+    exit.store(true, Ordering::Relaxed);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replay_ready_slots(
     slots: &mut BTreeMap<Slot, Slot>,
@@ -715,15 +770,21 @@ fn replay_ready_slots(
     fork_choice: &Mutex<ForkChoice>,
     harvested: &mut HashSet<Slot>,
     tip: &AtomicU64,
-) -> Result<(), ReplayFeedError> {
+) -> Result<FeedControl, ReplayFeedError> {
     loop {
         let parent = driver.current_slot();
         // Confirmation-gated: harvest the confirming votes that live in buffered
         // descendant blocks before deciding, so the canonical child can cross 52%
         // and be selected this pass.
         harvest_votes(parent, window, slots, fork_choice, harvested);
-        let Some(slot) = select_next(fork_choice, slots, parent) else {
-            return Ok(());
+        let slot = match next_action(fork_choice, slots, parent, |s| {
+            driver.epoch_beyond_support(s)
+        }) {
+            NextAction::Replay(slot) => slot,
+            NextAction::EpochBoundary { slot, epoch } => {
+                return Ok(FeedControl::EpochBoundary { slot, epoch });
+            }
+            NextAction::Wait => return Ok(FeedControl::Continue),
         };
 
         slots.remove(&slot).expect("ready slot exists");
@@ -1947,6 +2008,48 @@ mod tests {
         fc.lock().unwrap().insert(101, 100);
         confirm(&fc, 101, 6);
         assert_eq!(select_next(&fc, &slots, 100), None);
+    }
+
+    // --- P0-6 proactive epoch halt (next_action composition) ---
+
+    #[test]
+    fn next_action_halts_before_a_beyond_support_slot_is_replayed() {
+        // The confirmed canonical child lies in the next epoch: the feed must
+        // report EpochBoundary — BEFORE take_slot/prepare, so no advance_epoch
+        // runs and no boundary bank hash is ever computed.
+        let (stakes, total) = stakes_10();
+        let fc = Mutex::new(ForkChoice::new(100, stakes, total));
+        let mut slots = BTreeMap::new();
+        slots.insert(101, 100);
+        fc.lock().unwrap().insert(101, 100);
+        confirm(&fc, 101, 6);
+        // Everything ≥ 101 is beyond the supported epoch.
+        let beyond = |s: Slot| (s >= 101).then_some(7u64);
+        assert_eq!(
+            next_action(&fc, &slots, 100, beyond),
+            NextAction::EpochBoundary {
+                slot: 101,
+                epoch: 7
+            }
+        );
+    }
+
+    #[test]
+    fn next_action_replays_supported_slots_and_waits_unconfirmed() {
+        let (stakes, total) = stakes_10();
+        let fc = Mutex::new(ForkChoice::new(100, stakes, total));
+        let mut slots = BTreeMap::new();
+        slots.insert(101, 100);
+        fc.lock().unwrap().insert(101, 100);
+        let supported = |_: Slot| None;
+        // Unconfirmed → Wait (the gate holds; the boundary guard never fires
+        // on a slot that was not selected).
+        assert_eq!(next_action(&fc, &slots, 100, supported), NextAction::Wait);
+        confirm(&fc, 101, 6);
+        assert_eq!(
+            next_action(&fc, &slots, 100, supported),
+            NextAction::Replay(101)
+        );
     }
 
     // --- verify_ticks (agave blockstore_processor.rs:1090) ---

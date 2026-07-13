@@ -635,8 +635,10 @@ impl ReplayDriver {
     }
 
     /// Wire the epoch-advance source before the feed starts (single-threaded
-    /// setup). Without it, `advance_epoch` declines and the feed clean-halts at a
-    /// boundary — the pre-epoch-boundary behavior.
+    /// setup). NOTE (P0-6 containment): the feed no longer calls `advance_epoch`
+    /// at all — it halts cleanly BEFORE any boundary attempt (no boundary bank
+    /// hash has ever matched). The source stays wired for the future `wip-epoch`
+    /// line, which re-enables the advance once the boundary write set is complete.
     pub fn set_epoch_source(&mut self, source: Arc<dyn EpochSource>) {
         self.epoch_source = Some(source);
     }
@@ -659,6 +661,10 @@ impl ReplayDriver {
     /// stakes (no update API), and the SVM epoch-stake callbacks still return
     /// trait defaults. No epoch-boundary bank hash has ever matched; full
     /// support is the `wip-epoch` line.
+    ///
+    /// UNCALLED on the core line (P0-6 containment): the feed halts cleanly
+    /// BEFORE any boundary attempt (`feed.rs::halt_at_epoch_boundary`) instead
+    /// of invoking this. Kept (with its E0–E2 machinery) for `wip-epoch`.
     pub fn advance_epoch(&self, new_epoch: u64) -> bool {
         let Some(source) = self.epoch_source.clone() else {
             return false;

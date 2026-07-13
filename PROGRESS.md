@@ -15,7 +15,7 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 |---|---|---|---|
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
 | `wip` | `b141d26` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | Integration baseline: 4.1.1 migration, E0–E2b, D1, 2026-07-09 batches, docs truth pass. |
-| `wip-core` | `b141d26` | 4.1.1 | **Active.** Stabilization target — currently `== wip` (docs commits only; zero hardening fixes yet; still carries executable E0–E2 code, so a boundary WILL be attempted until Backlog #2 lands). |
+| `wip-core` | `b141d26`+ | 4.1.1 | **Active.** Stabilization target — Backlog Phase 1 hardening in progress (P0-8 guard, proactive epoch halt landed; the E0–E2 code remains but is no longer reachable from the feed). |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
@@ -24,10 +24,8 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 Backlog Phase 1 in progress. Remaining, in order:
 
-1. Proactive explicit epoch halt — stop **before** any unsupported boundary
-   attempt: no 180 s stall, no `advance_epoch`, no boundary hash (P0-6).
-2. Reject forward checkpoints lacking `running_state`; bump checkpoint schema (P0-6).
-3. Emit mismatch counter at reconciliation time + `bm_fatal{reason}`; flush
+1. Reject forward checkpoints lacking `running_state`; bump checkpoint schema (P0-6).
+2. Emit mismatch counter at reconciliation time + `bm_fatal{reason}`; flush
    terminal counters on feed exit.
 
 ## Backlog (living)
@@ -39,7 +37,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 
 **Phase 1 — contain immediate hazards**
 - [x] 1. `--shreds-dir` guard: marker file + dedicated child dir + protected-path refusal (P0-8)
-- [ ] 2. Proactive explicit epoch halt before any boundary attempt (P0-6; plan gate 7)
+- [x] 2. Proactive explicit epoch halt before any boundary attempt (P0-6; plan gate 7)
 - [ ] 3. Reject forward checkpoints lacking `running_state`; bump checkpoint schema (P0-6)
 - [x] 4. Correct the §7.1 docs + code comments before any new soak claim (`97fa368`/`df5a155`/`b141d26`)
 - [ ] 5. Emit mismatch counter at reconciliation time + `bm_fatal{reason}`; flush terminal counters on feed exit
@@ -104,7 +102,7 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | P0-3 | No status cache (discarded at unpack); `AlreadyProcessed`/lock/v1/cost checks missing |
 | P0-4 | Stale `state.bin` unsafe after unclean exit (delta slot reuse/segment unlink); `commit_slot` not failure-atomic |
 | P0-5 | Snapshot download + manifest trusted, not verified |
-| P0-6 | Epoch: missing `StakeHistory` boundary write; external stake consumers never rotate (oracle/fork-choice/tip keep startup stakes; SVM callbacks return trait defaults); reactive-deadlock advance |
+| P0-6 | Epoch: missing `StakeHistory` boundary write; external stake consumers never rotate (oracle/fork-choice/tip keep startup stakes; SVM callbacks return trait defaults). **C-part contained 2026-07-13** (Backlog #2): the feed halts cleanly BEFORE any boundary attempt — no `advance_epoch`, no boundary hash, no 180 s stall/deadlock. A+B remain (`wip-epoch`) |
 | P0-7 | Completion-hint trimming can wedge a slot (lossy one-shot hints) |
 | P0-8 | **FIXED 2026-07-13** (Backlog #1): `open` deletes only its marked `window/` child; root/`$HOME`/unmarked dirs refused |
 | P0-9 | Unsupervised workers — a dead stage is silent, not fatal |

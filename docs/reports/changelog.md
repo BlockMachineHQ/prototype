@@ -10,6 +10,14 @@ compact live-status page.
 
 ## 2026-07-13
 
+- **Proactive epoch halt landed** (Backlog Phase 1 #2, P0-6 containment) — the
+  feed now stops CLEANLY **before** any unsupported boundary attempt: a
+  select-time guard refuses to take/prepare a beyond-support slot, a
+  top-of-loop guard halts the moment `frontier+1` crosses the boundary (no
+  180 s stall, no empty-buffer deadlock — the P0-6C edge), and the wedge
+  branch's `advance_epoch` attempt is removed (E0–E2 machinery stays parked
+  for `wip-epoch`). No boundary bank hash can be computed on the core line;
+  exit zero with an explicit reason (promotion gate 8).
 - **P0-8 `--shreds-dir` delete guard landed** (Backlog Phase 1 #1) —
   `ShredWindow::open` now only ever deletes a dedicated `window/` child it
   created (proven by an ownership marker); filesystem-root/`$HOME` paths and
