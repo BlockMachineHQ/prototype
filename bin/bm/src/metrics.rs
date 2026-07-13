@@ -4,7 +4,7 @@
 //! spool seed, and the gossip-derived cluster-tip proxy). Backend + `/metrics`
 //! server live in `bm-metrics`.
 
-use ::metrics::{describe_gauge, gauge};
+use ::metrics::{describe_counter, describe_gauge, gauge};
 
 // The coarse bootstrap-stage gauge + its `Phase` enum live in `bm-metrics` so
 // the snapshot pipeline can advance the middle stages (base-index, store-open)
@@ -23,6 +23,22 @@ pub const TIP_RECENT_VOTERS: &str = "bm_tip_recent_voters";
 pub const TIP_SUPPORT_VOTERS: &str = "bm_tip_support_voters";
 /// Fraction of frozen epoch stake backing the selected gossip-vote tip.
 pub const TIP_SUPPORT_STAKE_FRACTION: &str = "bm_tip_support_stake_fraction";
+/// Vote transactions drained by the verified gossip vote listener.
+pub const VOTELISTENER_DRAINED: &str = "bm_votelistener_drained_total";
+/// Drained vote transactions whose ed25519 signatures did not verify.
+pub const VOTELISTENER_SIGVERIFY_FAILED: &str = "bm_votelistener_sigverify_failed_total";
+/// Transactions rejected by sanitization/simple-vote shape or vote parsing.
+pub const VOTELISTENER_PARSE_FAILED: &str = "bm_votelistener_parse_failed_total";
+/// Verified votes rejected by the epoch-authorized-voter signer check.
+pub const VOTELISTENER_UNAUTHORIZED: &str = "bm_votelistener_unauthorized_total";
+/// Votes for an epoch other than fork choice's frozen stake epoch.
+pub const VOTELISTENER_UNSUPPORTED_EPOCH: &str = "bm_votelistener_unsupported_epoch_total";
+/// Verified, authorized, in-window votes fed to fork choice.
+pub const VOTELISTENER_APPLIED: &str = "bm_votelistener_applied_total";
+/// Verified votes dropped outside `(root, root + HARVEST_WINDOW]`.
+pub const VOTELISTENER_OUT_OF_WINDOW: &str = "bm_votelistener_out_of_window_total";
+/// Verified gossip vote listener loop heartbeat (100 ms nominal cadence).
+pub const VOTELISTENER_HEARTBEAT: &str = "bm_votelistener_heartbeat_total";
 
 pub fn set_bank_slot(slot: u64) {
     gauge!(BANK_SLOT).set(slot as f64);
@@ -60,5 +76,37 @@ pub fn describe() {
     describe_gauge!(
         TIP_SUPPORT_STAKE_FRACTION,
         "Fraction of frozen epoch stake backing the selected gossip-vote tip"
+    );
+    describe_counter!(
+        VOTELISTENER_DRAINED,
+        "Vote transactions drained from the in-process CRDS table"
+    );
+    describe_counter!(
+        VOTELISTENER_SIGVERIFY_FAILED,
+        "Gossip vote transactions rejected by full signature verification"
+    );
+    describe_counter!(
+        VOTELISTENER_PARSE_FAILED,
+        "Gossip transactions rejected by sanitization/simple-vote shape or vote parsing"
+    );
+    describe_counter!(
+        VOTELISTENER_UNAUTHORIZED,
+        "Signature-verified votes rejected because the supported epoch's authorized voter did not sign or the vote account is absent from that map"
+    );
+    describe_counter!(
+        VOTELISTENER_UNSUPPORTED_EPOCH,
+        "Gossip votes rejected because their voted slot is outside fork choice's frozen stake epoch"
+    );
+    describe_counter!(
+        VOTELISTENER_APPLIED,
+        "Verified authorized in-window gossip votes fed to fork choice"
+    );
+    describe_counter!(
+        VOTELISTENER_OUT_OF_WINDOW,
+        "Verified gossip votes dropped outside the fork-choice harvest window (catch-up safety)"
+    );
+    describe_counter!(
+        VOTELISTENER_HEARTBEAT,
+        "Verified gossip vote listener loop heartbeat (100 ms nominal cadence)"
     );
 }

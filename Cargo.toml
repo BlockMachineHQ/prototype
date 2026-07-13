@@ -73,6 +73,7 @@ solana-entry = "=4.1.1"
 # used by bin/bm's leader-schedule bootstrap. At the versions the rest of the
 # 4.1.1 stack resolves.
 solana-sdk-ids = "=3.1.0"
+solana-sanitize = "=3.0.1"
 solana-epoch-schedule = "=3.2.0"
 # AccountSharedData is what bin/bm hands `leaders::build` after materialising
 # stake/vote owner scans from bm-store. Clock has the bincode layout we

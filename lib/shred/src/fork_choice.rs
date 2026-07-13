@@ -53,6 +53,19 @@ use solana_pubkey::Pubkey;
 
 use crate::vote_tally::threshold_stake;
 
+/// How many slots above the replay frontier (the fork-choice root) votes are
+/// harvested/accepted each pass. A vote for slot S lands in its descendants
+/// S+1…S+~30, so to confirm the frontier's next child the harvest must reach a
+/// few tens of slots past it; 128 covers that with margin (incl. multi-slot skip
+/// runs) while bounding the per-pass peek scan. Shared by the feed's block-vote
+/// harvest AND the gossip vote listener's window gate: a gossip vote above
+/// `root + HARVEST_WINDOW` must be DROPPED, not fed — `add_vote` is
+/// latest-vote-only, so a far-ahead vote (live tip during catch-up) would pin
+/// each voter's `latest_vote` above the frontier and starve the gate of the
+/// nearby block-harvested votes that actually confirm it (`prev >= slot` makes
+/// them no-ops), wedging catch-up until a commit that can then never happen.
+pub const HARVEST_WINDOW: Slot = 128;
+
 pub struct ForkChoice {
     /// Replay frontier: the last committed (confirmed) slot. Votes/edges at or
     /// below it are irrelevant — bm has already moved past them.
@@ -332,9 +345,10 @@ impl ForkChoice {
                 && !self.confirmed.contains(&s)
                 && let Some(&parent) = self.parents.get(&s)
             {
-                let sibling_confirmed = self.children.get(&parent).is_some_and(|kids| {
-                    kids.iter().any(|c| *c != s && self.confirmed.contains(c))
-                });
+                let sibling_confirmed = self
+                    .children
+                    .get(&parent)
+                    .is_some_and(|kids| kids.iter().any(|c| *c != s && self.confirmed.contains(c)));
                 if !sibling_confirmed {
                     self.confirmed.insert(s);
                 }
@@ -501,6 +515,22 @@ mod tests {
         fc.add_vote(pk(0), 101); // stale: must not move stake back
         assert_eq!(fc.stake_at.get(&102).copied(), Some(10));
         assert_eq!(fc.stake_at.get(&101).copied().unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn gossip_then_harvest_duplicate_counts_once() {
+        let (stakes, total) = stakes_10();
+        let mut fc = ForkChoice::new(100, stakes, total);
+        fc.insert(101, 100);
+
+        // The verified gossip listener sees this vote first; later the same tx
+        // appears in a completed block and harvest_votes submits it again.
+        fc.add_vote(pk(0), 101);
+        fc.add_vote(pk(0), 101);
+
+        assert_eq!(fc.stake_at.get(&101).copied(), Some(10));
+        assert_eq!(fc.subtree_stake(101), 10);
+        assert_eq!(fc.latest_vote.get(&pk(0)), Some(&101));
     }
 
     #[test]

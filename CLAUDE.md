@@ -169,8 +169,13 @@ registry lookups). Cumulative counters increment the per-interval delta, so
 rate/throughput are PromQL-derived (`rate(bm_replay_slots_total)`).
 
 The gossip-native **tip proxy** reads vote txs already in the in-process CRDS
-table, stake-weights them by frozen epoch stakes, and emits a monotone frontier
-estimate — no RPC, no polling.
+table every 100 ms, stake-weights them by frozen epoch stakes, and emits a
+monotone frontier estimate — no RPC. A separate phase-5 **verified vote
+listener** drains CRDS at the same agave cadence, full-sigverifies each vote tx,
+requires the manifest epoch's authorized voter to be a signer, and feeds only
+votes from fork choice's frozen stake epoch in `(root, root+128]` (unsupported-
+epoch/far-ahead votes are dropped + counted so they cannot wedge catch-up's
+latest-vote accounting or be weighted by the wrong epoch).
 
 Metric families (prefix `bm_`): **bootstrap** (`phase` 0-9 coarse scalar +
 `stage_active{stage}` per-lane flags so concurrent stages — spool/gossip overlap
@@ -193,7 +198,9 @@ must stay 0, `shred_window_recovered_total`,
 gauges; throughput `_svm_load_ns_total` + `_critical_path_dag_ns_total` →
 `load_fraction`/`dag_ceiling`, + `_feed_dispatch_ns_total` → the residual
 feed-thread-serial fraction after S2, the S4 target); **tip proxy** (`tip_slot`, `_support_stake_fraction`,
-`tip_slots_per_sec`); three frontiers (`replay_executed_frontier`,
+`tip_slots_per_sec`); **verified vote listener** (`votelistener_{drained,
+sigverify_failed,parse_failed,unauthorized,unsupported_epoch,applied,
+out_of_window,heartbeat}_total`); three frontiers (`replay_executed_frontier`,
 `_oracle_reconciled_frontier`, `_durable_frontier`); **bank hash**
 (`bankhash_computed_total`, `_reconciled_total`, `_matched_total`, `_mismatched_total`
 must stay 0 — emitted AT reconciliation time so a fatal mismatch is scrapeable
@@ -225,6 +232,8 @@ bin/
     src/leaders.rs       build_from_epoch_stakes: vote-keyed LeaderSchedule from the manifest's frozen stakes.
     src/tip.rs           Gossip-vote tip proxy (no RPC): anchors the spool prefilter during bootstrap
                          (spawned at manifest capture, adopted by phase 5) + the replay lag/ETA gauges.
+    src/vote_listener.rs Phase-5 verified gossip votes: 100 ms CRDS drain, sanitized simple-vote tx sigverify +
+                         epoch-authorized signer check, supported-epoch + `(root, root+128]` gates → ForkChoice.
     src/metrics.rs       bm-binary metric names + the coarse bm_phase gauge.
                        (The snapshot-free shred-probe / fork-probe diagnostics were deleted with lib/rpc —
                        zero-RPC line; the old store-lt-check rocksdb-layout diagnostic was retired earlier.)
@@ -302,9 +311,9 @@ lib/
                          Arc<Mutex<>> between the feed and repair (here to avoid a dep cycle).
     src/vote_tally.rs    threshold_stake (52% DUPLICATE_THRESHOLD) + SlotConfirm (agave VoteStakeTracker), shared
                          by fork_choice's gate AND bm_replay::oracle. Cutoff defined once here. NOTE: the two
-                         consumers feed it differently-verified votes — the fork-choice gate counts raw,
-                         execution-unverified vote txs (audit P0-2); the oracle counts only sig-verified,
-                         successfully executed replay votes.
+                         consumers feed it differently-verified votes — fork choice gets a verified gossip
+                         supplement but still counts raw, execution-unverified descendant-block harvest votes
+                         (audit P0-2); the oracle counts only successfully executed replay votes.
   replay/              SVM replay over the snapshot store. Drives solana-svm directly (no litesvm). See "Replay fidelity".
     src/overlay.rs       OverlayStore — hot in-memory write buffer over the mmap base+delta + a bmReplayFlush worker.
                          get() reads hot-then-W2-cache-then-base; stage_commit queues a slot (zero-lamport write =
@@ -420,8 +429,8 @@ execute (agave `confirm_slot_entries` parity — the S1 line).
 
 **Known 1:1 gaps** are indexed in PROGRESS.md (Known-broken + Backlog), ranked
 in the audit. Load-bearing for day-to-day replay work: exact oracle coverage is
-explicitly bounded at 8192 slots (P0-1); fork choice still counts raw,
-execution-unverified votes (P0-2); the
+explicitly bounded at 8192 slots (P0-1); fork choice has a verified gossip-vote
+supplement but still counts raw, execution-unverified descendant votes (P0-2); the
 status cache is absent — no `AlreadyProcessed`/lock/v1/cost checks (P0-3);
 `limit_to_load_programs: true` where agave replay uses `false` (P1,
 `driver.rs:1384`); block cost limits unported (F2 — unblocked in 4.1.1,

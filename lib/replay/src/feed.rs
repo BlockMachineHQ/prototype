@@ -5,6 +5,9 @@ use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ::metrics::{counter, gauge};
+// HARVEST_WINDOW — the vote-acceptance window above the frontier — is defined
+// once in `bm_shred::fork_choice`, shared with the gossip vote listener's gate.
+use bm_shred::fork_choice::HARVEST_WINDOW;
 use bm_shred::{ForkChoice, ShredFilterState, ShredWindow, SlotComplete};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use rayon::prelude::*;
@@ -49,15 +52,14 @@ use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
 use crate::scheduler::Scheduler;
 
-const RECV_TIMEOUT: Duration = Duration::from_millis(500);
+/// Recv wait on the completion channel; also the gate-recheck cadence while the
+/// channel is idle. 100 ms (was 500) so a child confirmed by the gossip vote
+/// listener between SlotCompletes is committed within ~a tick instead of waiting
+/// for the next completion. Costless during catch-up (the channel is never idle
+/// there) and cheap at tip-hold (the Timeout pass re-peeks nothing — `harvested`
+/// guards — so it is one fork-choice lock + a window range scan).
+const RECV_TIMEOUT: Duration = Duration::from_millis(100);
 const LOG_CADENCE: Duration = Duration::from_secs(10);
-/// How many completed slots above the frontier to peek for confirming votes each
-/// selection pass. A vote for slot S lands in its descendants S+1…S+~30, so to
-/// confirm the frontier's next child the harvest must reach a few tens of slots
-/// past it; 128 covers that with margin (incl. multi-slot skip runs) while
-/// bounding the per-pass peek scan. Each completed slot is peeked at most once
-/// (tracked in `harvested`), so this caps confirmation *latency*, not total cost.
-const HARVEST_WINDOW: Slot = 128;
 /// Max (slot → parent) reorder hints buffered ahead of the replay frontier.
 /// Sized to hold a full parallel-bootstrap spool: replay starts at the snapshot
 /// slot `S` and must buffer every completed slot up to the live tip
@@ -608,7 +610,47 @@ fn run(
                     }
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            // Idle tick: re-check the commit gate anyway. Confirmation no longer
+            // arrives only via SlotComplete-triggered harvests — the gossip vote
+            // listener feeds fork choice asynchronously (100 ms cadence), so the
+            // frontier's child can confirm BETWEEN completions; without this pass
+            // a tip-hold commit would wait for the next completion (~a slot time).
+            // Bounded: this arm only fires when the channel was idle for
+            // RECV_TIMEOUT — never during catch-up (busy channel), where
+            // harvest_votes scales with buffered depth (T0 finding, 24-27 ms/slot
+            // deep) — and `harvested` guards every re-peek at tip-hold.
+            Err(RecvTimeoutError::Timeout) => {
+                if !slots.is_empty() {
+                    match replay_ready_slots(
+                        &mut slots,
+                        &window,
+                        &driver,
+                        &filter,
+                        &pool,
+                        &exec_pool,
+                        exec_thread_count,
+                        use_dataflow,
+                        &mut stats,
+                        &mut oracle,
+                        &fork_choice,
+                        &mut harvested,
+                        &tip,
+                    ) {
+                        Ok(FeedControl::Continue) => {}
+                        Ok(FeedControl::EpochBoundary { slot, epoch }) => {
+                            halt_at_epoch_boundary(&driver, slot, epoch, &exit);
+                            flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
+                            return;
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, "replay feed halted — fatal divergence");
+                            fatal_halt(&exit, &fatal, fatal_reason(&error));
+                            flush_metrics(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
+                            return;
+                        }
+                    }
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
@@ -967,8 +1009,10 @@ fn select_next(
 ///
 /// NOTE (audit P0-2): these votes are RAW and execution-unverified — the peeked
 /// blocks have not been replayed, so neither tx signatures nor vote-state
-/// transitions are checked before the vote weights fork choice. Agave weights
-/// fork choice from replayed (verified) votes; closing this is wip-core backlog.
+/// transitions are checked before the vote weights fork choice. The phase-5
+/// gossip listener now supplies a second, signature-verified + authorized-signer
+/// stream at 100 ms cadence, but this raw harvest remains the catch-up path;
+/// replacing it with successfully executed replay votes is still P0-2 backlog.
 fn harvest_votes(
     frontier: Slot,
     window: &ShredWindow,

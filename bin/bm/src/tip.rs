@@ -13,13 +13,16 @@ use solana_vote::vote_parser;
 
 use crate::metrics::{TIP_RECENT_VOTERS, TIP_SLOT, TIP_SUPPORT_STAKE_FRACTION, TIP_SUPPORT_VOTERS};
 
-const POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Drain cadence for the CRDS vote table — agave's gossip-consumer tick
+/// (`GOSSIP_SLEEP_MILLIS = 100`, `gossip/src/cluster_info.rs:99`, the cadence
+/// `ClusterInfoVoteListener::recv_loop` polls `get_votes` at). Was 5 s, which
+/// left the tip up to ~12 slots stale between samples.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const SLEEP_SLICE: Duration = Duration::from_millis(250);
 const VOTER_TTL: Duration = Duration::from_secs(30);
 const MIN_TIP_VOTERS: usize = 2;
 const TIP_STAKE_FRACTION: f64 = 0.02;
 const MAX_TIP_SLOTS_PER_SEC: f64 = 10.0;
-const TIP_ADVANCE_MARGIN_SLOTS: Slot = 32;
 
 #[derive(Clone, Copy)]
 struct VoterTip {
@@ -64,7 +67,7 @@ fn run(
         );
     }
     tracing::info!(
-        poll_secs = POLL_INTERVAL.as_secs(),
+        poll_ms = POLL_INTERVAL.as_millis() as u64,
         voter_ttl_secs = VOTER_TTL.as_secs(),
         min_voters = MIN_TIP_VOTERS,
         stake_fraction = TIP_STAKE_FRACTION,
@@ -171,16 +174,18 @@ fn estimate_tip(
     None
 }
 
+/// Rate-limit forward tip movement to `MAX_TIP_SLOTS_PER_SEC` (4× mainnet's
+/// ~2.5 slots/s — headroom, not lag), floored at 1 slot per tick so the tip can
+/// always creep. The first publish (previous == 0) bypasses the clamp. Purely
+/// elapsed-proportional: the old flat +32-slot per-tick margin was sized for 5 s
+/// ticks and would have allowed ~330 slots/s at the 100 ms cadence, gutting the
+/// outlier clamp `estimate_tip`'s support filter relies on.
 fn clamp_tip_advance(previous: Slot, candidate: Slot, elapsed: Duration) -> Slot {
     if previous == 0 || candidate <= previous {
         return candidate;
     }
-    let allowed = (elapsed.as_secs_f64() * MAX_TIP_SLOTS_PER_SEC) as Slot;
-    candidate.min(
-        previous
-            .saturating_add(allowed)
-            .saturating_add(TIP_ADVANCE_MARGIN_SLOTS),
-    )
+    let allowed = ((elapsed.as_secs_f64() * MAX_TIP_SLOTS_PER_SEC) as Slot).max(1);
+    candidate.min(previous.saturating_add(allowed))
 }
 
 fn publish_tip(tip_out: &AtomicU64, candidate: Slot) -> Slot {
@@ -188,7 +193,9 @@ fn publish_tip(tip_out: &AtomicU64, candidate: Slot) -> Slot {
     old.max(candidate)
 }
 
-fn sleep_interruptible(duration: Duration, exit: &AtomicBool) {
+/// Sliced sleep that wakes early on `exit`. Shared with the gossip vote
+/// listener (same 100 ms tick discipline).
+pub(crate) fn sleep_interruptible(duration: Duration, exit: &AtomicBool) {
     let start = Instant::now();
     while start.elapsed() < duration && !exit.load(Ordering::Relaxed) {
         std::thread::sleep(SLEEP_SLICE.min(duration.saturating_sub(start.elapsed())));
@@ -261,6 +268,21 @@ mod tests {
     #[test]
     fn clamps_only_after_first_publish() {
         assert_eq!(clamp_tip_advance(0, 10_000, Duration::from_secs(5)), 10_000);
-        assert_eq!(clamp_tip_advance(100, 10_000, Duration::from_secs(5)), 182);
+        assert_eq!(clamp_tip_advance(100, 10_000, Duration::from_secs(5)), 150);
+    }
+
+    #[test]
+    fn clamp_at_poll_cadence_allows_normal_slot_rate() {
+        // 100 ms tick: allowed = 1 slot (10 slots/s), floored at 1 — mainnet's
+        // ~2.5 slots/s (a candidate +1 per tick most ticks) passes unclamped,
+        // while a spoofed +10k jump crawls at the capped rate.
+        assert_eq!(clamp_tip_advance(100, 101, Duration::from_millis(100)), 101);
+        assert_eq!(
+            clamp_tip_advance(100, 10_000, Duration::from_millis(100)),
+            101
+        );
+        // Backward/equal candidates pass through untouched (publish_tip's
+        // fetch_max keeps the atomic monotone).
+        assert_eq!(clamp_tip_advance(100, 100, Duration::from_millis(100)), 100);
     }
 }

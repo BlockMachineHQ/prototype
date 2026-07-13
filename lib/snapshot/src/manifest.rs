@@ -41,6 +41,13 @@ pub struct ManifestSeed {
     /// Rebuilding the schedule from *live* accounts produces a different shuffle
     /// (every shred then fails sigverify), so consumers must use this.
     pub epoch_vote_stakes: HashMap<Epoch, Vec<(Pubkey, u64, AccountSharedData)>>,
+    /// Frozen per-epoch `vote_pubkey → authorized voter` from the same
+    /// `versioned_epoch_stakes` entries (agave `EpochStakes::epoch_authorized_voters`).
+    /// The gossip vote listener verifies each vote tx was signed by the epoch's
+    /// authorized voter before it may weight fork choice — the same check agave's
+    /// `ClusterInfoVoteListener::filter_verified_votes` performs
+    /// (`core/src/cluster_info_vote_listener.rs:548-555`).
+    pub epoch_authorized_voters: HashMap<Epoch, HashMap<Pubkey, Pubkey>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,19 +192,23 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
     let accounts_lt_hash =
         accounts_lt_hash.ok_or_else(|| anyhow!("manifest missing accounts_lt_hash"))?;
 
-    let epoch_vote_stakes = versioned_epoch_stakes
-        .into_iter()
-        .map(|(epoch, versioned)| {
-            let SnapshotVersionedEpochStakes::Current { stakes, .. } = versioned;
-            let votes = stakes
-                .vote_accounts
-                .vote_accounts
-                .into_iter()
-                .map(|(vote_pubkey, (stake, account))| (vote_pubkey, stake, account))
-                .collect();
-            (epoch, votes)
-        })
-        .collect();
+    let mut epoch_vote_stakes = HashMap::new();
+    let mut epoch_authorized_voters = HashMap::new();
+    for (epoch, versioned) in versioned_epoch_stakes {
+        let SnapshotVersionedEpochStakes::Current {
+            stakes,
+            epoch_authorized_voters: authorized_voters,
+            ..
+        } = versioned;
+        let votes: Vec<(Pubkey, u64, AccountSharedData)> = stakes
+            .vote_accounts
+            .vote_accounts
+            .into_iter()
+            .map(|(vote_pubkey, (stake, account))| (vote_pubkey, stake, account))
+            .collect();
+        epoch_vote_stakes.insert(epoch, votes);
+        epoch_authorized_voters.insert(epoch, authorized_voters);
+    }
 
     Ok(ManifestSeed {
         manifest_slot,
@@ -229,6 +240,7 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         leader_id: bank.leader_id,
         is_delta: bank.is_delta,
         epoch_vote_stakes,
+        epoch_authorized_voters,
     })
 }
 

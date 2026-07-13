@@ -8,9 +8,12 @@ what was actually built and where it deviated from this plan.
 
 > **As-built corrections (2026-07-13,
 > `../reports/2026-07-13-full-implementation-audit.md`):**
-> - The confirmation gate counts **raw, execution-unverified vote transactions**
->   harvested from buffered descendant blocks (P0-2) — signatures and vote-state
->   are not verified before they weight fork choice.
+> - The confirmation gate still counts **raw, execution-unverified vote
+>   transactions** harvested from buffered descendant blocks (P0-2). A 2026-07-14
+>   supplement now also drains gossip votes every 100 ms and requires full tx
+>   sigverify + the manifest epoch's authorized-voter signature before those
+>   votes weight fork choice. This improves tip-hold latency but does not close
+>   P0-2: the raw descendant harvest remains the catch-up source.
 > - The landed identity is **slot-only** (P0-10): there is no per-`(slot, hash)`
 >   tally in the live gate (the early exact-`(slot,hash)` latch wedged mainnet and
 >   was replaced by the hash-agnostic subtree-weight latch), so duplicate block
@@ -230,11 +233,12 @@ replayed). Two candidate sources:
   fork-choice/confirmation tracker. Robust: a vote for `S` lands in the immediate
   descendants `S+1, S+2, …`, only a hop or two away — no long contiguous chain
   required.
-- **Gossip CRDS votes (rejected as the primary signal).** The tip proxy already
-  reads these, but they are for slots near the live tip; rolling their stake down
-  to a fork hundreds of slots back requires a *gap-free* buffered chain from tip to
-  fork point, which catch-up (with repair holes) cannot guarantee. May be a useful
-  secondary signal later, not the basis.
+- **Gossip CRDS votes (rejected as the primary signal; landed later as a bounded
+  supplement).** These are for slots near the live tip; rolling their stake down
+  to a fork hundreds of slots back requires a *gap-free* buffered chain from tip
+  to fork point, which catch-up (with repair holes) cannot guarantee. The landed
+  supplement therefore accepts them only in `(root, root+128]`; farther votes are
+  dropped + counted, and descendant block votes remain the catch-up basis.
 
 Cost: peeking descendant votes means deshredding those blocks once for votes and
 again at replay (~2× deshred). Deshred is cheap relative to execute (~67% of wall
@@ -356,6 +360,17 @@ buffered).
   drops the highest (not lowest) buffered slot so a fork candidate is never
   stranded. New metrics: `bm_forkchoice_confirmed_tip`,
   `bm_forkchoice_tracked_slots`, `bm_replay_gate_waiting`.
+- **`bin/bm/src/vote_listener.rs` + `tip.rs` (2026-07-14 supplement).** A
+  phase-5 listener drains `ClusterInfo::get_votes` every 100 ms (agave
+  `GOSSIP_SLEEP_MILLIS`), sanitizes the simple-vote shape, full-sigverifies each
+  transaction, and requires the supported replay epoch's authorized voter to be
+  a signer before feeding `(voter, slot)` into fork choice. It drops/counts
+  unsupported-epoch votes (fork choice does not rotate stakes yet) and votes
+  outside `(root, root+128]`, so N+1/live-tip votes cannot be weighted with N's
+  stakes or pin `latest_vote` above a lagging catch-up frontier. The tip proxy
+  independently moved from 5 s to 100 ms sampling, and the feed's idle timeout
+  now rechecks the gate at 100 ms so asynchronous confirmations commit without
+  waiting for another `SlotComplete`.
 - **`lib/replay/src/oracle.rs`.** `vote_bank_hash_versioned` — ALT-free vote
   extraction from a raw `VersionedTransaction` (votes carry the vote account in
   static keys; v0 vote txs are skipped as a documented approximation).
@@ -378,9 +393,12 @@ buffered).
   mandatory today; the legacy lowest-child fallback was removed.)* Fork choice
   was `Option`: when stake/bank-hash data was absent (no manifest), the feed
   fell back to legacy lowest-child selection and repair to the blind probe.
-- **Vote source** is buffered descendant blocks only (the gossip supplement of
-  §3b was not added). Streaming the confirmed-state output (lib/wire) is out of
-  scope — the confirmed-slot point is internal, observable via metrics/logs.
+- **Vote source.** Buffered descendant blocks remain the primary/catch-up source;
+  the bounded verified gossip supplement described above now reduces tip-hold
+  confirmation latency. Agave itself uses gossip votes in confirmation tallies
+  but only replayed votes in `HeaviestSubtreeForkChoice`; because bm combines the
+  tally and subtree roles, gossip votes also steer repair prioritization. Streaming
+  confirmed-state output (lib/wire) remains out of scope.
 
 ### Not addressed (known follow-ups)
 

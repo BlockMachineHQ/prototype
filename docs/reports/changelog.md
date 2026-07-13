@@ -10,6 +10,15 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **Verified gossip votes supplement the `wip-core` fork-choice gate** — phase 5
+  now drains CRDS votes at agave's 100 ms cadence, sanitizes + full-sigverifies
+  each simple-vote tx, checks the supported replay epoch's authorized signer,
+  drops/counts unsupported-epoch or out-of-window votes, and wakes the idle feed
+  every 100 ms;
+  the tip proxy moved from 5 s to 100 ms sampling. Workspace tests pass; host
+  soak is pending, and P0-2 remains open because raw descendant-block harvest
+  votes still weight the gate ([design](../design/vote-driven-fork-choice.md)).
+
 - **Zero-RPC bootstrap merged into `wip-core` (fast-forward from `wip-core-norpc`
   @ `ee9b2b2`)** — the exact combined build (Phase-2 crash/oracle containment +
   the manifest-hook zero-RPC bootstrap, `142d1ff0…74bc39`) PASSED the basic

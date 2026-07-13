@@ -15,7 +15,7 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 |---|---|---|---|
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
 | `wip` | `6da63dc` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | Integration baseline: 4.1.1 migration, E0–E2b, D1, 2026-07-09 batches, docs truth pass. |
-| `wip-core` | `ee9b2b2` | 4.1.1 | **Active.** Phase 2 crash/oracle containment + the zero-RPC manifest-hook bootstrap (fast-forwarded from `wip-core-norpc`). Basic integration soak PASSED (cold start → `lag=0` → stall-free tip hold → clean Ctrl+C rc=0 → warm resume, `mismatched=0`; [report](docs/reports/2026-07-14-core-norpc-integration-soak.md)). Full promotion gates (multi-hour hold, repair-only, fault matrix, CI) remain. |
+| `wip-core` | `this commit` | 4.1.1 | **Active.** Phase 2 + zero-RPC baseline, now with the verified gossip-vote supplement: 100 ms CRDS drain, sanitized simple-vote tx sigverify + supported-epoch authorized-signer/window gates, 100 ms tip sampling, and idle feed gate rechecks. Workspace tests pass; host soak pending. P0-2 remains open because descendant-block harvest votes are still execution-unverified. |
 | `wip-core-norpc` | `ee9b2b2` | 4.1.1 | Merged into `wip-core` (fast-forward); retire once nothing further is pending. |
 | `wip-norpc` | `ca32a9e` | 4.1.1 | Preserved source line for the zero-RPC bootstrap, probe/RPC deletion, and terminal download-progress fix. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
@@ -51,6 +51,19 @@ restored the pending oracle state, and continued without divergence
 `wip-core` promotion matrix (multi-hour hold, repair-only recovery, the
 persistence-step/Nth-write fault matrix, CI suite) still remains.
 
+**Verified gossip votes now supplement the fork-choice gate (host soak next).**
+Phase 5 drains CRDS votes at agave's 100 ms cadence, sanitizes the simple-vote
+shape, fully verifies transaction signatures, requires the supported replay
+epoch's authorized voter to be a signer, and feeds only votes in
+`(root, root+128]` into fork choice. Unsupported-epoch/far-ahead votes are
+dropped + counted so they cannot be weighted with stale epoch stakes or poison
+`latest_vote` during catch-up;
+the existing descendant-block harvest remains the catch-up source. The tip proxy
+also samples at 100 ms (was 5 s), and the idle feed rechecks the gate every 100 ms
+so asynchronous confirmation does not wait for another `SlotComplete`. Unit +
+workspace tests pass. This narrows but does **not** close P0-2: raw,
+execution-unverified descendant votes still weight the gate.
+
 ## Backlog (living)
 
 Seeded from [audit §9](docs/reports/2026-07-13-full-implementation-audit.md)
@@ -71,7 +84,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 - [x] 8. Transactional `commit_slot` (reserve/write-all then publish-all); flush/persist errors → nonzero exit; lifecycle + open-store flocks; checksummed identity-bound schema-v8 envelope; bounded flush queue
 
 **Phase 3 — vote + canonical-chain inputs**
-- [ ] 9. Only verified/executed votes into fork choice (P0-2)
+- [ ] 9. Only verified/executed votes into fork choice (P0-2; verified gossip supplement landed, raw descendant-block harvest remains)
 - [x] 10. Filter oracle votes by execution success (Agave `find_and_send_votes` parity; both BSP + dataflow paths)
 - [ ] 11. Block identity (slot + Merkle-root/block-id) through window/completion/fork-choice/repair (P0-10)
 - [ ] 12. Rename the gate's output (duplicate-confirmed-style latch, not `confirmed`)
@@ -121,7 +134,7 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | # | Defect |
 |---|---|
 | P0-1 | **CONTAINED, coverage still bounded:** execution/seal can precede exact reconciliation, but computed hashes are no longer replay-root-pruned; pending state survives restart, 8192-slot age-outs are explicit/counted, and retroactive mismatch blocks/poisons persistence. `mismatched=0` remains reconciled-slots-only. |
-| P0-2 | Fork choice still counts raw, execution-unverified vote txs; the oracle side now counts only successfully executed votes |
+| P0-2 | **PARTIALLY MITIGATED:** a 100 ms gossip stream now full-sigverifies votes + checks the epoch-authorized signer before weighting fork choice; descendant-block `harvest_votes` still counts raw, execution-unverified txs (the catch-up path). The oracle counts only successfully executed votes. |
 | P0-3 | No status cache (discarded at unpack); `AlreadyProcessed`/lock/v1/cost checks missing |
 | P0-4 | **IMPLEMENTED + host-smoked:** transactional slot commit + schema-v8 checksummed COW generations + dirty/poison contract + lifecycle/open-store locks; clean + literal-SIGKILL smoke passed, but the exhaustive persistence-step/Nth-write fault matrix remains |
 | P0-5 | Snapshot download + manifest trusted, not verified |

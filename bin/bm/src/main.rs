@@ -2,6 +2,7 @@ mod cli;
 mod leaders;
 mod metrics;
 mod tip;
+mod vote_listener;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -656,6 +657,31 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         fc_total_stake,
     )));
     tracing::info!("fork choice ready");
+
+    // Agave-parity gossip vote listener: 100 ms CRDS drain, full tx
+    // sigverify, and the epoch-authorized-voter signer check before a vote may
+    // weight fork choice. It starts only in phase 5 (fork choice does not exist
+    // during bootstrap); the separate tip proxy starts earlier on the spool
+    // path and retains its own cursor/heuristic role.
+    let vote_epoch = clock.epoch;
+    let authorized_voters = manifest_seed
+        .epoch_authorized_voters
+        .get(&vote_epoch)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "snapshot manifest has no epoch-authorized-voter map for supported replay epoch \
+                 {vote_epoch}"
+            )
+        })?;
+    stage.attach_thread(vote_listener::spawn(
+        Arc::clone(&*gossip_table),
+        vote_epoch,
+        authorized_voters,
+        epoch_schedule.clone(),
+        fork_choice.clone(),
+        exit.clone(),
+    ));
 
     // Set by the feed on a fatal replay divergence: unlike a raw process::exit,
     // it flips `exit` and returns so main drains workers. A bank-hash mismatch
