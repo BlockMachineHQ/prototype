@@ -211,8 +211,9 @@ read cache on hot-map eviction — the warm hand-off), delta tier `_delta_segmen
 + `bm_store_disk_available_bytes` + WS1 `bm_replay_vote_timestamp_ns_total`).
 
 Deliberately **out of scope**: account-state verification and any external-RPC
-definition of tip/lag/ETA. The spool-phase `getSlotLeaders` bootstrap is the only
-RPC, and it ends at hand-off.
+definition of tip/lag/ETA. `bm` makes **zero RPC calls** — the spool bootstrap
+builds its leader schedule from the manifest captured mid-stream and takes its
+live tip from the gossip vote-tip proxy.
 
 ## Workspace layout
 
@@ -222,7 +223,8 @@ bin/
     src/main.rs          The five phases: snapshot → leader schedule → driver → re-connect → ingest+replay+repair.
     src/cli.rs           CliArgs (clap): Gossip/Snapshot/TVU/Spool/Observability. Defaults ~/.blockmachine/{snapshots,ledger}, repair ON.
     src/leaders.rs       build_from_epoch_stakes: vote-keyed LeaderSchedule from the manifest's frozen stakes.
-    src/tip.rs           Gossip-vote tip proxy (no RPC) for the replay lag/ETA gauges.
+    src/tip.rs           Gossip-vote tip proxy (no RPC): anchors the spool prefilter during bootstrap
+                         (spawned at manifest capture, adopted by phase 5) + the replay lag/ETA gauges.
     src/metrics.rs       bm-binary metric names + the coarse bm_phase gauge.
   shred-probe/         Snapshot-free, observe-only TVU reception diagnostic (RPC leader schedule, stops before decode).
   fork-probe/          Snapshot-free, replay-free fork-choice diagnostic; runs the SAME bm_shred::fork_choice gate.
@@ -232,7 +234,7 @@ bin/
 lib/
   gossip/              Thin wrapper around solana_gossip ClusterInfo + GossipService.
   rpc/                 Hand-rolled JSON-RPC (ureq, no tokio): getSlot + getSlotLeaders + reachability probe.
-                       The only RPC bm takes, and only at bootstrap. tip_tracker.rs slides the prefilter window.
+                       Used ONLY by the probe binaries now — bm takes zero RPC.
   metrics/             Metrics backend for the `metrics` facade (NO tokio): atomic-registry Recorder + std-only
                        /metrics HTTP responder. NOT metrics-exporter-prometheus (it drags in hyper+tokio).
   snapshot/            Snapshot discover → fetch → unpack into the bm-store base. bm is the only consumer.
@@ -248,6 +250,8 @@ lib/
                          NOTE: the download + manifest are TRUSTED, not cryptographically verified (audit P0-5).
     src/discover.rs      Gossip-peer snapshot discovery (parallel probe pools) → ranked (full, incremental) candidates.
     src/unpack.rs        Shared tar-walk extract pipeline (streaming AND local-archive paths feed it).
+                         Mid-stream manifest hook: the full's bank manifest (early in the tar) is handed
+                         to main the moment it's captured, so the spool bootstraps while the download runs.
                          NOTE: discards the snapshot status cache, so replay starts without duplicate-tx
                          protection (audit P0-3).
   store/               Persistent mmap account store: immutable snapshot append-vec base + bounded slab/free-list delta.
@@ -365,25 +369,32 @@ The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
 1. **Snapshot acquisition.** Probe `<ledger_dir>/extracted/db/`; if `bank_slot != 0`,
    reuse the store. Else if a local `snapshot-*.tar.zst` pair exists, unpack it.
    Else (network fetch): `GossipTable::connect`, `wait_for_peers`, `discover`, then
-   **parallel bootstrap** — keep gossip ALIVE and `start_spool` (spool the live
-   turbine stream + FEC into the warm window *while the download runs*; no
+   **parallel bootstrap** — `fetch_and_unpack` runs on its own thread, STREAMING
+   the download straight into extract (no compressed archive on disk;
+   decode/land/scatter overlap the download). The bank manifest is captured
+   inline AND handed mid-stream to main (it sits before the accounts section in
+   the tar, so it lands minutes in); main then keeps gossip ALIVE and
+   `start_spool`s — the manifest's frozen epoch stakes supply the sigverify
+   leader schedule (whole epochs N + N+1, no refresh machinery) and the gossip
+   vote-tip proxy anchors the prefilter at the live tip (zero RPC; slots
+   broadcast before the manifest lands join the post-hand-off repair gap; no
    bootstrap-phase repair — the `[S, tip]` interior is un-repairable during the
-   download, see `docs/design/continuous-spool-to-tip.md`), then `fetch_and_unpack` — STREAM the download
-   straight into extract (no compressed archive on disk; decode/land/scatter
-   overlap the download), capturing the bank manifest inline. End:
+   download, see `docs/design/continuous-spool-to-tip.md`). End:
    `Arc<AccountsStore>`.
 2. **Leader schedule.** Deserialize Clock + EpochSchedule; `build_leader_schedule`
    parses the manifest's frozen epoch stakes → a `SlotPubkeys` map (empty → fail
    fast). The manifest is MANDATORY and must stay alongside the store.
 3. **Replay driver.** `OverlayStore::spawn` + `ReplayDriver::new` + `refresh_sysvar_cache`.
    Seed is RESUME (persisted checkpoint), PRISTINE (fresh manifest seed), or fail-fast.
-4. **Hand-off / re-connect.** Spool path: retire the tip tracker, harvest the spool
-   **seed** for the feed, hand the warm gossip + shred stage + window to phase 5.
+4. **Hand-off / re-connect.** Spool path: retire the spool window slider,
+   harvest the spool **seed** for the feed, hand the warm gossip + shred stage +
+   window + the RUNNING gossip tip proxy to phase 5.
    Reuse/local-archive path: re-join gossip and `bm_shred::spawn`.
 5. **Replay + steady-state repair.** `set_root(bank_slot)`; the feed then owns the
    forward prefilter window, tracking the live tip (`max_slot = tip + margin`) so
    turbine keeps spooling across `[frontier, tip]` and replay drains it from below
-   (`docs/design/continuous-spool-to-tip.md`). Start the tip proxy + shared **fork
+   (`docs/design/continuous-spool-to-tip.md`). Adopt the spool's tip proxy (or
+   start one cold on the reuse path) + shared **fork
    choice** + `spawn_feed`. If `--repair`, a
    `RepairConfig::steady_state` repair coexists. Block on ctrl-c / 24 h watchdog;
     the flush worker checkpoints every `--checkpoint-interval-slots` slot IDs

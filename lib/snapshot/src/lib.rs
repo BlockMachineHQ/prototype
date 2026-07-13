@@ -15,6 +15,11 @@ pub use manifest::{ManifestSeed, parse_manifest_seed};
 const MANIFEST_FILE: &str = "manifest.bin";
 const STORE_LOCK_FILE: &str = ".store.lock";
 
+/// A bank manifest captured inline during a tar walk: `(manifest_slot, blob)`.
+/// `Arc`'d so the mid-stream hook shares the (hundreds-of-MB) blob without a
+/// copy.
+pub type CapturedManifest = (Slot, std::sync::Arc<Vec<u8>>);
+
 use anyhow::Context;
 use bm_gossip::GossipTable;
 use crossbeam_channel::bounded;
@@ -198,12 +203,12 @@ pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<A
 
     let store = extract_attempt(extract_dir, |tx| {
         let mut bank_slot: Option<Slot> = None;
-        let mut manifest: Option<(Slot, Vec<u8>)> = None;
+        let mut manifest: Option<CapturedManifest> = None;
         for archive_path in archive_paths {
             tracing::info!(archive = %archive_path.display(), "extracting snapshot archive");
             let f = std::fs::File::open(archive_path)
                 .with_context(|| format!("open {}", archive_path.display()))?;
-            let out = unpack::unpack_archive(f, tx)?;
+            let out = unpack::unpack_archive(f, tx, None)?;
             bank_slot = Some(bank_slot.map_or(out.bank_slot, |s| s.max(out.bank_slot)));
             manifest = higher_manifest(manifest, out.manifest);
         }
@@ -224,11 +229,20 @@ pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<A
 /// On a stall or transport/decode failure, the partial extract is wiped and
 /// the next-ranked peer is tried from scratch (bm can't resume a download
 /// across peers — different peers serve different files at the same path).
+///
+/// `manifest_tx`: mid-stream manifest hook, fired the moment the full
+/// archive's bank manifest is captured (early in the tar, before `accounts/`)
+/// so the caller can bootstrap the spool leader schedule + tip proxy while the
+/// download continues. Capacity-1 + `try_send` semantics: the first capture
+/// wins; peer-retry re-fires and the incremental's manifest are dropped
+/// (frozen epoch stakes are identical across same-epoch snapshots, and the
+/// hook consumer installs both epochs the manifest carries).
 pub fn fetch_and_unpack(
     discovered: SnapshotPair,
     extract_dir: &Path,
     connect_timeout: Duration,
     min_kbps: u64,
+    manifest_tx: Option<crossbeam_channel::Sender<CapturedManifest>>,
 ) -> anyhow::Result<AccountsStore> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(connect_timeout)
@@ -265,7 +279,7 @@ pub fn fetch_and_unpack(
             // Full from this ranked peer; both archives feed one scatter
             // consumer, merge dedups max-slot across them.
             let full = fetch::open_stream(&agent, *addr, &full_filename, min_kbps, "full")?;
-            let out_full = unpack::unpack_archive(full, tx)?;
+            let out_full = unpack::unpack_archive(full, tx, manifest_tx.as_ref())?;
             // Now that the full is in hand, re-resolve the FRESHEST incremental
             // (base_slot == full.slot) and stream that — not the file named at
             // discovery, which has typically rolled away ~17 min later. This
@@ -358,7 +372,7 @@ fn stream_latest_incremental(
                         incremental_slot = name.slot,
                         "streaming freshest incremental",
                     );
-                    return unpack::unpack_archive(reader, tx);
+                    return unpack::unpack_archive(reader, tx, None);
                 }
                 Err(e) => {
                     tracing::warn!(peer = %pubkey, %addr, error = %e, "incremental not served here; trying next peer/bucket");
@@ -383,7 +397,7 @@ fn extract_attempt<F>(extract_dir: &Path, feed: F) -> anyhow::Result<AccountsSto
 where
     F: FnOnce(
         &crossbeam_channel::Sender<(Slot, u64, Vec<u8>)>,
-    ) -> anyhow::Result<(Slot, Option<(Slot, Vec<u8>)>)>,
+    ) -> anyhow::Result<(Slot, Option<CapturedManifest>)>,
 {
     std::fs::create_dir_all(extract_dir)?;
     let db_dir = extract_dir.join("db");
@@ -462,9 +476,9 @@ where
 
 /// Pick the higher-slot of two optional captured manifests.
 fn higher_manifest(
-    a: Option<(Slot, Vec<u8>)>,
-    b: Option<(Slot, Vec<u8>)>,
-) -> Option<(Slot, Vec<u8>)> {
+    a: Option<CapturedManifest>,
+    b: Option<CapturedManifest>,
+) -> Option<CapturedManifest> {
     match (a, b) {
         (Some((sa, ba)), Some((sb, bb))) => {
             if sa >= sb {

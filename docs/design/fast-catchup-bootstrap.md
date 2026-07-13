@@ -13,6 +13,13 @@ interior is un-repairable during the download) and the hand-off discarded ~3.6M
 live turbine shreds. bm now spools turbine continuously to the tip instead; the
 forward-window-tracks-tip intent of §4.4 / §6 is *restored* there. See
 `docs/design/continuous-spool-to-tip.md`.
+**Superseded (2026-07-13, `wip-norpc`):** the **RPC leader bootstrap + tip
+tracker** below (H2, §3 item 3, the full-RPC dependency in §7) were removed —
+the spool now starts at the MID-STREAM manifest capture (the manifest sits
+before the accounts section in the tar) and builds the sigverify schedule from
+the manifest's frozen epoch stakes (the §3-item-3 "swap to the manifest
+schedule" hand-off, moved to the start of the spool); the live tip comes from
+the gossip vote-tip proxy. `bm` makes zero RPC calls; `lib/rpc` is deleted.
 **Related:** `docs/design/reception-probe.md`, `docs/reference/turbine-repair.md`.
 
 ---

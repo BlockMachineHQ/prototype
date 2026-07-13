@@ -27,15 +27,15 @@ const CLOCK_ID: Pubkey = pubkey!("SysvarC1ock11111111111111111111111111111111");
 const EPOCH_SCHEDULE_ID: Pubkey = pubkey!("SysvarEpochSchedu1e111111111111111111111111");
 const REPLAY_MAX_HOT_ACCOUNTS: usize = 1_000_000;
 
-/// Per-request RPC timeout for the spool-phase leader bootstrap.
-const RPC_TIMEOUT: Duration = Duration::from_secs(10);
-/// Keep at most this many reachable RPC endpoints after the startup probe.
-const RPC_REACHABLE_KEEP: usize = 16;
-/// Parallel workers for the RPC reachability probe.
-const RPC_PROBE_WORKERS: usize = 16;
-/// Default full-RPC endpoint when `--rpc-peers` is unset. Must serve
-/// `getSlotLeaders` (full RPC API) — gossip-discovered validators do not.
-const DEFAULT_RPC: &str = "https://api.mainnet-beta.solana.com";
+/// How long the spool bootstrap waits for the gossip vote-tip proxy's first
+/// estimate before failing loud. Gossip has been alive since discovery, so
+/// the CRDS table already holds recent votes — the proxy's first poll
+/// normally lands an estimate in seconds. No estimate inside this window
+/// means gossip isn't seeing cluster votes; spooling blind is not an option.
+const SPOOL_TIP_WAIT: Duration = Duration::from_secs(60);
+/// Cadence of the spool window slider (prefilter root/max tracking the gossip
+/// tip). Matches the retired RPC tip tracker's 1 s poll.
+const SPOOL_WINDOW_SLIDE_INTERVAL: Duration = Duration::from_secs(1);
 
 // Replaying vote transactions makes `solana_vote_program::vote_state` log a
 // multi-KB WARN per dropped lockout — expected noise for a no-consensus replay,
@@ -91,12 +91,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         replay_exec_threads,
         read_cache_bytes,
         checkpoint_interval_slots,
-        rpc_peers,
-        rpc_quorum,
         leader_window_behind,
         leader_window_ahead,
-        leader_refresh_interval,
-        tip_poll_interval,
         metrics_bind,
     } = cli::CliArgs::parse();
 
@@ -193,40 +189,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let snapshot_pair = bm_snapshot::discover(&gossip_table, snapshot_probe_timeout)?;
         metrics::set_stage(metrics::stage::DISCOVER, false);
 
-        // Parallel bootstrap: keep gossip ALIVE (TVU reception needs the socket
-        // advertised via live ContactInfo) and start spooling live turbine to
-        // disk now, so the slots produced *during* the download are already
-        // on-disk + replayable when the store lands. This reintroduces the CRDS
-        // RSS growth the serial path dodged by shutting gossip down here — an
-        // accepted cost: the spool collapses the otherwise-multi-hour repair
-        // catch-up to a small seed gap.
         let full_slot = snapshot_pair.full_slot;
         let full_hash = snapshot_pair.full_hash;
         let incremental_slot = snapshot_pair.incremental_slot;
         let incremental_hash = snapshot_pair.incremental_hash;
-
-        metrics::set_phase(metrics::Phase::Spool);
-        // Spool runs concurrently with extract → base-index → store-open; its
-        // lane stays active (closed at hand-off) so the overlap is visible.
-        metrics::set_stage(metrics::stage::SPOOL, true);
-        let spool = start_spool(
-            gossip_table,
-            incremental_slot,
-            &shreds_dir,
-            WindowConfig {
-                ram_slots: shred_ram_slots,
-                ram_bytes: shred_ram_bytes,
-            },
-            tvu_ingress,
-            tvu_recv_buffer_bytes,
-            &rpc_peers,
-            rpc_quorum,
-            leader_window_behind,
-            leader_window_ahead,
-            leader_refresh_interval,
-            tip_poll_interval,
-            exit.clone(),
-        )?;
 
         metrics::set_phase(metrics::Phase::Extract);
         tracing::info!(
@@ -236,16 +202,69 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             incremental_hash = %incremental_hash,
             "streaming snapshot extract (compressed archive never lands on disk)",
         );
-        // Pipe the download straight into extract: decode/land/scatter overlap
-        // the download instead of running after it, and the ~70 GB compressed
-        // archive never touches the disk.
-        let store = bm_snapshot::fetch_and_unpack(
-            snapshot_pair,
-            &extract_dir,
-            snapshot_connect_timeout,
-            snapshot_min_peer_kbps,
-        )?;
-        (store, Some(spool))
+        // Pipe the download straight into extract on its own thread: decode/
+        // land/scatter overlap the download, the ~70 GB compressed archive
+        // never touches the disk, and main is free to bootstrap the spool the
+        // moment the full's bank manifest is captured mid-stream (it sits
+        // before the huge accounts section in the tar).
+        let (manifest_tx, manifest_rx) = crossbeam_channel::bounded(1);
+        let fetcher = std::thread::Builder::new()
+            .name("bmSnapFetch".into())
+            .spawn({
+                let extract_dir = extract_dir.clone();
+                move || {
+                    bm_snapshot::fetch_and_unpack(
+                        snapshot_pair,
+                        &extract_dir,
+                        snapshot_connect_timeout,
+                        snapshot_min_peer_kbps,
+                        Some(manifest_tx),
+                    )
+                }
+            })?;
+
+        // Parallel bootstrap: keep gossip ALIVE (TVU reception needs the socket
+        // advertised via live ContactInfo) and start spooling live turbine the
+        // moment the manifest lands — its frozen epoch stakes supply BOTH the
+        // shred-sigverify leader schedule and the tip-proxy stake weights, so
+        // the slots produced *during* the download are already replayable when
+        // the store lands. Zero RPC. This keeps the CRDS RSS growth the serial
+        // path dodged by shutting gossip down here — an accepted cost: the
+        // spool collapses the otherwise-multi-hour repair catch-up to a small
+        // seed gap. A closed channel means the fetch failed before capturing a
+        // manifest; fall through and surface the fetch error from the join.
+        let spool = match manifest_rx.recv() {
+            Ok((manifest_slot, manifest_blob)) => {
+                metrics::set_phase(metrics::Phase::Spool);
+                // Spool runs concurrently with extract → base-index →
+                // store-open; its lane stays active (closed at hand-off) so
+                // the overlap is visible.
+                metrics::set_stage(metrics::stage::SPOOL, true);
+                let seed =
+                    bm_snapshot::manifest::parse_manifest_bytes(manifest_slot, &manifest_blob)?;
+                Some(start_spool(
+                    gossip_table,
+                    incremental_slot,
+                    &shreds_dir,
+                    WindowConfig {
+                        ram_slots: shred_ram_slots,
+                        ram_bytes: shred_ram_bytes,
+                    },
+                    tvu_ingress,
+                    tvu_recv_buffer_bytes,
+                    &seed,
+                    leader_window_behind,
+                    leader_window_ahead,
+                    exit.clone(),
+                )?)
+            }
+            Err(_) => None,
+        };
+
+        let store = fetcher
+            .join()
+            .map_err(|_| "snapshot fetch thread panicked")??;
+        (store, spool)
     };
 
     let store = Arc::new(store);
@@ -473,17 +492,19 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     //
     // Network-fetch path: the spool is already running — gossip is alive and the
     // disk window is warm with the slots produced during the download. Retire the
-    // tip tracker, swap the RPC schedule for the frozen manifest one, re-anchor
-    // the prefilter at the snapshot slot, and harvest the collector's seed.
+    // window slider, re-install the phase-2 manifest schedule, re-anchor the
+    // prefilter at the snapshot slot, harvest the collector's seed, and ADOPT the
+    // running gossip tip proxy.
     // Otherwise (reuse / local archive) nothing overlapped the (absent) download:
-    // connect gossip + start TVU cold, with an empty seed.
-    let (gossip_table, mut stage, shred_window, decoded_rx, seed, spool_tip): (
+    // connect gossip + start TVU cold, with an empty seed and no proxy yet.
+    #[allow(clippy::type_complexity)]
+    let (gossip_table, mut stage, shred_window, decoded_rx, seed, spool_tip_proxy): (
         GossipTable,
         ShredStage,
         ShredWindow,
         Receiver<SlotComplete>,
         BTreeMap<Slot, Slot>,
-        Slot,
+        Option<(JoinHandle<()>, Arc<AtomicU64>)>,
     ) = match spool {
         Some(spool) => {
             metrics::set_phase(metrics::Phase::Handoff);
@@ -512,16 +533,16 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                      [bank_slot, spool_root) is not live-covered and needs repair",
                 );
             }
-            // The spool's last RPC-observed tip, used to open the forward prefilter
-            // window wide immediately at hand-off (and seed the gossip tip proxy)
-            // so no live turbine is discarded before the vote-tip proxy warms.
-            let spool_tip = spool.observed_tip.load(Ordering::Relaxed);
-            // Retire the tip tracker so it stops sliding the prefilter + replacing
-            // the RPC schedule — the replay feed owns the prefilter from here,
-            // tracking the tip via the gossip proxy (docs/design/continuous-spool-to-tip.md).
-            spool.tip_tracker_stop.store(true, Ordering::Relaxed);
-            if let Err(e) = spool.tip_tracker.join() {
-                tracing::warn!(?e, "tip tracker join failed");
+            // The proxy's live gossip tip, used to open the forward prefilter
+            // window wide immediately at hand-off — the proxy has been running
+            // since the manifest landed, so no live turbine is discarded.
+            let spool_tip = spool.tip_slot.load(Ordering::Relaxed);
+            // Retire the window slider so it stops sliding the prefilter — the
+            // replay feed owns the prefilter from here, tracking the tip via the
+            // same adopted proxy (docs/design/continuous-spool-to-tip.md).
+            spool.window_slider_stop.store(true, Ordering::Relaxed);
+            if let Err(e) = spool.window_slider.join() {
+                tracing::warn!(?e, "spool window slider join failed");
             }
 
             let stage = spool.stage;
@@ -547,7 +568,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 spool.window,
                 spool.decoded_rx,
                 seed,
-                spool_tip,
+                Some((spool.tip_proxy, spool.tip_slot)),
             )
         }
         None => {
@@ -586,7 +607,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 shred_window,
                 decoded_rx,
                 BTreeMap::new(),
-                0,
+                None,
             )
         }
     };
@@ -602,18 +623,27 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "TVU shred ingest running; ctrl-c to stop",
     );
 
-    let (tip_stakes, tip_total_stake) = driver.epoch_stake_weights();
-    // Seed with the spool's last RPC tip (0 on the reuse path) so the feed's
-    // forward-window tracking has a real tip before the gossip vote-tip proxy
-    // warms — avoids a brief live-turbine discard right after hand-off.
-    let tip_slot = Arc::new(AtomicU64::new(spool_tip));
-    stage.attach_thread(tip::spawn(
-        Arc::clone(&*gossip_table),
-        tip_stakes,
-        tip_total_stake,
-        tip_slot.clone(),
-        exit.clone(),
-    ));
+    // Gossip vote-tip proxy: the spool path ADOPTS the proxy running since the
+    // manifest landed (same CRDS, same frozen stakes as
+    // `driver.epoch_stake_weights()`; its atomic already holds a live tip, so
+    // the feed's forward-window tracking starts warm — no live-turbine discard
+    // right after hand-off). The reuse/local-archive path starts it here cold.
+    let (tip_proxy, tip_slot) = match spool_tip_proxy {
+        Some((handle, tip_slot)) => (handle, tip_slot),
+        None => {
+            let (tip_stakes, tip_total_stake) = driver.epoch_stake_weights();
+            let tip_slot = Arc::new(AtomicU64::new(0));
+            let handle = tip::spawn(
+                Arc::clone(&*gossip_table),
+                tip_stakes,
+                tip_total_stake,
+                tip_slot.clone(),
+                exit.clone(),
+            );
+            (handle, tip_slot)
+        }
+    };
+    stage.attach_thread(tip_proxy);
 
     // Vote-driven fork choice, shared between the replay feed (which inserts
     // completed slots, harvests confirming votes, and gates commit on
@@ -789,33 +819,38 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 /// Live TVU spool started during the snapshot download (network-fetch path
 /// only). Carries the gossip table (kept alive so the bound TVU socket stays
 /// advertised), the running shred stage + warm disk window, the decode receiver
-/// for the replay hand-off, and the two spool-phase-only threads — the tip
-/// tracker (RPC leader-window slide) and the completion collector — each with a
-/// dedicated stop flag so the hand-off retires them without touching the global
-/// exit.
+/// for the replay hand-off, the gossip vote-tip proxy (spawned here, ADOPTED by
+/// phase 5 — it runs on the global exit flag), and the two spool-phase-only
+/// threads — the window slider (prefilter tracks the gossip tip) and the
+/// completion collector — each with a dedicated stop flag so the hand-off
+/// retires them without touching the global exit.
 struct Spool {
     gossip_table: GossipTable,
     stage: ShredStage,
     window: ShredWindow,
     decoded_rx: Receiver<SlotComplete>,
-    tip_tracker: JoinHandle<()>,
-    tip_tracker_stop: Arc<AtomicBool>,
+    window_slider: JoinHandle<()>,
+    window_slider_stop: Arc<AtomicBool>,
     collector: JoinHandle<BTreeMap<Slot, Slot>>,
     collector_stop: Arc<AtomicBool>,
-    /// The tip tracker's live RPC-observed tip. Read at hand-off to open the
-    /// forward prefilter window wide immediately and seed the gossip tip proxy so
-    /// no live turbine is discarded before the vote-tip proxy warms.
-    observed_tip: Arc<AtomicU64>,
+    /// The gossip vote-tip proxy + its live tip estimate. Handed to phase 5 at
+    /// hand-off (same thread keeps publishing into the same atomic), so the
+    /// feed's forward window opens wide immediately — no re-warm, no discard.
+    tip_proxy: JoinHandle<()>,
+    tip_slot: Arc<AtomicU64>,
     snapshot_slot: Slot,
 }
 
-/// Bind TVU + bracket the live tip with an RPC `getSlotLeaders` schedule, then
-/// spool verified turbine into the shred window while the snapshot downloads. The
-/// window opens at the snapshot slot `S` so nothing below it is ignored; the
-/// far-ahead spool lead spills to disk as Zone C prefetch overflow (RAM budget in
-/// `window_config`), while the prefilter is anchored at the live tip (not `S`) so
-/// live turbine actually passes. `gossip_table` is
-/// moved in and kept alive for the duration of the run.
+/// Bind TVU + bootstrap the spool entirely from the mid-stream manifest: the
+/// frozen epoch stakes supply the shred-sigverify leader schedule (every epoch
+/// the manifest carries from the snapshot's onward — N and the one-ahead N+1 —
+/// installed whole, so no refresh machinery exists) AND the gossip vote-tip
+/// proxy's stake weights. No RPC. The window opens at the snapshot slot `S` so
+/// nothing below it is ignored; the far-ahead spool lead spills to disk as
+/// Zone C prefetch overflow (RAM budget in `window_config`), while the
+/// prefilter is anchored at the live gossip tip (not `S`) so live turbine
+/// actually passes. `gossip_table` is moved in and kept alive for the duration
+/// of the run.
 #[allow(clippy::too_many_arguments)]
 fn start_spool(
     gossip_table: GossipTable,
@@ -824,12 +859,9 @@ fn start_spool(
     window_config: WindowConfig,
     tvu_ingress: bm_shred::TvuIngress,
     tvu_recv_buffer_bytes: Option<usize>,
-    rpc_peers: &[String],
-    rpc_quorum: usize,
+    manifest_seed: &ManifestSeed,
     leader_window_behind: u64,
     leader_window_ahead: u64,
-    leader_refresh_interval: Duration,
-    tip_poll_interval: Duration,
     exit: Arc<AtomicBool>,
 ) -> Result<Spool, Box<dyn std::error::Error + Send + Sync>> {
     let window = ShredWindow::open(shreds_dir, window_config, snapshot_slot)?;
@@ -841,75 +873,151 @@ fn start_spool(
         exit.clone(),
     )?;
 
-    // RPC leader bootstrap bracketing the live tip — the manifest's frozen
-    // schedule isn't available until unpack finishes. getSlotLeaders needs a
-    // full-RPC endpoint (gossip-discovered validators answer -32601); default to
-    // the public one when --rpc-peers is unset.
-    let endpoints = if rpc_peers.is_empty() {
-        tracing::warn!(
-            default = DEFAULT_RPC,
-            "no --rpc-peers; using the default public full-RPC for the spool leader bootstrap",
-        );
-        vec![DEFAULT_RPC.to_string()]
-    } else {
-        rpc_peers.to_vec()
+    // The manifest's epoch schedule, needed before the store exists. All five
+    // fields are carried verbatim in the seed; phase 2 later reloads the same
+    // values from the store's EpochSchedule sysvar account (same bank).
+    let es = &manifest_seed.epoch_schedule;
+    let epoch_schedule = EpochSchedule {
+        slots_per_epoch: es.slots_per_epoch,
+        leader_schedule_slot_offset: es.leader_schedule_slot_offset,
+        warmup: es.warmup,
+        first_normal_epoch: es.first_normal_epoch,
+        first_normal_slot: es.first_normal_slot,
     };
-    let mut rpc = bm_rpc::Rpc::new(endpoints, RPC_TIMEOUT);
-    rpc.retain_reachable(RPC_REACHABLE_KEEP, RPC_PROBE_WORKERS);
-    if rpc.endpoints().is_empty() {
-        return Err("no reachable RPC endpoints for the spool leader bootstrap".into());
+    let snapshot_epoch = epoch_schedule.get_epoch(snapshot_slot);
+
+    // Sigverify leader schedule from the frozen epoch stakes — the exact
+    // distribution the cluster used, so shreds verify (see leaders.rs). Build
+    // WHOLE epochs for the snapshot's epoch + every later one the manifest
+    // froze (N+1): ~25 MB/epoch buys zero leader-refresh machinery, and the
+    // prefilter band (not this map) bounds what actually gets verified.
+    // Earlier epochs are skipped — the window never looks below `S`.
+    let mut epochs: Vec<u64> = manifest_seed
+        .epoch_vote_stakes
+        .keys()
+        .copied()
+        .filter(|&e| e >= snapshot_epoch)
+        .collect();
+    epochs.sort_unstable();
+    if !epochs.contains(&snapshot_epoch) {
+        let mut have: Vec<u64> = manifest_seed.epoch_vote_stakes.keys().copied().collect();
+        have.sort_unstable();
+        return Err(format!(
+            "snapshot manifest has no frozen epoch-stakes for the snapshot epoch \
+             {snapshot_epoch} (has {have:?}) — cannot build a cluster-matching \
+             spool leader schedule",
+        )
+        .into());
+    }
+    let mut merged: bm_shred::SlotPubkeys = bm_shred::SlotPubkeys::default();
+    let mut snapshot_epoch_total_stake: u128 = 0;
+    for &epoch in &epochs {
+        let vote_stakes = &manifest_seed.epoch_vote_stakes[&epoch];
+        let slots_per_epoch = epoch_schedule.get_slots_in_epoch(epoch);
+        let (schedule, stats) =
+            leaders::build_from_epoch_stakes(epoch, slots_per_epoch, vote_stakes)?;
+        let start = epoch_schedule.get_first_slot_in_epoch(epoch);
+        let end = start.saturating_add(slots_per_epoch);
+        merged.extend(leaders::slot_pubkeys_for_range(
+            &schedule,
+            &epoch_schedule,
+            epoch,
+            start,
+            end,
+        ));
+        if epoch == snapshot_epoch {
+            snapshot_epoch_total_stake = stats.total_effective_stake;
+        }
     }
 
-    let tip = rpc.get_slot()?;
+    // Gossip vote-tip proxy — the only tip source (no RPC). Weighted by the
+    // snapshot epoch's frozen stakes, exactly what phase 5 would seed it with
+    // (`driver.epoch_stake_weights()` reads the same manifest stakes). Spawned
+    // on the global exit flag: phase 5 adopts it at hand-off.
+    let vote_stakes = &manifest_seed.epoch_vote_stakes[&snapshot_epoch];
+    let tip_stakes: HashMap<Pubkey, u64> = vote_stakes
+        .iter()
+        .map(|(vote_pubkey, stake, _)| (*vote_pubkey, *stake))
+        .collect();
+    let total_stake = u64::try_from(snapshot_epoch_total_stake).unwrap_or(u64::MAX);
+    let tip_slot = Arc::new(AtomicU64::new(0));
+    let tip_proxy = tip::spawn(
+        Arc::clone(&*gossip_table),
+        tip_stakes,
+        total_stake,
+        tip_slot.clone(),
+        exit.clone(),
+    );
+
+    // Anchor the prefilter at the live tip. CRDS has been accumulating votes
+    // since gossip connect, so the proxy's first poll normally lands an
+    // estimate in seconds; no estimate within SPOOL_TIP_WAIT is a hard error
+    // (spooling blind would drop everything anyway).
+    let wait_start = std::time::Instant::now();
+    let tip = loop {
+        let tip = tip_slot.load(Ordering::Relaxed);
+        if tip != 0 {
+            break tip;
+        }
+        if exit.load(Ordering::Relaxed) {
+            return Err("shutdown requested while waiting for the gossip tip".into());
+        }
+        if wait_start.elapsed() > SPOOL_TIP_WAIT {
+            return Err(format!(
+                "no gossip vote-tip estimate within {SPOOL_TIP_WAIT:?} — \
+                 cannot anchor the spool prefilter",
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
     let root = tip.saturating_sub(leader_window_behind);
     let max_slot = tip.saturating_add(leader_window_ahead);
-    // The spool captures live turbine only — the prefilter + leader map both track
-    // the live tip band [root, max_slot]. (The deep [S, tip] gap is not backfilled
-    // during the download; replay drains it from below post-hand-off — see
+    // The spool captures live turbine only — the prefilter tracks the live tip
+    // band [root, max_slot]. (The deep [S, tip] gap is not backfilled during
+    // the download; replay drains it from below post-hand-off — see
     // docs/design/continuous-spool-to-tip.md.)
-    let map_lo = root;
-    let len = max_slot.saturating_sub(map_lo).saturating_add(1);
-    let (initial_map, agreement) = rpc.build_slot_pubkeys(map_lo, len, rpc_quorum)?;
-    stage.slot_pubkeys.replace(initial_map);
+    let map_len = merged.len();
+    stage.slot_pubkeys.replace(merged);
     stage.filter.set_root(root);
     stage.filter.set_max_slot(max_slot);
     tracing::info!(
         tip,
         root,
         max_slot,
-        map_lo,
         snapshot_slot,
-        endpoints_ok = agreement.endpoints_ok,
-        disagreements = agreement.slots_with_disagreement,
+        snapshot_epoch,
+        epochs = ?epochs,
+        slot_pubkeys = map_len,
         advertised = %stage.advertised,
         ram_slots = window_config.ram_slots,
         ram_bytes = window_config.ram_bytes,
-        "spool: TVU bound + advertised, RPC leader map ready, prefilter anchored at live tip",
+        "spool: TVU bound + advertised, manifest leader map installed, \
+         prefilter anchored at gossip tip",
     );
 
-    // Tip tracker slides the prefilter window + refreshes the RPC schedule as the
-    // tip advances over the download. Dedicated stop flag so the hand-off can
-    // retire it before the replay feed re-anchors the prefilter at S.
-    let tip_tracker_stop = Arc::new(AtomicBool::new(false));
-    let tip_out = Arc::new(AtomicU64::new(tip));
-    let tip_tracker = bm_rpc::tip_tracker::spawn(
-        rpc,
-        stage.filter.clone(),
-        stage.slot_pubkeys.clone(),
-        tip_out.clone(),
-        bm_rpc::tip_tracker::Params {
-            behind: leader_window_behind,
-            ahead: leader_window_ahead,
-            quorum: rpc_quorum,
-            poll_interval: tip_poll_interval,
-            refresh_interval: leader_refresh_interval,
-            initial_covered: (map_lo, max_slot.saturating_add(1)),
-            // Spool captures the live tip band only; no [S, tip] backfill during
-            // the download, so keep the tip-centered leader map (no S floor).
-            floor: None,
-        },
-        tip_tracker_stop.clone(),
-    );
+    // Window slider keeps the prefilter band tracking the tip for the duration
+    // of the download (the feed owns the window after hand-off). Leaders never
+    // refresh — the installed map already spans the manifest's epochs.
+    // Dedicated stop flag so the hand-off can retire it before the replay feed
+    // re-anchors the prefilter at S.
+    let window_slider_stop = Arc::new(AtomicBool::new(false));
+    let window_slider = {
+        let filter = stage.filter.clone();
+        let tip_slot = tip_slot.clone();
+        let stop = window_slider_stop.clone();
+        std::thread::Builder::new()
+            .name("bmSpoolWindow".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(SPOOL_WINDOW_SLIDE_INTERVAL);
+                    let tip = tip_slot.load(Ordering::Relaxed);
+                    filter.set_root(tip.saturating_sub(leader_window_behind));
+                    filter.set_max_slot(tip.saturating_add(leader_window_ahead));
+                }
+            })?
+    };
 
     // Collector drains decode completions into a (slot → parent) map while there
     // is no replay driver yet (the completion channel is unbounded; the collector
@@ -924,11 +1032,12 @@ fn start_spool(
         stage,
         window,
         decoded_rx,
-        tip_tracker,
-        tip_tracker_stop,
+        window_slider,
+        window_slider_stop,
         collector,
         collector_stop,
-        observed_tip: tip_out,
+        tip_proxy,
+        tip_slot,
         snapshot_slot,
     })
 }

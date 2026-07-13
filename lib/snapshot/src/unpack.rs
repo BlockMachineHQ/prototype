@@ -18,6 +18,7 @@
 //! second time over the non-seekable zstd stream.
 
 use std::io::{BufReader, Read};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
@@ -41,18 +42,27 @@ const MAX_ENTRY_PREALLOC: u64 = 512 * 1024 * 1024;
 /// highest-slot bank manifest captured inline.
 pub(super) struct UnpackOutput {
     pub bank_slot: Slot,
-    /// `(manifest_slot, blob)` of the highest-slot `snapshots/<slot>/<slot>`
-    /// entry seen. `None` only if the archive carried no manifest.
-    pub manifest: Option<(Slot, Vec<u8>)>,
+    /// The highest-slot `snapshots/<slot>/<slot>` entry seen. `None` only if
+    /// the archive carried no manifest.
+    pub manifest: Option<crate::CapturedManifest>,
 }
 
 /// Walk the archive once over `reader`, slurp each AV entry, ship
 /// `(slot, av_id, bytes)` over `sink`, and capture the bank manifest inline.
 /// `reader` supplies the raw `.tar.zst` bytes (file or live download); we wrap
 /// it in the zstd decoder here.
+///
+/// `manifest_tx`: mid-stream manifest hook. The manifest sits BEFORE the huge
+/// `accounts/` section in the tar (agave `snapshots/src/archive.rs:105`), so a
+/// capture here fires minutes into a network stream, hours before the walk
+/// finishes — the spool bootstrap builds its leader schedule from it while the
+/// download continues. `try_send` on purpose: a capacity-1 channel makes the
+/// first capture win and later re-fires (peer retries, the incremental's
+/// manifest) no-ops; a dropped receiver is not an error.
 pub(super) fn unpack_archive<R: Read>(
     reader: R,
     sink: &Sender<(Slot, u64, Vec<u8>)>,
+    manifest_tx: Option<&Sender<crate::CapturedManifest>>,
 ) -> anyhow::Result<UnpackOutput> {
     let mut archive = {
         let buf = BufReader::with_capacity(8 * 1024 * 1024, reader);
@@ -62,7 +72,7 @@ pub(super) fn unpack_archive<R: Read>(
 
     let start = Instant::now();
     let mut bank_slot: Option<Slot> = None;
-    let mut manifest: Option<(Slot, Vec<u8>)> = None;
+    let mut manifest: Option<crate::CapturedManifest> = None;
     let mut bytes_extracted: u64 = 0;
     let mut files_extracted: u64 = 0;
     let mut bytes_since_log: u64 = 0;
@@ -92,6 +102,10 @@ pub(super) fn unpack_archive<R: Read>(
         if let Some(manifest_slot) = parse_manifest_path(&path) {
             let mut bytes = Vec::with_capacity(size.min(MAX_ENTRY_PREALLOC) as usize);
             entry.read_to_end(&mut bytes)?;
+            let bytes = Arc::new(bytes);
+            if let Some(tx) = manifest_tx {
+                let _ = tx.try_send((manifest_slot, Arc::clone(&bytes)));
+            }
             manifest = Some(match manifest {
                 Some((old_slot, old)) if old_slot >= manifest_slot => (old_slot, old),
                 _ => (manifest_slot, bytes),
@@ -215,13 +229,19 @@ mod tests {
         ]);
 
         let (tx, rx) = crossbeam_channel::unbounded();
-        let out = unpack_archive(archive.as_slice(), &tx).unwrap();
+        let (mtx, mrx) = crossbeam_channel::bounded(1);
+        let out = unpack_archive(archive.as_slice(), &tx, Some(&mtx)).unwrap();
         drop(tx);
 
         assert_eq!(out.bank_slot, 100);
         let (mslot, mblob) = out.manifest.expect("manifest captured");
         assert_eq!(mslot, 100);
-        assert_eq!(mblob, b"manifest-bytes-100");
+        assert_eq!(*mblob, b"manifest-bytes-100");
+
+        // The mid-stream hook fired with the same blob.
+        let (hook_slot, hook_blob) = mrx.try_recv().expect("hook fired");
+        assert_eq!(hook_slot, 100);
+        assert!(Arc::ptr_eq(&hook_blob, &mblob));
 
         let mut forwarded: Vec<(Slot, u64, Vec<u8>)> = rx.into_iter().collect();
         forwarded.sort_by_key(|(slot, id, _)| (*slot, *id));
@@ -244,7 +264,7 @@ mod tests {
             ("accounts/50.0", b"x"),
         ]);
         let (tx, rx) = crossbeam_channel::unbounded();
-        let out = unpack_archive(archive.as_slice(), &tx).unwrap();
+        let out = unpack_archive(archive.as_slice(), &tx, None).unwrap();
         drop(tx);
         assert_eq!(out.bank_slot, 50);
         assert!(out.manifest.is_none());
@@ -255,6 +275,6 @@ mod tests {
     fn no_snapshot_dir_is_error() {
         let archive = build_archive(&[("version", b"1.2.0"), ("accounts/50.0", b"x")]);
         let (tx, _rx) = crossbeam_channel::unbounded();
-        assert!(unpack_archive(archive.as_slice(), &tx).is_err());
+        assert!(unpack_archive(archive.as_slice(), &tx, None).is_err());
     }
 }

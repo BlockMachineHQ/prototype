@@ -16,6 +16,8 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
 | `wip` | `6da63dc` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | Integration baseline: 4.1.1 migration, E0–E2b, D1, 2026-07-09 batches, docs truth pass. |
 | `wip-core` | `ccc328b` | 4.1.1 | **Active.** Backlog Phase 2 implemented (three frontiers, persisted oracle state, schema-v8 transactional/COW store, jump sidecars; item #10 rider). Local suite green; host smoke passed clean + literal SIGKILL recovery (3.17–4.22s reopen). Long Jito `phase2-soak` remains healthy but catch-up is execution-margin-limited; full promotion gates remain. |
+| `wip-core-norpc` | `8f851fb`+ | 4.1.1 | **Active integration.** Rebase the zero-RPC manifest-hook spool + gossip-tip anchor onto Phase 2, then pass a fresh cold-start/catch-up/tip-hold/clean-resume gate before fast-forwarding `wip-core`. |
+| `wip-norpc` | `ca32a9e` | 4.1.1 | Preserved source line for the zero-RPC bootstrap, probe/RPC deletion, and terminal download-progress fix. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
@@ -37,6 +39,12 @@ promotions / zero prefetch faults, `mismatched=0`, and three explicitly counted
 unreconciled age-outs. That is expected P0-1 visibility, not a mismatch. Proceed
 to the remaining fresh-snapshot, tip-hold, repair-only, fault-matrix, and
 epoch-halt gates after landing this implementation.
+
+**In flight on `wip-core-norpc`** (worktree `../prototype-norpc`): zero-RPC
+bootstrap — the spool leader schedule now comes from the manifest captured
+mid-stream, the live tip from the gossip vote-tip proxy (adopted by phase 5 at
+hand-off). The line is being rebased onto Phase 2 before its fresh host gate;
+`lib/rpc` + `shred-probe` + `fork-probe` deletion follows in the next commit.
 
 ## Backlog (living)
 

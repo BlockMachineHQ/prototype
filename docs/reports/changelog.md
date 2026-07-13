@@ -25,6 +25,20 @@ compact live-status page.
 
 ## 2026-07-13
 
+- **Zero-RPC bootstrap landed on `wip-norpc`** — the spool leader schedule is
+  now built from the bank manifest captured MID-STREAM (new hook in
+  `unpack_archive`; the manifest sits before the accounts section, so it lands
+  minutes into the download) and installed as whole epochs N + N+1 (no refresh
+  machinery); the live tip comes from the gossip vote-tip proxy, spawned at
+  manifest capture with the manifest's frozen stakes and ADOPTED by phase 5 at
+  hand-off. The RPC tip tracker + `getSlot`/`getSlotLeaders` bootstrap
+  (~6k HTTPS calls to the public RPC per fresh bootstrap, a rate-limit +
+  availability hazard) are gone from `bm`; `--rpc-peers`/`--rpc-quorum`/
+  `--leader-refresh-interval`/`--tip-poll-interval` removed. The spool now
+  starts at manifest capture; the ~minute of earlier slots joins the existing
+  post-hand-off repair gap. `lib/rpc` + the probe binaries are deleted in the
+  follow-up commit.
+
 - **Fatal-path metrics truthfulness landed** (Backlog Phase 1 #5 — Phase 1
   complete) — `bm_bankhash_mismatched_total` is emitted AT reconciliation time
   (not only at the 10 s cadence, where a fatal halt could scrape as 0), a new

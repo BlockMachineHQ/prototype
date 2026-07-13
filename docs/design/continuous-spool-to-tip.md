@@ -116,6 +116,9 @@ Supporting wiring:
 - Surface the spool's RPC-observed tip (`tip_out`) on the `Spool` struct so
   hand-off seeds `max_slot` wide immediately and **seeds the gossip tip atomic**
   with it — no discard gap before the vote-tip proxy warms.
+  *(2026-07-13, `wip-norpc`: the RPC tip tracker is gone — the gossip vote-tip
+  proxy itself runs from spool start and phase 5 ADOPTS it at hand-off, so the
+  same atomic carries through; the seeding step above is obsolete.)*
 
 `max_slot` is kept **tip-relative, not unbounded**, for exactly one reason: it is
 a *pre-sigverify* gate, so a tip-relative ceiling still drops far-future spam

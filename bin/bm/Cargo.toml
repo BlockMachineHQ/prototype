@@ -18,9 +18,6 @@ bm-metrics = { workspace = true }
 bm-replay = { workspace = true }
 bm-shred = { workspace = true }
 bm-snapshot = { workspace = true }
-# RPC getSlotLeaders bootstrap + tip tracker for the parallel snapshot+spool
-# bootstrap (leader schedule for the download window, before the manifest lands).
-bm-rpc = { workspace = true }
 
 # AccountSharedData is what the leader schedule consumes (the manifest's frozen
 # vote accounts). Clock + EpochSchedule are bincode-deserialized straight from

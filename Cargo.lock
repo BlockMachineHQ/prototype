@@ -1127,7 +1127,6 @@ dependencies = [
  "bm-gossip",
  "bm-metrics",
  "bm-replay",
- "bm-rpc",
  "bm-shred",
  "bm-snapshot",
  "clap",

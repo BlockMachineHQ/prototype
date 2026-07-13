@@ -301,51 +301,19 @@ pub struct CliArgs {
     pub checkpoint_interval_slots: u64,
 
     // ---- Spool bootstrap (parallel snapshot+TVU). On the network-fetch path,
-    //      TVU spools live turbine to disk while the snapshot downloads; the
-    //      leader schedule for that phase comes from RPC `getSlotLeaders`
-    //      bracketing the live tip (the frozen manifest schedule isn't available
-    //      until unpack finishes). Gossip-discovered validator RPCs serve only
-    //      the minimal API (no getSlotLeaders → -32601), so a FULL-RPC endpoint
-    //      is required here.
-    /// Comma-separated full-RPC endpoint URLs (e.g. `https://host`) used for
-    /// `getSlot` / `getSlotLeaders` during the spool phase. Defaults to the
-    /// public mainnet RPC when unset.
-    #[arg(long, env = "RPC_PEERS", help_heading = "Spool", value_delimiter = ',')]
-    pub rpc_peers: Vec<String>,
-
-    /// How many RPC peers to cross-check per leader-schedule fetch. Per slot the
-    /// majority leader wins; disagreements are counted + logged.
-    #[arg(long, env = "RPC_QUORUM", help_heading = "Spool", default_value = "2")]
-    pub rpc_quorum: usize,
-
-    /// Slots below the live tip to include in the spool prefilter window +
-    /// leader map.
+    //      TVU spools live turbine into the shred window while the snapshot
+    //      downloads. Zero RPC: the leader schedule comes from the manifest's
+    //      frozen epoch stakes (captured mid-stream, early in the tar) and the
+    //      live tip from the gossip vote-tip proxy.
+    /// Slots below the live gossip tip to include in the spool prefilter
+    /// window.
     #[arg(long, help_heading = "Spool", default_value = "512")]
     pub leader_window_behind: u64,
 
-    /// Slots above the live tip to include in the spool prefilter window +
-    /// leader map.
+    /// Slots above the live gossip tip to include in the spool prefilter
+    /// window.
     #[arg(long, help_heading = "Spool", default_value = "512")]
     pub leader_window_ahead: u64,
-
-    /// Force a spool leader-map refresh at least this often (it also refreshes
-    /// whenever the sliding window leaves the covered range).
-    #[arg(
-        long,
-        help_heading = "Spool",
-        default_value = "30",
-        value_parser = parse_secs,
-    )]
-    pub leader_refresh_interval: Duration,
-
-    /// How often the spool tip tracker re-polls `getSlot` and slides the window.
-    #[arg(
-        long,
-        help_heading = "Spool",
-        default_value = "1",
-        value_parser = parse_secs,
-    )]
-    pub tip_poll_interval: Duration,
 
     // ---- Observability.
     /// TCP bind for the Prometheus `/metrics` pull endpoint. Served by a
