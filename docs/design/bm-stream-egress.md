@@ -239,8 +239,10 @@ already bounded by invariants 2–4. It opens three connections:
 
 - **bm-stream** — `SubscribeAccounts` via the generated tonic client: the complete
   per-slot write set + `SlotStatus`.
-- **Triton RPC** — extend `bm-rpc` (ureq, no tokio) with `getAccountInfo` /
-  `getMultipleAccounts` (at `confirmed` + `finalized`) and `getSlot`.
+- **Triton RPC** — a small ureq JSON-RPC client (no tokio) with
+  `getAccountInfo` / `getMultipleAccounts` (at `confirmed` + `finalized`) and
+  `getSlot`. (Was "extend `bm-rpc`" — that crate is deleted; the zero-RPC rule
+  applies to `bm` itself, not to this separate checker binary.)
 - **Triton WS** — a sync `tungstenite` client for `slotsUpdatesSubscribe` +
   `accountSubscribe` / `programSubscribe`. (tokio is fine in this separate bin.)
 

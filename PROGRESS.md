@@ -43,8 +43,10 @@ epoch-halt gates after landing this implementation.
 **In flight on `wip-core-norpc`** (worktree `../prototype-norpc`): zero-RPC
 bootstrap — the spool leader schedule now comes from the manifest captured
 mid-stream, the live tip from the gossip vote-tip proxy (adopted by phase 5 at
-hand-off). The line is being rebased onto Phase 2 before its fresh host gate;
-`lib/rpc` + `shred-probe` + `fork-probe` deletion follows in the next commit.
+hand-off); `lib/rpc` + `shred-probe` + `fork-probe` are deleted. Merge gate: a
+fresh cold start on the host (network-fetch path) with time-to-first-tip in
+seconds at spool start, `sigverify_no_leader`≈0 after the manifest lands, and
+a clean hand-off.
 
 ## Backlog (living)
 

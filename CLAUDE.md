@@ -9,8 +9,9 @@ builds the leader schedule from the manifest's frozen epoch stakes, ingests shre
 chain forward with UDP **repair**, and **replays** the resulting blocks through
 `solana-svm` — all in one process.
 
-The primary binary is `bm`. A second, observe-only binary `shred-probe` is a
-snapshot-free TVU shred-reception diagnostic (no replay).
+The only binary is `bm`. (The retired snapshot-free diagnostics `shred-probe`
+and `fork-probe` were deleted with `lib/rpc` on the zero-RPC line — their
+design/results survive in `docs/design/reception-probe.md`.)
 
 This is **not a validator**: no voting, no turbine retransmit, no RocksDB
 blockstore (the in-tree rocksdb is for accounts, not shreds), no snapshot
@@ -155,7 +156,6 @@ session) and point a consumer at the loopback:
   does **not** advertise TVU; gossip stays up for repair peers + `shred_version`.
 - **Because the proxy uses `8001`, gossip must use a different port**:
   `GOSSIP_HOST=152.53.86.48:8002`.
-- `bin/fork-probe` consumes the same loopback stream for fast fork-choice R&D.
 
 ## Observability
 
@@ -226,15 +226,11 @@ bin/
     src/tip.rs           Gossip-vote tip proxy (no RPC): anchors the spool prefilter during bootstrap
                          (spawned at manifest capture, adopted by phase 5) + the replay lag/ETA gauges.
     src/metrics.rs       bm-binary metric names + the coarse bm_phase gauge.
-  shred-probe/         Snapshot-free, observe-only TVU reception diagnostic (RPC leader schedule, stops before decode).
-  fork-probe/          Snapshot-free, replay-free fork-choice diagnostic; runs the SAME bm_shred::fork_choice gate.
-                       Ingests turbine OR the Jito loopback (--ingress jito). Fast fork-choice R&D vs live mainnet.
-                       (The old store-lt-check rocksdb-layout diagnostic was retired with the rocksdb store.)
+                       (The snapshot-free shred-probe / fork-probe diagnostics were deleted with lib/rpc —
+                       zero-RPC line; the old store-lt-check rocksdb-layout diagnostic was retired earlier.)
 
 lib/
   gossip/              Thin wrapper around solana_gossip ClusterInfo + GossipService.
-  rpc/                 Hand-rolled JSON-RPC (ureq, no tokio): getSlot + getSlotLeaders + reachability probe.
-                       Used ONLY by the probe binaries now — bm takes zero RPC.
   metrics/             Metrics backend for the `metrics` facade (NO tokio): atomic-registry Recorder + std-only
                        /metrics HTTP responder. NOT metrics-exporter-prometheus (it drags in hyper+tokio).
   snapshot/            Snapshot discover → fetch → unpack into the bm-store base. bm is the only consumer.
@@ -520,7 +516,8 @@ Prose docs live under `docs/`:
    `wip-yellowstone` line's Yellowstone-surface design, which inherits the
    tap/transport mechanisms; the retired `wip-wire` implementation survives at the
    local tag `archive/wip-wire`),
-   `reception-probe.md` (the `shred-probe` diagnostic).
+   `reception-probe.md` (the retired `shred-probe` diagnostic — binary deleted
+   on the zero-RPC line; the doc keeps the 2026-06-19 reception evidence).
 - **`docs/reference/`** — external Solana/agave background (not bm-specific):
   `agave-memory.md`, `poh.md`, `turbine-repair.md`.
 - **`docs/reports/`** — immutable evidence (corrections are prepend-only

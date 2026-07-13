@@ -1,5 +1,11 @@
 # Plan: `shred-probe` — a TVU shred-reception diagnostic binary
 
+**RETIRED (2026-07-13, `wip-norpc`):** `bin/shred-probe` and its sibling
+`bin/fork-probe` were DELETED together with `lib/rpc` when `bm` went zero-RPC
+(RPC was the probes' only leader/stake source). This doc is preserved for the
+2026-06-19 reception evidence (H1–H4) that sized the spool design; the
+equivalent live diagnostic today is running `bm` itself on the host.
+
 **Branch:** `spike-shred-recv`
 **Status:** IMPLEMENTED + RUN 2026-06-19 (merged). `bin/shred-probe` builds,
 clippy-clean, unit tests pass, and ran live on the remote `snapshot` host (results

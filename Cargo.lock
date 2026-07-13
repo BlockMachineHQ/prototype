@@ -1243,21 +1243,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bm-rpc"
-version = "0.1.0"
-dependencies = [
- "bm-shred",
- "crossbeam-channel",
- "serde",
- "serde_json",
- "solana-clock",
- "solana-nohash-hasher",
- "solana-pubkey 4.2.0",
- "tracing",
- "ureq",
-]
-
-[[package]]
 name = "bm-shred"
 version = "0.1.0"
 dependencies = [
@@ -2557,31 +2542,6 @@ name = "foreign-types-shared"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
-
-[[package]]
-name = "fork-probe"
-version = "0.1.0"
-dependencies = [
- "bm-gossip",
- "bm-rpc",
- "bm-shred",
- "clap",
- "crossbeam-channel",
- "ctrlc",
- "dotenvy",
- "solana-clock",
- "solana-entry",
- "solana-hash",
- "solana-keypair",
- "solana-message",
- "solana-net-utils",
- "solana-pubkey 4.2.0",
- "solana-sdk-ids",
- "solana-transaction",
- "solana-vote",
- "tracing",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "form_urlencoded"
@@ -5584,28 +5544,6 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
-
-[[package]]
-name = "shred-probe"
-version = "0.1.0"
-dependencies = [
- "bm-gossip",
- "bm-rpc",
- "bm-shred",
- "clap",
- "crossbeam-channel",
- "ctrlc",
- "dotenvy",
- "solana-clock",
- "solana-keypair",
- "solana-ledger",
- "solana-net-utils",
- "solana-nohash-hasher",
- "solana-pubkey 4.2.0",
- "solana-streamer",
- "tracing",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "signal-hook"
@@ -9594,10 +9532,7 @@ dependencies = [
  "base64 0.22.1",
  "log",
  "once_cell",
- "rustls",
- "rustls-pki-types",
  "url",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]

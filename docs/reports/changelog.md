@@ -25,6 +25,13 @@ compact live-status page.
 
 ## 2026-07-13
 
+- **`lib/rpc` + `shred-probe` + `fork-probe` deleted** (`wip-norpc`, follow-up
+  to the zero-RPC bootstrap) — the probes were snapshot-free and RPC was their
+  only leader/stake source; `bm` no longer links any JSON-RPC client. The
+  workspace `serde_json` pin (only lib/rpc used it) went with them.
+  `docs/design/reception-probe.md` carries the retirement banner + preserved
+  reception evidence.
+
 - **Zero-RPC bootstrap landed on `wip-norpc`** — the spool leader schedule is
   now built from the bank manifest captured MID-STREAM (new hook in
   `unpack_archive`; the manifest sits before the accounts section, so it lands
