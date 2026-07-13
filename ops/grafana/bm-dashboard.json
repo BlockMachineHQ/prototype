@@ -78,7 +78,7 @@
  "timezone": "",
  "title": "BlockMachine bm — substrate health & fidelity",
  "uid": "bm-substrate",
- "version": 12,
+ "version": 13,
  "weekStart": "",
  "panels": [
   {
@@ -1604,8 +1604,8 @@
   },
   {
    "type": "stat",
-   "title": "Oracle coverage age-outs",
-   "description": "Computed bank hashes that received no 52%-stake cluster attestation within the 8192-slot oracle window. Nonzero is not a mismatch or fatal, but indicates incomplete verification coverage.",
+   "title": "Oldest oracle pending age",
+   "description": "Executed-slot distance to the oldest computed hash still awaiting a 52%-stake cluster attestation. 0 means none pending; sustained growth toward the 8192-slot retention bound predicts a coverage age-out.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -1632,7 +1632,11 @@
        },
        {
         "color": "yellow",
-        "value": 1
+        "value": 4096
+       },
+       {
+        "color": "red",
+        "value": 7168
        }
       ]
      },
@@ -1642,7 +1646,7 @@
    },
    "options": {
     "colorMode": "value",
-    "graphMode": "none",
+    "graphMode": "area",
     "justifyMode": "auto",
     "orientation": "auto",
     "reduceOptions": {
@@ -1661,8 +1665,8 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "sum(bm_bankhash_computed_unreconciled_total{instance=\"$instance\"})",
-     "legendFormat": "aged_out",
+     "expr": "clamp_min((max(bm_replay_executed_frontier{instance=\"$instance\"}) - max(bm_bankhash_oldest_unreconciled_slot{instance=\"$instance\"})) * (max(bm_bankhash_oldest_unreconciled_slot{instance=\"$instance\"}) > bool 0), 0)",
+     "legendFormat": "oldest_pending_age",
      "refId": "A"
     }
    ]
@@ -6992,8 +6996,8 @@
     },
     {
      "type": "timeseries",
-     "title": "Oracle pending, oldest age & disagreements",
-     "description": "A small bounded pending set is normal because confirming votes arrive later. oldest_pending_age is executed minus the oldest computed slot still awaiting exact reconciliation; sustained growth toward 8192 predicts an age-out. disagreements counts slots with votes for multiple hashes.",
+     "title": "Oracle pending, oldest age, age-outs & disagreements",
+     "description": "A small bounded pending set is normal because confirming votes arrive later. oldest_pending_age warns as the oldest computed hash approaches the 8192-slot retention bound; ageouts_total is the cumulative nonfatal coverage gap. disagreements counts slots with votes for multiple hashes.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -7052,6 +7056,21 @@
           }
          }
         ]
+       },
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "ageouts_total"
+        },
+        "properties": [
+         {
+          "id": "color",
+          "value": {
+           "mode": "fixed",
+           "fixedColor": "yellow"
+          }
+         }
+        ]
        }
       ]
      },
@@ -7086,7 +7105,7 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "clamp_min(max(bm_replay_executed_frontier{instance=\"$instance\"}) - (max(bm_bankhash_oldest_unreconciled_slot{instance=\"$instance\"}) > 0), 0)",
+       "expr": "clamp_min((max(bm_replay_executed_frontier{instance=\"$instance\"}) - max(bm_bankhash_oldest_unreconciled_slot{instance=\"$instance\"})) * (max(bm_bankhash_oldest_unreconciled_slot{instance=\"$instance\"}) > bool 0), 0)",
        "legendFormat": "oldest_pending_age",
        "refId": "B"
       },
@@ -7099,6 +7118,16 @@
        "expr": "sum(bm_bankhash_cluster_disagreements_total{instance=\"$instance\"})",
        "legendFormat": "disagreements_total",
        "refId": "C"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "sum(bm_bankhash_computed_unreconciled_total{instance=\"$instance\"})",
+       "legendFormat": "ageouts_total",
+       "refId": "D"
       }
      ]
     },

@@ -10,6 +10,11 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **Grafana dashboard v13 makes the oracle hero predictive** — cumulative
+  age-outs moved to Fidelity, while the hero now warns on oldest-pending age as
+  it approaches the 8192-slot retention bound
+  ([dashboard](../../ops/grafana/bm-dashboard.json)).
+
 - **Grafana dashboard v12 classifies oracle age-outs as coverage gaps** — the
   cumulative counter remains visible, but nonzero values are now yellow and
   explicitly nonfatal rather than a permanent red health state
