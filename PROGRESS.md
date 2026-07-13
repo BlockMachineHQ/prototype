@@ -5,7 +5,11 @@ state** of the work, so a fresh session starts here. For *how it is built* read
 [`CLAUDE.md`](CLAUDE.md); for *why* read `docs/design/` (design history, bannered).
 
 **Last updated:** 2026-07-13 (`wip-core` context update: stabilize plain confirmed
-replay first; epoch continuation and Yellowstone branch from the core later)
+replay first; epoch continuation and Yellowstone branch from the core later).
+**Read alongside
+[`docs/reports/2026-07-13-full-implementation-audit.md`](docs/reports/2026-07-13-full-implementation-audit.md)**
+— the authoritative gap register (10 confirmed P0 blockers) that qualifies every
+fidelity/durability claim below.
 
 > **Branch note.** The agave **4.1.1** migration has **LANDED on `wip`**: it builds
 > clean (`cargo build --workspace`, 0 warnings), passes unit tests (`bm-replay`
@@ -20,10 +24,12 @@ replay first; epoch continuation and Yellowstone branch from the core later)
 
 ## Current state (one-liner)
 
-`bm` is a **confirmed-commitment linear replayer**: from a mainnet snapshot + a
-live shred stream (turbine or Jito ShredStream), it replays slots **bit-faithfully**
-to agave 4.1.1 on `wip` (`bm_bankhash_mismatched_total = 0`; `main` remains at
-4.0.0-beta.7) under **vote-driven subtree-weight fork choice**. It now **independently verifies each block** — the PoH
+`bm` is a **confirmed-commitment linear replayer** ("confirmed" = the 52%
+duplicate-confirmation latch, not Solana's ~2/3 `confirmed` level): from a mainnet
+snapshot + a live shred stream (turbine or Jito ShredStream), it replays slots
+**bit-faithfully** to agave 4.1.1 on `wip` (`bm_bankhash_mismatched_total = 0`
+among oracle-reconciled slots — coverage is not total, audit P0-1; `main` remains
+at 4.0.0-beta.7) under **vote-driven subtree-weight fork choice**. It now **independently verifies each block** — the PoH
 entry-hash chain + tick structure + tx signatures, overlapping execute (agave
 `confirm_slot_entries` parity, **S1**) — and commits on the handler threads off the
 feed critical path (**S2**). A **~19 h / 170 k-slot live-mainnet soak held `lag = 0`
@@ -65,7 +71,12 @@ min** from a wiped disk.
       `store-lt-check` deleted. `docs/design/bm-accounts-store.md`. **Host-validated
       2026-06-29** — multiple cold starts, `mismatched=0`; the `kill -9` →
       PRISTINE-open fallback (`clean_segments` wipes the orphan delta, reverts to the
-      immutable base) verified working. Known cost: cold-cache reopen reads the
+      immutable base) verified working *at the time*. **As-built caveat (audit
+      P0-4):** with the current bounded slab delta (below), the delta is no longer
+      append-only — slot reuse + segment unlink invalidate any `state.bin` older
+      than the live mmap state, and `commit_slot` is not failure-atomic, so after an
+      unclean exit the prior `state.bin` must be treated as unsafe (pristine open /
+      re-extract is the only safe fallback). Known cost: cold-cache reopen reads the
       ~54 GB index (~3.9 min) — see Open decisions (lazy mmap-resident index).
 - [x] **Bounded slab/free-list delta** (branch `wip-storage`) — replaced the
       append-only mmap delta (which grew unbounded → a 419 GB SIGBUS) with
@@ -316,15 +327,19 @@ margin lever. It is deferred until `wip-core` proves the current post-D1 baselin
 fresh metrics justify the extra pipeline state.
 
 **Remaining 1:1 fidelity gaps:**
-- **F2 — block cost-limit check: DEFERRED (blocked).** A faithful port needs each tx's
-  actual `loaded_accounts_data_size`, `pub(crate)` on the raw SVM path bm drives.
-  Non-hash gate, never fires on honest data — no approximate port (fidelity discipline).
-- **Replay audit items before future promotion:** fork-choice vote harvest should use
-  verified votes, Agave transaction prefilters need a parity pass (tx-v1 gate,
-  serialized-size limit, status-cache/duplicate/lock behavior), replay config should
-  be checked against Agave's `limit_to_load_programs=false`, and epoch-stake SVM
-  callback methods should return real stake instead of trait defaults. These are
-  documented so future sessions do not confuse soak success with full 1:1 closure.
+- **F2 — block cost-limit check: DEFERRED.** The old "blocked" rationale is
+  obsolete: `loaded_accounts_data_size()` is public in the 4.1.1 SVM
+  (audit §5 adjudications). Still a non-hash gate that never fires on honest data;
+  port it faithfully when scheduled, no approximate port (fidelity discipline).
+- **Replay audit items before future promotion — now CONFIRMED P0s in the
+  [2026-07-13 audit](docs/reports/2026-07-13-full-implementation-audit.md):**
+  fork-choice vote harvest counts raw, execution-unverified votes (P0-2); the
+  status cache is absent and `AlreadyProcessed`/lock/tx-v1/cost checks are missing
+  (P0-3 — `unpack.rs` discards the snapshot status cache); replay config uses
+  `limit_to_load_programs: true` where Agave replay uses `false` (P1 parity bug,
+  `driver.rs:1384`); and epoch-stake SVM callback methods return trait defaults
+  instead of real stake. These are documented so future sessions do not confuse
+  soak success with full 1:1 closure.
 - **Epoch-boundary (#4): E0–E2 LANDED on `wip` (rebased onto the 4.1.1 baseline).**
    The epoch line — dynamic `EpochContext` swap, cross-boundary ingest + `advance_epoch`,
    and the partitioned-reward math (agave `calculate_delta_lt_hash` / inflation pool /
@@ -333,8 +348,11 @@ fresh metrics justify the extra pipeline state.
    E1 ingest-across → E2 partitioned rewards → E3 feature activation → E4 stakes recompute
    → E5 soak). Within-epoch replay stays bit-faithful; at a boundary that still needs an
    unported reward feature gate the reward calc **halts loud** rather than diverging.
-   A **live 998→999 crossing replayed with `mismatched=0`**
-   (`docs/reports/2026-07-08-epoch-boundary-live-soak.md`). **E2b
+   The live 998→999 run validated **E1 only** (cross-boundary ingest): it halted at
+   the then-unported E2b guard **before computing any epoch-999 bank hash** —
+   `mismatched=0` there means no divergence was *observed*, not that a boundary
+   hash matched. **No epoch-boundary bank hash has ever matched**
+   (`docs/reports/2026-07-08-epoch-boundary-live-soak.md`; audit P0-6). **E2b
    (`delay_commission_updates`, active at epoch 999+) is PORTED** (`a429527` — the
    prior-epoch commission snapshot feeding the reward split, agave
    `calculation.rs:487-501`) but not yet soak-validated across a 999+ boundary; the
@@ -353,8 +371,11 @@ Robustness / productization (surfaced by the 2026-06-29 runs):
    The only place the store design hurt us today.
 5. **Periodic durable checkpoint** — durability is Ctrl+C-only; a `kill -9` (or a
    single mis-sent `send-keys C-c`, as happened 2026-06-29) loses everything since
-   the last clean exit and re-catches-up. A periodic `state.bin` flush + a graceful
-   drain signal make restarts cheap and safe.
+   the last clean exit and re-catches-up. Worse (audit P0-4): the *prior*
+   `state.bin` is not a crash checkpoint — delta slot reuse/segment unlink
+   invalidate it and `commit_slot` is not failure-atomic, so an unclean exit must
+   fall back to pristine open, never resume from stale state. A periodic
+   `state.bin` flush + a graceful drain signal make restarts cheap and safe.
 6. **Serving layer (gRPC)** — defer until `wip-core` is solid. The Yellowstone
    work remains a product branch (`wip-yellowstone` / processed experiments), not
    the core replay baseline. It supersedes the retired `wip-wire` `bm.stream.v1`
