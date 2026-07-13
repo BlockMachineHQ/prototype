@@ -1,24 +1,66 @@
 # Resumable replay checkpoint
 
+> **2026-07-13 Phase-2 update:** the mmap-store durability qualification below is
+> superseded. Store schema v8 now publishes periodic COW generations (default
+> threshold: 512 slot IDs): superseded delta Locs and drained segments stay pinned until
+> the next generation's `state.bin` is synced + atomically renamed. `commit_slot`
+> reserves/writes all records before infallible index publication. A dirty reopen
+> restores the last valid generation and replays the bounded later suffix; the
+> 64-request flush queue can add sealed blocks beyond the threshold, and skipped
+> slots widen slot-ID distance. Invalid dirty state discards the delta, while clean
+> corruption fails closed. Pending
+> oracle hashes/tallies are checkpointed in the same envelope. The older RocksDB
+> and Ctrl+C-only narrative remains below as design history.
+
 > **Status: LANDED, then partly SUPERSEDED by the mmap store**
 > (`bm-accounts-store.md`). A restart still resumes from the persisted lattice
 > checkpoint in seconds (vs a ~17 min re-extract). But the **durability mechanism
 > below is obsolete**: the per-slot atomic rocksdb `WriteBatch` carrying
 > `{accounts(K), checkpoint(K)}` is gone with rocksdb. The mmap store persists the
-> checkpoint blobs + delta snapshot in a single atomic `<db>/state.bin` written
-> **only at SIGINT** (`persist_on_shutdown`), i.e. durability is **Ctrl+C-only** —
-> there is no per-slot durable commit. **A `kill -9` does NOT safely resume from
-> the last clean `state.bin`** (P0-4 in
-> `../reports/2026-07-13-full-implementation-audit.md`): with the bounded
+> checkpoint blobs + delta snapshot in a single atomic `<db>/state.bin`. That
+> Ctrl+C-only mechanism was replaced by the Phase-2 COW contract above. The
+> historical failure was tracked as P0-4 in
+> `../reports/2026-07-13-full-implementation-audit.md`: with the bounded
 > slab/free-list delta, slot reuse + segment unlink mutate the mmap state
 > underneath any older `state.bin`, and `commit_slot` is not failure-atomic — so
-> after an unclean exit the prior `state.bin` is stale/unsafe and the only safe
-> fallback is a pristine open or re-extract. The ~9 s restart figure is a
+> after an unclean exit the prior `state.bin` was stale/unsafe. The ~9 s clean
+> restart figure is a
 > **warm-cache** measurement; a cold reopen still eagerly maps ~500 k files.
-> Store schema is now **v6** (bounded slab delta; the "v4" note below, the v5
-> reference, and the whole §"Design" `WriteBatch`/CF-keys plan are historical).
+> Store schema is now **v8** (bounded slab + COW generations; the "v4" note
+> below, the v5 reference, and the whole §"Design" `WriteBatch`/CF-keys plan are historical).
 > The *resume seed selection* (checkpoint vs pristine vs fail-fast, §5) survives
 > unchanged.
+
+## Schema-v8 mechanism (current)
+
+- `commit_slot` first reserves and writes every live record without changing the
+  index. Any allocation/I/O failure releases all reservations. Only after every
+  write succeeds does the infallible publish phase repoint/tombstone index keys and
+  advance `bank_slot` plus the in-RAM checkpoint.
+- A generation flushes segment mmaps, serializes the delta index and checkpoint
+  (including the pending oracle section), wraps them in a schema/store-identity/
+  slot/checksum envelope, syncs the temporary file, renames it to `state.bin`, and
+  syncs the directory. The checksum covers this serialized payload, not segment
+  contents; segment bytes are synced before publication.
+- Superseded Locs named by the current durable generation cannot enter free-list
+  reuse or segment unlink. Publishing the replacement generation releases those
+  pins into epoch reclamation.
+- `delta/dirty` exists throughout a writable lifetime. A dirty reopen restores a
+  valid generation; an invalid dirty generation discards the mutable delta and
+  returns to the immutable snapshot base. A clean missing/corrupt generation fails
+  closed. `meta/generation` distinguishes that case from a never-checkpointed base.
+- A retroactive bank-hash mismatch first blocks all future persistence. If the bad
+  slot is already generation-durable, independent dirty/meta/state poison paths are
+  attempted and any durable refusal marker makes future open fail.
+- An outer lock under `extracted/` covers the empty-probe → destructive bootstrap
+  → reopen lifecycle. The inner `db/meta/lock` covers an opened store. This avoids
+  both concurrent extract and concurrent mutation.
+- Schema v7 is intentionally incompatible: there is no in-place migration. Rebuild
+  the mutable store/re-extract rather than reinterpret an unenveloped state file.
+
+Host evidence: [2026-07-13 Phase-2 fault smoke](../reports/2026-07-13-phase2-cow-oracle-smoke.md).
+The clean and literal-SIGKILL paths passed; the exhaustive fsync-step/Nth-write,
+ENOSPC, and induced-mismatch matrix remains a promotion gate.
 
 ## Objective
 

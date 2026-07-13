@@ -49,9 +49,7 @@ impl StoreAddressLoader {
         let account = self
             .store
             .get(&lookup.account_key)
-            .unwrap_or_else(|e| {
-                panic!("fatal store error loading ALT {}: {e}", lookup.account_key)
-            })
+            .unwrap_or_else(|e| panic!("fatal store error loading ALT {}: {e}", lookup.account_key))
             .ok_or(AddressLoaderError::LookupTableAccountNotFound)?
             .account;
 
@@ -194,7 +192,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (overlay, _worker) = OverlayStore::spawn(base, 1024, 0);
+        let (overlay, _worker) = OverlayStore::spawn(base, 1024, 0, 512);
         let overlay = Arc::new(overlay);
         let loader = StoreAddressLoader::new(
             overlay.clone(),

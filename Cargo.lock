@@ -1301,6 +1301,7 @@ dependencies = [
  "memmap2 0.9.10",
  "metrics",
  "rayon",
+ "rustix 1.1.4",
  "serde",
  "solana-account 4.3.1",
  "solana-clock",
@@ -1308,6 +1309,7 @@ dependencies = [
  "solana-lattice-hash",
  "solana-pubkey 4.2.0",
  "tar",
+ "tempfile",
  "tracing",
  "ureq",
  "zstd",
@@ -1318,6 +1320,7 @@ name = "bm-store"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "blake3",
  "bytemuck",
  "crossbeam-epoch",
  "memmap2 0.9.10",

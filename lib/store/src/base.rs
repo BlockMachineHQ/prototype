@@ -7,6 +7,9 @@
 //!   - `av_registry`: bincode `Vec<String>` of landed AV filenames; the
 //!     `av_index` field of an index entry indexes it.
 //!   - `shard_<NNN>.idx`: packed, pubkey-ascending array of [`IndexEntry`].
+//!   - `shard_<NNN>.jump`: checksummed sparse-prefix accelerator. Persisting
+//!     this tiny sidecar avoids stride-faulting the huge `.idx` mmaps to rebuild
+//!     the jump table on every cold restart.
 //!
 //! The landed append-vec files live under `<db>/accounts/<filename>`.
 //!
@@ -21,6 +24,7 @@ use std::path::{Path, PathBuf};
 use bytemuck::{Pod, Zeroable};
 use memmap2::{Mmap, MmapOptions};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use solana_pubkey::Pubkey;
 
 use crate::appendvec;
@@ -33,6 +37,7 @@ pub(crate) const SHARD_COUNT: usize = 256;
 /// 1 M-entry shard (8 B each), so the binary search starts inside a window of
 /// `JUMP_STRIDE` entries — a couple of cache lines on a warm mmap.
 const JUMP_STRIDE: usize = 1024;
+const JUMP_VERSION: u32 = 1;
 
 const REGISTRY_FILE: &str = "av_registry";
 
@@ -61,6 +66,10 @@ fn shard_index_path(base: &Path, shard: u8) -> PathBuf {
     base.join(format!("shard_{:03}.idx", shard))
 }
 
+fn shard_jump_path(base: &Path, shard: u8) -> PathBuf {
+    base.join(format!("shard_{:03}.jump", shard))
+}
+
 // ---- Build side (called by the bootstrap pipeline via `bm_store`) ----------
 
 /// Write one shard's sorted index. `entries` MUST be ascending by pubkey.
@@ -75,6 +84,7 @@ pub fn write_shard_index(base: &Path, shard: u8, entries: &[IndexEntry]) -> Resu
         .open(&path)?;
     f.write_all(bytemuck::cast_slice(entries))?;
     f.flush()?;
+    write_jump_sidecar(base, shard, entries)?;
     Ok(entries.len() as u64)
 }
 
@@ -96,6 +106,20 @@ struct Jump {
     keys: Vec<[u8; 8]>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct JumpPayload {
+    version: u32,
+    stride: u32,
+    entry_count: u64,
+    keys: Vec<[u8; 8]>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct JumpEnvelope {
+    checksum: [u8; 32],
+    payload: Vec<u8>,
+}
+
 impl Jump {
     fn build(entries: &[IndexEntry]) -> Self {
         let stride = JUMP_STRIDE;
@@ -106,6 +130,53 @@ impl Jump {
             i += stride;
         }
         Self { stride, keys }
+    }
+
+    fn load(base: &Path, shard: u8, entries: &[IndexEntry]) -> Result<Option<Self>> {
+        let bytes = match fs::read(shard_jump_path(base, shard)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let envelope: JumpEnvelope = bincode::deserialize(&bytes)?;
+        if *blake3::hash(&envelope.payload).as_bytes() != envelope.checksum {
+            return Err(StoreError::Corrupt(format!(
+                "base shard {shard} jump checksum mismatch"
+            )));
+        }
+        let payload: JumpPayload = bincode::deserialize(&envelope.payload)?;
+        let expected_keys = entries.len().div_ceil(JUMP_STRIDE);
+        if payload.version != JUMP_VERSION
+            || payload.stride as usize != JUMP_STRIDE
+            || payload.entry_count != entries.len() as u64
+            || payload.keys.len() != expected_keys
+        {
+            return Err(StoreError::Corrupt(format!(
+                "base shard {shard} jump metadata mismatch"
+            )));
+        }
+        // Two page touches catch a sidecar copied from a same-sized foreign
+        // shard without stride-scanning the index (which would defeat the fast
+        // reopen). Full base-body trust is addressed by snapshot verification.
+        if let Some(first) = payload.keys.first()
+            && *first != entries[0].pubkey[..8]
+        {
+            return Err(StoreError::Corrupt(format!(
+                "base shard {shard} jump first key mismatch"
+            )));
+        }
+        if let Some(last) = payload.keys.last() {
+            let index = (payload.keys.len() - 1) * JUMP_STRIDE;
+            if *last != entries[index].pubkey[..8] {
+                return Err(StoreError::Corrupt(format!(
+                    "base shard {shard} jump last key mismatch"
+                )));
+            }
+        }
+        Ok(Some(Self {
+            stride: JUMP_STRIDE,
+            keys: payload.keys,
+        }))
     }
 
     /// Narrow to `[lo, hi)` entry indices that can contain `pubkey`.
@@ -140,6 +211,26 @@ impl Jump {
         };
         (lo, hi.max(lo))
     }
+}
+
+fn write_jump_sidecar(base: &Path, shard: u8, entries: &[IndexEntry]) -> Result<()> {
+    let jump = Jump::build(entries);
+    let payload = bincode::serialize(&JumpPayload {
+        version: JUMP_VERSION,
+        stride: JUMP_STRIDE as u32,
+        entry_count: entries.len() as u64,
+        keys: jump.keys,
+    })?;
+    let bytes = bincode::serialize(&JumpEnvelope {
+        checksum: *blake3::hash(&payload).as_bytes(),
+        payload,
+    })?;
+    let path = shard_jump_path(base, shard);
+    let tmp = path.with_extension("jump.tmp");
+    fs::write(&tmp, bytes)?;
+    File::open(&tmp)?.sync_all()?;
+    fs::rename(tmp, path)?;
+    Ok(())
 }
 
 struct ShardIndex {
@@ -240,7 +331,29 @@ impl Base {
                     None => &[],
                 };
                 count += entries.len() as u64;
-                Jump::build(entries)
+                match Jump::load(&base, s as u8, entries) {
+                    Ok(Some(jump)) => jump,
+                    Ok(None) => {
+                        // One-time self-upgrade for a base built before jump
+                        // sidecars existed. This open pays the old stride scan;
+                        // every subsequent reopen loads only the tiny sidecar.
+                        let jump = Jump::build(entries);
+                        if let Err(error) = write_jump_sidecar(&base, s as u8, entries) {
+                            tracing::warn!(shard = s, %error, "failed to persist base jump sidecar");
+                        }
+                        jump
+                    }
+                    Err(error) => {
+                        // Sidecars are derived accelerators, never source of
+                        // truth. Rebuild exactly from the immutable sorted index.
+                        tracing::warn!(shard = s, %error, "rebuilding invalid base jump sidecar");
+                        let jump = Jump::build(entries);
+                        if let Err(error) = write_jump_sidecar(&base, s as u8, entries) {
+                            tracing::warn!(shard = s, %error, "failed to replace base jump sidecar");
+                        }
+                        jump
+                    }
+                }
             };
             shards.push(ShardIndex { mmap, jump });
         }
@@ -285,13 +398,12 @@ impl Base {
                         entry.av_index
                     ))
                 })?;
-                let rec =
-                    appendvec::parse_at(mmap, entry.offset as usize).map_err(|reason| {
-                        StoreError::Malformed {
-                            context: "base appendvec",
-                            reason: reason.into(),
-                        }
-                    })?;
+                let rec = appendvec::parse_at(mmap, entry.offset as usize).map_err(|reason| {
+                    StoreError::Malformed {
+                        context: "base appendvec",
+                        reason: reason.into(),
+                    }
+                })?;
                 let owner = Pubkey::new_from_array(rec.owner);
                 if !owners.contains(&owner) {
                     continue;
@@ -319,7 +431,10 @@ impl Base {
             return Ok(None);
         };
         let mmap = self.av_mmaps.get(entry.av_index as usize).ok_or_else(|| {
-            StoreError::Corrupt(format!("base entry av_index {} out of range", entry.av_index))
+            StoreError::Corrupt(format!(
+                "base entry av_index {} out of range",
+                entry.av_index
+            ))
         })?;
         let rec = appendvec::parse_at(mmap, entry.offset as usize).map_err(|reason| {
             StoreError::Malformed {
@@ -401,5 +516,31 @@ mod tests {
                 "entry {idx} not found by bisect in window [{lo},{hi})"
             );
         }
+    }
+
+    #[test]
+    fn jump_sidecar_round_trips_and_detects_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entries = Vec::new();
+        for i in 0..(JUMP_STRIDE * 3 + 19) {
+            let mut pk = [0u8; 32];
+            pk[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            entries.push(entry(pk));
+        }
+        write_shard_index(dir.path(), 7, &entries).unwrap();
+
+        let loaded = Jump::load(dir.path(), 7, &entries)
+            .unwrap()
+            .expect("sidecar written with index");
+        assert_eq!(loaded.keys, Jump::build(&entries).keys);
+
+        let path = shard_jump_path(dir.path(), 7);
+        let mut envelope: JumpEnvelope = bincode::deserialize(&fs::read(&path).unwrap()).unwrap();
+        envelope.payload[0] ^= 0x80;
+        fs::write(path, bincode::serialize(&envelope).unwrap()).unwrap();
+        assert!(matches!(
+            Jump::load(dir.path(), 7, &entries),
+            Err(StoreError::Corrupt(message)) if message.contains("checksum")
+        ));
     }
 }

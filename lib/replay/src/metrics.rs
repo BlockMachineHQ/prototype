@@ -11,6 +11,9 @@ use ::metrics::{describe_counter, describe_gauge};
 
 // ---- feed (replay frontier) ----
 pub const REPLAY_CURRENT_SLOT: &str = "bm_replay_current_slot";
+pub const REPLAY_EXECUTED_FRONTIER: &str = "bm_replay_executed_frontier";
+pub const REPLAY_ORACLE_RECONCILED_FRONTIER: &str = "bm_replay_oracle_reconciled_frontier";
+pub const REPLAY_DURABLE_FRONTIER: &str = "bm_replay_durable_frontier";
 pub const REPLAY_BUFFERED_SLOTS: &str = "bm_replay_buffered_slots";
 pub const REPLAY_PARENT_STALL: &str = "bm_replay_parent_stall";
 pub const REPLAY_LAG_SLOTS: &str = "bm_replay_lag_slots";
@@ -84,6 +87,10 @@ pub const BANKHASH_MISMATCHED: &str = "bm_bankhash_mismatched_total";
 pub const BANKHASH_CLUSTER_ONLY: &str = "bm_bankhash_cluster_only_total";
 pub const BANKHASH_DISAGREEMENTS: &str = "bm_bankhash_cluster_disagreements_total";
 pub const BANKHASH_PENDING: &str = "bm_bankhash_pending";
+pub const BANKHASH_COMPUTED: &str = "bm_bankhash_computed_total";
+pub const BANKHASH_RECONCILED: &str = "bm_bankhash_reconciled_total";
+pub const BANKHASH_COMPUTED_UNRECONCILED: &str = "bm_bankhash_computed_unreconciled_total";
+pub const BANKHASH_OLDEST_UNRECONCILED: &str = "bm_bankhash_oldest_unreconciled_slot";
 
 // ---- overlay (write buffer + flush worker) ----
 pub const OVERLAY_HOT_ACCOUNTS: &str = "bm_overlay_hot_accounts";
@@ -124,6 +131,18 @@ pub fn describe() {
     describe_gauge!(
         REPLAY_CURRENT_SLOT,
         "Replay frontier — the slot bm has replayed up to"
+    );
+    describe_gauge!(
+        REPLAY_EXECUTED_FRONTIER,
+        "Highest slot executed and sealed into the in-process account store"
+    );
+    describe_gauge!(
+        REPLAY_ORACLE_RECONCILED_FRONTIER,
+        "Highest slot whose exact computed bank hash matched the cluster-attested hash"
+    );
+    describe_gauge!(
+        REPLAY_DURABLE_FRONTIER,
+        "Highest slot captured by a synced checksummed COW store generation"
     );
     describe_gauge!(
         REPLAY_BUFFERED_SLOTS,
@@ -232,7 +251,7 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_STAGED_WRITES,
-        "Account writes staged into the replay overlay before durable flush"
+        "Account writes staged into the replay overlay before account-store flush"
     );
     describe_counter!(
         REPLAY_CRITICAL_PATH_SVM_NS,
@@ -320,6 +339,22 @@ pub fn describe() {
         BANKHASH_PENDING,
         "Slots awaiting their computed/cluster counterpart. ~1 in steady state is HEALTHY: the freshest computed slot whose >=52% confirming votes (carried in later blocks) have not been replayed yet; it reconciles a beat later. Concerning only if it grows unbounded (votes never arriving) or sits at 0 during replay (oracle inert)"
     );
+    describe_counter!(
+        BANKHASH_COMPUTED,
+        "Computed bank hashes accepted by the oracle, including the trusted initial head seed (coverage denominator)"
+    );
+    describe_counter!(
+        BANKHASH_RECONCILED,
+        "Computed bank hashes exactly reconciled against a cluster-attested hash"
+    );
+    describe_counter!(
+        BANKHASH_COMPUTED_UNRECONCILED,
+        "Computed hashes dropped only after the explicit oracle retention bound without exact reconciliation"
+    );
+    describe_gauge!(
+        BANKHASH_OLDEST_UNRECONCILED,
+        "Oldest computed slot still waiting for exact oracle reconciliation; 0 when none"
+    );
 
     describe_gauge!(
         OVERLAY_HOT_ACCOUNTS,
@@ -375,7 +410,7 @@ pub fn describe() {
     );
     describe_counter!(
         OVERLAY_FLUSH_COMMIT_NS,
-        "Nanoseconds committing flushed slots into the durable delta; detects storage sliding before backlog explodes"
+        "Nanoseconds committing flushed slots into the mutable delta; detects storage sliding before backlog explodes"
     );
     describe_gauge!(
         STORE_DISK_AVAILABLE_BYTES,

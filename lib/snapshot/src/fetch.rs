@@ -224,4 +224,3 @@ fn probe_one(agent: &ureq::Agent, url: &str) -> Option<u64> {
     Some((bytes as f64 / secs / 1024.0) as u64)
 }
 
-

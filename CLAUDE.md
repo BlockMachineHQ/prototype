@@ -21,21 +21,25 @@ canonical chain ("confirmed" = bm's 52% duplicate-confirmation latch, not Solana
 ~2/3 `confirmed` level). The per-slot bank hash IS the incremental accounts
 lattice hash (+ fee distribution + the real active `FeatureSet`), cross-checked
 for free by the vote oracle; a reconciled mismatch is a fatal halt — but oracle
-coverage is not total: slots can seal before reconciliation and computed-only
-hashes are pruned silently (P0-1). A snapshot **manifest is mandatory** (frozen
+coverage is not total: execution/seal precedes exact reconciliation, and hashes
+still unreconciled after the explicit 8192-slot retention bound are dropped with
+an explicit counter (not silently, P0-1). Pending hashes/tallies survive restart;
+a mismatch blocks persistence and poison-refuses an already-durable bad generation.
+A snapshot **manifest is mandatory** (frozen
 epoch stakes + bank-hash seed) — no fallback mode. Bootstrap is a **pure-pipe
 streaming extract** (the `.tar.zst` never lands on disk; decode/land/scatter
 overlap the download) with a freshest-incremental re-resolve. There is no gRPC
 server on the core baseline; Yellowstone proto types compile in `lib/wire`,
 nothing serves them (serving is a later `wip-yellowstone` product branch over
-the `seal_slot` tap — NOT oracle-verified until P0-1 is fixed; do not mix it
-into core replay work).
+the `seal_slot` tap — seal intentionally precedes exact reconciliation, so a
+verified product must buffer/gate on the oracle-reconciled frontier; do not mix
+it into core replay work).
 
 ## Session protocol
 
 1. **Start at [`PROGRESS.md`](PROGRESS.md)** — the single owner of current
    state: branch table, NOW, the living backlog, acceptance/promotion gates,
-   the known-broken register (10 confirmed P0s), and the landed-capability
+   the known-broken register (10 original audit P0 findings), and the landed-capability
    matrix. This file is the stable how-it-works / how-to-operate reference and
    deliberately carries **no** current status, soak results, throughput
    numbers, or per-branch state.
@@ -189,11 +193,13 @@ must stay 0, `shred_window_recovered_total`,
 gauges; throughput `_svm_load_ns_total` + `_critical_path_dag_ns_total` →
 `load_fraction`/`dag_ceiling`, + `_feed_dispatch_ns_total` → the residual
 feed-thread-serial fraction after S2, the S4 target); **tip proxy** (`tip_slot`, `_support_stake_fraction`,
-`tip_slots_per_sec`); **bank hash** (`bankhash_matched_total`, `_mismatched_total`
+`tip_slots_per_sec`); three frontiers (`replay_executed_frontier`,
+`_oracle_reconciled_frontier`, `_durable_frontier`); **bank hash**
+(`bankhash_computed_total`, `_reconciled_total`, `_matched_total`, `_mismatched_total`
 must stay 0 — emitted AT reconciliation time so a fatal mismatch is scrapeable
-on the terminal state, `_cluster_only_total`, `_pending`,
-`_cluster_disagreements_total` — NOTE: a slot computed but never reconciled is
-counted nowhere, the audit P0-1 coverage gap); **fatal flag** (`bm_fatal{reason}`
+on the terminal state, `_computed_unreconciled_total`, `_oldest_unreconciled_slot`,
+`_cluster_only_total`, `_pending`, `_cluster_disagreements_total`);
+**fatal flag** (`bm_fatal{reason}`
 set to 1 the moment the feed declares a fatal halt; the feed also force-flushes
 all counters on every exit path); **overlay** (`overlay_hot_accounts`,
 `_flush_backlog`, `_slots_committed_total`, read-path `_get_hot/_get_base_total` +
@@ -247,16 +253,19 @@ lib/
   store/               Persistent mmap account store: immutable snapshot append-vec base + bounded slab/free-list delta.
                        NO rocksdb. Public API (open/get/bank_slot/commit_slot/checkpoint) preserved across the swap.
     src/base.rs          Immutable base: AVs mmap'd at open + 256 sorted .idx shard files (48-byte IndexEntry) +
-                         in-RAM jump table; reads bisect a shard then slice the mmap. Lock-free.
+                         checksummed sparse .jump sidecars (avoid the cold reopen's full index stride-scan); reads
+                         bisect a shard then slice the mmap. Lock-free.
     src/appendvec.rs     agave append-vec record parser (StoredMeta + AccountMeta + data, 136-byte overhead).
     src/delta.rs         Bounded slab/free-list delta: class-homogeneous mmap'd segments (single-writer/many-reader),
                          sharded RwLock index (Live | Tomb). Overwrites recycle a slot (free-list first) so capacity
                          plateaus toward the live set; reader safety is epoch-guarded (crossbeam-epoch) + an optimistic
                          Loc/generation re-check; drained segments unlink (Arc-guarded); disk-runway guard (statvfs +
-                         Linux fallocate) fails loud before an mmap store can SIGBUS. snapshot/restore for Ctrl+C
-                         persistence (free-lists rebuilt on restore, not serialized).
-    src/store.rs         Facade: get = delta→base; commit_slot writes to the delta; persist_on_shutdown msyncs +
-                         atomically writes one <db>/state.bin (bank_slot + checkpoint blobs + delta snapshot).
+                         Linux fallocate) fails loud before an mmap store can SIGBUS. Superseded Locs stay COW-pinned
+                         until the next durable generation; free-lists rebuild on restore (not serialized).
+    src/store.rs         Facade: get = delta→base; commit_slot is reserve/write-all then publish-all; inner store flock
+                         plus an outer snapshot-lifecycle lock; dirty/poison marker + checksummed/identity-bound
+                         schema-v8 state envelope (checksum covers serialized state, not segment contents); periodic
+                         COW generations (default threshold 512 slot IDs) make unclean restart safe and bounded.
     src/encode.rs        Lean bm delta record (56-byte header + data, NO legacy AccountHash / write_version).
   wire/                Wire-boundary crate (NO tokio): Yellowstone protobuf types only, no runtime client/server.
   shred/               TVU substrate + repair + resident shred ring. bm_shred::spawn(...) → (ShredStage, Receiver<SlotComplete>).
@@ -294,8 +303,8 @@ lib/
     src/vote_tally.rs    threshold_stake (52% DUPLICATE_THRESHOLD) + SlotConfirm (agave VoteStakeTracker), shared
                          by fork_choice's gate AND bm_replay::oracle. Cutoff defined once here. NOTE: the two
                          consumers feed it differently-verified votes — the fork-choice gate counts raw,
-                         execution-unverified vote txs (audit P0-2); the oracle counts sig-verified replayed
-                         votes (execution status still unchecked).
+                         execution-unverified vote txs (audit P0-2); the oracle counts only sig-verified,
+                         successfully executed replay votes.
   replay/              SVM replay over the snapshot store. Drives solana-svm directly (no litesvm). See "Replay fidelity".
     src/overlay.rs       OverlayStore — hot in-memory write buffer over the mmap base+delta + a bmReplayFlush worker.
                          get() reads hot-then-W2-cache-then-base; stage_commit queues a slot (zero-lamport write =
@@ -344,7 +353,7 @@ lib/
                          hash_rewards_into_partitions — verbatim agave reward math, driven by driver.rs advance_epoch.
     src/oracle.rs        Vote oracle — FREE bank-hash verification from replayed vote txs (no RPC). Stake-weighted
                          per (slot,hash); reconciles once a hash crosses 52% (mirrors VoteStakeTracker, not
-                         first-vote-wins). A reconciled mismatch is FATAL.
+                         first-vote-wins). Pending state is checkpointed; a mismatch is FATAL + store-poisoning.
     src/metrics.rs       Replay-pipeline metric names (feed frontier, vote oracle, overlay write path).
 ```
 
@@ -377,12 +386,13 @@ The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
    (`docs/design/continuous-spool-to-tip.md`). Start the tip proxy + shared **fork
    choice** + `spawn_feed`. If `--repair`, a
    `RepairConfig::steady_state` repair coexists. Block on ctrl-c / 24 h watchdog;
-   on exit join the flush worker then `store.persist_on_shutdown()` (msync delta +
-   atomic `state.bin`). Durability is **Ctrl+C-only** — after an unclean exit
-   (`kill -9`, crash) the prior `state.bin` is UNSAFE to resume from (delta slot
-   reuse/segment unlink invalidate it; `commit_slot` is not failure-atomic — audit
-   P0-4); the safe fallback is a pristine open or re-extract. No per-slot durable
-   checkpoint.
+    the flush worker checkpoints every `--checkpoint-interval-slots` slot IDs
+    (default 512). On exit it drains then publishes the final generation. Clean
+    restart resumes the final slot; an unclean restart restores the last COW
+    generation and replays the later suffix (up to 64 queued sealed blocks can sit
+    beyond the threshold; skipped slots widen slot-ID distance). Invalid dirty
+    state discards the delta and reopens the immutable base; clean corruption and
+    poison fail closed (P0-4).
 
 ## Replay fidelity
 
@@ -402,8 +412,9 @@ bm independently verifies each block: the PoH entry-hash chain + tick structure
 execute (agave `confirm_slot_entries` parity — the S1 line).
 
 **Known 1:1 gaps** are indexed in PROGRESS.md (Known-broken + Backlog), ranked
-in the audit. Load-bearing for day-to-day replay work: oracle coverage is not
-total (P0-1); fork choice counts raw, execution-unverified votes (P0-2); the
+in the audit. Load-bearing for day-to-day replay work: exact oracle coverage is
+explicitly bounded at 8192 slots (P0-1); fork choice still counts raw,
+execution-unverified votes (P0-2); the
 status cache is absent — no `AlreadyProcessed`/lock/v1/cost checks (P0-3);
 `limit_to_load_programs: true` where agave replay uses `false` (P1,
 `driver.rs:1384`); block cost limits unported (F2 — unblocked in 4.1.1,
@@ -504,9 +515,9 @@ Prose docs live under `docs/`:
 - **`docs/reports/`** — immutable evidence (corrections are prepend-only
   banners), indexed newest-first in **`changelog.md`**. Two are load-bearing for
   every session: `2026-07-13-full-implementation-audit.md` (**the authoritative
-  gap register**: 10 confirmed P0 blockers, the doc-truth ledger, test gaps, the
-  backlog seed, promotion gates — every fidelity/durability claim in this repo
-  is qualified against it) and `2026-07-13-core-before-epoch-plan.md` (the
+  baseline gap register**: 10 original confirmed P0 findings, the doc-truth
+  ledger, test gaps, backlog seed, and promotion gates; current dispositions live
+  in PROGRESS.md) and `2026-07-13-core-before-epoch-plan.md` (the
   `wip-core` stabilization plan + the 1000→1001 boundary `StakeHistory` RCA).
 
 Before re-implementing any pipeline stage, **read the agave source first**. The

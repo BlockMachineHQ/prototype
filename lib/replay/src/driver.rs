@@ -8,15 +8,12 @@ use agave_feature_set::{
     relax_intrabatch_account_locks,
 };
 use agave_reserved_account_keys::ReservedAccountKeys;
-use solana_syscalls::create_program_runtime_environment;
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount, accounts_equal};
-use solana_epoch_rewards::EpochRewards;
-use solana_stake_interface::stake_history::StakeHistory;
-use solana_stake_interface::state::StakeStateV2;
 use solana_builtins::BUILTINS;
 use solana_clock::{Clock, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
 use solana_compute_budget::compute_budget::ComputeBudget;
 use solana_compute_budget_instruction::compute_budget_instruction_details::ComputeBudgetInstructionDetails;
+use solana_epoch_rewards::EpochRewards;
 use solana_epoch_schedule::EpochSchedule;
 use solana_fee::{FeeFeatures, calculate_fee_details};
 use solana_fee_structure::FeeDetails;
@@ -26,11 +23,15 @@ use solana_nonce_account::verify_nonce_account;
 use solana_program_runtime::loaded_programs::{
     BlockRelation, ForkGraph, ProgramRuntimeEnvironment, ProgramRuntimeEnvironments,
 };
-use solana_program_runtime::program_cache_entry::{DELAY_VISIBILITY_SLOT_OFFSET, ProgramCacheEntry};
+use solana_program_runtime::program_cache_entry::{
+    DELAY_VISIBILITY_SLOT_OFFSET, ProgramCacheEntry,
+};
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::{incinerator, sysvar};
 use solana_slot_hashes::SlotHashes;
 use solana_slot_history::SlotHistory;
+use solana_stake_interface::stake_history::StakeHistory;
+use solana_stake_interface::state::StakeStateV2;
 use solana_svm::{
     account_loader::{CheckedTransactionDetails, TransactionCheckResult},
     transaction_processing_result::ProcessedTransaction,
@@ -42,6 +43,7 @@ use solana_svm::{
 use solana_svm_feature_set::SVMFeatureSet;
 use solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage};
 use solana_svm_type_overrides::sync::{Arc as SvmArc, RwLock as SvmRwLock};
+use solana_syscalls::create_program_runtime_environment;
 use solana_transaction::sanitized::SanitizedTransaction;
 use solana_transaction_error::TransactionError;
 use solana_vote::vote_account::VoteAccount;
@@ -426,6 +428,11 @@ pub(crate) struct EntryExec {
     signature_count: u64,
     /// Summed fee details over PROCESSED txs (leader credit + burn at freeze).
     fee: FeeDetails,
+    /// Transaction indices whose SVM result was `Executed` AND successful.
+    /// The feed uses exactly these to forward vote transactions to the bank-hash
+    /// oracle (Agave `bank_utils::find_and_send_votes`: failed/fees-only votes
+    /// never count toward cluster truth).
+    pub(crate) successful_tx_indices: Vec<usize>,
     pub(crate) check_ns: u64,
     pub(crate) svm_ns: u64,
     /// Phase 0: nanoseconds of `svm_ns` spent in the store load path (the SVM
@@ -920,7 +927,9 @@ impl ReplayDriver {
         rewarded_epoch: u64,
         boundary_slot: Slot,
     ) -> Result<(), OverlayError> {
-        use crate::rewards::{self, ActiveRewards, DelegatedVoteState, PointValue, RewardStatus, StakeRewardItem};
+        use crate::rewards::{
+            self, ActiveRewards, DelegatedVoteState, PointValue, RewardStatus, StakeRewardItem,
+        };
         use solana_vote::vote_account::VoteAccount;
 
         let ec = self.epoch_ctx();
@@ -956,8 +965,7 @@ impl ReplayDriver {
             }
         }
 
-        let stake_history =
-            read_sysvar::<StakeHistory>(&self.store, &sysvar::stake_history::id());
+        let stake_history = read_sysvar::<StakeHistory>(&self.store, &sysvar::stake_history::id());
         let new_rate = feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
         let commission_in_bps =
             feature_set.is_active(&agave_feature_set::commission_rate_in_basis_points::id());
@@ -971,7 +979,8 @@ impl ReplayDriver {
         // → `rewarded(rewarded_epoch+1)` (start of `rewarded_epoch`,
         // `rewarded_epoch_vote_accounts`) → live. The maps are the frozen
         // `EpochStakes.vote_accounts()` from the manifest, keyed by vote pubkey.
-        let delay_commission = feature_set.is_active(&agave_feature_set::delay_commission_updates::id());
+        let delay_commission =
+            feature_set.is_active(&agave_feature_set::delay_commission_updates::id());
         let (snapshot_commissions, rewarded_commissions) = if delay_commission {
             // Snapshot(rewarded_epoch) is REQUIRED: absent it, every vote would
             // fall through to the live commission (== the inactive behavior) and
@@ -990,7 +999,10 @@ impl ReplayDriver {
                         .into_iter()
                         .filter_map(|(pk, acct)| {
                             let va = VoteAccount::try_from(acct).ok()?;
-                            Some((pk, rewards::commission_bps(va.vote_state_view(), commission_in_bps)))
+                            Some((
+                                pk,
+                                rewards::commission_bps(va.vote_state_view(), commission_in_bps),
+                            ))
                         })
                         .collect(),
                 )
@@ -1100,7 +1112,9 @@ impl ReplayDriver {
         let mut writes: Vec<(Pubkey, AccountSharedData)> = Vec::new();
         let mut total_commissions: u64 = 0;
         for (vote_pubkey, commission) in &commissions {
-            let va = vote_accounts.get(vote_pubkey).expect("vote account present");
+            let va = vote_accounts
+                .get(vote_pubkey)
+                .expect("vote account present");
             let mut acct: AccountSharedData = va.clone().into();
             let new_lamports = acct
                 .lamports()
@@ -1251,7 +1265,8 @@ impl ReplayDriver {
                 distributed = distributed.saturating_add(item.stake_reward);
             }
         }
-        self.capitalization.fetch_add(distributed, Ordering::Relaxed);
+        self.capitalization
+            .fetch_add(distributed, Ordering::Relaxed);
         active.distributed_rewards = active.distributed_rewards.saturating_add(distributed);
 
         let is_last = block_height + 1 >= distribution_end;
@@ -1351,9 +1366,9 @@ impl ReplayDriver {
             // then every finalize pushes the slot's hash), so empty is a bug — and
             // a zero head would silently mis-seed durable-nonce derivation AND the
             // S1 PoH entry-hash `start_hash`, spuriously failing verification.
-            let head = *window
-                .front()
-                .expect("blockhash-validity window is empty — cannot derive the execution blockhash");
+            let head = *window.front().expect(
+                "blockhash-validity window is empty — cannot derive the execution blockhash",
+            );
             let set: HashSet<Hash> = window.iter().copied().collect();
             (head, set)
         };
@@ -1471,7 +1486,9 @@ impl ReplayDriver {
         let mut transaction_fee: u64 = 0;
         let mut prioritization_fee: u64 = 0;
         let mut writes: HashMap<Pubkey, solana_account::AccountSharedData> = HashMap::new();
-        for (tx, result) in txs.iter().zip(output.processing_results.iter()) {
+        let mut successful_tx_indices = Vec::new();
+        for (tx_index, (tx, result)) in txs.iter().zip(output.processing_results.iter()).enumerate()
+        {
             let Ok(processed) = result else {
                 continue;
             };
@@ -1483,6 +1500,7 @@ impl ReplayDriver {
             match processed {
                 ProcessedTransaction::Executed(executed) => {
                     if executed.was_successful() {
+                        successful_tx_indices.push(tx_index);
                         for (index, (pubkey, account)) in
                             executed.loaded_transaction.accounts.iter().enumerate()
                         {
@@ -1512,6 +1530,7 @@ impl ReplayDriver {
             initial_states: cb.take_initial_states(),
             signature_count,
             fee: FeeDetails::new(transaction_fee, prioritization_fee),
+            successful_tx_indices,
             check_ns,
             svm_ns,
             load_ns: cb.load_ns.load(std::sync::atomic::Ordering::Relaxed),
@@ -1644,7 +1663,9 @@ impl ReplayDriver {
         let nonce_account = self
             .store
             .get(nonce_address)
-            .unwrap_or_else(|e| panic!("fatal store error reading nonce account {nonce_address}: {e}"))?
+            .unwrap_or_else(|e| {
+                panic!("fatal store error reading nonce account {nonce_address}: {e}")
+            })?
             .account;
         verify_nonce_account(&nonce_account, message.recent_blockhash())?;
         Some(*nonce_address)
@@ -1793,11 +1814,9 @@ impl ReplayDriver {
         ))
         .expect("serialize running epoch-boundary state");
 
-        // Return the slot's checkpoint WITHOUT sealing. The feed seals after
-        // its `reconcile_oracle` call — but reconciliation there is NOT
-        // guaranteed (audit P0-1): it fires only if the cluster already
-        // duplicate-confirmed this slot's hash, so a slot can seal unverified
-        // and a late-detected divergence halts after the diverged slot sealed.
+        // Return the slot's checkpoint WITHOUT sealing. The feed first records
+        // this computed hash + this block's successful vote transactions, then
+        // appends the oracle's pending state to the checkpoint before sealing.
         Ok((
             bank_hash,
             bm_store::Checkpoint {
@@ -1805,16 +1824,17 @@ impl ReplayDriver {
                 bank_hashes,
                 recent_blockhashes,
                 running_state,
+                // Extension sections (schema v8). The feed appends the oracle's
+                // pending-reconciliation blob before sealing (Backlog #6).
+                sections: Vec::new(),
             },
         ))
     }
 
-    /// Durably seal a finalized slot's writes + resume checkpoint. Called by the
-    /// feed after its `reconcile_oracle` pass — which reconciles only when the
-    /// cluster has ALREADY confirmed this slot's hash (audit P0-1). A mismatch
-    /// detected at that point is never sealed; a slot whose confirming votes
-    /// arrive later seals unverified (retroactive reconcile still halts fatally,
-    /// but after the seal).
+    /// Seal a finalized slot's writes + resume checkpoint into the asynchronous
+    /// flush stream. Execution, exact oracle reconciliation, and durable COW
+    /// generation are separate frontiers; pending oracle state travels with the
+    /// checkpoint so retroactive reconciliation survives restart.
     pub fn seal_slot(
         &self,
         slot: Slot,
@@ -1909,7 +1929,10 @@ impl ReplayDriver {
                 let mut prevs: Vec<(Pubkey, Option<AccountSharedData>)> =
                     Vec::with_capacity(need_capture.len());
                 for pubkey in &need_capture {
-                    prevs.push((*pubkey, self.store.get(pubkey)?.map(|overlay| overlay.account)));
+                    prevs.push((
+                        *pubkey,
+                        self.store.get(pubkey)?.map(|overlay| overlay.account),
+                    ));
                 }
                 let mut bh = lock_recover(&self.bankhash);
                 for (pubkey, prev) in prevs {
@@ -1948,7 +1971,10 @@ impl ReplayDriver {
             let prev = slot_initial.remove(&pubkey).flatten();
             // Unmodified this slot (alive before AND byte-equal now) contributes
             // nothing — agave skips it (accounts_lt_hash.rs:159-163).
-            if prev.as_ref().is_some_and(|prev| accounts_equal(prev, &curr)) {
+            if prev
+                .as_ref()
+                .is_some_and(|prev| accounts_equal(prev, &curr))
+            {
                 continue;
             }
             bh.accumulator.apply(&pubkey, prev.as_ref(), Some(&curr));
@@ -2030,11 +2056,9 @@ fn seed_vote_timestamps(
     epoch_stakes
         .par_iter()
         .filter_map(|(vote_pubkey, _)| {
-            let overlay = store
-                .get(vote_pubkey)
-                .unwrap_or_else(|e| {
-                    panic!("fatal store error seeding vote timestamp for {vote_pubkey}: {e}")
-                })?;
+            let overlay = store.get(vote_pubkey).unwrap_or_else(|e| {
+                panic!("fatal store error seeding vote timestamp for {vote_pubkey}: {e}")
+            })?;
             let vote_account = VoteAccount::try_from(overlay.account).ok()?;
             let last = vote_account.vote_state_view().last_timestamp();
             Some((*vote_pubkey, (last.slot, last.timestamp)))
@@ -2116,8 +2140,7 @@ fn derive_sanitize(feature_set: &FeatureSet) -> SanitizeParams {
     };
     SanitizeParams {
         reserved_account_keys,
-        enable_instruction_accounts_limit: feature_set
-            .is_active(&limit_instruction_accounts::id()),
+        enable_instruction_accounts_limit: feature_set.is_active(&limit_instruction_accounts::id()),
     }
 }
 
@@ -2134,8 +2157,9 @@ fn build_runtime(svm_feature_set: &SVMFeatureSet) -> (ProgramRuntimeEnvironment,
     // `create_program_runtime_environment` (svm/syscalls). The processor holds
     // one `program_runtime_environment` for the current epoch; deployment uses
     // `program_runtime_environment_for_epoch` at execute time.
-    let environment = create_program_runtime_environment(svm_feature_set, &svm_budget, false, false)
-        .expect("syscall registration cannot fail with vetted feature set");
+    let environment =
+        create_program_runtime_environment(svm_feature_set, &svm_budget, false, false)
+            .expect("syscall registration cannot fail with vetted feature set");
     (environment, compute_budget)
 }
 

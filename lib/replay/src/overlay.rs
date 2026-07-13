@@ -14,6 +14,11 @@ use thiserror::Error;
 use crate::metrics::{OVERLAY_ACCOUNTS_WRITTEN, OVERLAY_SLOTS_COMMITTED};
 use crate::read_cache::ReadCache;
 
+/// Bound sealed-slot memory while a periodic generation msyncs + serializes the
+/// full delta index. Backpressure after 64 slots is preferable to an unbounded
+/// account/checkpoint queue that can OOM during a slow checkpoint.
+const FLUSH_QUEUE_CAPACITY: usize = 64;
+
 #[derive(Debug, Error)]
 pub enum OverlayError {
     #[error(transparent)]
@@ -30,6 +35,8 @@ type Result<T> = std::result::Result<T, OverlayError>;
 pub struct OverlayAccount {
     pub account: AccountSharedData,
     pub slot: Slot,
+    /// Written to the mutable account-store delta, not necessarily captured by
+    /// the latest crash-safe COW generation.
     durable: bool,
 }
 
@@ -40,6 +47,7 @@ pub struct OverlayStore {
 
 pub struct OverlayFlushWorker {
     thread: JoinHandle<()>,
+    inner: Arc<OverlayInner>,
 }
 
 struct OverlayInner {
@@ -49,8 +57,8 @@ struct OverlayInner {
     /// The current (un-sealed) slot's net write-set, accumulated across every
     /// `stage_commit` (prepare-sysvars + per-entry commits + finalize fees) and
     /// drained into a single `FlushRequest` by `seal_slot`. Slot-granular
-    /// durability is what keeps the durable `bank_slot` on a full-slot boundary
-    /// (a resume-safety invariant) and collapses the ~hundreds of per-entry
+    /// flushing is what keeps `bank_slot` on a full-slot boundary and collapses
+    /// the ~hundreds of per-entry
     /// commits to one `commit_slot` per slot. Only the single feed thread
     /// touches it.
     pending: Mutex<PendingSlot>,
@@ -69,6 +77,9 @@ struct OverlayInner {
     /// Cumulative `commit_slot` nanoseconds (flush worker), swapped out at the
     /// feed's metrics cadence — no per-flush facade emit on the write path.
     flush_commit_ns: AtomicU64,
+    /// Slot-ID threshold for periodic generations. Generation work runs on this
+    /// module's flush worker; the bounded queue can add a later sealed suffix.
+    checkpoint_interval_slots: Slot,
 }
 
 #[derive(Default)]
@@ -111,9 +122,9 @@ struct FlushRequest {
     slot: Slot,
     writes: Vec<(Pubkey, AccountSharedData)>,
     deletes: Vec<Pubkey>,
-    /// Resume checkpoint committed in the same `commit_slot` `WriteBatch` as the
-    /// slot's accounts. `None` only when bank-hash tracking is off (no manifest
-    /// seed) — such a store is not resumable, by design.
+    /// Resume checkpoint published by the same transactional `commit_slot` as
+    /// the slot's accounts. `None` only when bank-hash tracking is off (no
+    /// manifest seed) — such a store is not resumable, by design.
     checkpoint: Option<Checkpoint>,
 }
 
@@ -123,7 +134,9 @@ enum HotEntry {
     /// A staged delete shadowing the base until its slot flushes (removed by
     /// `mark_durable_and_evict` at that flush, so it never needs a durable
     /// flag — the old one was write-only).
-    Deleted { slot: Slot },
+    Deleted {
+        slot: Slot,
+    },
 }
 
 /// The hot map plus its incremental eviction index, mutated together under the
@@ -150,8 +163,10 @@ impl OverlayStore {
         base: Arc<AccountsStore>,
         max_hot_accounts: usize,
         read_cache_bytes: usize,
+        checkpoint_interval_slots: Slot,
     ) -> (Self, OverlayFlushWorker) {
-        let (flush_tx, flush_rx) = crossbeam_channel::unbounded();
+        assert!(checkpoint_interval_slots > 0);
+        let (flush_tx, flush_rx) = crossbeam_channel::bounded(FLUSH_QUEUE_CAPACITY);
         let read_cache = (read_cache_bytes > 0).then(|| ReadCache::new(read_cache_bytes));
         let inner = Arc::new(OverlayInner {
             base,
@@ -163,6 +178,7 @@ impl OverlayStore {
             read_cache,
             read_stats: ReadStats::default(),
             flush_commit_ns: AtomicU64::new(0),
+            checkpoint_interval_slots,
         });
         let worker_inner = inner.clone();
         let thread = Builder::new()
@@ -170,18 +186,38 @@ impl OverlayStore {
             .spawn(move || run_flush_worker(worker_inner, flush_rx))
             .expect("spawn replay flush worker");
 
-        (Self { inner, flush_tx }, OverlayFlushWorker { thread })
+        (
+            Self {
+                inner: inner.clone(),
+                flush_tx,
+            },
+            OverlayFlushWorker { thread, inner },
+        )
     }
 
     pub fn get(&self, pubkey: &Pubkey) -> StoreResult<Option<OverlayAccount>> {
-        if let Some(entry) = self.inner.writes.read().unwrap().entries.get(pubkey).cloned() {
-            self.inner.read_stats.get_hot.fetch_add(1, Ordering::Relaxed);
+        if let Some(entry) = self
+            .inner
+            .writes
+            .read()
+            .unwrap()
+            .entries
+            .get(pubkey)
+            .cloned()
+        {
+            self.inner
+                .read_stats
+                .get_hot
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(match entry {
                 HotEntry::Account(account) => Some(account),
                 HotEntry::Deleted { .. } => None,
             });
         }
-        self.inner.read_stats.get_base.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .read_stats
+            .get_base
+            .fetch_add(1, Ordering::Relaxed);
         // W2: serve a hot account read by many txs from the cache (Arc-clone, no
         // mmap base read + re-parse). The slot is recomputed from the current
         // durable frontier so a cache hit is byte-identical to a fresh base read;
@@ -270,11 +306,7 @@ impl OverlayStore {
     /// deferred to `seal_slot`: nothing is sent to the flush worker here, so a
     /// slot lands as exactly one atomic `commit_slot`. A zero-lamport write is a
     /// delete (the only way an account is removed during replay).
-    pub fn stage_commit(
-        &self,
-        slot: Slot,
-        writes: Vec<(Pubkey, AccountSharedData)>,
-    ) -> Result<()> {
+    pub fn stage_commit(&self, slot: Slot, writes: Vec<(Pubkey, AccountSharedData)>) -> Result<()> {
         self.check_flush_error()?;
 
         let mut pending = self.inner.pending.lock().unwrap();
@@ -390,7 +422,30 @@ impl OverlayStore {
         self.inner.base.delta_stats()
     }
 
-    /// Cumulative nanoseconds spent inside `commit_slot` (the durable delta
+    pub fn durable_slot(&self) -> Slot {
+        self.inner.base.durable_slot()
+    }
+
+    pub fn checkpoint_section(&self, name: &str) -> Option<Vec<u8>> {
+        self.inner.base.checkpoint_section(name)
+    }
+
+    pub fn checkpoint_slot(&self) -> Option<Slot> {
+        self.inner.base.checkpoint_slot()
+    }
+
+    pub fn record_bank_hash_mismatch(
+        &self,
+        slot: Slot,
+        computed: [u8; 32],
+        cluster: [u8; 32],
+    ) -> StoreResult<()> {
+        self.inner
+            .base
+            .record_bank_hash_mismatch(slot, computed, cluster)
+    }
+
+    /// Cumulative nanoseconds spent inside `commit_slot` (the mutable-delta
     /// write), swapped to 0 each read. Detects storage sliding before the flush
     /// backlog explodes.
     pub fn take_flush_commit_ns(&self) -> u64 {
@@ -404,8 +459,27 @@ impl OverlayStore {
 }
 
 impl OverlayFlushWorker {
-    pub fn join(self) -> std::thread::Result<()> {
-        self.thread.join()
+    /// Pollable by main's shutdown loop so a worker that fails while the feed is
+    /// idle triggers prompt process-fatal shutdown instead of waiting 24 hours.
+    pub fn check_error(&self) -> Result<()> {
+        match self.inner.flush_error.lock().unwrap().clone() {
+            Some(error) => Err(OverlayError::FlushFailed(error)),
+            None => Ok(()),
+        }
+    }
+
+    /// Join after every sender is dropped. Unlike the old `JoinHandle<()>`
+    /// surface this reports BOTH a worker panic and a stored flush error, so a
+    /// late failure while draining at shutdown cannot be mistaken for success.
+    pub fn join(self) -> Result<()> {
+        let OverlayFlushWorker { thread, inner } = self;
+        thread
+            .join()
+            .map_err(|_| OverlayError::FlushFailed("flush worker panicked".into()))?;
+        match inner.flush_error.lock().unwrap().clone() {
+            Some(error) => Err(OverlayError::FlushFailed(error)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -447,6 +521,15 @@ fn flush_request(inner: &OverlayInner, request: FlushRequest) -> Result<()> {
         commit_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
         Ordering::Relaxed,
     );
+    if request.slot.saturating_sub(inner.base.durable_slot()) >= inner.checkpoint_interval_slots {
+        let checkpoint_start = std::time::Instant::now();
+        inner.base.persist_generation()?;
+        tracing::info!(
+            slot = request.slot,
+            elapsed_ms = checkpoint_start.elapsed().as_millis() as u64,
+            "durable COW generation checkpointed"
+        );
+    }
     counter!(OVERLAY_SLOTS_COMMITTED).increment(1);
     counter!(OVERLAY_ACCOUNTS_WRITTEN).increment(request.writes.len() as u64);
     mark_durable_and_evict(inner, request.slot, &request.writes, &request.deletes);
@@ -546,8 +629,6 @@ fn account_from_view(view: AccountView, slot: Slot) -> OverlayAccount {
 #[cfg(test)]
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
-
-    use solana_account::WritableAccount;
 
     use super::*;
 
@@ -653,6 +734,7 @@ mod tests {
             read_cache: Some(ReadCache::new(1 << 20)),
             read_stats: ReadStats::default(),
             flush_commit_ns: AtomicU64::new(0),
+            checkpoint_interval_slots: 512,
         });
         let overlay = OverlayStore { inner, flush_tx };
 
@@ -662,7 +744,11 @@ mod tests {
         overlay.stage_commit(5, vec![(pk_a, a)]).unwrap();
         overlay.seal_slot(5, None).unwrap();
         flush_request(overlay.inner.as_ref(), flush_rx.try_recv().unwrap()).unwrap();
-        assert_eq!(overlay.take_read_stats().base_cache_seed, 0, "no eviction yet");
+        assert_eq!(
+            overlay.take_read_stats().base_cache_seed,
+            0,
+            "no eviction yet"
+        );
 
         // Slot 6: write B, flush. hot = {A(slot5), B(slot6)} > 1 → evict A (lower
         // slot) and seed the read cache with A's durable value.
@@ -673,11 +759,20 @@ mod tests {
         flush_request(overlay.inner.as_ref(), flush_rx.try_recv().unwrap()).unwrap();
 
         assert!(
-            !overlay.inner.writes.read().unwrap().entries.contains_key(&pk_a),
+            !overlay
+                .inner
+                .writes
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&pk_a),
             "A evicted from hot"
         );
         let stats = overlay.take_read_stats();
-        assert_eq!(stats.base_cache_seed, 1, "evicted durable A seeds the cache");
+        assert_eq!(
+            stats.base_cache_seed, 1,
+            "evicted durable A seeds the cache"
+        );
 
         // The next read of A is a read-cache HIT (no base miss), byte-identical
         // to the value it was committed with — the churn is gone.
@@ -685,7 +780,10 @@ mod tests {
         assert_eq!(got.account.lamports(), 10);
         assert_eq!(got.account.data(), b"acct-a");
         let stats = overlay.take_read_stats();
-        assert_eq!(stats.base_cache_hit, 1, "served from cache, not a base miss");
+        assert_eq!(
+            stats.base_cache_hit, 1,
+            "served from cache, not a base miss"
+        );
         assert_eq!(stats.base_cache_miss, 0);
 
         drop(overlay);
@@ -714,6 +812,7 @@ mod tests {
             read_cache: Some(ReadCache::new(1 << 20)),
             read_stats: ReadStats::default(),
             flush_commit_ns: AtomicU64::new(0),
+            checkpoint_interval_slots: 512,
         });
         let overlay = OverlayStore { inner, flush_tx };
 
@@ -771,6 +870,7 @@ mod tests {
             read_cache: None,
             read_stats: ReadStats::default(),
             flush_commit_ns: AtomicU64::new(0),
+            checkpoint_interval_slots: 512,
         });
         (OverlayStore { inner, flush_tx }, flush_rx)
     }

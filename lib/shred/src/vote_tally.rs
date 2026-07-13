@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 
@@ -28,7 +29,7 @@ pub fn threshold_stake(total_stake: u64) -> u64 {
 
 /// Distinct-voter stake tally for one candidate hash: a voter counts once, and
 /// its delegated stake adds to the running total only on first sight.
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct HashTally {
     voted: HashSet<Pubkey>,
     stake: u64,
@@ -38,7 +39,7 @@ struct HashTally {
 /// `threshold_stake` (set once — the cluster's confirmed hash for the slot).
 /// Monotone: stake only accumulates, and `confirmed` latches. Because the
 /// threshold is a strict majority, at most one hash per slot can ever confirm.
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct SlotConfirm {
     tallies: HashMap<Hash, HashTally>,
     confirmed: Option<Hash>,

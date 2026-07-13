@@ -11,6 +11,7 @@ memmap2 = { workspace = true }
 rayon = { workspace = true }
 bytemuck = { workspace = true }
 bincode = { workspace = true }
+blake3 = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

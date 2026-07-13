@@ -101,8 +101,8 @@ impl TransactionProcessingCallback for StoreCallback {
         // A StoreError on the SVM load path is FATAL — masking it as `None`
         // would feed replay a phantom-absent account and silently diverge.
         // Panic; the feed's catch_unwind converts it to a fatal halt.
-        let entry = loaded
-            .unwrap_or_else(|e| panic!("fatal store error loading account {pubkey}: {e}"))?;
+        let entry =
+            loaded.unwrap_or_else(|e| panic!("fatal store error loading account {pubkey}: {e}"))?;
         Some((entry.account, entry.slot))
     }
 
@@ -163,7 +163,7 @@ mod tests {
     fn inspect_captures_first_seen_writable_only() {
         let dir = temp_dir();
         let base = Arc::new(AccountsStore::open(&dir).unwrap());
-        let (overlay, _worker) = OverlayStore::spawn(base, 1024, 0);
+        let (overlay, _worker) = OverlayStore::spawn(base, 1024, 0, 512);
         let cb = StoreCallback::new(Arc::new(overlay), Arc::new(FeatureSet::default()));
 
         let owner = Pubkey::new_unique();

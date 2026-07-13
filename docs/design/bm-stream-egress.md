@@ -13,10 +13,12 @@
 > 2026-07-10; its unmerged code survives at the **local tag `archive/wip-wire`**
 > (pre-4.1.1 base — expect overlay/driver conflicts when porting the tap wiring).
 >
-> **Correction (2026-07-13 audit, P0-1):** the `seal_slot` tap fires **before**
-> oracle reconciliation — a sealed slot's hash may never be reconciled at all —
-> so state served off this tap is **not oracle-verified** until P0-1 is fixed.
-> Any "verified stream" claim must wait on that. Fidelity figures in this doc
+> **Correction (2026-07-13 audit, updated 2026-07-14):** the `seal_slot` tap fires
+> **before** oracle reconciliation. Phase 2 now preserves pending validation and
+> prevents a later mismatch from becoming resumable, but it intentionally does
+> not stall execution/seal waiting for exact votes. State served directly from
+> this tap is therefore not oracle-verified; a verified product must buffer/gate
+> on the oracle-reconciled frontier. Fidelity figures in this doc
 > (`bankhash_mismatched=0`) mean zero mismatches among oracle-reconciled slots
 > (`../reports/2026-07-13-full-implementation-audit.md`).
 

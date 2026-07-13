@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use bm_gossip::GossipTable;
-use bm_shred::{ForkChoice, ShredStage, ShredWindow, WindowConfig, SlotComplete};
+use bm_shred::{ForkChoice, ShredStage, ShredWindow, SlotComplete, WindowConfig};
 use bm_snapshot::{AccountsStore, ManifestSeed};
 use clap::Parser;
 use crossbeam_channel::Receiver;
@@ -90,6 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         repair_validators,
         replay_exec_threads,
         read_cache_bytes,
+        checkpoint_interval_slots,
         rpc_peers,
         rpc_quorum,
         leader_window_behind,
@@ -131,6 +132,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let shreds_dir = shreds_dir.unwrap_or_else(|| ledger_dir.join("shreds"));
     let repair_enabled = repair;
 
+    // Held through probe, optional destructive bootstrap, and steady-state use.
+    // AccountsStore's inner db lock cannot cover the fresh-bootstrap gap because
+    // extraction replaces db/ after dropping the empty probe.
+    let _store_lifecycle_lock = bm_snapshot::lock_store_lifecycle(&extract_dir)?;
+
     // Shared shutdown flag — created up front so the parallel-bootstrap spool
     // threads (started during the snapshot download) and the post-store replay
     // threads observe the same flag.
@@ -169,10 +175,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "matching snapshot archive pair present; skipping gossip + download",
         );
         metrics::set_phase(metrics::Phase::Extract);
-        (
-            bm_snapshot::unpack(&archive_paths, &extract_dir)?,
-            None,
-        )
+        (bm_snapshot::unpack(&archive_paths, &extract_dir)?, None)
     } else {
         drop(probe);
         metrics::set_phase(metrics::Phase::Gossip);
@@ -352,8 +355,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // reconnects so ingest can start immediately once the TVU sockets are
     // advertised.
     tracing::info!("phase 3: initializing replay driver");
-    let (overlay_store, overlay_flush) =
-        bm_replay::OverlayStore::spawn(store.clone(), REPLAY_MAX_HOT_ACCOUNTS, read_cache_bytes);
+    let (overlay_store, overlay_flush) = bm_replay::OverlayStore::spawn(
+        store.clone(),
+        REPLAY_MAX_HOT_ACCOUNTS,
+        read_cache_bytes,
+        checkpoint_interval_slots,
+    );
     let overlay_store = Arc::new(overlay_store);
     let epoch_total_stake = u64::try_from(stats.total_effective_stake).unwrap_or(u64::MAX);
 
@@ -368,13 +375,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // Driver-seed decision: RESUME from a persisted checkpoint, fresh from the
     // manifest (PRISTINE), or no bank-hash tracking. The checkpoint + accounts
-    // are persisted together in one atomic `state.bin`, but ONLY at clean
-    // shutdown (Ctrl+C `persist_on_shutdown`) — there is no per-slot durable
-    // commit, and a `state.bin` surviving an UNCLEAN exit is stale/unsafe
-    // (bounded-delta slot reuse + segment unlink invalidate it; audit P0-4).
-    // On a clean checkpoint `checkpoint_slot == bank_slot` (guaranteed by
-    // `open`); paired with the kept manifest (epoch stakes + leaders, valid in
-    // this epoch) we resume in seconds — no re-extract, no re-replay.
+    // are persisted together in periodic checksummed COW generations. Delta
+    // locations named by the last generation stay pinned against reuse/unlink,
+    // so an unclean reopen safely restores that generation and replays the
+    // bounded later suffix; clean shutdown also publishes the final slot.
     let resume_ready = store.checkpoint_slot() == Some(bank_slot)
         && store.lt_hash_blob().is_some()
         && store.bank_hashes_blob().is_some()
@@ -429,7 +433,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // The real 151-entry blockhash-validity window (age <=
             // MAX_PROCESSING_AGE) from the manifest's blockhash_queue — NOT
             // the truncated 150-entry recent_blockhashes sysvar.
-            recent_blockhashes: manifest_seed.blockhash_queue.valid_window(MAX_PROCESSING_AGE),
+            recent_blockhashes: manifest_seed
+                .blockhash_queue
+                .valid_window(MAX_PROCESSING_AGE),
         }))
     } else {
         return Err(format!(
@@ -459,6 +465,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         epoch_total_stake,
         max_hot_accounts = REPLAY_MAX_HOT_ACCOUNTS,
         read_cache_bytes,
+        checkpoint_interval_slots,
         "replay driver ready",
     );
 
@@ -621,11 +628,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!("fork choice ready");
 
     // Set by the feed on a fatal replay divergence: unlike a raw process::exit,
-    // it flips `exit` and returns so main's graceful shutdown drains the flush
-    // worker and persists the store. The store lands at the last VALID slot only
-    // when the mismatch was detected before that slot sealed — a retroactively
-    // reconciled divergence halts after the diverged slot already sealed (audit
-    // P0-1). `fatal` then makes main exit non-zero after persisting.
+    // it flips `exit` and returns so main drains workers. A bank-hash mismatch
+    // refuses newer persistence; if its slot already reached a durable COW
+    // generation, that generation is poisoned and future resume is refused.
     let fatal = Arc::new(AtomicBool::new(false));
 
     // Wire the epoch-advance source so the feed crosses epoch boundaries instead
@@ -693,6 +698,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // would discard the run's replay progress.
     let watchdog_start = std::time::Instant::now();
     let watchdog = Duration::from_secs(60 * 60 * 24);
+    let mut flush_failed_during_run = false;
     loop {
         match shutdown_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(()) => {
@@ -700,14 +706,24 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Err(error) = overlay_flush.check_error() {
+                    ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "overlay").set(1.0);
+                    tracing::error!(%error, "replay flush worker failed; shutting down");
+                    flush_failed_during_run = true;
+                    break;
+                }
                 if exit.load(Ordering::Relaxed) {
                     // The feed flipped `exit`. `fatal` distinguishes a divergence
                     // (exit non-zero below) from a clean scope-limit stop like the
                     // epoch boundary (persist + exit zero).
                     if fatal.load(Ordering::Relaxed) {
-                        tracing::warn!("fatal replay halt — shutting down to persist last valid slot");
+                        tracing::warn!(
+                            "fatal replay halt — shutting down to persist last valid slot"
+                        );
                     } else {
-                        tracing::info!("replay halt (clean) — shutting down to persist last valid slot");
+                        tracing::info!(
+                            "replay halt (clean) — shutting down to persist last valid slot"
+                        );
                     }
                     break;
                 }
@@ -731,30 +747,38 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // sender; the flush worker then drains every queued (already-sealed) slot —
     // including the latest — into the in-RAM delta before its `recv` reports
     // disconnect. Only after the worker has drained do we `persist_on_shutdown`
-    // to msync the delta and atomically write `state.bin` (bank_slot + resume
-    // checkpoint + delta index), so a restart resumes from the latest slot.
+    // to publish the final synced, checksummed state envelope, so a clean
+    // restart resumes from the latest slot.
     stage.join();
+    let mut shutdown_failed = flush_failed_during_run;
     if let Err(e) = overlay_flush.join() {
-        tracing::warn!(?e, "replay flush worker join failed");
+        ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "overlay").set(1.0);
+        tracing::error!(%e, "replay flush worker failed");
+        shutdown_failed = true;
     }
     match store.persist_on_shutdown() {
         Ok(()) => tracing::info!(
             bank_slot = store.bank_slot(),
             "store checkpoint persisted (clean exit)"
         ),
-        Err(e) => tracing::error!(%e, "failed to persist store checkpoint; restart will re-extract"),
+        Err(e) => {
+            ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "store_persist").set(1.0);
+            tracing::error!(%e, "failed to persist store checkpoint");
+            shutdown_failed = true;
+        }
     }
     gossip_table.shutdown();
 
-    // A fatal replay divergence persists the store above, THEN exits non-zero
-    // (fidelity discipline: never press past a divergence — but never discard
-    // the progress either). NOTE (audit P0-1): the persisted state is the last
-    // SEALED slot, which is the last valid slot only if the mismatch was caught
-    // pre-seal; a retroactive reconcile can leave the diverged slot sealed.
-    if fatal.load(Ordering::Relaxed) {
+    // Fidelity discipline: any replay divergence or storage failure exits
+    // non-zero. A mismatch intentionally makes `persist_on_shutdown` fail; the
+    // last pre-mismatch generation remains recoverable, or is poison-refused if
+    // it already contains the mismatched slot.
+    if fatal.load(Ordering::Relaxed) || shutdown_failed {
         tracing::error!(
             bank_slot = store.bank_slot(),
-            "fatal replay divergence — store persisted at last valid slot, exiting non-zero"
+            replay_fatal = fatal.load(Ordering::Relaxed),
+            shutdown_failed,
+            "fatal replay/store halt — exiting non-zero"
         );
         std::process::exit(1);
     }
@@ -936,7 +960,8 @@ impl ManifestEpochSource {
             leaders::build_from_epoch_stakes(epoch, slots_per_epoch, vote_stakes).ok()?;
         let start = self.epoch_schedule.get_first_slot_in_epoch(epoch);
         let end = start.saturating_add(slots_per_epoch);
-        let sp = leaders::slot_pubkeys_for_range(&schedule, &self.epoch_schedule, epoch, start, end);
+        let sp =
+            leaders::slot_pubkeys_for_range(&schedule, &self.epoch_schedule, epoch, start, end);
         Some((sp, stats.total_effective_stake))
     }
 }
@@ -990,7 +1015,11 @@ impl bm_replay::EpochSource for ManifestEpochSource {
         merged.retain(|slot, _| *slot >= prune_before);
         let size = merged.len();
         self.slot_pubkeys.replace(merged);
-        tracing::info!(epoch, slot_pubkeys = size, "extended shred sigverify to epoch");
+        tracing::info!(
+            epoch,
+            slot_pubkeys = size,
+            "extended shred sigverify to epoch"
+        );
     }
 }
 
@@ -1100,9 +1129,6 @@ mod tests {
     #[test]
     fn resume_decodes_a_valid_running_state_blob() {
         let blob = bincode::serialize(&(123_456_789u64, 42u64)).unwrap();
-        assert_eq!(
-            decode_running_state(Some(blob)).unwrap(),
-            (123_456_789, 42)
-        );
+        assert_eq!(decode_running_state(Some(blob)).unwrap(), (123_456_789, 42));
     }
 }

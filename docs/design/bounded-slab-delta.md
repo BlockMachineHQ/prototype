@@ -1,16 +1,36 @@
 # Bounded slab delta — the storage soak fix
 
+> **2026-07-13 Phase-2 update:** qualification (2) below is superseded. The
+> allocator remains a workload reuse plateau, but durability is now periodic COW:
+> every Loc referenced by the last checksummed state generation is held out of
+> reuse/unlink until a newer generation publishes. Unclean restart restores that
+> generation; transactional `commit_slot` prevents torn slot publication. Schema
+> is v8. The original allocator plan remains below as history.
+
 > **Status (2026-07-13): LANDED** (branch `wip-storage`, retired; store schema
 > **v6**; 24 h host soak 2026-07-04 — capacity plateaued, 98.8% slot reuse).
 > Two as-built qualifications (audit
 > `../reports/2026-07-13-full-implementation-audit.md`):
 > **(1)** "bounded" is a **workload reuse-plateau**, not a hard capacity bound —
 > a workload with an ever-growing live set still grows the delta (the disk-runway
-> guard is the actual hard stop). **(2)** The `state.bin` snapshot/restore is
-> valid **only across a clean Ctrl+C exit** (P0-4): in-place slot reuse + segment
-> unlink invalidate any older snapshot, and `commit_slot` is not failure-atomic,
-> so an unclean exit must fall back to a pristine open — the persisted snapshot is
-> not a crash checkpoint.
+> guard is the actual hard stop). **(2, historical)** the old `state.bin` was
+> clean-exit-only; the Phase-2 COW contract above replaced that mechanism.
+
+## COW qualification (current)
+
+The allocator still has one mutable current location per pubkey, but a superseded
+location can be in three states: reader-epoch pending, generation-pinned, or reusable.
+Publishing a new index location never immediately reuses the old one if the current
+`state.bin` can name it. Such Locs remain in `generation_pins`; drained segments that
+contain them likewise cannot unlink. Only after the replacement state envelope is
+synced, renamed, and directory-synced does `release_generation_pins` hand them to the
+normal epoch-deferred reclamation path.
+
+This is crash COW for metadata-referenced records, not a second complete delta copy
+and not a WAL. The periodic threshold is measured in slot IDs; a crash can also lose
+the bounded 64-request sealed-slot queue, and skipped slots widen the numeric rollback
+distance. See `resumable-replay-checkpoint.md` for the startup matrix and the
+[host smoke](../reports/2026-07-13-phase2-cow-oracle-smoke.md).
 
 Implementation branch: `wip-storage`.
 
@@ -53,8 +73,8 @@ only has to return correct account bytes. So the store is designed to bm's
 - **Single version per pubkey.** Confirmation-gated linear fork choice hands the
   store only canonical slots → no MVCC, no version chains, no fork machinery.
 - **Single writer** (the flush worker), many readers.
-- **Durability is Ctrl+C-only.** `kill -9` re-extracts or resumes from
-  `state.bin` → no WAL, no per-write fsync, no crash recovery.
+- **Durability is generation-based.** There is no per-write WAL; periodic COW
+  generations bound crash replay while keeping the hot write path mmap-only.
 - **Point lookups by pubkey.** No range scans (the one full vote scan is memoized
   away — see WS1 below).
 

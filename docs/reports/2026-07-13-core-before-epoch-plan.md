@@ -1,5 +1,12 @@
 # Core before epoch: stabilize plain replay first (2026-07-13)
 
+> **Status update (2026-07-14; plan text preserved below).** Backlog Phase 2 now
+> prevents a retroactive mismatch from being published as a resumable clean
+> generation and poison-refuses a bad generation that already became durable.
+> Clean restart and literal-SIGKILL recovery passed the first host smoke; the full
+> acceptance/fault matrix remains in [`PROGRESS.md`](../../PROGRESS.md). The
+> `StakeHistory` boundary defect and proactive core halt scope are unchanged.
+
 ## Decision
 
 Cut **`wip-core` from `wip`** and stabilize the plain confirmed-replay substrate before

@@ -10,7 +10,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_clock::Slot;
-use solana_entry::entry::{self, Entry, EntryType, EntrySlice, UnverifiedSignatures};
+use solana_entry::entry::{self, Entry, EntrySlice, EntryType, UnverifiedSignatures};
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use solana_runtime_transaction::runtime_transaction::RuntimeTransaction;
@@ -21,29 +21,29 @@ use crate::alt::StoreAddressLoader;
 use crate::driver::{EntryExec, ReplayDriver, SanitizeParams};
 use crate::locks::{EntryLocks, LockError, critical_path_dag_ns, schedule_levels};
 use crate::metrics::{
-    BANKHASH_CLUSTER_ONLY, BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED,
-    BANKHASH_PENDING, BM_FATAL, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO, CATCHUP_SECONDS,
-    FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE, FORKCHOICE_HEAVIEST_TIP,
-    FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS, OVERLAY_BASE_CACHE_HIT,
-    OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_MISS, OVERLAY_BASE_CACHE_SEED,
-    OVERLAY_DELTA_ALIVE_BYTES,
-    OVERLAY_DELTA_ALLOCATIONS, OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
+    BANKHASH_CLUSTER_ONLY, BANKHASH_COMPUTED, BANKHASH_COMPUTED_UNRECONCILED,
+    BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED, BANKHASH_OLDEST_UNRECONCILED,
+    BANKHASH_PENDING, BANKHASH_RECONCILED, BM_FATAL, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO,
+    CATCHUP_SECONDS, FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE,
+    FORKCHOICE_HEAVIEST_TIP, FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS,
+    OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_HIT, OVERLAY_BASE_CACHE_MISS,
+    OVERLAY_BASE_CACHE_SEED, OVERLAY_DELTA_ALIVE_BYTES, OVERLAY_DELTA_ALLOCATIONS,
+    OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
     OVERLAY_DELTA_PENDING_FREE_BYTES, OVERLAY_DELTA_READ_RETRIES, OVERLAY_DELTA_REUSED_ALLOCATIONS,
     OVERLAY_DELTA_SEGMENTS, OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_COMMIT_NS, OVERLAY_FLUSH_ERROR,
     OVERLAY_GET_BASE, OVERLAY_GET_HOT, OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS,
-    STORE_DISK_AVAILABLE_BYTES,
-    REPLAY_APPLY_WRITES_NS,
-    REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS, REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN,
-    REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_CRITICAL_PATH_SVM_NS, REPLAY_CURRENT_SLOT, REPLAY_ENTRIES,
+    REPLAY_APPLY_WRITES_NS, REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS,
+    REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN, REPLAY_CRITICAL_PATH_DAG_NS,
+    REPLAY_CRITICAL_PATH_SVM_NS, REPLAY_CURRENT_SLOT, REPLAY_DURABLE_FRONTIER, REPLAY_ENTRIES,
     REPLAY_EXEC_GROUPS, REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS,
-    REPLAY_FEED_DISPATCH_NS,
-    REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS, REPLAY_FINALIZE_SLOT_NS,
-    REPLAY_FIRST_GAP_ABOVE_FRONTIER, REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING,
-    REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT, REPLAY_LAG_SLOTS, REPLAY_PARENT_STALL,
+    REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS, REPLAY_EXECUTED_FRONTIER,
+    REPLAY_FEED_DISPATCH_NS, REPLAY_FINALIZE_SLOT_NS, REPLAY_FIRST_GAP_ABOVE_FRONTIER,
+    REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING, REPLAY_HARVEST_WINDOW_BUFFERED,
+    REPLAY_HEARTBEAT, REPLAY_LAG_SLOTS, REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL,
     REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SCHEDULE_LEVELS, REPLAY_SLOTS,
     REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT,
     REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS,
-    REPLAY_VOTE_TIMESTAMP_NS, TIP_SLOTS_PER_SEC,
+    REPLAY_VOTE_TIMESTAMP_NS, STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -157,8 +157,9 @@ struct SlotOutcome {
     /// or the slot had no blockhash to finalize against).
     computed_hash: Option<Hash>,
     /// The slot's resume checkpoint, captured at finalize but NOT yet sealed. The
-    /// feed seals it only after the oracle reconciles `computed_hash`, so a
-    /// divergent slot is never durably committed. `None` mirrors `computed_hash`.
+    /// feed appends pending oracle state before sealing; reconciliation normally
+    /// arrives retroactively from descendant blocks. `None` mirrors
+    /// `computed_hash`.
     checkpoint: Option<bm_store::Checkpoint>,
     /// `(vote_account, voted_slot, attested_bank_hash)` harvested from this
     /// slot's vote txs. The vote account is the oracle's stake-weight key.
@@ -436,9 +437,45 @@ fn run(
     // are irrelevant. Seed it with the snapshot slot's manifest hash so the first
     // cluster votes (which lag, referencing recent slots) cross-check it too.
     let (stakes, total_stake) = driver.epoch_stake_weights();
-    let mut oracle = Oracle::new(driver.current_slot(), stakes, total_stake);
-    let (head_slot, head_hash) = driver.chain_head();
-    oracle.observe_computed(head_slot, head_hash);
+    let oracle_blob = driver.store.checkpoint_section(oracle::CHECKPOINT_SECTION);
+    let mut oracle = match (driver.store.checkpoint_slot(), oracle_blob) {
+        (Some(_), Some(blob)) => {
+            match Oracle::restore(&blob, driver.current_slot(), stakes, total_stake) {
+                Ok(oracle) => {
+                    tracing::info!(
+                        pending = oracle.pending(),
+                        reconciled_frontier = oracle.reconciled_frontier(),
+                        "restored pending bank-hash oracle state"
+                    );
+                    oracle
+                }
+                Err(error) => {
+                    tracing::error!(%error, "replay feed halted — invalid oracle checkpoint");
+                    fatal_halt(&exit, &fatal, "oracle_checkpoint");
+                    return;
+                }
+            }
+        }
+        // Schema v8 forward checkpoints MUST carry pending oracle state. There
+        // is no shipped compatibility case: accepting absence would silently
+        // forget unreconciled computed hashes after restart (audit P0-1).
+        (Some(checkpoint_slot), None) => {
+            tracing::error!(checkpoint_slot, "forward checkpoint has no oracle section");
+            fatal_halt(&exit, &fatal, "oracle_checkpoint");
+            return;
+        }
+        (None, Some(_)) => {
+            tracing::error!("oracle section present without a store checkpoint");
+            fatal_halt(&exit, &fatal, "oracle_checkpoint");
+            return;
+        }
+        (None, None) => {
+            let mut oracle = Oracle::new(driver.current_slot(), stakes, total_stake);
+            let (head_slot, head_hash) = driver.chain_head();
+            oracle.observe_computed(head_slot, head_hash);
+            oracle
+        }
+    };
 
     // Vote-driven fork choice: replay only commits a child of the frontier once
     // cluster votes duplicate-confirm it, so bm never follows a dead/abandoned
@@ -535,7 +572,10 @@ fn run(
                     }
                 } else {
                     slots.insert(slot, complete.parent_slot);
-                    fork_choice.lock().unwrap().insert(slot, complete.parent_slot);
+                    fork_choice
+                        .lock()
+                        .unwrap()
+                        .insert(slot, complete.parent_slot);
                 }
 
                 trim_slots(&mut slots, driver.current_slot(), &mut stats);
@@ -699,12 +739,9 @@ fn run(
 /// Unlike a raw `process::exit`, this flips `exit` (halting sibling
 /// ingest/repair) AND `fatal`, then RETURNS so the caller can drop out of `run`.
 /// The feed thread ending lets main's graceful shutdown drain the flush worker
-/// and `persist_on_shutdown`. NOTE (audit P0-1): the store lands at the last
-/// valid slot only when the mismatch was detected BEFORE the slot sealed —
-/// reconciliation is not guaranteed pre-seal (confirming votes can arrive
-/// later), so a divergence detected retroactively halts AFTER the diverged
-/// slot was already sealed. `fatal` tells main to exit non-zero after
-/// persisting. The fatal log was already emitted by the caller.
+/// and shutdown. A retroactive mismatch marks the store non-persistable; if its
+/// slot already entered a durable COW generation, that generation is poisoned
+/// and future resume is refused. `fatal` tells main to exit non-zero.
 ///
 /// Sets `bm_fatal{reason=…}` FIRST (Backlog #5): the periodic emission may
 /// never run again, so the cause must be scrapeable from the terminal state.
@@ -737,7 +774,10 @@ enum FeedControl {
     /// P0-6 proactive epoch halt: the confirmed canonical next slot lies in an
     /// epoch beyond the supported one. Reported BEFORE the slot was taken or
     /// prepared, so no `advance_epoch` ran and no boundary hash was computed.
-    EpochBoundary { slot: Slot, epoch: u64 },
+    EpochBoundary {
+        slot: Slot,
+        epoch: u64,
+    },
 }
 
 /// The feed's next move at frontier `parent`: replay the duplicate-confirmed
@@ -858,16 +898,18 @@ fn replay_ready_slots(
             transactions = outcome.tx_count,
             "slot replayed"
         );
-        reconcile_oracle(slot, &outcome, oracle)?;
+        reconcile_oracle(slot, &outcome, oracle, driver)?;
 
-        // Durable seal happens HERE, after `reconcile_oracle` — but that call
-        // reconciles only if the cluster has ALREADY duplicate-confirmed this
-        // slot's hash (audit P0-1). When confirming votes arrive later, the
-        // slot seals unverified and reconciliation is retroactive (still fatal
-        // on mismatch, but after the diverged slot was sealed); a slot whose
-        // votes never arrive is pruned uncounted. So "never seals a divergent
-        // slot" holds only for mismatches detectable at this point.
-        if let Some(checkpoint) = outcome.checkpoint.take() {
+        // Executed and oracle-reconciled are deliberately separate frontiers:
+        // confirming votes normally arrive in descendants, so execution/seal
+        // must continue while the oracle retains pending hashes. Persist that
+        // pending state in the SAME slot checkpoint so a restart forgets no
+        // validation work (audit P0-1 / Backlog #6).
+        if let Some(mut checkpoint) = outcome.checkpoint.take() {
+            checkpoint.sections.push((
+                oracle::CHECKPOINT_SECTION.to_string(),
+                oracle.checkpoint_blob(),
+            ));
             driver.seal_slot(slot, checkpoint)?;
         }
 
@@ -883,7 +925,6 @@ fn replay_ready_slots(
         // — see docs/design/continuous-spool-to-tip.md.
         filter.set_root(slot);
         window.prune_below(slot)?;
-        oracle.prune_below(slot);
         fork_choice.lock().unwrap().set_root(slot);
         harvested.retain(|s| *s > slot);
 
@@ -1000,22 +1041,31 @@ fn reconcile_oracle(
     slot: Slot,
     outcome: &SlotOutcome,
     oracle: &mut Oracle,
+    driver: &ReplayDriver,
 ) -> Result<(), ReplayFeedError> {
     if let Some(r) = outcome
         .computed_hash
         .and_then(|hash| oracle.observe_computed(slot, hash))
     {
-        check_reconcile(r, oracle)?;
+        check_reconcile(r, oracle, |slot, computed, cluster| {
+            record_store_mismatch(driver, slot, computed, cluster)
+        })?;
     }
     for (voter, voted_slot, hash) in &outcome.votes {
         if let Some(r) = oracle.observe_cluster_vote(*voter, *voted_slot, *hash) {
-            check_reconcile(r, oracle)?;
+            check_reconcile(r, oracle, |slot, computed, cluster| {
+                record_store_mismatch(driver, slot, computed, cluster)
+            })?;
         }
     }
     Ok(())
 }
 
-fn check_reconcile(r: Reconcile, oracle: &Oracle) -> Result<(), ReplayFeedError> {
+fn check_reconcile(
+    r: Reconcile,
+    oracle: &Oracle,
+    on_mismatch: impl FnOnce(Slot, Hash, Hash),
+) -> Result<(), ReplayFeedError> {
     match r {
         Reconcile::Match(slot) => {
             tracing::debug!(slot, "bank-hash match");
@@ -1032,12 +1082,27 @@ fn check_reconcile(r: Reconcile, oracle: &Oracle) -> Result<(), ReplayFeedError>
             // terminal scrape. The oracle already counted it (`stats.mismatched`
             // increments before `Reconcile::Mismatch` is returned).
             counter!(BANKHASH_MISMATCHED).absolute(oracle.stats().mismatched);
+            on_mismatch(slot, computed, cluster);
             Err(ReplayFeedError::BankHashMismatch {
                 slot,
                 computed,
                 cluster,
             })
         }
+    }
+}
+
+fn record_store_mismatch(driver: &ReplayDriver, slot: Slot, computed: Hash, cluster: Hash) {
+    let durable_frontier = driver.store.durable_slot();
+    if let Err(error) =
+        driver
+            .store
+            .record_bank_hash_mismatch(slot, computed.to_bytes(), cluster.to_bytes())
+    {
+        // The store sets its in-memory persist refusal BEFORE touching disk.
+        // Even if evidence I/O fails, this process cannot publish newer
+        // divergent state during shutdown.
+        tracing::error!(slot, durable_frontier, %error, "failed to persist store poison evidence");
     }
 }
 
@@ -1081,8 +1146,8 @@ fn replay_slot(
     // by the SVM, so the intra-entry conflict guard must not reject it.
     let relax_intrabatch_locks = driver.relax_intrabatch_locks();
 
-    // Phase 1 — hash + sanitize every entry, scan its votes for the oracle, and
-    // derive its account-lock set (under SIMD-83 intra-entry conflicts are legal
+    // Phase 1 — hash + sanitize every entry and derive its account-lock set
+    // (under SIMD-83 intra-entry conflicts are legal
     // and unioned; pre-SIMD-83 they hard-error as a dead block). Signature
     // verification is NOT done here — it is DEFERRED (the per-entry
     // `unverified_signatures`) and, with the PoH entry-hash chain + tick
@@ -1104,13 +1169,6 @@ fn replay_slot(
             .sanitize_verify_ns
             .saturating_add(elapsed_ns(sanitize_start));
         unverified.push(sigs);
-        let vote_start = Instant::now();
-        for tx in &txs {
-            if let Some(pair) = oracle::vote_bank_hash(tx) {
-                votes.push(pair);
-            }
-        }
-        profile.vote_scan_ns = profile.vote_scan_ns.saturating_add(elapsed_ns(vote_start));
         entry_locks.push(EntryLocks::from_entry(&txs, relax_intrabatch_locks)?);
         entry_txs.push(txs);
     }
@@ -1157,6 +1215,7 @@ fn replay_slot(
                 &entry_locks,
                 &mut svm_ns_by_entry,
                 &mut profile,
+                &mut votes,
             )?;
         } else {
             // BSP A/B baseline (REPLAY_SCHEDULER=bsp): schedule entries into
@@ -1173,7 +1232,7 @@ fn replay_slot(
             }
             for level_group in buckets {
                 if !level_group.is_empty() {
-                    execute_and_commit_group(
+                    votes.extend(execute_and_commit_group(
                         slot,
                         driver,
                         &exec_env,
@@ -1181,7 +1240,7 @@ fn replay_slot(
                         level_group,
                         &mut svm_ns_by_entry,
                         &mut profile,
-                    )?;
+                    )?);
                 }
             }
         }
@@ -1189,10 +1248,12 @@ fn replay_slot(
         // Join block verification before freeze — agave joins its async verify
         // (`confirm_full_slot:1190-1195`) before `bank.freeze()`. A verify-thread
         // panic is itself a fatal halt (never a silent skip).
-        verify_handle.join().map_err(|_| ReplayFeedError::BlockVerify {
-            slot,
-            reason: "verify thread panicked",
-        })??;
+        verify_handle
+            .join()
+            .map_err(|_| ReplayFeedError::BlockVerify {
+                slot,
+                reason: "verify thread panicked",
+            })??;
         Ok(())
     })?;
     profile.critical_path_dag_ns = critical_path_dag_ns(&entry_locks, &svm_ns_by_entry);
@@ -1234,7 +1295,7 @@ fn execute_and_commit_group(
     group: Vec<(usize, Vec<SanitizedTransaction>)>,
     svm_ns_by_entry: &mut [u64],
     profile: &mut SlotProfile,
-) -> Result<(), ReplayFeedError> {
+) -> Result<Vec<(Pubkey, Slot, Hash)>, ReplayFeedError> {
     let entry_count = group.len() as u64;
     let execute_start = Instant::now();
     // par_iter preserves input order, so collecting keeps entry order for both
@@ -1270,6 +1331,16 @@ fn execute_and_commit_group(
     profile.critical_path_svm_ns = profile.critical_path_svm_ns.saturating_add(level_max_svm);
     profile.execute_batches = profile.execute_batches.saturating_add(entry_count);
 
+    // Agave `bank_utils::find_and_send_votes` forwards only vote transactions
+    // whose execution result was successful. Signature-valid but unauthorized /
+    // failed / fees-only vote transactions must not attest cluster truth.
+    let vote_start = Instant::now();
+    let mut votes = Vec::new();
+    for ((_, txs), entry) in group.iter().zip(entries.iter()) {
+        collect_successful_votes(txs, entry, &mut votes);
+    }
+    profile.vote_scan_ns = profile.vote_scan_ns.saturating_add(elapsed_ns(vote_start));
+
     let commit_start = Instant::now();
     let applied = driver.commit_group(slot, entries)?;
     profile.execute_commit_ns = profile
@@ -1279,7 +1350,7 @@ fn execute_and_commit_group(
     profile.apply_writes_calls = profile.apply_writes_calls.saturating_add(applied.calls);
     profile.staged_writes = profile.staged_writes.saturating_add(applied.staged_writes);
     profile.exec_groups = profile.exec_groups.saturating_add(1);
-    Ok(())
+    Ok(votes)
 }
 
 /// One entry handed to a handler thread for execution (W4 dataflow path).
@@ -1303,6 +1374,8 @@ struct EntryDone {
     apply_ns: u64,
     apply_calls: u64,
     staged_writes: u64,
+    vote_scan_ns: u64,
+    votes: Vec<(Pubkey, Slot, Hash)>,
 }
 
 /// A handler's result for one entry.
@@ -1355,6 +1428,7 @@ fn execute_slot_dataflow(
     entry_locks: &[EntryLocks],
     svm_ns_by_entry: &mut [u64],
     profile: &mut SlotProfile,
+    votes: &mut Vec<(Pubkey, Slot, Hash)>,
 ) -> Result<(), ReplayFeedError> {
     if entry_txs.is_empty() {
         return Ok(());
@@ -1368,6 +1442,8 @@ fn execute_slot_dataflow(
     }
     // Payloads indexed by task id; moved out of the Vec when an entry dispatches.
     let mut payloads = entry_txs;
+    let mut votes_by_entry: Vec<Option<Vec<(Pubkey, Slot, Hash)>>> =
+        (0..payloads.len()).map(|_| None).collect();
 
     let (job_tx, job_rx) = unbounded::<ExecJob>();
     let (done_tx, done_rx) = unbounded::<ExecDone>();
@@ -1388,15 +1464,14 @@ fn execute_slot_dataflow(
                         // the feed critical path; the commit is staged before
                         // `done` is sent, which the feed observes before it
                         // `finish`es the task and unblocks any dependent.
-                        let outcome = match std::panic::catch_unwind(
-                            std::panic::AssertUnwindSafe(|| {
+                        let outcome =
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 execute_and_commit_entry(driver, exec_env, slot, &txs)
-                            }),
-                        ) {
-                            Ok(Ok(done)) => Ok(done),
-                            Ok(Err(error)) => Err(ExecFail::Overlay(error)),
-                            Err(_) => Err(ExecFail::Panicked),
-                        };
+                            })) {
+                                Ok(Ok(done)) => Ok(done),
+                                Ok(Err(error)) => Err(ExecFail::Overlay(error)),
+                                Err(_) => Err(ExecFail::Panicked),
+                            };
                         if done_tx.send(ExecDone { id, outcome }).is_err() {
                             break;
                         }
@@ -1438,8 +1513,11 @@ fn execute_slot_dataflow(
             profile.commit_collect_ns = profile.commit_collect_ns.saturating_add(done.collect_ns);
             profile.execute_commit_ns = profile.execute_commit_ns.saturating_add(done.commit_ns);
             profile.apply_writes_ns = profile.apply_writes_ns.saturating_add(done.apply_ns);
-            profile.apply_writes_calls = profile.apply_writes_calls.saturating_add(done.apply_calls);
+            profile.apply_writes_calls =
+                profile.apply_writes_calls.saturating_add(done.apply_calls);
             profile.staged_writes = profile.staged_writes.saturating_add(done.staged_writes);
+            profile.vote_scan_ns = profile.vote_scan_ns.saturating_add(done.vote_scan_ns);
+            assert!(votes_by_entry[id].replace(done.votes).is_none());
             profile.execute_batches = profile.execute_batches.saturating_add(1);
             profile.exec_groups = profile.exec_groups.saturating_add(1);
             svm_ns_by_entry[id] = done.svm_ns;
@@ -1460,7 +1538,14 @@ fn execute_slot_dataflow(
     // measurement, not a sum), so realized parallelism = execute_svm_ns /
     // execute_ns is the W4 headline (~2.0x BSP -> toward the ~4x dag_ceiling).
     profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(execute_start));
-    result
+    result?;
+    // Handlers complete out of order. Agave scans replayed entries in ledger
+    // order; preserve that order so an equivocation cannot make first-threshold
+    // hash latching scheduler-timing-dependent.
+    for entry_votes in votes_by_entry {
+        votes.extend(entry_votes.expect("every scheduled entry completed"));
+    }
+    Ok(())
 }
 
 /// Execute one entry and COMMIT it, on the handler thread (S2). Returns the
@@ -1482,6 +1567,10 @@ fn execute_and_commit_entry(
         exec.load_count,
         exec.collect_ns,
     );
+    let vote_start = Instant::now();
+    let mut votes = Vec::new();
+    collect_successful_votes(txs, &exec, &mut votes);
+    let vote_scan_ns = elapsed_ns(vote_start);
     let commit_start = Instant::now();
     let applied = driver.commit_group(slot, vec![exec])?;
     Ok(EntryDone {
@@ -1494,7 +1583,24 @@ fn execute_and_commit_entry(
         apply_ns: applied.ns,
         apply_calls: applied.calls,
         staged_writes: applied.staged_writes,
+        vote_scan_ns,
+        votes,
     })
+}
+
+fn collect_successful_votes(
+    txs: &[SanitizedTransaction],
+    exec: &EntryExec,
+    out: &mut Vec<(Pubkey, Slot, Hash)>,
+) {
+    for &index in &exec.successful_tx_indices {
+        let tx = txs
+            .get(index)
+            .expect("successful transaction index must reference its entry");
+        if let Some(vote) = oracle::vote_bank_hash(tx) {
+            out.push(vote);
+        }
+    }
 }
 
 /// Dispatch every currently-runnable entry to a handler, up to the scheduler's
@@ -1765,7 +1871,9 @@ fn emit_log(
     // buffered, and the first still-missing one — exactly what repair must land to
     // confirm the child (0 = no gap).
     let harvest_hi = current_slot.saturating_add(HARVEST_WINDOW);
-    let harvest_window_buffered = slots.range(current_slot.saturating_add(1)..=harvest_hi).count();
+    let harvest_window_buffered = slots
+        .range(current_slot.saturating_add(1)..=harvest_hi)
+        .count();
     let first_gap_above_frontier = (current_slot.saturating_add(1)..=harvest_hi)
         .find(|s| !slots.contains_key(s))
         .unwrap_or(0);
@@ -1873,6 +1981,9 @@ fn emit_log(
     counter!(OVERLAY_BASE_CACHE_EVICTS).increment(read_stats.base_cache_evicts);
     counter!(OVERLAY_BASE_CACHE_SEED).increment(read_stats.base_cache_seed);
     gauge!(REPLAY_CURRENT_SLOT).set(current_slot as f64);
+    gauge!(REPLAY_EXECUTED_FRONTIER).set(current_slot as f64);
+    gauge!(REPLAY_ORACLE_RECONCILED_FRONTIER).set(oracle.reconciled_frontier() as f64);
+    gauge!(REPLAY_DURABLE_FRONTIER).set(driver.store.durable_slot() as f64);
     gauge!(REPLAY_BUFFERED_SLOTS).set(slots.len() as f64);
     gauge!(REPLAY_SLOTS_PER_SEC).set(replay_rate);
     gauge!(TIP_SLOTS_PER_SEC).set(tip_rate);
@@ -1900,7 +2011,11 @@ fn emit_log(
     counter!(BANKHASH_MISMATCHED).absolute(ostats.mismatched);
     counter!(BANKHASH_CLUSTER_ONLY).absolute(ostats.cluster_only);
     counter!(BANKHASH_DISAGREEMENTS).absolute(ostats.cluster_disagreements);
+    counter!(BANKHASH_COMPUTED).absolute(ostats.computed);
+    counter!(BANKHASH_RECONCILED).absolute(ostats.matched.saturating_add(ostats.mismatched));
+    counter!(BANKHASH_COMPUTED_UNRECONCILED).absolute(ostats.computed_unreconciled);
     gauge!(BANKHASH_PENDING).set(oracle.pending() as f64);
+    gauge!(BANKHASH_OLDEST_UNRECONCILED).set(oracle.oldest_unreconciled().unwrap_or(0) as f64);
     gauge!(OVERLAY_HOT_ACCOUNTS).set(driver.store.hot_len() as f64);
     gauge!(OVERLAY_FLUSH_BACKLOG).set(driver.store.flush_backlog() as f64);
     gauge!(OVERLAY_FLUSH_ERROR).set(driver.store.check_flush_error().is_err() as u8 as f64);
@@ -1937,8 +2052,8 @@ fn emit_log(
         execute_check_ms = ns_to_ms(stats.profile.execute_check_ns),
         execute_svm_ms = ns_to_ms(stats.profile.execute_svm_ns),
         svm_load_ms = ns_to_ms(stats.profile.svm_load_ns),
-        load_fraction = (stats.profile.svm_load_ns as f64
-            / (stats.profile.execute_svm_ns.max(1) as f64)),
+        load_fraction =
+            (stats.profile.svm_load_ns as f64 / (stats.profile.execute_svm_ns.max(1) as f64)),
         critical_path_svm_ms = ns_to_ms(stats.profile.critical_path_svm_ns),
         // BSP-only (sum-of-level-maxima) ceiling; 0.0 under the dataflow scheduler,
         // which has no levels — read `realized_parallelism` / `dag_ceiling` there.
@@ -1953,8 +2068,8 @@ fn emit_log(
         // W4 headline: summed SVM work / parallel execute wall. The level-barrier
         // scheme realized ~2.0x of the ~4x dag_ceiling; the dataflow scheduler
         // should lift this toward dag_ceiling.
-        realized_parallelism = (stats.profile.execute_svm_ns as f64
-            / (stats.profile.execute_ns.max(1) as f64)),
+        realized_parallelism =
+            (stats.profile.execute_svm_ns as f64 / (stats.profile.execute_ns.max(1) as f64)),
         execute_commit_ms = ns_to_ms(stats.profile.execute_commit_ns),
         commit_collect_ms = ns_to_ms(stats.profile.commit_collect_ns),
         apply_writes_ms = ns_to_ms(stats.profile.apply_writes_ns),
@@ -1979,6 +2094,12 @@ fn emit_log(
         bankhash_mismatched = ostats.mismatched,
         bankhash_cluster_only = ostats.cluster_only,
         bankhash_pending = oracle.pending(),
+        bankhash_computed = ostats.computed,
+        bankhash_reconciled = ostats.matched.saturating_add(ostats.mismatched),
+        bankhash_computed_unreconciled = ostats.computed_unreconciled,
+        oldest_unreconciled = oracle.oldest_unreconciled(),
+        oracle_reconciled_frontier = oracle.reconciled_frontier(),
+        durable_frontier = driver.store.durable_slot(),
         "replay feed window",
     );
 
@@ -2138,7 +2259,9 @@ mod tests {
         let r = reconcile.expect("6 of 10 voters (> 52%) reconciles");
 
         let collector = bm_metrics::Collector::default();
-        let result = ::metrics::with_local_recorder(&collector, || check_reconcile(r, &oracle));
+        let result = ::metrics::with_local_recorder(&collector, || {
+            check_reconcile(r, &oracle, |_, _, _| {})
+        });
         assert!(matches!(
             result,
             Err(ReplayFeedError::BankHashMismatch { slot: 5, .. })
@@ -2201,7 +2324,10 @@ mod tests {
         let (over, _) = tick_run(&Hash::default(), 257, 12_500);
         assert!(matches!(
             verify_ticks(5, 1, &over, 64, Some(12_500)),
-            Err(ReplayFeedError::BlockVerify { reason: "too many ticks", .. })
+            Err(ReplayFeedError::BlockVerify {
+                reason: "too many ticks",
+                ..
+            })
         ));
     }
 
@@ -2210,12 +2336,18 @@ mod tests {
         let (few, _) = tick_run(&Hash::default(), 63, 12_500);
         assert!(matches!(
             verify_ticks(2, 1, &few, 64, Some(12_500)),
-            Err(ReplayFeedError::BlockVerify { reason: "too few ticks", .. })
+            Err(ReplayFeedError::BlockVerify {
+                reason: "too few ticks",
+                ..
+            })
         ));
         let (many, _) = tick_run(&Hash::default(), 65, 12_500);
         assert!(matches!(
             verify_ticks(2, 1, &many, 64, Some(12_500)),
-            Err(ReplayFeedError::BlockVerify { reason: "too many ticks", .. })
+            Err(ReplayFeedError::BlockVerify {
+                reason: "too many ticks",
+                ..
+            })
         ));
     }
 
@@ -2225,7 +2357,10 @@ mod tests {
         let (entries, _) = tick_run(&Hash::default(), 64, 10_000);
         assert!(matches!(
             verify_ticks(2, 1, &entries, 64, Some(12_500)),
-            Err(ReplayFeedError::BlockVerify { reason: "invalid tick hash count", .. })
+            Err(ReplayFeedError::BlockVerify {
+                reason: "invalid tick hash count",
+                ..
+            })
         ));
     }
 
@@ -2237,7 +2372,10 @@ mod tests {
         entries.push(Entry::new(&last, 1, vec![]).clone_with_dummy_tx());
         assert!(matches!(
             verify_ticks(2, 1, &entries, 64, Some(12_500)),
-            Err(ReplayFeedError::BlockVerify { reason: "slot did not end with a tick", .. })
+            Err(ReplayFeedError::BlockVerify {
+                reason: "slot did not end with a tick",
+                ..
+            })
         ));
     }
 

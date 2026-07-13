@@ -8,6 +8,20 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-07-14
+
+- **Backlog Phase 2 implemented; host fault smoke passed** — executed / exact-oracle /
+  durable frontiers; pending-oracle checkpointing + successful-execution vote filter;
+  transactional schema-v8 store with lifecycle/open-store locks, dirty/poison
+  fail-closed markers, periodic COW generations, bounded flush backpressure, and
+  persisted base jump sidecars. Full workspace tests + release build are green;
+  host runs proved 512-slot-distance generations,
+  bounded rollback, 3.17–4.22s sidecar reopen, oracle-state restore, clean restart,
+  and literal SIGKILL recovery with `mismatched=0`. A continuing Jito sample
+  exercised 1,725 promotions / zero prefetch faults and explicitly counted three
+  unreconciled age-outs; its ~0.3 slots/s catch-up margin is throughput evidence,
+  not a completed catch-up gate ([report](2026-07-13-phase2-cow-oracle-smoke.md)).
+
 ## 2026-07-13
 
 - **Fatal-path metrics truthfulness landed** (Backlog Phase 1 #5 — Phase 1

@@ -7,26 +7,36 @@ first). Facts live once: *status* here, *mechanisms/how-to-operate* in
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
-**Last updated:** 2026-07-13.
+**Last updated:** 2026-07-14.
 
 ## Branches
 
 | Branch | Commit | Agave | Role / state |
 |---|---|---|---|
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
-| `wip` | `b141d26` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | Integration baseline: 4.1.1 migration, E0–E2b, D1, 2026-07-09 batches, docs truth pass. |
-| `wip-core` | `d595918` | 4.1.1 | **Active.** Stabilization target — Backlog Phase 1 hardening COMPLETE (P0-8 guard, proactive epoch halt, checkpoint schema v7, fatal-path metrics; the E0–E2 code remains but is no longer reachable from the feed). Next: Phase 2 or baseline soak. |
+| `wip` | `6da63dc` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | Integration baseline: 4.1.1 migration, E0–E2b, D1, 2026-07-09 batches, docs truth pass. |
+| `wip-core` | `d632efd` + worktree | 4.1.1 | **Active.** Backlog Phase 2 implemented (three frontiers, persisted oracle state, schema-v8 transactional/COW store, jump sidecars; item #10 rider). Local suite green; host smoke passed clean + literal SIGKILL recovery (3.17–4.22s reopen). Long Jito `phase2-soak` remains healthy but catch-up is execution-margin-limited; full promotion gates remain. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
 
-**Backlog Phase 1 is complete** (items 1–5, this change-set). Next up —
-Phase 2 (trustworthy frontiers), starting with the executed /
-oracle-reconciled / durable frontier split (P0-1), or a fresh baseline soak on
-the hardened head (promotion gates 3–6) to re-scope S4 — decide at session
-start.
+**Backlog Phase 2 implementation + host fault smoke are complete** (items 6–8;
+Phase-3 item 10 folded in because it shares the oracle path). The smoke proved a
+512-slot-distance periodic generation, observed rollback from executed
+`432671619` to durable `432671279`, pending-oracle restore, clean 3.17s reopen,
+rc=0 shutdown, and literal `kill -9` recovery at durable `432671914` in 3.71s
+([report](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md)).
+
+Do **not** wait on the current Jito run as a catch-up gate: it started ~8.9k slots
+behind and is execution-margin-limited, not wedged. At the 2026-07-13 18:26 UTC
+sample it replayed 2.67–2.83 slots/s against a ~2.45 slots/s tip, remained ~8.0k
+behind, had 2.8k complete blocks buffered, `parent_stall=0`, 1,725 spill
+promotions / zero prefetch faults, `mismatched=0`, and three explicitly counted
+unreconciled age-outs. That is expected P0-1 visibility, not a mismatch. Proceed
+to the remaining fresh-snapshot, tip-hold, repair-only, fault-matrix, and
+epoch-halt gates after landing this implementation.
 
 ## Backlog (living)
 
@@ -43,13 +53,13 @@ later invalidates earlier soak evidence. Checked items roll into the
 - [x] 5. Emit mismatch counter at reconciliation time + `bm_fatal{reason}`; flush terminal counters on feed exit
 
 **Phase 2 — trustworthy frontiers**
-- [ ] 6. Executed / oracle-reconciled / durable frontiers; retain computed hashes until reconciled; poison store on mismatch beyond durable-valid (P0-1)
-- [ ] 7. Crash contract: durable dirty marker; unclean reopen discards delta, rebuilds from base, fail-closed (P0-4)
-- [ ] 8. Transactional `commit_slot`; flush/persist errors → nonzero exit; exclusive store lock; typed checkpoint envelope
+- [x] 6. Executed / oracle-reconciled / durable frontiers; pending hashes/tallies survive root advance + restart; explicit 8192-slot retention counter; mismatch blocks persistence and poison-refuses an already-durable bad generation (P0-1 containment)
+- [x] 7. Crash contract: preallocated durable dirty/poison marker + periodic COW generations; generation-referenced Locs cannot reuse/unlink; valid unclean reopen resumes the last generation, invalid dirty state rebuilds from base, clean corruption fails closed (P0-4)
+- [x] 8. Transactional `commit_slot` (reserve/write-all then publish-all); flush/persist errors → nonzero exit; lifecycle + open-store flocks; checksummed identity-bound schema-v8 envelope; bounded flush queue
 
 **Phase 3 — vote + canonical-chain inputs**
 - [ ] 9. Only verified/executed votes into fork choice (P0-2)
-- [ ] 10. Filter oracle votes by execution success
+- [x] 10. Filter oracle votes by execution success (Agave `find_and_send_votes` parity; both BSP + dataflow paths)
 - [ ] 11. Block identity (slot + Merkle-root/block-id) through window/completion/fork-choice/repair (P0-10)
 - [ ] 12. Rename the gate's output (duplicate-confirmed-style latch, not `confirmed`)
 
@@ -85,8 +95,8 @@ soak passes only with **all** of:
 - [ ] 3. Fresh cold start (wiped disk) → verified snapshot build → catch-up → `lag=0`
 - [ ] 4. Multi-hour tip hold through traffic spikes
 - [ ] 5. Repair-only recovery after ingress loss
-- [ ] 6. Clean Ctrl+C resume AND a SIGKILL recovery per the chosen crash contract
-- [ ] 7. Forced spill/promotion window run (nonzero `promotions_total`, bounded faults)
+- [x] 6. Clean Ctrl+C resume + literal SIGKILL recovery passed: 3.17–3.71s store reopen, bounded suffix replay, pending oracle state intact ([smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
+- [x] 7. Spill/promotion path exercised in `phase2-soak`: 1,725 promotions, 72 MB overflow, `prefetch_faults=0` at the 2026-07-13 18:26 UTC sample ([smoke report addendum](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
 - [ ] 8. Epoch-boundary hygiene: proactive halt fires; no boundary hash; no poisoned checkpoint; exit zero with reason
 - [ ] 9. Reporting: exact commit/hardware/ingress/slot-range + executed / oracle-reconciled / unreconciled-dropped counters (not just `mismatched=0`)
 - [ ] 10. Docs updated in the same change-set (this file + fidelity matrix)
@@ -97,10 +107,10 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 
 | # | Defect |
 |---|---|
-| P0-1 | Slots can seal before oracle reconciliation; computed-only hashes pruned silently — `mismatched=0` coverage is not total |
-| P0-2 | Fork choice counts raw, execution-unverified vote txs |
+| P0-1 | **CONTAINED, coverage still bounded:** execution/seal can precede exact reconciliation, but computed hashes are no longer replay-root-pruned; pending state survives restart, 8192-slot age-outs are explicit/counted, and retroactive mismatch blocks/poisons persistence. `mismatched=0` remains reconciled-slots-only. |
+| P0-2 | Fork choice still counts raw, execution-unverified vote txs; the oracle side now counts only successfully executed votes |
 | P0-3 | No status cache (discarded at unpack); `AlreadyProcessed`/lock/v1/cost checks missing |
-| P0-4 | Stale `state.bin` unsafe after unclean exit (delta slot reuse/segment unlink); `commit_slot` not failure-atomic |
+| P0-4 | **IMPLEMENTED + host-smoked:** transactional slot commit + schema-v8 checksummed COW generations + dirty/poison contract + lifecycle/open-store locks; clean + literal-SIGKILL smoke passed, but the exhaustive persistence-step/Nth-write fault matrix remains |
 | P0-5 | Snapshot download + manifest trusted, not verified |
 | P0-6 | Epoch: missing `StakeHistory` boundary write; external stake consumers never rotate (oracle/fork-choice/tip keep startup stakes; SVM callbacks return trait defaults). **C-part contained 2026-07-13** (Backlog #2): the feed halts cleanly BEFORE any boundary attempt — no `advance_epoch`, no boundary hash, no 180 s stall/deadlock. A+B remain (`wip-epoch`) |
 | P0-7 | Completion-hint trimming can wedge a slot (lossy one-shot hints) |
@@ -130,7 +140,7 @@ linked reports. Every `mismatched=0` claim = among oracle-reconciled slots (P0-1
 | SVM replay throughput: W1/W2/W4 (~3.45 slots/s) | [agave-parity-throughput](docs/design/agave-parity-throughput.md) | `agave-parity-throughput.md`, `multicore-replay.md` |
 | Execute path S1+S2+S3+S5+F3 (PoH/tick verify, handler-thread commit) | [2026-07-05 soak](docs/reports/2026-07-05-wip-replay-s1-s2-soak.md) | `wip-replay-execute-path.md` |
 | D1 parent capture at load (`6e3a901`; unit-tested, NOT separately host-soaked) | — | `wip-replay-execute-path.md` |
-| Resumable replay (~9 s warm; Ctrl+C-only — P0-4) | [2026-06-29](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md) | `resumable-replay-checkpoint.md` |
+| Resumable replay (~9 s clean baseline) + schema-v8 periodic COW/oracle crash recovery (3.17–4.22s store reopen smoke) | [2026-06-29 baseline](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md), [2026-07-13 fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md) | `resumable-replay-checkpoint.md` |
 | Epoch E0–E2+E2b (boundary UNSUPPORTED: no boundary hash has ever matched; 998→999 = E1 only; 1000→1001 mismatched on `StakeHistory`) | [2026-07-08](docs/reports/2026-07-08-epoch-boundary-live-soak.md) | `epoch-boundary-replay.md` |
 | agave 4.1.1 migration (~20.5 h / 178 k-slot soak) | [2026-07-09](docs/reports/2026-07-09-agave-4.1-jito-soak.md) | `agave-4.1-migration.md` |
 | Jito ingress, fork-probe, metrics endpoint | [2026-06-27](docs/reports/2026-06-27-jito-ingress-catchup.md) | — |
@@ -147,11 +157,11 @@ Not scheduled in the Backlog; detailed plans live in the linked docs.
   provenance report) → `docs/design/epoch-boundary-replay.md` +
   [core-before-epoch plan](docs/reports/2026-07-13-core-before-epoch-plan.md).
 - **`wip-yellowstone`** (branch after core soaks): Yellowstone-surface egress over
-  the `seal_slot` tap (tap not oracle-verified until P0-1 lands) →
+  the `seal_slot` tap (seal precedes exact reconciliation, so verified output must
+  buffer/gate on the oracle-reconciled frontier) →
   `docs/design/bm-stream-egress.md` (surface superseded; mechanisms inherited).
 - **SIMD-0232 `custom_commission_collector`** — port only if a soak shows it
   active (fail-loud guard until then) → `docs/design/agave-4.1-migration.md`.
-- **Lazy mmap-resident base index** — cold reopen eagerly reads ~54 GB (~3.9 min).
 - **Upstream a `Bank`-free FEC `recover` to anza** → retire the agave fork.
 - **Shred-derived tip metric** (today: gossip-vote stake-weighted proxy).
 

@@ -1,5 +1,16 @@
 # Full implementation audit — the code/docs truth baseline for `wip-core` (2026-07-13)
 
+> **Disposition update (2026-07-14; original audit text preserved below).** This
+> report remains the immutable **baseline** gap register; current dispositions and
+> the living backlog are owned by [`PROGRESS.md`](../../PROGRESS.md). Backlog Phase
+> 2 now contains P0-1 with persisted pending oracle state, explicit 8192-slot
+> age-out accounting, three frontiers, and mismatch persistence refusal; exact
+> coverage is still bounded. P0-4's schema-v8 transactional/COW implementation
+> passed clean + literal-SIGKILL host smoke, while the exhaustive fault matrix
+> remains open. The oracle half of P0-2 now filters failed execution; fork choice
+> still consumes raw execution-unverified votes. Evidence:
+> [Phase-2 fault smoke](2026-07-13-phase2-cow-oracle-smoke.md).
+
 > **Purpose.** This is the consolidated result of a full multi-agent code audit of
 > every subsystem on the current baseline, run before `wip-core` implementation work
 > begins. It answers three questions: **what is actually implemented**, **what is

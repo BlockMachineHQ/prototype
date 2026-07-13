@@ -13,6 +13,7 @@ pub use manifest::{ManifestSeed, parse_manifest_seed};
 /// The persisted manifest blob, kept alongside the extracted store so the
 /// runtime can rebuild the `ManifestSeed` after the `.tar.zst` is deleted.
 const MANIFEST_FILE: &str = "manifest.bin";
+const STORE_LOCK_FILE: &str = ".store.lock";
 
 use anyhow::Context;
 use bm_gossip::GossipTable;
@@ -20,10 +21,37 @@ use crossbeam_channel::bounded;
 use solana_clock::Slot;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
+use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+
+/// Process-lifetime lock covering the whole extracted-store lifecycle, including
+/// the fresh-bootstrap window where `db/` is removed and rebuilt. The store's
+/// inner lock protects an opened `db/`; this outer lock closes the gap between
+/// dropping the empty probe and publishing the replacement store.
+pub struct StoreLifecycleLock {
+    _file: File,
+}
+
+pub fn lock_store_lifecycle(extract_dir: &Path) -> anyhow::Result<StoreLifecycleLock> {
+    std::fs::create_dir_all(extract_dir)?;
+    let path = extract_dir.join(STORE_LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)?;
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(StoreLifecycleLock { _file: file }),
+        Err(rustix::io::Errno::WOULDBLOCK) => anyhow::bail!(
+            "snapshot store at {} is locked by another process",
+            extract_dir.display()
+        ),
+        Err(error) => Err(std::io::Error::from(error).into()),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SnapshotPair {
@@ -339,7 +367,8 @@ fn stream_latest_incremental(
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no peer served the freshest incremental snapshot")))
+    Err(last_err
+        .unwrap_or_else(|| anyhow::anyhow!("no peer served the freshest incremental snapshot")))
 }
 
 /// One full extract attempt: wipe any prior partial build, run `feed` to push
@@ -409,8 +438,8 @@ where
         "base index built, persisting manifest",
     );
 
-    let (manifest_slot, blob) =
-        manifest.ok_or_else(|| anyhow::anyhow!("no snapshots/<slot>/<slot> manifest in archive"))?;
+    let (manifest_slot, blob) = manifest
+        .ok_or_else(|| anyhow::anyhow!("no snapshots/<slot>/<slot> manifest in archive"))?;
     // Validate before persisting (mirrors the old extract_manifest_blob check).
     manifest::parse_manifest_bytes(manifest_slot, &blob)
         .with_context(|| format!("validate captured manifest slot {manifest_slot}"))?;
@@ -476,4 +505,19 @@ pub fn load_manifest_seed(extract_dir: &Path) -> anyhow::Result<ManifestSeed> {
 pub fn open_store(extract_dir: &Path) -> anyhow::Result<AccountsStore> {
     let db_dir = extract_dir.join("db");
     Ok(AccountsStore::open(&db_dir)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_lock_covers_bootstrap_before_db_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let extract = dir.path().join("extracted");
+        let first = lock_store_lifecycle(&extract).unwrap();
+        assert!(lock_store_lifecycle(&extract).is_err());
+        drop(first);
+        lock_store_lifecycle(&extract).unwrap();
+    }
 }

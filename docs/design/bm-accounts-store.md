@@ -1,5 +1,13 @@
 # Fast-start account store: mmap base + append delta (replacing the rocksdb unpack)
 
+> **2026-07-13 Phase-2 update:** current store schema is **v8**: immutable base +
+> bounded slab/free-list delta + periodic checksummed COW generations. The sparse
+> base jump table is persisted as a tiny checksummed `.jump` sidecar, avoiding the
+> cold reopen's eager multi-GB index stride scan. `commit_slot` is transactional,
+> outer-lifecycle + inner-store flocks prevent concurrent bootstrap/mutation, and
+> dirty/poison markers make crash recovery fail closed. The append-only/
+> clean-exit-only design below is historical.
+
 > **Status: LANDED** (one-shot cutover, branch `wip-mmap-accounts-store`; code
 > merged + 69 tests pass; host-validation in progress). Replaced the
 > rocksdb-of-accounts store **and** the `scatter → sort → SST → ingest` unpack with
@@ -8,7 +16,7 @@
 > faster, keep disk bounded, and **remove rocksdb**. This is a **bm-only** store —
 > not agave-bit-faithful, no interop, no versioning.
 >
-> **As built** (vs the plan below): the delta lives **inside `AccountsStore`** (not
+> **Historical as built at the original landing** (vs the plan below): the delta lives **inside `AccountsStore`** (not
 > the overlay), so the overlay's 3-method contract is unchanged; durability is a
 > single atomic `<db>/state.bin` (bank_slot + checkpoint blobs + delta snapshot)
 > written **only at SIGINT** (`persist_on_shutdown`), with `meta/` marker files for
@@ -19,12 +27,31 @@
 > **Superseded since (2026-07-13):** the **append-only delta described below is
 > retired** — it grew unbounded (419 GB SIGBUS) and was replaced by the **bounded
 > slab/free-list delta** (`bounded-slab-delta.md`), which reuses slots in place
-> and unlinks drained segments. Store schema is now **v6** (not v5). Consequence
-> (audit P0-4, `../reports/2026-07-13-full-implementation-audit.md`): because the
-> live delta mutates in place, a `state.bin` older than the current mmap state is
-> **unsafe to resume from** after an unclean exit — durability is strictly
-> Ctrl+C-only. Also note: the "pure-pipe" streaming extract is the **network**
+> and unlinks drained segments. The later Phase-2 COW generation contract pins
+> state-referenced locations until replacement, closing the old P0-4 stale-state
+> failure. Also note: the "pure-pipe" streaming extract is the **network**
 > path; the local-archive path still lands and deletes archives.
+
+## Current schema-v8 layout
+
+`<extract>/` owns the process-lifetime `.store.lock`; this survives replacement of
+the child `db/` during bootstrap. The completed store contains:
+
+- `db/accounts/` immutable snapshot append-vecs;
+- `db/base/shard_<NNN>.idx` immutable sorted pubkey locators plus checksummed sparse
+  `.jump` accelerators (a missing sidecar is rebuilt atomically; a corrupt one is
+  refused);
+- `db/delta/seg_*.dat` mutable class-homogeneous slabs plus the preallocated `dirty`
+  marker;
+- `db/meta/{version,bank_slot,store_id,generation,lock}` lifecycle metadata;
+- `db/state.bin` checksummed, identity-bound serialized delta index + replay/oracle
+  checkpoint; and
+- `db/manifest.bin` the mandatory snapshot manifest (still trusted, P0-5).
+
+The state checksum does not cover mmap segment contents. Segment bytes are synced
+before generation publication, while Loc pinning prevents the previous generation's
+records from being reused or unlinked. Full publication/reopen ordering and the
+schema-v7 rebuild rule are in `resumable-replay-checkpoint.md`.
 
 ## The problem
 
