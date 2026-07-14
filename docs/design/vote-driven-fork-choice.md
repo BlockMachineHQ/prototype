@@ -3,8 +3,8 @@
 Status: the **base fork-choice gate is implemented and merged to `wip`** as the
 always-on default (landed on `fork-choice-confirmed-replay`, off
 `vote-driven-fork-choice`; later consolidated into
-`lib/shred/src/fork_choice.rs`). The verified gossip-vote supplement landed on
-`wip-core` at `b5ea3ca`; its launch smoke is recorded in the
+`lib/shred/src/fork_choice.rs`). The verified gossip-vote supplement landed at
+`b5ea3ca` and entered `wip`; its launch smoke is recorded in the
 [2026-07-14 report](../reports/2026-07-14-verified-gossip-vote-smoke.md). Live
 branch and soak status belongs only in [`PROGRESS.md`](../../PROGRESS.md). The
 original design + research below is preserved; the "Implementation as landed"
@@ -19,6 +19,10 @@ this plan.
 >   CRDS cursor every 100 ms and applies the exact checks recorded in §8. This
 >   improves tip-hold latency but does not close P0-2: the raw descendant harvest
 >   remains the catch-up source.
+> - Root pruning deletes disconnected slots and their vote weights. Harvest dedup
+>   must be pruned by the same rooted-tree membership, not slot number alone, or
+>   a later repair relink restores the edges without restoring the votes. The
+>   isolated replay-seal candidate fixes this at `57a62d0`; it is not in `wip` yet.
 > - The landed identity is **slot-only** (P0-10): there is no per-`(slot, hash)`
 >   tally in the live gate (the early exact-`(slot,hash)` latch wedged mainnet and
 >   was replaced by the hash-agnostic subtree-weight latch), so duplicate block
@@ -367,6 +371,8 @@ execution-verified.
   drops the highest (not lowest) buffered slot so a fork candidate is never
   stranded. New metrics: `bm_forkchoice_confirmed_tip`,
   `bm_forkchoice_tracked_slots`, `bm_replay_gate_waiting`.
+  Candidate `57a62d0` additionally retains harvest dedup only for slots that
+  survive `set_root`; pruned disconnected slots are reparsed after repair relink.
 - **`bin/bm/src/vote_listener.rs` + `tip.rs` (2026-07-14 supplement,
   `b5ea3ca`).** The phase-5 listener owns an independent CRDS cursor and drains
   it at agave's 100 ms cadence. It accepts only a sanitized legacy simple-vote

@@ -14,12 +14,12 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | Branch | Commit | Agave | Role / state |
 |---|---|---|---|
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
-| `wip` | this commit (soak code `b5ea3ca`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Integration baseline; early-adopted from `wip-core`.** Includes the core containment fixes, zero-RPC bootstrap, verified gossip-vote supplement, and current dashboard/docs. This was an explicit integration override before every gate below passed; it is not eligible for `main` yet. |
-| `wip-core` | this commit (soak code `b5ea3ca`) | 4.1.1 | Promoted into `wip` by fast-forward; `vote-soak` continues as evidence collection. Launch smoke passed: warm resume, lag 271→0, exact vote-outcome accounting, `mismatched=0` among oracle-reconciled slots. P0-2 remains open because descendant-block harvest votes are still execution-unverified ([report](docs/reports/2026-07-14-verified-gossip-vote-smoke.md)). |
+| `wip` | `6d92601` (soak code `b5ea3ca`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Integration baseline; early-adopted from `wip-core`.** Includes the core containment fixes, zero-RPC bootstrap, verified gossip-vote supplement, and current dashboard/docs. This was an explicit integration override before every gate below passed; it is not eligible for `main` yet. |
+| `wip-core` | `6d92601` (soak code `b5ea3ca`) | 4.1.1 | Promoted into `wip` by fast-forward; `vote-soak` continues as evidence collection. Launch smoke passed: warm resume, lag 271→0, exact vote-outcome accounting, `mismatched=0` among oracle-reconciled slots. P0-2 remains open because descendant-block harvest votes are still execution-unverified ([report](docs/reports/2026-07-14-verified-gossip-vote-smoke.md)). |
 | `wip-core-norpc` | `6d6517a` (validated code `ee9b2b2`) | 4.1.1 | Merged into `wip-core` (fast-forward); retire once nothing further is pending. |
 | `wip-norpc` | `ca32a9e` | 4.1.1 | Preserved source line for the zero-RPC bootstrap, probe/RPC deletion, and terminal download-progress fix. |
-| `wip-replay-seal` | `6e8a23c` (implementation `d03bc0d`) | 4.1.1 | **Active parallel line.** T1 parallel freeze fold confirmed (~3.3× finalize reduction); T2 per-tx scheduler NO-GO (~5–6% ceiling gap). T3 bounded static prep/harvest/DAG offload + T4 `limit_to_load_programs=false` are implemented and locally green; host A/B is next after `vote-soak` frees the single Jito loopback. Merge only after that validation passes. |
-| `wip-replay-seal-core-rebase` | `db108ff` | 4.1.1 | **Review candidate.** Rebase of the T-line onto `wip@6d92601`; T3/T4 are present and the prune-safe harvest correction + combined verification are pending. `wip-replay-seal` remains untouched until review → `docs/design/replay-seal-throughput.md`. |
+| `wip-replay-seal` | `6e8a23c` (implementation `d03bc0d`) | 4.1.1 | **Source line, unchanged during review.** T1 parallel freeze fold confirmed (~3.3× finalize reduction); T2 per-tx scheduler NO-GO (~5–6% ceiling gap); T3/T4 implemented. Do not host-A/B this head: its harvest dedup can lose votes after root pruning; the corrected candidate is below. |
+| `wip-replay-seal-core-rebase` | `57a62d0` (base `6d92601`) | 4.1.1 | **Review candidate; locally green.** T3/T4 rebased onto current `wip`; prune-safe re-harvest correction landed. Changed-file rustfmt, workspace all-target check, `bm` 14/14, `bm-replay` 82/82, and `bm-shred` 35/35 pass; host A/B remains pending. `wip-replay-seal` is untouched → [audit](docs/reports/2026-07-14-replay-seal-core-rebase-audit.md). |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
@@ -112,14 +112,21 @@ NO-GO (tx-DAG ceiling only ~5–6% above entry-DAG), T3 promoted — numbers in
 returned to the `wip-core` `vote-soak`; only one bm consumes the Jito loopback at
 a time.
 
-**T3 + the first T4 rider are present on the isolated core-rebase candidate;
-combined verification and host A/B are pending.** T3 keeps exact ALT/lock work after the real child
-`prepare_slot` and moves only state-independent deshred/static sanitize/block
-verify ahead; descendant vote parsing and DAG measurement moved to bounded
-workers with inline A/B/fallback paths. T4 sets Agave replay's
-`limit_to_load_programs=false`; the read cache was already 4 GiB by default.
-The pre-rebase implementation passed `cargo check -p bm`, 81 replay tests, and
-the focused window-consume test; the combined candidate is being re-verified.
+**T3 + the first T4 rider are rebased onto current `wip`; the structural audit's
+root-prune blocker is fixed and local verification PASSED.** T3 keeps exact
+ALT/lock work after the real child `prepare_slot` and moves only state-independent
+deshred/static sanitize/block verify ahead; descendant vote parsing and DAG
+measurement moved to bounded workers with inline A/B/fallback paths. The audit
+found that `set_root` could prune a disconnected slot's vote weight while the
+harvester retained its dedup marker, preventing re-application after repair
+relinked the slot. Candidate `57a62d0` now retains dedup only for slots that
+survive in the rooted fork-choice tree; the regression covers prune → relink →
+vote re-application while proving connected descendants stay deduplicated.
+Changed-file rustfmt, `cargo check --workspace --all-targets --locked`, 14 `bm`
+tests, 82 `bm-replay` tests, and 35 `bm-shred` tests pass. Workspace-wide fmt
+remains baseline-red on pre-existing core/source drift. Host throughput,
+bank-hash, and shutdown evidence remain pending →
+[audit](docs/reports/2026-07-14-replay-seal-core-rebase-audit.md).
 
 ## Backlog (living)
 
@@ -158,7 +165,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 **Phase 6 — liveness (P0-7, P0-9, §3.4)**
 - [ ] 18. Authoritative complete-slot readiness from the window (replace lossy one-shot hints)
 - [ ] 19. Stage supervision: worker panic/early-exit → process-fatal; SIGINT/SIGTERM from process start; configurable watchdog
-- [ ] 20. Repair discovery cursor; account all ring/FEC/channel memory; retryable spill/promote/take; handoff root reconciliation
+- [ ] 20. Repair discovery cursor; account all ring/FEC/channel memory; retryable spill/promote/take; handoff root reconciliation; promote the candidate's prune-safe vote re-harvest fix (`57a62d0`)
 
 **Phase 7 — gates + hygiene (§3.7)**
 - [ ] 21. CI: pinned toolchain, fmt/clippy/-D warnings, `--locked` tests, release builds, dep-duplication allowlist, container build
@@ -236,7 +243,8 @@ Not scheduled in the Backlog; detailed plans live in the linked docs.
 
 - **S4 cross-slot pipeline** — T3's bounded stateless-prep form is implemented
   on `wip-replay-seal` with exact ALT/locks retained post-`prepare_slot`, but
-  remains host-A/B pending and unmerged. Current plan + measurements:
+  remains host-A/B pending and unmerged. The current candidate also fixes
+  root-prune/relink vote re-harvest (`57a62d0`). Current plan + measurements:
   `docs/design/replay-seal-throughput.md`; lineage: `docs/design/wip-replay-execute-path.md`.
 - **`wip-epoch`** (branch after core soaks): `StakeHistory` boundary write, full
   boundary write-set audit, proactive epoch sigverify extension, E3/E4, the

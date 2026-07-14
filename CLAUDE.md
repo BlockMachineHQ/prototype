@@ -371,6 +371,8 @@ lib/
                          or the BSP level-barrier path (REPLAY_SCHEDULER=bsp). S1 (landed): spawns sig-verify + PoH
                          entry-hash chain (EntrySlice::verify) + verify_ticks (cumulative tick-height, handles
                          cluster-skipped slots) to OVERLAP execute, joined before freeze — fatal on failure.
+                         After root advance, harvest dedup is retained only for slots still tracked by fork choice;
+                         a disconnected slot pruned with its vote weight is re-harvested after repair relinks it.
     src/scheduler.rs     Scheduler — W4 continuous-dataflow executor, a faithful port of agave unified-scheduler-logic
                          (Fifo path) at entry granularity. Default-on. An entry-task runs the instant its last
                          conflicting predecessor commits (no level barriers). (On the wip-replay line, S2 moved commit
@@ -561,8 +563,8 @@ Prose docs live under `docs/`:
    near-frontier shred ring + disk prefetch-overflow + repair aligned to the working
    set — fixed the 2026-07-04 shred-window death-spiral so replay never starves,
    validated by the 2026-07-05 soak),    `wip-replay-execute-path.md` (S1–S5 execute-path
-   line: S1+S2 landed + soaked, D1 landed — not separately host-soaked; S4 is
-   deferred until `wip-core` proves the current baseline),
+   line: S1+S2 landed + soaked, D1 landed — not separately host-soaked; bounded
+   S4/T3 is isolated on the replay-seal candidate pending host A/B),
    `replay-seal-throughput.md` (the `wip-replay-seal` T-line: fresh 2026-07-14
    wall measurement + agave re-audit; T0 tx-granularity DAG ceiling + feed-residue
    itemization, T1 parallel freeze lattice fold, T2 per-tx scheduler [T0-gated],
@@ -584,6 +586,8 @@ Prose docs live under `docs/`:
   ledger, test gaps, backlog seed, and promotion gates; current dispositions live
   in PROGRESS.md) and `2026-07-13-core-before-epoch-plan.md` (the
   `wip-core` stabilization plan + the 1000→1001 boundary `StakeHistory` RCA).
+  The current replay-seal rebase/fix evidence is
+  `2026-07-14-replay-seal-core-rebase-audit.md`.
 
 Before re-implementing any pipeline stage, **read the agave source first**. The
 agave tree is at `/Users/aniket/Projects/Solana/agave` (a full checkout, incl.

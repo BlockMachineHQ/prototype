@@ -1,11 +1,11 @@
 # Replay seal throughput: the T-line (measure, then port what agave ships)
 
 > **Status: T0+T1 host-validated; T2 NO-GO; T3 + the
-> `limit_to_load_programs=false` T4 rider implemented and locally verified on
-> `wip-replay-seal`; T3/T4 host A/B pending.** This is the design doc for the
-> `wip-replay-seal` feature branch (cut from `wip-core` @ `8f851fb` so it carries
-> the Phase-2 feed code it must measure — the per-seal pending-oracle checkpoint
-> blob, three frontiers). It merges into `wip` only after `wip-core` promotes.
+> `limit_to_load_programs=false` T4 rider rebased onto `wip@6d92601` and locally
+> verified on `wip-replay-seal-core-rebase` at tested code `57a62d0`; host A/B
+> pending.** The source `wip-replay-seal@6e8a23c` remains untouched and must not
+> be host-A/B'd because it predates the prune-safe harvest correction. This line
+> merges into `wip` only after the corrected candidate passes the host gate.
 > Successor to the S-line (`wip-replay-execute-path.md`, S1–S5 landed) and the
 > W-line (`agave-parity-throughput.md`, W1/W2/W4 landed); same discipline: **port
 > the mechanisms agave actually ships, never invent** (CLAUDE.md Fidelity
@@ -183,10 +183,22 @@ Two measured residues move off the feed independently:
   split across metric intervals; its queue is bounded and saturation calculates
   inline. `REPLAY_DAG_CALC=inline` is the A/B path.
 
+**Root-prune/relink invariant (`57a62d0`).** `ForkChoice::set_root` deletes
+disconnected subtrees and their vote weights. Harvest dedup therefore survives a
+root advance only for slots still tracked below the new root; a pruned slot is
+made eligible for re-harvest if repair later reconnects it. Clearing all dedup
+would reparse the full 128-slot window per commit; retaining only tracked slots
+keeps the common path once-only while restoring the dropped vote input exactly
+where the fork-choice tree dropped it. The regression models a disconnected vote
+block, root prune, repair relink, and vote re-application, while asserting that a
+connected descendant remains deduplicated.
+
 New signals: `bm_replay_prep_{worker_ns,hits,misses,discarded,depth}`. Local
-verification: `cargo check -p bm`, 81 `bm-replay` tests, and the focused
-`ShredWindow::consume_slot` test. Host throughput and bank-hash evidence remain
-pending.
+verification on `57a62d0`: changed-file rustfmt, workspace all-target check,
+`bm` 14/14, `bm-replay` 82/82, and `bm-shred` 35/35. Workspace-wide fmt remains
+baseline-red on pre-existing drift. Host throughput and bank-hash evidence remain
+pending; full evidence and residual risks are in the
+[core-rebase audit](../reports/2026-07-14-replay-seal-core-rebase-audit.md).
 
 T0 sharpened the target list (per-slot, at tip): sanitize 14.9 + `dag_calc` 5.9
 + take 5.0 + `entry_locks` 3.9 = ~30 ms/slot. Exact ALT/lock completion leaves
@@ -243,8 +255,8 @@ buffered depth, the one new structural finding); `dag_calc` 5.8 / 5.9;
 against the 2026-07-14 warm-cache ~4.0 slots/s sample; the T1 gain shows up in
 the finalize wall, not yet in net catch-up rate.
 
-**Re-ranked plan:** T2 out; T3/T4 are now implemented as above; their combined
-host A/B + exit-gate soak is next.
+**Re-ranked plan:** T2 out; corrected T3/T4 are locally green on current `wip`;
+their combined host A/B + exit-gate soak is next.
 
 ## Exit gate
 
@@ -257,3 +269,6 @@ harvest catch-up scaling) ⇒ timed wall ~180–200 ms ≈ **5 slots/s** on the
 12-core box. T0 measured the tx-DAG ceiling at ~3.5× (not ≳5×), so the
 24–32-core envelope (`agave-parity-throughput.md` "Hardware envelope") is
 bounded by the same entry-DAG ceiling, not unlocked by per-tx granularity.
+The soak must also exercise a repaired parent gap after root advance and show no
+zero-subtree confirmation stall; local prune/relink coverage is necessary but not
+host liveness evidence.

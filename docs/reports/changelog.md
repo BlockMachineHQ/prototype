@@ -10,6 +10,14 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **Replay-seal candidate rebased onto `wip@6d92601`, prune/relink liveness fixed,
+  and locally verified** — tested code `57a62d0` retains harvest dedup only for
+  slots surviving the new fork-choice root, so repaired disconnected slots
+  re-apply votes instead of remaining at zero subtree stake. Changed-file
+  rustfmt, workspace all-target check, `bm` 14/14, `bm-replay` 82/82, and
+  `bm-shred` 35/35 passed; host A/B remains pending
+  ([audit](2026-07-14-replay-seal-core-rebase-audit.md)).
+
 - **`wip-core` fast-forwarded into `wip` as an explicit early-integration override** — the one-hour `vote-soak` sample was healthy, but open validation gates remain blocking for `main` ([status](../../PROGRESS.md)).
 
 - **Repository-wide documentation truth sweep** — centralized volatile status in

@@ -5,9 +5,9 @@
 at the tip with `mismatched=0` across 178 k slots
 (`docs/reports/2026-07-09-agave-4.1-jito-soak.md`); this is now the running baseline.
 *(Scope: `mismatched=0` means zero mismatches among **oracle-reconciled** slots on
-that build — coverage is not total, and replay config still carries a P1 parity bug:
-`limit_to_load_programs=false` now matches Agave replay on `wip-replay-seal`
-(host A/B pending).
+that build — coverage is not total, and that soaked baseline still carried the
+P1 `limit_to_load_programs=true` divergence. The isolated replay-seal candidate
+now matches Agave with `false`; host A/B remains pending.
 See `../reports/2026-07-13-full-implementation-audit.md`, P0-1 + §5.)*
 *Terminology: historical `lag=0` means zero slot distance to bm's then-5-second-
 sampled gossip-vote tip proxy, not to the raw shred-ingest edge. The 100 ms
