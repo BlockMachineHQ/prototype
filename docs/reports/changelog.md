@@ -10,6 +10,13 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **Final jemalloc prep-16 host check supports removing cross-slot prep** — the
+  exact-artifact depth-16 window ran 4.637 slots/s at a 71.2% hit rate, but
+  carried 18% less summed SVM work than prep-0 and processed 1% less summed SVM
+  work per wall second while spending 195 ms/slot in the prep worker. Both paths
+  were memory-safe and divergence-free; prep-16 clean-checkpointed with `rc=0`
+  ([report](2026-07-14-jemalloc-prep16-final.md)).
+
 - **Grafana dashboard v15 replaces the unreadable dense hero stats with large
   graphs** — nine two-column time-series panels now carry at most six related
   signals, table legends expose last + mean values, and right axes separate mixed
@@ -27,8 +34,8 @@ compact live-status page.
   `tikv-jemallocator 0.6.0` interposes linked native allocations, startup logs
   the effective allocator, and `--no-default-features` retains a reproducible
   system-allocator control. Both configurations pass `bm` check, 14/14 tests,
-  release build, and startup/link smoke. Exact commit `36bcc0d` is now running
-  the Nuremberg/Jito catch-up soak with exact initial hash accounting and zero
+  release build, and startup/link smoke. Exact commit `36bcc0d` launched a
+  Nuremberg/Jito catch-up soak with exact hash accounting and zero
   mismatches/fatal/drops/faults; this is launch evidence, not an allocator-benefit
   claim ([status](../../PROGRESS.md)).
 

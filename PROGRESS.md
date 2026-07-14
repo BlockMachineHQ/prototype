@@ -19,27 +19,36 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `wip-core-norpc` | `6d6517a` (validated code `ee9b2b2`) | 4.1.1 | Merged into `wip-core` (fast-forward); retire once nothing further is pending. |
 | `wip-norpc` | `ca32a9e` | 4.1.1 | Preserved source line for the zero-RPC bootstrap, probe/RPC deletion, and terminal download-progress fix. |
 | `wip-replay-seal` | `6e8a23c` (implementation `d03bc0d`) | 4.1.1 | **Source line, unchanged during review.** T1 parallel freeze fold confirmed (~3.3× finalize reduction); T2 per-tx scheduler NO-GO (~5–6% ceiling gap); T3/T4 implemented. Do not host-A/B this head: its harvest dedup can lose votes after root pruning; the corrected candidate is below. |
-| `wip-replay-seal-core-rebase` | `36bcc0d` (base `6d92601`) | 4.1.1 | **Worker split selected; jemalloc soak running; merge not performed.** Prep defaults to 0, harvest+DAG workers stay on, and Agave-parity jemalloc is the default allocator. The prior prep-off 8-GiB A-HD-A directionally favored workers at 4.230 slots/s vs inline 3.868/3.760, but changing slot shape limits attribution. Correctness/repair/resume gates pass; the active exact-commit soak is testing the allocator/default bundle → [split report](docs/reports/2026-07-14-replay-seal-hd8-ab.md). |
+| `wip-replay-seal-core-rebase` | `36bcc0d` (base `6d92601`) | 4.1.1 | **Worker split selected; final prep removal supported; merge not performed.** Harvest+DAG workers stay on and Agave-parity jemalloc is the default allocator. A final exact-artifact prep-0/prep-16 check was correct and memory-safe but still found no causal prep uplift after workload normalization; remove prep rather than retain its opt-in path. Jemalloc itself still lacks a system-allocator A/B → [final prep report](docs/reports/2026-07-14-jemalloc-prep16-final.md). |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
 
-**Agave-parity jemalloc is now bm's default process allocator; host soak is
-running.** The binary uses `tikv-jemallocator 0.6.0` with Agave's
+**Agave-parity jemalloc is now bm's default process allocator; bounded host
+checks pass but allocator benefit remains unproven.** The binary uses
+`tikv-jemallocator 0.6.0` with Agave's
 `unprefixed_malloc_on_supported_platforms` feature so linked native allocations
 use the same heap, and logs the effective allocator at startup. A reproducible
 system-allocator control remains available through `--no-default-features`.
 Both configurations pass `cargo check -p bm --all-targets`, all 14 `bm` tests,
 release builds, and startup/link smoke. Exact commit `36bcc0d`, binary SHA-256
-`d044779e…57517`, is live on Nuremberg/Jito in tmux `jemalloc-soak` with metrics
-and anonymous/file RSS captured by `jemalloc-monitor`; the clean store reopened
-at durable `432771362` in 5.53 s into a ~10.9k-slot catch-up gap. The first warm
-windows reached 3.5–3.9 slots/s with exact `63,445 = 63,418 matched + 24 explicit
-unreconciled age-outs + 3 pending`, zero mismatches/fatal/drops/faults, and no
-observed memory pressure. This is launch evidence, not a completed soak or an
-allocator-benefit claim.
+`d044779e…57517`, ran two Nuremberg/Jito catch-up checks with zero mismatches,
+fatal flags, drops, faults, cache evictions, swap, or observed memory pressure.
+No bm process is currently running. The run did not compare against the system
+allocator, so it is safety evidence only, not an allocator-benefit claim.
+
+**Final cross-slot prep check is NO-GO; remove the path.** On the same jemalloc
+artifact, prep-16 sustained 4.637 slots/s versus prep-0 at 3.834, but its slots
+carried 18% less summed SVM work and its SVM-work/wall-second rate was 1% lower.
+It consumed 195 ms/slot of prep-worker elapsed time at a 71.2% hit rate while
+discarding 244 prepared slots in the aligned window. Anonymous RSS and memory
+headroom were equivalent. Prep-16 executed 3,491 slots with exact computed/
+matched deltas, restored the prior run's valid dirty generation, and then
+clean-checkpointed at `432779977` with `rc=0` and no dirty marker. Combined with
+the earlier depth-16 A-B-A no-uplift result, this closes the experiment in favor
+of deleting prep → [report](docs/reports/2026-07-14-jemalloc-prep16-final.md).
 
 **Backlog Phase 2 implementation + host fault smoke are complete** (items 6–8;
 Phase-3 item 10 folded in because it shares the oracle path). The smoke proved a
