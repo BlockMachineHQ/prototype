@@ -130,19 +130,20 @@ bm is a **no-`Bank`** replayer (it uses its own mmap store), so none of these ar
 reachable. Two different responses:
 
 ### 4.1 Discard filter → bm-local reachable subset
-`should_discard_shred` is **not hash-affecting** — a shred that slips the filter is
-rejected a stage later by sigverify (bad merkle root), FEC decode, or deshred, so it
-can never enter a replayed block. bm reproduces the reachable subset agave applies
-via the **public** `layout` getters: the shred-version match + the `(root, max_slot]`
-slot window (`lib/shred/src/prefilter.rs`, `should_discard_shred` local fn). The
+`should_discard_shred` is not itself hash-affecting, but its structural checks are
+still required for leader-signed malformed input: sigverify rejects corrupt or
+unsigned shreds, not a valid leader signature over inconsistent headers. bm
+reproduces the reachable subset agave applies via the **public** `layout` getters:
+the shred-version match + the `(root, max_slot]` slot window
+(`lib/shred/src/prefilter.rs`, `should_discard_shred` local fn). The
 deferred structural checks (variant/index-bounds/FEC-set/erasure/parent-offset) need
-the sealed getters. **Correction (2026-07-13 audit §3.4): they are NOT covered
-downstream** — the window accepts a data index past an established `last_index`,
-accepts a first `LAST_SHRED_IN_SLOT` below `highest_seen`, and does not check
-conflicting coding erasure configs. Sigverify/FEC/deshred still reject anything
-hash-affecting, but the structural-filter parity gap is real and tracked in
-`../reports/2026-07-13-full-implementation-audit.md`. bm keeps its own `PREFILTER_*`
-counters in place of the now-private `ShredFetchStats` fields.
+the sealed getters. **Correction (2026-07-14): they are NOT all covered
+downstream.** The replay-seal correction ports Agave's data/code index bounds,
+established-`last_index`, and first-LAST-versus-`received` insertion guards into
+the window before any RAM/disk/FEC mutation, but conflicting coding erasure
+configs remain unchecked. The remaining structural-filter parity gap is tracked in
+`../reports/2026-07-13-full-implementation-audit.md`. bm keeps its own
+`PREFILTER_*` counters in place of the now-private `ShredFetchStats` fields.
 
 ### 4.2 FEC recover → forked public wrapper (essential, so no subset)
 FEC recovery **is** essential (it reconstructs missing data shreds; replay starves

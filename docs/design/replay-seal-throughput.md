@@ -2,8 +2,9 @@
 
 > **Status: T0+T1 host-validated; T2 NO-GO; T3 + the
 > `limit_to_load_programs=false` T4 rider rebased onto `wip@6d92601` and locally
-> verified on `wip-replay-seal-core-rebase` at tested code `57a62d0`; host A/B
-> pending.** The source `wip-replay-seal@6e8a23c` remains untouched and must not
+> verified on `wip-replay-seal-core-rebase`; tested code `57a62d0` plus the
+> completed-slot correction in the current post-`0fc1cca` change-set; final code
+> SHA and host A/B pending.** The source `wip-replay-seal@6e8a23c` remains untouched and must not
 > be host-A/B'd because it predates the prune-safe harvest correction. This line
 > merges into `wip` only after the corrected candidate passes the host gate.
 > Successor to the S-line (`wip-replay-execute-path.md`, S1–S5 landed) and the
@@ -173,6 +174,21 @@ oracle reconciliation/seal (without decoding it again), preserving the old
 pre-persistence window-error boundary. Worker cancellation is bounded; worker
 spawn/exit degrades loudly to the retained inline paths.
 
+**Completed-slot immutability invariant (post-`0fc1cca` correction).** T3's
+non-destructive `peek_entries` is sound only if the authoritative slot cannot
+change before `consume_slot`. The window now ports Agave blockstore's two
+pre-mutation checks: reject a new data index at or beyond an established
+`last_index`, and reject a first `LAST_SHRED_IN_SLOT` below the prior
+`received = highest_index + 1` height. Agave's 32,768 data/code index bounds are
+also enforced before mutation. Completion compares exact
+`consumed == last_index + 1` in `u64`, not permissive or wrapping overshoot;
+coding and in-flight FEC output are ignored once complete. Exact duplicate data
+still follows Agave's presence-first ordering. Resident, recovered-LAST,
+false-completion/index-overflow, and spill/promotion regressions pin the admitted
+semantic data set from peek through consume. This is not full duplicate-slot
+parity: bm still lacks Agave's duplicate proof/dead-slot machinery (P0-10), so a
+rejected shorter first-LAST conflict can leave the current version incomplete.
+
 Two measured residues move off the feed independently:
 
 - `bmReplayHarvest` parses the bounded 128-slot descendant window and wakes the
@@ -194,10 +210,11 @@ block, root prune, repair relink, and vote re-application, while asserting that 
 connected descendant remains deduplicated.
 
 New signals: `bm_replay_prep_{worker_ns,hits,misses,discarded,depth}`. Local
-verification on `57a62d0`: changed-file rustfmt, workspace all-target check,
-`bm` 14/14, `bm-replay` 82/82, and `bm-shred` 35/35. Workspace-wide fmt remains
-baseline-red on pre-existing drift. Host throughput and bank-hash evidence remain
-pending; full evidence and residual risks are in the
+verification on `57a62d0` plus the current completed-slot correction: changed-file
+rustfmt, workspace all-target check, release build, `bm` 14/14, `bm-replay`
+82/82, and `bm-shred` 42/42. Workspace-wide fmt remains baseline-red on
+pre-existing drift. The exact final code SHA must be pinned before deployment.
+Host throughput and bank-hash evidence remain pending; full evidence and residual risks are in the
 [core-rebase audit](../reports/2026-07-14-replay-seal-core-rebase-audit.md).
 
 T0 sharpened the target list (per-slot, at tip): sanitize 14.9 + `dag_calc` 5.9

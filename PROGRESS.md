@@ -19,7 +19,7 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `wip-core-norpc` | `6d6517a` (validated code `ee9b2b2`) | 4.1.1 | Merged into `wip-core` (fast-forward); retire once nothing further is pending. |
 | `wip-norpc` | `ca32a9e` | 4.1.1 | Preserved source line for the zero-RPC bootstrap, probe/RPC deletion, and terminal download-progress fix. |
 | `wip-replay-seal` | `6e8a23c` (implementation `d03bc0d`) | 4.1.1 | **Source line, unchanged during review.** T1 parallel freeze fold confirmed (~3.3× finalize reduction); T2 per-tx scheduler NO-GO (~5–6% ceiling gap); T3/T4 implemented. Do not host-A/B this head: its harvest dedup can lose votes after root pruning; the corrected candidate is below. |
-| `wip-replay-seal-core-rebase` | `57a62d0` (base `6d92601`) | 4.1.1 | **Review candidate; locally green.** T3/T4 rebased onto current `wip`; prune-safe re-harvest correction landed. Changed-file rustfmt, workspace all-target check, `bm` 14/14, `bm-replay` 82/82, and `bm-shred` 35/35 pass; host A/B remains pending. `wip-replay-seal` is untouched → [audit](docs/reports/2026-07-14-replay-seal-core-rebase-audit.md). |
+| `wip-replay-seal-core-rebase` | `0fc1cca` + post-head correction (base `6d92601`) | 4.1.1 | **Review candidate; locally green, final code SHA not yet pinned.** T3/T4 rebased onto current `wip`; prune-safe re-harvest and completed-slot immutability corrections are present in the current change-set. Changed-file rustfmt, workspace all-target check, release build, `bm` 14/14, `bm-replay` 82/82, and `bm-shred` 42/42 pass; host A/B remains pending. `wip-replay-seal` is untouched → [audit](docs/reports/2026-07-14-replay-seal-core-rebase-audit.md). |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
@@ -112,8 +112,8 @@ NO-GO (tx-DAG ceiling only ~5–6% above entry-DAG), T3 promoted — numbers in
 returned to the `wip-core` `vote-soak`; only one bm consumes the Jito loopback at
 a time.
 
-**T3 + the first T4 rider are rebased onto current `wip`; the structural audit's
-root-prune blocker is fixed and local verification PASSED.** T3 keeps exact
+**T3 + the first T4 rider are rebased onto current `wip`; both discovered
+candidate blockers are fixed and local verification PASSED.** T3 keeps exact
 ALT/lock work after the real child `prepare_slot` and moves only state-independent
 deshred/static sanitize/block verify ahead; descendant vote parsing and DAG
 measurement moved to bounded workers with inline A/B/fallback paths. The audit
@@ -122,10 +122,22 @@ harvester retained its dedup marker, preventing re-application after repair
 relinked the slot. Candidate `57a62d0` now retains dedup only for slots that
 survive in the rooted fork-choice tree; the regression covers prune → relink →
 vote re-application while proving connected descendants stay deduplicated.
+The follow-up review found that T3 could `peek_entries`, then execute a stale
+snapshot after the completed slot accepted semantic data mutations. The current
+post-`0fc1cca` change-set ports Agave's established-`last_index` and first-LAST
+versus received-height guards plus data/code index bounds before any RAM/disk/FEC
+mutation, compares exact `consumed == last_index + 1` completion in `u64`, and
+ignores coding/recovery output after completion. Resident, recovery-of-LAST,
+malformed-overshoot/index, and spilled-slot regressions prove a peeked complete
+slot remains immutable until consumption for admitted shreds. This does not add
+Agave's duplicate proof/dead-slot machinery: a rejected first-LAST conflict can
+still leave an incomplete slot stalled until P0-10 supplies block identity and
+alternate-version handling.
 Changed-file rustfmt, `cargo check --workspace --all-targets --locked`, 14 `bm`
-tests, 82 `bm-replay` tests, and 35 `bm-shred` tests pass. Workspace-wide fmt
-remains baseline-red on pre-existing core/source drift. Host throughput,
-bank-hash, and shutdown evidence remain pending →
+tests, 82 `bm-replay` tests, 42 `bm-shred` tests, and the release build pass.
+Workspace-wide fmt remains baseline-red on pre-existing core/source drift. Pin
+the final code SHA before deployment. Host throughput, bank-hash, and shutdown
+evidence remain pending →
 [audit](docs/reports/2026-07-14-replay-seal-core-rebase-audit.md).
 
 ## Backlog (living)
@@ -165,7 +177,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 **Phase 6 — liveness (P0-7, P0-9, §3.4)**
 - [ ] 18. Authoritative complete-slot readiness from the window (replace lossy one-shot hints)
 - [ ] 19. Stage supervision: worker panic/early-exit → process-fatal; SIGINT/SIGTERM from process start; configurable watchdog
-- [ ] 20. Repair discovery cursor; account all ring/FEC/channel memory; retryable spill/promote/take; handoff root reconciliation; promote the candidate's prune-safe vote re-harvest fix (`57a62d0`)
+- [ ] 20. Repair discovery cursor; account all ring/FEC/channel memory; retryable spill/promote/take; handoff root reconciliation; promote the candidate's prune-safe vote re-harvest (`57a62d0`) + completed-slot immutability corrections
 
 **Phase 7 — gates + hygiene (§3.7)**
 - [ ] 21. CI: pinned toolchain, fmt/clippy/-D warnings, `--locked` tests, release builds, dep-duplication allowlist, container build

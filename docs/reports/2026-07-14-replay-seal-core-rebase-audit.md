@@ -1,5 +1,17 @@
 # Replay-seal core-rebase structural audit
 
+> **CORRECTION (2026-07-14; original audit preserved below).** This audit missed
+> a second host-blocking T3 invariant: `peek_entries` snapshotted a complete slot,
+> but the window could still accept a new data index beyond `last_index` or a
+> first LAST below the prior received height before `consume_slot`. The current
+> post-`0fc1cca` change-set ports Agave's data/code index bounds and two
+> pre-mutation last-index guards, compares exact completion in `u64`, ignores
+> post-completion coding/in-flight recovery output, and rejects malformed
+> recovered shreds without suppressing final bookkeeping for accepted siblings.
+> Changed-file rustfmt, workspace all-target check, release build, `bm` 14/14,
+> `bm-replay` 82/82, and `bm-shred` 42/42 pass. The final code
+> SHA and host A/B remain pending; tested code `57a62d0` alone is not soak-ready.
+
 - **Date:** 2026-07-14
 - **Branch:** `wip-replay-seal-core-rebase`
 - **Base:** `wip@6d92601` (also `wip-core@6d92601`)
@@ -43,7 +55,7 @@ branch and current `wip` do not contain it.
 | `cargo test -p bm -p bm-replay -p bm-shred --locked` | PASS (`14 + 82 + 35`) |
 | `cargo fmt --all -- --check` | BASELINE-RED: pre-existing drift outside the corrected files across core/source files |
 
-No host run is claimed. T3/T4 still require the Nuremberg Jito A/B, bank-hash
+No host run is claimed. The corrected T3/T4 change-set still requires the Nuremberg Jito A/B, bank-hash
 evidence qualified to oracle-reconciled slots, gap/relink liveness, clean
 shutdown, and the T-line throughput exit gate.
 
@@ -57,3 +69,12 @@ shutdown, and the T-line throughput exit gate.
   state is unaffected; this is an observability gap.
 - P0-2 remains open because raw, execution-unverified descendant-block votes are
   still a catch-up input.
+- bm still lacks Agave's duplicate proof/dead-slot behavior (P0-10). A first-LAST
+  conflict is rejected before mutation, but the retained longer version can stay
+  incomplete and unrepairable rather than being marked dead and repaired by block
+  identity.
+- Conflicting coding erasure configurations remain unchecked; malformed recovered
+  data is now rejected per shred without corrupting completion bookkeeping, but bm
+  still has no alternate-version state.
+- Coding-only slots now correctly probe repair index zero, but the repair metric's
+  tuple-based classifier counts them as unknown slots.

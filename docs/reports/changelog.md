@@ -10,6 +10,16 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **Replay-seal completed-slot immutability correction locally verified** — the
+  current post-`0fc1cca` change-set ports Agave's two data `last_index` admission
+  guards plus data/code index bounds before storage/FEC mutation, compares exact
+  completion in `u64`, and ignores post-completion coding/recovery so T3's peeked
+  entries stay stable through consume for admitted shreds. Resident,
+  recovered-LAST, malformed-overshoot/index, and spilled
+  regressions pass with workspace all-target check, release build, `bm` 14/14,
+  `bm-replay` 82/82, and `bm-shred` 42/42; final code SHA + host A/B remain pending
+  ([corrected audit](2026-07-14-replay-seal-core-rebase-audit.md)).
+
 - **Replay-seal candidate rebased onto `wip@6d92601`, prune/relink liveness fixed,
   and locally verified** — tested code `57a62d0` retains harvest dedup only for
   slots surviving the new fork-choice root, so repaired disconnected slots

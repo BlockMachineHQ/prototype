@@ -9,7 +9,8 @@ use std::{
 use solana_clock::Slot;
 use solana_entry::entry::{Entry, MaxDataShredsLen};
 use solana_ledger::shred::{
-    Error as ShredError, ReedSolomonCache, Shred, ShredFlags, Shredder, layout, recover,
+    Error as ShredError, MAX_CODE_SHREDS_PER_SLOT, MAX_DATA_SHREDS_PER_SLOT, ReedSolomonCache,
+    Shred, ShredFlags, Shredder, layout, recover,
 };
 use thiserror::Error;
 use wincode::{Deserialize as _, containers::Vec as WincodeVec};
@@ -103,8 +104,25 @@ pub enum WindowError {
         first: Slot,
         second: Slot,
     },
-    #[error("slot {slot} has conflicting last indexes: {first} and {second}")]
-    ConflictingLastIndex { slot: Slot, first: u32, second: u32 },
+    #[error("slot {slot} received data index {index} at or after last index {last_index}")]
+    DataIndexAtOrAfterLast {
+        slot: Slot,
+        index: u32,
+        last_index: u32,
+    },
+    #[error("slot {slot} received last index {index} below received height {received_height}")]
+    LastIndexBelowReceived {
+        slot: Slot,
+        index: u32,
+        received_height: u64,
+    },
+    #[error("slot {slot} {kind} shred index {index} is not below {max_exclusive}")]
+    ShredIndexOutOfBounds {
+        slot: Slot,
+        kind: &'static str,
+        index: u32,
+        max_exclusive: u32,
+    },
     #[error("slot {slot} is incomplete")]
     IncompleteSlot { slot: Slot },
     #[error("entry decode failed: {0}")]
@@ -211,7 +229,8 @@ struct SlotMeta {
     /// shreds has no parent until recovery reconstructs a data shred.
     parent_slot: Option<Slot>,
     last_index: Option<u32>,
-    highest_seen: u32,
+    /// Highest received data-shred index plus one — agave `SlotMeta.received`.
+    received_height: u64,
     received: BTreeSet<u32>,
     /// Length of the contiguous received prefix (`0..consumed` all present) —
     /// agave `SlotMeta.consumed`. Advanced incrementally in `record_data` so
@@ -717,10 +736,8 @@ impl ShredWindow {
             .take(max_slots)
             .map(|slot| {
                 if let Some(meta) = inner.slots.get(&slot) {
-                    let highest_request_index = meta
-                        .last_index
-                        .is_none()
-                        .then_some(u64::from(meta.highest_seen.saturating_add(1)));
+                    let highest_request_index =
+                        meta.last_index.is_none().then_some(meta.received_height);
                     let missing = meta
                         .last_index
                         .map(|last_index| {
@@ -813,7 +830,7 @@ impl WindowInner {
         self.slots.entry(slot).or_insert_with(|| SlotMeta {
             parent_slot: None,
             last_index: None,
-            highest_seen: 0,
+            received_height: 0,
             received: BTreeSet::new(),
             consumed: 0,
             completed_data_indexes: BTreeSet::new(),
@@ -835,10 +852,41 @@ impl WindowInner {
         flags: ShredFlags,
         payload: &[u8],
     ) -> Result<RecordStatus> {
+        let max_exclusive = MAX_DATA_SHREDS_PER_SLOT as u32;
+        if index >= max_exclusive {
+            return Err(WindowError::ShredIndexOutOfBounds {
+                slot,
+                kind: "data",
+                index,
+                max_exclusive,
+            });
+        }
         let parent_slot = parse_parent_slot(payload, slot)?;
         if let Some(meta) = self.slots.get(&slot) {
             if meta.received.contains(&index) {
                 return Ok(RecordStatus::Duplicate);
+            }
+            // Agave blockstore::should_insert_data_shred: once LAST establishes
+            // the slot boundary, no new data shred may land at or beyond it.
+            if let Some(last_index) = meta.last_index
+                && index >= last_index
+            {
+                return Err(WindowError::DataIndexAtOrAfterLast {
+                    slot,
+                    index,
+                    last_index,
+                });
+            }
+            // Agave SlotMeta.received is index+1. A first LAST below that height
+            // conflicts with data already accepted for a longer slot version.
+            if flags.contains(ShredFlags::LAST_SHRED_IN_SLOT)
+                && u64::from(index) < meta.received_height
+            {
+                return Err(WindowError::LastIndexBelowReceived {
+                    slot,
+                    index,
+                    received_height: meta.received_height,
+                });
             }
             if let Some(existing) = meta.parent_slot
                 && existing != parent_slot
@@ -847,16 +895,6 @@ impl WindowInner {
                     slot,
                     first: existing,
                     second: parent_slot,
-                });
-            }
-            if let Some(first) = meta.last_index
-                && flags.contains(ShredFlags::LAST_SHRED_IN_SLOT)
-                && first != index
-            {
-                return Err(WindowError::ConflictingLastIndex {
-                    slot,
-                    first,
-                    second: index,
                 });
             }
         }
@@ -883,7 +921,7 @@ impl WindowInner {
         if meta.parent_slot.is_none() {
             meta.parent_slot = Some(parent_slot);
         }
-        meta.highest_seen = meta.highest_seen.max(index);
+        meta.received_height = meta.received_height.max(u64::from(index) + 1);
         meta.received.insert(index);
         // Advance the contiguous received prefix (agave SlotMeta.consumed):
         // amortized O(1) per shred — each index advances the cursor at most once.
@@ -896,7 +934,7 @@ impl WindowInner {
         if flags.contains(ShredFlags::DATA_COMPLETE_SHRED) {
             meta.completed_data_indexes.insert(index);
         }
-        if flags.contains(ShredFlags::LAST_SHRED_IN_SLOT) {
+        if flags.contains(ShredFlags::LAST_SHRED_IN_SLOT) && meta.last_index.is_none() {
             meta.last_index = Some(index);
         }
 
@@ -923,7 +961,19 @@ impl WindowInner {
         fec_set_index: u32,
         payload: &[u8],
     ) -> Result<RecordStatus> {
+        let max_exclusive = MAX_CODE_SHREDS_PER_SLOT as u32;
+        if index >= max_exclusive {
+            return Err(WindowError::ShredIndexOutOfBounds {
+                slot,
+                kind: "coding",
+                index,
+                max_exclusive,
+            });
+        }
         let num_data = coding_num_data(payload);
+        if self.slots.get(&slot).is_some_and(SlotMeta::is_complete) {
+            return Ok(RecordStatus::Ignored);
+        }
         let meta = self.ensure_slot(slot);
         let batch = meta.batches.entry(fec_set_index).or_default();
         if batch.resolved {
@@ -981,19 +1031,39 @@ impl WindowInner {
         if slot <= self.root || !self.slots.contains_key(&slot) {
             return Ok(());
         }
+        // Recovery runs without the window lock. Another insertion can complete
+        // the slot while it is in flight; the completed data set is immutable.
+        if self.slots.get(&slot).is_some_and(SlotMeta::is_complete) {
+            return Ok(());
+        }
         let mut count = 0u64;
         for payload in &recovered {
+            if layout::get_slot(payload) != Some(slot) {
+                continue;
+            }
             let Some(index) = layout::get_index(payload) else {
                 continue;
             };
             let Some(fec) = layout::get_fec_set_index(payload) else {
                 continue;
             };
+            if fec != fec_set_index {
+                continue;
+            }
             let Ok(flags) = layout::get_flags(payload) else {
                 continue; // recovered shred should be data; skip anything else
             };
-            if let RecordStatus::New = self.record_data(slot, index, fec, flags, payload)? {
-                count += 1;
+            match self.record_data(slot, index, fec, flags, payload) {
+                Ok(RecordStatus::New) => count += 1,
+                Ok(RecordStatus::Duplicate | RecordStatus::Ignored) => {}
+                Err(WindowError::Io(error)) => return Err(WindowError::Io(error)),
+                Err(error) => {
+                    // Agave reinserts recovered data through the same admission
+                    // checks. bm has no dead-slot/duplicate-proof state yet, so
+                    // reject the conflicting reconstruction without suppressing
+                    // finish_insert for valid shreds already accepted in this set.
+                    tracing::debug!(slot, fec_set_index, %error, "recovered shred rejected");
+                }
             }
         }
         if count > 0 {
@@ -1178,13 +1248,13 @@ impl WindowInner {
 }
 
 impl SlotMeta {
-    /// O(1): all of `0..=last_index` present ⇔ the contiguous received prefix
-    /// (`consumed`, agave `SlotMeta.consumed` / `is_full`) has passed the last
-    /// index. The old form re-walked `received` from 0 on every call — O(n²)
-    /// per slot when repair's discovery probe lands `last_index` first.
+    /// O(1): agave `SlotMeta::is_full` requires the contiguous received prefix
+    /// to equal exactly one past `last_index`. The old form re-walked `received`
+    /// from 0 on every call — O(n²) per slot when repair's discovery probe lands
+    /// `last_index` first.
     fn is_complete(&self) -> bool {
         match self.last_index {
-            Some(last_index) => self.consumed > last_index,
+            Some(last_index) => u64::from(self.consumed) == u64::from(last_index) + 1,
             None => false,
         }
     }
@@ -1320,10 +1390,7 @@ mod tests {
         fs::write(&precious, b"not bm's data").unwrap();
 
         let result = ShredWindow::open(&dir, ram_only(1024), 0);
-        assert!(matches!(
-            result,
-            Err(WindowError::ShredsDirRefused { .. })
-        ));
+        assert!(matches!(result, Err(WindowError::ShredsDirRefused { .. })));
         // Nothing was deleted.
         assert_eq!(fs::read(&precious).unwrap(), b"not bm's data");
         fs::remove_dir_all(dir).unwrap();
@@ -1420,6 +1487,162 @@ mod tests {
     }
 
     #[test]
+    fn completed_slot_rejects_late_data_and_ignores_post_completion_fec() {
+        let dir = temp_dir();
+        let (window, data, entries) = test_window_with_shreds(&dir, 11, 10, true, 0);
+        for shred in &data {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+
+        let last = data.last().unwrap();
+        let last_index = last.index();
+        let resident_bytes = window.resident_bytes();
+        assert_eq!(window.peek_entries(11).unwrap(), Some(entries.clone()));
+        // Agave checks index presence before the last-index guards.
+        assert_eq!(
+            window.insert_payload(last.payload()).unwrap(),
+            InsertResult::Duplicate
+        );
+
+        let (_, tail_data, tail_coding, _) =
+            build_shreds_with_coding(11, 10, false, last_index + 1);
+        assert!(matches!(
+            window.insert_payload(tail_data[0].payload()),
+            Err(WindowError::DataIndexAtOrAfterLast {
+                slot: 11,
+                index,
+                last_index: established,
+            }) if index == last_index + 1 && established == last_index
+        ));
+
+        let tail_fec = layout::get_fec_set_index(tail_data[0].payload()).unwrap();
+        assert_eq!(
+            window.insert_payload(tail_coding[0].payload()).unwrap(),
+            InsertResult::Ignored
+        );
+        // Model recovery that started while incomplete and returned after a
+        // concurrent insertion completed the slot.
+        window
+            .inner
+            .lock()
+            .unwrap()
+            .record_recovered(11, tail_fec, vec![tail_data[0].payload().to_vec()])
+            .unwrap();
+
+        assert_eq!(window.resident_bytes(), resident_bytes);
+        assert_eq!(window.complete_slots_above_root(), 1);
+        assert_eq!(window.peek_entries(11).unwrap(), Some(entries.clone()));
+        let (_, decoded) = window.take_slot(11).unwrap().unwrap();
+        assert_eq!(decoded, entries);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_first_last_below_received_height() {
+        let dir = temp_dir();
+        let (window, ending_data, _) = test_window_with_shreds(&dir, 21, 20, true, 0);
+        let last = ending_data.last().unwrap();
+        let last_index = last.index();
+
+        for shred in ending_data.iter().take(ending_data.len() - 1) {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        let (_, continuation, _) = build_shreds(21, 20, false, last_index + 1);
+        window.insert_payload(continuation[0].payload()).unwrap();
+        let received_height = u64::from(last_index) + 2;
+
+        assert!(matches!(
+            window.insert_payload(last.payload()),
+            Err(WindowError::LastIndexBelowReceived {
+                slot: 21,
+                index,
+                received_height: received,
+            }) if index == last_index && received == received_height
+        ));
+        {
+            let inner = window.inner.lock().unwrap();
+            let meta = inner.slots.get(&21).unwrap();
+            assert_eq!(meta.last_index, None);
+            assert_eq!(meta.received_height, received_height);
+            assert!(!meta.is_complete());
+        }
+        let target = window
+            .repair_targets(128, 16, 0, &[])
+            .into_iter()
+            .find(|target| target.slot == 21)
+            .unwrap();
+        assert_eq!(target.highest_request_index, Some(received_height));
+        assert!(matches!(
+            window.take_slot(21),
+            Err(WindowError::IncompleteSlot { slot: 21 })
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn completion_requires_exact_consumed_height() {
+        let dir = temp_dir();
+        let (window, data, _) = test_window_with_shreds(&dir, 22, 21, true, 0);
+        for shred in &data {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+
+        let mut inner = window.inner.lock().unwrap();
+        let meta = inner.slots.get_mut(&22).unwrap();
+        let last_index = meta.last_index.unwrap();
+        assert_eq!(meta.consumed, last_index + 1);
+        assert!(meta.is_complete());
+        meta.consumed = last_index;
+        assert!(!meta.is_complete());
+        meta.consumed = last_index + 2;
+        assert!(!meta.is_complete());
+        meta.last_index = None;
+        assert!(!meta.is_complete());
+        // Keep the equality non-wrapping even if an upstream index filter
+        // regresses; Agave stores both sides as u64.
+        meta.last_index = Some(u32::MAX);
+        meta.consumed = 0;
+        assert!(!meta.is_complete());
+        drop(inner);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_data_and_coding_indexes() {
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(1024), 22).unwrap();
+        let (_, data, coding, _) = build_shreds_with_coding(23, 22, true, 0);
+
+        let mut data_payload = data[0].payload().to_vec();
+        set_shred_index(&mut data_payload, MAX_DATA_SHREDS_PER_SLOT as u32);
+        assert!(matches!(
+            window.insert_payload(&data_payload),
+            Err(WindowError::ShredIndexOutOfBounds {
+                slot: 23,
+                kind: "data",
+                index,
+                max_exclusive,
+            }) if index == MAX_DATA_SHREDS_PER_SLOT as u32
+                && max_exclusive == MAX_DATA_SHREDS_PER_SLOT as u32
+        ));
+
+        let mut coding_payload = coding[0].payload().to_vec();
+        set_shred_index(&mut coding_payload, MAX_CODE_SHREDS_PER_SLOT as u32);
+        assert!(matches!(
+            window.insert_payload(&coding_payload),
+            Err(WindowError::ShredIndexOutOfBounds {
+                slot: 23,
+                kind: "coding",
+                index,
+                max_exclusive,
+            }) if index == MAX_CODE_SHREDS_PER_SLOT as u32
+                && max_exclusive == MAX_CODE_SHREDS_PER_SLOT as u32
+        ));
+        assert!(!window.inner.lock().unwrap().slots.contains_key(&23));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn missing_last_shred_blocks_completion() {
         let dir = temp_dir();
         let (window, data, _) = test_window_with_shreds(&dir, 12, 11, true, 0);
@@ -1512,6 +1735,85 @@ mod tests {
     }
 
     #[test]
+    fn fec_recovery_reconstructs_last_shred_and_completes() {
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(1024), 30).unwrap();
+        let (_, data, coding, entries) = build_shreds_with_coding(31, 30, true, 0);
+        assert!(
+            !coding.is_empty(),
+            "test needs coding shreds to recover from"
+        );
+
+        let mut completed = None;
+        for shred in data.iter().take(data.len() - 1) {
+            if let InsertResult::Completed(value) = window.insert_payload(shred.payload()).unwrap()
+            {
+                completed = Some(value);
+            }
+        }
+        assert!(completed.is_none());
+        assert_eq!(window.inner.lock().unwrap().slots[&31].last_index, None);
+
+        for shred in &coding {
+            if let InsertResult::Completed(value) = window.insert_payload(shred.payload()).unwrap()
+            {
+                completed = Some(value);
+            }
+        }
+        assert_eq!(
+            completed,
+            Some(SlotComplete {
+                slot: 31,
+                parent_slot: 30,
+            })
+        );
+        let (_, decoded) = window.take_slot(31).unwrap().unwrap();
+        assert_eq!(decoded, entries);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejected_recovered_shred_does_not_suppress_valid_recovery() {
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(1024), 31).unwrap();
+        let (_, data, _, entries) = build_shreds_with_coding(32, 31, true, 0);
+        assert!(data.len() >= 2);
+
+        for shred in data.iter().take(data.len() - 2) {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        let valid_recovered = data[data.len() - 2].payload().to_vec();
+        let fec_set_index = layout::get_fec_set_index(&valid_recovered).unwrap();
+        let mut invalid_recovered = data.last().unwrap().payload().to_vec();
+        assert_eq!(
+            layout::get_fec_set_index(&invalid_recovered),
+            Some(fec_set_index)
+        );
+        set_shred_index(&mut invalid_recovered, MAX_DATA_SHREDS_PER_SLOT as u32);
+
+        {
+            let mut inner = window.inner.lock().unwrap();
+            inner
+                .record_recovered(32, fec_set_index, vec![valid_recovered, invalid_recovered])
+                .unwrap();
+            assert_eq!(inner.recovered_shreds, 1);
+            assert!(!inner.slots[&32].is_complete());
+        }
+        assert_eq!(
+            window
+                .insert_payload(data.last().unwrap().payload())
+                .unwrap(),
+            InsertResult::Completed(SlotComplete {
+                slot: 32,
+                parent_slot: 31,
+            })
+        );
+        let (_, decoded) = window.take_slot(32).unwrap().unwrap();
+        assert_eq!(decoded, entries);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn frontier_probe_seeds_empty_window() {
         let dir = temp_dir();
         let window = ShredWindow::open(&dir, ram_only(1024), 100).unwrap();
@@ -1594,7 +1896,10 @@ mod tests {
         }
 
         // Far slot spilled to disk; near slot stayed RAM-resident.
-        assert!(window.disk_bytes() > 0, "far Zone C slot should have spilled");
+        assert!(
+            window.disk_bytes() > 0,
+            "far Zone C slot should have spilled"
+        );
         assert!(
             window.resident_slots() >= 1,
             "the Zone H slot must stay resident"
@@ -1638,6 +1943,40 @@ mod tests {
         let (_, decoded) = window.take_slot(105).unwrap().unwrap();
         assert_eq!(decoded, entries);
         // A resident take never counts a prefetch fault.
+        assert_eq!(window.prefetch_faults_total(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejected_tail_does_not_mutate_spilled_slot() {
+        let dir = temp_dir();
+        let config = WindowConfig {
+            ram_slots: 2,
+            ram_bytes: 1,
+        };
+        let window = ShredWindow::open(&dir, config, 100).unwrap();
+        let (_, data, entries) = build_shreds(105, 104, true, 0);
+        for shred in &data {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        let last_index = data.last().unwrap().index();
+        let disk_bytes = window.disk_bytes();
+        assert!(disk_bytes > 0);
+        assert_eq!(window.peek_entries(105).unwrap(), Some(entries.clone()));
+
+        let (_, tail, _) = build_shreds(105, 104, false, last_index + 1);
+        assert!(matches!(
+            window.insert_payload(tail[0].payload()),
+            Err(WindowError::DataIndexAtOrAfterLast { slot: 105, .. })
+        ));
+        assert_eq!(window.disk_bytes(), disk_bytes);
+        assert_eq!(window.peek_entries(105).unwrap(), Some(entries.clone()));
+
+        window.prune_below(104).unwrap();
+        window.promote_pending(usize::MAX).unwrap();
+        assert_eq!(window.peek_entries(105).unwrap(), Some(entries.clone()));
+        let (_, decoded) = window.take_slot(105).unwrap().unwrap();
+        assert_eq!(decoded, entries);
         assert_eq!(window.prefetch_faults_total(), 0);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1728,13 +2067,24 @@ mod tests {
         is_last_in_slot: bool,
         next_shred_index: u32,
     ) -> (Keypair, Vec<Shred>, Vec<Entry>) {
+        let (keypair, data, _, entries) =
+            build_shreds_with_coding(slot, parent, is_last_in_slot, next_shred_index);
+        (keypair, data, entries)
+    }
+
+    fn build_shreds_with_coding(
+        slot: Slot,
+        parent: Slot,
+        is_last_in_slot: bool,
+        next_shred_index: u32,
+    ) -> (Keypair, Vec<Shred>, Vec<Shred>, Vec<Entry>) {
         let keypair = Keypair::new();
         let shredder = Shredder::new(slot, parent, 0, 0).unwrap();
         let entries = vec![
             Entry::new(&Hash::default(), 1, Vec::new()),
             Entry::new(&Hash::default(), 2, Vec::new()),
         ];
-        let (data, _) = shredder.entries_to_merkle_shreds_for_tests(
+        let (data, coding) = shredder.entries_to_merkle_shreds_for_tests(
             &keypair,
             &entries,
             is_last_in_slot,
@@ -1744,7 +2094,12 @@ mod tests {
             &ReedSolomonCache::default(),
             &mut ProcessShredsStats::default(),
         );
-        (keypair, data, entries)
+        (keypair, data, coding, entries)
+    }
+
+    fn set_shred_index(payload: &mut [u8], index: u32) {
+        payload[73..77].copy_from_slice(&index.to_le_bytes());
+        assert_eq!(layout::get_index(payload), Some(index));
     }
 
     fn test_window_with_shreds(
