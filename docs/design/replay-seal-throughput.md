@@ -4,9 +4,9 @@
 > host-validated;
 > T2 is NO-GO; bounded harvest+DAG workers and the
 > `limit_to_load_programs=false` T4 rider are landed; cross-slot prep is a final
-> NO-GO and should be deleted. The source `wip-replay-seal@6e8a23c` remains
-> untouched and must not be host-A/B'd because it predates the prune-safe harvest
-> correction. Promotion followed the corrected candidate's host gates.
+> NO-GO and should be deleted. The source branch was retired at historical head
+> `6e8a23c`; that head must not be host-A/B'd because it predates the prune-safe
+> harvest correction. Promotion followed the corrected candidate's host gates.
 > Successor to the S-line (`wip-replay-execute-path.md`, S1–S5 landed) and the
 > W-line (`agave-parity-throughput.md`, W1/W2/W4 landed); same discipline: **port
 > the mechanisms agave actually ships, never invent** (CLAUDE.md Fidelity

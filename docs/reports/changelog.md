@@ -10,6 +10,11 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **Obsolete no-RPC and replay-seal source branches retired after promotion** —
+  the selected work already lives on `wip`; the superseded branches and their
+  dedicated worktrees were removed without archive tags, while both Yellowstone
+  reference branches remain ([status](../../PROGRESS.md)).
+
 - **Replay-seal candidate promoted through `wip-core` into `wip` by fast-forward**
   — promotion base `5b526e4` carries tested implementation `36bcc0d`: T0/T1, bounded
   harvest+DAG workers, T4 config parity, prune-safe vote re-harvest,

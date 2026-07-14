@@ -14,17 +14,21 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | Branch | Commit | Agave | Role / state |
 |---|---|---|---|
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
-| `wip` | `5b526e4` (implementation/host code `36bcc0d`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Replay-seal promoted through `wip-core` by fast-forward.** The integration baseline now carries T0/T1, bounded harvest+DAG workers, T4 config parity, prune-safe vote re-harvest, completed-slot immutability, and default jemalloc. Cross-slot prep deletion, allocator A/B, and open core/main gates remain; this promotion does not authorize `main`. |
-| `wip-core` | `5b526e4` (implementation/host code `36bcc0d`) | 4.1.1 | **Replay-seal candidate promoted by fast-forward, then advanced into `wip`.** The branch remains the stabilization source for the selected replay defaults and outstanding core gates. P0-2 remains open because descendant-block harvest votes are execution-unverified. |
-| `wip-core-norpc` | `6d6517a` (validated code `ee9b2b2`) | 4.1.1 | Merged into `wip-core` (fast-forward); retire once nothing further is pending. |
-| `wip-norpc` | `ca32a9e` | 4.1.1 | Preserved source line for the zero-RPC bootstrap, probe/RPC deletion, and terminal download-progress fix. |
-| `wip-replay-seal` | `6e8a23c` (implementation `d03bc0d`) | 4.1.1 | **Source line, unchanged during review.** T1 parallel freeze fold confirmed (~3.3× finalize reduction); T2 per-tx scheduler NO-GO (~5–6% ceiling gap); T3/T4 implemented. Do not host-A/B this head: its harvest dedup can lose votes after root pruning; the corrected candidate is below. |
-| `wip-replay-seal-core-rebase` | `5b526e4` (base `6d92601`) | 4.1.1 | **Merged through `wip-core` into `wip` by fast-forward.** Preserve until prep deletion and any allocator-control follow-up are resolved, then retire. Final source-line verdict: harvest+DAG workers stay on, cross-slot prep should be removed, and jemalloc still needs a system-allocator A/B → [final prep report](docs/reports/2026-07-14-jemalloc-prep16-final.md). |
+| `wip` | `50c201e` (implementation/host code `36bcc0d`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Replay-seal promoted through `wip-core` by fast-forward.** The integration baseline now carries T0/T1, bounded harvest+DAG workers, T4 config parity, prune-safe vote re-harvest, completed-slot immutability, and default jemalloc. Cross-slot prep deletion, allocator A/B, and open core/main gates remain; this promotion does not authorize `main`. |
+| `wip-core` | `50c201e` (implementation/host code `36bcc0d`) | 4.1.1 | **Replay-seal candidate promoted by fast-forward, then advanced into `wip`.** The branch remains the stabilization source for the selected replay defaults and outstanding core gates. P0-2 remains open because descendant-block harvest votes are execution-unverified. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
+
+**Obsolete source lines are retired.** `wip-core-norpc`, `wip-norpc`,
+`wip-replay-seal`, `wip-replay-seal-core-rebase`, and the local pre-rebase
+backup were deleted without archive tags after their selected work reached
+`wip`; their dedicated worktrees were removed. Historical commit IDs remain in
+the evidence trail, but no branch retains the unmerged source-line heads. The
+two Yellowstone reference branches remain intact pending their later salvage or
+replacement.
 
 **The replay-seal candidate is promoted through `wip-core` into `wip` by
 fast-forward.** Promotion base `5b526e4` carries tested implementation `36bcc0d`:
