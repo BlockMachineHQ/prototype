@@ -767,8 +767,13 @@ impl HarvestState {
         result.elapsed_ns
     }
 
-    fn frontier_advanced(&mut self, frontier: Slot) {
-        self.harvested.retain(|slot| *slot > frontier);
+    fn frontier_advanced(&mut self, frontier: Slot, fork_choice: &ForkChoice) {
+        // set_root drops disconnected subtrees AND their vote weights. Forget
+        // dedup state for those pruned slots so a later repair/relink reparses
+        // their votes; descendants that survived under the new root remain
+        // deduplicated.
+        self.harvested
+            .retain(|slot| *slot > frontier && fork_choice.contains_slot(*slot));
         self.retry_not_before = None;
     }
 }
@@ -1979,8 +1984,11 @@ fn replay_ready_slots(
         // — see docs/design/continuous-spool-to-tip.md.
         filter.set_root(slot);
         window.prune_below(slot)?;
-        fork_choice.lock().unwrap().set_root(slot);
-        harvest.frontier_advanced(slot);
+        {
+            let mut fc = fork_choice.lock().unwrap();
+            fc.set_root(slot);
+            harvest.frontier_advanced(slot, &fc);
+        }
         stats.profile.housekeeping_ns = stats
             .profile
             .housekeeping_ns
@@ -3577,6 +3585,60 @@ mod tests {
         );
         assert_eq!(fc.lock().unwrap().subtree_stake(101), 10);
         assert!(harvest.harvested.contains(&101));
+    }
+
+    #[test]
+    fn root_prune_reharvests_relinked_votes_but_keeps_connected_dedup() {
+        let (stakes, total) = stakes_10();
+        let disconnected_voter = Pubkey::new_from_array([0; 32]);
+        let fc = Mutex::new(ForkChoice::new(100, stakes, total));
+        {
+            let mut fc = fc.lock().unwrap();
+            fc.insert(101, 100);
+            fc.insert(103, 102); // Missing 102: disconnected from the root.
+            fc.insert(104, 101); // Connected descendant survives the root move.
+            fc.add_vote(disconnected_voter, 103);
+            assert_eq!(fc.subtree_stake(103), 10);
+        }
+        let mut harvest = HarvestState {
+            worker: None,
+            harvested: HashSet::from([103, 104]),
+            in_flight: true,
+            retry_not_before: None,
+        };
+
+        {
+            let mut fc = fc.lock().unwrap();
+            fc.set_root(101);
+            assert!(!fc.contains_slot(103));
+            assert_eq!(fc.subtree_stake(103), 0);
+            harvest.frontier_advanced(101, &fc);
+        }
+        assert!(!harvest.harvested.contains(&103));
+        assert!(harvest.harvested.contains(&104));
+
+        // Repair fills the missing edge. The pruned slot is reinserted and its
+        // old vote block is now eligible for parsing under the current root.
+        {
+            let mut fc = fc.lock().unwrap();
+            fc.insert(102, 101);
+            fc.insert(103, 102);
+        }
+        harvest.apply_result(
+            HarvestResult {
+                frontier: 101,
+                elapsed_ns: 1,
+                parsed: vec![ParsedHarvest {
+                    slot: 103,
+                    votes: vec![(disconnected_voter, 103)],
+                }],
+                retryable: false,
+            },
+            101,
+            &fc,
+        );
+        assert_eq!(fc.lock().unwrap().subtree_stake(102), 10);
+        assert!(harvest.harvested.contains(&103));
     }
 
     #[test]

@@ -127,6 +127,13 @@ impl ForkChoice {
         self.children.len()
     }
 
+    /// Whether `slot` survived the latest root prune. The replay harvester uses
+    /// this to invalidate dedup state for disconnected slots whose vote weights
+    /// were dropped by [`Self::set_root`].
+    pub fn contains_slot(&self, slot: Slot) -> bool {
+        self.children.contains_key(&slot)
+    }
+
     /// Add a completed block's `(slot → parent)` edge. Idempotent; a conflicting
     /// re-insert is ignored (the feed already halts on a slot reporting two
     /// parents, so the first edge is authoritative here). Votes for `slot` may
