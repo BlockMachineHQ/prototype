@@ -10,6 +10,13 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **Grafana dashboard v14 expands the hero into a catch-up/replay operator
+  console** — grouped panels now expose workload-normalized replay costs,
+  bottleneck ratios, spill/window state, repair effectiveness, back-pressure,
+  dedicated exact-hash Fidelity, and durability; the stage timeline also includes
+  heartbeat-derived runtime lanes such as repair
+  ([dashboard](../../ops/grafana/bm-dashboard.json)).
+
 - **Agave-parity jemalloc made the default bm process allocator** —
   `tikv-jemallocator 0.6.0` interposes linked native allocations, startup logs
   the effective allocator, and `--no-default-features` retains a reproducible

@@ -99,14 +99,14 @@ three pending oracle records, then clean-checkpointed. This narrows but does not
 close P0-2. Evidence and the handoff are recorded in the
 [A-B-A report](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md).
 
-**Grafana dashboard v13 now reflects the current trust and liveness surface.**
-The single-instance dashboard promotes `bm_fatal`, executed / latest-exact-match /
-durable frontiers, COW rollback exposure, bounded oracle coverage, and the verified
-gossip-vote listener into the hero and detailed rows. Its PromQL no longer derives
-a fake received head, rates a gauge, mixes instances, or floors low-rate ratio
-denominators to one; delta flushes are also distinguished from COW durability.
-Cumulative oracle age-outs remain visible as nonfatal coverage gaps in Fidelity;
-the hero instead warns on oldest-pending age as it approaches the 8192-slot bound.
+**Grafana dashboard v14 is an expanded catch-up/replay operator console.**
+The existing headline and time-aligned frontier/rate graphs remain, while the hero
+now groups the decision-driving numbers for catch-up/gate state, workload shape,
+replay cost and bottleneck ratios, shred spill, repair effectiveness, back-pressure,
+exact-hash Fidelity, and durability/storage. The former six-tile absolute-frontier
+row was removed because those markers already live in the frontier graph. The
+bootstrap stage timeline now also shows scrape, prefilter, sigverify, decode,
+optional repair, verified-vote, and replay-feed heartbeat state as runtime lanes.
 
 **`wip-core` was fast-forwarded into `wip` as an explicit early-integration
 override.** The verified-vote run ended healthy after ~2.5 h, but the unchecked
