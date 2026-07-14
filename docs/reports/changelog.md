@@ -10,6 +10,13 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **Replay-seal candidate promoted through `wip-core` into `wip` by fast-forward**
+  — promotion base `5b526e4` carries tested implementation `36bcc0d`: T0/T1, bounded
+  harvest+DAG workers, T4 config parity, prune-safe vote re-harvest,
+  completed-slot immutability, and default jemalloc. Prep deletion and allocator
+  A/B remain follow-ups; `main` is unchanged
+  ([status](../../PROGRESS.md)).
+
 - **Final jemalloc prep-16 host check supports removing cross-slot prep** — the
   exact-artifact depth-16 window ran 4.637 slots/s at a 71.2% hit rate, but
   carried 18% less summed SVM work than prep-0 and processed 1% less summed SVM

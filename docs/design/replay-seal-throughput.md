@@ -1,12 +1,12 @@
 # Replay seal throughput: the T-line (measure, then port what agave ships)
 
-> **Status: T0+T1 host-validated; T2 NO-GO; T3 + the
-> `limit_to_load_programs=false` T4 rider rebased onto `wip@6d92601` and locally
-> verified on `wip-replay-seal-core-rebase` at tested code `656b90a`; bounded
-> host A-B-A passed correctness/no-material-regression, but did not demonstrate
-> net T3 uplift.** The source `wip-replay-seal@6e8a23c` remains untouched and must not
-> be host-A/B'd because it predates the prune-safe harvest correction. This line
-> merges into `wip` only after the corrected candidate passes the host gate.
+> **Status: promoted through `wip-core` into `wip` at `5b526e4`.** T0+T1 are
+> host-validated;
+> T2 is NO-GO; bounded harvest+DAG workers and the
+> `limit_to_load_programs=false` T4 rider are landed; cross-slot prep is a final
+> NO-GO and should be deleted. The source `wip-replay-seal@6e8a23c` remains
+> untouched and must not be host-A/B'd because it predates the prune-safe harvest
+> correction. Promotion followed the corrected candidate's host gates.
 > Successor to the S-line (`wip-replay-execute-path.md`, S1–S5 landed) and the
 > W-line (`agave-parity-throughput.md`, W1/W2/W4 landed); same discipline: **port
 > the mechanisms agave actually ships, never invent** (CLAUDE.md Fidelity

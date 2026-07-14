@@ -484,8 +484,8 @@ in the audit. Load-bearing for day-to-day replay work: exact oracle coverage is
 explicitly bounded at 8192 slots (P0-1); fork choice has a verified gossip-vote
 supplement but still counts raw, execution-unverified descendant votes (P0-2); the
 status cache is absent — no `AlreadyProcessed`/lock/v1/cost checks (P0-3);
-`limit_to_load_programs=false` is implemented on `wip-replay-seal` but not yet
-host-A/B'd; block cost limits remain unported (F2 — unblocked in 4.1.1,
+`limit_to_load_programs=false` is landed and host-exercised on `wip`;
+block cost limits remain unported (F2 — unblocked in 4.1.1,
 non-hash); epoch-stake SVM callbacks return trait defaults. The **epoch
 boundary is UNSUPPORTED**: the feed halts CLEANLY **before** any boundary
 attempt (`feed.rs::halt_at_epoch_boundary` — a select-time guard plus a

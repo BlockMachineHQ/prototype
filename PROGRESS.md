@@ -14,17 +14,24 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | Branch | Commit | Agave | Role / state |
 |---|---|---|---|
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
-| `wip` | `6d92601` (soak code `b5ea3ca`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Integration baseline; early-adopted from `wip-core`.** Includes the core containment fixes, zero-RPC bootstrap, verified gossip-vote supplement, and current dashboard/docs. This was an explicit integration override before every gate below passed; it is not eligible for `main` yet. |
-| `wip-core` | `6d92601` (soak code `b5ea3ca`) | 4.1.1 | Promoted into `wip` by fast-forward. The verified-vote run held tip for ~2.5 h with exact vote/hash accounting and zero reconciled mismatches, then was stopped for replay-seal A-B-A. P0-2 remains open because descendant-block harvest votes are still execution-unverified ([report](docs/reports/2026-07-14-verified-gossip-vote-smoke.md)). |
+| `wip` | `5b526e4` (implementation/host code `36bcc0d`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Replay-seal promoted through `wip-core` by fast-forward.** The integration baseline now carries T0/T1, bounded harvest+DAG workers, T4 config parity, prune-safe vote re-harvest, completed-slot immutability, and default jemalloc. Cross-slot prep deletion, allocator A/B, and open core/main gates remain; this promotion does not authorize `main`. |
+| `wip-core` | `5b526e4` (implementation/host code `36bcc0d`) | 4.1.1 | **Replay-seal candidate promoted by fast-forward, then advanced into `wip`.** The branch remains the stabilization source for the selected replay defaults and outstanding core gates. P0-2 remains open because descendant-block harvest votes are execution-unverified. |
 | `wip-core-norpc` | `6d6517a` (validated code `ee9b2b2`) | 4.1.1 | Merged into `wip-core` (fast-forward); retire once nothing further is pending. |
 | `wip-norpc` | `ca32a9e` | 4.1.1 | Preserved source line for the zero-RPC bootstrap, probe/RPC deletion, and terminal download-progress fix. |
 | `wip-replay-seal` | `6e8a23c` (implementation `d03bc0d`) | 4.1.1 | **Source line, unchanged during review.** T1 parallel freeze fold confirmed (~3.3× finalize reduction); T2 per-tx scheduler NO-GO (~5–6% ceiling gap); T3/T4 implemented. Do not host-A/B this head: its harvest dedup can lose votes after root pruning; the corrected candidate is below. |
-| `wip-replay-seal-core-rebase` | `36bcc0d` (base `6d92601`) | 4.1.1 | **Worker split selected; final prep removal supported; merge not performed.** Harvest+DAG workers stay on and Agave-parity jemalloc is the default allocator. A final exact-artifact prep-0/prep-16 check was correct and memory-safe but still found no causal prep uplift after workload normalization; remove prep rather than retain its opt-in path. Jemalloc itself still lacks a system-allocator A/B → [final prep report](docs/reports/2026-07-14-jemalloc-prep16-final.md). |
+| `wip-replay-seal-core-rebase` | `5b526e4` (base `6d92601`) | 4.1.1 | **Merged through `wip-core` into `wip` by fast-forward.** Preserve until prep deletion and any allocator-control follow-up are resolved, then retire. Final source-line verdict: harvest+DAG workers stay on, cross-slot prep should be removed, and jemalloc still needs a system-allocator A/B → [final prep report](docs/reports/2026-07-14-jemalloc-prep16-final.md). |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
+
+**The replay-seal candidate is promoted through `wip-core` into `wip` by
+fast-forward.** Promotion base `5b526e4` carries tested implementation `36bcc0d`:
+T0/T1, bounded harvest+DAG workers default-on, T4 config parity, prune-safe vote
+re-harvest, completed-slot immutability, and default jemalloc. The host gates and
+exact qualifications remain in the linked reports. This is a core integration
+promotion, not satisfaction of the `wip` to `main` matrix.
 
 **Agave-parity jemalloc is now bm's default process allocator; bounded host
 checks pass but allocator benefit remains unproven.** The binary uses
@@ -215,7 +222,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 **Phase 4 — transaction admission (P0-3)**
 - [ ] 13. Preserve/restore/maintain/checkpoint the snapshot status cache
 - [ ] 14. `AlreadyProcessed`, same-batch dup-hash, lock limits, v1 gate
-- [ ] 15. `limit_to_load_programs=false` (**implemented + host-exercised on candidate `656b90a`, not merged**); port block cost limits (F2, unblocked); real epoch-stake callbacks; real account-modification slots
+- [ ] 15. `limit_to_load_programs=false` (**landed + host-exercised on `wip`**); port block cost limits (F2, unblocked); real epoch-stake callbacks; real account-modification slots
 - [ ] 16. Fail-loud guards for every known-unported active-feature path (SIMD-0232, Alpenglow, hard forks)
 
 **Phase 5 — snapshot trust (P0-5)**
@@ -224,7 +231,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 **Phase 6 — liveness (P0-7, P0-9, §3.4)**
 - [ ] 18. Authoritative complete-slot readiness from the window (replace lossy one-shot hints)
 - [ ] 19. Stage supervision: worker panic/early-exit → process-fatal; SIGINT/SIGTERM from process start; configurable watchdog
-- [ ] 20. Repair discovery cursor; account all ring/FEC/channel memory; retryable spill/promote/take; handoff root reconciliation; promote the candidate's prune-safe vote re-harvest (`57a62d0`) + completed-slot immutability corrections
+- [ ] 20. Repair discovery cursor; account all ring/FEC/channel memory; retryable spill/promote/take; handoff root reconciliation. Prune-safe vote re-harvest (`57a62d0`) + completed-slot immutability are landed on `wip`
 
 **Phase 7 — gates + hygiene (§3.7)**
 - [ ] 21. CI: pinned toolchain, fmt/clippy/-D warnings, `--locked` tests, release builds, dep-duplication allowlist, container build
@@ -269,8 +276,8 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | P0-9 | Unsupervised workers — a dead stage is silent, not fatal |
 | P0-10 | Slot-only block identity — hash-blind window/fork-choice/repair |
 
-P1s: `limit_to_load_programs=false` is implemented + host-exercised on the
-unmerged replay-seal candidate; F2 block cost limits remain unported (unblocked, non-hash), and
+P1s: `limit_to_load_programs=false` is landed + host-exercised on `wip`;
+F2 block cost limits remain unported (unblocked, non-hash), and
 epoch-stake SVM callbacks return trait defaults. All tracked in the Backlog above.
 
 ## Landed capabilities
@@ -290,6 +297,7 @@ linked reports. Every `mismatched=0` claim = among oracle-reconciled slots (P0-1
 | Lattice bank hash + free vote oracle (P0-1 caveat) | [2026-06-20](docs/reports/2026-06-20-parallel-spool-soak.md) + all soaks | — |
 | SVM replay throughput: W1/W2/W4 (~3.45 slots/s) | [agave-parity-throughput](docs/design/agave-parity-throughput.md) | `agave-parity-throughput.md`, `multicore-replay.md` |
 | Execute path S1+S2+S3+S5+F3 (PoH/tick verify, handler-thread commit) | [2026-07-05 soak](docs/reports/2026-07-05-wip-replay-s1-s2-soak.md) | `wip-replay-execute-path.md` |
+| Replay-seal T0/T1 + bounded harvest/DAG workers + T4 config parity | [corrected A-B-A](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md), [worker split](docs/reports/2026-07-14-replay-seal-hd8-ab.md) | `replay-seal-throughput.md` |
 | D1 parent capture at load (`6e3a901`; unit-tested, NOT separately host-soaked) | — | `wip-replay-execute-path.md` |
 | Resumable replay (~9 s clean baseline) + schema-v8 periodic COW/oracle crash recovery (3.17–4.22s store reopen smoke) | [2026-06-29 baseline](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md), [2026-07-13 fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md) | `resumable-replay-checkpoint.md` |
 | Epoch E0–E2+E2b (boundary UNSUPPORTED: no boundary hash has ever matched; 998→999 = E1 only; 1000→1001 mismatched on `StakeHistory`) | [2026-07-08](docs/reports/2026-07-08-epoch-boundary-live-soak.md) | `epoch-boundary-replay.md` |
@@ -300,15 +308,13 @@ linked reports. Every `mismatched=0` claim = among oracle-reconciled slots (P0-1
 
 Not scheduled in the Backlog; detailed plans live in the linked docs.
 
-- **S4 cross-slot prep** — T3's bounded stateless-prep form is implemented on
-  candidate `656b90a` with exact ALT/locks retained post-`prepare_slot` and
-  passed correctness/no-regression, but depth 16 did not improve net throughput.
-  Prep now defaults to zero and remains explicit opt-in; bounded harvest+DAG
-  workers stay default-on after the directional 8-GiB A-HD-A. The candidate also
-  fixes prune/relink vote re-harvest + completed-slot immutability. Measurements:
-  [initial A-B-A](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md),
-  [worker split](docs/reports/2026-07-14-replay-seal-hd8-ab.md); design:
-  `docs/design/replay-seal-throughput.md`.
+- **S4 cross-slot prep — RETIRE** — two depth-16 checks found no causal net
+  uplift after workload normalization; the final run spent 195 ms/slot in the
+  worker at a 71.2% hit rate while SVM-work/wall-second was 1% below prep-off.
+  Delete the prep path rather than retain an opt-in knob. Bounded harvest+DAG
+  workers, prune-safe vote re-harvest, and completed-slot immutability are landed
+  independently on `wip` →
+  [final report](docs/reports/2026-07-14-jemalloc-prep16-final.md).
 - **`wip-epoch`** (branch after core soaks): `StakeHistory` boundary write, full
   boundary write-set audit, proactive epoch sigverify extension, E3/E4, the
   audit §6 salvage list (owner-scan fix `a2a342b`, StakesCache line, 1000→1001

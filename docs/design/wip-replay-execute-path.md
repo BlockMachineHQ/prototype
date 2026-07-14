@@ -7,13 +7,12 @@
 > The verified gossip-vote supplement landed at `b5ea3ca` and is now in `wip`
 > ([launch smoke](../reports/2026-07-14-verified-gossip-vote-smoke.md)), but raw,
 > execution-unverified descendant-block harvest remains the catch-up source, so
-> P0-2 remains open. **The bounded stateless-prep form of S4/T3 is rebased onto
-> current `wip` on the isolated candidate, including the prune-safe re-harvest
-> and completed-slot immutability corrections at `656b90a`; it passed the bounded
-> host correctness/no-regression A-B-A, did not demonstrate net uplift, and
-> remains unmerged.**
-> The parallel line also carries the first T4
-> rider, `limit_to_load_programs=false`. **F2 remains deferred** (the "blocked" rationale below is
+> P0-2 remains open. **The replay-seal line is promoted through `wip-core` into
+> `wip`:
+> bounded harvest+DAG workers, prune-safe re-harvest, completed-slot
+> immutability, and T4 `limit_to_load_programs=false` are landed. Cross-slot
+> prep is a final NO-GO and should be deleted.**
+> **F2 remains deferred** (the "blocked" rationale below is
 > obsolete — `loaded_accounts_data_size()` is public in the 4.1.1 SVM, 2026-07-13
 > audit §5); epoch-boundary completion
 > is its own future `wip-epoch` line.
@@ -204,7 +203,7 @@ moved off the wall.
 and adds burst headroom (a tx spike touches more cold accounts). Cheap, pure tuning;
 measure hit-rate + load-fraction vs RAM footprint. No fidelity surface.
 
-### S4/T3 — bounded cross-slot static prep — candidate `656b90a`, bounded host gate passed
+### S4/T3 — bounded cross-slot static prep — NO-GO; remove
 
 > The implementation follows the constrained form below: only state-independent
 > deshred/static sanitize/block verification, descendant-vote parsing, and DAG
@@ -213,8 +212,9 @@ measure hit-rate + load-fraction vs RAM footprint. No fidelity surface.
 > Root advance now invalidates harvest dedup for slots pruned from fork choice,
 > so repair relink re-applies their votes while connected descendants remain
 > deduplicated. Completed-slot contents are immutable from peek through consume.
-> The bounded host gate passed correctness/no-material-regression, but did not
-> demonstrate a net throughput uplift; it remains unmerged.
+> The independent harvest/DAG workers and correctness fixes are landed on
+> `wip`. Two depth-16 checks did not demonstrate causal prep uplift; the
+> final check supports deleting the prep path rather than retaining an opt-in.
 
 The remaining serial phases — `finalize_slot` (21.5 ms), `prepare_slot` (14 ms),
 `take_slot` (5.4 ms) — do not overlap execute. bm's chain is a single linear fork,
@@ -271,10 +271,9 @@ handler threads, the audit batch already collapsed the S2 lock cost to ~2
 acquisitions per entry, and moving commit back onto the feed thread would grow the
 very `feed_dispatch` residual S4 targets.)
 
-**Sequencing update:** S1+S2+D1 and the early-integrated core line are on `wip`;
-the corrected bounded T3 implementation is isolated on
-`wip-replay-seal-core-rebase` after the bounded host A-B-A. Any expansion beyond
-stateless prep still requires fresh
+**Sequencing update:** S1+S2+D1 and the replay-seal correctness/worker line are
+on `wip`; the final host check rejects cross-slot prep itself. Any expansion
+beyond the landed bounded workers still requires fresh
 `feed_dispatch_fraction`, `sanitize_verify_ns`, and true-DAG evidence. Live
 branch state remains in
 [`PROGRESS.md`](../../PROGRESS.md).
