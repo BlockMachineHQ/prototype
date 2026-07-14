@@ -10,6 +10,15 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **Corrected replay-seal candidate `656b90a` passed the bounded host A-B-A** —
+  default T3 sustained 4.117 slots/s versus inline 4.175/4.156, with exact
+  one-for-one computed/matched deltas, zero reconciled mismatches/fatal/drops/
+  faults, repair-gap recovery, and clean `rc=0` checkpoints. T3 removed
+  ~14.5 ms/slot of feed work and cleared 1.5x the observed cluster rate, but net
+  uplift and sustained 5 slots/s were not demonstrated; a 113 s deep-burst
+  shutdown keeps the known latency gate open
+  ([report](2026-07-14-replay-seal-completed-slot-ab.md)).
+
 - **Replay-seal completed-slot immutability correction locally verified** — the
   corrected candidate `656b90a` ports Agave's two data `last_index` admission
   guards plus data/code index bounds before storage/FEC mutation, compares exact

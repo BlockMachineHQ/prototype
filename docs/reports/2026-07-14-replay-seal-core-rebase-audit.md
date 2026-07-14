@@ -1,5 +1,13 @@
 # Replay-seal core-rebase structural audit
 
+> **HOST DISPOSITION (2026-07-14; original audit and correction preserved
+> below).** Corrected code `656b90a` passed the bounded Nuremberg/Jito A-B-A for
+> exact hash/vote accounting, repair-gap recovery, clean resume/exits, and no
+> material throughput regression. Default T3 sustained 4.117 slots/s versus
+> inline controls at 4.175/4.156; it removed feed work but did not demonstrate net
+> uplift. A 113 s deep-burst shutdown reproduced the known latency risk. Full
+> evidence: [completed-slot A-B-A](2026-07-14-replay-seal-completed-slot-ab.md).
+
 > **CORRECTION (2026-07-14; original audit preserved below).** This audit missed
 > a second host-blocking T3 invariant: `peek_entries` snapshotted a complete slot,
 > but the window could still accept a new data index beyond `last_index` or a

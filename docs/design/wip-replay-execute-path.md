@@ -9,7 +9,9 @@
 > execution-unverified descendant-block harvest remains the catch-up source, so
 > P0-2 remains open. **The bounded stateless-prep form of S4/T3 is rebased onto
 > current `wip` on the isolated candidate, including the prune-safe re-harvest
-> correction at `57a62d0`; it is locally green, host-A/B pending, and unmerged.**
+> and completed-slot immutability corrections at `656b90a`; it passed the bounded
+> host correctness/no-regression A-B-A, did not demonstrate net uplift, and
+> remains unmerged.**
 > The parallel line also carries the first T4
 > rider, `limit_to_load_programs=false`. **F2 remains deferred** (the "blocked" rationale below is
 > obsolete — `loaded_accounts_data_size()` is public in the 4.1.1 SVM, 2026-07-13
@@ -202,7 +204,7 @@ moved off the wall.
 and adds burst headroom (a tx spike touches more cold accounts). Cheap, pure tuning;
 measure hit-rate + load-fraction vs RAM footprint. No fidelity surface.
 
-### S4/T3 — bounded cross-slot static prep — CORRECTED candidate `57a62d0`, host A/B pending
+### S4/T3 — bounded cross-slot static prep — candidate `656b90a`, bounded host gate passed
 
 > The implementation follows the constrained form below: only state-independent
 > deshred/static sanitize/block verification, descendant-vote parsing, and DAG
@@ -210,7 +212,9 @@ measure hit-rate + load-fraction vs RAM footprint. No fidelity surface.
 > child is selected and prepared; execute/commit/freeze stay serial across slots.
 > Root advance now invalidates harvest dedup for slots pruned from fork choice,
 > so repair relink re-applies their votes while connected descendants remain
-> deduplicated. It is locally green but unmerged until the host A/B passes.
+> deduplicated. Completed-slot contents are immutable from peek through consume.
+> The bounded host gate passed correctness/no-material-regression, but did not
+> demonstrate a net throughput uplift; it remains unmerged.
 
 The remaining serial phases — `finalize_slot` (21.5 ms), `prepare_slot` (14 ms),
 `take_slot` (5.4 ms) — do not overlap execute. bm's chain is a single linear fork,
@@ -269,8 +273,8 @@ very `feed_dispatch` residual S4 targets.)
 
 **Sequencing update:** S1+S2+D1 and the early-integrated core line are on `wip`;
 the corrected bounded T3 implementation is isolated on
-`wip-replay-seal-core-rebase` pending host A/B. Any expansion beyond stateless
-prep still requires fresh
+`wip-replay-seal-core-rebase` after the bounded host A-B-A. Any expansion beyond
+stateless prep still requires fresh
 `feed_dispatch_fraction`, `sanitize_verify_ns`, and true-DAG evidence. Live
 branch state remains in
 [`PROGRESS.md`](../../PROGRESS.md).

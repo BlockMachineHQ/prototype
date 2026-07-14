@@ -7,7 +7,8 @@ at the tip with `mismatched=0` across 178 k slots
 *(Scope: `mismatched=0` means zero mismatches among **oracle-reconciled** slots on
 that build — coverage is not total, and that soaked baseline still carried the
 P1 `limit_to_load_programs=true` divergence. The isolated replay-seal candidate
-now matches Agave with `false`; host A/B remains pending.
+now matches Agave with `false` and was host-exercised with exact oracle matches
+in the bounded [A-B-A](../reports/2026-07-14-replay-seal-completed-slot-ab.md).
 See `../reports/2026-07-13-full-implementation-audit.md`, P0-1 + §5.)*
 *Terminology: historical `lag=0` means zero slot distance to bm's then-5-second-
 sampled gossip-vote tip proxy, not to the raw shred-ingest edge. The 100 ms

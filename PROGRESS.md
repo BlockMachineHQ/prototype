@@ -15,11 +15,11 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 |---|---|---|---|
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
 | `wip` | `6d92601` (soak code `b5ea3ca`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Integration baseline; early-adopted from `wip-core`.** Includes the core containment fixes, zero-RPC bootstrap, verified gossip-vote supplement, and current dashboard/docs. This was an explicit integration override before every gate below passed; it is not eligible for `main` yet. |
-| `wip-core` | `6d92601` (soak code `b5ea3ca`) | 4.1.1 | Promoted into `wip` by fast-forward; `vote-soak` continues as evidence collection. Launch smoke passed: warm resume, lag 271→0, exact vote-outcome accounting, `mismatched=0` among oracle-reconciled slots. P0-2 remains open because descendant-block harvest votes are still execution-unverified ([report](docs/reports/2026-07-14-verified-gossip-vote-smoke.md)). |
+| `wip-core` | `6d92601` (soak code `b5ea3ca`) | 4.1.1 | Promoted into `wip` by fast-forward. The verified-vote run held tip for ~2.5 h with exact vote/hash accounting and zero reconciled mismatches, then was stopped for replay-seal A-B-A. P0-2 remains open because descendant-block harvest votes are still execution-unverified ([report](docs/reports/2026-07-14-verified-gossip-vote-smoke.md)). |
 | `wip-core-norpc` | `6d6517a` (validated code `ee9b2b2`) | 4.1.1 | Merged into `wip-core` (fast-forward); retire once nothing further is pending. |
 | `wip-norpc` | `ca32a9e` | 4.1.1 | Preserved source line for the zero-RPC bootstrap, probe/RPC deletion, and terminal download-progress fix. |
 | `wip-replay-seal` | `6e8a23c` (implementation `d03bc0d`) | 4.1.1 | **Source line, unchanged during review.** T1 parallel freeze fold confirmed (~3.3× finalize reduction); T2 per-tx scheduler NO-GO (~5–6% ceiling gap); T3/T4 implemented. Do not host-A/B this head: its harvest dedup can lose votes after root pruning; the corrected candidate is below. |
-| `wip-replay-seal-core-rebase` | `656b90a` (base `6d92601`) | 4.1.1 | **Review candidate; locally green.** T3/T4 rebased onto current `wip`; prune-safe re-harvest and completed-slot immutability corrections are present. Changed-file rustfmt, workspace all-target check, release build, `bm` 14/14, `bm-replay` 82/82, and `bm-shred` 42/42 pass; host A/B remains pending. `wip-replay-seal` is untouched → [audit](docs/reports/2026-07-14-replay-seal-core-rebase-audit.md). |
+| `wip-replay-seal-core-rebase` | `656b90a` (base `6d92601`) | 4.1.1 | **Bounded host gate PASS; merge supported, not performed.** A-B-A default T3 4.117 slots/s vs inline 4.175/4.156 over aligned 315 s windows; no material regression under a 36% higher SVM-load wall, but no net T3 uplift proven. Exact hash/vote accounting, zero mismatches/fatal/drops/faults, repaired gaps, clean resume + exits. Local: `bm` 14/14, `bm-replay` 82/82, `bm-shred` 42/42 → [report](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md). |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
@@ -53,8 +53,8 @@ restored the pending oracle state, and continued without divergence
 `wip-core` promotion matrix (multi-hour hold, repair-only recovery, the
 persistence-step/Nth-write fault matrix, CI suite) still remains.
 
-**Verified gossip votes now supplement the fork-choice gate; launch smoke PASSED
-and `vote-soak` continues.**
+**Verified gossip votes now supplement the fork-choice gate; launch smoke and a
+~2.5 h tip hold completed.**
 Phase 5 drains CRDS votes at agave's 100 ms cadence, sanitizes the simple-vote
 shape, fully verifies transaction signatures, requires the supported replay
 epoch's authorized voter to be a signer, and feeds only votes in
@@ -68,26 +68,21 @@ workspace tests pass. Host `b5ea3ca` warm-resumed at reconciled frontier
 `432735704`, caught lag `271→0`, then entered tip hold; the launch evidence is in
 the immutable [smoke report](docs/reports/2026-07-14-verified-gossip-vote-smoke.md).
 
-**Latest aligned `vote-soak` sample: 2026-07-14 00:03:59 UTC, ~61.0 minutes
-running, Nuremberg 12-vCPU AMD EPYC 9645, Jito loopback.** Replay was at
-`432744815`, one slot behind confirmed/heaviest/tip `432744816`, at 2.470 slots/s
-versus 2.473 slots/s; the gate was already released (`gate_waiting=false`) and
-frontier stall was 0.000032 s with one buffered slot. Frontiers were executed
-`432744815`, highest exact-match `432744814`, and durable `432744409`. Listener
-accounting was exact: `6,174,778 drained = 5,577,829 applied + 534,305
-out-of-window + 52,610 unauthorized + 10,034 unsupported-epoch + 0
-sigverify-failed + 0 parse-failed`.
-The warm-resumed store lineage's cumulative bank-hash accounting was also exact:
-`36,204 computed = 36,185 reconciled/matched + 17 explicitly aged-unreconciled
-+ 2 pending`, with `cluster_only=0`. The persisted mismatch counter remained zero
-throughout the observed `b5ea3ca` interval (`432735705–432744815`) — i.e. zero
-mismatches among oracle-reconciled slots on that build/range, on the cited
-12-vCPU host and Jito ingress; the cumulative matched total is not build-local.
-Repair insert drops, shred overflow bytes, and prefetch faults were all zero; no
-fatal flag or recent application warning/error was present. Process load was
-~4.40 CPU cores and 25.0 GB RSS. This narrows but does **not** close P0-2: raw,
-execution-unverified descendant votes still weight the gate. The multi-hour
-promotion hold remains running; this ~one-hour sample is not that gate.
+**Final aligned `vote-soak` sample: 2026-07-14 01:33:43 UTC, ~2.5 h running,
+Nuremberg 12-vCPU AMD EPYC 9645, Jito loopback.** Replay was at `432757884`, lag
+1, at 2.486 slots/s. Listener accounting was exact: `15,317,227 drained =
+14,363,585 applied + 812,873 out-of-window + 130,607 unauthorized + 10,162
+unsupported-epoch + 0 sigverify-failed + 0 parse-failed`. Hash accounting was
+exact: `49,267 computed = 49,242 reconciled/matched + 22 explicitly
+aged-unreconciled + 3 pending`, `cluster_only=0`; the persisted mismatch counter
+remained zero throughout the observed `b5ea3ca` range beginning at `432735705`
+(among oracle-reconciled slots on that build, hardware, and ingress; P0-1).
+Repair insert drops, shred overflow, and prefetch faults were zero, with no fatal
+flag. The tmux-wide stop also killed the launcher and left a dirty marker, so the
+stop is classified unclean; replay-seal A1 restored durable `432757721` plus the
+three pending oracle records, then clean-checkpointed. This narrows but does not
+close P0-2. Evidence and the handoff are recorded in the
+[A-B-A report](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md).
 
 **Grafana dashboard v13 now reflects the current trust and liveness surface.**
 The single-instance dashboard promotes `bm_fatal`, executed / latest-exact-match /
@@ -99,9 +94,9 @@ Cumulative oracle age-outs remain visible as nonfatal coverage gaps in Fidelity;
 the hero instead warns on oldest-pending age as it approaches the 8192-slot bound.
 
 **`wip-core` was fast-forwarded into `wip` as an explicit early-integration
-override.** The ongoing `vote-soak` was healthy at the latest one-hour aligned
-sample, but the unchecked validation gates below remain unchecked. This is not a
-core-soak pass and does not authorize promotion to `main`.
+override.** The verified-vote run ended healthy after ~2.5 h, but the unchecked
+validation gates below remain unchecked. This is not a complete core-soak pass
+and does not authorize promotion to `main`.
 
 **T-line T0/T1 host A/B completed on pre-rebase build `e884be4`.** The
 `core-norpc` soak was clean-stopped (rc=0, slot `432717879`) and the seal build
@@ -113,7 +108,7 @@ returned to the `wip-core` `vote-soak`; only one bm consumes the Jito loopback a
 a time.
 
 **T3 + the first T4 rider are rebased onto current `wip`; both discovered
-candidate blockers are fixed and local verification PASSED.** T3 keeps exact
+candidate blockers are fixed and the bounded host gate PASSED.** T3 keeps exact
 ALT/lock work after the real child `prepare_slot` and moves only state-independent
 deshred/static sanitize/block verify ahead; descendant vote parsing and DAG
 measurement moved to bounded workers with inline A/B/fallback paths. The audit
@@ -135,9 +130,16 @@ still leave an incomplete slot stalled until P0-10 supplies block identity and
 alternate-version handling.
 Changed-file rustfmt, `cargo check --workspace --all-targets --locked`, 14 `bm`
 tests, 82 `bm-replay` tests, 42 `bm-shred` tests, and the release build pass.
-Workspace-wide fmt remains baseline-red on pre-existing core/source drift. Host
-throughput, bank-hash, and shutdown evidence remain pending →
-[audit](docs/reports/2026-07-14-replay-seal-core-rebase-audit.md).
+Workspace-wide fmt remains baseline-red on pre-existing core/source drift.
+Host A-B-A on exact code `656b90a`: default T3 sustained 4.117 slots/s versus
+inline controls at 4.175/4.156, while its SVM-load wall was 36% above the control
+mean. T3 removed ~14.5 ms/slot of take+harvest feed work and cleared 1.5x observed
+cluster rate, but did not prove net throughput uplift or sustained 5 slots/s.
+Every run had exact computed/matched deltas, zero mismatches/fatal/drops/faults,
+repair-gap recovery, and clean `rc=0` exits. A2 took 113 s to honor shutdown,
+reproducing the known deep-burst exit-latency blocker. Merge into `wip` is
+supported by this bounded gate but was not performed →
+[report](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md).
 
 ## Backlog (living)
 
@@ -167,7 +169,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 **Phase 4 — transaction admission (P0-3)**
 - [ ] 13. Preserve/restore/maintain/checkpoint the snapshot status cache
 - [ ] 14. `AlreadyProcessed`, same-batch dup-hash, lock limits, v1 gate
-- [ ] 15. `limit_to_load_programs=false` (**implemented on `wip-replay-seal`, host A/B pending**); port block cost limits (F2, unblocked); real epoch-stake callbacks; real account-modification slots
+- [ ] 15. `limit_to_load_programs=false` (**implemented + host-exercised on candidate `656b90a`, not merged**); port block cost limits (F2, unblocked); real epoch-stake callbacks; real account-modification slots
 - [ ] 16. Fail-loud guards for every known-unported active-feature path (SIMD-0232, Alpenglow, hard forks)
 
 **Phase 5 — snapshot trust (P0-5)**
@@ -221,8 +223,8 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | P0-9 | Unsupervised workers — a dead stage is silent, not fatal |
 | P0-10 | Slot-only block identity — hash-blind window/fork-choice/repair |
 
-P1s: `limit_to_load_programs=false` is implemented on `wip-replay-seal` but not
-host-A/B'd; F2 block cost limits remain unported (unblocked, non-hash), and
+P1s: `limit_to_load_programs=false` is implemented + host-exercised on the
+unmerged replay-seal candidate; F2 block cost limits remain unported (unblocked, non-hash), and
 epoch-stake SVM callbacks return trait defaults. All tracked in the Backlog above.
 
 ## Landed capabilities
@@ -253,10 +255,12 @@ linked reports. Every `mismatched=0` claim = among oracle-reconciled slots (P0-1
 Not scheduled in the Backlog; detailed plans live in the linked docs.
 
 - **S4 cross-slot pipeline** — T3's bounded stateless-prep form is implemented
-  on `wip-replay-seal` with exact ALT/locks retained post-`prepare_slot`, but
-  remains host-A/B pending and unmerged. The current candidate also fixes
-  root-prune/relink vote re-harvest (`57a62d0`). Current plan + measurements:
-  `docs/design/replay-seal-throughput.md`; lineage: `docs/design/wip-replay-execute-path.md`.
+  on candidate `656b90a` with exact ALT/locks retained post-`prepare_slot` and
+  passed the bounded correctness/no-regression A-B-A, but net uplift was not
+  demonstrated and it remains unmerged. The candidate also fixes prune/relink
+  vote re-harvest + completed-slot immutability. Current measurements:
+  [A-B-A report](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md);
+  design: `docs/design/replay-seal-throughput.md`.
 - **`wip-epoch`** (branch after core soaks): `StakeHistory` boundary write, full
   boundary write-set audit, proactive epoch sigverify extension, E3/E4, the
   audit §6 salvage list (owner-scan fix `a2a342b`, StakesCache line, 1000→1001

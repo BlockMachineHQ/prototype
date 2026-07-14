@@ -2,8 +2,9 @@
 
 > **Status: T0+T1 host-validated; T2 NO-GO; T3 + the
 > `limit_to_load_programs=false` T4 rider rebased onto `wip@6d92601` and locally
-> verified on `wip-replay-seal-core-rebase` at tested code `656b90a`; host A/B
-> pending.** The source `wip-replay-seal@6e8a23c` remains untouched and must not
+> verified on `wip-replay-seal-core-rebase` at tested code `656b90a`; bounded
+> host A-B-A passed correctness/no-material-regression, but did not demonstrate
+> net T3 uplift.** The source `wip-replay-seal@6e8a23c` remains untouched and must not
 > be host-A/B'd because it predates the prune-safe harvest correction. This line
 > merges into `wip` only after the corrected candidate passes the host gate.
 > Successor to the S-line (`wip-replay-execute-path.md`, S1–S5 landed) and the
@@ -150,7 +151,7 @@ at tip; cumulative 156.3 vs 165.8 ms/slot critical path over 1,135 slots). The
 more than that ceiling gap. NO-GO; revisit only if mainnet entry batching
 changes materially.**
 
-### T3 — S4 cross-slot prep pipeline — IMPLEMENTED, host A/B pending
+### T3 — S4 cross-slot prep pipeline — BOUNDED HOST GATE PASS; net uplift not demonstrated
 
 Prep-ahead of **state-independent** work only, on the fork-choice preferred,
 parent-contiguous buffered chain into a bounded look-ahead (`REPLAY_PREP_DEPTH`,
@@ -212,9 +213,10 @@ New signals: `bm_replay_prep_{worker_ns,hits,misses,discarded,depth}`. Local
 verification on corrected candidate `656b90a`: changed-file
 rustfmt, workspace all-target check, release build, `bm` 14/14, `bm-replay`
 82/82, and `bm-shred` 42/42. Workspace-wide fmt remains baseline-red on
-pre-existing drift. Host throughput and bank-hash evidence remain pending; full
-evidence and residual risks are in the
-[core-rebase audit](../reports/2026-07-14-replay-seal-core-rebase-audit.md).
+pre-existing drift. The host A-B-A passed exact hash/vote accounting,
+repair-gap recovery, clean resume/exits, and no material throughput regression;
+full evidence and residual risks are in the
+[host report](../reports/2026-07-14-replay-seal-completed-slot-ab.md).
 
 T0 sharpened the target list (per-slot, at tip): sanitize 14.9 + `dag_calc` 5.9
 + take 5.0 + `entry_locks` 3.9 = ~30 ms/slot. Exact ALT/lock completion leaves
@@ -224,7 +226,7 @@ plus the harvest finding below: `harvest_votes` scales with buffered depth
 capacity matters most) — bounding/amortizing the descendant peek belongs in T3's
 scope.
 
-### T4 — Config-parity riders — PARTIAL, host A/B pending
+### T4 — Config-parity riders — PARTIAL, candidate host-exercised
 
 `limit_to_load_programs = false` is implemented (agave `bank.rs:4164`; also the
 P1 fidelity item in Backlog #15). The read-cache rider required no change: S3
@@ -271,8 +273,34 @@ buffered depth, the one new structural finding); `dag_calc` 5.8 / 5.9;
 against the 2026-07-14 warm-cache ~4.0 slots/s sample; the T1 gain shows up in
 the finalize wall, not yet in net catch-up rate.
 
-**Re-ranked plan:** T2 out; corrected T3/T4 are locally green on current `wip`;
-their combined host A/B + exit-gate soak is next.
+**Re-ranked plan:** T2 out; corrected T3/T4 passed the bounded A-B-A below. T3
+removes feed work but did not demonstrate net uplift; integration is supported,
+while promotion still requires the full `PROGRESS.md` matrix.
+
+## Host A-B-A (2026-07-14): corrected T3/T4 bounded gate
+
+Exact code `656b90a`, Nuremberg 12-vCPU AMD EPYC 9645, Jito loopback, epoch
+1001. One binary and store lineage were run inline → default T3 → inline. Each
+primary window was 315 seconds with lag above 256:
+
+| Path | Slot range | slots/s | tip slots/s | SVM load ms/slot | take + harvest ms/slot |
+|---|---:|---:|---:|---:|---:|
+| Inline A1 | 432758537-432759852 | 4.175 | 2.352 | 140.6 | 20.57 |
+| Default T3 B | 432759977-432761274 | 4.117 | 2.429 | 213.2 | 6.12 |
+| Inline A2 | 432761909-432763221 | 4.156 | 2.432 | 173.4 | 18.81 |
+
+T3 was 1.2% below the controls' 4.166 mean while its SVM load wall was 36%
+higher than their mean. It removed ~14.5 ms/slot of take+harvest feed work and
+kept feed dispatch slightly lower, with 853 prep hits / 444 misses / 291
+discarded (65.8% hit rate), but consumed 224.7 ms/slot of off-thread prep CPU.
+This is a correctness/no-material-regression PASS, not proof of net uplift.
+
+All full-run slot deltas matched computed and oracle-matched deltas one-for-one;
+`mismatched=0` among oracle-reconciled slots, `cluster_only=0`, `bm_fatal=0`,
+exact vote accounting, no replay/repair drops, no overflow/prefetch faults, and
+clean `rc=0` checkpoints. A2 took 113 s to honor Ctrl+C during a deep ready burst,
+reproducing the known shutdown-latency blocker. Full method, accounting, and raw
+evidence paths: [host report](../reports/2026-07-14-replay-seal-completed-slot-ab.md).
 
 ## Exit gate
 

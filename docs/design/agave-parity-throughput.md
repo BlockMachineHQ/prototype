@@ -37,8 +37,10 @@
 > S1 collapsed the 125 ms serial verify prefix to ~10–40 ms and added the PoH/tick
 > verification; the residual serial cost is now the ~10–13% feed-dispatch loop.
 > The bounded stateless-prep S4/T3 form is now rebased onto current `wip` on the
-> isolated replay-seal candidate; tested code `57a62d0` includes prune-safe vote
-> re-harvest and is locally green, host-A/B pending, and unmerged. The 5/s bar
+> isolated replay-seal candidate; tested code `656b90a` includes prune-safe vote
+> re-harvest + completed-slot immutability and passed the bounded host A-B-A with
+> no material regression, but no net T3 uplift was demonstrated. It remains
+> unmerged. The 5/s bar
 > and the levers framing still hold; the ordering below is superseded by the measured
 > reordering in `wip-replay-execute-path.md` and by the core-first branch plan.
 >
