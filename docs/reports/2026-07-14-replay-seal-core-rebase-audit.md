@@ -1,10 +1,10 @@
 # Replay-seal core-rebase structural audit
 
-**Date:** 2026-07-14  
-**Branch:** `wip-replay-seal-core-rebase`  
-**Base:** `wip@6d92601` (also `wip-core@6d92601`)  
-**Untouched source:** `wip-replay-seal@6e8a23c`  
-**Tested code:** `57a62d0`
+- **Date:** 2026-07-14
+- **Branch:** `wip-replay-seal-core-rebase`
+- **Base:** `wip@6d92601` (also `wip-core@6d92601`)
+- **Untouched source:** `wip-replay-seal@6e8a23c`
+- **Tested code:** `57a62d0`
 
 ## Scope
 
