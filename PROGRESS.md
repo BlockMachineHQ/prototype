@@ -16,21 +16,31 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
 | `wip` | `f877924` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | Current integration baseline. Replay-seal is promoted; open core/main gates still block `main`. |
 | `wip-core` | `f877924` | 4.1.1 | Current stabilization baseline, aligned with `wip`. P0-2 and the remaining core gates stay open. |
-| `wip-safe-core-cleanup` | local changes based on `f877924` | 4.1.1 | **Active cleanup.** Retired replay experiments and `bm-wire` are removed, required-state invariants fail loud, and completion-channel liveness is partially contained. The full local test/check/clippy/release matrix passes; host smoke has not run. |
+| `wip-safe-core-cleanup` | `d0717ec` (base `f877924`) | 4.1.1 | **Bounded host gate passed; not promoted.** Retired replay experiments and `bm-wire` are removed, required-state invariants fail loud, and completion-channel liveness is partially contained. The full local matrix and a default-jemalloc warm-resume soak pass. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
 
-**Safe-core cleanup is implemented locally on `wip-safe-core-cleanup`, based on
+**Safe-core cleanup is implemented on `wip-safe-core-cleanup @ d0717ec`, based on
 `f877924`; it is not promoted.** All 192 workspace tests pass, as do the locked
 workspace all-target check, workspace clippy with `-D warnings`, default-jemalloc
 release build, system-control release build, dashboard JSON parse, and
-`git diff --check`. Host smoke has not been run, so this carries no new host
-throughput, fidelity, or promotion evidence. The dated reports below remain
-historical evidence for the promoted baseline, not validation of these local
-changes.
+`git diff --check`.
+
+**The bounded default-jemalloc host gate passed.** Exact artifact `d0717ec`
+(`e4ffaf36…374b15`) warm-resumed the schema-v8 store at `432779977`, replayed
+2,520 slots with zero reconciled mismatches, drops, prefetch faults, or fatal
+flags, crossed four 512-slot periodic generations, and process-only Ctrl+C
+clean-checkpointed at `432782497` with `rc=0` and no dirty marker. A second run
+strictly reopened that newly written checkpoint in 6.046 seconds, restored three
+pending oracle records, replayed through `432782673`, and again clean-exited
+`rc=0`. Pre-stop accounting was exact (`73,693 computed = 73,663 matched + 27
+explicitly unreconciled + 3 pending`), removed metrics were absent, and captured
+`MemAvailable` stayed at or above about 22.5 GiB with no swap. This is bounded
+warm-resume evidence, not a cold bootstrap, repair-only, multi-hour, fault, epoch,
+or promotion pass → [report](docs/reports/2026-07-14-safe-core-cleanup-soak.md).
 
 **The runtime surface is reduced to selected production paths.** Replay now uses
 only the entry-granularity continuous-dataflow scheduler. Cross-slot prep, the

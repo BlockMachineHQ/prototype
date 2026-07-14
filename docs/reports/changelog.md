@@ -15,8 +15,10 @@ compact live-status page.
   removed; harvest/DAG workers keep inline fallbacks, completion disconnects and
   required-state invariants fail loud, and jemalloc remains selected. All 192
   workspace tests, locked check, `-D warnings` clippy, and both allocator-feature
-  release builds pass; no host smoke is yet claimed
-  ([status](../../PROGRESS.md)).
+  release builds pass. Default-jemalloc artifact `d0717ec` then replayed 2,520
+  mismatch-free slots, clean-checkpointed, strictly reopened that checkpoint,
+  and clean-exited again with zero drops/faults
+  ([report](2026-07-14-safe-core-cleanup-soak.md)).
 
 - **Obsolete no-RPC and replay-seal source branches retired after promotion** —
   the selected work already lives on `wip`; the superseded branches and their
