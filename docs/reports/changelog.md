@@ -10,6 +10,12 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **Grafana dashboard v15 replaces the unreadable dense hero stats with large
+  graphs** — nine two-column time-series panels now carry at most six related
+  signals, table legends expose last + mean values, and right axes separate mixed
+  units across catch-up, replay, spill, repair, pressure, Fidelity, and durability
+  ([dashboard](../../ops/grafana/bm-dashboard.json)).
+
 - **Grafana dashboard v14 expands the hero into a catch-up/replay operator
   console** — grouped panels now expose workload-normalized replay costs,
   bottleneck ratios, spill/window state, repair effectiveness, back-pressure,

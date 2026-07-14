@@ -99,14 +99,15 @@ three pending oracle records, then clean-checkpointed. This narrows but does not
 close P0-2. Evidence and the handoff are recorded in the
 [A-B-A report](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md).
 
-**Grafana dashboard v14 is an expanded catch-up/replay operator console.**
-The existing headline and time-aligned frontier/rate graphs remain, while the hero
-now groups the decision-driving numbers for catch-up/gate state, workload shape,
-replay cost and bottleneck ratios, shred spill, repair effectiveness, back-pressure,
-exact-hash Fidelity, and durability/storage. The former six-tile absolute-frontier
-row was removed because those markers already live in the frontier graph. The
-bootstrap stage timeline now also shows scrape, prefilter, sigverify, decode,
-optional repair, verified-vote, and replay-feed heartbeat state as runtime lanes.
+**Grafana dashboard v15 is a readable graph-first catch-up/replay console.**
+The headline and time-aligned frontier/rate graphs remain, and the operational hero
+is now nine large time-series panels with at most six related lines each, two panels
+per row, table legends showing last + mean, and separate right axes for mixed units.
+It covers catch-up/gate state, workload shape, replay costs and bottleneck ratios,
+shred spill, repair effectiveness, back-pressure, exact-hash Fidelity, and durable
+storage pressure without the unreadable dense multi-stat grids from v14. The stage
+timeline retains scrape, prefilter, sigverify, decode, optional repair,
+verified-vote, and replay-feed heartbeat lanes.
 
 **`wip-core` was fast-forwarded into `wip` as an explicit early-integration
 override.** The verified-vote run ended healthy after ~2.5 h, but the unchecked

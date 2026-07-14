@@ -15,7 +15,7 @@
    }
   ]
  },
- "description": "BlockMachine bm operator console: catch-up progress, replay workload and cost, bottleneck ratios, resident-ring spill, repair effectiveness, pipeline pressure, exact-hash fidelity, durability, and bounded-delta storage health.",
+ "description": "BlockMachine bm readable graph-first operator console: catch-up, replay workload and cost, bottlenecks, spill, repair, pressure, exact-hash fidelity, and durability.",
  "editable": true,
  "fiscalYearStartMonth": 0,
  "graphTooltip": 1,
@@ -78,7 +78,7 @@
  "timezone": "",
  "title": "BlockMachine bm — substrate health & fidelity",
  "uid": "bm-substrate",
- "version": 14,
+ "version": 15,
  "weekStart": "",
  "panels": [
   {
@@ -1282,16 +1282,16 @@
    ]
   },
   {
-   "type": "stat",
-   "title": "Catch-up & replay state",
-   "description": "The numbers that explain whether replay is closing the vote-tip gap and what is blocking the next child. first_gap_distance is measured above the executed frontier; gate progress reaches 100% at the 52% duplicate-confirmation cutoff.",
+   "type": "timeseries",
+   "title": "Catch-up distances & gate",
+   "description": "Current catch-up distances and release state. The legend reports last and mean values; gate progress uses the right percentage axis.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
    },
    "gridPos": {
-    "h": 7,
-    "w": 6,
+    "h": 9,
+    "w": 12,
     "x": 0,
     "y": 14
    },
@@ -1299,9 +1299,15 @@
    "fieldConfig": {
     "defaults": {
      "color": {
-      "mode": "thresholds"
+      "mode": "palette-classic"
      },
-     "decimals": 2,
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": true
+     },
      "mappings": [],
      "thresholds": {
       "mode": "absolute",
@@ -1318,62 +1324,6 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "vote-tip lag"
-      },
-      "properties": [
-       {
-        "id": "decimals",
-        "value": 0
-       },
-       {
-        "id": "thresholds",
-        "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          },
-          {
-           "color": "yellow",
-           "value": 100
-          },
-          {
-           "color": "red",
-           "value": 1000
-          }
-         ]
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "net gain slots/s"
-      },
-      "properties": [
-       {
-        "id": "thresholds",
-        "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "red",
-           "value": null
-          },
-          {
-           "color": "green",
-           "value": 0
-          }
-         ]
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
        "options": "gate progress"
       },
       "properties": [
@@ -1382,56 +1332,12 @@
         "value": "percentunit"
        },
        {
-        "id": "thresholds",
-        "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "red",
-           "value": null
-          },
-          {
-           "color": "yellow",
-           "value": 0.8
-          },
-          {
-           "color": "green",
-           "value": 1
-          }
-         ]
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "gate waiting"
-      },
-      "properties": [
-       {
-        "id": "decimals",
-        "value": 0
+        "id": "custom.axisPlacement",
+        "value": "right"
        },
        {
-        "id": "mappings",
-        "value": [
-         {
-          "type": "value",
-          "options": {
-           "0": {
-            "text": "released",
-            "color": "green",
-            "index": 0
-           },
-           "1": {
-            "text": "waiting",
-            "color": "yellow",
-            "index": 1
-           }
-          }
-         }
-        ]
+        "id": "custom.axisLabel",
+        "value": "gate progress"
        }
       ]
      },
@@ -1442,47 +1348,30 @@
       },
       "properties": [
        {
-        "id": "decimals",
-        "value": 0
-       },
-       {
-        "id": "mappings",
-        "value": [
-         {
-          "type": "value",
-          "options": {
-           "0": {
-            "text": "clear",
-            "color": "green",
-            "index": 0
-           },
-           "1": {
-            "text": "stalled",
-            "color": "red",
-            "index": 1
-           }
-          }
-         }
-        ]
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
        }
       ]
      }
     ]
    },
    "options": {
-    "colorMode": "value",
-    "graphMode": "none",
-    "justifyMode": "auto",
-    "orientation": "horizontal",
-    "reduceOptions": {
+    "legend": {
      "calcs": [
-      "lastNotNull"
+      "lastNotNull",
+      "mean"
      ],
-     "fields": "",
-     "values": false
+     "displayMode": "table",
+     "placement": "bottom",
+     "showLegend": true
     },
-    "textMode": "auto",
-    "wideLayout": true
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
    },
    "targets": [
     {
@@ -1501,29 +1390,9 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "max(bm_replay_slots_per_sec{instance=\"$instance\"}) - max(bm_tip_slots_per_sec{instance=\"$instance\"})",
-     "legendFormat": "net gain slots/s",
-     "refId": "B"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
      "expr": "max(bm_replay_buffered_slots{instance=\"$instance\"})",
      "legendFormat": "buffered slots",
      "refId": "C"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "max(bm_replay_harvest_window_buffered{instance=\"$instance\"})",
-     "legendFormat": "harvest slots",
-     "refId": "D"
     },
     {
      "datasource": {
@@ -1551,16 +1420,6 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "max(bm_replay_gate_waiting{instance=\"$instance\"})",
-     "legendFormat": "gate waiting",
-     "refId": "G"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
      "expr": "max(bm_replay_parent_stall{instance=\"$instance\"})",
      "legendFormat": "parent stall",
      "refId": "H"
@@ -1568,79 +1427,81 @@
    ]
   },
   {
-   "type": "stat",
-   "title": "Replay workload & output",
-   "description": "Current replay output and slot shape. tx/slot and entries/slot are required when comparing slots/s across changing mainnet workloads; completed and feed-seen rates expose supply starvation or lost completion hints.",
+   "type": "timeseries",
+   "title": "Replay output & workload shape",
+   "description": "Replay work rate and slot shape. tx/slot and entries/slot use the right axis so slots/s comparisons are not confused by changing mainnet workload.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
    },
    "gridPos": {
-    "h": 7,
-    "w": 6,
-    "x": 6,
+    "h": 9,
+    "w": 12,
+    "x": 12,
     "y": 14
    },
    "id": 1013,
    "fieldConfig": {
     "defaults": {
      "color": {
-      "mode": "thresholds"
+      "mode": "palette-classic"
      },
-     "decimals": 1,
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": true
+     },
      "mappings": [],
      "thresholds": {
       "mode": "absolute",
       "steps": [
        {
-        "color": "blue",
+        "color": "green",
         "value": null
        }
       ]
      },
-     "unit": "none"
+     "unit": "ops"
     },
     "overrides": [
      {
       "matcher": {
        "id": "byRegexp",
-       "options": "/.*\\/s/"
+       "options": "/tx\\/slot|entries\\/slot/"
       },
       "properties": [
        {
         "id": "unit",
-        "value": "ops"
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "exec threads"
-      },
-      "properties": [
+        "value": "none"
+       },
        {
-        "id": "decimals",
-        "value": 0
+        "id": "custom.axisPlacement",
+        "value": "right"
+       },
+       {
+        "id": "custom.axisLabel",
+        "value": "per slot"
        }
       ]
      }
     ]
    },
    "options": {
-    "colorMode": "value",
-    "graphMode": "none",
-    "justifyMode": "auto",
-    "orientation": "horizontal",
-    "reduceOptions": {
+    "legend": {
      "calcs": [
-      "lastNotNull"
+      "lastNotNull",
+      "mean"
      ],
-     "fields": "",
-     "values": false
+     "displayMode": "table",
+     "placement": "bottom",
+     "showLegend": true
     },
-    "textMode": "auto",
-    "wideLayout": true
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
    },
    "targets": [
     {
@@ -1689,63 +1550,39 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "sum(rate(bm_replay_svm_load_count_total{instance=\"$instance\"}[$__rate_interval]))",
-     "legendFormat": "account loads/s",
-     "refId": "E"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
      "expr": "sum(rate(bm_decode_completed_total{instance=\"$instance\"}[$__rate_interval])) + (sum(rate(bm_repair_completed_total{instance=\"$instance\"}[$__rate_interval])) or vector(0))",
      "legendFormat": "completed/s",
      "refId": "F"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "sum(rate(bm_replay_completed_seen_total{instance=\"$instance\"}[$__rate_interval]))",
-     "legendFormat": "feed seen/s",
-     "refId": "G"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "max(bm_replay_exec_pool_threads{instance=\"$instance\"})",
-     "legendFormat": "exec threads",
-     "refId": "H"
     }
    ]
   },
   {
-   "type": "stat",
+   "type": "timeseries",
    "title": "Replay bottleneck ratios",
-   "description": "Immediate optimization signals: store-load share, feed-thread serial share, cache effectiveness, measured execution-pool utilization, entry/transaction DAG ceilings, and average callback load latency.",
+   "description": "Store-load, feed-serial, cache, and execution-utilization fractions. Entry/transaction DAG ceilings use the right multiplier axis.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
    },
    "gridPos": {
-    "h": 7,
-    "w": 6,
-    "x": 12,
-    "y": 14
+    "h": 9,
+    "w": 12,
+    "x": 0,
+    "y": 23
    },
    "id": 1014,
    "fieldConfig": {
     "defaults": {
      "color": {
-      "mode": "thresholds"
+      "mode": "palette-classic"
      },
-     "decimals": 1,
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": true
+     },
      "mappings": [],
      "thresholds": {
       "mode": "absolute",
@@ -1761,90 +1598,6 @@
     "overrides": [
      {
       "matcher": {
-       "id": "byName",
-       "options": "load fraction"
-      },
-      "properties": [
-       {
-        "id": "thresholds",
-        "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          },
-          {
-           "color": "yellow",
-           "value": 0.35
-          },
-          {
-           "color": "red",
-           "value": 0.6
-          }
-         ]
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "feed serial"
-      },
-      "properties": [
-       {
-        "id": "thresholds",
-        "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          },
-          {
-           "color": "yellow",
-           "value": 0.15
-          },
-          {
-           "color": "red",
-           "value": 0.3
-          }
-         ]
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "cache hit"
-      },
-      "properties": [
-       {
-        "id": "thresholds",
-        "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "red",
-           "value": null
-          },
-          {
-           "color": "yellow",
-           "value": 0.75
-          },
-          {
-           "color": "green",
-           "value": 0.85
-          }
-         ]
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
        "id": "byRegexp",
        "options": "/.*DAG ceiling/"
       },
@@ -1854,43 +1607,31 @@
         "value": "none"
        },
        {
-        "id": "decimals",
-        "value": 2
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "avg load latency"
-      },
-      "properties": [
-       {
-        "id": "unit",
-        "value": "µs"
+        "id": "custom.axisPlacement",
+        "value": "right"
        },
        {
-        "id": "decimals",
-        "value": 2
+        "id": "custom.axisLabel",
+        "value": "ceiling ×"
        }
       ]
      }
     ]
    },
    "options": {
-    "colorMode": "value",
-    "graphMode": "none",
-    "justifyMode": "auto",
-    "orientation": "horizontal",
-    "reduceOptions": {
+    "legend": {
      "calcs": [
-      "lastNotNull"
+      "lastNotNull",
+      "mean"
      ],
-     "fields": "",
-     "values": false
+     "displayMode": "table",
+     "placement": "bottom",
+     "showLegend": true
     },
-    "textMode": "auto",
-    "wideLayout": true
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
    },
    "targets": [
     {
@@ -1952,46 +1693,42 @@
      "expr": "sum(rate(bm_replay_execute_svm_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_critical_path_txdag_ns_total{instance=\"$instance\"}[$__rate_interval])) > 0)",
      "legendFormat": "tx DAG ceiling",
      "refId": "F"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "sum(rate(bm_replay_svm_load_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_svm_load_count_total{instance=\"$instance\"}[$__rate_interval])) > 0) / 1000",
-     "legendFormat": "avg load latency",
-     "refId": "G"
     }
    ]
   },
   {
-   "type": "stat",
-   "title": "Replay wall cost / slot",
-   "description": "Amortized wall milliseconds per replayed slot. These values identify the concrete stage behind a throughput move; post-commit serial combines oracle reconciliation, checkpoint sealing, and housekeeping.",
+   "type": "timeseries",
+   "title": "Replay wall cost per slot",
+   "description": "Amortized wall milliseconds per replayed slot for the main feed stages. The largest or rising line is the immediate replay bottleneck.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
    },
    "gridPos": {
-    "h": 7,
-    "w": 6,
-    "x": 18,
-    "y": 14
+    "h": 9,
+    "w": 12,
+    "x": 12,
+    "y": 23
    },
    "id": 1015,
    "fieldConfig": {
     "defaults": {
      "color": {
-      "mode": "thresholds"
+      "mode": "palette-classic"
      },
-     "decimals": 2,
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": true
+     },
      "mappings": [],
      "thresholds": {
       "mode": "absolute",
       "steps": [
        {
-        "color": "blue",
+        "color": "green",
         "value": null
        }
       ]
@@ -2001,19 +1738,19 @@
     "overrides": []
    },
    "options": {
-    "colorMode": "value",
-    "graphMode": "none",
-    "justifyMode": "auto",
-    "orientation": "horizontal",
-    "reduceOptions": {
+    "legend": {
      "calcs": [
-      "lastNotNull"
+      "lastNotNull",
+      "mean"
      ],
-     "fields": "",
-     "values": false
+     "displayMode": "table",
+     "placement": "bottom",
+     "showLegend": true
     },
-    "textMode": "auto",
-    "wideLayout": true
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
    },
    "targets": [
     {
@@ -2065,56 +1802,42 @@
      "expr": "sum(rate(bm_replay_finalize_slot_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_slots_total{instance=\"$instance\"}[$__rate_interval])) > 0) / 1e6",
      "legendFormat": "finalize",
      "refId": "E"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "sum(rate(bm_replay_feed_dispatch_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_slots_total{instance=\"$instance\"}[$__rate_interval])) > 0) / 1e6",
-     "legendFormat": "feed dispatch",
-     "refId": "F"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "(sum(rate(bm_replay_oracle_reconcile_ns_total{instance=\"$instance\"}[$__rate_interval])) + sum(rate(bm_replay_checkpoint_seal_ns_total{instance=\"$instance\"}[$__rate_interval])) + sum(rate(bm_replay_housekeeping_ns_total{instance=\"$instance\"}[$__rate_interval]))) / (sum(rate(bm_replay_slots_total{instance=\"$instance\"}[$__rate_interval])) > 0) / 1e6",
-     "legendFormat": "post-commit serial",
-     "refId": "G"
     }
    ]
   },
   {
-   "type": "stat",
-   "title": "Shred window & spill",
-   "description": "Resident-ring working set and far-ahead spill state. Spill is healthy bounded back-pressure; pending promotions or any prefetch-fault rate means the disk-to-RAM working-set hand-off is not keeping up.",
+   "type": "timeseries",
+   "title": "Shred window & spill state",
+   "description": "Complete/incomplete slots, pending promotions, and fault rate on the left; resident and spilled payload bytes on the right.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
    },
    "gridPos": {
-    "h": 7,
-    "w": 8,
+    "h": 9,
+    "w": 12,
     "x": 0,
-    "y": 21
+    "y": 32
    },
    "id": 1017,
    "fieldConfig": {
     "defaults": {
      "color": {
-      "mode": "thresholds"
+      "mode": "palette-classic"
      },
-     "decimals": 0,
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": true
+     },
      "mappings": [],
      "thresholds": {
       "mode": "absolute",
       "steps": [
        {
-        "color": "blue",
+        "color": "green",
         "value": null
        }
       ]
@@ -2125,7 +1848,7 @@
      {
       "matcher": {
        "id": "byRegexp",
-       "options": "/.*bytes/"
+       "options": "/spill bytes|resident bytes/"
       },
       "properties": [
        {
@@ -2133,24 +1856,12 @@
         "value": "bytes"
        },
        {
-        "id": "decimals",
-        "value": 2
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byRegexp",
-       "options": "/.*\\/s/"
-      },
-      "properties": [
-       {
-        "id": "unit",
-        "value": "ops"
+        "id": "custom.axisPlacement",
+        "value": "right"
        },
        {
-        "id": "decimals",
-        "value": 2
+        "id": "custom.axisLabel",
+        "value": "bytes"
        }
       ]
      },
@@ -2161,19 +1872,14 @@
       },
       "properties": [
        {
-        "id": "thresholds",
+        "id": "unit",
+        "value": "ops"
+       },
+       {
+        "id": "color",
         "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          },
-          {
-           "color": "red",
-           "value": 0.000001
-          }
-         ]
+         "mode": "fixed",
+         "fixedColor": "red"
         }
        }
       ]
@@ -2181,19 +1887,19 @@
     ]
    },
    "options": {
-    "colorMode": "value",
-    "graphMode": "none",
-    "justifyMode": "auto",
-    "orientation": "horizontal",
-    "reduceOptions": {
+    "legend": {
      "calcs": [
-      "lastNotNull"
+      "lastNotNull",
+      "mean"
      ],
-     "fields": "",
-     "values": false
+     "displayMode": "table",
+     "placement": "bottom",
+     "showLegend": true
     },
-    "textMode": "auto",
-    "wideLayout": true
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
    },
    "targets": [
     {
@@ -2242,29 +1948,9 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "max(bm_shred_window_span_slots{instance=\"$instance\"})",
-     "legendFormat": "window span",
-     "refId": "E"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
      "expr": "max(bm_shred_pending_promotions{instance=\"$instance\"})",
      "legendFormat": "pending promotions",
      "refId": "F"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "sum(rate(bm_shred_promotions_total{instance=\"$instance\"}[$__rate_interval]))",
-     "legendFormat": "promotions/s",
-     "refId": "G"
     },
     {
      "datasource": {
@@ -2279,32 +1965,38 @@
    ]
   },
   {
-   "type": "stat",
-   "title": "Repair state",
-   "description": "Whether repair is selecting the right work and closing it effectively. Budget use near 100% means send-budget-bound; low use with missing shreds points to peer/cooldown limits. Repair may be absent when disabled.",
+   "type": "timeseries",
+   "title": "Repair flow & effectiveness",
+   "description": "Request and hand-off-loss rates plus the current missing-shred count on the left; hit, expiry, and budget-use fractions on the right.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
    },
    "gridPos": {
-    "h": 7,
-    "w": 8,
-    "x": 8,
-    "y": 21
+    "h": 9,
+    "w": 12,
+    "x": 12,
+    "y": 32
    },
    "id": 1066,
    "fieldConfig": {
     "defaults": {
      "color": {
-      "mode": "thresholds"
+      "mode": "palette-classic"
      },
-     "decimals": 1,
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": true
+     },
      "mappings": [],
      "thresholds": {
       "mode": "absolute",
       "steps": [
        {
-        "color": "blue",
+        "color": "green",
         "value": null
        }
       ]
@@ -2315,16 +2007,12 @@
      {
       "matcher": {
        "id": "byRegexp",
-       "options": "/.*\\/s/"
+       "options": "/requests\\/s|handoff drops\\/s/"
       },
       "properties": [
        {
         "id": "unit",
         "value": "ops"
-       },
-       {
-        "id": "decimals",
-        "value": 2
        }
       ]
      },
@@ -2337,34 +2025,14 @@
        {
         "id": "unit",
         "value": "percentunit"
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "expired"
-      },
-      "properties": [
+       },
        {
-        "id": "thresholds",
-        "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          },
-          {
-           "color": "yellow",
-           "value": 0.1
-          },
-          {
-           "color": "red",
-           "value": 0.25
-          }
-         ]
-        }
+        "id": "custom.axisPlacement",
+        "value": "right"
+       },
+       {
+        "id": "custom.axisLabel",
+        "value": "fraction"
        }
       ]
      },
@@ -2375,19 +2043,10 @@
       },
       "properties": [
        {
-        "id": "thresholds",
+        "id": "color",
         "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          },
-          {
-           "color": "red",
-           "value": 0.000001
-          }
-         ]
+         "mode": "fixed",
+         "fixedColor": "red"
         }
        }
       ]
@@ -2395,19 +2054,19 @@
     ]
    },
    "options": {
-    "colorMode": "value",
-    "graphMode": "none",
-    "justifyMode": "auto",
-    "orientation": "horizontal",
-    "reduceOptions": {
+    "legend": {
      "calcs": [
-      "lastNotNull"
+      "lastNotNull",
+      "mean"
      ],
-     "fields": "",
-     "values": false
+     "displayMode": "table",
+     "placement": "bottom",
+     "showLegend": true
     },
-    "textMode": "auto",
-    "wideLayout": true
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
    },
    "targets": [
     {
@@ -2456,39 +2115,9 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "max(bm_repair_last_target_slots{instance=\"$instance\"})",
-     "legendFormat": "target slots",
-     "refId": "E"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
      "expr": "max(bm_repair_last_target_missing_shreds{instance=\"$instance\"})",
      "legendFormat": "missing shreds",
      "refId": "F"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "max(bm_repair_in_flight{instance=\"$instance\"})",
-     "legendFormat": "in flight",
-     "refId": "G"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "max(bm_repair_verified_peers{instance=\"$instance\"})",
-     "legendFormat": "verified peers",
-     "refId": "H"
     },
     {
      "datasource": {
@@ -2503,32 +2132,38 @@
    ]
   },
   {
-   "type": "stat",
-   "title": "Back-pressure & loss",
-   "description": "Current queue depths at every bounded hand-off plus rates for work that was actually shed. Queue occupancy is diagnostic; any sustained nonzero loss rate needs investigation.",
+   "type": "timeseries",
+   "title": "Pipeline back-pressure & loss",
+   "description": "Queue depths across every ingest hand-off and aggregate ingest shedding. A queue that rises without draining identifies the blocked downstream stage.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
    },
    "gridPos": {
-    "h": 7,
-    "w": 8,
-    "x": 16,
-    "y": 21
+    "h": 9,
+    "w": 12,
+    "x": 0,
+    "y": 41
    },
    "id": 1083,
    "fieldConfig": {
     "defaults": {
      "color": {
-      "mode": "thresholds"
+      "mode": "palette-classic"
      },
-     "decimals": 0,
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": true
+     },
      "mappings": [],
      "thresholds": {
       "mode": "absolute",
       "steps": [
        {
-        "color": "blue",
+        "color": "green",
         "value": null
        }
       ]
@@ -2538,8 +2173,8 @@
     "overrides": [
      {
       "matcher": {
-       "id": "byRegexp",
-       "options": "/.*drops\\/s/"
+       "id": "byName",
+       "options": "ingest drops/s"
       },
       "properties": [
        {
@@ -2547,23 +2182,10 @@
         "value": "ops"
        },
        {
-        "id": "decimals",
-        "value": 2
-       },
-       {
-        "id": "thresholds",
+        "id": "color",
         "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          },
-          {
-           "color": "red",
-           "value": 0.000001
-          }
-         ]
+         "mode": "fixed",
+         "fixedColor": "red"
         }
        }
       ]
@@ -2571,19 +2193,19 @@
     ]
    },
    "options": {
-    "colorMode": "value",
-    "graphMode": "none",
-    "justifyMode": "auto",
-    "orientation": "horizontal",
-    "reduceOptions": {
+    "legend": {
      "calcs": [
-      "lastNotNull"
+      "lastNotNull",
+      "mean"
      ],
-     "fields": "",
-     "values": false
+     "displayMode": "table",
+     "placement": "bottom",
+     "showLegend": true
     },
-    "textMode": "auto",
-    "wideLayout": true
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
    },
    "targets": [
     {
@@ -2642,63 +2264,39 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "max(bm_overlay_flush_backlog{instance=\"$instance\"})",
-     "legendFormat": "flush backlog",
-     "refId": "F"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
      "expr": "sum(rate(bm_shred_receive_dropped_total{instance=\"$instance\"}[$__rate_interval])) + sum(rate(bm_prefilter_forward_dropped_total{instance=\"$instance\"}[$__rate_interval])) + sum(rate(bm_sigverify_forward_dropped_total{instance=\"$instance\"}[$__rate_interval]))",
      "legendFormat": "ingest drops/s",
      "refId": "G"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "sum(rate(bm_decode_completion_dropped_total{instance=\"$instance\"}[$__rate_interval])) + (sum(rate(bm_repair_completion_dropped_total{instance=\"$instance\"}[$__rate_interval])) or vector(0))",
-     "legendFormat": "completion drops/s",
-     "refId": "H"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "sum(rate(bm_replay_buffered_dropped_total{instance=\"$instance\"}[$__rate_interval]))",
-     "legendFormat": "hint drops/s",
-     "refId": "I"
     }
    ]
   },
   {
-   "type": "stat",
+   "type": "timeseries",
    "title": "Fidelity",
-   "description": "Dedicated exact-bank-hash surface. coverage is cumulative matched/computed for this process generation; accounting gap must remain 0 for computed = matched + mismatched + explicit age-outs + pending. Age-outs are nonfatal coverage gaps; mismatches are fatal.",
+   "description": "Exact-hash coverage and the bounded pending set. Mismatches or a nonzero accounting gap are invariant failures; age-outs are explicit nonfatal coverage gaps.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
    },
    "gridPos": {
-    "h": 6,
+    "h": 9,
     "w": 12,
-    "x": 0,
-    "y": 28
+    "x": 12,
+    "y": 41
    },
    "id": 1084,
    "fieldConfig": {
     "defaults": {
      "color": {
-      "mode": "thresholds"
+      "mode": "palette-classic"
      },
-     "decimals": 0,
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": true
+     },
      "mappings": [],
      "thresholds": {
       "mode": "absolute",
@@ -2723,119 +2321,26 @@
         "value": "percentunit"
        },
        {
-        "id": "decimals",
-        "value": 3
+        "id": "custom.axisPlacement",
+        "value": "right"
        },
        {
-        "id": "thresholds",
-        "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "red",
-           "value": null
-          },
-          {
-           "color": "yellow",
-           "value": 0.99
-          },
-          {
-           "color": "green",
-           "value": 0.999
-          }
-         ]
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "matched/s"
-      },
-      "properties": [
-       {
-        "id": "unit",
-        "value": "ops"
-       },
-       {
-        "id": "decimals",
-        "value": 2
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "oldest pending age"
-      },
-      "properties": [
-       {
-        "id": "thresholds",
-        "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          },
-          {
-           "color": "yellow",
-           "value": 4096
-          },
-          {
-           "color": "red",
-           "value": 7168
-          }
-         ]
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "age-outs total"
-      },
-      "properties": [
-       {
-        "id": "thresholds",
-        "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          },
-          {
-           "color": "yellow",
-           "value": 1
-          }
-         ]
-        }
+        "id": "custom.axisLabel",
+        "value": "coverage"
        }
       ]
      },
      {
       "matcher": {
        "id": "byRegexp",
-       "options": "/mismatches|cluster only|accounting gap/"
+       "options": "/mismatches|accounting gap/"
       },
       "properties": [
        {
-        "id": "thresholds",
+        "id": "color",
         "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          },
-          {
-           "color": "red",
-           "value": 1
-          }
-         ]
+         "mode": "fixed",
+         "fixedColor": "red"
         }
        }
       ]
@@ -2843,19 +2348,19 @@
     ]
    },
    "options": {
-    "colorMode": "value",
-    "graphMode": "none",
-    "justifyMode": "auto",
-    "orientation": "horizontal",
-    "reduceOptions": {
+    "legend": {
      "calcs": [
-      "lastNotNull"
+      "lastNotNull",
+      "mean"
      ],
-     "fields": "",
-     "values": false
+     "displayMode": "table",
+     "placement": "bottom",
+     "showLegend": true
     },
-    "textMode": "auto",
-    "wideLayout": true
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
    },
    "targets": [
     {
@@ -2867,16 +2372,6 @@
      "expr": "sum(bm_bankhash_matched_total{instance=\"$instance\"}) / (sum(bm_bankhash_computed_total{instance=\"$instance\"}) > 0)",
      "legendFormat": "exact coverage",
      "refId": "A"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "sum(rate(bm_bankhash_matched_total{instance=\"$instance\"}[$__rate_interval]))",
-     "legendFormat": "matched/s",
-     "refId": "B"
     },
     {
      "datasource": {
@@ -2924,26 +2419,6 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "sum(bm_bankhash_cluster_only_total{instance=\"$instance\"})",
-     "legendFormat": "cluster only",
-     "refId": "G"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "sum(bm_bankhash_cluster_disagreements_total{instance=\"$instance\"})",
-     "legendFormat": "disagreements",
-     "refId": "H"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
      "expr": "abs(sum(bm_bankhash_computed_total{instance=\"$instance\"}) - sum(bm_bankhash_matched_total{instance=\"$instance\"}) - sum(bm_bankhash_mismatched_total{instance=\"$instance\"}) - sum(bm_bankhash_computed_unreconciled_total{instance=\"$instance\"}) - max(bm_bankhash_pending{instance=\"$instance\"}))",
      "legendFormat": "accounting gap",
      "refId": "I"
@@ -2951,32 +2426,38 @@
    ]
   },
   {
-   "type": "stat",
-   "title": "Durability & storage",
-   "description": "Restart exposure and persistent-store pressure. Rollback normally sawtooths below the COW interval; flush error, low disk runway, a pinned pending-free set, or growing slab occupancy are action signals.",
+   "type": "timeseries",
+   "title": "Durability & persistent-store pressure",
+   "description": "Crash rollback exposure, flush state, disk runway, and pending reclaimed bytes. Byte series use the right axis.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
    },
    "gridPos": {
-    "h": 6,
-    "w": 12,
-    "x": 12,
-    "y": 28
+    "h": 9,
+    "w": 24,
+    "x": 0,
+    "y": 50
    },
    "id": 1085,
    "fieldConfig": {
     "defaults": {
      "color": {
-      "mode": "thresholds"
+      "mode": "palette-classic"
      },
-     "decimals": 1,
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": true
+     },
      "mappings": [],
      "thresholds": {
       "mode": "absolute",
       "steps": [
        {
-        "color": "blue",
+        "color": "green",
         "value": null
        }
       ]
@@ -2986,40 +2467,8 @@
     "overrides": [
      {
       "matcher": {
-       "id": "byName",
-       "options": "rollback slots"
-      },
-      "properties": [
-       {
-        "id": "decimals",
-        "value": 0
-       },
-       {
-        "id": "thresholds",
-        "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          },
-          {
-           "color": "yellow",
-           "value": 512
-          },
-          {
-           "color": "red",
-           "value": 1024
-          }
-         ]
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
        "id": "byRegexp",
-       "options": "/disk free|delta capacity|pending free/"
+       "options": "/disk free|pending free/"
       },
       "properties": [
        {
@@ -3027,36 +2476,12 @@
         "value": "bytes"
        },
        {
-        "id": "decimals",
-        "value": 2
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "disk free"
-      },
-      "properties": [
+        "id": "custom.axisPlacement",
+        "value": "right"
+       },
        {
-        "id": "thresholds",
-        "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "red",
-           "value": null
-          },
-          {
-           "color": "yellow",
-           "value": 5000000000
-          },
-          {
-           "color": "green",
-           "value": 20000000000
-          }
-         ]
-        }
+        "id": "custom.axisLabel",
+        "value": "bytes"
        }
       ]
      },
@@ -3067,87 +2492,30 @@
       },
       "properties": [
        {
-        "id": "decimals",
-        "value": 0
-       },
-       {
-        "id": "thresholds",
+        "id": "color",
         "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          },
-          {
-           "color": "red",
-           "value": 1
-          }
-         ]
+         "mode": "fixed",
+         "fixedColor": "red"
         }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "flush backlog"
-      },
-      "properties": [
-       {
-        "id": "decimals",
-        "value": 0
-       },
-       {
-        "id": "thresholds",
-        "value": {
-         "mode": "absolute",
-         "steps": [
-          {
-           "color": "green",
-           "value": null
-          },
-          {
-           "color": "yellow",
-           "value": 16
-          },
-          {
-           "color": "red",
-           "value": 48
-          }
-         ]
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "occupied / capacity"
-      },
-      "properties": [
-       {
-        "id": "unit",
-        "value": "percentunit"
        }
       ]
      }
     ]
    },
    "options": {
-    "colorMode": "value",
-    "graphMode": "none",
-    "justifyMode": "auto",
-    "orientation": "horizontal",
-    "reduceOptions": {
+    "legend": {
      "calcs": [
-      "lastNotNull"
+      "lastNotNull",
+      "mean"
      ],
-     "fields": "",
-     "values": false
+     "displayMode": "table",
+     "placement": "bottom",
+     "showLegend": true
     },
-    "textMode": "auto",
-    "wideLayout": true
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
    },
    "targets": [
     {
@@ -3196,39 +2564,9 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "max(bm_overlay_delta_capacity_bytes{instance=\"$instance\"})",
-     "legendFormat": "delta capacity",
-     "refId": "E"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "max(bm_overlay_delta_occupied_slot_bytes{instance=\"$instance\"}) / (max(bm_overlay_delta_capacity_bytes{instance=\"$instance\"}) > 0)",
-     "legendFormat": "occupied / capacity",
-     "refId": "F"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
      "expr": "max(bm_overlay_delta_pending_free_bytes{instance=\"$instance\"})",
      "legendFormat": "pending free",
      "refId": "G"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "max(bm_overlay_delta_occupied_slot_bytes{instance=\"$instance\"}) / (max(bm_overlay_delta_alive_bytes{instance=\"$instance\"}) > 0)",
-     "legendFormat": "fragmentation x",
-     "refId": "H"
     }
    ]
   },
@@ -3240,7 +2578,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 34
+    "y": 59
    },
    "id": 1029,
    "panels": [
@@ -3256,7 +2594,7 @@
       "h": 11,
       "w": 24,
       "x": 0,
-      "y": 35
+      "y": 60
      },
      "id": 1020,
      "fieldConfig": {
@@ -3502,7 +2840,7 @@
       "h": 7,
       "w": 12,
       "x": 0,
-      "y": 46
+      "y": 71
      },
      "id": 1021,
      "fieldConfig": {
@@ -3580,7 +2918,7 @@
       "h": 7,
       "w": 12,
       "x": 12,
-      "y": 46
+      "y": 71
      },
      "id": 1022,
      "fieldConfig": {
@@ -3668,7 +3006,7 @@
       "h": 7,
       "w": 12,
       "x": 0,
-      "y": 53
+      "y": 78
      },
      "id": 1023,
      "fieldConfig": {
@@ -3787,7 +3125,7 @@
       "h": 7,
       "w": 12,
       "x": 12,
-      "y": 53
+      "y": 78
      },
      "id": 1024,
      "fieldConfig": {
@@ -3875,7 +3213,7 @@
       "h": 6,
       "w": 16,
       "x": 0,
-      "y": 60
+      "y": 85
      },
      "id": 1067,
      "fieldConfig": {
@@ -3996,7 +3334,7 @@
       "h": 6,
       "w": 8,
       "x": 16,
-      "y": 60
+      "y": 85
      },
      "id": 1078,
      "fieldConfig": {
@@ -4057,7 +3395,7 @@
       "h": 4,
       "w": 6,
       "x": 0,
-      "y": 66
+      "y": 91
      },
      "id": 1025,
      "fieldConfig": {
@@ -4118,7 +3456,7 @@
       "h": 4,
       "w": 6,
       "x": 6,
-      "y": 66
+      "y": 91
      },
      "id": 1026,
      "fieldConfig": {
@@ -4179,7 +3517,7 @@
       "h": 4,
       "w": 6,
       "x": 12,
-      "y": 66
+      "y": 91
      },
      "id": 1027,
      "fieldConfig": {
@@ -4240,7 +3578,7 @@
       "h": 4,
       "w": 6,
       "x": 18,
-      "y": 66
+      "y": 91
      },
      "id": 1028,
      "fieldConfig": {
@@ -4299,7 +3637,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 70
+    "y": 95
    },
    "id": 1037,
    "panels": [
@@ -4315,7 +3653,7 @@
       "h": 7,
       "w": 24,
       "x": 0,
-      "y": 71
+      "y": 96
      },
      "id": 1068,
      "fieldConfig": {
@@ -4474,7 +3812,7 @@
       "h": 8,
       "w": 12,
       "x": 0,
-      "y": 78
+      "y": 103
      },
      "id": 1030,
      "fieldConfig": {
@@ -4593,7 +3931,7 @@
       "h": 8,
       "w": 12,
       "x": 12,
-      "y": 78
+      "y": 103
      },
      "id": 1031,
      "fieldConfig": {
@@ -4757,7 +4095,7 @@
       "h": 7,
       "w": 12,
       "x": 0,
-      "y": 86
+      "y": 111
      },
      "id": 1032,
      "fieldConfig": {
@@ -4841,7 +4179,7 @@
       "h": 7,
       "w": 12,
       "x": 12,
-      "y": 86
+      "y": 111
      },
      "id": 1034,
      "fieldConfig": {
@@ -4947,7 +4285,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 93
+    "y": 118
    },
    "id": 1069,
    "panels": [
@@ -4963,7 +4301,7 @@
       "h": 7,
       "w": 8,
       "x": 0,
-      "y": 94
+      "y": 119
      },
      "id": 1063,
      "fieldConfig": {
@@ -5072,7 +4410,7 @@
       "h": 7,
       "w": 8,
       "x": 8,
-      "y": 94
+      "y": 119
      },
      "id": 1064,
      "fieldConfig": {
@@ -5181,7 +4519,7 @@
       "h": 7,
       "w": 8,
       "x": 16,
-      "y": 94
+      "y": 119
      },
      "id": 1065,
      "fieldConfig": {
@@ -5317,7 +4655,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 101
+    "y": 126
    },
    "id": 1070,
    "panels": [
@@ -5333,7 +4671,7 @@
       "h": 7,
       "w": 8,
       "x": 0,
-      "y": 102
+      "y": 127
      },
      "id": 1033,
      "fieldConfig": {
@@ -5442,7 +4780,7 @@
       "h": 7,
       "w": 8,
       "x": 8,
-      "y": 102
+      "y": 127
      },
      "id": 1071,
      "fieldConfig": {
@@ -5584,7 +4922,7 @@
       "h": 7,
       "w": 8,
       "x": 16,
-      "y": 102
+      "y": 127
      },
      "id": 1072,
      "fieldConfig": {
@@ -5702,7 +5040,7 @@
       "h": 7,
       "w": 12,
       "x": 0,
-      "y": 109
+      "y": 134
      },
      "id": 1035,
      "fieldConfig": {
@@ -5820,7 +5158,7 @@
       "h": 7,
       "w": 12,
       "x": 12,
-      "y": 109
+      "y": 134
      },
      "id": 1036,
      "fieldConfig": {
@@ -5923,7 +5261,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 116
+    "y": 141
    },
    "id": 1073,
    "panels": [
@@ -5939,7 +5277,7 @@
       "h": 7,
       "w": 12,
       "x": 0,
-      "y": 117
+      "y": 142
      },
      "id": 1052,
      "fieldConfig": {
@@ -6027,7 +5365,7 @@
       "h": 7,
       "w": 12,
       "x": 12,
-      "y": 117
+      "y": 142
      },
      "id": 1074,
      "fieldConfig": {
@@ -6183,7 +5521,7 @@
       "h": 7,
       "w": 18,
       "x": 0,
-      "y": 124
+      "y": 149
      },
      "id": 1079,
      "fieldConfig": {
@@ -6450,7 +5788,7 @@
       "h": 7,
       "w": 6,
       "x": 18,
-      "y": 124
+      "y": 149
      },
      "id": 1080,
      "fieldConfig": {
@@ -6534,7 +5872,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 131
+    "y": 156
    },
    "id": 1044,
    "panels": [
@@ -6550,7 +5888,7 @@
       "h": 7,
       "w": 24,
       "x": 0,
-      "y": 132
+      "y": 157
      },
      "id": 1038,
      "fieldConfig": {
@@ -6736,7 +6074,7 @@
       "h": 7,
       "w": 8,
       "x": 0,
-      "y": 139
+      "y": 164
      },
      "id": 1039,
      "fieldConfig": {
@@ -6814,7 +6152,7 @@
       "h": 7,
       "w": 8,
       "x": 8,
-      "y": 139
+      "y": 164
      },
      "id": 1040,
      "fieldConfig": {
@@ -6892,7 +6230,7 @@
       "h": 7,
       "w": 8,
       "x": 16,
-      "y": 139
+      "y": 164
      },
      "id": 1041,
      "fieldConfig": {
@@ -6976,7 +6314,7 @@
       "h": 7,
       "w": 8,
       "x": 0,
-      "y": 146
+      "y": 171
      },
      "id": 1075,
      "fieldConfig": {
@@ -7074,7 +6412,7 @@
       "h": 7,
       "w": 8,
       "x": 8,
-      "y": 146
+      "y": 171
      },
      "id": 1042,
      "fieldConfig": {
@@ -7152,7 +6490,7 @@
       "h": 7,
       "w": 8,
       "x": 16,
-      "y": 146
+      "y": 171
      },
      "id": 1043,
      "fieldConfig": {
@@ -7228,7 +6566,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 153
+    "y": 178
    },
    "id": 1049,
    "panels": [
@@ -7244,7 +6582,7 @@
       "h": 7,
       "w": 12,
       "x": 0,
-      "y": 154
+      "y": 179
      },
      "id": 1045,
      "fieldConfig": {
@@ -7352,7 +6690,7 @@
       "h": 7,
       "w": 12,
       "x": 12,
-      "y": 154
+      "y": 179
      },
      "id": 1046,
      "fieldConfig": {
@@ -7470,7 +6808,7 @@
       "h": 7,
       "w": 12,
       "x": 0,
-      "y": 161
+      "y": 186
      },
      "id": 1047,
      "fieldConfig": {
@@ -7583,7 +6921,7 @@
       "h": 7,
       "w": 12,
       "x": 12,
-      "y": 161
+      "y": 186
      },
      "id": 1048,
      "fieldConfig": {
@@ -7669,7 +7007,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 168
+    "y": 193
    },
    "id": 1061,
    "panels": [
@@ -7685,7 +7023,7 @@
       "h": 8,
       "w": 12,
       "x": 0,
-      "y": 169
+      "y": 194
      },
      "id": 1056,
      "fieldConfig": {
@@ -7802,7 +7140,7 @@
       "h": 8,
       "w": 6,
       "x": 12,
-      "y": 169
+      "y": 194
      },
      "id": 1057,
      "fieldConfig": {
@@ -7879,7 +7217,7 @@
       "h": 8,
       "w": 6,
       "x": 18,
-      "y": 169
+      "y": 194
      },
      "id": 1058,
      "fieldConfig": {
@@ -7948,7 +7286,7 @@
       "h": 8,
       "w": 12,
       "x": 0,
-      "y": 177
+      "y": 202
      },
      "id": 1059,
      "fieldConfig": {
@@ -8065,7 +7403,7 @@
       "h": 8,
       "w": 12,
       "x": 12,
-      "y": 177
+      "y": 202
      },
      "id": 1060,
      "fieldConfig": {
@@ -8143,7 +7481,7 @@
       "h": 6,
       "w": 6,
       "x": 0,
-      "y": 185
+      "y": 210
      },
      "id": 1076,
      "fieldConfig": {
@@ -8224,7 +7562,7 @@
       "h": 6,
       "w": 18,
       "x": 6,
-      "y": 185
+      "y": 210
      },
      "id": 1077,
      "fieldConfig": {
@@ -8313,7 +7651,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 191
+    "y": 216
    },
    "id": 1055,
    "panels": [
@@ -8329,7 +7667,7 @@
       "h": 7,
       "w": 24,
       "x": 0,
-      "y": 192
+      "y": 217
      },
      "id": 1081,
      "fieldConfig": {
@@ -8463,7 +7801,7 @@
       "h": 7,
       "w": 12,
       "x": 0,
-      "y": 199
+      "y": 224
      },
      "id": 1050,
      "fieldConfig": {
@@ -8647,7 +7985,7 @@
       "h": 7,
       "w": 12,
       "x": 12,
-      "y": 199
+      "y": 224
      },
      "id": 1051,
      "fieldConfig": {
@@ -8784,7 +8122,7 @@
       "h": 7,
       "w": 16,
       "x": 0,
-      "y": 206
+      "y": 231
      },
      "id": 1053,
      "fieldConfig": {
@@ -8896,7 +8234,7 @@
       "h": 7,
       "w": 8,
       "x": 16,
-      "y": 206
+      "y": 231
      },
      "id": 1082,
      "fieldConfig": {
@@ -8971,7 +8309,7 @@
       "h": 6,
       "w": 24,
       "x": 0,
-      "y": 213
+      "y": 238
      },
      "id": 1054,
      "fieldConfig": {
