@@ -4,8 +4,8 @@
 > the former `catchup-throughput.md`. Phase 0 instrumentation + W1 (lattice once at
 > freeze) + W2 (base read cache) shipped (`631dc2b`); **W4 (the continuous-dataflow
 > unified scheduler) shipped** (`a96553d`, 2026-06-28). Historical host A/B used
-> a BSP selector; local `wip-safe-core-cleanup` removes that selector and executor,
-> leaving dataflow as the only runtime. All measurements were made
+> a BSP selector; the promoted safe-core cleanup removes that selector and
+> executor, leaving dataflow as the only runtime. All measurements were made
 > on the Nuremberg host with `mismatched=0` (zero mismatches among
 > **oracle-reconciled** slots on those builds — coverage is not total, see
 > `../reports/2026-07-13-full-implementation-audit.md` P0-1). **W2 was the headline:
@@ -38,11 +38,11 @@
 > verification; the residual serial cost is now the ~10–13% feed-dispatch loop.
 > The replay-seal line is on the `f877924` baseline: bounded harvest/DAG workers,
 > prune-safe vote re-harvest, completed-slot immutability, T1, and T4 are landed.
-> Local safe-core cleanup deletes the final-NO-GO prep path, BSP, tx-DAG and
+> The promoted safe-core cleanup deletes the final-NO-GO prep path, BSP, tx-DAG and
 > schedule-level measurement, and their selectors/metrics. Harvest/DAG workers
 > retain automatic inline fallbacks; `prepare_slot` and entry-DAG measurement
-> remain. The 5/s bar is not closed. All numbers below are explicitly historical
-> and are not host evidence for the local cleanup.
+> remain. The 5/s bar is not closed. All numbers below are explicitly historical;
+> current cleanup evidence is in `../reports/2026-07-14-safe-core-cleanup-soak.md`.
 >
 > **Framing constraint (load-bearing):** bm is a *bit-faithful* agave replayer
 > (CLAUDE.md "Fidelity discipline"). This document extends that discipline from

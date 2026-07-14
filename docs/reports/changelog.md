@@ -10,14 +10,15 @@ compact live-status page.
 
 ## 2026-07-14
 
-- **Safe-core cleanup implemented locally on `wip-safe-core-cleanup` from
-  `f877924`** — retired prep/BSP/tx-DAG paths and selectors plus `bm-wire` are
-  removed; harvest/DAG workers keep inline fallbacks, completion disconnects and
-  required-state invariants fail loud, and jemalloc remains selected. All 192
-  workspace tests, locked check, `-D warnings` clippy, and both allocator-feature
-  release builds pass. Default-jemalloc artifact `d0717ec` then replayed 2,520
-  mismatch-free slots, clean-checkpointed, strictly reopened that checkpoint,
-  and clean-exited again with zero drops/faults
+- **Safe-core cleanup promoted through `wip-core` into `wip` by fast-forward** —
+  source `b862741` carries implementation/host artifact `d0717ec`: retired
+  prep/BSP/tx-DAG paths and selectors plus `bm-wire` are removed; harvest/DAG
+  workers keep inline fallbacks, completion disconnects and required-state
+  invariants fail loud, and jemalloc remains selected. All 192 workspace tests,
+  locked check, `-D warnings` clippy, and both allocator-feature release builds
+  pass. The host artifact replayed 2,520 mismatch-free slots,
+  clean-checkpointed, strictly reopened that checkpoint, and clean-exited again
+  with zero drops/faults; `main` remains unchanged
   ([report](2026-07-14-safe-core-cleanup-soak.md)).
 
 - **Obsolete no-RPC and replay-seal source branches retired after promotion** —

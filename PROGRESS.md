@@ -14,20 +14,20 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | Branch | Commit | Agave | Role / state |
 |---|---|---|---|
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
-| `wip` | `f877924` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | Current integration baseline. Replay-seal is promoted; open core/main gates still block `main`. |
-| `wip-core` | `f877924` | 4.1.1 | Current stabilization baseline, aligned with `wip`. P0-2 and the remaining core gates stay open. |
-| `wip-safe-core-cleanup` | `d0717ec` (base `f877924`) | 4.1.1 | **Bounded host gate passed; not promoted.** Retired replay experiments and `bm-wire` are removed, required-state invariants fail loud, and completion-channel liveness is partially contained. The full local matrix and a default-jemalloc warm-resume soak pass. |
+| `wip` | `b862741` (implementation/host code `d0717ec`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Safe-core cleanup promoted through `wip-core` by fast-forward.** The bounded host gate passed; open core/main gates still block `main`. |
+| `wip-core` | `b862741` (implementation/host code `d0717ec`) | 4.1.1 | **Safe-core cleanup promoted by fast-forward and aligned with `wip`.** P0-2 and the remaining core gates stay open. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
 
-**Safe-core cleanup is implemented on `wip-safe-core-cleanup @ d0717ec`, based on
-`f877924`; it is not promoted.** All 192 workspace tests pass, as do the locked
-workspace all-target check, workspace clippy with `-D warnings`, default-jemalloc
-release build, system-control release build, dashboard JSON parse, and
-`git diff --check`.
+**Safe-core cleanup is promoted through `wip-core` into `wip` by fast-forward.**
+Promotion source `b862741` carries implementation/host artifact `d0717ec`, based
+on `f877924`. All 192 workspace tests pass, as do the locked workspace all-target
+check, workspace clippy with `-D warnings`, default-jemalloc release build,
+system-control release build, dashboard JSON parse, and `git diff --check`.
+This integration promotion does not authorize `main`.
 
 **The bounded default-jemalloc host gate passed.** Exact artifact `d0717ec`
 (`e4ffaf36…374b15`) warm-resumed the schema-v8 store at `432779977`, replayed
@@ -68,16 +68,13 @@ their nonzero/unique invariants. Other stage panics and early exits are not yet
 fully supervised, so P0-9, P0-7, and the full fault/promotion matrices remain
 open.
 
-The remaining dated host measurements in NOW are explicitly historical baseline
-evidence. They do not describe a run of the local safe-core cleanup.
-
 **Obsolete source lines are retired.** `wip-core-norpc`, `wip-norpc`,
-`wip-replay-seal`, `wip-replay-seal-core-rebase`, and the local pre-rebase
-backup were deleted without archive tags after their selected work reached
-`wip`; their dedicated worktrees were removed. Historical commit IDs remain in
-the evidence trail, but no branch retains the unmerged source-line heads. The
-two Yellowstone reference branches remain intact pending their later salvage or
-replacement.
+`wip-replay-seal`, `wip-replay-seal-core-rebase`, `wip-safe-core-cleanup`, and
+the local pre-rebase backup were deleted without archive tags after their
+selected work reached `wip`; their dedicated worktrees were removed. Historical
+commit IDs remain in the evidence trail, but no branch retains the merged source
+lines. The two Yellowstone reference branches remain intact pending their later
+salvage or replacement.
 
 **The replay-seal candidate is promoted through `wip-core` into `wip` by
 fast-forward.** Promotion base `5b526e4` carries tested implementation `36bcc0d`:
@@ -291,7 +288,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 
 **Phase 7 — gates + hygiene (§3.7)**
 - [ ] 21. CI: pinned toolchain, fmt/clippy/-D warnings, `--locked` tests, release builds, dep-duplication allowlist, container build
-- [ ] 22. Drop or realign `bm-wire`; loopback-default metrics bind; CLI validation; delete dead knobs. `bm-wire`, replay experiment selectors, and several unused knobs are removed locally on `wip-safe-core-cleanup`; the metrics-bind/CLI/remaining-knob work keeps this item open
+- [ ] 22. Drop or realign `bm-wire`; loopback-default metrics bind; CLI validation; delete dead knobs. `bm-wire`, replay experiment selectors, and several unused knobs are removed on `wip`; the metrics-bind/CLI/remaining-knob work keeps this item open
 
 **Phase 8** — write the remaining audit §7.3 documents (fidelity matrix,
 persistence architecture, snapshot-trust design, validation runbook, 1000→1001

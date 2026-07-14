@@ -7,14 +7,15 @@
 > The verified gossip-vote supplement landed at `b5ea3ca` and is now in `wip`
 > ([launch smoke](../reports/2026-07-14-verified-gossip-vote-smoke.md)), but raw,
 > execution-unverified descendant-block harvest remains the catch-up source, so
-> P0-2 remains open. **Current runtime on local `wip-safe-core-cleanup`:** the
-> `f877924` replay-seal baseline retains bounded harvest and entry-DAG workers
+> P0-2 remains open. **Current runtime on `wip`/`wip-core`:** the promoted
+> safe-core cleanup retains bounded harvest and entry-DAG workers
 > with automatic inline fallbacks, prune-safe re-harvest, completed-slot
 > immutability, and T4 `limit_to_load_programs=false`. Cross-slot prep, BSP,
 > tx-DAG/schedule-level measurement, and their selectors/metrics are retired and
 > deleted. The dataflow scheduler is the only executor; `prepare_slot` remains a
-> normal measured stage. Workspace check passed; no package-test result or host
-> result is claimed for the local cleanup. Measurements below are historical.
+> normal measured stage. The full local matrix and bounded default-jemalloc host
+> gate pass ([report](../reports/2026-07-14-safe-core-cleanup-soak.md)); measurements
+> below remain historical.
 > **F2 remains deferred** (the "blocked" rationale below is
 > obsolete — `loaded_accounts_data_size()` is public in the 4.1.1 SVM, 2026-07-13
 > audit §5); epoch-boundary completion

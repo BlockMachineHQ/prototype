@@ -12,7 +12,7 @@
 > `wip-wire` (steps 1/2a/2b built: `lib/stream` + the tap wiring) was retired
 > 2026-07-10; its unmerged code survives at the **local tag `archive/wip-wire`**
 > (pre-4.1.1 base — expect overlay/driver conflicts when porting the tap wiring).
-> Local `wip-safe-core-cleanup` now deletes the unused `bm-wire` crate, checked-in
+> The promoted safe-core cleanup deletes the unused `bm-wire` crate, checked-in
 > protos, and direct protobuf/tonic codegen dependency surface from core. A future
 > product branch starts from its own selected Yellowstone dependencies; no serving
 > or proto staging remains in the current runtime.

@@ -1,21 +1,21 @@
 # Replay seal throughput: the T-line (measure, then port what agave ships)
 
-> **Current status:** the promoted T-line is on the `f877924` baseline. The local
-> `wip-safe-core-cleanup` changes retire and delete cross-slot prep, the BSP
+> **Current status:** the safe-core cleanup is promoted through `wip-core` into
+> `wip`. It retires and deletes cross-slot prep, the BSP
 > executor, tx-DAG measurement, schedule-level measurement, and all associated
 > selectors/metrics. The entry-granularity dataflow executor is the only replay
 > scheduler. Bounded harvest and entry-DAG-stat workers remain with automatic
 > inline fallback; `prepare_slot`, `bm_replay_prepare_slot_ns_total`,
 > `bm_replay_critical_path_dag_ns_total`, `bm_replay_dag_calc_ns_total`, and
-> `bm_replay_harvest_votes_ns_total` remain. Workspace check passed; this local
-> cleanup has no claimed package-test result and no host smoke.
+> `bm_replay_harvest_votes_ns_total` remain. The full local matrix and bounded
+> default-jemalloc host gate pass
+> ([report](../reports/2026-07-14-safe-core-cleanup-soak.md)).
 >
 > **Historical T-line disposition:** T0+T1 were host-validated, T2 was NO-GO,
 > and the corrected harvest/DAG worker candidate passed its bounded host gates.
 > The source branch was retired at historical head `6e8a23c`; that head must not
 > be host-A/B'd because it predates the prune-safe harvest correction. Every
-> dated measurement below is historical evidence from the promoted baseline,
-> not a result for `wip-safe-core-cleanup`.
+> dated measurement below remains historical evidence for its tested artifact.
 > Successor to the S-line (`wip-replay-execute-path.md`, S1–S5 landed) and the
 > W-line (`agave-parity-throughput.md`, W1/W2/W4 landed); same discipline: **port
 > the mechanisms agave actually ships, never invent** (CLAUDE.md Fidelity
