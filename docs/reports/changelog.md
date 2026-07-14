@@ -14,8 +14,10 @@ compact live-status page.
   `tikv-jemallocator 0.6.0` interposes linked native allocations, startup logs
   the effective allocator, and `--no-default-features` retains a reproducible
   system-allocator control. Both configurations pass `bm` check, 14/14 tests,
-  release build, and startup/link smoke; host soak remains pending
-  ([status](../../PROGRESS.md)).
+  release build, and startup/link smoke. Exact commit `36bcc0d` is now running
+  the Nuremberg/Jito catch-up soak with exact initial hash accounting and zero
+  mismatches/fatal/drops/faults; this is launch evidence, not an allocator-benefit
+  claim ([status](../../PROGRESS.md)).
 
 - **Replay-seal worker split selected harvest+DAG on and prep off** — exact
   `656b90a` with an 8-GiB host override sustained 4.230 slots/s on the combined
