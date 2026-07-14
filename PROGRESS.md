@@ -72,9 +72,9 @@ open.
 `wip-replay-seal`, `wip-replay-seal-core-rebase`, `wip-safe-core-cleanup`, and
 the local pre-rebase backup were deleted without archive tags after their
 selected work reached `wip`; their dedicated worktrees were removed. Historical
-commit IDs remain in the evidence trail, but no branch retains the merged source
-lines. The two Yellowstone reference branches remain intact pending their later
-salvage or replacement.
+commit IDs and local convenience refs may remain in the evidence trail, but no
+unmerged source line remains. The two Yellowstone reference branches remain
+intact pending their later salvage or replacement.
 
 **The replay-seal candidate is promoted through `wip-core` into `wip` by
 fast-forward.** Promotion base `5b526e4` carries tested implementation `36bcc0d`:
