@@ -314,7 +314,7 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_PREP_WORKER_NS,
-        "Nanoseconds the cross-slot prep worker spent deshredding, statically sanitizing, and verifying future slots"
+        "Elapsed wall nanoseconds the cross-slot prep worker spent deshredding, statically sanitizing, and verifying future slots"
     );
     describe_counter!(
         REPLAY_PREP_HITS,

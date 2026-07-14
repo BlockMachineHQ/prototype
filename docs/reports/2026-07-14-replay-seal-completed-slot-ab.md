@@ -1,5 +1,15 @@
 # Replay-seal completed-slot correction: host A-B-A
 
+> **Correction (2026-07-14):** `bm_replay_prep_worker_ns_total` is elapsed
+> prep-worker wall time, not CPU time; the corresponding body and table wording
+> below is superseded. The take+harvest reduction was 13.57 ms/slot; 14.48
+> ms/slot also includes the 0.91 ms/slot feed-dispatch reduction.
+> `bm_replay_svm_load_ns_total`
+> is summed account-load callback elapsed time, not a single wall-clock span.
+> Raw observations and the original verdict remain unchanged. The subsequent
+> worker split/default decision is recorded in the
+> [8-GiB A-HD-A](2026-07-14-replay-seal-hd8-ab.md).
+
 - **Date:** 2026-07-14
 - **Candidate code:** `656b90a`
 - **Base:** `wip@6d92601`

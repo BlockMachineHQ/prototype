@@ -1,3 +1,16 @@
+#[cfg(all(
+    feature = "jemalloc",
+    not(any(target_env = "msvc", target_os = "freebsd"))
+))]
+use jemallocator::Jemalloc;
+
+#[cfg(all(
+    feature = "jemalloc",
+    not(any(target_env = "msvc", target_os = "freebsd"))
+))]
+#[global_allocator]
+static GLOBAL: Jemalloc = Jemalloc;
+
 mod cli;
 mod leaders;
 mod metrics;
@@ -66,6 +79,17 @@ fn init_tracing() {
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = dotenvy::dotenv();
     init_tracing();
+    tracing::info!(
+        allocator = if cfg!(all(
+            feature = "jemalloc",
+            not(any(target_env = "msvc", target_os = "freebsd"))
+        )) {
+            "jemalloc"
+        } else {
+            "system"
+        },
+        "memory allocator selected",
+    );
 
     let cli::CliArgs {
         entrypoints,

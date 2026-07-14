@@ -148,8 +148,14 @@ quirks, don't fight them:
 
   ```sh
   env RUST_LOG=info,solana_metrics=warn,solana_gossip::cluster_info=warn \
+    REPLAY_READ_CACHE_BYTES=8589934592 \
     GOSSIP_HOST=152.53.86.48:8001 cargo run -p bm --release
   ```
+
+  The 8 GiB read-cache tuning override is specific to this 32 GiB host. The
+  portable CLI default remains 4 GiB; a 2026-07-14 host A-HD-A exercised the
+  8 GiB budget with no observed memory pressure or evictions but did not compare
+  4 versus 8 GiB.
 
 ### Jito ShredStream ingress (the `--ingress jito` path)
 

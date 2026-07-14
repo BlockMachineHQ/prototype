@@ -278,6 +278,9 @@ pub struct CliArgs {
     /// `base_cache_evicts` — grow the budget until evicts flatten and the hit
     /// rate plateaus (the box's real-RAM headroom over the ~7 GiB live set is the
     /// ceiling; the mmap base is page-cache-backed, not counted here).
+    /// A short 32-GiB-host run exercised an 8-GiB override with no observed
+    /// memory pressure or evictions, but did not compare it against 4 GiB, so
+    /// the portable default remains 4 GiB.
     #[arg(
         long,
         env = "REPLAY_READ_CACHE_BYTES",

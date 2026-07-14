@@ -10,6 +10,21 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **Agave-parity jemalloc made the default bm process allocator** —
+  `tikv-jemallocator 0.6.0` interposes linked native allocations, startup logs
+  the effective allocator, and `--no-default-features` retains a reproducible
+  system-allocator control. Both configurations pass `bm` check, 14/14 tests,
+  release build, and startup/link smoke; host soak remains pending
+  ([status](../../PROGRESS.md)).
+
+- **Replay-seal worker split selected harvest+DAG on and prep off** — exact
+  `656b90a` with an 8-GiB host override sustained 4.230 slots/s on the combined
+  worker path versus inline 3.868/3.760; changing block shape limits attribution,
+  but alternative entries/s and transactions/s rates remained +6.2%/+8.1%. All
+  three runs had exact vote/hash accounting, zero mismatches/fatal/drops/faults,
+  and clean exits. Prep depth now defaults to zero; the portable cache default
+  stays 4 GiB ([report](2026-07-14-replay-seal-hd8-ab.md)).
+
 - **Corrected replay-seal candidate `656b90a` passed the bounded host A-B-A** —
   default T3 sustained 4.117 slots/s versus inline 4.175/4.156, with exact
   one-for-one computed/matched deltas, zero reconciled mismatches/fatal/drops/

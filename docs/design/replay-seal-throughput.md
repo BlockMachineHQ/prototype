@@ -151,11 +151,11 @@ at tip; cumulative 156.3 vs 165.8 ms/slot critical path over 1,135 slots). The
 more than that ceiling gap. NO-GO; revisit only if mainnet entry batching
 changes materially.**
 
-### T3 — S4 cross-slot prep pipeline — BOUNDED HOST GATE PASS; net uplift not demonstrated
+### T3 — S4 cross-slot prep pipeline — BOUNDED HOST GATE PASS; explicit opt-in
 
 Prep-ahead of **state-independent** work only, on the fork-choice preferred,
 parent-contiguous buffered chain into a bounded look-ahead (`REPLAY_PREP_DEPTH`,
-default 16, max 64, 0 = inline A/B): non-destructive deshred, Agave's statically
+default 0, max 64, positive = explicit opt-in): non-destructive deshred, Agave's statically
 loaded `RuntimeTransaction<SanitizedVersionedTransaction>` state, raw signatures,
 PoH, and ticks. The cache is retained only for the active chain and one bounded
 request may be in flight. A prepped non-canonical slot is discarded, never fatal.
@@ -273,9 +273,11 @@ buffered depth, the one new structural finding); `dag_calc` 5.8 / 5.9;
 against the 2026-07-14 warm-cache ~4.0 slots/s sample; the T1 gain shows up in
 the finalize wall, not yet in net catch-up rate.
 
-**Re-ranked plan:** T2 out; corrected T3/T4 passed the bounded A-B-A below. T3
-removes feed work but did not demonstrate net uplift; integration is supported,
-while promotion still requires the full `PROGRESS.md` matrix.
+**Re-ranked plan:** T2 out; corrected T3/T4 passed the bounded A-B-A below. The
+subsequent worker split kept harvest+DAG workers default-on but selected prep
+depth zero: prep remains explicit opt-in after the depth-16 bundle failed to
+demonstrate net uplift. Integration is supported, while promotion still requires
+the full `PROGRESS.md` matrix.
 
 ## Host A-B-A (2026-07-14): corrected T3/T4 bounded gate
 
@@ -289,11 +291,12 @@ primary window was 315 seconds with lag above 256:
 | Default T3 B | 432759977-432761274 | 4.117 | 2.429 | 213.2 | 6.12 |
 | Inline A2 | 432761909-432763221 | 4.156 | 2.432 | 173.4 | 18.81 |
 
-T3 was 1.2% below the controls' 4.166 mean while its SVM load wall was 36%
-higher than their mean. It removed ~14.5 ms/slot of take+harvest feed work and
-kept feed dispatch slightly lower, with 853 prep hits / 444 misses / 291
-discarded (65.8% hit rate), but consumed 224.7 ms/slot of off-thread prep CPU.
-This is a correctness/no-material-regression PASS, not proof of net uplift.
+T3 was 1.2% below the controls' 4.166 mean while its summed account-load callback
+elapsed time was 36% higher than their mean. It removed 13.57 ms/slot of
+take+harvest feed work (14.48 ms/slot including feed dispatch), with 853 prep
+hits / 444 misses / 291 discarded (65.8% hit rate), but consumed 224.7 ms/slot
+of off-thread prep elapsed wall time. This is a correctness/no-material-regression
+PASS, not proof of net uplift.
 
 All full-run slot deltas matched computed and oracle-matched deltas one-for-one;
 `mismatched=0` among oracle-reconciled slots, `cluster_only=0`, `bm_fatal=0`,
@@ -302,15 +305,41 @@ clean `rc=0` checkpoints. A2 took 113 s to honor Ctrl+C during a deep ready burs
 reproducing the known shutdown-latency blocker. Full method, accounting, and raw
 evidence paths: [host report](../reports/2026-07-14-replay-seal-completed-slot-ab.md).
 
+## Host A-HD-A (2026-07-14): T3 worker split
+
+Exact code `656b90a` was rerun with prep disabled, ten execution threads, and an
+explicit 8-GiB read-cache budget. Inline harvest+DAG controls bracketed their
+combined bounded-worker path after at least 750 warm-up slots; each primary
+window was 317 seconds with lag at or above 4,978:
+
+| Path | Slot range | slots/s | entries/s | transactions/s |
+|---|---:|---:|---:|---:|
+| Inline A8-1 | 432764762-432765988 | 3.868 | 3,575.6 | 5,023.1 |
+| Workers HD8 | 432766788-432768137 | 4.230 | 3,868.2 | 5,511.1 |
+| Inline A8-2 | 432769100-432770292 | 3.760 | 3,710.3 | 5,177.8 |
+
+HD8 was 10.9% above the controls' raw slot-rate mean; alternative entries/s and
+transactions/s rates were +6.2% and +8.1%. Those units do not normalize execution
+cost or conflicts. Its slot range was lighter and more parallelizable, so the
+full delta is not a causal worker claim and harvest is not separated from DAG.
+It is sufficient to keep the bounded workers as the combined default while
+making prep opt-in.
+
+The 8-GiB cache override had zero evictions and at least 20.44 GiB full-capture
+Linux `MemAvailable`; it caused no observed memory pressure but was not compared
+against 4 GiB. The portable default remains 4 GiB and Nuremberg uses 8 GiB as a
+tuning override. Full method, memory, correctness, and qualification:
+[worker-split report](../reports/2026-07-14-replay-seal-hd8-ab.md).
+
 ## Exit gate
 
 S5 criterion, re-cited with the P0-1 qualification: on a heavy-traffic host soak
 — sustained sealing ≥ 1.5× observed cluster peak, `buffered_slots` deep/stable,
 `mismatched=0` among oracle-reconciled slots, reported with commit / hardware /
-ingress / slot range. Rough arithmetic (revised post-A/B, T2 out): warm cache
-(~26% load fraction) + T1 (measured −16 ms) + T3 (~26 ms of hidden prep + the
-harvest catch-up scaling) ⇒ timed wall ~180–200 ms ≈ **5 slots/s** on the
-12-core box. T0 measured the tx-DAG ceiling at ~3.5× (not ≳5×), so the
+ingress / slot range. T1 is measured, T2 is out, harvest+DAG workers remain on,
+and prep is opt-in. The best aligned split window was 4.230 slots/s; sustained
+5 slots/s has not been demonstrated and is no longer projected from additive
+component timings. T0 measured the tx-DAG ceiling at ~3.5× (not ≳5×), so the
 24–32-core envelope (`agave-parity-throughput.md` "Hardware envelope") is
 bounded by the same entry-DAG ceiling, not unlocked by per-tx granularity.
 The soak must also exercise a repaired parent gap after root advance and show no

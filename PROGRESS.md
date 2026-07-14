@@ -19,12 +19,21 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `wip-core-norpc` | `6d6517a` (validated code `ee9b2b2`) | 4.1.1 | Merged into `wip-core` (fast-forward); retire once nothing further is pending. |
 | `wip-norpc` | `ca32a9e` | 4.1.1 | Preserved source line for the zero-RPC bootstrap, probe/RPC deletion, and terminal download-progress fix. |
 | `wip-replay-seal` | `6e8a23c` (implementation `d03bc0d`) | 4.1.1 | **Source line, unchanged during review.** T1 parallel freeze fold confirmed (~3.3× finalize reduction); T2 per-tx scheduler NO-GO (~5–6% ceiling gap); T3/T4 implemented. Do not host-A/B this head: its harvest dedup can lose votes after root pruning; the corrected candidate is below. |
-| `wip-replay-seal-core-rebase` | `656b90a` (base `6d92601`) | 4.1.1 | **Bounded host gate PASS; merge supported, not performed.** A-B-A default T3 4.117 slots/s vs inline 4.175/4.156 over aligned 315 s windows; no material regression under a 36% higher SVM-load wall, but no net T3 uplift proven. Exact hash/vote accounting, zero mismatches/fatal/drops/faults, repaired gaps, clean resume + exits. Local: `bm` 14/14, `bm-replay` 82/82, `bm-shred` 42/42 → [report](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md). |
+| `wip-replay-seal-core-rebase` | `4712a23` (host code `656b90a`, base `6d92601`) | 4.1.1 | **Worker split selected; merge not performed.** Correctness/repair/resume gates pass. The depth-16 bundle had no net uplift; a prep-off 8-GiB A-HD-A directionally favored combined harvest+DAG workers at 4.230 slots/s vs inline 3.868/3.760 (+6.2% entries/s, +8.1% tx/s in alternative throughput units). Worktree changes prep default to 0; workers stay on. Exact hash/vote accounting, zero mismatches/fatal/drops/faults, clean exits. Portable cache default stays 4 GiB; Nuremberg tuning override is 8 GiB → [split report](docs/reports/2026-07-14-replay-seal-hd8-ab.md). |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
+
+**Agave-parity jemalloc is now bm's default process allocator; host soak is
+pending.** The binary uses `tikv-jemallocator 0.6.0` with Agave's
+`unprefixed_malloc_on_supported_platforms` feature so linked native allocations
+use the same heap, and logs the effective allocator at startup. A reproducible
+system-allocator control remains available through `--no-default-features`.
+Both configurations pass `cargo check -p bm --all-targets`, all 14 `bm` tests,
+release builds, and startup/link smoke; no throughput or anonymous-memory benefit
+is claimed before the host comparison.
 
 **Backlog Phase 2 implementation + host fault smoke are complete** (items 6–8;
 Phase-3 item 10 folded in because it shares the oracle path). The smoke proved a
@@ -132,14 +141,35 @@ Changed-file rustfmt, `cargo check --workspace --all-targets --locked`, 14 `bm`
 tests, 82 `bm-replay` tests, 42 `bm-shred` tests, and the release build pass.
 Workspace-wide fmt remains baseline-red on pre-existing core/source drift.
 Host A-B-A on exact code `656b90a`: default T3 sustained 4.117 slots/s versus
-inline controls at 4.175/4.156, while its SVM-load wall was 36% above the control
-mean. T3 removed ~14.5 ms/slot of take+harvest feed work and cleared 1.5x observed
-cluster rate, but did not prove net throughput uplift or sustained 5 slots/s.
+inline controls at 4.175/4.156, while its summed account-load callback elapsed
+time was 36% above the control mean. T3 removed 13.57 ms/slot of take+harvest
+feed work and cleared 1.5x observed cluster rate, but did not prove net
+throughput uplift or sustained 5 slots/s.
 Every run had exact computed/matched deltas, zero mismatches/fatal/drops/faults,
 repair-gap recovery, and clean `rc=0` exits. A2 took 113 s to honor shutdown,
 reproducing the known deep-burst exit-latency blocker. Merge into `wip` is
 supported by this bounded gate but was not performed →
 [report](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md).
+
+**T3 worker split is decided; prep defaults off.** A follow-up A-HD-A on exact
+host code `656b90a` disabled prep throughout, pinned ten replay threads and an
+8-GiB read-cache override, and changed only harvest+DAG inline versus their
+bounded workers. Over aligned 317-second windows after at least 750 warm-up
+slots, HD8 sustained 4.230 slots/s versus 3.868/3.760 controls; changing slot
+shape prevents attributing the full +10.9%, but entries/s (+6.2%) and
+transactions/s (+8.1%) remained directionally positive as alternative
+throughput units, not execution-cost normalization. Keep both workers default-on; the
+worktree changes prep's default depth 16→0 while retaining explicit opt-in.
+Cache evictions were zero and full-capture Linux `MemAvailable` stayed at or
+above 20.44 GiB; the 8-GiB tuning override caused no observed memory pressure on
+Nuremberg but was not compared against 4 GiB, so the portable default remains 4
+GiB. All runs had exact vote accounting,
+zero mismatches/fatal/drops/faults, clean `rc=0` checkpoints, and no dirty marker.
+The selected-default worktree passes changed-file rustfmt, workspace all-target
+check, `bm-replay` 82/82, `bm` 14/14, and the release build. Host `bm` is
+intentionally stopped; Jito and `core-monitor` remain. Sustained 5 slots/s
+remains unproven →
+[split report](docs/reports/2026-07-14-replay-seal-hd8-ab.md).
 
 ## Backlog (living)
 
@@ -254,13 +284,15 @@ linked reports. Every `mismatched=0` claim = among oracle-reconciled slots (P0-1
 
 Not scheduled in the Backlog; detailed plans live in the linked docs.
 
-- **S4 cross-slot pipeline** — T3's bounded stateless-prep form is implemented
-  on candidate `656b90a` with exact ALT/locks retained post-`prepare_slot` and
-  passed the bounded correctness/no-regression A-B-A, but net uplift was not
-  demonstrated and it remains unmerged. The candidate also fixes prune/relink
-  vote re-harvest + completed-slot immutability. Current measurements:
-  [A-B-A report](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md);
-  design: `docs/design/replay-seal-throughput.md`.
+- **S4 cross-slot prep** — T3's bounded stateless-prep form is implemented on
+  candidate `656b90a` with exact ALT/locks retained post-`prepare_slot` and
+  passed correctness/no-regression, but depth 16 did not improve net throughput.
+  Prep now defaults to zero and remains explicit opt-in; bounded harvest+DAG
+  workers stay default-on after the directional 8-GiB A-HD-A. The candidate also
+  fixes prune/relink vote re-harvest + completed-slot immutability. Measurements:
+  [initial A-B-A](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md),
+  [worker split](docs/reports/2026-07-14-replay-seal-hd8-ab.md); design:
+  `docs/design/replay-seal-throughput.md`.
 - **`wip-epoch`** (branch after core soaks): `StakeHistory` boundary write, full
   boundary write-set audit, proactive epoch sigverify extension, E3/E4, the
   audit §6 salvage list (owner-scan fix `a2a342b`, StakesCache line, 1000→1001

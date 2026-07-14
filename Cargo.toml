@@ -28,6 +28,12 @@ bm-wire = { path = "lib/wire" }
 dotenvy = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Match Agave's production allocator, including malloc/free calls from linked
+# native dependencies. bm enables this by default and keeps the system allocator
+# available as a reproducible `--no-default-features` control.
+jemallocator = { package = "tikv-jemallocator", version = "=0.6.0", features = [
+    "unprefixed_malloc_on_supported_platforms",
+] }
 # Metrics facade only. We deliberately do NOT pull metrics-exporter-prometheus:
 # its default features drag in hyper + tokio + rustls for the pull listener,
 # which would reintroduce an async runtime in a threads-only process. Instead

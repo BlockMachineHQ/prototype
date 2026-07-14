@@ -422,7 +422,7 @@ impl PrepState {
         let depth = std::env::var("REPLAY_PREP_DEPTH")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(16)
+            .unwrap_or(0)
             .min(64);
         let worker = if depth == 0 {
             None
