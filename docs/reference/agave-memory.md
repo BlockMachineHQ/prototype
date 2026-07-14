@@ -203,15 +203,20 @@ const CRDS_UNIQUE_PUBKEY_CAPACITY: usize = 8192;
 
 `gossip/src/protocol.rs:23`: `MAX_CRDS_OBJECT_SIZE = 928` bytes.
 
-The CRDS table itself is **hard-capped**:
+These constants do **not** imply an `8192 × 928 B` table bound.
+`CRDS_UNIQUE_PUBKEY_CAPACITY` limits unique pubkeys, while one pubkey can own
+multiple indexed vote, epoch-slot, duplicate-shred, and other values;
+`MAX_CRDS_OBJECT_SIZE` is a serialized-object limit, not an in-memory allocation
+size. Secondary indices (`nodes`, `votes`, `epoch_slots`, `duplicate_shreds`,
+`entries`, `records`, `purged`) and the inbound packet buffer add further
+overhead. Treat CRDS memory as a measured runtime quantity; deriving a hard byte
+cap from these two constants is incorrect.
 
-```
-8192 pubkeys × 928 B/value  ≈  7.6 MB
-```
-
-Add secondary indices (`nodes`, `votes`, `epoch_slots`, `duplicate_shreds`, `entries`, `records`, `purged`) and the inbound packet buffer (`GOSSIP_CHANNEL_CAPACITY = 4096` batches, `cluster_info.rs:120`): real footprint is **~200–500MB**.
-
-> **Note for the BlockMachine CLAUDE.md:** the "CRDS keeps growing ~140MB/min" line in our own doc is misleading. CRDS is bounded; what's growing during snapshot download is almost certainly transient allocator pressure or the inbound channel buffer, not the table. Worth correcting.
+> **Resolved/obsolete bm action:** the former "CRDS keeps growing ~140MB/min"
+> diagnosis was never isolated to CRDS and is not a current CRDS-memory claim.
+> The remaining wording in `../design/fast-catchup-bootstrap.md` is preserved
+> only as historical bootstrap discussion. It must not be read as an open action,
+> as evidence of unbounded current growth, or as proof of a 7.6 MB hard cap.
 
 ---
 

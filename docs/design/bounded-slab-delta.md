@@ -48,7 +48,8 @@ storage failure with two faces:
 2. **Throughput regression** — a per-slot 2k-vote-account scan (`gather_recent_timestamps`)
    faulted to the oversized delta once it blew past page cache.
 
-Neither was a fidelity divergence (`bankhash_mismatched=0` for 75,863 slots).
+Neither was a fidelity divergence among the 75,863 oracle-reconciled slots
+(`bankhash_mismatched=0`; P0-1 coverage is not total).
 
 ## Why the delta grew unbounded
 
@@ -70,8 +71,12 @@ hash, fees, sysvars, sigverify, FEC). The storage engine touches none of it — 
 only has to return correct account bytes. So the store is designed to bm's
 *exact* requirements, not agave's generality:
 
-- **Single version per pubkey.** Confirmation-gated linear fork choice hands the
-  store only canonical slots → no MVCC, no version chains, no fork machinery.
+- **Single version per pubkey.** The 52% duplicate-confirmation-style monotone
+  latch hands the store one irreversible bm-selected linear sequence → no MVCC,
+  no version chains, no fork machinery. This is a storage-interface invariant,
+  not a claim that current fork-choice vote inputs prove canonicality; the
+  verified gossip supplement exists, but execution-unverified descendant-block
+  harvest votes leave P0-2 open.
 - **Single writer** (the flush worker), many readers.
 - **Durability is generation-based.** There is no per-write WAL; periodic COW
   generations bound crash replay while keeping the hot write path mmap-only.
@@ -261,7 +266,8 @@ soak proves the lean set is insufficient.
 
 ## Acceptance criteria
 
-- `bankhash_mismatched=0` throughout the soak.
+- `bankhash_mismatched=0` among oracle-reconciled slots throughout the soak
+  (P0-1); this does not close fork-choice-input P0-2.
 - `prepare_slot_ms` stays flat after catch-up; WS1 timestamp cost is in-memory and
   visible through `bm_replay_vote_timestamp_ns_total`.
 - Delta capacity plateaus under hot churn; `capacity_bytes` does not grow linearly

@@ -14,10 +14,11 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | Branch | Commit | Agave | Role / state |
 |---|---|---|---|
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
-| `wip` | `6da63dc` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | Integration baseline: 4.1.1 migration, E0–E2b, D1, 2026-07-09 batches, docs truth pass. |
-| `wip-core` | `b5ea3ca` | 4.1.1 | **Active; host-soaking (`vote-soak`).** Verified gossip-vote supplement: 100 ms CRDS drain, sanitized simple-vote tx sigverify + supported-epoch authorized-signer/window gates, 100 ms tip sampling, idle feed gate rechecks. Launch smoke passed: warm resume, lag 271→0, exact vote-outcome accounting, `mismatched=0` among oracle-reconciled slots. P0-2 remains open because descendant-block harvest votes are still execution-unverified ([report](docs/reports/2026-07-14-verified-gossip-vote-smoke.md)). |
-| `wip-core-norpc` | `ee9b2b2` | 4.1.1 | Merged into `wip-core` (fast-forward); retire once nothing further is pending. |
+| `wip` | this commit (soak code `b5ea3ca`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Integration baseline; early-adopted from `wip-core`.** Includes the core containment fixes, zero-RPC bootstrap, verified gossip-vote supplement, and current dashboard/docs. This was an explicit integration override before every gate below passed; it is not eligible for `main` yet. |
+| `wip-core` | this commit (soak code `b5ea3ca`) | 4.1.1 | Promoted into `wip` by fast-forward; `vote-soak` continues as evidence collection. Launch smoke passed: warm resume, lag 271→0, exact vote-outcome accounting, `mismatched=0` among oracle-reconciled slots. P0-2 remains open because descendant-block harvest votes are still execution-unverified ([report](docs/reports/2026-07-14-verified-gossip-vote-smoke.md)). |
+| `wip-core-norpc` | `6d6517a` (validated code `ee9b2b2`) | 4.1.1 | Merged into `wip-core` (fast-forward); retire once nothing further is pending. |
 | `wip-norpc` | `ca32a9e` | 4.1.1 | Preserved source line for the zero-RPC bootstrap, probe/RPC deletion, and terminal download-progress fix. |
+| `wip-replay-seal` | `6e8a23c` (implementation `d03bc0d`) | 4.1.1 | **Active parallel line.** T1 parallel freeze fold confirmed (~3.3× finalize reduction); T2 per-tx scheduler NO-GO (~5–6% ceiling gap). T3 bounded static prep/harvest/DAG offload + T4 `limit_to_load_programs=false` are implemented and locally green; host A/B is next after `vote-soak` frees the single Jito loopback. Merge only after that validation passes. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
@@ -63,15 +64,29 @@ the existing descendant-block harvest remains the catch-up source. The tip proxy
 also samples at 100 ms (was 5 s), and the idle feed rechecks the gate every 100 ms
 so asynchronous confirmation does not wait for another `SlotComplete`. Unit +
 workspace tests pass. Host `b5ea3ca` warm-resumed at reconciled frontier
-`432735704`, caught lag `271→0`, then held tip at ~2.41 slots/s while the 100 ms
-listener applied verified votes as soon as lag entered the 128-slot window. The
-sample accounted all 664,762 drained votes (`397,833 applied`, `251,451
-out-of-window`, `5,632 unauthorized`, `9,846 unsupported-epoch`) with zero
-sigverify/parse failures, `28,299 matched / 0 mismatched` among
-oracle-reconciled slots, and zero prefetch faults
-([report](docs/reports/2026-07-14-verified-gossip-vote-smoke.md)). This narrows
-but does **not** close P0-2: raw, execution-unverified descendant votes still
-weight the gate. The multi-hour promotion hold remains running.
+`432735704`, caught lag `271→0`, then entered tip hold; the launch evidence is in
+the immutable [smoke report](docs/reports/2026-07-14-verified-gossip-vote-smoke.md).
+
+**Latest aligned `vote-soak` sample: 2026-07-14 00:03:59 UTC, ~61.0 minutes
+running, Nuremberg 12-vCPU AMD EPYC 9645, Jito loopback.** Replay was at
+`432744815`, one slot behind confirmed/heaviest/tip `432744816`, at 2.470 slots/s
+versus 2.473 slots/s; the gate was already released (`gate_waiting=false`) and
+frontier stall was 0.000032 s with one buffered slot. Frontiers were executed
+`432744815`, highest exact-match `432744814`, and durable `432744409`. Listener
+accounting was exact: `6,174,778 drained = 5,577,829 applied + 534,305
+out-of-window + 52,610 unauthorized + 10,034 unsupported-epoch + 0
+sigverify-failed + 0 parse-failed`.
+The warm-resumed store lineage's cumulative bank-hash accounting was also exact:
+`36,204 computed = 36,185 reconciled/matched + 17 explicitly aged-unreconciled
++ 2 pending`, with `cluster_only=0`. The persisted mismatch counter remained zero
+throughout the observed `b5ea3ca` interval (`432735705–432744815`) — i.e. zero
+mismatches among oracle-reconciled slots on that build/range, on the cited
+12-vCPU host and Jito ingress; the cumulative matched total is not build-local.
+Repair insert drops, shred overflow bytes, and prefetch faults were all zero; no
+fatal flag or recent application warning/error was present. Process load was
+~4.40 CPU cores and 25.0 GB RSS. This narrows but does **not** close P0-2: raw,
+execution-unverified descendant votes still weight the gate. The multi-hour
+promotion hold remains running; this ~one-hour sample is not that gate.
 
 **Grafana dashboard v13 now reflects the current trust and liveness surface.**
 The single-instance dashboard promotes `bm_fatal`, executed / latest-exact-match /
@@ -81,6 +96,11 @@ a fake received head, rates a gauge, mixes instances, or floors low-rate ratio
 denominators to one; delta flushes are also distinguished from COW durability.
 Cumulative oracle age-outs remain visible as nonfatal coverage gaps in Fidelity;
 the hero instead warns on oldest-pending age as it approaches the 8192-slot bound.
+
+**`wip-core` was fast-forwarded into `wip` as an explicit early-integration
+override.** The ongoing `vote-soak` was healthy at the latest one-hour aligned
+sample, but the unchecked validation gates below remain unchecked. This is not a
+core-soak pass and does not authorize promotion to `main`.
 
 ## Backlog (living)
 
@@ -129,10 +149,12 @@ later invalidates earlier soak evidence. Checked items roll into the
 persistence architecture, snapshot-trust design, validation runbook, 1000→1001
 run report) and run the §10 gates.
 
-## Promotion gates (wip-core → wip/main)
+## Promotion gates (wip → main)
 
-From [audit §10](docs/reports/2026-07-13-full-implementation-audit.md) — a core
-soak passes only with **all** of:
+From [audit §10](docs/reports/2026-07-13-full-implementation-audit.md) —
+`wip-core` entered `wip` under the explicit early-integration override recorded
+above, not by satisfying this matrix. Promotion from `wip` to `main` remains
+blocked until **all** of:
 
 - [ ] 1. Deterministic suite green (every audit §8 highest-value test, in CI)
 - [ ] 2. Fault-injection matrix green (SIGKILL at every persistence step; Nth-write failures; stage panics → nonzero exit)
@@ -194,7 +216,9 @@ linked reports. Every `mismatched=0` claim = among oracle-reconciled slots (P0-1
 Not scheduled in the Backlog; detailed plans live in the linked docs.
 
 - **S4 cross-slot pipeline** — the ~10–13% feed-dispatch residual; deferred until
-  `wip-core` proves the post-D1 baseline → `docs/design/wip-replay-execute-path.md`.
+  `wip-core` proves the post-D1 baseline. T3's bounded stateless-prep form is
+  implemented on `wip-replay-seal` (`d03bc0d`) but remains host-A/B pending and
+  unmerged → `docs/design/wip-replay-execute-path.md`.
 - **`wip-epoch`** (branch after core soaks): `StakeHistory` boundary write, full
   boundary write-set audit, proactive epoch sigverify extension, E3/E4, the
   audit §6 salvage list (owner-scan fix `a2a342b`, StakesCache line, 1000→1001
@@ -202,7 +226,8 @@ Not scheduled in the Backlog; detailed plans live in the linked docs.
   [core-before-epoch plan](docs/reports/2026-07-13-core-before-epoch-plan.md).
 - **`wip-yellowstone`** (branch after core soaks): Yellowstone-surface egress over
   the `seal_slot` tap (seal precedes exact reconciliation, so verified output must
-  buffer/gate on the oracle-reconciled frontier) →
+  gate each slot on an exact match or maintain a separate contiguous verified
+  frontier; the highest-match gauge is not a release watermark) →
   `docs/design/bm-stream-egress.md` (surface superseded; mechanisms inherited).
 - **SIMD-0232 `custom_commission_collector`** — port only if a soak shows it
   active (fail-loud guard until then) → `docs/design/agave-4.1-migration.md`.

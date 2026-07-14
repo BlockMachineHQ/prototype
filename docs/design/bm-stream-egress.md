@@ -1,4 +1,4 @@
-# bm-stream — confirmed account-state egress + an independent lag/correctness verifier
+# bm-stream — bm-selected account-state egress + an independent lag/correctness verifier
 
 > **Status: PRODUCT LINE, not `wip-core`.** This design is superseded by the future
 > `wip-yellowstone` line's Yellowstone-surface design. That branch should be cut from
@@ -13,23 +13,35 @@
 > 2026-07-10; its unmerged code survives at the **local tag `archive/wip-wire`**
 > (pre-4.1.1 base — expect overlay/driver conflicts when porting the tap wiring).
 >
-> **Correction (2026-07-13 audit, updated 2026-07-14):** the `seal_slot` tap fires
-> **before** oracle reconciliation. Phase 2 now preserves pending validation and
-> prevents a later mismatch from becoming resumable, but it intentionally does
-> not stall execution/seal waiting for exact votes. State served directly from
-> this tap is therefore not oracle-verified; a verified product must buffer/gate
-> on the oracle-reconciled frontier. Fidelity figures in this doc
-> (`bankhash_mismatched=0`) mean zero mismatches among oracle-reconciled slots
+> **Correction (2026-07-13 audit, updated 2026-07-14):** `CONFIRMED` below is a
+> protocol-local name for bm's 52% duplicate-confirmation-style monotone latch,
+> not Solana's ~2/3 `confirmed` commitment. The `seal_slot` tap fires **before**
+> oracle reconciliation. Phase 2 now preserves pending validation and prevents a
+> later mismatch from becoming resumable, but it intentionally does not stall
+> execution/seal waiting for exact votes. State served directly from this tap is
+> therefore not oracle-verified; a verified product must gate each slot on its
+> exact oracle match or maintain a separate contiguous verified frontier. The
+> `bm_replay_oracle_reconciled_frontier` gauge is only the highest exact-match
+> slot and can advance over pending/aged-out gaps, so it is not a release
+> watermark (P0-1). That gate does **not** close P0-2: the
+> verified gossip-vote supplement landed in `b5ea3ca`, but raw descendant-block
+> harvest votes remain execution-unverified and can still weight fork choice. A
+> customer-facing product must close P0-2 or explicitly expose that trust gap; it
+> must not describe oracle-gated output as canonical on that basis alone.
+> Fidelity figures in this doc (`bankhash_mismatched=0`) mean zero mismatches
+> among oracle-reconciled slots
 > (`../reports/2026-07-13-full-implementation-audit.md`).
 
-bm replays mainnet to bit-identical confirmed account state (`bankhash_mismatched=0`
-across the 2026-06-30 soak's 75,863 slots), and the storage soak fix
+bm replays one irreversible, bm-selected linear chain to account state whose
+bank hashes matched across the 2026-06-30 soak's 75,863 oracle-reconciled slots,
+and the storage soak fix
 (`docs/design/bounded-slab-delta.md`) removes the last thing that stopped it holding
 the tip for days. The missing pieces before we can talk to customers are:
 
-1. an **egress** — bm produces confirmed account state internally but serves nothing;
+1. an **egress** — bm produces 52%-latch-selected account state internally but serves nothing;
    there is no way for a customer, or for us, to consume the stream, and
-2. an **independent measurement** — we claim freshness at/ahead of the tip and
+2. an **independent measurement** — we need freshness relative to a provider's
+   confirmed stream, not an unqualified claim about the raw ingest edge, plus
    byte-faithful state, but the bank-hash oracle only proves the *block hash*, not the
    per-account bytes we would hand a customer, and we have no numbers for *lag versus
    a real provider*.
@@ -43,8 +55,9 @@ hard constraint that neither may affect replay performance **in any shape**.
 - **Measure real lag + correctness** against a mainnet confirmed account-stream
   provider (Triton first — we already hold a Triton RPC+WS sub) without buying a
   Geyser stream to start.
-- **Let early customers consume** confirmed account state from bm over a wire we
-  100% own and support.
+- **Let early customers consume** bm's 52%-latch-selected account state over a
+  wire we 100% own and support, with its commitment and trust qualifications
+  explicit.
 - **Zero replay impact.** The egress is opt-in and, when on, provably does not slow
   the replay critical path.
 
@@ -94,7 +107,7 @@ syntax = "proto3";
 package bm.stream.v1;
 
 service AccountStream {
-  // Server-streaming: the complete per-slot write set for confirmed slots.
+  // Server-streaming: complete write sets for slots admitted by bm's 52% latch.
   rpc SubscribeAccounts(SubscribeRequest) returns (stream Update);
 }
 
@@ -102,7 +115,7 @@ message SubscribeRequest {
   repeated bytes owners     = 1;   // 32B program ids; empty = all
   repeated bytes accounts   = 2;   // 32B pubkeys;   empty = all
   uint64 from_slot          = 3;   // 0 = live tail only; backfill is out of scope v1
-  Commitment min_commitment = 4;   // CONFIRMED default
+  Commitment min_commitment = 4;   // bm CONFIRMED default; not Solana confirmed
 }
 
 message Update {
@@ -140,31 +153,37 @@ this proto and gets a typed streaming client in Go/TS/Python/Rust for free.
 
 ### Semantics: complete per-slot write set
 
-Each confirmed slot emits: one `Account` per changed account (the slot's **final**
-value), a zero-lamport `Account` for each deletion (the only way replay removes an
-account), then a `SlotStatus{CONFIRMED}` closing the slot. Because every write —
-including fees, rent, and sysvar updates — flows through `stage_commit`, the emitted
-set is *every* account the slot changed, deduped to its final value. bm-stream is
-therefore **complete by construction**, which a coalescing RPC/WS provider stream can
-never guarantee (see the verifier's completeness check).
+Each slot admitted by bm's 52% latch emits: one `Account` per changed account (the
+slot's **final** value), a zero-lamport `Account` for each deletion (the only way
+replay removes an account), then a `SlotStatus{CONFIRMED}` closing the slot. Because
+every write — including fees, rent, and sysvar updates — flows through
+`stage_commit`, the emitted set is *every* account the slot changed, deduped to its
+final value. bm-stream is therefore **complete by construction for that bm-selected
+slot**, which a coalescing RPC/WS provider stream can never guarantee (see the
+verifier's completeness check).
 
 ### Commitment lifecycle
 
-- **`CONFIRMED`** — emitted at seal (the fork-choice 52% `DUPLICATE_THRESHOLD` gate).
-  This is the v1 stream.
-- **`ROOTED`** — a fast follow, wired from fork-choice `set_root` once slots finalize.
+- **`CONFIRMED`** — emitted at seal (the fork-choice 52% `DUPLICATE_THRESHOLD`
+  latch). This is the v1 stream and is not Solana's ~2/3 `confirmed` commitment.
+- **`ROOTED`** — reserved for a future real Solana-root/finalization signal. The
+  current `ForkChoice::set_root` runs after every locally 52%-latched replay
+  commit; it advances bm's pruning frontier and MUST NOT be surfaced as Solana
+  rooted.
 - **`DROPPED`** — **reserved but should never fire.** bm's fork choice is a monotone
-  latch and the linear replayer never rolls back, so a sealed slot is canonical. The
-  field exists so the wire can express a rollback if the model ever grows one; its
-  *never-firing* is a property the verifier proves empirically (check 3), not an
-  assumption.
+  latch and the linear replayer never rolls back, so a sealed slot is an
+  irreversible member of the bm-selected linear chain. This local storage/stream
+  property does not prove cluster canonicality while P0-2 remains open. The field
+  exists so the wire can express a rollback if the model ever grows one; its
+  *never-firing* is measured by the verifier (check 3), not assumed.
 
 ## The tap — `seal_slot`, zero-copy
 
 `OverlayStore::seal_slot` (`lib/replay/src/overlay.rs:268`) is the commit boundary:
 it drains the slot's complete, deduped `writes`/`deletes` out of `pending.actions`
 into a `FlushRequest` and hands it to the flush worker. The feed calls it only for
-fork-choice-confirmed slots. That is exactly the stream's payload, already in hand.
+slots admitted by bm's fork-choice latch. That is exactly the stream's payload,
+already in hand.
 
 Wiring:
 
@@ -238,7 +257,7 @@ never lands on the replay host. Its only footprint there is one more gRPC subscr
 already bounded by invariants 2–4. It opens three connections:
 
 - **bm-stream** — `SubscribeAccounts` via the generated tonic client: the complete
-  per-slot write set + `SlotStatus`.
+  per-bm-selected-slot write set + `SlotStatus`.
 - **Triton RPC** — a small ureq JSON-RPC client (no tokio) with
   `getAccountInfo` / `getMultipleAccounts` (at `confirmed` + `finalized`) and
   `getSlot`. (Was "extend `bm-rpc`" — that crate is deleted; the zero-RPC rule
@@ -250,32 +269,45 @@ already bounded by invariants 2–4. It opens three connections:
 
 1. **Lag / freshness.** Align bm `SlotStatus{CONFIRMED}` arrival-time vs Triton
    `slotsUpdatesSubscribe.optimisticConfirmation` time for the same slot → p50/p99
-   distribution (not average — soak data shows bimodal timing).
+   distribution (not average — soak data shows bimodal timing). This compares two
+   differently gated commitment surfaces; it does not measure bm against the raw
+   shred-ingest edge.
 2. **Byte-correctness.** For a sampled pubkey set, diff bm's `Account.data` at slot S
    against Triton `getAccountInfo`(S) raw bytes → match rate + first-divergence dump.
    *This is the axis the bank-hash oracle does not cover.* Sample the hard cases: SPL
    token accounts, large program-data accounts, sysvars, freshly-created accounts, and
    zero-lamport closes.
 3. **False-emit / DROPPED safety.** Every slot bm emits `CONFIRMED` must reach Triton
-   `confirmed`/`root`; any gap is a real 52%-gate finding. This is the empirical proof
-   that `DROPPED` never fires.
-4. **Completeness (bm as oracle).** Because bm-stream is complete per slot, assert
+   `confirmed`/`root`; any gap is a real 52%-latch finding. Agreement is empirical
+   evidence, not proof that the fork-choice inputs were trustworthy. The product
+   gate must additionally show that raw, execution-unverified descendant-block
+   harvest votes contributed no fork-choice weight, or explicitly mark the output
+   and report as P0-2-untrusted. Oracle reconciliation cannot satisfy this
+   obligation.
+4. **Completeness (slot write set).** Because bm-stream is complete per slot, assert
    every account Triton reports changed at S appears in bm's slot-S set → catches bm
    *missing* a write. The reverse (did Triton miss one) is unprovable from WS because
    it coalesces; the verifier logs that limit rather than pretending to close it.
 
 ### The 52%-vs-66% honesty
 
-bm commits at 52% `DUPLICATE_THRESHOLD`; Triton `confirmed` ≈ 66% optimistic
-confirmation. bm therefore emits *earlier by construction*, so part of any lag
-advantage is the weaker gate. The verifier reports the threshold delta explicitly and
-never quotes a freshness number without it. Check 3 quantifies the flip side (does the
-weaker gate ever emit a slot the cluster abandons).
+bm's `CONFIRMED` label means its 52% `DUPLICATE_THRESHOLD` latch; Triton
+`confirmed` is Solana's ≈66% optimistic confirmation. bm therefore emits *earlier
+by construction*, so part of any lag advantage is the weaker gate. The verifier
+reports the threshold delta explicitly and never quotes a freshness number without
+it. Historical `bm_replay_lag_slots=0` means zero slot distance to bm's
+then-5-second-sampled gossip-vote tip proxy, not to the raw shred-ingest edge. The
+100 ms sampling cadence landed later in `b5ea3ca`; it removes polling delay but
+does not retroactively strengthen those measurements or remove confirmation depth. Customer
+freshness claims come from the same-slot provider-confirmed comparison in check 1.
+Check 3 quantifies the flip side (does the weaker gate ever emit a slot the cluster
+abandons) and separately reports the unresolved P0-2 trust status.
 
 ### Output
 
-A run report (JSON + optional Prometheus): lag histogram, byte-match rate, false-emit
-count, completeness gaps — the exact artifact to hand a prospect.
+A run report (JSON + optional Prometheus): provider-confirmed lag histogram,
+byte-match rate, false-emit count, completeness gaps, and explicit P0-2
+fork-choice-input trust status — the exact artifact to hand a prospect.
 
 ## Build order
 

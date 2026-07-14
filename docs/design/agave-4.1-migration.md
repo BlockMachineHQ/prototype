@@ -8,6 +8,14 @@ at the tip with `mismatched=0` across 178 k slots
 that build — coverage is not total, and replay config still carries a P1 parity bug:
 `limit_to_load_programs: true` at `driver.rs:1384` where Agave replay uses `false`.
 See `../reports/2026-07-13-full-implementation-audit.md`, P0-1 + §5.)*
+*Terminology: historical `lag=0` means zero slot distance to bm's then-5-second-
+sampled gossip-vote tip proxy, not to the raw shred-ingest edge. The 100 ms
+sampling/listener cadence landed later in `b5ea3ca`; it removes polling delay but
+does not retroactively strengthen this evidence or remove the 52% latch's depth. The migration
+soak validates replay on one irreversible bm-selected linear chain; it does not
+prove canonicality. `b5ea3ca` later added a verified gossip-vote supplement, but
+raw descendant-block harvest votes remain execution-unverified (P0-2). Oracle
+reconciliation (P0-1) is a separate product trust gate and does not fix P0-2.*
 **Touches:** `Cargo.toml` (all agave pins + a new `[patch.crates-io]`), `Cargo.lock`,
 `lib/replay/src/driver.rs`, `lib/replay/src/feed.rs`, `lib/shred/src/prefilter.rs`,
 `bin/bm/src/leaders.rs`; plus a one-function fork of agave
@@ -28,7 +36,8 @@ streamer, runtime-transaction, program-runtime, lattice-hash, leader-schedule,
 vote, …) → 4.1.1, plus every code adaptation the API deltas force.
 
 **Out of scope (deliberately deferred):**
-- The `wip-replay-epoch` line (epoch-boundary rewards/feature-activation). This
+- The historical `wip-replay-epoch` line (epoch-boundary rewards/feature-activation;
+  since rebased through `wip-replay-epoch-41`, merged, and deleted). This
   migration branched off `wip`, **not** `wip-replay-epoch`, to keep the crate bump
   isolated — the migration's whole risk surface is bank-hash divergence, and mixing
   it with in-flight epoch work would give a divergence two possible causes.
@@ -41,7 +50,7 @@ vote, …) → 4.1.1, plus every code adaptation the API deltas force.
 | Thing | Where |
 |---|---|
 | bm migration branch | `wip-replay-4.1` (off `wip`), worktree `prototype-4.1` |
-| agave 4.1 reference | worktree `/Users/aniket/Projects/Solana/agave-4.1` @ tag `v4.1.1` |
+| agave 4.1 reference | worktree `/Users/aniket/Projects/Solana/agave-4.1` on `bm-4.1-shred-exports` @ `d0c32ce4` (no `v4.1.1` tag exists there) |
 | agave fork (the patch) | `github.com/BlockMachineHQ/agave` branch `bm-4.1-shred-exports` @ `d0c32ce4` |
 
 The fork carries a **single additive commit** (+25 lines in `ledger/src/shred.rs`,

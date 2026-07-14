@@ -1,202 +1,49 @@
 # BlockMachine — `bm` substrate prototype
 
-> **A mainnet snapshot and a live shred stream go in. Bit-faithful Solana account
-> state — pinned to the cluster tip, in one Rust process on a commodity box —
-> comes out.**
+> **A mainnet snapshot and a live shred stream go in. One thread-based Rust
+> process builds persistent account state and replays the selected chain through
+> `solana-svm`.**
 
-From a **wiped disk to caught-up at the live mainnet tip in ~40 minutes**, `bm`
-then **holds `replay_lag_slots = 0`** while replaying slots **byte-identical to
-agave 4.1.1** — cross-checked *for free* against the bank hashes carried in
-cluster vote transactions, with **zero mismatches among oracle-reconciled slots**
-across hundreds of thousands of consecutive slots (coverage is not total: exact
-reconciliation is bounded and explicitly counted — see the
-[2026-07-13 implementation audit](docs/reports/2026-07-13-full-implementation-audit.md),
-P0-1). One thread-based Rust process. No validator, no RocksDB blockstore, no
-tokio in the hot path.
-
-### By the numbers — host-measured, 12-core box, live mainnet
-
-| | |
-|---|---|
-| **Bank-hash mismatches** | **0 among oracle-reconciled slots** — bit-faithful to agave 4.1.1 on the soaked builds (incl. a **~20.5 h / 178 k-slot** cold-start promotion soak); reconciliation coverage is not total ([audit P0-1](docs/reports/2026-07-13-full-implementation-audit.md)) |
-| **Epoch boundaries** | **known non-core edge** — E0–E2 ingest/reward work reaches the boundary, but the first boundary-bank-hash validation exposed a missing `StakeHistory` sysvar write; `wip-core` treats epoch continuation as out of scope |
-| **Block verification** | **PoH entry-hash chain + tick structure + signatures**, verified overlapping execute (agave `confirm_slot_entries` parity) |
-| **Tip tracking** | **holds `lag = 0`** at the live tip on Jito ShredStream; transient tx spikes absorbed with bounded **~70-slot** wobbles (vs a prior 7.8 k excursion) |
-| **Wiped disk → live** | **~25–40 min** to `lag = 0` at the tip — download-bound; the replay **catch-up itself is ~10–15 min** (the rest is the one-time snapshot download) |
-| **Replay throughput** | catch-up **~3.5–4.5 slots/s**, paces the cluster at the tip; the serial verify prefix collapsed 125 ms → ~10–40 ms/slot (S1) |
-| **State served** | **1.13 B accounts** / ~462 GB, from a lock-free mmap store (no RocksDB) |
-| **Bootstrap** | **~470 GB** decoded **fully overlapped** under the download — the archive *never lands on disk* |
-| **Footprint** | **~7 GiB** real RAM, **no swap**, ~4.5 / 12 cores busy |
-| **Surface** | **one Rust binary** — no validator, no shred blockstore, no tokio hot path |
-
-<sub>Host-measured on a 12-core mainnet box; full run logs + methodology in
-[`docs/reports/`](docs/reports/).</sub>
+`bm` streams a Solana snapshot into a persistent mmap'd `AccountsStore`
+(immutable append-vec base + bounded slab/free-list delta), builds the leader
+schedule from frozen epoch stakes, ingests and repairs shreds, and replays
+completed slots. It has no validator voting, RocksDB shred blockstore, or tokio
+hot path, and it makes no JSON-RPC calls.
 
 ---
 
-A Rust workspace prototype that turns a Solana snapshot + live shred stream into
-**bit-faithful replayed account state** on commodity hardware. In one process it
-downloads a snapshot into a persistent mmap'd `AccountsStore` (immutable snapshot
-append-vec base + a bounded slab/free-list delta), builds the leader
-schedule from the snapshot's frozen epoch stakes, ingests shreds (gossip → receive
-→ prefilter → sigverify → FEC decode → resident shred ring), pulls the chain forward
-with UDP **repair**, and **replays** completed slots through `solana-svm` —
-computing a per-slot bank hash that is cross-checked, for free, against the bank
-hashes carried in replayed vote transactions.
+The replay path reproduces agave's protocol mechanics within the supported epoch:
+shreds flow through gossip/Jito receive → prefilter → sigverify → FEC decode →
+resident shred ring, UDP **repair** fills gaps, and computed bank hashes are
+retained for cross-checking against hashes carried in successfully executed vote
+transactions. Hashes that receive sufficient oracle coverage are reconciled;
+those still uncovered at the explicit retention bound age out visibly rather
+than being treated as verified. Exact reconciliation coverage is bounded and counted
+([audit P0-1](docs/reports/2026-07-13-full-implementation-audit.md)); a reconciled
+mismatch is fatal.
 
-It is **not a validator**: no voting, no turbine retransmit, no shred blockstore,
-no snapshot production. It **is** a confirmed-commitment linear replayer:
-vote-driven, confirmation-gated **fork choice** (a slot-keyed
-`HeaviestSubtreeForkChoice` minus Tower) commits only the cluster-confirmed
-canonical chain, skipping dead/abandoned branches and cluster-skipped slots by
-construction. ("Confirmed" here is bm's **52% duplicate-confirmation latch**, not
-Solana's ~2/3-stake `confirmed` commitment level.) Shreds arrive over turbine (gossip-advertised TVU) or, optionally,
-a **Jito ShredStream** loopback (`--ingress jito`).
+It is **not a validator**: no voting, turbine retransmit, shred blockstore, or
+snapshot production. It is a confirmation-gated linear replayer: a slot-keyed
+`HeaviestSubtreeForkChoice` minus Tower commits the child released by bm's **52%
+duplicate-confirmation latch**. That is bm's duplicate-confirmed canonical
+selection, not Solana's ~2/3-stake `confirmed` commitment level. Verified gossip
+votes now supplement the gate, but raw votes harvested from not-yet-executed
+descendant blocks remain a catch-up input, so canonical-chain verification P0-2
+is only partially mitigated. Shreds arrive over turbine (gossip-advertised TVU)
+or an optional **Jito ShredStream** loopback (`--ingress jito`).
 
-## Status
+## Status and branches
 
-Validated on a mainnet host (12-core Nuremberg box) from snapshot slot
-`427640926`/`428093711`:
+[`PROGRESS.md`](PROGRESS.md) is the single owner of current branch heads, running
+soaks, acceptance gates, known-broken dispositions, and the living backlog. Do
+not infer current branch/soak state from this stable README; the branch model and
+promotion flow are described in [`CLAUDE.md`](CLAUDE.md).
 
-- **Fidelity**: every oracle-reconciled slot matches the cluster bank hash —
-  `bm_bankhash_mismatched_total = 0` on every soaked build to date. Coverage is
-  not total: execution and exact reconciliation are separate frontiers. Computed
-  hashes now survive replay-root pruning and clean/unclean restart, but an
-  unreconciled hash reaching the explicit 8192-slot retention bound increments
-  `bm_bankhash_computed_unreconciled_total`
-  ([audit P0-1](docs/reports/2026-07-13-full-implementation-audit.md)). A
-  reconciled mismatch is
-  fatal (the feed halts like agave's `freeze_and_verify_bank_hash`). The baseline
-  is **agave 4.1.1** (migrated from 4.0.0-beta.7 via the `BlockMachineHQ/agave`
-  fork that re-exposes the Bank-sealed shred internals): a ~20.5 h Jito cold-start
-  soak held `lag=0` with `mismatched=0` across **178 k slots**
-  ([report](docs/reports/2026-07-09-agave-4.1-jito-soak.md)).
-- **Epoch boundaries**: E0–E2 on `wip` made replay reach and attempt boundary
-  execution (swappable per-epoch `EpochContext`, cross-boundary shred ingest,
-  partitioned epoch rewards incl. the delayed-commission snapshot). A live 998→999
-  crossing advanced with `mismatched=0` before halting loud on the then-unported
-  E2b guard ([report](docs/reports/2026-07-08-epoch-boundary-live-soak.md)). The
-  later 1000→1001 attempt was the first boundary slot whose bank hash was actually
-  computed; it halted fatally because BM missed Agave's boundary `StakeHistory`
-  sysvar write. That is correct fail-loud behavior and is now explicit
-  `wip-epoch` scope, not part of the `wip-core` stabilization target
-  ([design](docs/design/epoch-boundary-replay.md)).
-- **Fork choice**: vote-driven, confirmation-gated selection commits only the
-  cluster-confirmed canonical child of the frontier (agave's 52%
-  `DUPLICATE_THRESHOLD`), so dead/abandoned branches and cluster-skipped slots are
-  never replayed.
-- **Replay throughput**: **~3.45 slots/s** (host-measured, 12 cores) — *above* the
-  cluster's ~2.5/s production rate, so a cold-start gap closes. On 2026-06-29 a fresh
-  **Jito cold-start reached and HELD `replay_lag_slots = 0`** at the tip (zero
-  mismatches)
-  ([`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md)).
-  The catch-up plumbing is robust — repair takes over from the spool seed cleanly,
-  no hard stall. The decisive throughput win was W2, a base read
-  cache (agave's `ReadOnlyAccountsCache`): account loads were 87% of SVM execute
-  time, and an 88%-hit cache cut that to ~22%, lifting replay from ~0.8 → ~3.45
-  slots/s (atop the dependency-level parallel scheduler), all with `mismatched=0`.
-  **S1 then collapsed the serial verify prefix** (sig-verify moved off the critical
-  path to overlap execute, alongside the new PoH/tick verification): the 125 ms/slot
-  `sanitize_verify` prefix fell to ~10–40 ms, and **S2 moved commit onto the handler
-  threads**. A ~19 h / 170 k-slot soak held `lag = 0` at the tip with `mismatched = 0`
-  and **absorbed heavy-traffic spikes with bounded ~70-slot wobbles** — vs a prior
-  7.8 k-slot excursion — with the death spiral gone
-  ([report](docs/reports/2026-07-05-wip-replay-s1-s2-soak.md)). **D1 then removed
-  the commit path's parent reads** (parent state captured at SVM load via the
-  agave `inspect_account` port — ~13% of all store reads deleted, one bankhash-lock
-  acquisition per entry). The residual serial cost is the **~10–13% feed-dispatch
-  loop**, the target of the next lever (**S4**, a cross-slot pipeline) to widen
-  the sustained-heavy margin.
-- **Repair**: decoupled and pool-scaled (per-tick budget grows with the verified-peer
-  pool); a single steady-state config coexists with replay. There is **no
-  bootstrap-phase repair** — the `[snapshot, tip]` interior is un-repairable during
-  the download, so the spool + post-handoff repair carry catch-up
-  ([design](docs/design/continuous-spool-to-tip.md)).
-- **Resumable**: clean restart resumes from the final lattice checkpoint in **~9 s**.
-  Periodic COW generations (default threshold: 512 slot IDs) pin referenced delta
-  locations against reuse/unlink, so `kill -9` restores the last generation and
-  replays the bounded later suffix (the flush queue can add 64 sealed blocks;
-  skipped slots widen slot-ID distance). The serialized state envelope is
-  checksummed and identity-bound; invalid dirty state falls back to the immutable
-  base, while clean corruption fails loud. Clean and literal-SIGKILL recovery are
-  host-smoked at 3.17–4.22 s reopen
-  ([report](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md)); the exhaustive
-  fault matrix remains.
-- **Bootstrap**: a **pure-pipe streaming extract** (the `.tar.zst` never lands on
-  disk; ~470 GB decode fully overlaps the download, ~20 min off acquisition) that
-  **re-resolves the freshest incremental after the full extracts** (+1.7–3.2 k slots
-  of head-start, dodging the discovery-incremental 404). On the zero-RPC line,
-  the manifest is handed to the spool mid-stream for the frozen leader schedule,
-  while the gossip vote-tip proxy anchors its prefilter; `bm` makes no JSON-RPC
-  calls. Cold-start-to-live ≈ **~40 min** from a wiped disk
-  ([`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md)).
-
-W1 (lattice-once-at-freeze) + W2 (base read cache) + W4 (the unified scheduler)
-have landed and are host-validated; S1/S2/D1 then moved verification and commit off
-the feed critical path. The remaining throughput work is deliberately sequenced
-after a `wip-core` soak: first prove the plain confirmed replay core, then decide
-whether to branch into S4, epoch completion, or Yellowstone product work. The
-agave-faithful path to more headroom is analysed in
-[`docs/design/agave-parity-throughput.md`](docs/design/agave-parity-throughput.md).
-
-## Core-first branch plan
-
-The next stabilization target is **`wip-core`**, cut from `wip` and intentionally
-excluding both Yellowstone and new epoch-boundary implementation work. `wip-core`
-is the plain confirmed-replay substrate: snapshot/extract, mmap base+bounded delta,
-Jito/turbine ingest, repair, resident shred ring, SVM replay, fork choice, bank-hash
-oracle, read cache, scheduler, D1, and all landed replay/storage/repair optimizations.
-
-Epoch continuation remains acknowledged but out of scope for `wip-core`: the known
-1000→1001 failure is a missing `StakeHistory` boundary sysvar write plus associated
-boundary-write audit work. Yellowstone streaming and processed speculation are also
-out of scope. After `wip-core` soaks cleanly, branch either `wip-epoch` from it for
-`StakeHistory`/E3/E4, or `wip-yellowstone` from it for serving.
-
-## Progress tracker
-
-Landed + host-validated:
-
-- [x] Snapshot acquisition — streaming pure-pipe extract (archive never lands on disk)
-- [x] mmap account store — immutable base + **bounded slab/free-list delta** (no RocksDB)
-- [x] Leader schedule from frozen epoch stakes; TVU substrate (prefilter/sigverify/FEC)
-- [x] Incremental lattice bank hash — byte-identical to agave 4.1.1
-- [x] Free vote oracle — cluster-attested vs computed hash; mismatch = fatal halt
-- [x] Vote-driven confirmation-gated fork choice (52% subtree latch)
-- [x] Dependency-level parallel replay + W1 lattice-at-freeze + W2 base read cache
-- [x] **W4 — continuous-dataflow unified scheduler** (`a96553d`, default-on; `mismatched=0`); its serial-commit gap was closed by S2
-- [x] Repair decoupling (pool-scaled budget, redundancy, probe-first)
-- [x] Jito ShredStream ingress; resumable replay from a lattice checkpoint
-- [x] **Bounded delta soak — 24 h / 112 k slots, 98.8% slot reuse, `mismatched=0`**
-- [x] **Frontier-anchored resident shred ring** — RAM working set + disk prefetch-overflow + repair aligned to the frontier, so replay never starves ([design](docs/design/frontier-anchored-shred-ring.md); validated 2026-07-05: `window_bytes=0`, `prefetch_faults=0` under a 7.8k-slot excursion + repair-only ~103k-slot catch-up)
-- [x] **S1 — verify-overlap + PoH/tick parity** — sig-verify moved off the serial prefix, PoH entry-hash chain + `verify_ticks` added (1:1 gaps closed); the 125 ms/slot `sanitize_verify` prefix collapsed to ~10–40 ms
-- [x] **S2 — commit off the feed critical path** — commit runs on the handler threads (byte-identical by the scheduler's disjoint-dispatch discipline)
-- [x] **S3/S5/F3** — read-cache 4 GiB default, `feed_dispatch_ns` instrumentation, fail-loud protocol defaults
-- [x] **wip-replay S1+S2 soak — ~19 h / 170 k slots, `mismatched=0`, held tip; transient spikes absorbed with bounded ~70-slot wobbles** ([report](docs/reports/2026-07-05-wip-replay-s1-s2-soak.md))
-- [x] **agave 4.0.0-beta.7 → 4.1.1 migration** — whole stack from the `BlockMachineHQ/agave` fork (`bm-4.1-shred-exports`, re-exposes the Bank-sealed FEC `recover`); **~20.5 h / 178 k-slot promotion soak, `mismatched=0`** ([design](docs/design/agave-4.1-migration.md), [report](docs/reports/2026-07-09-agave-4.1-jito-soak.md))
-- [x] **Epoch-boundary line E0–E2** — swappable per-epoch `EpochContext`, cross-boundary ingest + `advance_epoch`, partitioned epoch rewards (incl. the E2b prior-epoch commission snapshot); live 998→999 crossing advanced with `mismatched=0`, while the later 1000→1001 boundary-bank-hash attempt exposed the missing `StakeHistory` sysvar write that is now `wip-epoch` scope ([design](docs/design/epoch-boundary-replay.md), [report](docs/reports/2026-07-08-epoch-boundary-live-soak.md))
-- [x] **2026-07-09 cleanup/contention audit + hot-path batches** — overlay incremental eviction index, RS-recovery outside the window mutex, bounded repair→decode hand-off (decode is the single window inserter), Zone-H promotions off the feed thread ([audit](docs/reports/2026-07-09-cleanup-audit.md))
-- [x] **D1 — parent capture at load** — `inspect_account` port (agave `accounts_lt_hash.rs`) captures each writable account's pre-slot state during SVM loading, deleting the commit path's parent `store.get`s (~13% of all store reads)
-- [x] **Phase-2 crash/oracle containment** — three explicit frontiers, persisted pending oracle state, transactional schema-v8 COW store, base jump sidecars, clean + literal-SIGKILL host smoke ([report](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
-
-In flight / next:
-
-- [ ] **`wip-core` soak** — prove plain confirmed replay first: fresh cold start, catch-up, tip hold, repair-only recovery, clean resume, and explicit safe handling of the known epoch-boundary edge
-- [ ] **`wip-core-norpc` basic merge gate** — exact combined build: zero-RPC cold bootstrap, catch-up to `lag=0`, 30-minute tip hold, clean shutdown + warm resume, zero fatal/mismatch
-- [ ] S4 — W5 cross-slot pipeline (defer until `wip-core` proves the post-D1 replay baseline and metrics justify the extra pipeline state)
-- [ ] Fidelity: block cost-limit check (**deferred** — the old "blocked: `loaded_accounts_data_size` is `pub(crate)`" rationale is obsolete; the accessor is public in 4.1.1). The full parity backlog (status cache, tx-admission checks, verified fork-choice votes, `limit_to_load_programs=false`, epoch-stake callbacks) is in the [2026-07-13 audit](docs/reports/2026-07-13-full-implementation-audit.md)
-- [ ] Epoch continuation — later `wip-epoch` branch from `wip-core`: `StakeHistory` sysvar write, full boundary write audit, E3 feature activation, E4 epoch-stake + leader-schedule recompute
-- [ ] Complete the schema-v8 persistence fault matrix and final-head long churn;
-  sidecar reopen plus clean/literal-SIGKILL recovery have passed the first host smoke
-- [ ] Serving layer — later `wip-yellowstone` branch from `wip-core`: Yellowstone `geyser.proto` egress over the `seal_slot` tap + a processed-commitment tip hybrid. Seal intentionally precedes exact reconciliation, so verified output must buffer/gate on the oracle-reconciled frontier rather than serve directly from the tap.
-
-**Shred-window liveness — fixed.** The old disk-backed, single-`Mutex` window
-death-spiralled when replay fell behind (O(N)-under-lock + page-cache eviction) —
-bit-faithful (`mismatched=0`) but losing cluster pace
-([RCA](docs/reports/2026-07-04-shred-window-lock-contention-death-spiral.md)). The
-frontier-anchored resident ring (above) removes both amplifiers by construction and
-was host-validated on 2026-07-05 under an even deeper stress
-([report](docs/reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md)).
+Capability history and host evidence live in
+[`docs/reports/`](docs/reports/), indexed by
+[`docs/reports/changelog.md`](docs/reports/changelog.md). The durable mechanism
+and fidelity gaps are summarized in [`CLAUDE.md`](CLAUDE.md) and the
+[implementation audit](docs/reports/2026-07-13-full-implementation-audit.md).
 
 ## Build & run
 
@@ -235,15 +82,41 @@ shreds to that port); gossip stays up for repair peers + `shred_version`. See th
 
 `bm` serves a Prometheus pull endpoint at `--metrics-bind` (env `BM_METRICS_BIND`,
 default `0.0.0.0:9100`, path `/metrics`) via the hand-rolled, tokio-free
-`bm-metrics` crate. Key signals: `bm_phase`, `bm_replay_slots_per_sec`,
-`bm_replay_lag_slots`, `bm_bankhash_matched_total` / `_mismatched_total` (must
-stay 0), `bm_repair_*` effectiveness, and the per-stage replay profile. See the
+`bm-metrics` crate.
+
+The slot gauges describe different edges:
+
+- `bm_ingest_live_tip_slot` is the highest raw shred slot observed by prefilter.
+- `bm_tip_slot` is the conservative, monotone gossip-vote tip estimate; its
+  support is exposed by `bm_tip_recent_voters`, `bm_tip_support_voters`, and
+  `bm_tip_support_stake_fraction`.
+- `bm_forkchoice_confirmed_tip` and `bm_forkchoice_heaviest_tip` describe bm's
+  52% latch and heaviest tracked branch.
+- `bm_replay_executed_frontier`, `bm_replay_oracle_reconciled_frontier`, and
+  `bm_replay_durable_frontier` separate execution, the highest exact-match slot,
+  and durable persistence. The oracle value is not a proof of gap-free coverage:
+  pending and explicitly aged-out unreconciled hashes can exist below it.
+
+`bm_replay_lag_slots` is measured against `bm_tip_slot`, not the raw shred edge.
+The ingest, tip-proxy, fork-choice, and replay gauges update at different cadences,
+so values from one asynchronous scrape must not be subtracted as if they were an
+aligned sample. The 100 ms CRDS polling and idle-gate cadence removes avoidable
+polling and wakeup delay; it does not remove intrinsic validator-vote or 52%
+confirmation depth.
+
+The verified listener reports
+`bm_votelistener_{drained,sigverify_failed,parse_failed,unauthorized,unsupported_epoch,applied,out_of_window,heartbeat}_total`.
+Gate diagnostics include `bm_replay_gate_waiting`,
+`bm_replay_harvest_window_buffered`, and
+`bm_replay_first_gap_above_frontier`. Fidelity signals include
+`bm_bankhash_{computed,reconciled,matched,mismatched}_total` (mismatches must stay
+zero), unreconciled-retention counters, and `bm_fatal{reason}`. See the
 **Observability** section of [`CLAUDE.md`](CLAUDE.md) for the full catalogue.
 
 ## Workspace layout
 
 ```
-bin/bm/             single substrate binary (straight-line phases, thread-based)
+bin/bm/             single substrate binary (five lifecycle phases; concurrent bootstrap lanes)
 lib/gossip/         ClusterInfo + GossipService wrapper
 lib/snapshot/       discover / fetch / unpack a snapshot into the store base
 lib/store/          mmap AccountsStore: snapshot append-vec base + bounded slab/free-list delta

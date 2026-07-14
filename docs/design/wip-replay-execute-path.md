@@ -1,12 +1,16 @@
 # Replay execute-path overhaul: make replay never the bottleneck, then 1:1 agave
 
 > **Status: S1+S2+S3+S5+F3 LANDED on `wip` and soaked** (~19 h / 170 k slots,
-> `mismatched=0`, held tip — `docs/reports/2026-07-05-wip-replay-s1-s2-soak.md`).
-> **S4 is designed but deferred behind `wip-core`.** The immediate next work is to
-> stabilize the plain confirmed replay substrate with all landed optimizations: fresh
-> cold start, catch-up, tip hold, repair-only recovery, clean resume, and explicit safe
-> handling of the known epoch-boundary edge. Only after that soak should S4 be scoped
-> from fresh measurements. **F2 remains deferred** (the "blocked" rationale below is
+> zero mismatches among oracle-reconciled slots; held the then-5-second-sampled
+> gossip-vote tip proxy, not the raw ingest edge —
+> [`2026-07-05` report](../reports/2026-07-05-wip-replay-s1-s2-soak.md)).
+> The verified gossip-vote supplement landed on active `wip-core` at `b5ea3ca`
+> ([launch smoke](../reports/2026-07-14-verified-gossip-vote-smoke.md)), but raw,
+> execution-unverified descendant-block harvest remains the catch-up source, so
+> P0-2 remains open. **The bounded stateless-prep form of S4/T3 is implemented on
+> `wip-replay-seal` at `d03bc0d`, locally green, and host-A/B pending; it is not
+> merged into `wip-core`/`wip`.** The parallel line also carries the first T4
+> rider, `limit_to_load_programs=false`. **F2 remains deferred** (the "blocked" rationale below is
 > obsolete — `loaded_accounts_data_size()` is public in the 4.1.1 SVM, 2026-07-13
 > audit §5); epoch-boundary completion
 > is its own future `wip-epoch` line.
@@ -18,10 +22,10 @@
 
 **Replay must never be the bottleneck.** Replay slots/s must comfortably clear the
 cluster's *peak* production rate, so a sudden tx-volume burst can never open a lag
-that knocks bm off the confirmed tip. Today replay paces the cluster at ~2.45
-slots/s with **no reliable margin** — the 2026-07-05 soak opened a **7,858-slot**
-lag under a heavy-traffic region before recovering
-(`docs/reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md`). That margin,
+that knocks bm off the selected tip. In the historical 2026-07-05 measurement,
+replay paced the cluster at ~2.45 slots/s with **no reliable margin** and opened a
+**7,858-slot** lag under a heavy-traffic region before recovering
+([2026-07-05 report](../reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md)). That margin,
 not a cold-start gap, is the problem this line solves.
 
 Secondarily, the line closes bm's **intra-epoch 1:1 agave fidelity gaps** — the
@@ -39,9 +43,10 @@ to `wip` until it survives a soak.
 
 ## The measurement this plan is built on
 
-A live 180,059-slot soak (Jito ingress, 12 cores, at the confirmed tip,
-`mismatched=0` across 179,743 matched slots, replay 2.45 slots/s pacing cluster
-2.43) gives the per-slot serial wall — cumulative `bm_replay_*_ns_total` ÷ slots:
+A live 180,059-slot soak (Jito ingress, 12 cores, at bm's 52%-latched tip proxy,
+zero mismatches across 179,743 oracle-reconciled slots, replay 2.45 slots/s
+pacing the then-5-second-sampled gossip-vote proxy at 2.43) gives the per-slot
+serial wall — cumulative `bm_replay_*_ns_total` ÷ slots:
 
 | stage | ms/slot | overlaps execute today? | lever |
 |---|---|---|---|
@@ -196,7 +201,13 @@ moved off the wall.
 and adds burst headroom (a tx spike touches more cold accounts). Cheap, pure tuning;
 measure hit-rate + load-fraction vs RAM footprint. No fidelity surface.
 
-### S4 — W5 cross-slot pipeline (the off-tip spike absorber) — DEFERRED until `wip-core` passes
+### S4/T3 — bounded cross-slot static prep — IMPLEMENTED on `wip-replay-seal` (`d03bc0d`), host A/B pending
+
+> The implementation follows the constrained form below: only state-independent
+> deshred/static sanitize/block verification, descendant-vote parsing, and DAG
+> measurement move to bounded workers. Exact ALT/lock work remains after the real
+> child is selected and prepared; execute/commit/freeze stay serial across slots.
+> It is locally green but unmerged until the host A/B and `wip-core` gates pass.
 
 The remaining serial phases — `finalize_slot` (21.5 ms), `prepare_slot` (14 ms),
 `take_slot` (5.4 ms) — do not overlap execute. bm's chain is a single linear fork,
@@ -205,7 +216,7 @@ speculation): while slot N executes, slot N+1's take_slot/deshred/sanitize/verif
 run and slot N−1's finalize/flush drain. Slot N+1's *transactions* still never
 execute before N commits, so it stays 1:1.
 
-**Why it is gated, not implemented yet (two hard reasons):**
+**Historical constraints that shaped the bounded implementation:**
 
 1. **The premise must be re-measured after S2.** S1 moved sig-verify off the serial
    prefix and S2 took commit off the feed thread — both change where the wall goes.
@@ -253,13 +264,13 @@ handler threads, the audit batch already collapsed the S2 lock cost to ~2
 acquisitions per entry, and moving commit back onto the feed thread would grow the
 very `feed_dispatch` residual S4 targets.)
 
-**Sequencing update (2026-07-13):** S1+S2+D1 are already on `wip`. Do not build S4
-next. First cut `wip-core` from `wip` and soak the current baseline, including every
-landed replay/storage/repair optimization. Once `wip-core` proves fresh cold start,
-tip hold, repair-only recovery, clean resume, and safe epoch-boundary behavior, re-scope
-S4 against fresh `feed_dispatch_fraction`, `sanitize_verify_ns`, and true-DAG metrics.
-It may shrink to deshred/prep prefetch, or grow into driver double-buffering, depending
-on what the wall actually looks like.
+**Sequencing update:** S1+S2+D1 are on `wip`; `wip-core` is the active
+stabilization line; and the bounded T3 implementation is isolated on
+`wip-replay-seal` pending host A/B. It does not enter `wip` until `wip-core`
+promotes. Any expansion beyond stateless prep still requires fresh
+`feed_dispatch_fraction`, `sanitize_verify_ns`, and true-DAG evidence. Live
+branch state remains in
+[`PROGRESS.md`](../../PROGRESS.md).
 
 ### Interleaved fidelity (rides alongside S1–S4)
 
@@ -268,26 +279,21 @@ on what the wall actually looks like.
   `loaded_accounts_data_size()` accessor is public in the 4.1.1 SVM, so a faithful
   port is unblocked; it stays deferred as a non-hash gate.)*
   A faithful port of agave's `check_block_cost_limits` uses
-  `CostModel::calculate_cost_for_executed_transaction`, which needs each tx's
-  **actual `loaded_accounts_data_size`**. In agave that value is surfaced only via
-  the `Bank` commit path (`TransactionCommitResult.loaded_account_stats`); on the
-  raw SVM `ProcessedTransaction` the underlying `LoadedTransaction` field is
-  `pub(crate)` (agave `svm/src/account_loader.rs`), so bm — which drives the SVM
-  directly, not through a `Bank` — cannot read it without extra SVM plumbing. Using
-  the *estimated* `CostModel::calculate_cost` instead would be an approximate port,
-  which fidelity discipline forbids. Since this is a **non-bank-hash** gate (the
-  vote oracle already catches any hash divergence) that **never fires on honest
-  cluster blocks**, and computing per-tx cost on the hot path works against the
-  speed-first goal, it is deferred until either the SVM exposes the loaded-size or
-  a faithful, off-critical-path derivation is available. Tracked as a known 1:1 gap.
+  `CostModel::calculate_cost_for_executed_transaction` with each tx's **actual
+  `loaded_accounts_data_size`**. The 4.1.1 accessor is public, so this port is no
+  longer blocked; the old `pub(crate)` rationale was pre-4.1. Using estimated
+  cost would still be an approximation and is forbidden. F2 remains unported and
+  deferred as a non-bank-hash admission gate, tracked as a known 1:1 gap.
 - **F3 — harden fragile defaults** (audit group B): read `Rent` from the snapshot
   sysvar/manifest instead of `Rent::default()` (`driver.rs:476`); fail loud on an
   empty blockhash window instead of `Hash::default()` (`driver.rs:638`); assert the
   burn percent (`fees.rs:27`); tighten `TransactionProcessingConfig`
   (`driver.rs:676`). Each: fail-loud if the real value is unavailable, per Fidelity
   discipline.
-- **Fresh 4.1 audit backlog before promotion:** fork-choice vote harvest should count
-  only verified descendant votes; tx sanitize/check-stage parity needs the Agave
+- **Fresh 4.1 audit backlog before promotion:** the verified gossip-vote supplement
+  landed on `wip-core`, but the raw descendant-block harvest remains
+  execution-unverified and is still the catch-up source (P0-2); tx
+  sanitize/check-stage parity needs the Agave
   `Bank::verify_transaction_with_serialized_message` gates (tx-v1, serialized size,
   duplicate/status-cache/lock behavior); `TransactionProcessingConfig` must be checked
   against Agave replay's `limit_to_load_programs=false`; and `StoreCallback` must
@@ -311,14 +317,12 @@ bit-faithful within the snapshot epoch.
 
 ## Out of scope (own line)
 
-**Epoch-boundary multi-epoch fidelity** (audit gap #4). Today `feature_set`,
-`epoch_stakes`, `epoch_total_stake`, and `rent` are fixed once at construction
-(`driver.rs`), so replay cannot proceed into a new epoch — the next epoch's shreds
-don't even sigverify against the frozen leader schedule. Full support = an agave
-`Bank::new_from_parent` epoch-crossing port: partitioned epoch rewards, boundary
-feature activation, epoch-stake + leader-schedule recompute, rent collection. This is
-large and architectural; it gets its own `wip-replay-epoch` line +
-`epoch-boundary-replay.md`.
+**Epoch-boundary multi-epoch fidelity** (audit gap #4). E0–E2b machinery exists
+(swappable epoch context, sigverify extension, partitioned rewards), but the feed
+proactively clean-halts before invoking it because the boundary write set still
+lacks at least `StakeHistory` and no boundary hash has matched. External stake
+consumers also retain startup-epoch context. Completing and auditing that path is
+the separate `wip-epoch` line in `epoch-boundary-replay.md`.
 
 **Reached live + clean-halt stopgap landed (2026-07-06).** The S1+S2 soak ran the
 full length of the snapshot epoch (997) and stalled at the first slot of epoch 998 —

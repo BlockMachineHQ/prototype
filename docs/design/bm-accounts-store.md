@@ -101,12 +101,15 @@ removes it (knobs like `--accounts-index-memory-limit-mb` only tune the disk ind
 the model stays). agave's own offline replayer (`ledger-tool verify`) still carries
 the whole engine and merely idles it.
 
-bm's **confirmation-gated linear fork choice** (`lib/shred/src/fork_choice.rs`)
-hands the store only slots on the single cluster-confirmed canonical chain and
-**never reorgs**. So bm needs exactly **one version per pubkey** — and the entire
-fork/rollback/clean tower collapses to a single-version store. We therefore build
-the single-version thing directly rather than run a fork engine at its trivial
-setting.
+bm's 52% duplicate-confirmation-style monotone latch
+(`lib/shred/src/fork_choice.rs`) hands the store one irreversible bm-selected
+linear sequence and **never reorgs it**. So bm needs exactly **one version per
+pubkey** — and the entire fork/rollback/clean tower collapses to a single-version
+store. This storage invariant does not claim that the current vote inputs prove
+cluster canonicality: the verified gossip supplement exists, but raw
+descendant-block harvest votes remain execution-unverified (P0-2). We build the
+single-version thing directly because of the irreversible store interface, not
+because the store establishes fork-choice correctness.
 
 ## The index-won't-fit-RAM constraint
 
@@ -197,9 +200,10 @@ ever shows up on a long run).
 ## Fidelity
 
 The store redesign does **not** touch replay fidelity. The bank hash is the accounts
-lattice over account **values**, not storage layout, so `bm_bankhash_mismatched_total
-= 0` stays valid regardless of how accounts are stored. The vote oracle
-(`lib/replay/src/oracle.rs`) remains the correctness backstop.
+lattice over account **values**, not storage layout, so storage layout does not
+change `bm_bankhash_mismatched_total`. The vote oracle
+(`lib/replay/src/oracle.rs`) checks bank hashes among oracle-reconciled slots
+(P0-1); it does not validate fork-choice vote inputs or close P0-2.
 
 ## Disk budget (measured on the host)
 

@@ -12,6 +12,15 @@
 > ~3.45 slots/s (~5×), past the ~2.5/s cluster rate.** On 2026-06-29 a fresh Jito
 > cold-start reached and held `replay_lag_slots = 0` at the tip
 > (`docs/reports/2026-06-29-streaming-extract-fresh-incremental.md`).
+> **Terminology:** historical `replay_lag_slots = 0` means zero slot distance to
+> bm's then-5-second-sampled gossip-vote tip proxy, not to the raw shred-ingest
+> edge. The 100 ms cadence landed later in `b5ea3ca`; it removes polling delay but
+> does not retroactively strengthen these results or remove the 52% latch's
+> confirmation depth. These throughput results follow one irreversible bm-selected
+> linear chain, not a proven canonical chain: `b5ea3ca` added verified gossip
+> votes, but raw descendant-block harvest votes remain execution-unverified
+> (P0-2). Oracle reconciliation coverage (P0-1) is a separate trust gate and does
+> not repair those fork-choice inputs.
 >
 > **W4 landed but UNDER-delivered its target and the remaining work is now
 > reordered.** A live 180,059-slot soak measures realized execute parallelism at
@@ -26,10 +35,10 @@
 > cross-slot pipeline (S4)**. **S1+S2+S3+S5+F3 have now LANDED and soaked** (~19 h /
 > 170 k slots, `mismatched=0`, held tip — `docs/reports/2026-07-05-wip-replay-s1-s2-soak.md`):
 > S1 collapsed the 125 ms serial verify prefix to ~10–40 ms and added the PoH/tick
-> verification; the residual serial cost is now the ~10–13% feed-dispatch loop. S4
-> remains the candidate throughput lever, but as of 2026-07-13 it is deferred behind
-> `wip-core`: first soak the plain confirmed replay baseline and every landed
-> replay/storage/repair optimization, then re-scope S4 from fresh metrics. The 5/s bar
+> verification; the residual serial cost is now the ~10–13% feed-dispatch loop.
+> The bounded stateless-prep S4/T3 form is now implemented on
+> `wip-replay-seal@d03bc0d`, locally green and host-A/B pending; it remains
+> unmerged behind the `wip-core` promotion gate. The 5/s bar
 > and the levers framing still hold; the ordering below is superseded by the measured
 > reordering in `wip-replay-execute-path.md` and by the core-first branch plan.
 >
@@ -88,16 +97,17 @@ constraint**: it works a 1024-slot window and completes at replay's pace with
 headroom (transient bursts to ~5.2 slots/s). The constraint is now squarely
 **replay execution**, analysed next.
 
-### Repair tuning (final constants, `lib/shred/src/repair.rs`)
+### Repair tuning (current defaults, `lib/shred/src/repair.rs`)
 
-These are settled and not revisited here.
+The historical 512/1024 probe/target tuning was later tightened after
+fork-choice-driven frontier prioritization landed. Current defaults are:
 
 | const | value | why |
 |---|---|---|
 | `PER_PEER_REQUESTS_PER_TICK` | 0.6 | ≈6 req/s/peer, under throttle onset; budget = `verified × 0.6` |
 | `MAX_REQUESTS_PER_TICK` | 2048 | guards the single repair thread's recv+insert path |
-| `FRONTIER_PROBE_SLOTS` | 512 | discover/fetch far enough ahead to build a replay buffer |
-| `MAX_REPAIR_TARGET_SLOTS` | 1024 | within the prefilter `root+1024` window |
+| `DEFAULT_FRONTIER_PROBE_SLOTS` | 32 | bounded unknown-slot discovery immediately above root |
+| `DEFAULT_MAX_REPAIR_TARGET_SLOTS` | 128 | concentrate each tick on the fork-choice-prioritized near frontier |
 | `MAX_MISSING_PER_SLOT` | 128 | keep the budget fed |
 | `REQUEST_REDUNDANCY` | 3 | spend idle budget to cut tail-shred latency |
 | `REQUEST_EXPIRATION` | 4 s | bound `in_flight` at high send rates |
@@ -158,7 +168,7 @@ Phase 0 instrumentation + W1 + W2 landed in `631dc2b` and were A/B-measured on t
 Nuremberg host (12 cores, 31 GB, Jito ingress) resuming the same slot region
 (~429.24M), with the read cache toggled via `REPLAY_READ_CACHE_BYTES` (`0` =
 baseline). All numbers are steady-window medians; `bm_bankhash_mismatched_total`
-stayed **0** in every run (W1+W2 are byte-faithful — the vote oracle confirms it).
+stayed **0** in every run (W1+W2 are byte-faithful among oracle-reconciled slots).
 
 | metric | old build | W1, cache **off** | W1 + cache **on (2 GiB)** |
 |---|---|---|---|
@@ -327,7 +337,8 @@ post-flush eviction, so a written account is never served stale). **This was the
 headline win: 88% hit rate, load fraction 87% → 22%, replay ~0.7 → ~3.45
 slots/s.** Configurable via `--read-cache-bytes` (`0` disables).
 
-**W2.1 — warm hand-off on eviction (`c1b440a`, `wip-replay-epoch`).** Plain
+**W2.1 — warm hand-off on eviction (`c1b440a`, historical
+`wip-replay-epoch`, since merged/deleted).** Plain
 invalidate-on-write leaves a *self-inflicted* miss: a written account is removed
 from the cache, and after its hot entry flushes + evicts, the next base read has
 to re-fault the mmap + re-deserialize before repopulating the cache — so hot
@@ -464,7 +475,7 @@ Lattice-once-at-freeze + base read cache, both ported 1:1 from agave, both
 host-validated `mismatched=0`. **W2 was the headline: ~0.7 → ~3.45 slots/s.** W1
 landed alongside (correct; modest, since load — not hashing — dominated per-tx
 cost). Each is independently shippable; `--read-cache-bytes` (env
-`REPLAY_READ_CACHE_BYTES`, default 2 GiB, `0` disables) is the A/B knob.
+`REPLAY_READ_CACHE_BYTES`, default 4 GiB, `0` disables) is the A/B knob.
 
 ### Phase 2 — Verify overlap + PoH parity: W3
 
@@ -530,12 +541,14 @@ changing code — the bottleneck shifts as each side is tuned.
 ## Known robustness gap: fork-point resume stall
 
 A restart resumes from the persisted checkpoint slot. If that slot is a fork
-sibling (its canonical child's parent is an earlier slot), repair re-fetches the
-competing fork and no completed slot connects to `current_slot` → permanent
-parent-stall. Observed once at checkpoint 428104586. Vote-driven fork choice
-(`lib/shred/src/fork_choice.rs`) addresses it — replay commits only the confirmed
-child of the frontier and persists checkpoints along the confirmed chain;
-`mismatched` stays 0 throughout. Possible hardening (not yet implemented): on a
-sustained parent-stall, advance `current_slot` to the lowest buffered slot's
-parent when that parent ≤ checkpoint and is an ancestor; and persist checkpoints
-only at oracle-confirmed (supermajority) slots.
+sibling of the child later selected by bm (whose parent is an earlier slot), repair
+re-fetches the competing fork and no completed slot connects to `current_slot` →
+permanent parent-stall. Observed once at checkpoint 428104586. Vote-driven fork
+choice (`lib/shred/src/fork_choice.rs`) addresses it operationally — replay commits
+only the child admitted by bm's 52% latch and persists checkpoints along that
+irreversible bm-selected chain. This does not prove canonicality while raw,
+execution-unverified descendant-block harvest votes can weight the gate (P0-2).
+Possible hardening (not yet implemented): on a sustained parent-stall, advance
+`current_slot` to the lowest buffered slot's parent when that parent ≤ checkpoint
+and is an ancestor. Requiring oracle reconciliation before checkpoint publication
+would strengthen the P0-1 product gate, but would not close P0-2.

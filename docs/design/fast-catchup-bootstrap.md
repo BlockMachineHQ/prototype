@@ -1,12 +1,13 @@
 # Plan: parallel bootstrap — spool turbine during snapshot download for fast catch-up
 
 **Branch:** `spike-shred-recv`
-**Status:** PARTIALLY LANDED — preserved as history. Turbine spool-during-download
-and repair gap-fill shipped; the catch-up work (`docs/design/agave-parity-throughput.md`)
-later raised replay to a steady ~2.1–2.3 slots/s, superseding the "never converges"
-baseline below. A **Jito ShredStream** loopback (`--ingress jito`) is now an
-ingress alternative to turbine spooling, and vote-driven fork choice has since
-landed (the "bm has no vote-weighted fork choice" note in §9 is stale).
+**Status:** PARTIALLY LANDED / SUPERSEDED — preserved as history. Turbine
+spool-during-download and repair gap-fill initially shipped; later historical
+catch-up measurements (`docs/design/agave-parity-throughput.md`) superseded the
+"never converges" baseline below, and download-time repair was then removed. A
+**Jito ShredStream** loopback (`--ingress jito`) is an ingress alternative to
+turbine spooling, and vote-driven fork choice has since landed (the "bm has no
+vote-weighted fork choice" note in §9 is stale).
 **Superseded (2026-07-02):** the **repair-during-download** component below (§5.6,
 §6) was removed — a host run showed it draws ~85 % silence (the `[S, tip]`
 interior is un-repairable during the download) and the hand-off discarded ~3.6M
@@ -20,11 +21,17 @@ before the accounts section in the tar) and builds the sigverify schedule from
 the manifest's frozen epoch stakes (the §3-item-3 "swap to the manifest
 schedule" hand-off, moved to the start of the spool); the live tip comes from
 the gossip vote-tip proxy. `bm` makes zero RPC calls; `lib/rpc` is deleted.
+**As built now:** network fetch is a streaming fetch/extract pipeline. Its
+mid-stream manifest hook starts the spool while fetch and extract continue, and
+the same gossip service remains alive through that overlap and hand-off. The
+serial phase description and the full-RPC/30 s schedule-refresh design below are
+historical pre-landing material, not the current runtime. Live status remains in
+[`PROGRESS.md`](../../PROGRESS.md).
 **Related:** `docs/design/reception-probe.md`, `docs/reference/turbine-repair.md`.
 
 ---
 
-## 1. Goal / hypothesis
+## 1. Original goal / hypothesis
 
 Minimize (ideally eliminate) the multi-hour repair catch-up that a stale-snapshot
 cold start incurs, by **receiving + spooling live turbine shreds to disk in
@@ -40,15 +47,17 @@ only worthwhile paired with a fresh snapshot (within ~1024 slots of tip)." This
 plan satisfies that precondition (fetch the freshest incremental + spool the
 download-window shreds) instead of fighting it.
 
-## 2. What's already proven (so we don't re-test it)
+## 2. Historical evidence available when this plan was written
 
 From `bin/shred-probe` on the host, live mainnet (run 2026-06-19):
 
-- **H1 — an unstaked leaf receives live turbine: YES, lag 0**, keeps up with the
-  tip (`recv_pps ≈ 4500–5000`, `recv_dropped=0`). Caveat: requires the host ufw
+- **H1 — an unstaked leaf receives live turbine: YES, probe lag 0**, where this
+  retired probe measured RPC `getSlot(processed) - max_verified_slot`; it was not
+  `bm_replay_lag_slots` or raw-ingest-edge lag. It kept up with that processed tip
+  (`recv_pps ≈ 4500–5000`, `recv_dropped=0`). Caveat: requires the host ufw
   to allow the TVU UDP range (it does on `152.53.86.48`); on a closed host
   reception is 0.
-- **H2 — RPC `getSlotLeaders` is a 100%-valid sigverify root: YES** (`sigverify_failed=0`,
+- **H2 — RPC `getSlotLeaders` was measured as a 100%-valid sigverify root: YES** (`sigverify_failed=0`,
   `kept_rate=1.000`). No snapshot needed to sigverify live shreds. **Important:**
   gossip-discovered validator RPCs serve only the minimal API and return
   `-32601 Method not found` for `getSlotLeaders`; the bootstrap needs a
@@ -58,13 +67,15 @@ From `bin/shred-probe` on the host, live mainnet (run 2026-06-19):
   gossip-peer RPC, it is a full-RPC endpoint.
 - **H3 — completion from turbine alone: 0% without FEC, ~74% with FEC.** FEC
   recovery is now in `lib/shred/src/window.rs`, so this is handled.
-- **H4 — reception keeps up with the tip: YES, lag 0 sustained.**
+- **H4 — reception keeps up with the RPC processed tip: YES, probe lag 0
+  sustained** under the same historical definition as H1.
 
-So: turbine reception + RPC-schedule sigverify + FEC completion are all
-**confirmed working**. The bootstrap's premise is sound; this is an integration
-job, not a research gamble.
+At the time, these results established turbine reception + RPC-schedule sigverify
++ FEC completion as viable inputs to the proposed integration. RPC schedule
+bootstrap was later deleted in favor of the mid-stream manifest hook described
+at the top of this document.
 
-## 3. The slot arithmetic (the model)
+## 3. Historical slot arithmetic (the model)
 
 Let `S` = snapshot slot the store represents when ready; `T0` = tip when we start
 spooling (≈ gossip-connect time); `T1` = tip when the store is ready. Download +
@@ -72,7 +83,8 @@ unpack ≈ 20–30 min ≈ **~3,750 slots** of drift, so `T1 ≈ T0 + 3750`.
 
 - Fetch the **freshest incremental** ⇒ `S ≈ T0 − (a few hundred)`.
 - Spool every tip shred from `T0` onward ⇒ when the store is ready we hold
-  `[T0, T1]` on disk (turbine keeps up at lag 0, per H4).
+  `[T0, T1]` on disk (the retired probe kept up with its RPC processed-tip
+  reference, per H4).
 - Replay starts at `S`, consumes the spool. Repair is needed only for:
   1. the **seed gap** `[S, T0]` — a few hundred slots, and
   2. the **FEC-unrecoverable residual** within `[T0, T1]` — a fraction of the
@@ -82,9 +94,10 @@ unpack ≈ 20–30 min ≈ **~3,750 slots** of drift, so `T1 ≈ T0 + 3750`.
 Versus the stale baseline (repair ~74k slots), repair load collapses by ~2–3
 orders of magnitude.
 
-## 4. The one open question this experiment settles
+## 4. Historical experiment question
 
-**Can repair sustain the gap-fill rate as a residual filler (probe H5 was
+When this experiment was proposed, its open question was: **can repair sustain
+the gap-fill rate as a residual filler (probe H5 was
 inconclusive)?** The probe's repair harness slid its window root too
 aggressively against repair's narrow 32-slot frontier band, pruning in-flight
 repairs before completion (`repaired_slots_completed=0`). H5 needs the harness
@@ -101,14 +114,20 @@ Secondary: **does replay throughput exceed real-time?** After consuming the
 spool, replay must out-run the advancing tip (>~2.5 slots/s) to converge. This is
 the store-read/CPU budget from the perf discussion (see "more disks / NVMe").
 
-## 5. Design — the parallel bootstrap
+## 5. Historical design — the parallel bootstrap
 
-Today `bin/bm/src/main.rs` runs strictly serial phases: snapshot (1) → leader
-schedule (2) → replay driver (3) → gossip reconnect (4) → TVU+replay+repair (5).
-TVU starts *after* the store. The change is to **start TVU concurrently with the
-snapshot download**, anchored at the live tip.
+At the time of this proposal, `bin/bm/src/main.rs` ran strictly serial phases:
+snapshot (1) → leader schedule (2) → replay driver (3) → gossip reconnect (4) →
+TVU+replay+repair (5). TVU started *after* the store. The proposed change was to
+**start TVU concurrently with the snapshot download**, anchored at the live tip.
 
-Itemized changes (with file anchors):
+The landed path no longer has that serial bootstrap: the streaming extractor's
+manifest hook starts TVU spooling as soon as the manifest is captured, while the
+network fetch and account extraction continue. Gossip stays alive and is reused;
+the spool leader schedule comes from manifest-frozen stakes, and its live tip
+comes from the gossip vote-tip proxy.
+
+Historical proposed changes (with file anchors):
 
 1. **Reorder bootstrap.** After gossip connect + peer discovery, fork into:
    - (a) snapshot download/unpack → `bm-store` (existing phase 1 path:
@@ -118,9 +137,11 @@ Itemized changes (with file anchors):
      threads while (a) proceeds.
 2. **Fetch the freshest incremental.** `lib/snapshot/src/discover.rs` /
    `fetch.rs::run_pair` must prefer the most recent incremental snapshot a peer
-   offers (smallest `T0 − S`). Today discovery picks the consensus full+incr; add
+   offers (smallest `T0 − S`). At the time, discovery picked the consensus
+   full+incr; add
    "freshest incremental" selection / a freshness threshold.
-3. **Leader schedule via full-RPC `getSlotLeaders` for the spool phase.** The
+3. **Historical proposal: leader schedule via full-RPC `getSlotLeaders` for the
+   spool phase.** The
    manifest (frozen epoch stakes) isn't available during the download, so
    bootstrap `SlotPubkeys` from a **full-RPC endpoint** (`getSlotLeaders` over a
    slot band around the tip; refresh on a ~30s interval over a wider band — see
@@ -136,19 +157,20 @@ Itemized changes (with file anchors):
    widened well past 1024 to span the whole download window (~3,750+ slots).
    **This single change is what stops bm discarding live turbine.**
 5. **ShredWindow disk sizing + eviction.** ~25 min of data shreds ≈ **~7–8 GB**,
-   at/over the current 8 GiB `--shred-disk-cap`. Two fixes
+   at/over the then-current 8 GiB `--shred-disk-cap`. Two fixes
    (`lib/shred/src/window.rs`): raise the cap to cover the full download window +
    margin (synergy with the "attach more disks" plan), and change eviction so it
-   **does not drop the replay frontier** — the current "evict oldest incomplete"
+   **does not drop the replay frontier** — the then-current "evict oldest incomplete"
    would discard the slots nearest `S` that replay needs first.
 6. **Repair into the same window during spool** (`lib/shred/src/repair.rs`) so it
    gap-fills the FEC-unrecoverable residual while turbine carries the bulk — the
    turbine+FEC+repair-one-window harness H5 needs.
 
-## 6. The hand-off (spool → replay)
+## 6. Historical hand-off design (spool → replay)
 
-When the store is ready at `S`:
-- Init the replay driver (`bm_replay::OverlayStore` + `ReplayDriver`), as today.
+The superseded design proposed that when the store became ready at `S`:
+- Init the replay driver (`bm_replay::OverlayStore` + `ReplayDriver`), as it did
+  then.
 - Re-anchor the prefilter root to `S` (`filter.set_root(S)`); keep `max_slot`
   tracking the tip so new turbine keeps flowing.
 - Attach `bm_replay::spawn_feed` to the already-warm window; it begins consuming
@@ -158,25 +180,26 @@ When the store is ready at `S`:
 - (Optional, with the bit-identical retrofit landed) the freshest-snapshot start
   means replay-forward bank-hash verification begins right near the tip — see §10.
 
-## 7. Constraints & tensions to handle
+## 7. Historical constraints and tensions
 
-- **Gossip must stay alive through the download.** bm currently *shuts gossip
-  down* during the download to bound the ~140 MB/min CRDS RSS leak
-  (`lib/gossip`, main.rs phase 3→4). Keeping it up ~25 min reintroduces ~3.5 GB
-  leaked RSS on a 31 GiB host (alongside the unpack staging + account store).
-  Tolerable-but-tight; may force pinning down the leak. **Hard requirement:**
-  TVU reception needs the socket advertised via live `ContactInfo`, so gossip
-  cannot be down during spool.
-- **Full-RPC dependency for the spool phase only.** Gossip peer RPCs won't serve
+- **Gossip lifetime concern recorded by the original plan.** The pre-landing
+  runtime shut gossip down during download, and the plan recorded an observed
+  RSS-growth concern as a risk of keeping it alive. This is historical context,
+  not a claim about a current CRDS leak or current shutdown behavior. The landed
+  runtime keeps gossip alive through streaming fetch/extract, spool, and hand-off
+  because TVU reception needs live `ContactInfo` advertisement.
+- **Historical full-RPC dependency for the spool phase only.** Gossip peer RPCs won't serve
   `getSlotLeaders` (probe H2). Need `api.mainnet-beta.solana.com` or Triton. The
-  store-ready path then drops the RPC dep (manifest schedule).
+  store-ready path then drops the RPC dep (manifest schedule). This dependency
+  was removed; current bootstrap makes zero RPC calls.
 - **Host ufw** must allow the TVU UDP range (`sudo ufw allow 8000:10000/udp`,
-  interactive) — already done on the host, but a fresh host needs it (RUNBOOK §4b).
+  interactive) — already done on the host, but a fresh host needs it (see
+  [`CLAUDE.md` remote-host operations](../../CLAUDE.md#running-on-the-remote-host-ssh-snapshot)).
 - **Disk**: size for the spool (≥ full download window of data shreds) — ties
   directly to the "attach more disks" plan; ideally the shred window on a separate
   NVMe from the account store to avoid read/write contention during the hand-off.
 
-## 8. Experiment protocol
+## 8. Historical experiment protocol
 
 **Build** (incremental, each step independently observable):
 1. Tip-anchored prefilter + RPC `getSlotLeaders` schedule in `bm` (port the
@@ -210,28 +233,33 @@ When the store is ready at `S`:
 ## 9. Fork-detection note
 
 > **Stale (when written, bm had no fork choice).** Vote-driven, vote-weighted
-> fork choice has since landed (always-on); bm now commits only the confirmed
-> canonical child of the frontier. The note below predates that.
+> fork choice has since landed (always-on); bm now commits only the child selected
+> by its 52% duplicate-confirmation latch. That is not independent proof of a
+> canonical block: raw descendant-block harvest remains execution-unverified and
+> is still the catch-up vote source (P0-2). The note below predates fork choice.
 
-Modest, secondary. Early reception lets us observe the
-**parent linkage** (`SlotMeta.parent_slot`, `window.rs`) sooner, so the canonical
-chain to replay is known a bit earlier. Don't over-invest; treat it as a free
-side effect, not a feature.
+The original note treated this as modest and secondary: early reception exposes
+**parent linkage** (`SlotMeta.parent_slot`, `window.rs`) sooner. Parent linkage
+alone does not establish canonicality; the landed duplicate-confirmation latch
+selects a chain subject to the P0-2/P0-10 qualifications above.
 
 ## 10. Synergy with the bit-identical retrofit
 
 This composes with the bank-hash work rather than competing with it. A
-**fresh snapshot + spooled tip shreds + replay-forward-with-bank-hash-verification**
-lands bm verifying real account state right at the live tip — which is the ideal
-operating point for the bit-identical goal (and for the vote-oracle, whose
-ground-truth bank hashes arrive in the live vote stream we're already spooling).
-So fast catch-up is an enabler for verified-at-tip operation, not a detour.
+**fresh snapshot + spooled tip shreds + replay-forward-with-bank-hash
+reconciliation** lands bm replaying real account state near its tip reference,
+with exact matches wherever the vote oracle has sufficient coverage. That is the
+ideal operating point for the bit-identical goal, but it is not full account-state
+verification: oracle coverage is bounded/non-contiguous (P0-1), and fork-choice
+inputs retain P0-2. Fast catch-up enables live reconciliation; it does not by
+itself establish "verified-at-tip" operation.
 
-## 11. Open questions / risks
+## 11. Historical open questions / risks
 
 - Repair-as-gap-fill sustained rate (the crux, §4/§8).
 - Replay throughput vs real-time on this host (store/NVMe-bound — perf workstream).
-- CRDS RSS leak over a gossip-alive download (§7) — may need a real fix.
+- Historical gossip RSS-growth concern from the pre-landing runtime (§7); this
+  document makes no current leak claim.
 - Freshest-incremental availability: how fresh an incremental will peers actually
   serve, and does `S` land close enough to `T0` for the seed gap to stay small?
 - Duplicate/conflict handling at the live tip (probe over-counted "conflicts"

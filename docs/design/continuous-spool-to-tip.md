@@ -11,6 +11,15 @@ the forward prefilter window open to the live tip each iteration, `feed.rs::forw
 > the *prefilter* root advances; if `bank_slot < window.root()` the window warns but
 > `record_payload` permanently ignores slots ≤ its root, leaving that gap
 > unrepairable in the window.
+> The as-built tip proxy owns an independent CRDS cursor and samples at 100 ms.
+> A separate phase-5 verified vote listener owns its own cursor at the same 100 ms
+> cadence, and the idle feed selection gate rechecks every 100 ms. The listener
+> is not active during bootstrap, so the no-bootstrap-repair decision below
+> remains valid. Fork choice still counts raw, execution-unverified descendant
+> block votes as its catch-up source (P0-2); references to a "canonical" chain in
+> the historical analysis mean bm's 52%-duplicate-confirmed selected chain, not
+> independent proof of canonical block identity. Live status belongs in
+> [`PROGRESS.md`](../../PROGRESS.md).
 **Supersedes:** the "run deep-frontier bootstrap repair during the download" piece
 of `docs/design/fast-catchup-bootstrap.md` (§5.6, §6). The turbine-spool-during-
 download premise from that doc stands; only its repair-during-download component
@@ -22,8 +31,9 @@ quietly broken by re-clipping the forward window to `root + 1024` on every commi
 
 ## 1. What the run showed (why this change)
 
-A `wip-storage` host run (2026-07-02) instrumented repair effectiveness end to
-end. During the ~20–40 min snapshot download the **bootstrap repair thread was
+A historical `wip-storage` host run (2026-07-02) instrumented repair
+effectiveness end to end. During the ~20–40 min snapshot download the
+**bootstrap repair thread was
 effectively dead**, and gap closure came entirely from turbine + FEC. Confirmed
 from the live process (`/metrics` on the running binary), not just the dashboard:
 
@@ -34,25 +44,29 @@ from the live process (`/metrics` on the running binary), not just the dashboard
   `bm_repair_nonce_misses_total` (late arrivals, past the 4 s expiry) is only
   ~4 % cumulative / **0.16 %** in the steady-state interval. Of the 85 % that
   expired, ~81 points got **no response at all, ever**.
-- **The flip is at hand-off, and it is local, not peer-side.** A two-sample delta
-  of the live counters puts the *current* (post-hand-off) regime at **hit 73.3 % /
-  expired 27.3 %** — a dead match for the dashboard. `in_flight` collapses from
+- **The flip was at hand-off, and it was local, not peer-side.** A two-sample delta
+  of the live counters put the then-current post-hand-off regime at **hit 73.3 % /
+  expired 27.3 %** — a dead match for the dashboard. `in_flight` collapsed from
   ~30 000 (bootstrap) to ~700 (steady-state). The identity is the same unstaked
-  node throughout, and replay is now saturating the CPU, yet repair lands 73 %.
+  node throughout, and replay was then saturating the CPU, yet repair landed 73 %.
   So it is **not** CPU starvation from the extract pipeline.
 
 ### The cause is targeting, and the interior is un-repairable during the download
 
-Bootstrap repair runs with **no fork choice** (`fork_choice = None`) and a very
+Bootstrap repair ran with **no fork choice** (`fork_choice = None`) and a very
 deep blind frontier probe (4096). The bulk of those 12.9M requests are
 `HighestWindowIndex` probes marching `S+1, S+2, …` into slots that are cluster-
 skipped, non-existent, or simply not served to an unstaked requester → silence →
-expire. Steady-state repair, driven by fork choice, targets the *confirmed
-canonical frontier* → real slots → answered.
+expire. Steady-state repair, driven by fork choice, targets bm's
+*duplicate-confirmed selected frontier* → real slots → answered. Because the
+tracker still accepts raw, execution-unverified descendant-block votes during
+catch-up (P0-2), this selection is not independent proof of canonical identity.
 
-This is structural, not tunable: fork-choice targeting needs votes, votes need
-shreds, and the `[S, tip]` interior has neither during the download. There is no
-config that turns a blind probe into an old, unserved slot into a landed shred.
+This is structural, not tunable in the as-built phase split: `ForkChoice` and the
+verified vote listener start in phase 5, after bootstrap, so download-time repair
+would still be a blind probe. The bootstrap tip proxy is separate: it estimates
+the live tip but does not feed confirmation votes into fork choice. There is no
+config that turns a blind probe for an old, unserved slot into a landed shred.
 **The download-time backfill ceiling is whatever turbine naturally delivers;
 repair cannot add to it.**
 
@@ -105,9 +119,10 @@ frontier. Change the ownership split:
 - **The feed's outer loop owns `max_slot`**, set to
   `forward_prefilter_max(tip, frontier) = max(tip + FORWARD_TIP_MARGIN,
   frontier + MIN_FORWARD_SLOTS)` each iteration, where `tip` is the gossip vote-
-  tip proxy already wired into the feed. This keeps live turbine landing across
-  the whole `[frontier, tip]` gap and advances even while replay is wedged
-  waiting on a confirmed child.
+  tip proxy already wired into the feed. As built, that proxy has its own CRDS
+  cursor and samples every 100 ms. This keeps live turbine landing across the
+  whole `[frontier, tip]` gap and advances even while replay is waiting on a
+  duplicate-confirmed child.
 
 Supporting wiring:
 
@@ -119,6 +134,13 @@ Supporting wiring:
   *(2026-07-13, `wip-norpc`: the RPC tip tracker is gone — the gossip vote-tip
   proxy itself runs from spool start and phase 5 ADOPTS it at hand-off, so the
   same atomic carries through; the seeding step above is obsolete.)*
+
+Phase 5 separately starts the verified gossip-vote listener with its own CRDS
+cursor and 100 ms drain cadence. Those votes can update fork choice without a
+new `SlotComplete`, so the feed's idle selection timeout also rechecks the gate
+every 100 ms. The listener applies only its bounded, verified vote contract; the
+raw descendant-block harvest remains the execution-unverified catch-up source
+(P0-2) and continues to affect both selection and repair steering.
 
 `max_slot` is kept **tip-relative, not unbounded**, for exactly one reason: it is
 a *pre-sigverify* gate, so a tip-relative ceiling still drops far-future spam
@@ -136,10 +158,11 @@ lags the true shred tip by only a few slots); tightening it is a one-const chang
   when we bound the forward window — not preemptively. (Folds in, and closes, the
   deferred `prefilter-window-disk-coupling` note.)
 
-## 4. Why this is bounded and converges
+## 4. Historical boundedness argument
 
-The window buffers `[frontier, tip]` instead of `[frontier, frontier+1024]`. That
-span is **self-draining**: replay runs ~3.45 slots/s > cluster ~2.5 slots/s, so
+The design argued that the window buffers `[frontier, tip]` instead of
+`[frontier, frontier+1024]`. In its historical measurements that span was
+**self-draining**: replay ran ~3.45 slots/s > cluster ~2.5 slots/s, so
 `tip − frontier` shrinks until replay catches the tip, after which the window is
 the normal live `[tip, tip+margin]`. Widening `max_slot` does not increase the
 turbine *rate* (the cluster produces ~2.5 slots/s regardless) — it only stops us
@@ -149,12 +172,12 @@ same load it always did.
 ## 5. Fidelity note
 
 Purely a buffering / throughput change. `max_slot` only gates which turbine the
-prefilter *accepts*; fork choice, the 52 % confirmation gate, sysvars, fees, and
+prefilter *accepts*; fork choice, the 52 % duplicate-confirmation gate, sysvars, fees, and
 the lattice bank-hash path are untouched. No protocol value changes, so this
 cannot affect a bank hash or the oracle. Per CLAUDE.md fidelity discipline, the
 change is invisible to replayed state.
 
-## 6. Success criteria
+## 6. Historical success criteria
 
 - Bootstrap phase issues **zero** repair requests (`bm_repair_requests_total`
   stays flat until hand-off).
@@ -162,5 +185,5 @@ change is invisible to replayed state.
   turbine discard), vs the ~3.6M discard the 2026-07-02 run showed.
 - Post-hand-off repair hit rate stays in the ~70 %+ band (unchanged — it already
   works).
-- Time-to-tip no worse than the current path, with markedly lower NIC/CPU use
+- Time-to-tip no worse than the then-current path, with markedly lower NIC/CPU use
   during the download. `mismatched = 0` throughout (fidelity unchanged).

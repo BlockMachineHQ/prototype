@@ -10,6 +10,14 @@ compact live-status page.
 
 ## 2026-07-14
 
+- **`wip-core` fast-forwarded into `wip` as an explicit early-integration override** — the one-hour `vote-soak` sample was healthy, but open validation gates remain blocking for `main` ([status](../../PROGRESS.md)).
+
+- **Repository-wide documentation truth sweep** — centralized volatile status in
+  `PROGRESS.md`, aligned tip/frontier/oracle semantics, qualified P0-1/P0-2 and
+  storage/egress claims, and reconciled current branch/throughput/history facts
+  across the stable [README](../../README.md), [operations reference](../../CLAUDE.md),
+  and design/reference docs.
+
 - **Grafana dashboard v13 makes the oracle hero predictive** — cumulative
   age-outs moved to Fidelity, while the hero now warns on oldest-pending age as
   it approaches the 8192-slot retention bound
@@ -26,16 +34,18 @@ compact live-status page.
   gossip-vote flow; stale durability/confirmation wording and misleading PromQL
   derivations were corrected ([dashboard](../../ops/grafana/bm-dashboard.json)).
 
-- **Verified gossip votes supplement the `wip-core` fork-choice gate** — phase 5
-  now drains CRDS votes at agave's 100 ms cadence, sanitizes + full-sigverifies
-  each simple-vote tx, checks the supported replay epoch's authorized signer,
-  drops/counts unsupported-epoch or out-of-window votes, and wakes the idle feed
-  every 100 ms; the tip proxy moved from 5 s to 100 ms sampling. Commit
-  `b5ea3ca` passed its host launch smoke: warm resume, lag `271→0`, exact
-  accounting of 664,762 drained votes, tip hold at ~2.41 slots/s, 28,299
-  cumulative oracle matches and zero mismatches among oracle-reconciled slots.
-  The long soak continues and P0-2 remains open because raw descendant-block
-  harvest votes still weight the gate
+- **Seal-throughput T-line advanced to `wip-replay-seal@6e8a23c`** — T1 cut
+  finalize wall ~3.3×, T2's per-tx scheduler was rejected on a ~5–6% ceiling
+  gap, and T3 stateless prep + T4 `limit_to_load_programs=false` are now
+  implemented/local-green at `d03bc0d`; host A/B waits for the single Jito
+  loopback after `vote-soak`
+  ([implementation design](https://github.com/BlockMachineHQ/prototype/blob/6e8a23c/docs/design/replay-seal-throughput.md),
+  [host A/B evidence](https://github.com/BlockMachineHQ/prototype/blob/50d8d86/docs/design/replay-seal-throughput.md#host-ab-2026-07-14-t0-verdict--t1-validation)).
+
+- **Verified gossip votes supplement the `wip-core` fork-choice gate** —
+  `b5ea3ca` landed the independent 100 ms sanitized/sigverified listener + idle
+  gate recheck and passed its launch smoke; P0-2 remains open because raw
+  descendant-block harvest votes still weight the gate
   ([report](2026-07-14-verified-gossip-vote-smoke.md),
   [design](../design/vote-driven-fork-choice.md)).
 

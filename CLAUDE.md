@@ -14,13 +14,17 @@ and `fork-probe` were deleted with `lib/rpc` on the zero-RPC line — their
 design/results survive in `docs/design/reception-probe.md`.)
 
 This is **not a validator**: no voting, no turbine retransmit, no RocksDB
-blockstore (the in-tree rocksdb is for accounts, not shreds), no snapshot
-production. It IS a **confirmed-commitment linear replayer**: vote-driven
-confirmation-gated fork choice (a slot-keyed `HeaviestSubtreeForkChoice` minus
-Tower, `lib/shred/src/fork_choice.rs`) commits only the cluster-confirmed
-canonical chain ("confirmed" = bm's 52% duplicate-confirmation latch, not Solana's
-~2/3 `confirmed` level). The per-slot bank hash IS the incremental accounts
-lattice hash (+ fee distribution + the real active `FeatureSet`), cross-checked
+account or shred blockstore (rocksdb remains only as a transitive
+`solana-ledger` dependency), no snapshot production. It IS a
+**confirmation-gated linear replayer**: vote-driven fork
+choice (a slot-keyed `HeaviestSubtreeForkChoice` minus Tower,
+`lib/shred/src/fork_choice.rs`) commits the child released as canonical by bm's
+52% duplicate-confirmation latch, not Solana's ~2/3 `confirmed` level. This is a
+bm-internal duplicate-confirmed classification: a verified gossip-vote stream
+supplements the gate, but raw, execution-unverified descendant-block votes remain
+a catch-up input, so canonical-chain verification P0-2 is still open. The per-slot
+bank hash IS the incremental accounts lattice hash (+ fee distribution + the real
+active `FeatureSet`), cross-checked
 for free by the vote oracle; a reconciled mismatch is a fatal halt — but oracle
 coverage is not total: execution/seal precedes exact reconciliation, and hashes
 still unreconciled after the explicit 8192-slot retention bound are dropped with
@@ -33,8 +37,9 @@ overlap the download) with a freshest-incremental re-resolve. There is no gRPC
 server on the core baseline; Yellowstone proto types compile in `lib/wire`,
 nothing serves them (serving is a later `wip-yellowstone` product branch over
 the `seal_slot` tap — seal intentionally precedes exact reconciliation, so a
-verified product must buffer/gate on the oracle-reconciled frontier; do not mix
-it into core replay work).
+verified product must gate each slot on its exact oracle match (or maintain a
+separate contiguous verified frontier); the highest-exact-match gauge is not a
+release watermark. Do not mix serving into core replay work).
 
 ## Session protocol
 
@@ -168,22 +173,31 @@ increment **pre-registered** handles per event (a plain atomic add — no per-ev
 registry lookups). Cumulative counters increment the per-interval delta, so
 rate/throughput are PromQL-derived (`rate(bm_replay_slots_total)`).
 
-The gossip-native **tip proxy** reads vote txs already in the in-process CRDS
-table every 100 ms, stake-weights them by frozen epoch stakes, and emits a
-monotone frontier estimate — no RPC. A separate phase-5 **verified vote
-listener** drains CRDS at the same agave cadence, full-sigverifies each vote tx,
-requires the manifest epoch's authorized voter to be a signer, and feeds only
-votes from fork choice's frozen stake epoch in `(root, root+128]` (unsupported-
-epoch/far-ahead votes are dropped + counted so they cannot wedge catch-up's
-latest-vote accounting or be weighted by the wrong epoch).
+The gossip-native **tip proxy** independently drains vote txs from the in-process
+CRDS table through its own cursor every 100 ms, stake-weights recent voters by
+frozen epoch stakes, and publishes a conservative monotone tip estimate — no RPC.
+It starts when the manifest enables the bootstrap spool and is adopted, still
+running, by phase 5.
+
+A separate phase-5 **verified vote listener** has its own CRDS cursor and 100 ms
+sleep/drain cadence. For each legacy `Transaction` it requires successful
+sanitization, an exact required-signature count of 1 or 2, exactly one instruction
+targeting the vote program, full transaction signature verification, the supported
+replay epoch, and the manifest-authorized voter as a signer. Only then can a vote
+inside `(root, root+128]` enter `ForkChoice`; unsupported-epoch and out-of-window
+votes are dropped and counted. Raw descendant-block harvest remains an
+execution-unverified catch-up source, so this listener only partially mitigates
+P0-2. The feed also rechecks the asynchronous gate every 100 ms while its
+completion channel is idle.
 
 Metric families (prefix `bm_`): **bootstrap** (`phase` 0-9 coarse scalar +
 `stage_active{stage}` per-lane flags so concurrent stages — spool/gossip overlap
 extract→base-index→store-open — show as parallel rows not one linearized value;
 `download_pct`, `extract_bytes_total`/`extract_appendvecs_total`/`extract_accounts_total`
 streaming-extract throughput, `base_accounts_kept`/`base_appendvecs`/`base_mmap_ms`,
-`bank_slot`, `spool_seed_slots`); **ingest** (`prefilter_*`/`sigverify_*`/`decode_*`
-counters, silent channel-drop `*_dropped_total`, channel-depth gauges, `*_heartbeat_total`);
+`bank_slot`, `spool_seed_slots`); **ingest** (`ingest_live_tip_slot` = highest raw
+shred slot seen, `prefilter_*`/`sigverify_*`/`decode_*` counters, silent channel-drop
+`*_dropped_total`, channel-depth gauges, `*_heartbeat_total`);
 **shred window (resident ring)** (`shred_window_bytes` disk-overflow bytes,
 `shred_resident_bytes`, `shred_zone_h_resident_slots`,
 `shred_promotions_total`/`shred_pending_promotions`, `shred_prefetch_faults_total`
@@ -194,14 +208,17 @@ must stay 0, `shred_window_recovered_total`,
 `replay_gate_waiting`,
 `replay_frontier_stall_seconds`); **replay**
 (`replay_current_slot`, `_buffered_slots`, `_parent_stall`, `_lag_slots`,
-`_slots_per_sec`, `_slots_total`, `_completed_seen_total`, catch-up `catchup_*`
+`_harvest_window_buffered`, `_first_gap_above_frontier`, `_slots_per_sec`,
+`_slots_total`, `_completed_seen_total`, catch-up `catchup_*`
 gauges; throughput `_svm_load_ns_total` + `_critical_path_dag_ns_total` →
 `load_fraction`/`dag_ceiling`, + `_feed_dispatch_ns_total` → the residual
-feed-thread-serial fraction after S2, the S4 target); **tip proxy** (`tip_slot`, `_support_stake_fraction`,
+feed-thread-serial fraction after S2, the S4 target); **tip proxy** (`tip_slot`,
+`tip_recent_voters`, `tip_support_voters`, `tip_support_stake_fraction`,
 `tip_slots_per_sec`); **verified vote listener** (`votelistener_{drained,
 sigverify_failed,parse_failed,unauthorized,unsupported_epoch,applied,
 out_of_window,heartbeat}_total`); three frontiers (`replay_executed_frontier`,
-`_oracle_reconciled_frontier`, `_durable_frontier`); **bank hash**
+`_oracle_reconciled_frontier` = highest exact-match slot, NOT contiguous
+coverage, `_durable_frontier`); **bank hash**
 (`bankhash_computed_total`, `_reconciled_total`, `_matched_total`, `_mismatched_total`
 must stay 0 — emitted AT reconciliation time so a fatal mismatch is scrapeable
 on the terminal state, `_computed_unreconciled_total`, `_oldest_unreconciled_slot`,
@@ -217,6 +234,18 @@ read cache on hot-map eviction — the warm hand-off), delta tier `_delta_segmen
 `_delta_reused_allocations_total`/`_delta_read_retries_total` + `flush_commit_ns_total`
 + `bm_store_disk_available_bytes` + WS1 `bm_replay_vote_timestamp_ns_total`).
 
+Do not treat these slot gauges as one synchronized ladder. `bm_ingest_live_tip_slot`
+is the raw received-shred edge; `bm_tip_slot` is the gossip-vote proxy;
+`bm_forkchoice_{confirmed,heaviest}_tip` describe gate state; and the replay
+frontiers describe execution, the highest exact-match slot, and durability. The
+oracle-reconciled gauge can advance over pending or explicitly aged-out gaps; it
+is not a contiguous verification frontier.
+`bm_replay_lag_slots` is measured against `bm_tip_slot`. Their producers flush at
+different cadences, so subtracting asynchronously scraped gauges does not yield an
+aligned latency measurement. The 100 ms polling and idle-recheck cadence removes
+avoidable sampler/wakeup delay, not intrinsic vote propagation or confirmation
+depth.
+
 Deliberately **out of scope**: account-state verification and any external-RPC
 definition of tip/lag/ETA. `bm` makes **zero RPC calls** — the spool bootstrap
 builds its leader schedule from the manifest captured mid-stream and takes its
@@ -227,13 +256,14 @@ live tip from the gossip vote-tip proxy.
 ```
 bin/
   bm/                  Single substrate binary, thread-based (no tokio). See "Runtime phases".
-    src/main.rs          The five phases: snapshot → leader schedule → driver → re-connect → ingest+replay+repair.
+    src/main.rs          Five lifecycle phases; bootstrap extract/index/open, gossip, tip, and spool lanes overlap.
     src/cli.rs           CliArgs (clap): Gossip/Snapshot/TVU/Spool/Observability. Defaults ~/.blockmachine/{snapshots,ledger}, repair ON.
     src/leaders.rs       build_from_epoch_stakes: vote-keyed LeaderSchedule from the manifest's frozen stakes.
-    src/tip.rs           Gossip-vote tip proxy (no RPC): anchors the spool prefilter during bootstrap
-                         (spawned at manifest capture, adopted by phase 5) + the replay lag/ETA gauges.
-    src/vote_listener.rs Phase-5 verified gossip votes: 100 ms CRDS drain, sanitized simple-vote tx sigverify +
-                         epoch-authorized signer check, supported-epoch + `(root, root+128]` gates → ForkChoice.
+    src/tip.rs           Gossip-vote tip proxy (no RPC): independently drains CRDS through its own cursor every
+                         100 ms, anchors the spool prefilter from manifest capture, and is adopted by phase 5.
+    src/vote_listener.rs Phase-5 async listener with its own CRDS cursor: 100 ms drain, legacy-transaction sanitize,
+                         exact 1-2 required signatures, one vote instruction, full sigverify, supported-epoch +
+                         authorized-signer + `(root, root+128]` gates → ForkChoice; rejects are counted.
     src/metrics.rs       bm-binary metric names + the coarse bm_phase gauge.
                        (The snapshot-free shred-probe / fork-probe diagnostics were deleted with lib/rpc —
                        zero-RPC line; the old store-lt-check rocksdb-layout diagnostic was retired earlier.)
@@ -297,8 +327,8 @@ lib/
                          window whose O(N) scans + page-cache eviction death-spiralled when replay lagged
                          (2026-07-04 RCA); the 2026-07-05 soak validated the ring (window_bytes=0, prefetch_faults=0,
                          mismatched=0 under a 7.8k-slot excursion + repair-only ~103k-slot catch-up).
-    src/repair.rs        UDP repair (single bmRepair thread). repair_targets = confirmed-chain-first (via fork
-                         choice). Budget SCALES with the verified-peer pool; each missing shred fanned to
+    src/repair.rs        UDP repair (single bmRepair thread). repair_targets = 52%-latch-chain-first (via fork
+                         choice; P0-2 caveat). Budget SCALES with the verified-peer pool; each missing shred fanned to
                          REQUEST_REDUNDANCY peers (first wins). Verified responses are FORWARDED to decode
                          over a bounded channel (repair never touches the window mutex per shred; overflow
                          sheds + re-requests after cooldown — bm_repair_insert_dropped_total). Single
@@ -330,9 +360,10 @@ lib/
                          lattice ONCE at freeze (W1, agave calculate_delta_lt_hash). prepare_slot synthesizes
                          sysvars + advances the processor's (slot,epoch) via new_from (bpf-loader slot assert).
     src/sysvars.rs       SlotSysvars — per-slot Clock/SlotHashes/recent_blockhashes, mirroring agave prepare_for_block_execution.
-    src/feed.rs          spawn_feed — consumes SlotComplete, buffers (slot→parent), commits ONLY the fork-choice
-                         confirmed child of the frontier (harvest_votes peeks descendant blocks; select_next gates
-                         on the 52% latch). A slot that fails to replay is FATAL — see Fidelity discipline. replay_slot
+    src/feed.rs          spawn_feed — consumes SlotComplete, buffers (slot→parent), commits ONLY the child released
+                         by the 52% fork-choice latch. Raw harvest_votes peeks execution-unverified descendant blocks
+                         (P0-2); the phase-5 listener supplements it asynchronously, and an idle 100 ms timeout
+                         rechecks the gate between completions. A slot that fails to replay is FATAL. replay_slot
                          hash/sanitizes ALL entries (serial prefix) then executes via the dataflow scheduler (default)
                          or the BSP level-barrier path (REPLAY_SCHEDULER=bsp). S1 (landed): spawns sig-verify + PoH
                          entry-hash chain (EntrySlice::verify) + verify_ticks (cumulative tick-height, handles
@@ -368,6 +399,10 @@ lib/
 
 ## Runtime phases (`bin/bm/src/main.rs`)
 
+These are five lifecycle phases, not a straight-line worker pipeline. During
+network bootstrap, extraction/index/store-open overlap the live gossip, tip-proxy,
+and spool lanes; `stage_active{stage}` exposes that concurrency.
+
 The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
 `lib/metrics/src/lib.rs` adds sub-phases — Extract/BaseIndex/StoreOpen/InitReplay/Handoff).
 
@@ -381,7 +416,8 @@ The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
    the tar, so it lands minutes in); main then keeps gossip ALIVE and
    `start_spool`s — the manifest's frozen epoch stakes supply the sigverify
    leader schedule (whole epochs N + N+1, no refresh machinery) and the gossip
-   vote-tip proxy anchors the prefilter at the live tip (zero RPC; slots
+   vote-tip proxy independently drains CRDS every 100 ms and anchors the
+   prefilter at its conservative monotone tip estimate (zero RPC; slots
    broadcast before the manifest lands join the post-hand-off repair gap; no
    bootstrap-phase repair — the `[S, tip]` interior is un-repairable during the
    download, see `docs/design/continuous-spool-to-tip.md`). End:
@@ -400,15 +436,20 @@ The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
    turbine keeps spooling across `[frontier, tip]` and replay drains it from below
    (`docs/design/continuous-spool-to-tip.md`). Adopt the spool's tip proxy (or
    start one cold on the reuse path) + shared **fork
-   choice** + `spawn_feed`. If `--repair`, a
-   `RepairConfig::steady_state` repair coexists. Block on ctrl-c / 24 h watchdog;
-    the flush worker checkpoints every `--checkpoint-interval-slots` slot IDs
-    (default 512). On exit it drains then publishes the final generation. Clean
-    restart resumes the final slot; an unclean restart restores the last COW
-    generation and replays the later suffix (up to 64 queued sealed blocks can sit
-    beyond the threshold; skipped slots widen slot-ID distance). Invalid dirty
-    state discards the delta and reopens the immutable base; clean corruption and
-    poison fail closed (P0-4).
+   choice** + `spawn_feed`. A separate asynchronous vote listener starts with its
+   own CRDS cursor and applies only sanitized, fully signature-verified,
+   supported-epoch, manifest-authorized votes in `(root, root+128]`; rejected
+   votes are counted. Because it can release the 52% gate between slot
+   completions, an idle feed rechecks the gate every 100 ms. Raw descendant-block
+   harvest remains the execution-unverified catch-up source (P0-2). If `--repair`,
+   a `RepairConfig::steady_state` repair coexists. Block on ctrl-c / 24 h watchdog;
+   the flush worker checkpoints every `--checkpoint-interval-slots` slot IDs
+   (default 512). On exit it drains then publishes the final generation. Clean
+   restart resumes the final slot; an unclean restart restores the last COW
+   generation and replays the later suffix (up to 64 queued sealed blocks can sit
+   beyond the threshold; skipped slots widen slot-ID distance). Invalid dirty
+   state discards the delta and reopens the immutable base; clean corruption and
+   poison fail closed (P0-4).
 
 ## Replay fidelity
 
@@ -460,10 +501,11 @@ divergence the oracle caught) — institutional knowledge, do not regress:
 - **Builtin gating uses the full agave `FeatureSet`** (not `SVMFeatureSet`), so
   feature-gated builtins (e.g. `ZkTokenProof`) register exactly as on-cluster.
 
-Replay follows **vote-driven confirmation-gated fork choice** — it commits a child
-of the frontier only once cluster votes duplicate-confirm it at 52%
-`DUPLICATE_THRESHOLD`, skipping dead branches + cluster-skipped slots. No full
-commitment ladder yet; replay emits `confirmed`-commitment state.
+Replay follows **vote-driven confirmation-gated fork choice**: it commits a child
+of the frontier only once bm's vote inputs cross the 52% `DUPLICATE_THRESHOLD`
+latch. This is bm's duplicate-confirmed selection, not Solana `confirmed`; the
+verified gossip supplement does not close P0-2 while raw, execution-unverified
+descendant harvest remains. There is no full commitment ladder yet.
 
 ## Fidelity discipline (non-negotiable)
 

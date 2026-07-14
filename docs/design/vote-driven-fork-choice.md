@@ -1,19 +1,24 @@
 # Vote-driven fork choice
 
-Status: **implemented and merged to `wip`** — now the always-on default
-(landed on `fork-choice-confirmed-replay`, off `vote-driven-fork-choice`; later
-consolidated into `lib/shred/src/fork_choice.rs`). The original design + research
-below is preserved; the "Implementation as landed" section at the end records
-what was actually built and where it deviated from this plan.
+Status: the **base fork-choice gate is implemented and merged to `wip`** as the
+always-on default (landed on `fork-choice-confirmed-replay`, off
+`vote-driven-fork-choice`; later consolidated into
+`lib/shred/src/fork_choice.rs`). The verified gossip-vote supplement landed on
+`wip-core` at `b5ea3ca`; its launch smoke is recorded in the
+[2026-07-14 report](../reports/2026-07-14-verified-gossip-vote-smoke.md). Live
+branch and soak status belongs only in [`PROGRESS.md`](../../PROGRESS.md). The
+original design + research below is preserved; the "Implementation as landed"
+section at the end records what was actually built and where it deviated from
+this plan.
 
-> **As-built corrections (2026-07-13,
+> **As-built corrections (updated 2026-07-14; audit baseline:
 > `../reports/2026-07-13-full-implementation-audit.md`):**
 > - The confirmation gate still counts **raw, execution-unverified vote
 >   transactions** harvested from buffered descendant blocks (P0-2). A 2026-07-14
->   supplement now also drains gossip votes every 100 ms and requires full tx
->   sigverify + the manifest epoch's authorized-voter signature before those
->   votes weight fork choice. This improves tip-hold latency but does not close
->   P0-2: the raw descendant harvest remains the catch-up source.
+>   supplement on `wip-core` now also drains gossip votes from an independent
+>   CRDS cursor every 100 ms and applies the exact checks recorded in §8. This
+>   improves tip-hold latency but does not close P0-2: the raw descendant harvest
+>   remains the catch-up source.
 > - The landed identity is **slot-only** (P0-10): there is no per-`(slot, hash)`
 >   tally in the live gate (the early exact-`(slot,hash)` latch wedged mainnet and
 >   was replaced by the hash-agnostic subtree-weight latch), so duplicate block
@@ -22,7 +27,9 @@ what was actually built and where it deviated from this plan.
 >   mandatory" deviation below is obsolete; there is no legacy lowest-child
 >   fallback path.
 > - "Confirmed" throughout means bm's **52% duplicate-confirmation latch**, not
->   Solana's ~2/3-stake `confirmed` commitment level.
+>   Solana's ~2/3-stake `confirmed` commitment level. Accordingly, "canonical"
+>   in the historical design means the chain selected by that latch; P0-2 and
+>   P0-10 prevent treating it as independent proof of canonical block identity.
 
 Branch history: `vote-driven-fork-choice` carried only the wedge-detection
 backstop (commit `f70b218`); the fork-choice work landed on
@@ -330,14 +337,14 @@ replaces the current "lowest child wins" trap.
 
 ## 8. Implementation as landed
 
-The reframe that drove the build: bm is a **confirmed-commitment linear
+The reframe that drove the build: bm is a **duplicate-confirmed linear
 replayer**. Because the overlay + lattice are forward-only (no rollback), the
-only state bm can correctly emit at speed is *confirmed* state — so confirmation
-gating is not a bolt-on, it is the natural completion of the existing vote
-oracle. bm replays only the canonical confirmed chain and emits each slot's bank
-hash the instant it is replayed-and-confirmed (`confirmed` commitment near the
-tip; zero added latency during deep catch-up, where confirming votes are already
-buffered).
+only state bm can correctly emit at speed is state selected by bm's 52% latch,
+so confirmation gating is not a bolt-on; it is the natural completion of the
+existing vote oracle. bm replays only that selected chain and emits each slot's
+bank hash after replay and selection. This is not Solana's `confirmed`
+commitment, and P0-2 remains open because the catch-up vote source is not
+execution-verified.
 
 ### What was built
 
@@ -360,17 +367,22 @@ buffered).
   drops the highest (not lowest) buffered slot so a fork candidate is never
   stranded. New metrics: `bm_forkchoice_confirmed_tip`,
   `bm_forkchoice_tracked_slots`, `bm_replay_gate_waiting`.
-- **`bin/bm/src/vote_listener.rs` + `tip.rs` (2026-07-14 supplement).** A
-  phase-5 listener drains `ClusterInfo::get_votes` every 100 ms (agave
-  `GOSSIP_SLEEP_MILLIS`), sanitizes the simple-vote shape, full-sigverifies each
-  transaction, and requires the supported replay epoch's authorized voter to be
-  a signer before feeding `(voter, slot)` into fork choice. It drops/counts
-  unsupported-epoch votes (fork choice does not rotate stakes yet) and votes
-  outside `(root, root+128]`, so N+1/live-tip votes cannot be weighted with N's
-  stakes or pin `latest_vote` above a lagging catch-up frontier. The tip proxy
-  independently moved from 5 s to 100 ms sampling, and the feed's idle timeout
-  now rechecks the gate at 100 ms so asynchronous confirmations commit without
-  waiting for another `SlotComplete`.
+- **`bin/bm/src/vote_listener.rs` + `tip.rs` (2026-07-14 supplement,
+  `b5ea3ca`).** The phase-5 listener owns an independent CRDS cursor and drains
+  it at agave's 100 ms cadence. It accepts only a sanitized legacy simple-vote
+  transaction with an exact required-signature count of 1 or 2 and exactly one
+  vote-program instruction; it then full-sigverifies the transaction, requires
+  the vote to target the supported replay epoch, requires the manifest's
+  authorized voter for that epoch to be a signer, and applies only votes in
+  `(root, root+128]`. Unsupported-epoch and out-of-window votes are dropped and
+  counted, so they cannot be weighted with stale stakes or pin `latest_vote`
+  above a lagging catch-up frontier. The independently-cursored tip proxy also
+  samples CRDS every 100 ms, while the feed's idle selection timeout rechecks
+  the gate every 100 ms so asynchronous confirmations do not wait for another
+  `SlotComplete`. Listener outcome counters are
+  `bm_votelistener_{drained,sigverify_failed,parse_failed,unauthorized,unsupported_epoch,applied,out_of_window,heartbeat}_total`.
+  The launch-smoke evidence is the
+  [2026-07-14 verified gossip-vote report](../reports/2026-07-14-verified-gossip-vote-smoke.md).
 - **`lib/replay/src/oracle.rs`.** `vote_bank_hash_versioned` — ALT-free vote
   extraction from a raw `VersionedTransaction` (votes carry the vote account in
   static keys; v0 vote txs are skipped as a documented approximation).
@@ -396,9 +408,13 @@ buffered).
 - **Vote source.** Buffered descendant blocks remain the primary/catch-up source;
   the bounded verified gossip supplement described above now reduces tip-hold
   confirmation latency. Agave itself uses gossip votes in confirmation tallies
-  but only replayed votes in `HeaviestSubtreeForkChoice`; because bm combines the
-  tally and subtree roles, gossip votes also steer repair prioritization. Streaming
-  confirmed-state output (lib/wire) remains out of scope.
+  but only replayed votes in `HeaviestSubtreeForkChoice`. bm combines those
+  confirmation-tally and subtree-weight roles in one tracker, so verified gossip
+  votes also affect subtree weights and steer repair prioritization. This is a
+  deliberate architectural difference, not evidence that P0-2 is closed: raw,
+  execution-unverified descendant-block harvest still weights the same tracker
+  and remains the catch-up source. Streaming confirmed-state output (lib/wire)
+  remains out of scope.
 
 ### Not addressed (known follow-ups)
 
