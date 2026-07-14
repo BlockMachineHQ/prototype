@@ -211,9 +211,8 @@ fn run(
                     }
                 }
             }
-            let discard = data.map_or(true, |d| {
-                should_discard_shred(d, root, max_slot, shred_version)
-            });
+            let discard =
+                data.is_none_or(|d| should_discard_shred(d, root, max_slot, shred_version));
             if discard {
                 m_discarded.increment(1);
                 pkt.meta_mut().set_discard(true);

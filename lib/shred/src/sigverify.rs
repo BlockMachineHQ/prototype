@@ -63,26 +63,12 @@ pub struct SharedSlotPubkeys {
 }
 
 impl SharedSlotPubkeys {
-    pub fn new(initial: SlotPubkeys) -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(Arc::new(initial))),
-        }
-    }
-
     pub fn replace(&self, next: SlotPubkeys) {
         *self.inner.write().unwrap() = Arc::new(next);
     }
 
     pub fn snapshot(&self) -> Arc<SlotPubkeys> {
         self.inner.read().unwrap().clone()
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner.read().unwrap().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.inner.read().unwrap().is_empty()
     }
 }
 

@@ -255,7 +255,10 @@ pub fn describe() {
         REPAIR_INSERTED,
         "Repair-sourced shreds inserted into the window (by decode — the single window inserter)"
     );
-    describe_counter!(REPAIR_COMPLETED, "Slots completed via repair-sourced shreds");
+    describe_counter!(
+        REPAIR_COMPLETED,
+        "Slots completed via repair-sourced shreds"
+    );
     describe_counter!(
         REPAIR_WINDOW_ERRORS,
         "Window insert errors for repair-sourced shreds"

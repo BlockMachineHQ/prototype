@@ -34,9 +34,9 @@ A snapshot **manifest is mandatory** (frozen
 epoch stakes + bank-hash seed) — no fallback mode. Bootstrap is a **pure-pipe
 streaming extract** (the `.tar.zst` never lands on disk; decode/land/scatter
 overlap the download) with a freshest-incremental re-resolve. There is no gRPC
-server on the core baseline; Yellowstone proto types compile in `lib/wire`,
-nothing serves them (serving is a later `wip-yellowstone` product branch over
-the `seal_slot` tap — seal intentionally precedes exact reconciliation, so a
+server or wire/protobuf crate on the core baseline (serving is a later
+`wip-yellowstone` product branch over the `seal_slot` tap — seal intentionally
+precedes exact reconciliation, so a
 verified product must gate each slot on its exact oracle match (or maintain a
 separate contiguous verified frontier); the highest-exact-match gauge is not a
 release watermark. Do not mix serving into core replay work).
@@ -213,13 +213,15 @@ must stay 0, `shred_window_recovered_total`,
 `_heaviest_tip`/`_tracked_slots`/`_threshold_stake`/`_heaviest_child_subtree_stake`,
 `replay_gate_waiting`,
 `replay_frontier_stall_seconds`); **replay**
-(`replay_current_slot`, `_buffered_slots`, `_parent_stall`, `_lag_slots`,
+(`replay_executed_frontier`, `_buffered_slots`, `_parent_stall`, `_lag_slots`,
 `_harvest_window_buffered`, `_first_gap_above_frontier`, `_slots_per_sec`,
 `_slots_total`, `_completed_seen_total`, catch-up `catchup_*`
 gauges; throughput `_svm_load_ns_total` + `_critical_path_dag_ns_total` →
-`load_fraction`/`dag_ceiling`, + `_feed_dispatch_ns_total` → the residual
-feed-thread-serial fraction after S2, plus T3 `_prep_{worker_ns,hits,misses,
-discarded,depth}`); **tip proxy** (`tip_slot`, `tip_recent_voters`,
+`load_fraction`/entry-DAG ceiling, `_execute_svm_ns_total / _execute_ns_total` →
+realized parallelism, `_feed_dispatch_ns_total` → the residual feed-thread-serial
+fraction after handler-side commit, and retained `_prepare_slot_ns_total`,
+`_dag_calc_ns_total`, and `_harvest_votes_ns_total` timings); **tip proxy**
+(`tip_slot`, `tip_recent_voters`,
 `tip_support_voters`, `tip_support_stake_fraction`,
 `tip_slots_per_sec`); **verified vote listener** (`votelistener_{drained,
 sigverify_failed,parse_failed,unauthorized,unsupported_epoch,applied,
@@ -313,7 +315,6 @@ lib/
                          schema-v8 state envelope (checksum covers serialized state, not segment contents); periodic
                          COW generations (default threshold 512 slot IDs) make unclean restart safe and bounded.
     src/encode.rs        Lean bm delta record (56-byte header + data, NO legacy AccountHash / write_version).
-  wire/                Wire-boundary crate (NO tokio): Yellowstone protobuf types only, no runtime client/server.
   shred/               TVU substrate + repair + resident shred ring. bm_shred::spawn(...) → (ShredStage, Receiver<SlotComplete>).
     src/socket.rs        bind_tvu: multi-bind UDP (SO_REUSEPORT, one socket per receiver thread).
     src/receiver.rs      solana_streamer receiver bridge: 1 ms coalesce → bounded EvictingSender (drop-oldest).
@@ -322,8 +323,9 @@ lib/
                          reachable subset (version + (root,max_slot] slot window) via public layout getters; the deferred
                          structural checks are non-hash and covered downstream (docs/design/agave-4.1-migration.md).
     src/sigverify.rs     Rayon pool + LRU cache + shared SlotPubkeys; solana_ledger::sigverify_shreds per batch.
-    src/decode.rs        The SINGLE window inserter: turbine-verified packets + repair-verified payloads
-                         (bounded repair->decode hand-off) → ShredWindow::insert_payload; sends SlotComplete.
+    src/decode.rs        The SINGLE window inserter and sole SlotComplete sender: turbine-verified packets +
+                          repair-verified payloads (bounded repair->decode hand-off) → ShredWindow::insert_payload.
+                          An unexpected sender disconnect while replay runs is fatal; full stage supervision remains P0-9.
     src/window.rs        ShredWindow — frontier-anchored RESIDENT RING (docs/design/frontier-anchored-shred-ring.md,
                          landed 70fbede). RAM working set [frontier, frontier+K] so take_slot never faults, an
                          incremental O(1) window index (no O(N)-under-lock scans), and disk as prefetch-OVERFLOW
@@ -368,25 +370,26 @@ lib/
                          sysvars + advances the processor's (slot,epoch) via new_from (bpf-loader slot assert).
     src/sysvars.rs       SlotSysvars — per-slot Clock/SlotHashes/recent_blockhashes, mirroring agave prepare_for_block_execution.
     src/feed.rs          spawn_feed — consumes SlotComplete, buffers (slot→parent), commits ONLY the fork-choice
-                         child released by the 52% latch. T3: a bounded worker parses raw, execution-unverified
-                         descendant votes (P0-2) and wakes the feed, whose 100 ms idle tick also observes the verified
-                         gossip supplement; another worker preps future deshred + static RuntimeTransaction +
-                         PoH/ticks/signatures while exact ALT loading/locks stay after real prepare_slot. A bounded
-                         stats worker moves DAG measurement off-wall. A slot failure is FATAL. replay_slot
-                         completes dynamic sanitize then executes via the dataflow scheduler (default)
-                         or the BSP level-barrier path (REPLAY_SCHEDULER=bsp). S1 (landed): spawns sig-verify + PoH
+                          child released by the 52% latch. A bounded worker parses raw, execution-unverified
+                          descendant votes (P0-2) and wakes the feed, whose 100 ms idle tick also observes the verified
+                          gossip supplement; a bounded stats worker moves entry-DAG measurement off-wall. Both workers
+                          retain automatic inline fallbacks on spawn failure, saturation, or disconnect. Cross-slot prep
+                          and its selector are retired. A slot failure or unexpected live completion disconnect is FATAL.
+                          replay_slot prepares/sanitizes the selected slot and executes only through the dataflow
+                          scheduler. S1 (landed): spawns sig-verify + PoH
                          entry-hash chain (EntrySlice::verify) + verify_ticks (cumulative tick-height, handles
                          cluster-skipped slots) to OVERLAP execute, joined before freeze — fatal on failure.
                          After root advance, harvest dedup is retained only for slots still tracked by fork choice;
                          a disconnected slot pruned with its vote weight is re-harvested after repair relinks it.
     src/scheduler.rs     Scheduler — W4 continuous-dataflow executor, a faithful port of agave unified-scheduler-logic
-                         (Fifo path) at entry granularity. Default-on. An entry-task runs the instant its last
-                         conflicting predecessor commits (no level barriers). (On the wip-replay line, S2 moved commit
-                         onto the handler threads — off the feed critical path; it was serial on the feed pre-S2.)
-                         The residual feed-serial cost is bm_replay_feed_dispatch_ns_total (~10-13%, the S4 target).
+                          (Fifo path) at entry granularity. It is the only executor. An entry-task runs the instant its last
+                          conflicting predecessor commits (no level barriers). (On the wip-replay line, S2 moved commit
+                          onto the handler threads — off the feed critical path; it was serial on the feed pre-S2.)
+                          The residual feed-serial cost is bm_replay_feed_dispatch_ns_total.
     src/locks.rs         Account-lock conflict detection (ports agave try_lock_accounts to entry granularity; disjoint
-                         writable sets → parallel, commit in order). Feeds BOTH the dataflow scheduler (contexts) and
-                         the BSP path (schedule_levels); critical_path_dag_ns is the true-DAG ceiling measurement.
+                          writable sets → parallel, conflicting tasks commit in FIFO order). Feeds the dataflow scheduler;
+                          critical_path_dag_ns remains the entry-DAG ceiling measurement. BSP levels and tx-DAG
+                          measurement are retired.
     src/callback.rs      StoreCallback — TransactionProcessingCallback loading accounts from the overlay; also
                          precompile is_precompile/process_precompile gating. D1: inspect_account captures each
                          writable loaded account's pre-slot state first-seen-wins (verbatim agave
@@ -567,20 +570,20 @@ Prose docs live under `docs/`:
    spool), `continuous-spool-to-tip.md` (spool turbine to the tip, no bootstrap
    repair), `frontier-anchored-shred-ring.md` (LANDED `70fbede`: RAM-resident
    near-frontier shred ring + disk prefetch-overflow + repair aligned to the working
-   set — fixed the 2026-07-04 shred-window death-spiral so replay never starves,
-   validated by the 2026-07-05 soak),    `wip-replay-execute-path.md` (S1–S5 execute-path
-   line: S1+S2 landed + soaked, D1 landed — not separately host-soaked; bounded
-   S4/T3 is isolated on the replay-seal candidate pending host A/B),
-   `replay-seal-throughput.md` (the `wip-replay-seal` T-line: fresh 2026-07-14
-   wall measurement + agave re-audit; T0 tx-granularity DAG ceiling + feed-residue
-   itemization, T1 parallel freeze lattice fold, T2 per-tx scheduler [T0-gated],
-   T3 = the re-scoped S4, T4 config parity), `agave-4.1-migration.md` (the landed 4.1.1 migration + fork runbook),
+    set — fixed the 2026-07-04 shred-window death-spiral so replay never starves,
+    validated by the 2026-07-05 soak), `wip-replay-execute-path.md` (S1–S5
+    execute-path history plus the current retirement of cross-slot prep and BSP),
+    `replay-seal-throughput.md` (the 2026-07-14 T-line measurements and the
+    current retained dataflow/harvest/DAG runtime; tx-DAG and prep measurements
+    are historical and their runtime paths are retired), `agave-4.1-migration.md`
+    (the landed 4.1.1 migration + fork runbook),
    `epoch-boundary-replay.md` (the E0–E4 epoch line, E0–E2 landed; the 1000→1001
    `StakeHistory` miss is now the P0 future epoch fix), `bm-stream-egress.md` (the
-   confirmed-state gRPC egress — its `bm.stream.v1` surface is SUPERSEDED by a future
-   `wip-yellowstone` line's Yellowstone-surface design, which inherits the
-   tap/transport mechanisms; the retired `wip-wire` implementation survives at the
-   local tag `archive/wip-wire`),
+    confirmed-state gRPC egress — its `bm.stream.v1` surface is SUPERSEDED by a future
+    `wip-yellowstone` line's Yellowstone-surface design, which inherits the
+    tap/transport mechanisms; no wire/protobuf crate remains in the core
+    workspace, and the retired `wip-wire` implementation survives at the local
+    tag `archive/wip-wire`),
    `reception-probe.md` (the retired `shred-probe` diagnostic — binary deleted
    on the zero-RPC line; the doc keeps the 2026-06-19 reception evidence).
 - **`docs/reference/`** — external Solana/agave background (not bm-specific):
@@ -628,7 +631,9 @@ disk — 2026-07-09 audit; restore them or rely on the source + `docs/reference/
   mmap base+delta now), but rocksdb still arrives **transitively** via solana-ledger
   4.1.1, and `links = "rocksdb"` forbids a second version. The workspace pin
   stays to hold that single transitive resolution.
-- Don't introduce tokio inside `lib/wire` — keep the proto staging area runtime-free.
+- Don't add serving, protobuf codegen, or an async runtime back to the core
+  workspace; build the future Yellowstone product surface on its own feature
+  branch.
 - Don't write doc comments that paraphrase the code — comment WHY only when
   non-obvious (workarounds, invariants, surprising behavior).
 - Don't add error handling for cases that can't happen — validate at boundaries

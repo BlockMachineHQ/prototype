@@ -25,9 +25,7 @@ use thiserror::Error;
 
 use crate::alt::StoreAddressLoader;
 use crate::driver::{EntryExec, ReplayDriver, SanitizeParams};
-use crate::locks::{
-    EntryLocks, LockError, TxLocks, critical_path_dag_ns, critical_path_tx_dag_ns, schedule_levels,
-};
+use crate::locks::{EntryLocks, LockError, critical_path_dag_ns};
 use crate::metrics::{
     BANKHASH_CLUSTER_ONLY, BANKHASH_COMPUTED, BANKHASH_COMPUTED_UNRECONCILED,
     BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED, BANKHASH_OLDEST_UNRECONCILED,
@@ -42,20 +40,18 @@ use crate::metrics::{
     OVERLAY_GET_BASE, OVERLAY_GET_HOT, OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS,
     REPLAY_APPLY_WRITES_NS, REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS,
     REPLAY_CHECKPOINT_SEAL_NS, REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN,
-    REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_CRITICAL_PATH_SVM_NS, REPLAY_CRITICAL_PATH_TXDAG_NS,
-    REPLAY_CURRENT_SLOT, REPLAY_DAG_CALC_NS, REPLAY_DURABLE_FRONTIER, REPLAY_ENTRIES,
+    REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_DAG_CALC_NS, REPLAY_DURABLE_FRONTIER, REPLAY_ENTRIES,
     REPLAY_ENTRY_LOCKS_NS, REPLAY_EXEC_GROUPS, REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES,
     REPLAY_EXECUTE_CHECK_NS, REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS,
     REPLAY_EXECUTED_FRONTIER, REPLAY_FEED_DISPATCH_NS, REPLAY_FINALIZE_SLOT_NS,
     REPLAY_FIRST_GAP_ABOVE_FRONTIER, REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING,
     REPLAY_HARVEST_VOTES_NS, REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT,
     REPLAY_HOUSEKEEPING_NS, REPLAY_LAG_SLOTS, REPLAY_ORACLE_RECONCILE_NS,
-    REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL, REPLAY_PREP_DEPTH,
-    REPLAY_PREP_DISCARDED, REPLAY_PREP_HITS, REPLAY_PREP_MISSES, REPLAY_PREP_WORKER_NS,
-    REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SCHEDULE_LEVELS, REPLAY_SLOTS,
-    REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT,
-    REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS,
-    REPLAY_VOTE_TIMESTAMP_NS, STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
+    REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS,
+    REPLAY_SANITIZE_VERIFY_NS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES,
+    REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
+    REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, STORE_DISK_AVAILABLE_BYTES,
+    TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -221,13 +217,11 @@ struct HarvestState {
 
 struct DagJob {
     entry_locks: Vec<EntryLocks>,
-    tx_locks: Vec<Vec<TxLocks>>,
     svm_ns_by_entry: Vec<u64>,
 }
 
 struct DagResult {
     entry_ns: u64,
-    tx_ns: u64,
     calc_ns: u64,
 }
 
@@ -239,10 +233,8 @@ struct DagWork {
 fn calculate_dag(job: DagJob) -> DagResult {
     let start = Instant::now();
     let entry_ns = critical_path_dag_ns(&job.entry_locks, &job.svm_ns_by_entry);
-    let tx_ns = critical_path_tx_dag_ns(&job.tx_locks, &job.svm_ns_by_entry);
     DagResult {
         entry_ns,
-        tx_ns,
         calc_ns: elapsed_ns(start),
     }
 }
@@ -261,7 +253,6 @@ impl DagWorker {
             while let Ok(mut work) = job_rx.recv() {
                 let result = calculate_dag(work.job);
                 work.profile.critical_path_dag_ns = result.entry_ns;
-                work.profile.critical_path_txdag_ns = result.tx_ns;
                 work.profile.dag_calc_ns = result.calc_ns;
                 if result_tx.send(work.profile).is_err() {
                     break;
@@ -292,301 +283,20 @@ struct DagState {
 }
 
 type StaticTransaction = RuntimeTransaction<SanitizedVersionedTransaction>;
-type StaticTransactionResult =
-    Result<StaticTransaction, solana_transaction_error::TransactionError>;
-
-struct PreparedSlot {
-    slot: Slot,
-    parent: Slot,
-    entries: Vec<Entry>,
-    transactions: Vec<Vec<StaticTransactionResult>>,
-    verify_error: Option<&'static str>,
-    prep_ns: u64,
-}
-
-struct PrepRequest {
-    chain: Vec<(Slot, Slot)>,
-    poh_start_hash: Hash,
-    sanitize: Arc<SanitizeParams>,
-    ticks_per_slot: u64,
-    hashes_per_tick: Option<u64>,
-}
-
-enum PrepMessage {
-    Slot(PreparedSlot),
-    Done,
-}
-
-struct PrepWorker {
-    request_tx: Option<Sender<PrepRequest>>,
-    result_rx: Receiver<PrepMessage>,
-    thread: Option<JoinHandle<()>>,
-    cancel: Arc<AtomicBool>,
-}
-
-impl PrepWorker {
-    fn spawn(window: ShredWindow, pool: Arc<ThreadPool>) -> std::io::Result<Self> {
-        let (request_tx, request_rx) = bounded::<PrepRequest>(1);
-        // At most one depth-bounded request is active, so this queue is bounded
-        // by configuration even though it must not block worker shutdown.
-        let (result_tx, result_rx) = unbounded::<PrepMessage>();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
-        let thread = Builder::new().name("bmReplayPrep".into()).spawn(move || {
-            while let Ok(request) = request_rx.recv() {
-                let mut poh_start_hash = request.poh_start_hash;
-                for (slot, parent) in request.chain {
-                    if worker_cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let start = Instant::now();
-                    let entries = match window.peek_entries(slot) {
-                        Ok(Some(entries)) => entries,
-                        Ok(None) => break,
-                        Err(error) => {
-                            tracing::debug!(slot, %error, "replay prep peek failed");
-                            break;
-                        }
-                    };
-                    let next_poh_start = entries.last().map(|entry| entry.hash);
-                    let (transactions, verify_error) = prepare_transactions_static(
-                        slot,
-                        parent,
-                        &entries,
-                        &poh_start_hash,
-                        request.ticks_per_slot,
-                        request.hashes_per_tick,
-                        &request.sanitize,
-                        &pool,
-                    );
-                    if result_tx
-                        .send(PrepMessage::Slot(PreparedSlot {
-                            slot,
-                            parent,
-                            entries,
-                            transactions,
-                            verify_error,
-                            prep_ns: elapsed_ns(start),
-                        }))
-                        .is_err()
-                    {
-                        return;
-                    }
-                    let Some(next_poh_start) = next_poh_start else {
-                        break;
-                    };
-                    poh_start_hash = next_poh_start;
-                }
-                if result_tx.send(PrepMessage::Done).is_err() {
-                    return;
-                }
-            }
-        })?;
-        Ok(Self {
-            request_tx: Some(request_tx),
-            result_rx,
-            thread: Some(thread),
-            cancel,
-        })
-    }
-}
-
-impl Drop for PrepWorker {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        self.request_tx.take();
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            tracing::error!("replay prep worker panicked; inline replay remains active");
-        }
-    }
-}
-
-#[derive(Default)]
-struct PrepDrain {
-    worker_ns: u64,
-    discarded: u64,
-}
-
-struct PrepState {
-    worker: Option<PrepWorker>,
-    in_flight: bool,
-    depth: usize,
-    ready: BTreeMap<Slot, PreparedSlot>,
-    active: HashSet<Slot>,
-}
-
-impl PrepState {
-    fn new(window: ShredWindow, pool: Arc<ThreadPool>) -> Self {
-        let depth = std::env::var("REPLAY_PREP_DEPTH")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(0)
-            .min(64);
-        let worker = if depth == 0 {
-            None
-        } else {
-            match PrepWorker::spawn(window, pool) {
-                Ok(worker) => Some(worker),
-                Err(error) => {
-                    tracing::error!(%error, "could not spawn replay prep worker; using inline replay");
-                    None
-                }
-            }
-        };
-        tracing::info!(
-            prep_depth = depth,
-            prep = if worker.is_some() { "worker" } else { "inline" },
-            "replay cross-slot prep ready"
-        );
-        Self {
-            worker,
-            in_flight: false,
-            depth,
-            ready: BTreeMap::new(),
-            active: HashSet::new(),
-        }
-    }
-
-    fn drain(&mut self, frontier: Slot) -> PrepDrain {
-        let mut drained = PrepDrain::default();
-        let mut disconnected = false;
-        if let Some(worker) = &self.worker {
-            loop {
-                match worker.result_rx.try_recv() {
-                    Ok(PrepMessage::Slot(prepared)) => {
-                        drained.worker_ns = drained.worker_ns.saturating_add(prepared.prep_ns);
-                        if prepared.slot > frontier && self.active.contains(&prepared.slot) {
-                            if self.ready.insert(prepared.slot, prepared).is_some() {
-                                drained.discarded = drained.discarded.saturating_add(1);
-                            }
-                        } else {
-                            drained.discarded = drained.discarded.saturating_add(1);
-                        }
-                    }
-                    Ok(PrepMessage::Done) => self.in_flight = false,
-                    Err(crossbeam_channel::TryRecvError::Empty) => break,
-                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if disconnected {
-            tracing::error!("replay prep worker stopped; using inline replay");
-            self.worker.take();
-            self.in_flight = false;
-        }
-        let stale = self.ready.range(..=frontier).count() as u64;
-        self.ready = self.ready.split_off(&frontier.saturating_add(1));
-        drained.discarded = drained.discarded.saturating_add(stale);
-        drained
-    }
-
-    fn request(
-        &mut self,
-        chain: &[(Slot, Slot)],
-        mut poh_start_hash: Hash,
-        sanitize: Arc<SanitizeParams>,
-        ticks_per_slot: u64,
-        hashes_per_tick: Option<u64>,
-    ) {
-        if self.in_flight || chain.is_empty() {
-            return;
-        }
-        let Some(worker) = &mut self.worker else {
-            return;
-        };
-        let mut first_missing = None;
-        for (index, &(slot, parent)) in chain.iter().enumerate() {
-            match self.ready.get(&slot) {
-                Some(prepared) if prepared.parent == parent => {
-                    let Some(last) = prepared.entries.last() else {
-                        first_missing = Some(index);
-                        break;
-                    };
-                    poh_start_hash = last.hash;
-                }
-                _ => {
-                    first_missing = Some(index);
-                    break;
-                }
-            }
-        }
-        let Some(first_missing) = first_missing else {
-            return;
-        };
-        match worker
-            .request_tx
-            .as_ref()
-            .expect("live worker has sender")
-            .try_send(PrepRequest {
-                chain: chain[first_missing..].to_vec(),
-                poh_start_hash,
-                sanitize,
-                ticks_per_slot,
-                hashes_per_tick,
-            }) {
-            Ok(()) => self.in_flight = true,
-            Err(TrySendError::Full(_)) => {}
-            Err(TrySendError::Disconnected(_)) => {
-                tracing::error!("replay prep worker stopped; using inline replay");
-                self.worker.take();
-            }
-        }
-    }
-
-    fn take(&mut self, slot: Slot, parent: Slot) -> Option<PreparedSlot> {
-        self.ready
-            .remove(&slot)
-            .filter(|prepared| prepared.parent == parent)
-    }
-
-    fn cache_len(&self) -> usize {
-        self.ready.len()
-    }
-
-    fn enabled(&self) -> bool {
-        self.worker.is_some()
-    }
-
-    fn set_chain(&mut self, chain: &[(Slot, Slot)]) -> u64 {
-        self.active.clear();
-        self.active.extend(chain.iter().map(|(slot, _)| *slot));
-        let before = self.ready.len();
-        self.ready.retain(|slot, prepared| {
-            self.active.contains(slot)
-                && chain
-                    .iter()
-                    .any(|(chain_slot, parent)| *chain_slot == *slot && *parent == prepared.parent)
-        });
-        before.saturating_sub(self.ready.len()) as u64
-    }
-}
 
 impl DagState {
     fn new() -> (Self, Receiver<SlotProfile>) {
-        let inline = matches!(
-            std::env::var("REPLAY_DAG_CALC").ok().as_deref(),
-            Some("inline")
-        );
-        tracing::info!(
-            dag_calc = if inline { "inline" } else { "worker" },
-            "replay stats worker ready"
-        );
-        let worker = if inline {
-            None
-        } else {
-            match DagWorker::spawn() {
-                Ok(worker) => Some(worker),
-                Err(error) => {
-                    tracing::error!(%error, "could not spawn replay stats worker; using inline DAG calculation");
-                    None
-                }
+        let worker = match DagWorker::spawn() {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                tracing::error!(%error, "could not spawn replay stats worker; using inline DAG calculation");
+                None
             }
         };
+        tracing::info!(
+            dag_calc = if worker.is_some() { "worker" } else { "inline" },
+            "replay stats worker ready"
+        );
         let results = worker
             .as_ref()
             .map(|worker| worker.result_rx.clone())
@@ -606,7 +316,6 @@ impl DagState {
                 Err(TrySendError::Full(mut work)) => {
                     let result = calculate_dag(work.job);
                     work.profile.critical_path_dag_ns = result.entry_ns;
-                    work.profile.critical_path_txdag_ns = result.tx_ns;
                     work.profile.dag_calc_ns = result.calc_ns;
                     return Some(work.profile);
                 }
@@ -617,7 +326,6 @@ impl DagState {
                     self.worker.take();
                     let result = calculate_dag(work.job);
                     work.profile.critical_path_dag_ns = result.entry_ns;
-                    work.profile.critical_path_txdag_ns = result.tx_ns;
                     work.profile.dag_calc_ns = result.calc_ns;
                     return Some(work.profile);
                 }
@@ -626,7 +334,6 @@ impl DagState {
         let result = calculate_dag(job);
         let mut profile = profile;
         profile.critical_path_dag_ns = result.entry_ns;
-        profile.critical_path_txdag_ns = result.tx_ns;
         profile.dag_calc_ns = result.calc_ns;
         Some(profile)
     }
@@ -638,25 +345,17 @@ impl DagState {
 
 impl HarvestState {
     fn new(window: ShredWindow) -> Self {
-        let inline = matches!(
-            std::env::var("REPLAY_HARVEST").ok().as_deref(),
-            Some("inline")
-        );
-        tracing::info!(
-            harvest = if inline { "inline" } else { "worker" },
-            "replay vote harvester ready"
-        );
-        let worker = if inline {
-            None
-        } else {
-            match HarvestWorker::spawn(window) {
-                Ok(worker) => Some(worker),
-                Err(error) => {
-                    tracing::error!(%error, "could not spawn replay vote harvester; using inline harvest");
-                    None
-                }
+        let worker = match HarvestWorker::spawn(window) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                tracing::error!(%error, "could not spawn replay vote harvester; using inline harvest");
+                None
             }
         };
+        tracing::info!(
+            harvest = if worker.is_some() { "worker" } else { "inline" },
+            "replay vote harvester ready"
+        );
         Self {
             worker,
             harvested: HashSet::new(),
@@ -837,14 +536,12 @@ struct SlotOutcome {
     entry_count: u64,
     tx_count: u64,
     profile: SlotProfile,
-    /// bm's computed bank hash for this slot (None if bank-hash tracking is off
-    /// or the slot had no blockhash to finalize against).
-    computed_hash: Option<Hash>,
+    /// bm's computed bank hash for this finalized slot.
+    computed_hash: Hash,
     /// The slot's resume checkpoint, captured at finalize but NOT yet sealed. The
     /// feed appends pending oracle state before sealing; reconciliation normally
-    /// arrives retroactively from descendant blocks. `None` mirrors
-    /// `computed_hash`.
-    checkpoint: Option<bm_store::Checkpoint>,
+    /// arrives retroactively from descendant blocks.
+    checkpoint: bm_store::Checkpoint,
     /// `(vote_account, voted_slot, attested_bank_hash)` harvested from this
     /// slot's vote txs. The vote account is the oracle's stake-weight key.
     votes: Vec<(Pubkey, Slot, Hash)>,
@@ -865,30 +562,17 @@ struct SlotProfile {
     /// fraction = svm_load_ns / execute_svm_ns sizes the W2 read cache.
     svm_load_ns: u64,
     svm_load_count: u64,
-    critical_path_svm_ns: u64,
     /// Phase 0: the true-DAG critical path — the longest weighted (svm_ns)
-    /// write-conflict chain through the slot. This is the floor a continuous
-    /// dataflow scheduler (agave's unified scheduler, W4) approaches, vs the
-    /// bulk-synchronous `critical_path_svm_ns` (sum of per-level maxima) the
-    /// level-barrier scheme is bounded by. True-DAG ceiling =
-    /// execute_svm_ns / critical_path_dag_ns.
+    /// write-conflict chain through the slot. This is the execution floor the
+    /// dataflow scheduler approaches. True-DAG ceiling = execute_svm_ns /
+    /// critical_path_dag_ns.
     critical_path_dag_ns: u64,
-    /// T0 (replay-seal-throughput.md): the tx-granularity true-DAG critical
-    /// path — per-TRANSACTION tasks (agave's actual unified-scheduler
-    /// granularity) instead of bm's per-entry lock unions. txdag_ceiling =
-    /// execute_svm_ns / critical_path_txdag_ns; its gap over `dag_ceiling` is
-    /// the parallelism the entry-level union gives away (false inter-entry
-    /// conflicts) — what the T2 per-tx scheduler port would reclaim. Sizes T2
-    /// before it is built. Per-tx weights are the entry's svm_ns split
-    /// uniformly (see `critical_path_tx_dag_ns`).
-    critical_path_txdag_ns: u64,
     /// T0: previously-untimed feed-thread-serial residue, itemized so the
     /// timed stages sum to ~the whole slot wall (what's left is genuine idle /
-    /// gate wait). entry_locks_ns: Phase-1 per-entry + per-tx lock-set builds.
-    /// dag_calc_ns: computing both DAG critical paths after execute.
+    /// gate wait). entry_locks_ns: Phase-1 per-entry lock-set builds.
+    /// dag_calc_ns: computing the entry DAG critical path after execute.
     entry_locks_ns: u64,
     dag_calc_ns: u64,
-    prep_worker_ns: u64,
     /// T0: per-pass feed-loop residue outside `replay_slot`. harvest_votes_ns
     /// accumulates across selection passes (including Wait passes), so per-slot
     /// division is amortized. oracle_reconcile_ns: `reconcile_oracle` (hash
@@ -909,17 +593,13 @@ struct SlotProfile {
     /// handler time) — i.e. profile accumulation + `Scheduler::finish` +
     /// `dispatch_runnable`. This is the residual feed-thread-serial cost after S2
     /// moved commit onto the handlers; `feed_dispatch_ns / execute_ns` is the
-    /// fraction of the slot wall the single feed thread still serializes (the S4
-    /// cross-slot-pipeline target). 0 on the BSP path.
+    /// fraction of the slot wall the single feed thread still serializes.
     feed_dispatch_ns: u64,
     finalize_slot_ns: u64,
     execute_batches: u64,
     exec_groups: u64,
     apply_writes_calls: u64,
     staged_writes: u64,
-    /// Dependency levels the parallel scheduler produced for the slot (more
-    /// levels = more serialization points = less achievable parallelism).
-    schedule_levels: u64,
 }
 
 impl SlotProfile {
@@ -935,18 +615,11 @@ impl SlotProfile {
         self.execute_svm_ns = self.execute_svm_ns.saturating_add(other.execute_svm_ns);
         self.svm_load_ns = self.svm_load_ns.saturating_add(other.svm_load_ns);
         self.svm_load_count = self.svm_load_count.saturating_add(other.svm_load_count);
-        self.critical_path_svm_ns = self
-            .critical_path_svm_ns
-            .saturating_add(other.critical_path_svm_ns);
         self.critical_path_dag_ns = self
             .critical_path_dag_ns
             .saturating_add(other.critical_path_dag_ns);
-        self.critical_path_txdag_ns = self
-            .critical_path_txdag_ns
-            .saturating_add(other.critical_path_txdag_ns);
         self.entry_locks_ns = self.entry_locks_ns.saturating_add(other.entry_locks_ns);
         self.dag_calc_ns = self.dag_calc_ns.saturating_add(other.dag_calc_ns);
-        self.prep_worker_ns = self.prep_worker_ns.saturating_add(other.prep_worker_ns);
         self.harvest_votes_ns = self.harvest_votes_ns.saturating_add(other.harvest_votes_ns);
         self.oracle_reconcile_ns = self
             .oracle_reconcile_ns
@@ -970,7 +643,6 @@ impl SlotProfile {
             .apply_writes_calls
             .saturating_add(other.apply_writes_calls);
         self.staged_writes = self.staged_writes.saturating_add(other.staged_writes);
-        self.schedule_levels = self.schedule_levels.saturating_add(other.schedule_levels);
     }
 }
 
@@ -981,10 +653,6 @@ struct FeedStats {
     entries_replayed: u64,
     transactions_replayed: u64,
     buffered_slots_dropped: u64,
-    prep_hits: u64,
-    prep_misses: u64,
-    prep_discarded: u64,
-    prep_depth: usize,
     profile: SlotProfile,
     last_log: Instant,
     catchup: CatchupStats,
@@ -1006,10 +674,6 @@ impl FeedStats {
             entries_replayed: 0,
             transactions_replayed: 0,
             buffered_slots_dropped: 0,
-            prep_hits: 0,
-            prep_misses: 0,
-            prep_discarded: 0,
-            prep_depth: 0,
             profile: SlotProfile::default(),
             last_log: Instant::now(),
             catchup: CatchupStats::new(initial_slot),
@@ -1128,17 +792,14 @@ fn run(
     fatal: Arc<AtomicBool>,
     exec_threads: usize,
 ) {
-    let pool = Arc::new(
-        ThreadPoolBuilder::new()
-            .num_threads(REPLAY_VERIFY_THREADS)
-            .thread_name(|i| format!("bmReplayVerify{i:02}"))
-            .build()
-            .expect("build replay verification thread pool"),
-    );
-    // Parallel SVM execution pool: a non-conflicting entry group is executed
-    // across these threads, then committed in entry order. Auto-size to the box
-    // minus a small reserve for gossip/ingest/repair when the operator doesn't
-    // pin it explicitly.
+    let pool = ThreadPoolBuilder::new()
+        .num_threads(REPLAY_VERIFY_THREADS)
+        .thread_name(|i| format!("bmReplayVerify{i:02}"))
+        .build()
+        .expect("build replay verification thread pool");
+    // Shared execution width: the dataflow scheduler uses this many scoped
+    // handlers, and finalize_slot uses the Rayon pool for its lattice fold.
+    // Auto-size to the box minus a small reserve for ingest/repair/verification.
     let exec_thread_count = if exec_threads == 0 {
         std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(REPLAY_EXEC_RESERVE_THREADS))
@@ -1152,23 +813,9 @@ fn run(
         .thread_name(|i| format!("bmReplayExec{i:02}"))
         .build()
         .expect("build replay execution thread pool");
-    // Emit once: a gauge persists in the registry, so a single set is enough for
-    // PromQL to derive exec-pool utilization as rate(execute_ns)/(threads*1e9).
+    // Emit once: a gauge persists in the registry, so a single set is enough.
     gauge!(REPLAY_EXEC_POOL_THREADS).set(exec_thread_count as f64);
-    // W4 scheduler selection (A/B knob). `dataflow` (default) dispatches entries
-    // continuously via the unified-scheduler port — runnable the instant their
-    // last conflicting predecessor commits — realizing the true-DAG ceiling.
-    // `bsp` keeps the legacy level-barrier scheduler for a clean comparison
-    // (REPLAY_SCHEDULER=bsp). Read once; the choice holds for the whole run.
-    let use_dataflow = !matches!(
-        std::env::var("REPLAY_SCHEDULER").ok().as_deref(),
-        Some("bsp")
-    );
-    tracing::info!(
-        exec_threads = exec_thread_count,
-        scheduler = if use_dataflow { "dataflow" } else { "bsp" },
-        "replay execution pool ready"
-    );
+    tracing::info!(exec_threads = exec_thread_count, "replay execution ready");
     // Seeded from the spool collector at the parallel-bootstrap hand-off: every
     // slot the window completed while the snapshot downloaded. Empty on a plain
     // (serial) start.
@@ -1234,7 +881,6 @@ fn run(
         }
     }
     let mut harvest = HarvestState::new(window.clone());
-    let mut prep = PrepState::new(window.clone(), pool.clone());
 
     // Drop any seeded slots at/below the snapshot slot + cap the buffer, then
     // replay whatever is already parent-contiguous from the snapshot slot before
@@ -1250,12 +896,10 @@ fn run(
         &pool,
         &exec_pool,
         exec_thread_count,
-        use_dataflow,
         &mut stats,
         &mut oracle,
         &fork_choice,
         &mut harvest,
-        &mut prep,
         &mut dag,
         &tip,
     ) {
@@ -1378,12 +1022,10 @@ fn run(
                     &pool,
                     &exec_pool,
                     exec_thread_count,
-                    use_dataflow,
                     &mut stats,
                     &mut oracle,
                     &fork_choice,
                     &mut harvest,
-                    &mut prep,
                     &mut dag,
                     &tip,
                 ) {
@@ -1417,7 +1059,10 @@ fn run(
                     }
                 }
             }
-            FeedEvent::Complete(Err(_)) => break,
+            FeedEvent::Complete(Err(_)) => {
+                handle_completion_disconnect(&exit, &fatal);
+                break;
+            }
             FeedEvent::Harvest(Ok(result)) => {
                 let elapsed_ns = harvest.apply_result(result, driver.current_slot(), &fork_choice);
                 stats.profile.harvest_votes_ns =
@@ -1430,12 +1075,10 @@ fn run(
                     &pool,
                     &exec_pool,
                     exec_thread_count,
-                    use_dataflow,
                     &mut stats,
                     &mut oracle,
                     &fork_choice,
                     &mut harvest,
-                    &mut prep,
                     &mut dag,
                     &tip,
                 ) {
@@ -1481,12 +1124,10 @@ fn run(
                     &pool,
                     &exec_pool,
                     exec_thread_count,
-                    use_dataflow,
                     &mut stats,
                     &mut oracle,
                     &fork_choice,
                     &mut harvest,
-                    &mut prep,
                     &mut dag,
                     &tip,
                 ) {
@@ -1534,12 +1175,10 @@ fn run(
                     &pool,
                     &exec_pool,
                     exec_thread_count,
-                    use_dataflow,
                     &mut stats,
                     &mut oracle,
                     &fork_choice,
                     &mut harvest,
-                    &mut prep,
                     &mut dag,
                     &tip,
                 ) {
@@ -1730,6 +1369,14 @@ fn fatal_halt(exit: &Arc<AtomicBool>, fatal: &Arc<AtomicBool>, reason: &'static 
     exit.store(true, Ordering::Relaxed);
 }
 
+fn handle_completion_disconnect(exit: &Arc<AtomicBool>, fatal: &Arc<AtomicBool>) {
+    if exit.load(Ordering::Relaxed) {
+        return;
+    }
+    tracing::error!("replay feed halted — completion channel disconnected");
+    fatal_halt(exit, fatal, "completion_channel_disconnected");
+}
+
 /// Stable, low-cardinality `bm_fatal{reason=…}` label for a feed error.
 fn fatal_reason(error: &ReplayFeedError) -> &'static str {
     match error {
@@ -1813,41 +1460,22 @@ fn replay_ready_slots(
     pool: &ThreadPool,
     exec_pool: &ThreadPool,
     exec_threads: usize,
-    use_dataflow: bool,
     stats: &mut FeedStats,
     oracle: &mut Oracle,
     fork_choice: &Mutex<ForkChoice>,
     harvest: &mut HarvestState,
-    prep: &mut PrepState,
     dag: &mut DagState,
     tip: &AtomicU64,
 ) -> Result<FeedControl, ReplayFeedError> {
     loop {
         let parent = driver.current_slot();
         // Confirmation-gated: harvest the confirming votes that live in buffered
-        // descendant blocks before deciding. T3 moves the second deshred + vote
-        // parse off the feed thread; the first pass may wait, then the worker's
-        // result wakes the feed immediately. REPLAY_HARVEST=inline keeps the old
-        // path for A/B and is the loud fallback if the worker exits.
+        // descendant blocks before deciding. The second deshred + vote parse runs
+        // off the feed thread; the first pass may wait, then the worker's result
+        // wakes the feed immediately. The inline path remains the fallback if the
+        // worker is unavailable or exits.
         let harvest_ns = harvest.run_or_request(parent, window, slots, fork_choice);
         stats.profile.harvest_votes_ns = stats.profile.harvest_votes_ns.saturating_add(harvest_ns);
-        let drained = prep.drain(parent);
-        stats.profile.prep_worker_ns = stats
-            .profile
-            .prep_worker_ns
-            .saturating_add(drained.worker_ns);
-        stats.prep_discarded = stats.prep_discarded.saturating_add(drained.discarded);
-        stats.prep_depth = prep.cache_len();
-        let (ticks_per_slot, hashes_per_tick) = driver.tick_params();
-        let chain = prep_chain(fork_choice, slots, parent, prep.depth);
-        stats.prep_discarded = stats.prep_discarded.saturating_add(prep.set_chain(&chain));
-        prep.request(
-            &chain,
-            driver.poh_start_hash(),
-            driver.sanitize_params(),
-            ticks_per_slot,
-            hashes_per_tick,
-        );
         let slot = match next_action(fork_choice, slots, parent, |s| {
             driver.epoch_beyond_support(s)
         }) {
@@ -1859,38 +1487,12 @@ fn replay_ready_slots(
         };
 
         slots.remove(&slot).expect("ready slot exists");
-        let (entries, prepared, take_slot_ns, consume_after_replay) = match prep.take(slot, parent)
-        {
-            Some(prepared) => {
-                stats.prep_hits = stats.prep_hits.saturating_add(1);
-                (
-                    prepared.entries,
-                    Some((prepared.transactions, prepared.verify_error)),
-                    0,
-                    true,
-                )
-            }
-            None => {
-                stats.prep_misses = stats.prep_misses.saturating_add(1);
-                let take_slot_start = Instant::now();
-                // Keep the slot in the window while the worker finishes this
-                // request's deeper chain. The normal post-commit prune removes
-                // it; depth=0 retains the destructive take path for exact A/B.
-                let prep_enabled = prep.enabled();
-                let entries = if prep_enabled {
-                    window
-                        .peek_entries(slot)?
-                        .ok_or(ReplayFeedError::MissingCompletedSlot { slot })?
-                } else {
-                    window
-                        .take_slot(slot)?
-                        .ok_or(ReplayFeedError::MissingCompletedSlot { slot })?
-                        .1
-                };
-                (entries, None, elapsed_ns(take_slot_start), prep_enabled)
-            }
-        };
-        stats.prep_depth = prep.cache_len();
+        let take_slot_start = Instant::now();
+        let entries = window
+            .take_slot(slot)?
+            .ok_or(ReplayFeedError::MissingCompletedSlot { slot })?
+            .1;
+        let take_slot_ns = elapsed_ns(take_slot_start);
         // Fidelity discipline (CLAUDE.md): a slot that does not replay to the
         // protocol-correct result is a HARD HALT, not a skip — pressing past it
         // (an unresolvable ALT, an execution divergence) builds every later slot
@@ -1910,22 +1512,10 @@ fn replay_ready_slots(
                 pool,
                 exec_pool,
                 exec_threads,
-                use_dataflow,
                 take_slot_ns,
-                prepared,
             )
         }))
         .map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })??;
-
-        if consume_after_replay {
-            let window_parent = window
-                .consume_slot(slot)?
-                .ok_or(ReplayFeedError::MissingCompletedSlot { slot })?;
-            assert_eq!(
-                window_parent, parent,
-                "prepared slot parent must match authoritative window parent"
-            );
-        }
 
         stats.slots_replayed += 1;
         stats.entries_replayed += outcome.entry_count;
@@ -1959,13 +1549,12 @@ fn replay_ready_slots(
         // blob is a per-seal bincode of the oracle's pending maps, serial on
         // the feed thread.)
         let seal_start = Instant::now();
-        if let Some(mut checkpoint) = outcome.checkpoint.take() {
-            checkpoint.sections.push((
-                oracle::CHECKPOINT_SECTION.to_string(),
-                oracle.checkpoint_blob(),
-            ));
-            driver.seal_slot(slot, checkpoint)?;
-        }
+        let mut checkpoint = outcome.checkpoint;
+        checkpoint.sections.push((
+            oracle::CHECKPOINT_SECTION.to_string(),
+            oracle.checkpoint_blob(),
+        ));
+        driver.seal_slot(slot, checkpoint)?;
         stats.profile.checkpoint_seal_ns = stats
             .profile
             .checkpoint_seal_ns
@@ -2020,39 +1609,6 @@ fn select_next(
 ) -> Option<Slot> {
     let child = fork_choice.lock().unwrap().confirmed_child(parent)?;
     slots.contains_key(&child).then_some(child)
-}
-
-fn prep_chain(
-    fork_choice: &Mutex<ForkChoice>,
-    slots: &BTreeMap<Slot, Slot>,
-    frontier: Slot,
-    depth: usize,
-) -> Vec<(Slot, Slot)> {
-    let fc = fork_choice.lock().unwrap();
-    let mut chain = Vec::with_capacity(depth);
-    let mut parent = frontier;
-    for _ in 0..depth {
-        let preferred = fc
-            .confirmed_child(parent)
-            .or_else(|| fc.heaviest_child(parent));
-        let child = preferred
-            .filter(|child| slots.get(child) == Some(&parent))
-            .or_else(|| {
-                slots
-                    .iter()
-                    .find_map(|(&slot, &p)| (p == parent).then_some(slot))
-            });
-        let Some(child) = child else {
-            break;
-        };
-        assert!(
-            child > parent,
-            "completed-slot parent edge must be monotone"
-        );
-        chain.push((child, parent));
-        parent = child;
-    }
-    chain
 }
 
 /// Peek completed buffered blocks in `(frontier, frontier + HARVEST_WINDOW]` and
@@ -2138,10 +1694,7 @@ fn reconcile_oracle(
     oracle: &mut Oracle,
     driver: &ReplayDriver,
 ) -> Result<(), ReplayFeedError> {
-    if let Some(r) = outcome
-        .computed_hash
-        .and_then(|hash| oracle.observe_computed(slot, hash))
-    {
+    if let Some(r) = oracle.observe_computed(slot, outcome.computed_hash) {
         check_reconcile(r, oracle, |slot, computed, cluster| {
             record_store_mismatch(driver, slot, computed, cluster)
         })?;
@@ -2210,10 +1763,9 @@ fn replay_slot(
     pool: &ThreadPool,
     exec_pool: &ThreadPool,
     exec_threads: usize,
-    use_dataflow: bool,
     take_slot_ns: u64,
-    prepared: Option<(Vec<Vec<StaticTransactionResult>>, Option<&'static str>)>,
 ) -> Result<SlotOutcome, ReplayFeedError> {
+    let block_hash = final_entry_hash(slot, &entries)?;
     let mut profile = SlotProfile {
         take_slot_ns,
         ..SlotProfile::default()
@@ -2223,9 +1775,8 @@ fn replay_slot(
         .iter()
         .map(|entry| entry.transactions.len() as u64)
         .sum::<u64>();
-    // The slot's blockhash is its final entry hash. Synthesize the per-slot
-    // sysvars (Clock/SlotHashes) for this slot BEFORE executing it.
-    let block_hash = entries.last().map(|entry| entry.hash);
+    // Synthesize the per-slot sysvars (Clock/SlotHashes) for this slot BEFORE
+    // executing it. The slot's blockhash is the final entry hash checked above.
     let prepare_start = Instant::now();
     driver.prepare_slot(slot, parent_slot)?;
     profile.prepare_slot_ns = elapsed_ns(prepare_start);
@@ -2242,58 +1793,28 @@ fn replay_slot(
     // by the SVM, so the intra-entry conflict guard must not reject it.
     let relax_intrabatch_locks = driver.relax_intrabatch_locks();
 
-    // Phase 1 — finish transaction sanitization and derive account locks. A prep
-    // hit already performed deshred, static RuntimeTransaction construction, and
-    // block verification while the parent executed. Dynamic ALT loading remains
-    // here, after exact prepare_slot populated the child SlotHashes, exactly as
-    // Agave transitions static -> dynamically-loaded RuntimeTransaction.
+    // Phase 1 — sanitize transactions and derive account locks after prepare_slot
+    // populated the child SlotHashes needed for dynamic ALT loading.
     let mut votes = Vec::new();
     let mut entry_txs: Vec<Vec<SanitizedTransaction>> = Vec::new();
     let mut entry_locks: Vec<EntryLocks> = Vec::new();
-    let mut tx_locks: Vec<Vec<TxLocks>> = Vec::new();
-    let mut deferred_verify: Option<Vec<UnverifiedSignatures>> = None;
-    let mut prepared_verify_error = None;
-    if let Some((transactions, verify_error)) = prepared {
-        prepared_verify_error = verify_error;
-        for static_entry in transactions {
-            let sanitize_start = Instant::now();
-            let txs = static_entry
-                .into_iter()
-                .map(|tx| {
-                    RuntimeTransaction::<SanitizedTransaction>::try_from(
-                        tx?,
-                        address_loader.clone(),
-                        &sanitize.reserved_account_keys,
-                    )
-                    .map(RuntimeTransaction::into_inner_transaction)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            profile.sanitize_verify_ns = profile
-                .sanitize_verify_ns
-                .saturating_add(elapsed_ns(sanitize_start));
-            entry_txs.push(txs);
+    let mut unverified = Vec::new();
+    for entry in &entries {
+        if entry.transactions.is_empty() {
+            continue;
         }
-    } else {
-        let mut unverified = Vec::new();
-        for entry in &entries {
-            if entry.transactions.is_empty() {
-                continue;
-            }
-            let sanitize_start = Instant::now();
-            let (txs, sigs) = sanitize_entry(entry, &address_loader, &sanitize, pool)?;
-            profile.sanitize_verify_ns = profile
-                .sanitize_verify_ns
-                .saturating_add(elapsed_ns(sanitize_start));
-            unverified.push(sigs);
-            entry_txs.push(txs);
-        }
-        deferred_verify = Some(unverified);
+        let sanitize_start = Instant::now();
+        let (txs, sigs) = sanitize_entry(entry, &address_loader, &sanitize, pool)?;
+        profile.sanitize_verify_ns = profile
+            .sanitize_verify_ns
+            .saturating_add(elapsed_ns(sanitize_start));
+        unverified.push(sigs);
+        entry_txs.push(txs);
     }
 
     for txs in &entry_txs {
         let locks_start = Instant::now();
         entry_locks.push(EntryLocks::from_entry(txs, relax_intrabatch_locks)?);
-        tx_locks.push(txs.iter().map(TxLocks::from_tx).collect());
         profile.entry_locks_ns = profile
             .entry_locks_ns
             .saturating_add(elapsed_ns(locks_start));
@@ -2311,87 +1832,47 @@ fn replay_slot(
     let mut svm_ns_by_entry = vec![0u64; entry_locks.len()];
     std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
         let entries_ref: &[Entry] = &entries;
-        let verify_handle = deferred_verify.map(|unverified| {
-            scope.spawn(move || {
-                verify_block(
-                    slot,
-                    parent_slot,
-                    entries_ref,
-                    &poh_start_hash,
-                    ticks_per_slot,
-                    hashes_per_tick,
-                    &unverified,
-                    pool,
-                )
-            })
+        let verify_handle = scope.spawn(move || {
+            verify_block(
+                slot,
+                parent_slot,
+                entries_ref,
+                &poh_start_hash,
+                ticks_per_slot,
+                hashes_per_tick,
+                &unverified,
+                pool,
+            )
         });
 
-        // Execute the slot's entries in parallel, committing each entry's writes in
-        // a way that reproduces the exact slot-ordered final state (the bank hash
-        // is over final account values, schedule-independent). Per-entry svm_ns in
-        // original entry order is the weight vector for the true-DAG critical path.
-        if use_dataflow {
-            // W4: dispatch entries continuously (no level barriers). An entry runs
-            // the instant its last conflicting predecessor commits, realizing the
-            // true-DAG ceiling instead of the bulk-synchronous sum-of-level-maxima.
-            execute_slot_dataflow(
-                slot,
-                driver,
-                &exec_env,
-                exec_threads,
-                entry_txs,
-                &entry_locks,
-                &mut svm_ns_by_entry,
-                &mut profile,
-                &mut votes,
-            )?;
-        } else {
-            // BSP A/B baseline (REPLAY_SCHEDULER=bsp): schedule entries into
-            // dependency levels and execute each level in parallel on `exec_pool`,
-            // with a commit barrier between levels. Level L reads the overlay state
-            // committed by levels < L.
-            let levels = schedule_levels(&entry_locks);
-            let level_count = levels.iter().copied().max().map(|m| m + 1).unwrap_or(0);
-            profile.schedule_levels = profile.schedule_levels.saturating_add(level_count as u64);
-            let mut buckets: Vec<Vec<(usize, Vec<SanitizedTransaction>)>> =
-                vec![Vec::new(); level_count];
-            for (idx, (txs, &level)) in entry_txs.into_iter().zip(levels.iter()).enumerate() {
-                buckets[level].push((idx, txs));
-            }
-            for level_group in buckets {
-                if !level_group.is_empty() {
-                    votes.extend(execute_and_commit_group(
-                        slot,
-                        driver,
-                        &exec_env,
-                        exec_pool,
-                        level_group,
-                        &mut svm_ns_by_entry,
-                        &mut profile,
-                    )?);
-                }
-            }
-        }
+        // Dispatch entries continuously. An entry runs as soon as its last
+        // conflicting predecessor commits. Per-entry svm_ns in original order is
+        // retained as the weight vector for the entry-DAG critical path.
+        execute_slot_dataflow(
+            slot,
+            driver,
+            &exec_env,
+            exec_threads,
+            entry_txs,
+            &entry_locks,
+            &mut svm_ns_by_entry,
+            &mut profile,
+            &mut votes,
+        )?;
 
         // Join block verification before freeze — agave joins its async verify
         // (`confirm_full_slot:1190-1195`) before `bank.freeze()`. A verify-thread
         // panic is itself a fatal halt (never a silent skip).
-        if let Some(verify_handle) = verify_handle {
-            verify_handle
-                .join()
-                .map_err(|_| ReplayFeedError::BlockVerify {
-                    slot,
-                    reason: "verify thread panicked",
-                })??;
-        }
+        verify_handle
+            .join()
+            .map_err(|_| ReplayFeedError::BlockVerify {
+                slot,
+                reason: "verify thread panicked",
+            })??;
         Ok(())
     })?;
-    if let Some(reason) = prepared_verify_error {
-        return Err(ReplayFeedError::BlockVerify { slot, reason });
-    }
     let dag_job = DagJob {
         entry_locks,
-        tx_locks,
         svm_ns_by_entry,
     };
 
@@ -2400,13 +1881,8 @@ fn replay_slot(
     // (== agave's `last_blockhash`). T1: the lattice fold inside runs on
     // `exec_pool` (idle here — the slot's handlers joined at scope exit).
     let finalize_start = Instant::now();
-    let (computed_hash, checkpoint) = match block_hash {
-        Some(last_blockhash) => {
-            let (hash, cp) = driver.finalize_slot(slot, parent_slot, last_blockhash, exec_pool)?;
-            (Some(hash), Some(cp))
-        }
-        None => (None, None),
-    };
+    let (computed_hash, checkpoint) =
+        driver.finalize_slot(slot, parent_slot, block_hash, exec_pool)?;
     profile.finalize_slot_ns = elapsed_ns(finalize_start);
 
     Ok(SlotOutcome {
@@ -2420,79 +1896,17 @@ fn replay_slot(
     })
 }
 
-/// Execute one accumulated group's entries in parallel on `exec_pool`, then
-/// commit them in entry order. The group's entries touch disjoint writable sets
-/// (enforced by [`GroupLocks`]), so concurrent execution against the shared
-/// pre-group overlay state yields byte-identical results to sequential
-/// execution. The first error in entry order propagates (hard-halt parity with
-/// agave's `first_err`).
-fn execute_and_commit_group(
-    slot: Slot,
-    driver: &ReplayDriver,
-    exec_env: &crate::driver::SlotExecEnv,
-    exec_pool: &ThreadPool,
-    group: Vec<(usize, Vec<SanitizedTransaction>)>,
-    svm_ns_by_entry: &mut [u64],
-    profile: &mut SlotProfile,
-) -> Result<Vec<(Pubkey, Slot, Hash)>, ReplayFeedError> {
-    let entry_count = group.len() as u64;
-    let execute_start = Instant::now();
-    // par_iter preserves input order, so collecting keeps entry order for both
-    // the first-error scan and the ordered commit.
-    let results: Vec<Result<EntryExec, OverlayError>> = exec_pool.install(|| {
-        group
-            .par_iter()
-            .map(|(_, txs)| driver.execute_entry(exec_env, slot, txs))
-            .collect()
-    });
-    let mut entries = Vec::with_capacity(results.len());
-    for result in results {
-        entries.push(result?);
-    }
-    profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(execute_start));
-    // Front-C instrumentation: the per-level critical path is the SLOWEST entry
-    // in the level (the others overlap it on the pool). Summed across levels it
-    // is the execute time a perfect (infinite-core, no-barrier) scheduler would
-    // approach, so execute_svm_ns / critical_path_ns is the parallelism CEILING
-    // available to a better scheduler vs the ~3.6x the level-barrier scheme gets.
-    let mut level_max_svm = 0u64;
-    for ((entry_idx, _), entry) in group.iter().zip(entries.iter()) {
-        profile.execute_check_ns = profile.execute_check_ns.saturating_add(entry.check_ns);
-        profile.execute_svm_ns = profile.execute_svm_ns.saturating_add(entry.svm_ns);
-        profile.svm_load_ns = profile.svm_load_ns.saturating_add(entry.load_ns);
-        profile.svm_load_count = profile.svm_load_count.saturating_add(entry.load_count);
-        profile.commit_collect_ns = profile.commit_collect_ns.saturating_add(entry.collect_ns);
-        level_max_svm = level_max_svm.max(entry.svm_ns);
-        // Record the per-entry weight in original entry order for the true-DAG
-        // critical path computed once the whole slot has executed.
-        svm_ns_by_entry[*entry_idx] = entry.svm_ns;
-    }
-    profile.critical_path_svm_ns = profile.critical_path_svm_ns.saturating_add(level_max_svm);
-    profile.execute_batches = profile.execute_batches.saturating_add(entry_count);
-
-    // Agave `bank_utils::find_and_send_votes` forwards only vote transactions
-    // whose execution result was successful. Signature-valid but unauthorized /
-    // failed / fees-only vote transactions must not attest cluster truth.
-    let vote_start = Instant::now();
-    let mut votes = Vec::new();
-    for ((_, txs), entry) in group.iter().zip(entries.iter()) {
-        collect_successful_votes(txs, entry, &mut votes);
-    }
-    profile.vote_scan_ns = profile.vote_scan_ns.saturating_add(elapsed_ns(vote_start));
-
-    let commit_start = Instant::now();
-    let applied = driver.commit_group(slot, entries)?;
-    profile.execute_commit_ns = profile
-        .execute_commit_ns
-        .saturating_add(elapsed_ns(commit_start));
-    profile.apply_writes_ns = profile.apply_writes_ns.saturating_add(applied.ns);
-    profile.apply_writes_calls = profile.apply_writes_calls.saturating_add(applied.calls);
-    profile.staged_writes = profile.staged_writes.saturating_add(applied.staged_writes);
-    profile.exec_groups = profile.exec_groups.saturating_add(1);
-    Ok(votes)
+fn final_entry_hash(slot: Slot, entries: &[Entry]) -> Result<Hash, ReplayFeedError> {
+    entries
+        .last()
+        .map(|entry| entry.hash)
+        .ok_or(ReplayFeedError::BlockVerify {
+            slot,
+            reason: "empty entry block",
+        })
 }
 
-/// One entry handed to a handler thread for execution (W4 dataflow path).
+/// One entry handed to a dataflow handler thread for execution.
 struct ExecJob {
     /// The entry's index in slot order — its scheduler task id and its slot in
     /// `svm_ns_by_entry`.
@@ -2532,7 +1946,7 @@ enum ExecFail {
     Panicked,
 }
 
-/// W4 — execute a slot's entries with the continuous-dataflow scheduler.
+/// Execute a slot's entries with the continuous-dataflow scheduler.
 ///
 /// A [`Scheduler`] (port of agave's unified scheduler, Fifo path) tracks per-
 /// address conflicts and yields an entry as runnable the instant its last
@@ -2674,8 +2088,8 @@ fn execute_slot_dataflow(
         Ok(())
     });
     // `execute_ns` is the parallel wall of the whole slot's execute (a single
-    // measurement, not a sum), so realized parallelism = execute_svm_ns /
-    // execute_ns is the W4 headline (~2.0x BSP -> toward the ~4x dag_ceiling).
+    // measurement, not a sum), so realized parallelism is execute_svm_ns /
+    // execute_ns.
     profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(execute_start));
     result?;
     // Handlers complete out of order. Agave scans replayed entries in ledger
@@ -2831,92 +2245,6 @@ fn sanitize_entry(
         }
     }
     Ok((sanitized, validated.unverified_signatures))
-}
-
-/// Build Agave's statically-loaded `RuntimeTransaction` state without touching
-/// account state. Dynamic ALT loading is intentionally deferred until after the
-/// real child `prepare_slot`, matching runtime-transaction's two-state model
-/// (`runtime_transaction.rs`: statically loaded, then dynamically loaded).
-fn prepare_transactions_static(
-    slot: Slot,
-    parent_slot: Slot,
-    entries: &[Entry],
-    poh_start_hash: &Hash,
-    ticks_per_slot: u64,
-    hashes_per_tick: Option<u64>,
-    sanitize: &SanitizeParams,
-    pool: &ThreadPool,
-) -> (Vec<Vec<StaticTransactionResult>>, Option<&'static str>) {
-    let mut entry_txs = Vec::new();
-    let mut signatures_ok = true;
-    let mut sanitize_failed = false;
-    for entry in entries {
-        if entry.transactions.is_empty() {
-            continue;
-        }
-        // `validate_and_hash_transactions` requires dynamically loaded
-        // TransactionWithMeta. Reproduce its raw signature capture here while
-        // constructing RuntimeTransaction's public statically-loaded state.
-        // `par_iter().collect()` preserves ledger order for first-error parity.
-        let prepared: Vec<
-            Result<(StaticTransaction, bool), solana_transaction_error::TransactionError>,
-        > = pool.install(|| {
-            entry
-                .transactions
-                .par_iter()
-                .map(|versioned_tx| {
-                    let num_signers =
-                        usize::from(versioned_tx.message.header().num_required_signatures);
-                    let static_keys = versioned_tx.message.static_account_keys();
-                    if static_keys.len() < num_signers {
-                        return Err(solana_transaction_error::TransactionError::SanitizeFailure);
-                    }
-                    let serialized_message = versioned_tx.message.serialize();
-                    let signature_ok = versioned_tx
-                        .signatures
-                        .iter()
-                        .zip(&static_keys[..num_signers])
-                        .all(|(signature, pubkey)| {
-                            signature.verify(pubkey.as_ref(), &serialized_message)
-                        });
-                    let transaction = create_static_transaction(versioned_tx.clone(), sanitize)?;
-                    Ok((transaction, signature_ok))
-                })
-                .collect()
-        });
-        let mut txs = Vec::with_capacity(prepared.len());
-        for result in prepared {
-            match result {
-                Ok((transaction, signature_ok)) => {
-                    signatures_ok &= signature_ok;
-                    txs.push(Ok(transaction));
-                }
-                Err(error) => {
-                    sanitize_failed = true;
-                    txs.push(Err(error));
-                }
-            }
-        }
-        entry_txs.push(txs);
-    }
-
-    // The inline path does not spawn block verification when sanitization
-    // fails. Keep verification provisional and absent in that case; consume
-    // walks static + dynamic transaction results in ledger order first.
-    let verify_error = if sanitize_failed {
-        None
-    } else {
-        match verify_ticks(slot, parent_slot, entries, ticks_per_slot, hashes_per_tick) {
-            Ok(()) if !entries.verify(poh_start_hash, pool).status() => {
-                Some("PoH entry-hash chain")
-            }
-            Ok(()) if !signatures_ok => Some("transaction signature"),
-            Ok(()) => None,
-            Err(ReplayFeedError::BlockVerify { reason, .. }) => Some(reason),
-            Err(_) => unreachable!("tick verification returns only BlockVerify"),
-        }
-    };
-    (entry_txs, verify_error)
 }
 
 /// Block verification that runs CONCURRENTLY with execute and is joined before
@@ -3225,23 +2553,15 @@ fn emit_log(
     counter!(REPLAY_EXEC_GROUPS).increment(stats.profile.exec_groups);
     counter!(REPLAY_APPLY_WRITES_CALLS).increment(stats.profile.apply_writes_calls);
     counter!(REPLAY_STAGED_WRITES).increment(stats.profile.staged_writes);
-    counter!(REPLAY_CRITICAL_PATH_SVM_NS).increment(stats.profile.critical_path_svm_ns);
     counter!(REPLAY_CRITICAL_PATH_DAG_NS).increment(stats.profile.critical_path_dag_ns);
-    counter!(REPLAY_CRITICAL_PATH_TXDAG_NS).increment(stats.profile.critical_path_txdag_ns);
     counter!(REPLAY_ENTRY_LOCKS_NS).increment(stats.profile.entry_locks_ns);
     counter!(REPLAY_DAG_CALC_NS).increment(stats.profile.dag_calc_ns);
     counter!(REPLAY_HARVEST_VOTES_NS).increment(stats.profile.harvest_votes_ns);
-    counter!(REPLAY_PREP_WORKER_NS).increment(stats.profile.prep_worker_ns);
-    counter!(REPLAY_PREP_HITS).increment(stats.prep_hits);
-    counter!(REPLAY_PREP_MISSES).increment(stats.prep_misses);
-    counter!(REPLAY_PREP_DISCARDED).increment(stats.prep_discarded);
-    gauge!(REPLAY_PREP_DEPTH).set(stats.prep_depth as f64);
     counter!(REPLAY_ORACLE_RECONCILE_NS).increment(stats.profile.oracle_reconcile_ns);
     counter!(REPLAY_CHECKPOINT_SEAL_NS).increment(stats.profile.checkpoint_seal_ns);
     counter!(REPLAY_HOUSEKEEPING_NS).increment(stats.profile.housekeeping_ns);
     counter!(REPLAY_SVM_LOAD_NS).increment(stats.profile.svm_load_ns);
     counter!(REPLAY_SVM_LOAD_COUNT).increment(stats.profile.svm_load_count);
-    counter!(REPLAY_SCHEDULE_LEVELS).increment(stats.profile.schedule_levels);
     let read_stats = driver.store.take_read_stats();
     counter!(OVERLAY_GET_HOT).increment(read_stats.get_hot);
     counter!(OVERLAY_GET_BASE).increment(read_stats.get_base);
@@ -3249,7 +2569,6 @@ fn emit_log(
     counter!(OVERLAY_BASE_CACHE_MISS).increment(read_stats.base_cache_miss);
     counter!(OVERLAY_BASE_CACHE_EVICTS).increment(read_stats.base_cache_evicts);
     counter!(OVERLAY_BASE_CACHE_SEED).increment(read_stats.base_cache_seed);
-    gauge!(REPLAY_CURRENT_SLOT).set(current_slot as f64);
     gauge!(REPLAY_EXECUTED_FRONTIER).set(current_slot as f64);
     gauge!(REPLAY_ORACLE_RECONCILED_FRONTIER).set(oracle.reconciled_frontier() as f64);
     gauge!(REPLAY_DURABLE_FRONTIER).set(driver.store.durable_slot() as f64);
@@ -3323,37 +2642,16 @@ fn emit_log(
         svm_load_ms = ns_to_ms(stats.profile.svm_load_ns),
         load_fraction =
             (stats.profile.svm_load_ns as f64 / (stats.profile.execute_svm_ns.max(1) as f64)),
-        critical_path_svm_ms = ns_to_ms(stats.profile.critical_path_svm_ns),
-        // BSP-only (sum-of-level-maxima) ceiling; 0.0 under the dataflow scheduler,
-        // which has no levels — read `realized_parallelism` / `dag_ceiling` there.
-        parallelism_ceiling = if stats.profile.critical_path_svm_ns == 0 {
-            0.0
-        } else {
-            stats.profile.execute_svm_ns as f64 / stats.profile.critical_path_svm_ns as f64
-        },
         critical_path_dag_ms = ns_to_ms(stats.profile.critical_path_dag_ns),
         dag_ceiling = (stats.profile.execute_svm_ns as f64
             / (stats.profile.critical_path_dag_ns.max(1) as f64)),
-        // T0: the per-tx-task ceiling agave's unified scheduler schedules
-        // against; txdag_ceiling - dag_ceiling is what per-entry unions give
-        // away (sizes the T2 port).
-        critical_path_txdag_ms = ns_to_ms(stats.profile.critical_path_txdag_ns),
-        txdag_ceiling = (stats.profile.execute_svm_ns as f64
-            / (stats.profile.critical_path_txdag_ns.max(1) as f64)),
         entry_locks_ms = ns_to_ms(stats.profile.entry_locks_ns),
         dag_calc_ms = ns_to_ms(stats.profile.dag_calc_ns),
         harvest_votes_ms = ns_to_ms(stats.profile.harvest_votes_ns),
-        prep_worker_ms = ns_to_ms(stats.profile.prep_worker_ns),
-        prep_hits = stats.prep_hits,
-        prep_misses = stats.prep_misses,
-        prep_discarded = stats.prep_discarded,
-        prep_depth = stats.prep_depth,
         oracle_reconcile_ms = ns_to_ms(stats.profile.oracle_reconcile_ns),
         checkpoint_seal_ms = ns_to_ms(stats.profile.checkpoint_seal_ns),
         housekeeping_ms = ns_to_ms(stats.profile.housekeeping_ns),
-        // W4 headline: summed SVM work / parallel execute wall. The level-barrier
-        // scheme realized ~2.0x of the ~4x dag_ceiling; the dataflow scheduler
-        // should lift this toward dag_ceiling.
+        // Summed SVM work / parallel execute wall.
         realized_parallelism =
             (stats.profile.execute_svm_ns as f64 / (stats.profile.execute_ns.max(1) as f64)),
         execute_commit_ms = ns_to_ms(stats.profile.execute_commit_ns),
@@ -3361,7 +2659,6 @@ fn emit_log(
         apply_writes_ms = ns_to_ms(stats.profile.apply_writes_ns),
         finalize_slot_ms = ns_to_ms(stats.profile.finalize_slot_ns),
         buffered_slots_dropped = stats.buffered_slots_dropped,
-        schedule_levels = stats.profile.schedule_levels,
         tip_slot,
         forkchoice_confirmed_tip = fc_confirmed_tip,
         forkchoice_heaviest_tip = fc_heaviest_tip,
@@ -3395,9 +2692,6 @@ fn emit_log(
     stats.entries_replayed = 0;
     stats.transactions_replayed = 0;
     stats.buffered_slots_dropped = 0;
-    stats.prep_hits = 0;
-    stats.prep_misses = 0;
-    stats.prep_discarded = 0;
     stats.profile = SlotProfile::default();
     stats.last_log = Instant::now();
 }
@@ -3429,12 +2723,118 @@ mod tests {
     use super::*;
 
     use std::collections::HashMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    use solana_keypair::Keypair;
-    use solana_message::SimpleAddressLoader;
+    use bm_store::{AccountWrite, AccountsStore};
+    use solana_clock::Clock;
+    use solana_epoch_schedule::EpochSchedule;
     use solana_pubkey::Pubkey;
-    use solana_system_transaction::transfer;
-    use solana_transaction::versioned::VersionedTransaction;
+    use solana_rent::Rent;
+    use solana_sdk_ids::sysvar;
+
+    use crate::driver::{BankHashSeed, DriverSeed};
+    use crate::overlay::{OverlayFlushWorker, OverlayStore};
+
+    // Turn an entry into a non-tick so trailing-entry verification can be
+    // exercised without constructing a full valid transaction.
+    trait CloneWithDummyTx {
+        fn clone_with_dummy_tx(self) -> Entry;
+    }
+
+    impl CloneWithDummyTx for Entry {
+        fn clone_with_dummy_tx(mut self) -> Entry {
+            self.transactions
+                .push(solana_transaction::versioned::VersionedTransaction::default());
+            self
+        }
+    }
+
+    fn replay_test_driver() -> (ReplayDriver, OverlayFlushWorker, std::path::PathBuf, Hash) {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "bm-replay-feed-test-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let rent = Rent::default();
+        let rent_data = bincode::serialize(&rent).unwrap();
+        let recent_blockhashes_data = vec![0u8; crate::sysvars::RECENT_BLOCKHASHES_LEN];
+        base.commit_slot(
+            1,
+            &[
+                AccountWrite {
+                    pubkey: sysvar::rent::id(),
+                    lamports: rent.minimum_balance(rent_data.len()).max(1),
+                    rent_epoch: 0,
+                    owner: sysvar::id(),
+                    executable: false,
+                    data: &rent_data,
+                },
+                AccountWrite {
+                    pubkey: sysvar::recent_blockhashes::id(),
+                    lamports: rent
+                        .minimum_balance(crate::sysvars::RECENT_BLOCKHASHES_LEN)
+                        .max(1),
+                    rent_epoch: 0,
+                    owner: sysvar::id(),
+                    executable: false,
+                    data: &recent_blockhashes_data,
+                },
+            ],
+            &[],
+            None,
+        )
+        .unwrap();
+        let (overlay, worker) = OverlayStore::spawn(base, 1024, 0, 512);
+
+        let accounts_lt_hash = [0u16; 1024];
+        let parent_hash = Hash::new_unique();
+        let last_blockhash = Hash::new_unique();
+        let bank_hash = crate::bankhash::bank_hash(
+            &parent_hash,
+            0,
+            &last_blockhash,
+            &crate::bankhash::AccountsLtHash::from_seed(accounts_lt_hash),
+        );
+        let epoch_schedule = EpochSchedule::default();
+        let clock = Clock {
+            slot: 1,
+            epoch: epoch_schedule.get_epoch(1),
+            leader_schedule_epoch: epoch_schedule.get_leader_schedule_epoch(1),
+            ..Clock::default()
+        };
+        let driver = ReplayDriver::new(
+            Arc::new(overlay),
+            clock,
+            epoch_schedule,
+            0,
+            DriverSeed::Manifest(Box::new(BankHashSeed {
+                snapshot_slot: 1,
+                accounts_lt_hash,
+                bank_hash,
+                parent_hash,
+                signature_count: 0,
+                last_blockhash,
+                ns_per_slot: 400_000_000,
+                ticks_per_slot: 1,
+                hashes_per_tick: Some(1),
+                epoch_stakes: HashMap::new(),
+                leaders: Arc::new(HashMap::new()),
+                capitalization: 0,
+                block_height: 0,
+                inflation: solana_inflation::Inflation::default(),
+                slots_per_year: 1.0,
+                recent_blockhashes: vec![last_blockhash],
+            })),
+        );
+        (driver, worker, dir, last_blockhash)
+    }
 
     fn stakes_10() -> (HashMap<Pubkey, u64>, u64) {
         let mut m = HashMap::new();
@@ -3448,6 +2848,55 @@ mod tests {
         for i in 0..voters {
             g.add_vote(Pubkey::new_from_array([i; 32]), slot);
         }
+    }
+
+    #[test]
+    fn empty_entry_block_fails_verification() {
+        assert!(matches!(
+            final_entry_hash(2, &[]),
+            Err(ReplayFeedError::BlockVerify {
+                slot: 2,
+                reason: "empty entry block"
+            })
+        ));
+    }
+
+    #[test]
+    fn valid_replay_produces_concrete_hash_and_checkpoint() {
+        let (driver, worker, dir, poh_start) = replay_test_driver();
+        let verify_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let exec_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let outcome = replay_slot(
+            2,
+            1,
+            vec![Entry::new(&poh_start, 1, vec![])],
+            &driver,
+            &verify_pool,
+            &exec_pool,
+            1,
+            0,
+        )
+        .unwrap();
+        let SlotOutcome {
+            computed_hash,
+            checkpoint,
+            ..
+        } = outcome;
+        let chained: HashMap<Slot, Hash> = bincode::deserialize(&checkpoint.bank_hashes).unwrap();
+
+        assert_eq!(chained.get(&2), Some(&computed_hash));
+        assert_eq!(
+            driver.current_slot(),
+            1,
+            "replay alone must not advance the frontier"
+        );
+        assert!(!checkpoint.lt_hash.is_empty());
+        assert!(!checkpoint.recent_blockhashes.is_empty());
+        assert!(!checkpoint.running_state.is_empty());
+
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3641,66 +3090,6 @@ mod tests {
         assert!(harvest.harvested.contains(&103));
     }
 
-    #[test]
-    fn prep_cache_is_bounded_to_active_chain() {
-        let mut prep = PrepState {
-            worker: None,
-            in_flight: false,
-            depth: 2,
-            ready: BTreeMap::new(),
-            active: HashSet::new(),
-        };
-        for (slot, parent) in [(101, 100), (999, 998)] {
-            prep.ready.insert(
-                slot,
-                PreparedSlot {
-                    slot,
-                    parent,
-                    entries: vec![Entry::new(&Hash::default(), 1, vec![])],
-                    transactions: Vec::new(),
-                    verify_error: None,
-                    prep_ns: 1,
-                },
-            );
-        }
-        assert_eq!(prep.set_chain(&[(101, 100), (102, 101)]), 1);
-        assert_eq!(prep.cache_len(), 1);
-        assert!(prep.ready.contains_key(&101));
-    }
-
-    #[test]
-    fn static_then_dynamic_legacy_transaction_matches_inline_creation() {
-        let payer = Keypair::new();
-        let versioned = VersionedTransaction::from(transfer(
-            &payer,
-            &Pubkey::new_unique(),
-            1,
-            Hash::new_unique(),
-        ));
-        let sanitize = SanitizeParams {
-            reserved_account_keys: HashSet::new(),
-            enable_instruction_accounts_limit: true,
-        };
-        let prepared = RuntimeTransaction::<SanitizedTransaction>::try_from(
-            create_static_transaction(versioned.clone(), &sanitize).unwrap(),
-            SimpleAddressLoader::Disabled,
-            &sanitize.reserved_account_keys,
-        )
-        .unwrap()
-        .into_inner_transaction();
-        let inline = RuntimeTransaction::<SanitizedTransaction>::try_create(
-            versioned,
-            MessageHash::Compute,
-            None,
-            SimpleAddressLoader::Disabled,
-            &sanitize.reserved_account_keys,
-            sanitize.enable_instruction_accounts_limit,
-        )
-        .unwrap()
-        .into_inner_transaction();
-        assert_eq!(prepared, inline);
-    }
-
     // --- Backlog #5: fatal-path metrics truthfulness ---
 
     #[test]
@@ -3749,6 +3138,36 @@ mod tests {
             out.contains("bm_fatal{reason=\"bank_hash_mismatch\"} 1"),
             "bm_fatal must carry the reason label, got:\n{out}"
         );
+    }
+
+    #[test]
+    fn completion_disconnect_is_fatal_while_running() {
+        let exit = Arc::new(AtomicBool::new(false));
+        let fatal = Arc::new(AtomicBool::new(false));
+        let collector = bm_metrics::Collector::default();
+        ::metrics::with_local_recorder(&collector, || {
+            handle_completion_disconnect(&exit, &fatal);
+        });
+        assert!(exit.load(Ordering::Relaxed));
+        assert!(fatal.load(Ordering::Relaxed));
+        let out = collector.render();
+        assert!(
+            out.contains("bm_fatal{reason=\"completion_channel_disconnected\"} 1"),
+            "completion disconnect must record its fatal reason, got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn completion_disconnect_is_nonfatal_after_shutdown_starts() {
+        let exit = Arc::new(AtomicBool::new(true));
+        let fatal = Arc::new(AtomicBool::new(false));
+        let collector = bm_metrics::Collector::default();
+        ::metrics::with_local_recorder(&collector, || {
+            handle_completion_disconnect(&exit, &fatal);
+        });
+        assert!(exit.load(Ordering::Relaxed));
+        assert!(!fatal.load(Ordering::Relaxed));
+        assert!(!collector.render().contains("bm_fatal"));
     }
 
     // --- verify_ticks (agave blockstore_processor.rs:1090) ---
@@ -3845,23 +3264,5 @@ mod tests {
         // hashes_per_tick = None (0) ⇒ agave skips the per-tick hash count check.
         let (entries, _) = tick_run(&Hash::default(), 64, 1);
         assert!(verify_ticks(2, 1, &entries, 64, None).is_ok());
-    }
-}
-
-// Test-only helper: turn an entry into a non-tick (give it a transaction) so the
-// trailing-entry check can be exercised without constructing a full valid tx.
-#[cfg(test)]
-trait CloneWithDummyTx {
-    fn clone_with_dummy_tx(self) -> Entry;
-}
-#[cfg(test)]
-impl CloneWithDummyTx for Entry {
-    fn clone_with_dummy_tx(mut self) -> Entry {
-        // A tick is defined by `transactions.is_empty()`; push an (unverified)
-        // versioned transaction so `is_tick()` is false. verify_ticks never
-        // inspects the transaction, only tick-ness.
-        self.transactions
-            .push(solana_transaction::versioned::VersionedTransaction::default());
-        self
     }
 }

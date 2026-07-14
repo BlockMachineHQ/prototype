@@ -1,29 +1,22 @@
-//! Continuous-dataflow (barrier-free) execution scheduler for replay — a
+//! Continuous-dataflow execution scheduler for replay, a
 //! faithful port of agave's `unified-scheduler-logic` **Fifo** path
 //! (`unified-scheduler-logic/src/lib.rs`, the `SchedulingStateMachine` +
 //! `UsageQueueInner::Fifo`) at bm's **entry granularity**.
 //!
-//! ## Why this exists (W4)
+//! ## Scheduling model
 //!
-//! The level-barrier scheduler (`locks::schedule_levels`) is bulk-synchronous:
-//! it groups entries into dependency levels and commits a barrier between each,
-//! so every handler waits for the slowest entry in a level before any starts the
-//! next. Measured on mainnet that realizes only ~2.0x of the ~3.8-4.0x true-DAG
-//! ceiling (`docs/design/agave-parity-throughput.md`) — the idle-core problem.
-//!
-//! This scheduler removes the barriers: an entry-task becomes runnable the
-//! instant its last conflicting predecessor finishes (agave's
+//! An entry-task becomes runnable the instant its last conflicting predecessor
+//! finishes (agave's
 //! `blocked_usage_count` hits 0), exactly the continuous-dataflow dispatch the
-//! unified scheduler performs. The fundamental limit is then the longest
-//! write-conflict chain — the true-DAG critical path
-//! (`locks::critical_path_dag_ns`) — not the sum-of-level-maxima.
+//! unified scheduler performs. The fundamental limit is the longest
+//! write-conflict chain, measured by `locks::critical_path_dag_ns`.
 //!
 //! ## Entry granularity vs agave's transaction granularity
 //!
 //! agave's tasks are single transactions; bm's execute/commit unit is an
 //! **entry** (`EntryLocks`, `driver::execute_entry`/`commit_group`). The measured
-//! DAG ceiling is computed at entry granularity, so dispatching entry-tasks
-//! continuously realizes exactly that measured ceiling while keeping the
+//! DAG critical path is computed at entry granularity, so dispatching entry-tasks
+//! continuously matches that model while keeping the
 //! execute/commit path — and therefore the bank hash — byte-identical. This is a
 //! faithful analog, not a deviation: the unified scheduler is about *dispatch
 //! discipline* (continuous vs barrier), independent of task granularity, and
@@ -61,8 +54,7 @@ use crate::locks::EntryLocks;
 
 /// How a task requests to use one address — agave `RequestedUsage`
 /// (`lib.rs:662-667`). A pubkey that an entry both reads and writes is a
-/// `Writable` (mirrors `schedule_levels`' hazard rule, where a key in both sets
-/// is treated as a write).
+/// `Writable`; a key in both sets is treated as a write.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Req {
     Readonly,
@@ -360,8 +352,7 @@ mod tests {
     fn conflicts(a: &[(Pubkey, Req)], b: &[(Pubkey, Req)]) -> bool {
         a.iter().any(|(ka, ra)| {
             b.iter().any(|(kb, rb)| {
-                ka == kb
-                    && (matches!(ra, Req::Writable) || matches!(rb, Req::Writable))
+                ka == kb && (matches!(ra, Req::Writable) || matches!(rb, Req::Writable))
             })
         })
     }
@@ -431,9 +422,8 @@ mod tests {
 
     #[test]
     fn independent_task_between_conflict_stays_parallel() {
-        // e0 and e2 share a payer (serialize); e1 is independent. A barrier
-        // scheduler would stall e1 behind e0's level boundary; the dataflow
-        // scheduler runs e0 and e1 together, then e2.
+        // e0 and e2 share a payer (serialize); e1 is independent and can run
+        // alongside e0 before e2 is unblocked.
         let shared = Keypair::new();
         let e0 = entry(&[transfer(&shared, &Pubkey::new_unique())]);
         let e1 = entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())]);
@@ -443,7 +433,10 @@ mod tests {
         // e2 (the second writer of `shared`) must land after e0.
         let p0 = order.iter().position(|&x| x == 0).unwrap();
         let p2 = order.iter().position(|&x| x == 2).unwrap();
-        assert!(p0 < p2, "second writer of the shared account ran before the first");
+        assert!(
+            p0 < p2,
+            "second writer of the shared account ran before the first"
+        );
     }
 
     #[test]

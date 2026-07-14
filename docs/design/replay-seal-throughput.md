@@ -1,12 +1,21 @@
 # Replay seal throughput: the T-line (measure, then port what agave ships)
 
-> **Status: promoted through `wip-core` into `wip` at `5b526e4`.** T0+T1 are
-> host-validated;
-> T2 is NO-GO; bounded harvest+DAG workers and the
-> `limit_to_load_programs=false` T4 rider are landed; cross-slot prep is a final
-> NO-GO and should be deleted. The source branch was retired at historical head
-> `6e8a23c`; that head must not be host-A/B'd because it predates the prune-safe
-> harvest correction. Promotion followed the corrected candidate's host gates.
+> **Current status:** the promoted T-line is on the `f877924` baseline. The local
+> `wip-safe-core-cleanup` changes retire and delete cross-slot prep, the BSP
+> executor, tx-DAG measurement, schedule-level measurement, and all associated
+> selectors/metrics. The entry-granularity dataflow executor is the only replay
+> scheduler. Bounded harvest and entry-DAG-stat workers remain with automatic
+> inline fallback; `prepare_slot`, `bm_replay_prepare_slot_ns_total`,
+> `bm_replay_critical_path_dag_ns_total`, `bm_replay_dag_calc_ns_total`, and
+> `bm_replay_harvest_votes_ns_total` remain. Workspace check passed; this local
+> cleanup has no claimed package-test result and no host smoke.
+>
+> **Historical T-line disposition:** T0+T1 were host-validated, T2 was NO-GO,
+> and the corrected harvest/DAG worker candidate passed its bounded host gates.
+> The source branch was retired at historical head `6e8a23c`; that head must not
+> be host-A/B'd because it predates the prune-safe harvest correction. Every
+> dated measurement below is historical evidence from the promoted baseline,
+> not a result for `wip-safe-core-cleanup`.
 > Successor to the S-line (`wip-replay-execute-path.md`, S1–S5 landed) and the
 > W-line (`agave-parity-throughput.md`, W1/W2/W4 landed); same discipline: **port
 > the mechanisms agave actually ships, never invent** (CLAUDE.md Fidelity
@@ -22,7 +31,7 @@ execution** — every lever here buys *catch-up/spike margin*, not at-tip rate. 
 exit bar stays the S5 criterion: sustained sealing ≥ **1.5× the observed cluster
 peak** on a heavy-traffic soak, `buffered_slots` deep and stable, `mismatched=0`.
 
-## The measurement this plan is built on (2026-07-14)
+## Historical measurement this plan was built on (2026-07-14)
 
 Live 224-slot delta sample on the running `core-soak` (`ccc328b`, Nuremberg host,
 12 cores, Jito ingress, slot region ~432.709M, heavy traffic ~1,385 tx/slot,
@@ -76,28 +85,26 @@ Reference worktree `/Users/aniket/Projects/Solana/agave-4.1`
    execution via per-bank `ConfirmationProgress` watermarks
    (`replay_stage.rs:1459-1534`, fetch `blockstore_processor.rs:1725-1737`) — a
    bank replays across many loop iterations while its shreds arrive. bm replays
-   only complete slots. The linear-chain analog is the deferred S4 prep pipeline
-   (stateless deshred/static-sanitize/verify ahead; execute/commit/freeze
-   stay serial — agave itself freezes the parent before the child exists,
-   `bank.rs:1287`).
+   only complete slots. The historical T3 experiment tested a bounded
+   linear-chain prep analog; it was later rejected and is now removed.
 4. **Config parity.** Replay uses `limit_to_load_programs = false`
    (`bank.rs:4164`; failed cache-slot assignment retries instead of aborting the
    batch) — T4 now matches it. agave's read-cache default budget is 3.0/3.1 GB
    lo/hi (`accounts_db.rs:1034-1049`); bm already defaults to 4 GiB (S3), so no
    downward retune was needed.
 
-## The plan (measured order, each step host-A/B-gated, `mismatched=0`)
+## Historical plan and disposition
 
-### T0 — Instrument before building ✅ LANDED
+### T0 — Retained residue metrics; retired tx-DAG metric
 
-- **Tx-granularity DAG ceiling** (`locks.rs::critical_path_tx_dag_ns` +
-  `bm_replay_critical_path_txdag_ns_total`): the entry-DAG hazard bookkeeping at
+- **Historical tx-granularity DAG ceiling**
+  (`bm_replay_critical_path_txdag_ns_total`, now retired): the entry-DAG hazard bookkeeping at
   per-tx tasks, weights = each entry's measured `svm_ns` split uniformly across
   its transactions (bm executes per-entry batches, so per-tx wall time does not
   exist; the totals match the entry DAG exactly, so
   `txdag_ceiling − dag_ceiling` is directly the parallelism the per-entry lock
-  unions give away). **This sizes T2 before it is built** — at 1.39 tx/entry the
-  win may be modest; the port only proceeds if the measured gap justifies it.
+  unions gave away). It sized T2 before implementation; the NO-GO result below
+  completed that purpose, so the measurement code and metric are now removed.
 - **Feed-residue itemization**: `bm_replay_{entry_locks,dag_calc,harvest_votes,
   oracle_reconcile,checkpoint_seal,housekeeping}_ns_total`. With the existing
   take/prepare/sanitize/execute/finalize counters, the timed stages now account
@@ -139,10 +146,9 @@ vote-scan (bm already commits on handlers, S2); keep bm's handler sizing
 (cores − reserve, **not** agave's `cpu/4` default — the W4 caveat). D1's parent
 capture stays commit-order-independent under per-tx dispatch by the same
 invariant S2 documented: conflicting writers are never concurrent and dispatch
-in slot order (per-address FIFO). Keep the entry-granularity path env-selectable
-for A/B. Proceed **only if** T0's measured `txdag_ceiling` gap justifies the
-risk; watch per-batch overhead multiply (program-cache replenish per single-tx
-batch — agave pays this too, with cooperative loading).
+in slot order (per-address FIFO). This remained a historical proposal only: T0
+rejected it before implementation, and no per-transaction executor or selector
+exists.
 
 **Verdict (2026-07-14 host measurement, below): the per-entry lock unions give
 away only ~5–6% of DAG parallelism (`txdag_ceiling` 3.53 vs `dag_ceiling` 3.32
@@ -151,32 +157,32 @@ at tip; cumulative 156.3 vs 165.8 ms/slot critical path over 1,135 slots). The
 more than that ceiling gap. NO-GO; revisit only if mainnet entry batching
 changes materially.**
 
-### T3 — S4 cross-slot prep pipeline — BOUNDED HOST GATE PASS; explicit opt-in
+### T3 — S4 cross-slot prep pipeline — RETIRED after final NO-GO
 
-Prep-ahead of **state-independent** work only, on the fork-choice preferred,
-parent-contiguous buffered chain into a bounded look-ahead (`REPLAY_PREP_DEPTH`,
-default 0, max 64, positive = explicit opt-in): non-destructive deshred, Agave's statically
-loaded `RuntimeTransaction<SanitizedVersionedTransaction>` state, raw signatures,
-PoH, and ticks. The cache is retained only for the active chain and one bounded
-request may be in flight. A prepped non-canonical slot is discarded, never fatal.
+The historical experiment prepared **state-independent** work on the
+fork-choice-preferred, parent-contiguous buffered chain: non-destructive deshred,
+Agave's statically loaded `RuntimeTransaction<SanitizedVersionedTransaction>`
+state, raw signatures, PoH, and ticks. Two depth-16 checks did not demonstrate a
+causal net uplift, so the safe-core cleanup deletes the worker, cache,
+peek/consume replay path, selector, and prep metrics. There is no opt-in prep
+mode.
 
 The Agave source audit tightened the original scope: **dynamic v0 ALT loading is
 not stateless**. It reads parent account state and the exact child `SlotHashes`,
-which do not exist until the parent freezes (`bank.rs:1287`). T3 therefore uses
-Agave's existing two-state RuntimeTransaction boundary: static construction runs
-ahead; after the real `prepare_slot`, exact ALT loading transitions each tx to
+which do not exist until the parent freezes (`bank.rs:1287`). T3 therefore used
+Agave's existing two-state RuntimeTransaction boundary: static construction ran
+ahead; after the real `prepare_slot`, exact ALT loading transitioned each tx to
 `SanitizedTransaction`, then lock sets are built. No predicted SlotHashes, ALT
-fingerprints, or future account-state guesses exist. Execute/commit/freeze remain
-strictly serial across slots.
+fingerprints, or future account-state guesses were used. Execute/commit/freeze
+remained strictly serial across slots.
 
-The selected prepared slot is explicitly consumed from the shred window before
-oracle reconciliation/seal (without decoding it again), preserving the old
-pre-persistence window-error boundary. Worker cancellation is bounded; worker
-spawn/exit degrades loudly to the retained inline paths.
+The former selected-prep path consumed its predecoded slot before seal. That
+special consume path is removed; selected slots now always use the authoritative
+`take_slot` path.
 
-**Completed-slot immutability invariant (`656b90a`).** T3's
-non-destructive `peek_entries` is sound only if the authoritative slot cannot
-change before `consume_slot`. The window now ports Agave blockstore's two
+**Completed-slot immutability invariant (`656b90a`).** The retired T3
+peek/consume path originally required the authoritative slot to remain stable.
+The window still ports Agave blockstore's two
 pre-mutation checks: reject a new data index at or beyond an established
 `last_index`, and reject a first `LAST_SHRED_IN_SLOT` below the prior
 `received = highest_index + 1` height. Agave's 32,768 data/code index bounds are
@@ -185,19 +191,20 @@ also enforced before mutation. Completion compares exact
 coding and in-flight FEC output are ignored once complete. Exact duplicate data
 still follows Agave's presence-first ordering. Resident, recovered-LAST,
 false-completion/index-overflow, and spill/promotion regressions pin the admitted
-semantic data set from peek through consume. This is not full duplicate-slot
+semantic data set once completion is established. This is not full duplicate-slot
 parity: bm still lacks Agave's duplicate proof/dead-slot machinery (P0-10), so a
 rejected shorter first-LAST conflict can leave the current version incomplete.
 
-Two measured residues move off the feed independently:
+Two measured residues still move off the feed independently:
 
 - `bmReplayHarvest` parses the bounded 128-slot descendant window and wakes the
   feed; only the feed applies votes after rechecking the exact fork-choice root.
-  `REPLAY_HARVEST=inline` is the A/B/fallback path.
-- `bmReplayStats` computes both DAG ceilings after successful finalize. The
-  complete slot profile travels with the DAG job so numerator/denominators cannot
-  split across metric intervals; its queue is bounded and saturation calculates
-  inline. `REPLAY_DAG_CALC=inline` is the A/B path.
+  Spawn failure or worker disconnect switches automatically to inline harvest.
+- `bmReplayStats` computes the retained entry-DAG ceiling after successful
+  finalize. The complete slot profile travels with the DAG job so
+  numerator/denominators cannot split across metric intervals; its queue is
+  bounded and saturation calculates inline. Spawn failure or disconnect also
+  switches automatically to inline calculation.
 
 **Root-prune/relink invariant (`57a62d0`).** `ForkChoice::set_root` deletes
 disconnected subtrees and their vote weights. Harvest dedup therefore survives a
@@ -209,8 +216,8 @@ where the fork-choice tree dropped it. The regression models a disconnected vote
 block, root prune, repair relink, and vote re-application, while asserting that a
 connected descendant remains deduplicated.
 
-New signals: `bm_replay_prep_{worker_ns,hits,misses,discarded,depth}`. Local
-verification on corrected candidate `656b90a`: changed-file
+The prep signals from this experiment are retired. Historical local verification
+on corrected candidate `656b90a`: changed-file
 rustfmt, workspace all-target check, release build, `bm` 14/14, `bm-replay`
 82/82, and `bm-shred` 42/42. Workspace-wide fmt remains baseline-red on
 pre-existing drift. The host A-B-A passed exact hash/vote accounting,
@@ -234,7 +241,7 @@ already made bm's default 4 GiB, above agave's 3.0/3.1 GB lo/hi. The remaining
 host observation is to confirm the W2.1 seed path on a saturating soak
 (`base_cache_seed_total` has stayed 0 on prior runs).
 
-## Host A/B (2026-07-14): T0 verdict + T1 validation
+## Historical host A/B (2026-07-14): T0 verdict + T1 validation
 
 Nuremberg host (12 cores, Jito loopback ingress), same warm store, live swap:
 **A** = the promoted zero-RPC wip-core build (`ee9b2b2`, docs-only delta from
@@ -273,13 +280,12 @@ buffered depth, the one new structural finding); `dag_calc` 5.8 / 5.9;
 against the 2026-07-14 warm-cache ~4.0 slots/s sample; the T1 gain shows up in
 the finalize wall, not yet in net catch-up rate.
 
-**Re-ranked plan:** T2 out; corrected T3/T4 passed the bounded A-B-A below. The
-subsequent worker split kept harvest+DAG workers default-on but selected prep
-depth zero: prep remains explicit opt-in after the depth-16 bundle failed to
-demonstrate net uplift. Integration is supported, while promotion still requires
-the full `PROGRESS.md` matrix.
+**Historical re-ranked plan:** T2 was rejected; corrected T3/T4 passed the
+bounded A-B-A below. The subsequent worker split kept harvest+DAG workers on and
+selected prep depth zero. The later final prep check rejected prep entirely; the
+safe-core cleanup now removes it. The full `PROGRESS.md` promotion matrix remains.
 
-## Host A-B-A (2026-07-14): corrected T3/T4 bounded gate
+## Historical host A-B-A (2026-07-14): corrected T3/T4 bounded gate
 
 Exact code `656b90a`, Nuremberg 12-vCPU AMD EPYC 9645, Jito loopback, epoch
 1001. One binary and store lineage were run inline → default T3 → inline. Each
@@ -305,7 +311,7 @@ clean `rc=0` checkpoints. A2 took 113 s to honor Ctrl+C during a deep ready burs
 reproducing the known shutdown-latency blocker. Full method, accounting, and raw
 evidence paths: [host report](../reports/2026-07-14-replay-seal-completed-slot-ab.md).
 
-## Host A-HD-A (2026-07-14): T3 worker split
+## Historical host A-HD-A (2026-07-14): T3 worker split
 
 Exact code `656b90a` was rerun with prep disabled, ten execution threads, and an
 explicit 8-GiB read-cache budget. Inline harvest+DAG controls bracketed their
@@ -322,8 +328,8 @@ HD8 was 10.9% above the controls' raw slot-rate mean; alternative entries/s and
 transactions/s rates were +6.2% and +8.1%. Those units do not normalize execution
 cost or conflicts. Its slot range was lighter and more parallelizable, so the
 full delta is not a causal worker claim and harvest is not separated from DAG.
-It is sufficient to keep the bounded workers as the combined default while
-making prep opt-in.
+It supported retaining the bounded harvest/DAG workers. The later final prep
+check retired prep instead of keeping an opt-in.
 
 The 8-GiB cache override had zero evictions and at least 20.44 GiB full-capture
 Linux `MemAvailable`; it caused no observed memory pressure but was not compared
@@ -337,7 +343,7 @@ S5 criterion, re-cited with the P0-1 qualification: on a heavy-traffic host soak
 — sustained sealing ≥ 1.5× observed cluster peak, `buffered_slots` deep/stable,
 `mismatched=0` among oracle-reconciled slots, reported with commit / hardware /
 ingress / slot range. T1 is measured, T2 is out, harvest+DAG workers remain on,
-and prep is opt-in. The best aligned split window was 4.230 slots/s; sustained
+and prep is retired. The best historical aligned split window was 4.230 slots/s; sustained
 5 slots/s has not been demonstrated and is no longer projected from additive
 component timings. T0 measured the tx-DAG ceiling at ~3.5× (not ≳5×), so the
 24–32-core envelope (`agave-parity-throughput.md` "Hardware envelope") is

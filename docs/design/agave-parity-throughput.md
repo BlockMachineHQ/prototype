@@ -3,8 +3,9 @@
 > **Status: Phase 0 + Phase 1 (W1+W2) + W4 landed and host-validated.** Supersedes
 > the former `catchup-throughput.md`. Phase 0 instrumentation + W1 (lattice once at
 > freeze) + W2 (base read cache) shipped (`631dc2b`); **W4 (the continuous-dataflow
-> unified scheduler) shipped and is default-on** (`a96553d`, 2026-06-28 —
-> `REPLAY_SCHEDULER=bsp` keeps the old level-barrier path only for A/B). All measured
+> unified scheduler) shipped** (`a96553d`, 2026-06-28). Historical host A/B used
+> a BSP selector; local `wip-safe-core-cleanup` removes that selector and executor,
+> leaving dataflow as the only runtime. All measurements were made
 > on the Nuremberg host with `mismatched=0` (zero mismatches among
 > **oracle-reconciled** slots on those builds — coverage is not total, see
 > `../reports/2026-07-13-full-implementation-audit.md` P0-1). **W2 was the headline:
@@ -22,27 +23,26 @@
 > (P0-2). Oracle reconciliation coverage (P0-1) is a separate trust gate and does
 > not repair those fork-choice inputs.
 >
-> **W4 landed but UNDER-delivered its target and the remaining work is now
-> reordered.** A live 180,059-slot soak measures realized execute parallelism at
+> **W4 landed but UNDER-delivered its target and the remaining work was
+> reordered.** A live 180,059-slot soak measured realized execute parallelism at
 > **2.40× of a 3.03× true-DAG ceiling** (0.79 realized) — the unified scheduler did
 > *not* reach the ~4× the arithmetic hoped, and every recent soak (2026-07-04/05)
 > already ran with it on. The dominant remaining cost is **not** intra-slot
 > execute parallelism — it is the **125 ms/slot serial `sanitize_verify` prefix**
 > (≈36% of the per-slot wall) that does not overlap execute, plus a **serial commit
 > on the feed thread** (~51% of the realized-vs-ceiling shortfall). The active work
-> line is `docs/design/wip-replay-execute-path.md`, ordered by these measurements:
-> **verify-overlap (S1) → commit-off-critical-path (S2) → read-cache sizing (S3) →
-> cross-slot pipeline (S4)**. **S1+S2+S3+S5+F3 have now LANDED and soaked** (~19 h /
+> line became `docs/design/wip-replay-execute-path.md`, ordered by these historical
+> measurements. **S1+S2+S3+S5+F3 LANDED and soaked** (~19 h /
 > 170 k slots, `mismatched=0`, held tip — `docs/reports/2026-07-05-wip-replay-s1-s2-soak.md`):
 > S1 collapsed the 125 ms serial verify prefix to ~10–40 ms and added the PoH/tick
 > verification; the residual serial cost is now the ~10–13% feed-dispatch loop.
-> The replay-seal line is promoted through `wip-core` into `wip`: bounded
-> harvest+DAG workers,
+> The replay-seal line is on the `f877924` baseline: bounded harvest/DAG workers,
 > prune-safe vote re-harvest, completed-slot immutability, T1, and T4 are landed.
-> Cross-slot prep itself is a final NO-GO after two depth-16 checks failed to
-> demonstrate causal uplift; delete that path. The 5/s bar
-> and the levers framing still hold; the ordering below is superseded by the measured
-> reordering in `wip-replay-execute-path.md` and by the core-first branch plan.
+> Local safe-core cleanup deletes the final-NO-GO prep path, BSP, tx-DAG and
+> schedule-level measurement, and their selectors/metrics. Harvest/DAG workers
+> retain automatic inline fallbacks; `prepare_slot` and entry-DAG measurement
+> remain. The 5/s bar is not closed. All numbers below are explicitly historical
+> and are not host evidence for the local cleanup.
 >
 > **Framing constraint (load-bearing):** bm is a *bit-faithful* agave replayer
 > (CLAUDE.md "Fidelity discipline"). This document extends that discipline from
@@ -52,9 +52,10 @@
 > agave does not speculatively execute transactions across a linear fork (it
 > replays separate forks concurrently, but within one chain slot N+1 always reads
 > slot N's committed writes). Speculation is therefore off the table on fidelity
-> grounds, and the plan below reaches the target without it.
+> grounds; the plan below was intended to reach the target without it, but the
+> 5/s gate remains open.
 
-## Where we are
+## Historical throughput record
 
 > **Update (W1+W2 landed):** with the base read cache, replay sustains
 > **~3.45 slots/s** catch-up — above the ~2.5/s cluster rate, so a cold-start gap
@@ -388,15 +389,16 @@ parity gap at near-zero marginal wall cost. *Effort: moderate. Risk: moderate
 
 ### W4 — The unified scheduler (continuous dataflow, no level barriers) ✅ LANDED (`a96553d`), UNDER-DELIVERED
 
-> **Landed 2026-06-28, default-on** (`lib/replay/src/scheduler.rs`, a faithful port
-> of agave's `unified-scheduler-logic` Fifo path at bm's entry granularity;
-> `REPLAY_SCHEDULER=bsp` keeps the old level-barrier path for A/B). It replaced the
+> **Landed 2026-06-28** (`lib/replay/src/scheduler.rs`, a faithful port
+> of agave's `unified-scheduler-logic` Fifo path at bm's entry granularity). It replaced the
 > level barriers exactly as proposed — and it is byte-faithful (`mismatched=0`) by
 > two invariants: entry-tasks buffer in slot order (per-address FIFO serializes
 > conflicting writers in slot order) and each entry commits before it deschedules
 > (a dependent reader only ever sees committed state). But the realized lift was
 > **modest, not the ~2× the arithmetic hoped**: a live 180,059-slot soak measures
 > realized parallelism **2.40× of a 3.03× true-DAG ceiling** (0.79 realized).
+> The historical BSP A/B path used for that comparison is now retired; dataflow
+> is the only executor.
 >
 > **Why it under-delivered (measured):** the scheduler removes the level barriers,
 > but the feed thread still does **commit serially** in the dispatch loop
@@ -423,15 +425,17 @@ all handlers full. Handlers run single-tx batches and commit in **relaxed order*
 (`:1156-1305,2481-2564`) — deterministic because concurrently-running tasks never
 conflict and the bank hash is order-independent. The fundamental limit is the
 **longest write-conflict chain** — exactly the true-DAG critical path, which is
-≥ the BSP sum-of-level-max bm is bounded by today.
+at least the historical BSP sum-of-level-max bound.
 
-bm uses level barriers (`feed.rs:831-842`, `locks.rs:115`), so it leaves the gap
-between the BSP 4× and the true longest-chain ceiling on the floor.
+At the time of the original proposal bm used level barriers
+(`feed.rs:831-842`, `locks.rs:115`), leaving the gap between the BSP 4× and the
+true longest-chain ceiling on the floor. W4 replaced that path; safe-core cleanup
+deletes the retained comparison implementation.
 
-**Port:** vendor/adapt `unified-scheduler-logic` (a runtime-free state machine —
-fits bm's no-tokio constraint) + a crossbeam handler pool mirroring
-`unified-scheduler-pool`. Replace the level-barrier executor; dispatch
-continuously, commit in completion order.
+**Historical port plan:** vendor/adapt `unified-scheduler-logic` (a runtime-free
+state machine that fits bm's no-tokio constraint) plus a crossbeam handler pool
+mirroring `unified-scheduler-pool`; replace the level-barrier executor, dispatch
+continuously, and commit in completion order. This work landed as W4.
 
 > **Config caveat that will bite:** agave defaults handlers to `cores / 4`
 > (`pool:1018-1027`) — **3 on a 12-core box**, which would *cap parallelism at 3×*
@@ -440,7 +444,7 @@ continuously, commit in completion order.
 
 *Effort: high (the structural change). Risk: moderate–high. The 2× lever.*
 
-### W5 — Cross-slot pipeline of the non-execute stages
+### W5 — Cross-slot pipeline of the non-execute stages — RETIRED
 
 agave replays separate forks concurrently on its replay pool. bm's chain is a
 single linear fork, so the faithful analog is a **pipeline** (not speculation):
@@ -448,8 +452,9 @@ while slot N executes, slot N+1's `take_slot`/deshred/sanitize/sig-verify run,
 and slot N−1's commit/flush drain. This overlaps the serial phases across slots
 **without** executing N+1's transactions before N commits — so it stays 1:1.
 
-bm is fully per-slot serial (`feed.rs:569-635`). **Port:** a 2–3 stage pipeline
-around the feed loop. *Effort: moderate. Risk: moderate.*
+The bounded prep experiment later tested a subset of this idea and failed its
+workload-normalized host gate. It is now removed. Replay remains per-slot, while
+the independent harvest and DAG-stat workers remain with inline fallbacks.
 
 ---
 
@@ -484,15 +489,16 @@ cost). Each is independently shippable; `--read-cache-bytes` (env
 Restructure the slot to agave's overlap order; add the missing PoH verification
 the agave way (overlapped → near-free). Hides ~11% and closes a 1:1 gap.
 
-### Phase 3 — Unified scheduler: W4 (the structural win)
+### Phase 3 — Unified scheduler: W4 (landed; BSP comparison retired)
 
-Vendor/adapt the scheduler logic + handler pool; drop the level barriers. Mind
-the handler-count caveat. This is what lifts parallelism past 4×.
+The scheduler logic and handler pool landed; the level-barrier comparison path is
+now deleted. The measured entry-DAG ceiling, not a projected 4× target, bounds the
+current runtime.
 
-### Phase 4 — Cross-slot pipeline: W5
+### Phase 4 — Cross-slot pipeline: W5 (retired)
 
-Overlap the non-execute stages across slots so the residual serial work
-disappears under execute.
+The prep experiment did not demonstrate causal uplift and is removed. No
+cross-slot selector remains.
 
 ---
 
@@ -524,8 +530,6 @@ changing code — the bottleneck shifts as each side is tuned.
 
 - **Execute parallelism:** `rate(bm_replay_execute_svm_ns_total) /
   rate(bm_replay_execute_ns_total)`.
-- **BSP ceiling:** `bm_replay_execute_svm_ns_total /
-  bm_replay_critical_path_svm_ns_total` (log field `parallelism_ceiling`).
 - **True-DAG ceiling:** `rate(bm_replay_execute_svm_ns_total) /
   rate(bm_replay_critical_path_dag_ns_total)` (log field `dag_ceiling`).
 - **Load fraction:** `rate(bm_replay_svm_load_ns_total) /

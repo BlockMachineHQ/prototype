@@ -59,8 +59,8 @@ const SLOT_HISTORY_LEN: usize = 131_097;
 const CLOCK_LEN: usize = 40;
 /// RecentBlockhashes golden `size_of`: `8` (vec len) + `MAX_RECENT_BLOCKHASHES`
 /// × `40` (32-byte hash + 8-byte lamports_per_signature) = 6008.
-const RECENT_BLOCKHASHES_LEN: usize = 6008;
-const MAX_RECENT_BLOCKHASHES: usize = 150;
+pub(crate) const RECENT_BLOCKHASHES_LEN: usize = 6008;
+pub(crate) const MAX_RECENT_BLOCKHASHES: usize = 150;
 /// mainnet `fee_rate_governor.lamports_per_signature`, registered with every
 /// blockhash (constant; the fee governor has not moved off the default).
 const LAMPORTS_PER_SIGNATURE: u64 = 5000;
@@ -105,7 +105,8 @@ impl SlotSysvars {
         epoch_schedule: EpochSchedule,
         ns_per_slot: u128,
     ) -> Self {
-        let recent_blockhashes = parse_recent_blockhashes(recent_blockhashes_account.data());
+        let recent_blockhashes = parse_recent_blockhashes(recent_blockhashes_account.data())
+            .unwrap_or_else(|error| panic!("invalid RecentBlockhashes sysvar account: {error}"));
         Self {
             epoch_schedule,
             ns_per_slot,
@@ -273,8 +274,7 @@ fn sysvar_account<T: serde::Serialize>(
     // the account. The old serialize → copy-into-zeroed → set_data_from_slice
     // chain paid three passes over the bytes (131 KB × 3 per slot for
     // SlotHistory alone); the produced account bytes are identical.
-    let serialized_len =
-        bincode::serialized_size(value).expect("serialize sysvar") as usize;
+    let serialized_len = bincode::serialized_size(value).expect("serialize sysvar") as usize;
     let mut data = vec![0u8; size_of.max(serialized_len)];
     bincode::serialize_into(&mut data[..serialized_len], value).expect("serialize sysvar");
     finish_sysvar_account(template, data, rent)
@@ -323,35 +323,57 @@ fn finish_sysvar_account(
 /// `Entry` as `Hash(32) ‖ lamports_per_signature(u64 LE)`, then zero padding.
 /// Entry 0 is the most recent (the BlockhashQueue sorts by descending
 /// `hash_index` into the account).
-fn parse_recent_blockhashes(data: &[u8]) -> VecDeque<(Hash, u64)> {
-    if data.len() < 8 {
-        return VecDeque::new();
+pub(crate) fn parse_recent_blockhashes(data: &[u8]) -> Result<VecDeque<(Hash, u64)>, String> {
+    if data.len() != RECENT_BLOCKHASHES_LEN {
+        return Err(format!(
+            "RecentBlockhashes data is {} bytes; expected {RECENT_BLOCKHASHES_LEN}",
+            data.len()
+        ));
     }
-    let count = u64::from_le_bytes(data[0..8].try_into().unwrap()) as usize;
-    let mut entries = VecDeque::with_capacity(count.min(MAX_RECENT_BLOCKHASHES));
+
+    let count_u64 = u64::from_le_bytes(
+        data[0..8]
+            .try_into()
+            .map_err(|_| "RecentBlockhashes data has no count".to_string())?,
+    );
+    let count = usize::try_from(count_u64)
+        .map_err(|_| format!("RecentBlockhashes count {count_u64} does not fit usize"))?;
+    if count > MAX_RECENT_BLOCKHASHES {
+        return Err(format!(
+            "RecentBlockhashes count is {count}; maximum is {MAX_RECENT_BLOCKHASHES}"
+        ));
+    }
+
+    let payload_len = 8usize
+        .checked_add(
+            count
+                .checked_mul(40)
+                .ok_or_else(|| "RecentBlockhashes payload length overflow".to_string())?,
+        )
+        .ok_or_else(|| "RecentBlockhashes payload length overflow".to_string())?;
+    let mut entries = VecDeque::with_capacity(count);
     let mut off = 8;
-    for _ in 0..count {
-        if off + 40 > data.len() {
-            break;
-        }
-        let hash = Hash::new_from_array(data[off..off + 32].try_into().unwrap());
-        let lamports_per_signature =
-            u64::from_le_bytes(data[off + 32..off + 40].try_into().unwrap());
+    for index in 0..count {
+        let entry = data
+            .get(off..off + 40)
+            .ok_or_else(|| format!("RecentBlockhashes entry {index} is truncated at byte {off}"))?;
+        let hash = Hash::new_from_array(
+            entry[..32]
+                .try_into()
+                .map_err(|_| format!("RecentBlockhashes entry {index} has a truncated hash"))?,
+        );
+        let lamports_per_signature = u64::from_le_bytes(
+            entry[32..]
+                .try_into()
+                .map_err(|_| format!("RecentBlockhashes entry {index} has a truncated fee"))?,
+        );
         entries.push_back((hash, lamports_per_signature));
         off += 40;
     }
-    entries
-}
-
-/// Parse the RecentBlockhashes sysvar account into a newest-first ring of just
-/// the blockhashes (no lamports_per_signature), capped at `max`. Seeds the
-/// driver's nonce-detection recency window from the snapshot.
-pub(crate) fn parse_recent_blockhash_window(data: &[u8], max: usize) -> VecDeque<Hash> {
-    parse_recent_blockhashes(data)
-        .into_iter()
-        .take(max)
-        .map(|(hash, _lamports_per_signature)| hash)
-        .collect()
+    if data[payload_len..].iter().any(|byte| *byte != 0) {
+        return Err("RecentBlockhashes account has nonzero trailing padding".to_string());
+    }
+    Ok(entries)
 }
 
 /// Serialize a newest-first ring back to agave's on-account byte layout (before
@@ -389,8 +411,11 @@ mod tests {
             AccountSharedData::new(rent.minimum_balance(SLOT_HASHES_LEN), 0, &owner);
         let slot_history_account =
             AccountSharedData::new(rent.minimum_balance(SLOT_HISTORY_LEN), 0, &owner);
-        let recent_blockhashes_account =
-            AccountSharedData::new(rent.minimum_balance(RECENT_BLOCKHASHES_LEN), 0, &owner);
+        let recent_blockhashes_account = AccountSharedData::new(
+            rent.minimum_balance(RECENT_BLOCKHASHES_LEN),
+            RECENT_BLOCKHASHES_LEN,
+            &owner,
+        );
         let sysvars = SlotSysvars::new(
             clock,
             clock_account,
@@ -495,35 +520,8 @@ mod tests {
         // RecentBlockhashes prepends this slot's blockhash newest-first, padded.
         assert_eq!(writes[1].0, sysvar::recent_blockhashes::id());
         assert_eq!(writes[1].1.data().len(), RECENT_BLOCKHASHES_LEN);
-        let entries = parse_recent_blockhashes(writes[1].1.data());
+        let entries = parse_recent_blockhashes(writes[1].1.data()).unwrap();
         assert_eq!(entries.front(), Some(&(blockhash, LAMPORTS_PER_SIGNATURE)));
-    }
-
-    #[test]
-    fn recent_blockhash_window_takes_newest_capped() {
-        // Build a ring of 4 entries newest-first, then seed a window capped at 2.
-        let h0 = Hash::new_from_array([1u8; 32]);
-        let h1 = Hash::new_from_array([2u8; 32]);
-        let h2 = Hash::new_from_array([3u8; 32]);
-        let h3 = Hash::new_from_array([4u8; 32]);
-        let mut ring = VecDeque::new();
-        for h in [h0, h1, h2, h3] {
-            ring.push_back((h, LAMPORTS_PER_SIGNATURE));
-        }
-        let bytes = serialize_recent_blockhashes(&ring);
-
-        // cap 2 → only the two newest hashes, newest-first, no lps.
-        let window = parse_recent_blockhash_window(&bytes, 2);
-        assert_eq!(window, VecDeque::from(vec![h0, h1]));
-
-        // A larger cap returns all available entries.
-        let all = parse_recent_blockhash_window(&bytes, 151);
-        assert_eq!(all, VecDeque::from(vec![h0, h1, h2, h3]));
-
-        // Trailing zero padding (as on the real account) is ignored.
-        let mut padded = bytes.clone();
-        padded.resize(RECENT_BLOCKHASHES_LEN, 0);
-        assert_eq!(parse_recent_blockhash_window(&padded, 151), all);
     }
 
     #[test]
@@ -542,11 +540,11 @@ mod tests {
         assert_eq!(&bytes[8..40], &[9u8; 32]);
         assert_eq!(&bytes[40..48], &LAMPORTS_PER_SIGNATURE.to_le_bytes());
         assert_eq!(&bytes[48..80], &[3u8; 32]);
-        assert_eq!(parse_recent_blockhashes(&bytes), ring);
+        assert!(parse_recent_blockhashes(&bytes).is_err());
 
-        // Trailing zero padding (as on the real account) is ignored on parse.
+        // The on-account form has the golden length and zero padding.
         let mut padded = bytes.clone();
         padded.resize(RECENT_BLOCKHASHES_LEN, 0);
-        assert_eq!(parse_recent_blockhashes(&padded), ring);
+        assert_eq!(parse_recent_blockhashes(&padded).unwrap(), ring);
     }
 }

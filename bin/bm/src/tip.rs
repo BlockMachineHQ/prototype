@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{Builder, JoinHandle};
@@ -43,11 +44,27 @@ pub fn spawn(
     total_stake: u64,
     tip_out: Arc<AtomicU64>,
     exit: Arc<AtomicBool>,
-) -> JoinHandle<()> {
+) -> io::Result<JoinHandle<()>> {
+    validate_stakes(&stakes, total_stake)?;
     Builder::new()
         .name("bmTipGossip".into())
         .spawn(move || run(cluster_info, stakes, total_stake, tip_out, exit))
-        .expect("spawn gossip tip sampler")
+}
+
+fn validate_stakes(stakes: &HashMap<Pubkey, u64>, total_stake: u64) -> io::Result<()> {
+    if stakes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gossip tip sampler requires a non-empty frozen stake map",
+        ));
+    }
+    if total_stake == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gossip tip sampler requires non-zero total stake",
+        ));
+    }
+    Ok(())
 }
 
 fn run(
@@ -61,11 +78,6 @@ fn run(
     let mut voters: HashMap<Pubkey, VoterTip> = HashMap::with_capacity(stakes.len().max(1024));
     let mut last_tick = Instant::now();
 
-    if total_stake == 0 || stakes.is_empty() {
-        tracing::warn!(
-            "gossip tip sampler has no frozen stake map; using unweighted two-voter tip estimate"
-        );
-    }
     tracing::info!(
         poll_ms = POLL_INTERVAL.as_millis() as u64,
         voter_ttl_secs = VOTER_TTL.as_secs(),
@@ -140,13 +152,16 @@ fn estimate_tip(
     stakes: &HashMap<Pubkey, u64>,
     total_stake: u64,
 ) -> Option<TipEstimate> {
+    if validate_stakes(stakes, total_stake).is_err() {
+        return None;
+    }
+
     let mut rows: Vec<(Slot, u64)> = voters
         .iter()
         .map(|(vote_pubkey, tip)| (tip.slot, stakes.get(vote_pubkey).copied().unwrap_or(0)))
         .collect();
     rows.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
 
-    let weighted = total_stake > 0 && !stakes.is_empty();
     let threshold_stake = ((total_stake as f64 * TIP_STAKE_FRACTION) as u64).max(1);
     let mut support_voters = 0usize;
     let mut support_stake = 0u64;
@@ -156,17 +171,12 @@ fn estimate_tip(
         support_stake = support_stake.saturating_add(stake);
 
         let enough_voters = support_voters >= MIN_TIP_VOTERS;
-        let enough_stake = !weighted || support_stake >= threshold_stake;
+        let enough_stake = support_stake >= threshold_stake;
         if enough_voters && enough_stake {
-            let support_stake_fraction = if weighted {
-                support_stake as f64 / total_stake as f64
-            } else {
-                0.0
-            };
             return Some(TipEstimate {
                 slot,
                 support_voters,
-                support_stake_fraction,
+                support_stake_fraction: support_stake as f64 / total_stake as f64,
             });
         }
     }
@@ -252,17 +262,31 @@ mod tests {
     }
 
     #[test]
-    fn unweighted_fallback_uses_second_highest_vote() {
-        let stakes = HashMap::new();
+    fn invalid_stake_inputs_fail_validation() {
+        let error = validate_stakes(&HashMap::new(), 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "gossip tip sampler requires a non-empty frozen stake map"
+        );
+
+        let stakes = HashMap::from([(pk(1), 1)]);
+        let error = validate_stakes(&stakes, 0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "gossip tip sampler requires non-zero total stake"
+        );
+    }
+
+    #[test]
+    fn low_stake_voters_do_not_produce_tip() {
+        let stakes = HashMap::from([(pk(1), 9), (pk(2), 10)]);
         let mut voters = HashMap::new();
         voters.insert(pk(1), voter(300));
         voters.insert(pk(2), voter(200));
-        voters.insert(pk(3), voter(199));
 
-        let estimate = estimate_tip(&voters, &stakes, 0).unwrap();
-        assert_eq!(estimate.slot, 200);
-        assert_eq!(estimate.support_voters, 2);
-        assert_eq!(estimate.support_stake_fraction, 0.0);
+        assert_eq!(estimate_tip(&voters, &stakes, 1_000), None);
     }
 
     #[test]

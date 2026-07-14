@@ -7,11 +7,14 @@
 > The verified gossip-vote supplement landed at `b5ea3ca` and is now in `wip`
 > ([launch smoke](../reports/2026-07-14-verified-gossip-vote-smoke.md)), but raw,
 > execution-unverified descendant-block harvest remains the catch-up source, so
-> P0-2 remains open. **The replay-seal line is promoted through `wip-core` into
-> `wip`:
-> bounded harvest+DAG workers, prune-safe re-harvest, completed-slot
-> immutability, and T4 `limit_to_load_programs=false` are landed. Cross-slot
-> prep is a final NO-GO and should be deleted.**
+> P0-2 remains open. **Current runtime on local `wip-safe-core-cleanup`:** the
+> `f877924` replay-seal baseline retains bounded harvest and entry-DAG workers
+> with automatic inline fallbacks, prune-safe re-harvest, completed-slot
+> immutability, and T4 `limit_to_load_programs=false`. Cross-slot prep, BSP,
+> tx-DAG/schedule-level measurement, and their selectors/metrics are retired and
+> deleted. The dataflow scheduler is the only executor; `prepare_slot` remains a
+> normal measured stage. Workspace check passed; no package-test result or host
+> result is claimed for the local cleanup. Measurements below are historical.
 > **F2 remains deferred** (the "blocked" rationale below is
 > obsolete — `loaded_accounts_data_size()` is public in the 4.1.1 SVM, 2026-07-13
 > audit §5); epoch-boundary completion
@@ -189,9 +192,9 @@ the remaining coupling is that the *capture* reads overlay state at commit time.
   invalidate* to handlers, leaving the lattice fold at freeze (W1 already folds
   once at freeze; the per-entry work is the staging).
 
-Pick the option that measures faster with `mismatched=0` proven via the vote
-oracle. **This is soak-gated and reverts cleanly** (the BSP path + centralized
-commit remain behind `REPLAY_SCHEDULER=bsp`).
+The historical implementation selected handler-side commit and proved it through
+the oracle. The old BSP comparison path and selector are now removed; dataflow
+handler-side commit is the retained runtime.
 
 **Expected:** realized parallelism 2.40× → toward 3.03×; ~19 ms/slot serial commit
 moved off the wall.
@@ -203,18 +206,20 @@ moved off the wall.
 and adds burst headroom (a tx spike touches more cold accounts). Cheap, pure tuning;
 measure hit-rate + load-fraction vs RAM footprint. No fidelity surface.
 
-### S4/T3 — bounded cross-slot static prep — NO-GO; remove
+### S4/T3 — bounded cross-slot static prep — RETIRED and removed
 
-> The implementation follows the constrained form below: only state-independent
-> deshred/static sanitize/block verification, descendant-vote parsing, and DAG
-> measurement move to bounded workers. Exact ALT/lock work remains after the real
-> child is selected and prepared; execute/commit/freeze stay serial across slots.
+> The historical implementation followed the constrained form below:
+> state-independent deshred/static sanitize/block verification, descendant-vote
+> parsing, and DAG measurement moved to bounded workers. Exact ALT/lock work
+> remained after the real child was selected and prepared; execute/commit/freeze
+> stayed serial across slots.
 > Root advance now invalidates harvest dedup for slots pruned from fork choice,
 > so repair relink re-applies their votes while connected descendants remain
 > deduplicated. Completed-slot contents are immutable from peek through consume.
-> The independent harvest/DAG workers and correctness fixes are landed on
-> `wip`. Two depth-16 checks did not demonstrate causal prep uplift; the
-> final check supports deleting the prep path rather than retaining an opt-in.
+> The independent harvest/DAG workers and correctness fixes remain. Two depth-16
+> checks did not demonstrate causal prep uplift; the safe-core cleanup therefore
+> deletes prep, while harvest/DAG workers automatically fall back inline if
+> unavailable.
 
 The remaining serial phases — `finalize_slot` (21.5 ms), `prepare_slot` (14 ms),
 `take_slot` (5.4 ms) — do not overlap execute. bm's chain is a single linear fork,
@@ -268,17 +273,18 @@ same cross-slot pipeline; branch tip `969b1d4`, 2026-07-05, deleted after salvag
 commit path's per-write parent `store.get` — was salvaged separately and landed on
 `wip`. Its D2 — single-owner commit, reverting S2 — was rejected: agave commits on
 handler threads, the audit batch already collapsed the S2 lock cost to ~2
-acquisitions per entry, and moving commit back onto the feed thread would grow the
-very `feed_dispatch` residual S4 targets.)
+acquisitions per entry, and moving commit back onto the feed thread would have
+grown the historical `feed_dispatch` residual that S4 targeted.)
 
-**Sequencing update:** S1+S2+D1 and the replay-seal correctness/worker line are
-on `wip`; the final host check rejects cross-slot prep itself. Any expansion
+**Current disposition:** S1+S2+D1 and the replay-seal correctness/worker line are
+on the baseline; the final historical host check rejected cross-slot prep and the
+safe-core cleanup removes it. Any expansion
 beyond the landed bounded workers still requires fresh
 `feed_dispatch_fraction`, `sanitize_verify_ns`, and true-DAG evidence. Live
 branch state remains in
 [`PROGRESS.md`](../../PROGRESS.md).
 
-### Interleaved fidelity (rides alongside S1–S4)
+### Historical interleaved fidelity work
 
 - **F2 — block cost-limit check** (audit gap #3): **DEFERRED.** *(Correction,
   2026-07-13 audit §5: the "blocked" rationale below is obsolete — the
@@ -304,7 +310,8 @@ branch state remains in
   duplicate/status-cache/lock behavior); `TransactionProcessingConfig` must be checked
   against Agave replay's `limit_to_load_programs=false`; and `StoreCallback` must
   implement real epoch-stake syscalls instead of trait defaults returning zero. These
-  are tracked as core replay parity backlog, separate from S4 throughput mechanics.
+  are tracked as core replay parity backlog, separate from the retired S4
+  throughput experiment.
 
 ### S5 — Permanent instrumentation + the exit gate — LANDED (`aa0277d`)
 

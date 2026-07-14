@@ -37,7 +37,6 @@ const REPAIR_INSERT_CHANNEL_SIZE: usize = 64 * 1024;
 
 pub struct ShredDecode {
     pub downstream: Receiver<SlotComplete>,
-    pub downstream_tx: Sender<SlotComplete>,
     /// Producer half of the repair->decode hand-off: repair sigverifies its
     /// responses and forwards the payloads here, making decode the SINGLE
     /// window inserter (repair no longer contends the window mutex per shred).
@@ -56,14 +55,12 @@ pub fn spawn(
     // queue can't grow the on-disk footprint; only tiny tuples buffer here.
     let (downstream_tx, downstream) = unbounded::<SlotComplete>();
     let (repair_insert_tx, repair_insert_rx) = bounded::<Vec<u8>>(REPAIR_INSERT_CHANNEL_SIZE);
-    let thread_tx = downstream_tx.clone();
     let thread = Builder::new()
         .name("solBlockMShredDec".into())
-        .spawn(move || run(inbox, repair_insert_rx, window, thread_tx, exit))
+        .spawn(move || run(inbox, repair_insert_rx, window, downstream_tx, exit))
         .expect("spawn shred decode");
     ShredDecode {
         downstream,
-        downstream_tx,
         repair_insert_tx,
         thread,
     }

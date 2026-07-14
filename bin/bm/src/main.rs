@@ -34,6 +34,7 @@ use solana_clock::{Clock, MAX_PROCESSING_AGE, Slot};
 use solana_epoch_schedule::EpochSchedule;
 use solana_leader_schedule::LeaderSchedule;
 use solana_pubkey::{Pubkey, pubkey};
+use solana_sdk_ids::sysvar;
 
 /// `SysvarC1ock11111111111111111111111111111111`
 const CLOCK_ID: Pubkey = pubkey!("SysvarC1ock11111111111111111111111111111111");
@@ -205,7 +206,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         metrics::set_stage(metrics::stage::GOSSIP, true);
         tracing::info!(?entrypoints, "joining gossip for snapshot discovery");
 
-        let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host, None)?;
+        let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host)?;
         gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
         gossip_table.print_peers();
 
@@ -335,23 +336,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // would not match the cluster (shreds fail sigverify) and there would be no
     // seed to verify bank hashes or run fork choice against. Bootstrap persists
     // the manifest blob to `<store>/manifest.bin` (so the `.tar.zst` can be
-    // deleted); we fall back to a still-present archive only if it's missing.
-    let manifest_seed: ManifestSeed = match bm_snapshot::load_manifest_seed(&extract_dir) {
-        Ok(seed) => seed,
-        Err(persisted_err) => {
-            let paths = bm_snapshot::find_archive(&snapshot_archives_dir).ok_or_else(|| {
-                format!(
-                    "no persisted manifest at <store>/manifest.bin ({persisted_err}) and no local \
-                     snapshot archive in {} — bm requires the manifest (frozen epoch stakes + \
-                     bank-hash seed)",
-                    snapshot_archives_dir.display(),
-                )
-            })?;
-            let manifest_path = paths.last().expect("find_archive returns a non-empty pair");
-            bm_snapshot::parse_manifest_seed(manifest_path)
-                .map_err(|e| format!("parse manifest {}: {e}", manifest_path.display()))?
-        }
-    };
+    // deleted). Once a store has opened, this persisted copy is the only valid
+    // manifest source: missing or corrupt data means the store is incomplete and
+    // must be rebuilt, never paired with an unrelated archive still on disk.
+    let manifest_seed: ManifestSeed = bm_snapshot::load_manifest_seed(&extract_dir)
+        .map_err(|error| format!("load required persisted store manifest: {error:#}"))?;
 
     // A forward store paired with a stale manifest seed would diverge on the
     // first slot, so the driver-seed decision below (Phase 3) chooses between
@@ -365,7 +354,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         slots_per_epoch = stats.slots_per_epoch,
         vote_in_store = stats.vote_accounts_in_store,
         vote_with_stake = stats.vote_accounts_with_stake,
-        vote_rejected = stats.vote_accounts_rejected,
         total_stake = %stats.total_effective_stake,
         "leader schedule built",
     );
@@ -399,14 +387,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // reconnects so ingest can start immediately once the TVU sockets are
     // advertised.
     tracing::info!("phase 3: initializing replay driver");
-    let (overlay_store, overlay_flush) = bm_replay::OverlayStore::spawn(
-        store.clone(),
-        REPLAY_MAX_HOT_ACCOUNTS,
-        read_cache_bytes,
-        checkpoint_interval_slots,
-    );
-    let overlay_store = Arc::new(overlay_store);
-    let epoch_total_stake = u64::try_from(stats.total_effective_stake).unwrap_or(u64::MAX);
+    let epoch_total_stake = stats.total_effective_stake;
 
     // Slot → leader identity map (fee-deposit recipient), shared by both the
     // resume and pristine seeds.
@@ -416,47 +397,52 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .map(|(slot, leader)| (*slot, *leader))
             .collect(),
     );
+    let epoch_stakes = manifest_epoch_stakes(&manifest_seed, clock.epoch)?;
 
-    // Driver-seed decision: RESUME from a persisted checkpoint, fresh from the
-    // manifest (PRISTINE), or no bank-hash tracking. The checkpoint + accounts
-    // are persisted together in periodic checksummed COW generations. Delta
-    // locations named by the last generation stay pinned against reuse/unlink,
-    // so an unclean reopen safely restores that generation and replays the
-    // bounded later suffix; clean shutdown also publishes the final slot.
-    let resume_ready = store.checkpoint_slot() == Some(bank_slot)
-        && store.lt_hash_blob().is_some()
-        && store.bank_hashes_blob().is_some()
-        && store.recent_blockhashes_blob().is_some();
-
-    let driver_seed = if resume_ready {
+    // Driver-seed decision: any persisted checkpoint is a mandatory RESUME;
+    // otherwise a pristine store starts from its matching manifest. The
+    // checkpoint + accounts are persisted together in periodic checksummed COW
+    // generations. A partial or corrupt checkpoint is refused, never ignored in
+    // favor of the snapshot seed.
+    let driver_seed = if let Some(resume_slot) = store.checkpoint_slot() {
+        if resume_slot != bank_slot {
+            return Err(format!(
+                "persisted checkpoint slot {resume_slot} does not match opened store slot \
+                 {bank_slot}"
+            )
+            .into());
+        }
+        let (accounts_lt_hash_bytes, bank_hashes_bytes, recent_blockhashes_bytes, running_state) =
+            resolve_resume_checkpoint(&store, resume_slot)?;
         tracing::info!(
-            resume_slot = bank_slot,
+            resume_slot,
             "resuming replay from persisted checkpoint (no re-extract)",
         );
         bm_replay::DriverSeed::Resume(Box::new(bm_replay::ResumeSeed {
-            resume_slot: bank_slot,
-            accounts_lt_hash_bytes: store.lt_hash_blob().expect("checked present"),
-            bank_hashes_bytes: store.bank_hashes_blob().expect("checked present"),
-            recent_blockhashes_bytes: store.recent_blockhashes_blob().expect("checked present"),
+            resume_slot,
+            accounts_lt_hash_bytes,
+            bank_hashes_bytes,
+            recent_blockhashes_bytes,
             ns_per_slot: manifest_seed.timing.ns_per_slot,
             ticks_per_slot: manifest_seed.timing.ticks_per_slot,
             hashes_per_tick: manifest_seed.timing.hashes_per_tick,
-            epoch_stakes: manifest_epoch_stakes(&manifest_seed, clock.epoch),
+            epoch_stakes,
             leaders: leaders.clone(),
             // Restore the running capitalization + block height from the
-            // checkpoint's `running_state` blob — mandatory (schema v7); a
+            // checkpoint's `running_state` blob — mandatory under schema v8; a
             // checkpoint lacking it is refused, never reseeded from the manifest.
-            running_state: Some(resolve_resume_running_state(&store)?),
+            running_state,
             inflation: manifest_inflation(&manifest_seed),
             slots_per_year: manifest_seed.timing.slots_per_year,
         }))
     } else if manifest_seed.bank_slot == bank_slot {
-        let last_blockhash = manifest_seed.blockhash_queue.last_hash.ok_or_else(|| {
-            format!(
-                "manifest at slot {bank_slot} has no last_hash in its blockhash_queue — cannot \
-                 seed the bank-hash chain"
-            )
-        })?;
+        let recent_blockhashes = manifest_seed
+            .blockhash_queue
+            .valid_window(MAX_PROCESSING_AGE)
+            .map_err(|error| {
+                format!("invalid blockhash queue in manifest at slot {bank_slot}: {error:#}")
+            })?;
+        let last_blockhash = recent_blockhashes[0];
         bm_replay::DriverSeed::Manifest(Box::new(bm_replay::BankHashSeed {
             snapshot_slot: bank_slot,
             accounts_lt_hash: manifest_seed.accounts_lt_hash.0,
@@ -467,7 +453,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             ns_per_slot: manifest_seed.timing.ns_per_slot,
             ticks_per_slot: manifest_seed.timing.ticks_per_slot,
             hashes_per_tick: manifest_seed.timing.hashes_per_tick,
-            epoch_stakes: manifest_epoch_stakes(&manifest_seed, clock.epoch),
+            epoch_stakes,
             leaders: leaders.clone(),
             // Running-supply + block-height seed at the snapshot slot.
             capitalization: manifest_seed.capitalization,
@@ -477,9 +463,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // The real 151-entry blockhash-validity window (age <=
             // MAX_PROCESSING_AGE) from the manifest's blockhash_queue — NOT
             // the truncated 150-entry recent_blockhashes sysvar.
-            recent_blockhashes: manifest_seed
-                .blockhash_queue
-                .valid_window(MAX_PROCESSING_AGE),
+            recent_blockhashes,
         }))
     } else {
         return Err(format!(
@@ -495,6 +479,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .into());
     };
 
+    let (overlay_store, overlay_flush) = bm_replay::OverlayStore::spawn(
+        store.clone(),
+        REPLAY_MAX_HOT_ACCOUNTS,
+        read_cache_bytes,
+        checkpoint_interval_slots,
+    );
+    let overlay_store = Arc::new(overlay_store);
     let mut driver = bm_replay::ReplayDriver::new(
         overlay_store.clone(),
         clock.clone(),
@@ -566,9 +557,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // replay feed owns the prefilter from here, tracking the tip via the
             // same adopted proxy (docs/design/continuous-spool-to-tip.md).
             spool.window_slider_stop.store(true, Ordering::Relaxed);
-            if let Err(e) = spool.window_slider.join() {
-                tracing::warn!(?e, "spool window slider join failed");
-            }
+            spool.collector_stop.store(true, Ordering::Relaxed);
+            let window_slider_join = spool.window_slider.join();
+            let collector_join = spool.collector.join();
+            window_slider_join.map_err(|error| {
+                format!("spool window slider panicked during handoff: {error:?}")
+            })?;
+            let seed = collector_join
+                .map_err(|error| format!("spool collector panicked during handoff: {error:?}"))?;
 
             let stage = spool.stage;
             stage.slot_pubkeys.replace(slot_pubkeys);
@@ -577,13 +573,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .filter
                 .set_max_slot(bm_replay::forward_prefilter_max(spool_tip, bank_slot));
 
-            // Stop the collector and take the seed (every slot the window
-            // completed during the download) for the replay feed.
-            spool.collector_stop.store(true, Ordering::Relaxed);
-            let seed = spool.collector.join().unwrap_or_else(|e| {
-                tracing::warn!(?e, "spool collector join failed; replaying without seed");
-                BTreeMap::new()
-            });
+            // Hand the collector's seed (every slot the window completed during
+            // the download) to the replay feed.
             metrics::set_seed_slots(seed.len() as u64);
             tracing::info!(seeded_slots = seed.len(), "spool seed harvested");
 
@@ -598,8 +589,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         None => {
             tracing::info!("phase 4: re-joining gossip for TVU ingest");
-            let gossip_table =
-                GossipTable::connect(identity.clone(), &entrypoints, gossip_host, None)?;
+            let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host)?;
             gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
             gossip_table.print_peers();
 
@@ -664,7 +654,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 tip_total_stake,
                 tip_slot.clone(),
                 exit.clone(),
-            );
+            )?;
             (handle, tip_slot)
         }
     };
@@ -757,7 +747,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             shred_window.clone(),
             stage.slot_pubkeys.clone(),
             stage.repair_insert_sender(),
-            Some(fork_choice.clone()),
+            fork_choice.clone(),
             exit.clone(),
         )?;
         stage.attach_thread(repair_thread);
@@ -960,7 +950,7 @@ fn start_spool(
         .into());
     }
     let mut merged: bm_shred::SlotPubkeys = bm_shred::SlotPubkeys::default();
-    let mut snapshot_epoch_total_stake: u128 = 0;
+    let mut snapshot_epoch_total_stake = 0u64;
     for &epoch in &epochs {
         let vote_stakes = &manifest_seed.epoch_vote_stakes[&epoch];
         let slots_per_epoch = epoch_schedule.get_slots_in_epoch(epoch);
@@ -989,7 +979,7 @@ fn start_spool(
         .iter()
         .map(|(vote_pubkey, stake, _)| (*vote_pubkey, *stake))
         .collect();
-    let total_stake = u64::try_from(snapshot_epoch_total_stake).unwrap_or(u64::MAX);
+    let total_stake = snapshot_epoch_total_stake;
     let tip_slot = Arc::new(AtomicU64::new(0));
     let tip_proxy = tip::spawn(
         Arc::clone(&*gossip_table),
@@ -997,7 +987,7 @@ fn start_spool(
         total_stake,
         tip_slot.clone(),
         exit.clone(),
-    );
+    )?;
 
     // Anchor the prefilter at the live tip. CRDS has been accumulating votes
     // since gossip connect, so the proxy's first poll normally lands an
@@ -1112,11 +1102,17 @@ impl ManifestEpochSource {
     /// Build the epoch's `SlotPubkeys` (slot → leader identity) from the frozen
     /// stakes, or `None` if the manifest doesn't carry that epoch / it has no
     /// stake. Shared by `epoch_stakes` and `extend_sigverify`.
-    fn build_slot_pubkeys(&self, epoch: u64) -> Option<(bm_shred::SlotPubkeys, u128)> {
+    fn build_slot_pubkeys(&self, epoch: u64) -> Option<(bm_shred::SlotPubkeys, u64)> {
         let vote_stakes = self.epoch_vote_stakes.get(&epoch)?;
         let slots_per_epoch = self.epoch_schedule.get_slots_in_epoch(epoch);
-        let (schedule, stats) =
-            leaders::build_from_epoch_stakes(epoch, slots_per_epoch, vote_stakes).ok()?;
+        let (schedule, stats) = leaders::build_from_epoch_stakes(
+            epoch,
+            slots_per_epoch,
+            vote_stakes,
+        )
+        .unwrap_or_else(|error| {
+            panic!("failed to build required manifest leader schedule for epoch {epoch}: {error}")
+        });
         let start = self.epoch_schedule.get_first_slot_in_epoch(epoch);
         let end = start.saturating_add(slots_per_epoch);
         let sp =
@@ -1136,7 +1132,7 @@ impl bm_replay::EpochSource for ManifestEpochSource {
             .collect();
         Some(bm_replay::EpochStakes {
             vote_stakes: vote_stakes_map,
-            total_stake: u64::try_from(total_effective_stake).unwrap_or(u64::MAX),
+            total_stake: total_effective_stake,
             leaders: leaders_map,
         })
     }
@@ -1188,7 +1184,7 @@ impl bm_replay::EpochSource for ManifestEpochSource {
 /// No manifest fallback (audit P0-6, Backlog #3): the old fallback reseeded
 /// snapshot-slot values, which are wrong for any checkpoint whose running state
 /// has moved since the snapshot — a silent divergence. `running_state` is
-/// mandatory in every checkpoint as of store schema v7 (pre-blob checkpoints
+/// mandatory in every checkpoint under store schema v8 (pre-blob checkpoints
 /// are rejected at open by the version bump), so a missing/empty blob here is
 /// corruption: refuse the resume — the safe recovery is a pristine open or
 /// re-extract, not a guessed seed.
@@ -1203,8 +1199,73 @@ fn decode_running_state(blob: Option<Vec<u8>>) -> Result<(u64, u64), String> {
          with a pristine open or re-extract."
             .to_string()
     })?;
+    if blob.len() != std::mem::size_of::<(u64, u64)>() {
+        return Err(format!(
+            "checkpoint running_state blob is {} bytes; expected {}",
+            blob.len(),
+            std::mem::size_of::<(u64, u64)>()
+        ));
+    }
     bincode::deserialize::<(u64, u64)>(&blob)
         .map_err(|e| format!("deserialize running epoch-boundary state from checkpoint: {e}"))
+}
+
+/// Load and validate every checkpoint component before driver construction. A
+/// present checkpoint is indivisible under schema v8: malformed state or a
+/// blockhash window inconsistent with the persisted sysvar account is
+/// corruption, not permission to fall back to the manifest snapshot.
+type ResumeCheckpoint = (Vec<u8>, Vec<u8>, Vec<u8>, (u64, u64));
+
+fn resolve_resume_checkpoint(
+    store: &AccountsStore,
+    resume_slot: Slot,
+) -> Result<ResumeCheckpoint, String> {
+    // Block height determines the exact valid-window length, so this mandatory
+    // state must be decoded before the blockhash checkpoint is validated.
+    let running_state = resolve_resume_running_state(store)?;
+    let recent_blockhashes_sysvar_id = sysvar::recent_blockhashes::id();
+    let recent_blockhashes_sysvar_data = store
+        .get(&recent_blockhashes_sysvar_id)
+        .map_err(|error| {
+            format!(
+                "read persisted RecentBlockhashes sysvar account \
+                 {recent_blockhashes_sysvar_id}: {error}"
+            )
+        })?
+        .ok_or_else(|| {
+            format!(
+                "persisted RecentBlockhashes sysvar account \
+                 {recent_blockhashes_sysvar_id} is missing"
+            )
+        })?
+        .data;
+
+    let accounts_lt_hash_bytes = store
+        .lt_hash_blob()
+        .ok_or_else(|| "checkpoint is missing its lt_hash blob".to_string())?;
+
+    let bank_hashes_bytes = store
+        .bank_hashes_blob()
+        .ok_or_else(|| "checkpoint is missing its bank_hashes blob".to_string())?;
+    let recent_blockhashes_bytes = store
+        .recent_blockhashes_blob()
+        .ok_or_else(|| "checkpoint is missing its recent_blockhashes blob".to_string())?;
+    bm_replay::driver::validate_resume_checkpoint_blobs(
+        resume_slot,
+        &accounts_lt_hash_bytes,
+        &bank_hashes_bytes,
+        &recent_blockhashes_bytes,
+        running_state.1,
+        &recent_blockhashes_sysvar_data,
+    )
+    .map_err(|error| format!("invalid checkpoint at slot {resume_slot}: {error}"))?;
+
+    Ok((
+        accounts_lt_hash_bytes,
+        bank_hashes_bytes,
+        recent_blockhashes_bytes,
+        running_state,
+    ))
 }
 
 /// Build a `solana_inflation::Inflation` from the manifest's genesis inflation
@@ -1221,17 +1282,18 @@ fn manifest_inflation(manifest: &ManifestSeed) -> solana_inflation::Inflation {
     inflation
 }
 
-fn manifest_epoch_stakes(manifest: &ManifestSeed, epoch: u64) -> HashMap<Pubkey, (u64, ())> {
-    manifest
+fn manifest_epoch_stakes(
+    manifest: &ManifestSeed,
+    epoch: u64,
+) -> Result<HashMap<Pubkey, (u64, ())>, String> {
+    let votes = manifest
         .epoch_vote_stakes
         .get(&epoch)
-        .map(|votes| {
-            votes
-                .iter()
-                .map(|(pk, stake, _)| (*pk, (*stake, ())))
-                .collect()
-        })
-        .unwrap_or_default()
+        .ok_or_else(|| format!("manifest has no required frozen vote stakes for epoch {epoch}"))?;
+    Ok(votes
+        .iter()
+        .map(|(pk, stake, _)| (*pk, (*stake, ())))
+        .collect())
 }
 
 /// Build the leader schedule for `clock.epoch` from the cluster's frozen epoch

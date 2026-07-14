@@ -14,13 +14,52 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | Branch | Commit | Agave | Role / state |
 |---|---|---|---|
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
-| `wip` | `50c201e` (implementation/host code `36bcc0d`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Replay-seal promoted through `wip-core` by fast-forward.** The integration baseline now carries T0/T1, bounded harvest+DAG workers, T4 config parity, prune-safe vote re-harvest, completed-slot immutability, and default jemalloc. Cross-slot prep deletion, allocator A/B, and open core/main gates remain; this promotion does not authorize `main`. |
-| `wip-core` | `50c201e` (implementation/host code `36bcc0d`) | 4.1.1 | **Replay-seal candidate promoted by fast-forward, then advanced into `wip`.** The branch remains the stabilization source for the selected replay defaults and outstanding core gates. P0-2 remains open because descendant-block harvest votes are execution-unverified. |
+| `wip` | `f877924` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | Current integration baseline. Replay-seal is promoted; open core/main gates still block `main`. |
+| `wip-core` | `f877924` | 4.1.1 | Current stabilization baseline, aligned with `wip`. P0-2 and the remaining core gates stay open. |
+| `wip-safe-core-cleanup` | local changes based on `f877924` | 4.1.1 | **Active cleanup.** Retired replay experiments and `bm-wire` are removed, required-state invariants fail loud, and completion-channel liveness is partially contained. The full local test/check/clippy/release matrix passes; host smoke has not run. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
+
+**Safe-core cleanup is implemented locally on `wip-safe-core-cleanup`, based on
+`f877924`; it is not promoted.** All 192 workspace tests pass, as do the locked
+workspace all-target check, workspace clippy with `-D warnings`, default-jemalloc
+release build, system-control release build, dashboard JSON parse, and
+`git diff --check`. Host smoke has not been run, so this carries no new host
+throughput, fidelity, or promotion evidence. The dated reports below remain
+historical evidence for the promoted baseline, not validation of these local
+changes.
+
+**The runtime surface is reduced to selected production paths.** Replay now uses
+only the entry-granularity continuous-dataflow scheduler. Cross-slot prep, the
+BSP executor, tx-DAG measurement, their environment selectors, schedule-level
+metric, and prep metrics are deleted. `prepare_slot` and its timing remain part
+of normal per-slot replay; the entry-DAG critical path, DAG-calc timing, and
+harvest timing remain observable. Bounded harvest and DAG-stat workers remain
+default behavior and automatically fall back inline on spawn failure, queue
+saturation, or disconnect. `bm-wire` and its protobuf/codegen dependency surface
+are removed; Backlog #22 remains open for its other metrics-bind, CLI-validation,
+and dead-knob work.
+
+**Completion liveness and required-state invariants are tighter, without closing
+P0-9 or the promotion gates.** Decode is now the sole owner of the completion
+sender, so an unexpected decode/completion-channel exit while replay is running
+sets `bm_fatal{reason="completion_channel_disconnected"}` and shuts down
+nonzero; orderly shutdown remains nonfatal. Spool hand-off thread panics now
+propagate instead of silently dropping the seed. Persisted manifests and complete
+schema-v8 checkpoints are mandatory; resume requires the exact
+block-height-derived blockhash window and verifies its first 150 hashes against
+the persisted RecentBlockhashes sysvar. Malformed positive-stake vote accounts
+and stake overflow are errors, invalid blockhash-queue/tip-stake inputs fail loud,
+empty replay blocks cannot seal, and repair request redundancy/nonces preserve
+their nonzero/unique invariants. Other stage panics and early exits are not yet
+fully supervised, so P0-9, P0-7, and the full fault/promotion matrices remain
+open.
+
+The remaining dated host measurements in NOW are explicitly historical baseline
+evidence. They do not describe a run of the local safe-core cleanup.
 
 **Obsolete source lines are retired.** `wip-core-norpc`, `wip-norpc`,
 `wip-replay-seal`, `wip-replay-seal-core-rebase`, and the local pre-rebase
@@ -37,9 +76,8 @@ re-harvest, completed-slot immutability, and default jemalloc. The host gates an
 exact qualifications remain in the linked reports. This is a core integration
 promotion, not satisfaction of the `wip` to `main` matrix.
 
-**Agave-parity jemalloc is now bm's default process allocator; bounded host
-checks pass but allocator benefit remains unproven.** The binary uses
-`tikv-jemallocator 0.6.0` with Agave's
+**Agave-parity jemalloc remains bm's selected default process allocator.** The
+binary uses `tikv-jemallocator 0.6.0` with Agave's
 `unprefixed_malloc_on_supported_platforms` feature so linked native allocations
 use the same heap, and logs the effective allocator at startup. A reproducible
 system-allocator control remains available through `--no-default-features`.
@@ -47,10 +85,13 @@ Both configurations pass `cargo check -p bm --all-targets`, all 14 `bm` tests,
 release builds, and startup/link smoke. Exact commit `36bcc0d`, binary SHA-256
 `d044779e…57517`, ran two Nuremberg/Jito catch-up checks with zero mismatches,
 fatal flags, drops, faults, cache evictions, swap, or observed memory pressure.
-No bm process is currently running. The run did not compare against the system
-allocator, so it is safety evidence only, not an allocator-benefit claim.
+At report capture no bm process was running. The run did not compare against the
+system allocator, so it is safety evidence only, not an allocator-benefit claim.
+The default is retained by decision; allocator A/B is no longer required or
+pending for this cleanup.
 
-**Final cross-slot prep check is NO-GO; remove the path.** On the same jemalloc
+**Final cross-slot prep check was NO-GO; the path is now removed locally.** On
+the same jemalloc
 artifact, prep-16 sustained 4.637 slots/s versus prep-0 at 3.834, but its slots
 carried 18% less summed SVM work and its SVM-work/wall-second rate was 1% lower.
 It consumed 195 ms/slot of prep-worker elapsed time at a 71.2% hit rate while
@@ -119,7 +160,7 @@ three pending oracle records, then clean-checkpointed. This narrows but does not
 close P0-2. Evidence and the handoff are recorded in the
 [A-B-A report](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md).
 
-**Grafana dashboard v15 is a readable graph-first catch-up/replay console.**
+**Grafana dashboard v16 is a readable graph-first catch-up/replay console.**
 The headline and time-aligned frontier/rate graphs remain, and the operational hero
 is now nine large time-series panels with at most six related lines each, two panels
 per row, table legends showing last + mean, and separate right axes for mixed units.
@@ -174,19 +215,20 @@ feed work and cleared 1.5x observed cluster rate, but did not prove net
 throughput uplift or sustained 5 slots/s.
 Every run had exact computed/matched deltas, zero mismatches/fatal/drops/faults,
 repair-gap recovery, and clean `rc=0` exits. A2 took 113 s to honor shutdown,
-reproducing the known deep-burst exit-latency blocker. Merge into `wip` is
-supported by this bounded gate but was not performed →
+reproducing the known deep-burst exit-latency blocker. Merge into `wip` was not
+performed by that run and occurred later →
 [report](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md).
 
-**T3 worker split is decided; prep defaults off.** A follow-up A-HD-A on exact
+**Historical T3 worker split selected harvest+DAG workers and disabled prep.** A follow-up A-HD-A on exact
 host code `656b90a` disabled prep throughout, pinned ten replay threads and an
 8-GiB read-cache override, and changed only harvest+DAG inline versus their
 bounded workers. Over aligned 317-second windows after at least 750 warm-up
 slots, HD8 sustained 4.230 slots/s versus 3.868/3.760 controls; changing slot
 shape prevents attributing the full +10.9%, but entries/s (+6.2%) and
 transactions/s (+8.1%) remained directionally positive as alternative
-throughput units, not execution-cost normalization. Keep both workers default-on; the
-worktree changes prep's default depth 16→0 while retaining explicit opt-in.
+throughput units, not execution-cost normalization. The result supported keeping
+both workers; the later final prep check rejected the opt-in, and local safe-core
+cleanup removes prep entirely.
 Cache evictions were zero and full-capture Linux `MemAvailable` stayed at or
 above 20.44 GiB; the 8-GiB tuning override caused no observed memory pressure on
 Nuremberg but was not compared against 4 GiB, so the portable default remains 4
@@ -219,7 +261,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 
 **Phase 3 — vote + canonical-chain inputs**
 - [ ] 9. Only verified/executed votes into fork choice (P0-2; verified gossip supplement landed, raw descendant-block harvest remains)
-- [x] 10. Filter oracle votes by execution success (Agave `find_and_send_votes` parity; both BSP + dataflow paths)
+- [x] 10. Filter oracle votes by execution success (Agave `find_and_send_votes` parity; retained dataflow path)
 - [ ] 11. Block identity (slot + Merkle-root/block-id) through window/completion/fork-choice/repair (P0-10)
 - [ ] 12. Rename the gate's output (duplicate-confirmed-style latch, not `confirmed`)
 
@@ -234,12 +276,12 @@ later invalidates earlier soak evidence. Checked items roll into the
 
 **Phase 6 — liveness (P0-7, P0-9, §3.4)**
 - [ ] 18. Authoritative complete-slot readiness from the window (replace lossy one-shot hints)
-- [ ] 19. Stage supervision: worker panic/early-exit → process-fatal; SIGINT/SIGTERM from process start; configurable watchdog
+- [ ] 19. Stage supervision: worker panic/early-exit → process-fatal; SIGINT/SIGTERM from process start; configurable watchdog. The decode completion sender is now single-owner and an unexpected disconnect is process-fatal, but the other stages remain unsupervised (P0-9)
 - [ ] 20. Repair discovery cursor; account all ring/FEC/channel memory; retryable spill/promote/take; handoff root reconciliation. Prune-safe vote re-harvest (`57a62d0`) + completed-slot immutability are landed on `wip`
 
 **Phase 7 — gates + hygiene (§3.7)**
 - [ ] 21. CI: pinned toolchain, fmt/clippy/-D warnings, `--locked` tests, release builds, dep-duplication allowlist, container build
-- [ ] 22. Drop or realign `bm-wire`; loopback-default metrics bind; CLI validation; delete dead knobs
+- [ ] 22. Drop or realign `bm-wire`; loopback-default metrics bind; CLI validation; delete dead knobs. `bm-wire`, replay experiment selectors, and several unused knobs are removed locally on `wip-safe-core-cleanup`; the metrics-bind/CLI/remaining-knob work keeps this item open
 
 **Phase 8** — write the remaining audit §7.3 documents (fidelity matrix,
 persistence architecture, snapshot-trust design, validation runbook, 1000→1001
@@ -277,7 +319,7 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | P0-6 | Epoch: missing `StakeHistory` boundary write; external stake consumers never rotate (oracle/fork-choice/tip keep startup stakes; SVM callbacks return trait defaults). **C-part contained 2026-07-13** (Backlog #2): the feed halts cleanly BEFORE any boundary attempt — no `advance_epoch`, no boundary hash, no 180 s stall/deadlock. A+B remain (`wip-epoch`) |
 | P0-7 | Completion-hint trimming can wedge a slot (lossy one-shot hints) |
 | P0-8 | **FIXED 2026-07-13** (Backlog #1): `open` deletes only its marked `window/` child; root/`$HOME`/unmarked dirs refused |
-| P0-9 | Unsupervised workers — a dead stage is silent, not fatal |
+| P0-9 | **PARTIALLY CONTAINED LOCALLY:** decode owns the only completion sender, so an unexpected completion disconnect becomes a fatal nonzero shutdown; other worker panics/early exits are still not comprehensively supervised |
 | P0-10 | Slot-only block identity — hash-blind window/fork-choice/repair |
 
 P1s: `limit_to_load_programs=false` is landed + host-exercised on `wip`;
@@ -312,12 +354,12 @@ linked reports. Every `mismatched=0` claim = among oracle-reconciled slots (P0-1
 
 Not scheduled in the Backlog; detailed plans live in the linked docs.
 
-- **S4 cross-slot prep — RETIRE** — two depth-16 checks found no causal net
+- **S4 cross-slot prep — RETIRED** — two depth-16 checks found no causal net
   uplift after workload normalization; the final run spent 195 ms/slot in the
   worker at a 71.2% hit rate while SVM-work/wall-second was 1% below prep-off.
-  Delete the prep path rather than retain an opt-in knob. Bounded harvest+DAG
-  workers, prune-safe vote re-harvest, and completed-slot immutability are landed
-  independently on `wip` →
+  The local safe-core cleanup deletes the prep path, selector, and metrics.
+  Bounded harvest+DAG workers, prune-safe vote re-harvest, and completed-slot
+  immutability remain independently of prep →
   [final report](docs/reports/2026-07-14-jemalloc-prep16-final.md).
 - **`wip-epoch`** (branch after core soaks): `StakeHistory` boundary write, full
   boundary write-set audit, proactive epoch sigverify extension, E3/E4, the
@@ -341,6 +383,5 @@ deep evidence in the per-event reports.
 
 ## Out of scope
 
-No voting, no turbine retransmit, no shred blockstore, no snapshot production, no
-gRPC server (Yellowstone proto types compile in `lib/wire` only; nothing serves
-them).
+No voting, no turbine retransmit, no shred blockstore, no snapshot production,
+and no gRPC server or current wire/protobuf crate.

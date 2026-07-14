@@ -78,7 +78,7 @@
  "timezone": "",
  "title": "BlockMachine bm — substrate health & fidelity",
  "uid": "bm-substrate",
- "version": 15,
+ "version": 16,
  "weekStart": "",
  "panels": [
   {
@@ -1558,8 +1558,8 @@
   },
   {
    "type": "timeseries",
-   "title": "Replay bottleneck ratios",
-   "description": "Store-load, feed-serial, cache, and execution-utilization fractions. Entry/transaction DAG ceilings use the right multiplier axis.",
+    "title": "Replay bottleneck ratios",
+    "description": "Store-load, feed-serial, cache, and execution-utilization fractions. The retained entry-DAG ceiling uses the right multiplier axis.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -1683,17 +1683,7 @@
      "expr": "sum(rate(bm_replay_execute_svm_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_critical_path_dag_ns_total{instance=\"$instance\"}[$__rate_interval])) > 0)",
      "legendFormat": "entry DAG ceiling",
      "refId": "E"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "sum(rate(bm_replay_execute_svm_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_critical_path_txdag_ns_total{instance=\"$instance\"}[$__rate_interval])) > 0)",
-     "legendFormat": "tx DAG ceiling",
-     "refId": "F"
-    }
+     }
    ]
   },
   {
@@ -6065,7 +6055,7 @@
     {
      "type": "timeseries",
      "title": "Serial fractions — SVM load & feed dispatch",
-     "description": "load_fraction = rate(svm_load_ns)/rate(execute_svm_ns): account loads as a share of SVM execute time (the W2 read cache targets this; was 87% pre-cache, ~22% after). feed_dispatch_fraction = rate(feed_dispatch_ns)/rate(execute_ns): the slot-wall share the single feed thread still serializes after S2 (~10-13% — the S4 target).",
+     "description": "load_fraction = rate(svm_load_ns)/rate(execute_svm_ns): account loads as a share of SVM execute time (the W2 read cache targets this; was 87% pre-cache, ~22% after). feed_dispatch_fraction = rate(feed_dispatch_ns)/rate(execute_ns): the slot-wall share the single feed thread serializes after handler-side commit.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -6142,8 +6132,8 @@
     },
     {
      "type": "timeseries",
-     "title": "Parallelism: achievable × vs DAG ceiling ×",
-     "description": "execute/critical-path ratios. achievable = perfect-scheduler floor; dag_ceiling = dataflow ceiling.",
+     "title": "Execution parallelism: realized × vs entry-DAG ceiling ×",
+     "description": "realized = summed SVM handler work / execute wall. entry-DAG ceiling = summed SVM handler work / retained entry-granularity critical path.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -6202,8 +6192,8 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "sum(rate(bm_replay_execute_svm_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_critical_path_svm_ns_total{instance=\"$instance\"}[$__rate_interval])) > 0)",
-       "legendFormat": "achievable_x",
+       "expr": "sum(rate(bm_replay_execute_svm_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_execute_ns_total{instance=\"$instance\"}[$__rate_interval])) > 0)",
+       "legendFormat": "realized_x",
        "refId": "A"
       },
       {
@@ -6213,7 +6203,7 @@
        },
        "editorMode": "code",
        "expr": "sum(rate(bm_replay_execute_svm_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_critical_path_dag_ns_total{instance=\"$instance\"}[$__rate_interval])) > 0)",
-       "legendFormat": "dag_ceiling_x",
+       "legendFormat": "entry_dag_ceiling_x",
        "refId": "B"
       }
      ]
@@ -6480,8 +6470,8 @@
     },
     {
      "type": "timeseries",
-     "title": "Avg dependency levels / slot & exec pool",
-     "description": "Scheduler levels per slot (more = more serialization) and exec-pool threads.",
+     "title": "Replay worker cost per slot",
+     "description": "Elapsed milliseconds per replayed slot for retained vote-harvest and entry-DAG-stat work. Work normally runs on bounded workers and may overlap feed wall time; fallback is inline on worker failure or saturation.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -6515,7 +6505,7 @@
          }
         ]
        },
-       "unit": "none"
+       "unit": "ms"
       },
       "overrides": []
      },
@@ -6533,27 +6523,27 @@
        "sort": "desc"
       }
      },
-     "targets": [
-      {
+      "targets": [
+       {
        "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "sum(rate(bm_replay_schedule_levels_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_slots_total{instance=\"$instance\"}[$__rate_interval])) > 0)",
-       "legendFormat": "levels/slot",
-       "refId": "A"
-      },
-      {
-       "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
+        "expr": "sum(rate(bm_replay_harvest_votes_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_slots_total{instance=\"$instance\"}[$__rate_interval])) > 0) / 1e6",
+        "legendFormat": "harvest_votes",
+        "refId": "A"
        },
-       "editorMode": "code",
-       "expr": "max(bm_replay_exec_pool_threads{instance=\"$instance\"})",
-       "legendFormat": "exec_threads",
-       "refId": "B"
-      }
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "sum(rate(bm_replay_dag_calc_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_slots_total{instance=\"$instance\"}[$__rate_interval])) > 0) / 1e6",
+        "legendFormat": "dag_calc",
+        "refId": "B"
+       }
      ]
     }
    ]

@@ -245,19 +245,6 @@ impl ForkChoice {
         chain
     }
 
-    /// The heaviest chain from root, following `heaviest_child`. Used by repair to
-    /// prioritize the most-voted fork before it confirms. Strictly monotone in
-    /// slot number (parent < child), so it always terminates.
-    pub fn heaviest_chain_from_root(&self) -> Vec<Slot> {
-        let mut chain = vec![self.root];
-        let mut cur = self.root;
-        while let Some(next) = self.heaviest_child(cur) {
-            chain.push(next);
-            cur = next;
-        }
-        chain
-    }
-
     /// The highest confirmed slot reachable from root (the confirmed frontier).
     pub fn confirmed_tip(&self) -> Slot {
         let mut cur = self.root;

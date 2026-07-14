@@ -10,7 +10,6 @@
 use ::metrics::{describe_counter, describe_gauge};
 
 // ---- feed (replay frontier) ----
-pub const REPLAY_CURRENT_SLOT: &str = "bm_replay_current_slot";
 pub const REPLAY_EXECUTED_FRONTIER: &str = "bm_replay_executed_frontier";
 pub const REPLAY_ORACLE_RECONCILED_FRONTIER: &str = "bm_replay_oracle_reconciled_frontier";
 pub const REPLAY_DURABLE_FRONTIER: &str = "bm_replay_durable_frontier";
@@ -45,41 +44,21 @@ pub const REPLAY_EXECUTE_BATCHES: &str = "bm_replay_execute_batches_total";
 pub const REPLAY_EXEC_GROUPS: &str = "bm_replay_exec_groups_total";
 pub const REPLAY_APPLY_WRITES_CALLS: &str = "bm_replay_apply_writes_calls_total";
 pub const REPLAY_STAGED_WRITES: &str = "bm_replay_staged_writes_total";
-// Execution-parallelism bottleneck (the catch-up throughput ceiling). The
-// critical path is the floor a perfect scheduler approaches, so PromQL derives
-// the achievable ceiling as rate(execute_svm_ns)/rate(critical_path_svm_ns).
-pub const REPLAY_CRITICAL_PATH_SVM_NS: &str = "bm_replay_critical_path_svm_ns_total";
-// Phase 0 (agave-parity-throughput.md): the true-DAG critical path (longest
-// weighted write-conflict chain) is the execute floor a continuous-dataflow
-// scheduler (W4) approaches. True-DAG ceiling =
-// rate(execute_svm_ns)/rate(critical_path_dag_ns) — >= the BSP ceiling above.
+// The true-DAG critical path (longest weighted write-conflict chain) is the
+// execute floor the dataflow scheduler approaches. True-DAG ceiling =
+// rate(execute_svm_ns)/rate(critical_path_dag_ns).
 pub const REPLAY_CRITICAL_PATH_DAG_NS: &str = "bm_replay_critical_path_dag_ns_total";
 // Phase 0: load fraction of SVM execution. rate(svm_load_ns)/rate(execute_svm_ns)
 // is the share of execute time spent in the store load path — the hinge for
 // whether the W2 read cache is a major lever or a rounding error.
 pub const REPLAY_SVM_LOAD_NS: &str = "bm_replay_svm_load_ns_total";
 pub const REPLAY_SVM_LOAD_COUNT: &str = "bm_replay_svm_load_count_total";
-pub const REPLAY_SCHEDULE_LEVELS: &str = "bm_replay_schedule_levels_total";
-// T0 (docs/design/replay-seal-throughput.md): the tx-granularity true-DAG
-// critical path — per-transaction tasks (agave's actual unified-scheduler
-// granularity) instead of per-entry lock unions. txdag ceiling =
-// rate(execute_svm_ns)/rate(critical_path_txdag_ns); its gap over dag_ceiling
-// sizes the T2 per-tx scheduler port. Per-tx weights are each entry's svm_ns
-// split uniformly across its transactions (bm measures per-entry batches), so
-// a heavy tx inside a mixed entry is smeared — an approximation, but the
-// weight totals match the entry-DAG exactly.
-pub const REPLAY_CRITICAL_PATH_TXDAG_NS: &str = "bm_replay_critical_path_txdag_ns_total";
 // T0: previously-untimed feed-thread-serial residue, itemized. Together with
 // the existing take/prepare/sanitize/execute/finalize counters these should
 // account for ~the whole per-slot wall; what remains is genuine idle/gate wait.
 pub const REPLAY_ENTRY_LOCKS_NS: &str = "bm_replay_entry_locks_ns_total";
 pub const REPLAY_DAG_CALC_NS: &str = "bm_replay_dag_calc_ns_total";
 pub const REPLAY_HARVEST_VOTES_NS: &str = "bm_replay_harvest_votes_ns_total";
-pub const REPLAY_PREP_WORKER_NS: &str = "bm_replay_prep_worker_ns_total";
-pub const REPLAY_PREP_HITS: &str = "bm_replay_prep_hits_total";
-pub const REPLAY_PREP_MISSES: &str = "bm_replay_prep_misses_total";
-pub const REPLAY_PREP_DISCARDED: &str = "bm_replay_prep_discarded_total";
-pub const REPLAY_PREP_DEPTH: &str = "bm_replay_prep_depth";
 pub const REPLAY_ORACLE_RECONCILE_NS: &str = "bm_replay_oracle_reconcile_ns_total";
 pub const REPLAY_CHECKPOINT_SEAL_NS: &str = "bm_replay_checkpoint_seal_ns_total";
 pub const REPLAY_HOUSEKEEPING_NS: &str = "bm_replay_housekeeping_ns_total";
@@ -152,10 +131,6 @@ pub const OVERLAY_BASE_CACHE_SEED: &str = "bm_overlay_base_cache_seed_total";
 /// global recorder is installed.
 pub fn describe() {
     describe_gauge!(
-        REPLAY_CURRENT_SLOT,
-        "Replay frontier — the slot bm has replayed up to"
-    );
-    describe_gauge!(
         REPLAY_EXECUTED_FRONTIER,
         "Highest slot executed and sealed into the in-process account store"
     );
@@ -222,7 +197,7 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_SANITIZE_VERIFY_NS,
-        "Feed-thread nanoseconds spent sanitizing entries; on prep hits this is exact dynamic ALT loading only because static sanitize/signature verification already ran on bmReplayPrep"
+        "Feed-thread nanoseconds spent sanitizing entries before deferred signature verification"
     );
     describe_counter!(
         REPLAY_VOTE_SCAN_NS,
@@ -266,7 +241,7 @@ pub fn describe() {
     describe_counter!(REPLAY_EXECUTE_BATCHES, "Entry batches executed by SVM");
     describe_counter!(
         REPLAY_EXEC_GROUPS,
-        "Non-conflicting entry groups committed (PromQL: batches/groups = avg group size)"
+        "Entries committed by dataflow replay handlers"
     );
     describe_counter!(
         REPLAY_APPLY_WRITES_CALLS,
@@ -277,12 +252,8 @@ pub fn describe() {
         "Account writes staged into the replay overlay before account-store flush"
     );
     describe_counter!(
-        REPLAY_CRITICAL_PATH_SVM_NS,
-        "Nanoseconds on the per-level SVM critical path (slowest entry per level, summed); the execute floor a perfect scheduler approaches. Ceiling = rate(execute_svm_ns)/rate(critical_path_svm_ns)"
-    );
-    describe_counter!(
         REPLAY_CRITICAL_PATH_DAG_NS,
-        "Nanoseconds on the true-DAG critical path (longest weighted write-conflict chain); the execute floor a continuous-dataflow scheduler (W4) approaches. True-DAG ceiling = rate(execute_svm_ns)/rate(critical_path_dag_ns), >= the BSP ceiling"
+        "Nanoseconds on the entry-granularity true-DAG critical path (longest weighted write-conflict chain); dataflow parallelism ceiling = rate(execute_svm_ns)/rate(critical_path_dag_ns)"
     );
     describe_counter!(
         REPLAY_SVM_LOAD_NS,
@@ -293,44 +264,16 @@ pub fn describe() {
         "Account loads serviced through the SVM callback (PromQL: svm_load_ns/svm_load_count = avg load latency)"
     );
     describe_counter!(
-        REPLAY_SCHEDULE_LEVELS,
-        "Dependency levels the parallel scheduler produced (summed across slots); more levels per slot = more serialization, less parallelism"
-    );
-    describe_counter!(
-        REPLAY_CRITICAL_PATH_TXDAG_NS,
-        "Nanoseconds on the tx-granularity true-DAG critical path (per-transaction tasks, agave's unified-scheduler granularity, vs bm's per-entry lock unions). txdag ceiling = rate(execute_svm_ns)/rate(critical_path_txdag_ns); the gap over the entry dag_ceiling sizes the T2 per-tx scheduler port. Per-tx weights = entry svm_ns split uniformly (approximation; totals match the entry DAG)"
-    );
-    describe_counter!(
         REPLAY_ENTRY_LOCKS_NS,
-        "Nanoseconds building per-entry + per-tx account-lock sets in the serial Phase-1 prefix (T0 residue itemization)"
+        "Nanoseconds building per-entry account-lock sets in the serial Phase-1 prefix (T0 residue itemization)"
     );
     describe_counter!(
         REPLAY_DAG_CALC_NS,
-        "Nanoseconds computing the entry- and tx-granularity DAG critical paths after execute; bmReplayStats worker time by default, feed-serial with REPLAY_DAG_CALC=inline or queue saturation"
+        "Nanoseconds computing the entry-granularity DAG critical path after execute; bmReplayStats worker time with inline fallback on spawn failure, queue saturation, or disconnect"
     );
     describe_counter!(
         REPLAY_HARVEST_VOTES_NS,
-        "Nanoseconds harvesting confirming votes from buffered descendant blocks (second deshred + vote parse); worker time by default, feed-serial with REPLAY_HARVEST=inline"
-    );
-    describe_counter!(
-        REPLAY_PREP_WORKER_NS,
-        "Elapsed wall nanoseconds the cross-slot prep worker spent deshredding, statically sanitizing, and verifying future slots"
-    );
-    describe_counter!(
-        REPLAY_PREP_HITS,
-        "Selected slots served by cross-slot prep without feed-side deshred/static sanitize/verify"
-    );
-    describe_counter!(
-        REPLAY_PREP_MISSES,
-        "Selected slots not ready in cross-slot prep and replayed through the inline path"
-    );
-    describe_counter!(
-        REPLAY_PREP_DISCARDED,
-        "Prepared slots discarded because the frontier passed them or a newer prep replaced them"
-    );
-    describe_gauge!(
-        REPLAY_PREP_DEPTH,
-        "Prepared future slots currently cached for the replay feed"
+        "Nanoseconds harvesting confirming votes from buffered descendant blocks (second deshred + vote parse); worker time with inline fallback when the worker is unavailable"
     );
     describe_counter!(
         REPLAY_ORACLE_RECONCILE_NS,
@@ -346,7 +289,7 @@ pub fn describe() {
     );
     describe_gauge!(
         REPLAY_EXEC_POOL_THREADS,
-        "Threads in the parallel SVM execution pool (utilization = rate(execute_ns)/(threads*1e9))"
+        "Configured replay execution width for dataflow handlers and the finalize pool"
     );
 
     describe_gauge!(

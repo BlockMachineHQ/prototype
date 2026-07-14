@@ -10,7 +10,6 @@ use agave_feature_set::{
 use agave_reserved_account_keys::ReservedAccountKeys;
 use rayon::prelude::*;
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount, accounts_equal};
-use solana_lattice_hash::lt_hash::LtHash;
 use solana_builtins::BUILTINS;
 use solana_clock::{Clock, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
 use solana_compute_budget::compute_budget::ComputeBudget;
@@ -20,6 +19,7 @@ use solana_epoch_schedule::EpochSchedule;
 use solana_fee::{FeeFeatures, calculate_fee_details};
 use solana_fee_structure::FeeDetails;
 use solana_hash::Hash;
+use solana_lattice_hash::lt_hash::LtHash;
 use solana_nonce::state::DurableNonce;
 use solana_nonce_account::verify_nonce_account;
 use solana_program_runtime::loaded_programs::{
@@ -56,7 +56,7 @@ use crate::callback::StoreCallback;
 use crate::features;
 use crate::fees::{self, FeeCollector};
 use crate::overlay::{OverlayError, OverlayStore};
-use crate::sysvars::SlotSysvars;
+use crate::sysvars::{MAX_RECENT_BLOCKHASHES, SlotSysvars, parse_recent_blockhashes};
 
 pub struct SingleForkGraph;
 
@@ -88,10 +88,7 @@ pub const LAMPORTS_PER_SIGNATURE: u64 = 5000;
 /// 512 matches the SlotHashes ring and comfortably bounds the map.
 const CHAIN_RETAIN: Slot = 512;
 
-/// Manifest-derived inputs that enable bit-identical bank-hash tracking. When
-/// `None` (no snapshot archive present to parse), the driver still replays —
-/// it just skips the lattice accumulator, fee distribution, and bank-hash
-/// computation, behaving like the pre-retrofit driver.
+/// Manifest-derived inputs that enable bit-identical bank-hash tracking.
 pub struct BankHashSeed {
     pub snapshot_slot: Slot,
     /// Frozen accounts lattice hash from the manifest — the accumulator seed.
@@ -165,13 +162,82 @@ pub struct ResumeSeed {
     /// Slot → leader identity pubkey (the fee-deposit recipient).
     pub leaders: Arc<HashMap<Slot, Pubkey>>,
     /// Running `capitalization` + `block_height` at the RESUME slot, restored
-    /// from the checkpoint's `running_state` blob. `None` when the checkpoint
-    /// predates epoch-boundary support (then reseed from the manifest — valid
-    /// only if the resume slot has not crossed a boundary since the snapshot).
-    pub running_state: Option<(u64, u64)>,
+    /// from the checkpoint's mandatory `running_state` blob.
+    pub running_state: (u64, u64),
     /// Genesis inflation curve + `slots_per_year` (kept manifest, epoch-constant).
     pub inflation: solana_inflation::Inflation,
     pub slots_per_year: f64,
+}
+
+/// Validate the opaque replay checkpoint blobs before driver construction. The
+/// blockhash window is inspected but never normalized, truncated, or reordered;
+/// a valid resume restores the exact persisted window.
+pub fn validate_resume_checkpoint_blobs(
+    resume_slot: Slot,
+    accounts_lt_hash_bytes: &[u8],
+    bank_hashes_bytes: &[u8],
+    recent_blockhashes_bytes: &[u8],
+    block_height: u64,
+    recent_blockhashes_sysvar_data: &[u8],
+) -> Result<(), String> {
+    let expected_lt_hash_bytes = LtHash::NUM_ELEMENTS * 2;
+    if accounts_lt_hash_bytes.len() != expected_lt_hash_bytes {
+        return Err(format!(
+            "lt_hash blob is {} bytes; expected {expected_lt_hash_bytes}",
+            accounts_lt_hash_bytes.len()
+        ));
+    }
+
+    let bank_hashes: HashMap<Slot, Hash> = bincode::deserialize(bank_hashes_bytes)
+        .map_err(|error| format!("deserialize bank-hash chain: {error}"))?;
+    if !bank_hashes.contains_key(&resume_slot) {
+        return Err(format!(
+            "bank-hash chain does not contain resume slot {resume_slot}"
+        ));
+    }
+
+    let recent_blockhashes: VecDeque<Hash> = bincode::deserialize(recent_blockhashes_bytes)
+        .map_err(|error| format!("deserialize recent-blockhash window: {error}"))?;
+    let max_window_len = MAX_PROCESSING_AGE
+        .checked_add(1)
+        .ok_or_else(|| "maximum recent-blockhash window length overflow".to_string())?;
+    let max_window_len_u64 = u64::try_from(max_window_len)
+        .map_err(|_| "maximum recent-blockhash window length does not fit u64".to_string())?;
+    let expected_window_len =
+        usize::try_from(block_height.saturating_add(1).min(max_window_len_u64)).map_err(|_| {
+            "expected recent-blockhash window length does not fit usize".to_string()
+        })?;
+    if recent_blockhashes.len() != expected_window_len {
+        return Err(format!(
+            "recent-blockhash window has {} entries; expected {expected_window_len} at block \
+             height {block_height}",
+            recent_blockhashes.len(),
+        ));
+    }
+
+    let sysvar_entries = parse_recent_blockhashes(recent_blockhashes_sysvar_data)
+        .map_err(|error| format!("parse RecentBlockhashes sysvar: {error}"))?;
+    let expected_sysvar_len = expected_window_len.min(MAX_RECENT_BLOCKHASHES);
+    if sysvar_entries.len() != expected_sysvar_len {
+        return Err(format!(
+            "RecentBlockhashes sysvar has {} entries; expected {expected_sysvar_len} at block \
+             height {block_height}",
+            sysvar_entries.len(),
+        ));
+    }
+    for (index, ((sysvar_hash, _fee), checkpoint_hash)) in sysvar_entries
+        .iter()
+        .zip(recent_blockhashes.iter())
+        .enumerate()
+    {
+        if sysvar_hash != checkpoint_hash {
+            return Err(format!(
+                "RecentBlockhashes sysvar hash {index} does not match the checkpoint window"
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// How the driver seeds its bank-hash machinery at construction. A manifest is
@@ -207,16 +273,12 @@ impl DriverSeed {
         }
     }
 
-    /// Running `(capitalization, block_height)` seed. Manifest: the snapshot
-    /// bank's values. Resume: the checkpoint's persisted running state, falling
-    /// back to the manifest values when the checkpoint predates the running-state
-    /// blob (both threaded in from the binary).
+    /// Running `(capitalization, block_height)` seed. Manifest uses the snapshot
+    /// bank's values; resume uses the mandatory checkpoint state.
     fn running_state(&self) -> (u64, u64) {
         match self {
             DriverSeed::Manifest(seed) => (seed.capitalization, seed.block_height),
-            DriverSeed::Resume(resume) => resume
-                .running_state
-                .expect("resume running-state seed must be resolved by the binary"),
+            DriverSeed::Resume(resume) => resume.running_state,
         }
     }
 
@@ -527,24 +589,30 @@ impl ReplayDriver {
         // first replayed slot (lost signatures + un-applied writes => bank-hash
         // divergence). Seed from the manifest's full `blockhash_queue` window
         // (pristine) or the byte-restored checkpoint window (resume). The account
-        // itself is still read for SlotSysvars (it rewrites it each slot). The
-        // `_` arm only fires on an abnormal empty manifest window; it parses the
-        // 151-newest from the sysvar account as a last resort.
+        // itself is still read for SlotSysvars (it rewrites it each slot), but is
+        // never a fallback source for the driver's validity window.
         let recent_blockhashes_account =
             read_sysvar_account(&store, &sysvar::recent_blockhashes::id());
         let recent_blockhashes = match &seed {
-            DriverSeed::Manifest(s) if !s.recent_blockhashes.is_empty() => {
+            DriverSeed::Manifest(s) => {
+                assert_eq!(
+                    s.recent_blockhashes.first(),
+                    Some(&s.last_blockhash),
+                    "manifest blockhash-validity window must be nonempty and start with last_hash"
+                );
                 VecDeque::from(s.recent_blockhashes.clone())
             }
             // Resume: the exact window as of the checkpoint slot, byte-restored.
             DriverSeed::Resume(resume) => {
-                bincode::deserialize::<VecDeque<Hash>>(&resume.recent_blockhashes_bytes)
-                    .expect("deserialize recent-blockhash window from checkpoint")
+                let window =
+                    bincode::deserialize::<VecDeque<Hash>>(&resume.recent_blockhashes_bytes)
+                        .expect("deserialize recent-blockhash window from checkpoint");
+                assert!(
+                    !window.is_empty(),
+                    "recent-blockhash checkpoint window must not be empty"
+                );
+                window
             }
-            _ => crate::sysvars::parse_recent_blockhash_window(
-                recent_blockhashes_account.data(),
-                MAX_PROCESSING_AGE + 1,
-            ),
         };
         let sysvars = SlotSysvars::new(
             clock,
@@ -1382,18 +1450,6 @@ impl ReplayDriver {
         }
     }
 
-    /// Current chain head's PoH blockhash. Cross-slot prep needs only this start
-    /// hash; avoid cloning the full 151-entry execution validity set until the
-    /// selected child actually executes.
-    pub(crate) fn poh_start_hash(&self) -> Hash {
-        *self
-            .recent_blockhashes
-            .lock()
-            .unwrap()
-            .front()
-            .expect("blockhash-validity window is empty — cannot derive PoH start hash")
-    }
-
     /// Execute one entry's transactions and collect the result, WITHOUT touching
     /// the bank-hash accumulator or staging to the overlay. `&self`-only and
     /// free of driver-shared mutation, so a group of mutually non-conflicting
@@ -1406,7 +1462,6 @@ impl ReplayDriver {
         slot: Slot,
         txs: &[SanitizedTransaction],
     ) -> Result<EntryExec, OverlayError> {
-        self.set_slot(slot);
         let ec = self.epoch_ctx();
         let cb = StoreCallback::new(self.store.clone(), ec.feature_set.clone());
 
@@ -1552,18 +1607,13 @@ impl ReplayDriver {
         })
     }
 
-    /// Commit already-executed entries: fold each entry's signature count + fees
-    /// into the bank-hash state, then apply its writes (lattice pre/post capture +
-    /// overlay stage). Two call patterns, both correct:
-    ///   - BSP path: one level's disjoint-writable group, on the feed thread.
-    ///   - Dataflow path (S2): ONE entry at a time, on the HANDLER thread that
-    ///     executed it, concurrently with other handlers. This is safe because the
-    ///     scheduler only dispatches an entry once its conflicting predecessors
-    ///     have finished, so concurrently-committing entries touch disjoint
-    ///     accounts and same-account writers commit strictly in slot order. The
-    ///     folded counters are pure-additive (order-independent) and the per-account
-    ///     lattice capture is disjoint — so the cumulative result is identical to a
-    ///     serial in-order commit (the vote oracle confirms `mismatched=0`).
+    /// Commit an already-executed entry on the dataflow handler that executed it:
+    /// fold its signature count + fees into the bank-hash state, then apply its
+    /// writes (lattice pre/post capture + overlay stage). The scheduler dispatches
+    /// an entry only after its conflicting predecessors finish, so concurrent
+    /// commits touch disjoint accounts and same-account writers commit strictly in
+    /// slot order. The folded counters are additive and the per-account lattice
+    /// capture is disjoint, making the result identical to serial in-order commit.
     ///
     /// D1: the lattice pre-slot ("parent") value comes from each entry's captured
     /// `initial_states` (harvested at load via `inspect_account`), so the commit
@@ -2234,6 +2284,223 @@ fn is_builtin_enabled(enable_feature_id: Option<Pubkey>, feature_set: &FeatureSe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_RESUME_SLOT: Slot = 42;
+
+    fn test_hashes(count: usize) -> Vec<Hash> {
+        (0..count)
+            .map(|index| {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(index as u64 + 1).to_le_bytes());
+                Hash::new_from_array(bytes)
+            })
+            .collect()
+    }
+
+    fn test_recent_blockhashes_sysvar(hashes: &[Hash]) -> Vec<u8> {
+        assert!(hashes.len() <= MAX_RECENT_BLOCKHASHES);
+        let mut data = vec![0u8; 8 + MAX_RECENT_BLOCKHASHES * 40];
+        data[..8].copy_from_slice(&(hashes.len() as u64).to_le_bytes());
+        for (index, hash) in hashes.iter().enumerate() {
+            let off = 8 + index * 40;
+            data[off..off + 32].copy_from_slice(hash.as_ref());
+            data[off + 32..off + 40].copy_from_slice(&LAMPORTS_PER_SIGNATURE.to_le_bytes());
+        }
+        data
+    }
+
+    fn validate_test_window(
+        block_height: u64,
+        checkpoint_hashes: &[Hash],
+        sysvar_hashes: &[Hash],
+    ) -> Result<(), String> {
+        let lt_hash = vec![0; LtHash::NUM_ELEMENTS * 2];
+        let bank_hashes =
+            bincode::serialize(&HashMap::from([(TEST_RESUME_SLOT, Hash::new_unique())])).unwrap();
+        let recent =
+            bincode::serialize(&checkpoint_hashes.iter().copied().collect::<VecDeque<_>>())
+                .unwrap();
+        validate_resume_checkpoint_blobs(
+            TEST_RESUME_SLOT,
+            &lt_hash,
+            &bank_hashes,
+            &recent,
+            block_height,
+            &test_recent_blockhashes_sysvar(sysvar_hashes),
+        )
+    }
+
+    #[test]
+    fn resume_checkpoint_validation_rejects_partial_or_corrupt_state() {
+        let resume_slot = TEST_RESUME_SLOT;
+        let lt_hash = vec![0; LtHash::NUM_ELEMENTS * 2];
+        let bank_hashes =
+            bincode::serialize(&HashMap::from([(resume_slot, Hash::new_unique())])).unwrap();
+        let hashes = test_hashes(1);
+        let recent = bincode::serialize(&VecDeque::from([hashes[0]])).unwrap();
+        let sysvar = test_recent_blockhashes_sysvar(&hashes);
+
+        assert!(
+            validate_resume_checkpoint_blobs(
+                resume_slot,
+                &lt_hash,
+                &bank_hashes,
+                &recent,
+                0,
+                &sysvar,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_resume_checkpoint_blobs(
+                resume_slot,
+                &lt_hash[..10],
+                &bank_hashes,
+                &recent,
+                0,
+                &sysvar,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_resume_checkpoint_blobs(
+                resume_slot,
+                &lt_hash,
+                b"corrupt",
+                &recent,
+                0,
+                &sysvar,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_resume_checkpoint_blobs(
+                resume_slot + 1,
+                &lt_hash,
+                &bank_hashes,
+                &recent,
+                0,
+                &sysvar,
+            )
+            .is_err()
+        );
+        let empty_recent = bincode::serialize(&VecDeque::<Hash>::new()).unwrap();
+        assert!(
+            validate_resume_checkpoint_blobs(
+                resume_slot,
+                &lt_hash,
+                &bank_hashes,
+                &empty_recent,
+                0,
+                &sysvar,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resume_accepts_full_high_block_height_window() {
+        let hashes = test_hashes(MAX_PROCESSING_AGE + 1);
+        assert!(
+            validate_test_window(1_000_000, &hashes, &hashes[..MAX_RECENT_BLOCKHASHES]).is_ok()
+        );
+        assert!(validate_test_window(u64::MAX, &hashes, &hashes[..MAX_RECENT_BLOCKHASHES]).is_ok());
+    }
+
+    #[test]
+    fn resume_rejects_truncated_checkpoint_windows() {
+        let hashes = test_hashes(MAX_PROCESSING_AGE + 1);
+        assert!(validate_test_window(1_000_000, &hashes[..1], &hashes[..1]).is_err());
+        assert!(
+            validate_test_window(
+                1_000_000,
+                &hashes[..MAX_PROCESSING_AGE],
+                &hashes[..MAX_PROCESSING_AGE],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resume_rejects_mismatched_sysvar_head_or_order() {
+        let hashes = test_hashes(MAX_PROCESSING_AGE + 1);
+        let mut wrong_head = hashes[..MAX_RECENT_BLOCKHASHES].to_vec();
+        wrong_head[0] = Hash::new_from_array([0xff; 32]);
+        assert!(validate_test_window(1_000_000, &hashes, &wrong_head).is_err());
+
+        let mut wrong_order = hashes[..MAX_RECENT_BLOCKHASHES].to_vec();
+        wrong_order.swap(1, 2);
+        assert!(validate_test_window(1_000_000, &hashes, &wrong_order).is_err());
+    }
+
+    #[test]
+    fn resume_rejects_malformed_or_truncated_recent_blockhashes_sysvar() {
+        let hashes = test_hashes(MAX_PROCESSING_AGE + 1);
+        let lt_hash = vec![0; LtHash::NUM_ELEMENTS * 2];
+        let bank_hashes =
+            bincode::serialize(&HashMap::from([(TEST_RESUME_SLOT, Hash::new_unique())])).unwrap();
+        let recent = bincode::serialize(&hashes.iter().copied().collect::<VecDeque<_>>()).unwrap();
+        let mut truncated = test_recent_blockhashes_sysvar(&hashes[..MAX_RECENT_BLOCKHASHES]);
+        truncated.pop();
+        assert!(
+            validate_resume_checkpoint_blobs(
+                TEST_RESUME_SLOT,
+                &lt_hash,
+                &bank_hashes,
+                &recent,
+                1_000_000,
+                &truncated,
+            )
+            .is_err()
+        );
+
+        let mut excessive_count = test_recent_blockhashes_sysvar(&hashes[..MAX_RECENT_BLOCKHASHES]);
+        excessive_count[..8].copy_from_slice(&((MAX_RECENT_BLOCKHASHES + 1) as u64).to_le_bytes());
+        assert!(
+            validate_resume_checkpoint_blobs(
+                TEST_RESUME_SLOT,
+                &lt_hash,
+                &bank_hashes,
+                &recent,
+                1_000_000,
+                &excessive_count,
+            )
+            .is_err()
+        );
+
+        let early_hashes = &hashes[..2];
+        let early_recent =
+            bincode::serialize(&early_hashes.iter().copied().collect::<VecDeque<_>>()).unwrap();
+        let mut nonzero_padding = test_recent_blockhashes_sysvar(early_hashes);
+        *nonzero_padding.last_mut().unwrap() = 1;
+        assert!(
+            validate_resume_checkpoint_blobs(
+                TEST_RESUME_SLOT,
+                &lt_hash,
+                &bank_hashes,
+                &early_recent,
+                1,
+                &nonzero_padding,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resume_accepts_valid_early_block_height_windows() {
+        for (block_height, expected_len) in [(0, 1), (1, 2), (149, 150), (150, 151)] {
+            let hashes = test_hashes(expected_len);
+            assert!(
+                validate_test_window(
+                    block_height,
+                    &hashes,
+                    &hashes[..expected_len.min(MAX_RECENT_BLOCKHASHES)],
+                )
+                .is_ok(),
+                "block height {block_height}"
+            );
+        }
+    }
 
     /// WS1: the in-RAM filter keeps exactly the votes within the epoch window,
     /// byte-identical to the old `slot.checked_sub(last.slot) <= slots_per_epoch`

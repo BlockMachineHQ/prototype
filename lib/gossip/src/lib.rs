@@ -41,7 +41,6 @@ impl GossipTable {
         id_kp: Arc<Keypair>,
         entrypoints: &[SocketAddr],
         gossip_host: SocketAddr,
-        buffer_size: Option<usize>,
     ) -> std::io::Result<Self> {
         // extract the id pk
         let id_pk = id_kp.pubkey();
@@ -57,15 +56,15 @@ impl GossipTable {
         }
         let shred_version = entrypoints
             .iter()
-            .find_map(|entrypoint| {
-                match solana_net_utils::get_cluster_shred_version(entrypoint) {
+            .find_map(
+                |entrypoint| match solana_net_utils::get_cluster_shred_version(entrypoint) {
                     Ok(v) => Some(v),
                     Err(e) => {
                         tracing::warn!(%entrypoint, error = %e, "shred-version probe failed");
                         None
                     }
-                }
-            })
+                },
+            )
             .ok_or_else(|| {
                 std::io::Error::other(format!(
                     "no entrypoint answered the shred-version probe (tried {entrypoints:?})"
@@ -82,12 +81,6 @@ impl GossipTable {
         let gossip_socket = {
             // Create a new UDP Socket
             let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
-
-            // Best-effort — kernel will clamp to rmem_max/wmem_max anyway
-            if let Some(buffer_size) = buffer_size {
-                sock.set_send_buffer_size(buffer_size)?;
-                sock.set_recv_buffer_size(buffer_size)?;
-            }
 
             // 2. Enable SO_REUSEPORT (Unix-only)
             #[cfg(unix)]

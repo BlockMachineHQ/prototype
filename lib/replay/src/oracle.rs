@@ -187,10 +187,8 @@ pub enum Reconcile {
 
 impl Oracle {
     /// `stakes` maps each vote account to its frozen delegated stake;
-    /// `total_stake` is the epoch's total active stake (the duplicate-
-    /// confirmation denominator). When bank-hash tracking is off both are
-    /// empty/zero → the threshold can never be crossed and the oracle stays
-    /// inert (there are no computed hashes to reconcile anyway).
+    /// `total_stake` is the epoch's total active stake (the duplicate-confirmation
+    /// denominator).
     pub fn new(floor: Slot, stakes: HashMap<Pubkey, u64>, total_stake: u64) -> Self {
         let stake_fingerprint = stake_fingerprint(&stakes, total_stake);
         Self {

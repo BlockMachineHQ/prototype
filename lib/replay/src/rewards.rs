@@ -170,9 +170,7 @@ fn calculate_stake_rewards(
 
     // Drive credits_observed forward unconditionally when rewards are disabled or
     // this is the stake's activation epoch (agave mod.rs:158-171).
-    if point_value.rewards == 0 {
-        force_credits_update_with_skipped_reward = true;
-    } else if stake.delegation.activation_epoch == rewarded_epoch {
+    if point_value.rewards == 0 || stake.delegation.activation_epoch == rewarded_epoch {
         force_credits_update_with_skipped_reward = true;
     }
 
@@ -397,8 +395,7 @@ pub fn hash_rewards_into_partitions(
 pub const STAKE_ACCOUNT_STORES_PER_BLOCK: u64 = 4096;
 
 pub fn reward_distribution_num_blocks(num_rewards: usize, slots_per_epoch: u64) -> u64 {
-    let num_chunks =
-        (num_rewards as u64).div_ceil(STAKE_ACCOUNT_STORES_PER_BLOCK);
+    let num_chunks = (num_rewards as u64).div_ceil(STAKE_ACCOUNT_STORES_PER_BLOCK);
     num_chunks.clamp(1, (slots_per_epoch / 10).max(1))
 }
 
@@ -480,8 +477,7 @@ mod tests {
     #[test]
     fn hash_partitions_are_deterministic_and_total_preserving() {
         let blockhash = Hash::new_unique();
-        let pubkeys: Vec<(usize, Pubkey)> =
-            (0..1000).map(|i| (i, Pubkey::new_unique())).collect();
+        let pubkeys: Vec<(usize, Pubkey)> = (0..1000).map(|i| (i, Pubkey::new_unique())).collect();
         let a = hash_rewards_into_partitions(pubkeys.iter().copied(), &blockhash, 8);
         let b = hash_rewards_into_partitions(pubkeys.iter().copied(), &blockhash, 8);
         assert_eq!(a, b, "partitioning is deterministic for a fixed seed");
@@ -504,10 +500,19 @@ mod tests {
         rewarded.insert(rewarded_only, 333u16);
 
         // Present in the snapshot → snapshot wins over rewarded.
-        assert_eq!(delayed_commission_bps(&snapshot, &rewarded, &in_both, 999), 111);
+        assert_eq!(
+            delayed_commission_bps(&snapshot, &rewarded, &in_both, 999),
+            111
+        );
         // Absent from snapshot, present in rewarded → rewarded.
-        assert_eq!(delayed_commission_bps(&snapshot, &rewarded, &rewarded_only, 999), 333);
+        assert_eq!(
+            delayed_commission_bps(&snapshot, &rewarded, &rewarded_only, 999),
+            333
+        );
         // Absent from both → live fallback.
-        assert_eq!(delayed_commission_bps(&snapshot, &rewarded, &live_only, 999), 999);
+        assert_eq!(
+            delayed_commission_bps(&snapshot, &rewarded, &live_only, 999),
+            999
+        );
     }
 }

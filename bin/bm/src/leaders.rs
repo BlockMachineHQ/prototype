@@ -23,14 +23,29 @@ pub enum BuildError {
          leader schedule cannot be built"
     )]
     EmptyStakeMap(Epoch),
+    #[error("nonzero-stake vote account {vote_pubkey} is malformed at epoch {epoch}: {reason}")]
+    MalformedVoteAccount {
+        epoch: Epoch,
+        vote_pubkey: Pubkey,
+        reason: String,
+    },
+    #[error(
+        "total effective stake overflows u64 at epoch {epoch} while adding {stake} for vote \
+         account {vote_pubkey} to {accumulated}"
+    )]
+    TotalStakeOverflow {
+        epoch: Epoch,
+        vote_pubkey: Pubkey,
+        accumulated: u64,
+        stake: u64,
+    },
 }
 
 #[derive(Debug)]
 pub struct LeaderScheduleStats {
     pub vote_accounts_in_store: usize,
     pub vote_accounts_with_stake: usize,
-    pub vote_accounts_rejected: usize,
-    pub total_effective_stake: u128,
+    pub total_effective_stake: u64,
     pub slots_per_epoch: u64,
 }
 
@@ -46,19 +61,27 @@ pub fn build_from_epoch_stakes(
     vote_stakes: &[(Pubkey, u64, AccountSharedData)],
 ) -> Result<(LeaderSchedule, LeaderScheduleStats), BuildError> {
     let mut map: VoteAccountsHashMap = HashMap::with_capacity(vote_stakes.len());
-    let mut total: u128 = 0;
-    let mut rejected = 0usize;
+    let mut total = 0u64;
     for (vote_pubkey, stake, account) in vote_stakes {
         if *stake == 0 {
             continue;
         }
-        match VoteAccount::try_from(account.clone()) {
-            Ok(va) => {
-                total = total.saturating_add(*stake as u128);
-                map.insert(*vote_pubkey, (*stake, va));
+        let vote_account = VoteAccount::try_from(account.clone()).map_err(|error| {
+            BuildError::MalformedVoteAccount {
+                epoch,
+                vote_pubkey: *vote_pubkey,
+                reason: format!("{error:?}"),
             }
-            Err(_) => rejected += 1,
-        }
+        })?;
+        total = total
+            .checked_add(*stake)
+            .ok_or(BuildError::TotalStakeOverflow {
+                epoch,
+                vote_pubkey: *vote_pubkey,
+                accumulated: total,
+                stake: *stake,
+            })?;
+        map.insert(*vote_pubkey, (*stake, vote_account));
     }
 
     if map.is_empty() {
@@ -68,7 +91,6 @@ pub fn build_from_epoch_stakes(
     let stats = LeaderScheduleStats {
         vote_accounts_in_store: vote_stakes.len(),
         vote_accounts_with_stake: map.len(),
-        vote_accounts_rejected: rejected,
         total_effective_stake: total,
         slots_per_epoch,
     };
@@ -114,4 +136,36 @@ pub fn slot_pubkeys_for_range(
         }
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_nonzero_stake_vote_account_is_an_error() {
+        let vote_pubkey = Pubkey::new_unique();
+        let result =
+            build_from_epoch_stakes(7, 32, &[(vote_pubkey, 1, AccountSharedData::default())]);
+
+        assert!(matches!(
+            result,
+            Err(BuildError::MalformedVoteAccount {
+                epoch: 7,
+                vote_pubkey: rejected,
+                ..
+            }) if rejected == vote_pubkey
+        ));
+    }
+
+    #[test]
+    fn malformed_zero_stake_vote_account_is_skipped() {
+        let result = build_from_epoch_stakes(
+            7,
+            32,
+            &[(Pubkey::new_unique(), 0, AccountSharedData::default())],
+        );
+
+        assert!(matches!(result, Err(BuildError::EmptyStakeMap(7))));
+    }
 }

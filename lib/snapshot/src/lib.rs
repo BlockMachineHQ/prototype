@@ -8,7 +8,7 @@ pub mod metrics;
 mod unpack;
 
 pub use bm_store::AccountsStore;
-pub use manifest::{ManifestSeed, parse_manifest_seed};
+pub use manifest::ManifestSeed;
 
 /// The persisted manifest blob, kept alongside the extracted store so the
 /// runtime can rebuild the `ManifestSeed` after the `.tar.zst` is deleted.
@@ -511,9 +511,14 @@ pub fn load_manifest_seed(extract_dir: &Path) -> anyhow::Result<ManifestSeed> {
     let path = extract_dir.join("db").join(MANIFEST_FILE);
     let bytes = std::fs::read(&path)
         .with_context(|| format!("read persisted manifest {}", path.display()))?;
-    anyhow::ensure!(bytes.len() > 8, "persisted manifest too short");
+    anyhow::ensure!(
+        bytes.len() > 8,
+        "persisted manifest {} is too short",
+        path.display()
+    );
     let slot = Slot::from_le_bytes(bytes[..8].try_into().expect("checked len"));
     manifest::parse_manifest_bytes(slot, &bytes[8..])
+        .with_context(|| format!("parse persisted manifest {}", path.display()))
 }
 
 /// Reopen a previously-built store at `extract_dir/db/`. Returns an
@@ -536,5 +541,21 @@ mod tests {
         assert!(lock_store_lifecycle(&extract).is_err());
         drop(first);
         lock_store_lifecycle(&extract).unwrap();
+    }
+
+    #[test]
+    fn persisted_manifest_is_required_and_must_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let extract = dir.path().join("extracted");
+        let db = extract.join("db");
+        std::fs::create_dir_all(&db).unwrap();
+
+        assert!(load_manifest_seed(&extract).is_err());
+        std::fs::write(db.join(MANIFEST_FILE), 42u64.to_le_bytes()).unwrap();
+        assert!(load_manifest_seed(&extract).is_err());
+        let mut corrupt = 42u64.to_le_bytes().to_vec();
+        corrupt.extend_from_slice(b"not a manifest");
+        std::fs::write(db.join(MANIFEST_FILE), corrupt).unwrap();
+        assert!(load_manifest_seed(&extract).is_err());
     }
 }

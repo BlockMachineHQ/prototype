@@ -15,14 +15,16 @@ this plan.
 > `../reports/2026-07-13-full-implementation-audit.md`):**
 > - The confirmation gate still counts **raw, execution-unverified vote
 >   transactions** harvested from buffered descendant blocks (P0-2). A 2026-07-14
->   supplement on `wip-core` now also drains gossip votes from an independent
+>   supplement on the `f877924` baseline also drains gossip votes from an independent
 >   CRDS cursor every 100 ms and applies the exact checks recorded in §8. This
 >   improves tip-hold latency but does not close P0-2: the raw descendant harvest
 >   remains the catch-up source.
 > - Root pruning deletes disconnected slots and their vote weights. Harvest dedup
 >   must be pruned by the same rooted-tree membership, not slot number alone, or
 >   a later repair relink restores the edges without restoring the votes. The
->   isolated replay-seal candidate fixes this at `57a62d0`; it is not in `wip` yet.
+>   replay-seal fixed this at `57a62d0`; the fix is on the current baseline.
+>   The bounded harvest worker remains in local safe-core cleanup and falls back
+>   inline automatically if it cannot run; its old A/B selector is retired.
 > - The landed identity is **slot-only** (P0-10): there is no per-`(slot, hash)`
 >   tally in the live gate (the early exact-`(slot,hash)` latch wedged mainnet and
 >   was replaced by the hash-agnostic subtree-weight latch), so duplicate block
@@ -371,8 +373,9 @@ execution-verified.
   drops the highest (not lowest) buffered slot so a fork candidate is never
   stranded. New metrics: `bm_forkchoice_confirmed_tip`,
   `bm_forkchoice_tracked_slots`, `bm_replay_gate_waiting`.
-  Candidate `57a62d0` additionally retains harvest dedup only for slots that
-  survive `set_root`; pruned disconnected slots are reparsed after repair relink.
+  Landed correction `57a62d0` additionally retains harvest dedup only for slots
+  that survive `set_root`; pruned disconnected slots are reparsed after repair
+  relink. The worker/inline behavior is automatic; no harvest selector remains.
 - **`bin/bm/src/vote_listener.rs` + `tip.rs` (2026-07-14 supplement,
   `b5ea3ca`).** The phase-5 listener owns an independent CRDS cursor and drains
   it at agave's 100 ms cadence. It accepts only a sanitized legacy simple-vote
@@ -419,8 +422,8 @@ execution-verified.
   votes also affect subtree weights and steer repair prioritization. This is a
   deliberate architectural difference, not evidence that P0-2 is closed: raw,
   execution-unverified descendant-block harvest still weights the same tracker
-  and remains the catch-up source. Streaming confirmed-state output (lib/wire)
-  remains out of scope.
+  and remains the catch-up source. Streaming confirmed-state output remains out
+  of scope; the core workspace has no wire/protobuf crate.
 
 ### Not addressed (known follow-ups)
 

@@ -288,13 +288,14 @@ fn refuse_protected_shreds_dir(base: &Path) -> Result<()> {
             reason: "path is a filesystem root",
         });
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() && canon == Path::new(&home) {
-            return Err(WindowError::ShredsDirRefused {
-                dir: base.to_path_buf(),
-                reason: "path is the home directory",
-            });
-        }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+        && canon == Path::new(&home)
+    {
+        return Err(WindowError::ShredsDirRefused {
+            dir: base.to_path_buf(),
+            reason: "path is the home directory",
+        });
     }
     Ok(())
 }
@@ -492,30 +493,6 @@ impl ShredWindow {
         };
         let entries = decode_slot_entries(slot, payloads, &completed_data_indexes)?;
         Ok(Some((parent_slot, entries)))
-    }
-
-    /// Remove a complete slot without decoding it. Replay prep already owns the
-    /// decoded entries, but still consumes the authoritative window record before
-    /// sealing so disk/bookkeeping failures remain on the pre-persistence side of
-    /// the slot boundary, matching `take_slot`.
-    pub fn consume_slot(&self, slot: Slot) -> Result<Option<Slot>> {
-        let mut inner = self.inner.lock().unwrap();
-        let Some(meta) = inner.slots.get(&slot) else {
-            return Ok(None);
-        };
-        if !meta.is_complete() {
-            return Err(WindowError::IncompleteSlot { slot });
-        }
-        let meta = inner.slots.remove(&slot).expect("slot present above");
-        inner.note_removed(slot, &meta);
-        let parent_slot = meta
-            .parent_slot
-            .expect("complete slot has data shred 0, which carries the parent");
-        let locations = meta.store.locations();
-        if !locations.is_empty() {
-            inner.remove_slot_locations(&locations)?;
-        }
-        Ok(Some(parent_slot))
     }
 
     /// Decode a COMPLETE slot's entries WITHOUT consuming it — the slot stays in
@@ -2044,20 +2021,6 @@ mod tests {
             parse_parent_slot(payload, 14).unwrap(),
             data[0].parent().unwrap()
         );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn consume_slot_removes_predecoded_complete_slot() {
-        let dir = temp_dir();
-        let (window, data, expected_entries) = test_window_with_shreds(&dir, 14, 9, true, 0);
-        for shred in &data {
-            window.insert_payload(shred.payload()).unwrap();
-        }
-        assert_eq!(window.peek_entries(14).unwrap(), Some(expected_entries));
-        assert_eq!(window.consume_slot(14).unwrap(), Some(9));
-        assert!(window.peek_entries(14).unwrap().is_none());
-        assert_eq!(window.complete_slots_above_root(), 0);
         fs::remove_dir_all(dir).unwrap();
     }
 

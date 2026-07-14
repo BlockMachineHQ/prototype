@@ -110,8 +110,8 @@ pub struct Checkpoint {
     /// Epoch-boundary running state (`bm_replay` encodes running `capitalization`
     /// + `block_height`).
     ///
-    /// Empty on a pre-epoch-boundary checkpoint; the reader treats absent/empty
-    /// as "reseed from manifest".
+    /// Mandatory and nonempty under schema v8; the replay reader rejects an
+    /// absent, empty, or corrupt value rather than reseeding from the manifest.
     pub running_state: Vec<u8>,
     /// Named opaque extension sections, persisted verbatim with the checkpoint.
     /// Forward-extensible without a schema bump: a reader ignores names it does
@@ -125,7 +125,7 @@ struct StoredCheckpoint {
     lt_hash: Vec<u8>,
     bank_hashes: Vec<u8>,
     recent_blockhashes: Vec<u8>,
-    // MANDATORY as of schema v7 (no `#[serde(default)]` leniency): a checkpoint
+    // MANDATORY under schema v8 (no `#[serde(default)]` leniency): a checkpoint
     // without running state cannot be resumed safely — the old manifest fallback
     // silently reseeded snapshot-slot capitalization/block-height (audit P0-6).
     running_state: Vec<u8>,
@@ -653,7 +653,7 @@ impl AccountsStore {
 
     /// The epoch-boundary running-state blob (running `capitalization` +
     /// `block_height`). `None` when no checkpoint is present. Mandatory in every
-    /// checkpoint since schema v7 (pre-blob checkpoints are rejected at open by
+    /// checkpoint under schema v8 (pre-blob checkpoints are rejected at open by
     /// the version bump); an empty blob on a present checkpoint is a corruption
     /// signal the caller must refuse, never a "reseed from manifest" hint.
     pub fn running_state_blob(&self) -> Option<Vec<u8>> {

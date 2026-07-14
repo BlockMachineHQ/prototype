@@ -123,8 +123,7 @@ struct FlushRequest {
     writes: Vec<(Pubkey, AccountSharedData)>,
     deletes: Vec<Pubkey>,
     /// Resume checkpoint published by the same transactional `commit_slot` as
-    /// the slot's accounts. `None` only when bank-hash tracking is off (no
-    /// manifest seed) — such a store is not resumable, by design.
+    /// the slot's accounts.
     checkpoint: Option<Checkpoint>,
 }
 
@@ -261,10 +260,10 @@ impl OverlayStore {
             let hot = self.inner.writes.read().unwrap();
             for (pk, entry) in hot.entries.iter() {
                 seen.insert(*pk);
-                if let HotEntry::Account(acct) = entry {
-                    if owners_set.contains(acct.account.owner()) {
-                        out.push((*pk, acct.account.clone()));
-                    }
+                if let HotEntry::Account(acct) = entry
+                    && owners_set.contains(acct.account.owner())
+                {
+                    out.push((*pk, acct.account.clone()));
                 }
                 // HotEntry::Deleted → seen (shadows base), excluded.
             }

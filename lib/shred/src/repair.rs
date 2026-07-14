@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    num::NonZeroUsize,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -33,6 +34,7 @@ use solana_signature::{SIGNATURE_BYTES, Signature};
 use solana_signer::Signer;
 
 use crate::{
+    fork_choice::ForkChoice,
     metrics::{
         REPAIR_CANDIDATE_PEERS, REPAIR_HEARTBEAT, REPAIR_IN_FLIGHT, REPAIR_INSERT_DEPTH,
         REPAIR_INSERT_DROPPED, REPAIR_LAST_TARGET_FIRST_SLOT, REPAIR_LAST_TARGET_LAST_SLOT,
@@ -44,7 +46,6 @@ use crate::{
         REPAIR_TARGET_MISSING_SHREDS, REPAIR_TARGET_SLOTS, REPAIR_TARGET_UNKNOWN_SLOTS,
         REPAIR_UNVERIFIED_PEERS, REPAIR_VERIFIED_PEERS,
     },
-    fork_choice::ForkChoice,
     sigverify::SharedSlotPubkeys,
     window::{RepairTarget, ShredWindow},
 };
@@ -76,7 +77,7 @@ const MAX_REQUESTS_PER_TICK: usize = 2048;
 /// headroom on redundant requests cuts tail latency → slots complete sooner →
 /// repair builds a lead/buffer ahead of replay instead of completing lock-step.
 /// Applied to data only; one discovery probe per slot is enough.
-const REQUEST_REDUNDANCY: usize = 3;
+const REQUEST_REDUNDANCY: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 /// Default for the repair target-slot cap. Tight on purpose: with vote-driven
 /// fork choice steering repair onto the confirmed chain
 /// (`window.repair_targets` prioritizes confirmed-chain gaps; it no longer
@@ -130,11 +131,6 @@ pub struct RepairConfig {
     pub frontier_probe_slots: usize,
     /// Cap on repair target slots returned per tick (`window.repair_targets`).
     pub max_target_slots: usize,
-    /// Optional hard cap on requests sent per tick, overriding the pool-scaled
-    /// budget's upper bound. `None` = full-tilt (pool-scaled up to
-    /// [`MAX_REQUESTS_PER_TICK`]) — a throttle valve if repair's NIC/CPU draw ever
-    /// needs dialing down to protect a co-running critical path.
-    pub max_requests_per_tick: Option<usize>,
 }
 
 impl RepairConfig {
@@ -146,7 +142,6 @@ impl RepairConfig {
             validators,
             frontier_probe_slots: DEFAULT_FRONTIER_PROBE_SLOTS,
             max_target_slots: DEFAULT_MAX_REPAIR_TARGET_SLOTS,
-            max_requests_per_tick: None,
         }
     }
 }
@@ -159,7 +154,7 @@ pub fn spawn(
     window: ShredWindow,
     slot_pubkeys: SharedSlotPubkeys,
     insert_tx: Sender<Vec<u8>>,
-    fork_choice: Option<Arc<Mutex<ForkChoice>>>,
+    fork_choice: Arc<Mutex<ForkChoice>>,
     exit: Arc<AtomicBool>,
 ) -> std::io::Result<JoinHandle<()>> {
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port);
@@ -295,7 +290,7 @@ fn run(
     window: ShredWindow,
     slot_pubkeys: SharedSlotPubkeys,
     insert_tx: Sender<Vec<u8>>,
-    fork_choice: Option<Arc<Mutex<ForkChoice>>>,
+    fork_choice: Arc<Mutex<ForkChoice>>,
     cache: RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
     exit: Arc<AtomicBool>,
 ) {
@@ -376,7 +371,7 @@ fn run(
                 &cluster_info,
                 &identity,
                 &window,
-                fork_choice.as_deref(),
+                &fork_choice,
                 &mut in_flight,
                 &mut cooldowns,
                 &verified,
@@ -581,7 +576,7 @@ fn send_repair_requests(
     cluster_info: &ClusterInfo,
     identity: &Keypair,
     window: &ShredWindow,
-    fork_choice: Option<&Mutex<ForkChoice>>,
+    fork_choice: &Mutex<ForkChoice>,
     in_flight: &mut HashMap<Nonce, InflightRequest>,
     cooldowns: &mut HashMap<RequestKey, Instant>,
     verified: &HashMap<SocketAddr, Instant>,
@@ -593,14 +588,11 @@ fn send_repair_requests(
     // small Vec, release) so `repair_targets` can skip cluster-skipped gaps and
     // anchor forward probing above the confirmed tip — instead of re-probing every
     // skipped slot number forever. The two locks never nest: we drop fork choice
-    // before `repair_targets` takes the window lock. Empty when fork choice is
-    // absent (bootstrap repair), preserving the legacy root-anchored blind probe.
+    // before `repair_targets` takes the window lock.
     // (The old heaviest_chain_from_root() walk here was dead weight: its result
     // was ignored by repair_targets, and the walk is O(lag-depth) tree hops under
     // the mutex the feed contends — removed by the 2026-07-09 audit.)
-    let confirmed_chain = fork_choice
-        .map(|fc| fc.lock().unwrap().confirmed_chain_from_root())
-        .unwrap_or_default();
+    let confirmed_chain = fork_choice.lock().unwrap().confirmed_chain_from_root();
     let targets = window.repair_targets(
         config.max_target_slots,
         MAX_MISSING_PER_SLOT,
@@ -626,16 +618,9 @@ fn send_repair_requests(
 
     // Scale the per-tick send budget with the verified pool so per-peer load
     // stays under the throttle onset regardless of pool size. While the pool is
-    // still small (bootstrap), MIN keeps exploration flowing to grow it. An
-    // explicit `max_requests_per_tick` (bootstrap throttle valve) overrides the
-    // pool-scaled upper bound; clamp the lower bound under it so a tiny cap is
-    // fully honored rather than panicking the clamp (min > max).
-    let budget_cap = config
-        .max_requests_per_tick
-        .unwrap_or(MAX_REQUESTS_PER_TICK);
-    let budget_floor = MIN_REQUESTS_PER_TICK.min(budget_cap);
+    // still small (bootstrap), MIN keeps exploration flowing to grow it.
     let requests_per_tick = ((pools.verified.len() as f64 * PER_PEER_REQUESTS_PER_TICK) as usize)
-        .clamp(budget_floor, budget_cap);
+        .clamp(MIN_REQUESTS_PER_TICK, MAX_REQUESTS_PER_TICK);
 
     let mut sent = 0usize;
 
@@ -656,7 +641,16 @@ fn send_repair_requests(
                 index,
             };
             sent += try_send_request(
-                socket, identity, in_flight, cooldowns, &pools, peer_cursor, stats, now, key, 1,
+                socket,
+                identity,
+                in_flight,
+                cooldowns,
+                &pools,
+                peer_cursor,
+                stats,
+                now,
+                key,
+                NonZeroUsize::MIN,
             );
         }
     }
@@ -715,7 +709,7 @@ fn try_send_request(
     stats: &mut RepairStats,
     now: Instant,
     key: RequestKey,
-    redundancy: usize,
+    redundancy: NonZeroUsize,
 ) -> usize {
     if cooldowns
         .get(&key)
@@ -725,14 +719,14 @@ fn try_send_request(
     }
 
     let mut sent = 0usize;
-    for _ in 0..redundancy.max(1) {
+    for _ in 0..redundancy.get() {
         let Some((peer_id, addr)) = select_from_pools(pools, peer_cursor) else {
             if sent == 0 {
                 stats.no_peers += 1;
             }
             break;
         };
-        let nonce = fresh_nonce(in_flight);
+        let nonce = fresh_nonce(in_flight, rand::random);
         let request = repair_request(key, identity, peer_id, nonce);
         let bytes = match repair_proto_to_bytes(&request, identity) {
             Ok(bytes) => bytes,
@@ -923,14 +917,16 @@ fn repair_proto_to_bytes(request: &RepairProtocol, keypair: &Keypair) -> bincode
     Ok(payload)
 }
 
-fn fresh_nonce(in_flight: &HashMap<Nonce, InflightRequest>) -> Nonce {
-    for _ in 0..8 {
-        let nonce = rand::random::<Nonce>();
+fn fresh_nonce(
+    in_flight: &HashMap<Nonce, InflightRequest>,
+    mut next_nonce: impl FnMut() -> Nonce,
+) -> Nonce {
+    loop {
+        let nonce = next_nonce();
         if !in_flight.contains_key(&nonce) {
             return nonce;
         }
     }
-    rand::random::<Nonce>()
 }
 
 fn expire_requests(
@@ -966,6 +962,39 @@ mod tests {
     use solana_signature::Signature;
 
     use super::*;
+
+    #[test]
+    fn request_redundancy_is_nonzero() {
+        assert_eq!(REQUEST_REDUNDANCY.get(), 3);
+    }
+
+    #[test]
+    fn fresh_nonce_retries_until_unused() {
+        let used = 7;
+        let unused = 9;
+        let mut in_flight = HashMap::new();
+        in_flight.insert(
+            used,
+            InflightRequest {
+                key: RequestKey {
+                    kind: RequestKind::Window,
+                    slot: 1,
+                    index: 0,
+                },
+                peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                expires: Instant::now(),
+            },
+        );
+        let mut attempts = 0;
+
+        let nonce = fresh_nonce(&in_flight, || {
+            attempts += 1;
+            if attempts <= 9 { used } else { unused }
+        });
+
+        assert_eq!(nonce, unused);
+        assert_eq!(attempts, 10);
+    }
 
     #[test]
     fn repair_request_signature_offsets_match_agave() {

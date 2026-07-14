@@ -4,14 +4,18 @@
 > `wip-yellowstone` line's Yellowstone-surface design. That branch should be cut from
 > a soaked `wip-core`, not mixed into core replay stabilization. Its
 > Yellowstone-surface design (`docs/design/yellowstone-surface.md` on that branch)
-> serves the **Yellowstone `geyser.proto`** surface — reversing this doc's "own
-> mini-proto, retire `lib/wire`" scope decision — and adds a processed-commitment
+> serves the **Yellowstone `geyser.proto`** surface — reversing this doc's
+> historical "own mini-proto" scope decision — and adds a processed-commitment
 > tip hybrid. Everything else here **stands and is inherited**: `--stream-bind`,
 > the zero-copy `seal_slot` tap, the `bmStreamPump` thread, the isolation
 > contract, and the `bin/stream-check` verifier. The implementation branch
 > `wip-wire` (steps 1/2a/2b built: `lib/stream` + the tap wiring) was retired
 > 2026-07-10; its unmerged code survives at the **local tag `archive/wip-wire`**
 > (pre-4.1.1 base — expect overlay/driver conflicts when porting the tap wiring).
+> Local `wip-safe-core-cleanup` now deletes the unused `bm-wire` crate, checked-in
+> protos, and direct protobuf/tonic codegen dependency surface from core. A future
+> product branch starts from its own selected Yellowstone dependencies; no serving
+> or proto staging remains in the current runtime.
 >
 > **Correction (2026-07-13 audit, updated 2026-07-14):** `CONFIRMED` below is a
 > protocol-local name for bm's 52% duplicate-confirmation-style monotone latch,
@@ -63,15 +67,14 @@ hard constraint that neither may affect replay performance **in any shape**.
 
 ## Scope decisions
 
-### Not Yellowstone — retire `lib/wire` (`bm-wire`)
+### Historical scope decision; `bm-wire` is now retired
 
-`bm-wire` exists only to compile `geyser.proto` / `solana-storage.proto` into types
-nothing serves (confirmed: no member crate lists `bm-wire` in `[dependencies]`; the
-only reference is its own `build.rs`). We are not adopting the Yellowstone proto
-surface — it is a large, externally-owned spec we would have to track. `bm-wire` is
-deleted; we keep the `tonic-build` / `tonic` / `prost` / `prost-types` workspace pins
-(bm-stream inherits them) and keep a copy of `geyser.proto` only as a *shape
-reference* for the account-update model customers already know.
+`bm-wire` existed only to compile `geyser.proto` / `solana-storage.proto` into
+types nothing served. Safe-core cleanup deletes the crate and its checked-in
+protos; it also removes the direct `tonic-build` / `tonic` / `prost` /
+`prost-types` workspace pins that existed only for this staging surface. The
+mini-proto decision below is preserved as historical design context but is
+superseded by the future Yellowstone product line.
 
 ### protobuf encoding, gRPC/tonic transport
 
@@ -98,9 +101,9 @@ guards the fidelity path; bm-stream is downstream of it. The remaining concern i
 
 ## The protocol — `bm.stream.v1`
 
-New crate `lib/stream` (package `bm-stream`): a tonic server + generated client, its
-own `build.rs` using `tonic-build` (`build_server = true`, unlike the retired
-`bm-wire`), same codegen convention.
+The historical proposal was a new `lib/stream` crate (`bm-stream`): a tonic server
+and generated client with its own `build.rs`. It was never merged into core and its
+surface is superseded by the future Yellowstone line.
 
 ```proto
 syntax = "proto3";
@@ -309,10 +312,11 @@ A run report (JSON + optional Prometheus): provider-confirmed lag histogram,
 byte-match rate, false-emit count, completeness gaps, and explicit P0-2
 fork-choice-input trust status — the exact artifact to hand a prospect.
 
-## Build order
+## Historical build order
 
-1. **Retire `bm-wire`** — delete `lib/wire/` + both `.proto`s, drop the `bm-wire`
-   line from `[workspace.dependencies]`. Isolated; unblocks the name/deps.
+1. **Retire `bm-wire` — implemented locally by safe-core cleanup.** `lib/wire/`,
+   both protos, workspace dependency entries, and direct codegen dependencies are
+   removed.
 2. **`lib/stream`** — proto + codegen + the `Arc<SlotBatch>` `seal_slot` refactor +
    bounded tap + `bmStreamPump` + tonic server behind `--stream-bind` (off by
    default). The Arc refactor is a clean win on its own.
@@ -323,7 +327,8 @@ fork-choice-input trust status — the exact artifact to hand a prospect.
 
 - **Historical backfill** (`from_slot > 0`) — needs a store reader isolated from
   replay; deferred to protect invariant 3.
-- **Yellowstone compatibility** — explicitly not pursued.
+- **Yellowstone compatibility** — this historical exclusion is superseded by the
+  future `wip-yellowstone` product line.
 - **Multiplexing at scale / HTTP-2 fronting** — unneeded at current subscriber
   counts; revisit only if fan-out hurts.
 - **Shared-memory-ring sidecar** — the maximal isolation form; hold unless the A/B

@@ -1,16 +1,13 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufReader, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use solana_account::AccountSharedData;
-use solana_clock::{Epoch, Slot, UnixTimestamp};
+use solana_clock::{Epoch, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
 use solana_hash::Hash;
 use solana_lattice_hash::lt_hash::LtHash;
 use solana_pubkey::Pubkey;
-use tar::EntryType;
 
 const LT_HASH_ELEMENTS: usize = LtHash::NUM_ELEMENTS;
 
@@ -118,42 +115,6 @@ pub struct BankHashStatsSeed {
     pub num_executable_accounts: u64,
 }
 
-pub fn parse_manifest_seed(archive_path: &Path) -> Result<ManifestSeed> {
-    let mut archive = {
-        let f =
-            File::open(archive_path).with_context(|| format!("open {}", archive_path.display()))?;
-        let buf = BufReader::with_capacity(8 * 1024 * 1024, f);
-        let zstd = zstd::stream::read::Decoder::new(buf)
-            .with_context(|| format!("zstd decode {}", archive_path.display()))?;
-        tar::Archive::new(zstd)
-    };
-
-    let mut seed: Option<ManifestSeed> = None;
-    for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
-        let etype = entry.header().entry_type();
-        if !matches!(etype, EntryType::Regular | EntryType::Continuous) {
-            continue;
-        }
-
-        let path = entry.path()?.into_owned();
-        let Some(manifest_slot) = parse_manifest_path(&path) else {
-            continue;
-        };
-
-        let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes)?;
-        let parsed = parse_manifest_bytes(manifest_slot, &bytes)
-            .with_context(|| format!("parse manifest {}", path.display()))?;
-        seed = Some(match seed {
-            Some(old) if old.manifest_slot > parsed.manifest_slot => old,
-            _ => parsed,
-        });
-    }
-
-    seed.ok_or_else(|| anyhow!("no snapshots/<slot>/<slot> manifest found in archive"))
-}
-
 pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<ManifestSeed> {
     let (bank, accounts_db, extra): (SnapshotBank, SnapshotAccountsDbFields, SnapshotExtraFields) =
         bincode::deserialize(bytes)?;
@@ -191,6 +152,10 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
 
     let accounts_lt_hash =
         accounts_lt_hash.ok_or_else(|| anyhow!("manifest missing accounts_lt_hash"))?;
+    let blockhash_queue: BlockhashQueueSeed = bank.blockhash_queue.into();
+    blockhash_queue
+        .valid_window(MAX_PROCESSING_AGE)
+        .context("invalid manifest blockhash_queue")?;
 
     let mut epoch_vote_stakes = HashMap::new();
     let mut epoch_authorized_voters = HashMap::new();
@@ -218,7 +183,7 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         parent_slot: bank.parent_slot,
         accounts_lt_hash,
         lamports_per_signature,
-        blockhash_queue: bank.blockhash_queue.into(),
+        blockhash_queue,
         fee_rate_governor: bank.fee_rate_governor,
         timing: TimingSeed {
             tick_height: bank.tick_height,
@@ -270,16 +235,60 @@ impl BlockhashQueueSeed {
     /// `MAX_PROCESSING_AGE`, so only the newest 151 are valid. This is the real
     /// window — the deprecated recent_blockhashes sysvar exposes only the newest
     /// 150, missing the oldest valid (age-150) hash.
-    pub fn valid_window(&self, max_age: usize) -> Vec<Hash> {
-        let max_age = max_age as u64;
+    pub fn valid_window(&self, max_age: usize) -> Result<Vec<Hash>> {
+        let last_hash = self
+            .last_hash
+            .ok_or_else(|| anyhow!("blockhash queue has no last_hash"))?;
+        let last_entry = self
+            .hashes
+            .iter()
+            .find(|entry| entry.hash == last_hash)
+            .ok_or_else(|| anyhow!("blockhash queue last_hash is absent from hashes"))?;
+        anyhow::ensure!(
+            last_entry.hash_index == self.last_hash_index,
+            "blockhash queue last_hash index {} does not match last_hash_index {}",
+            last_entry.hash_index,
+            self.last_hash_index,
+        );
+        if let Some(entry) = self
+            .hashes
+            .iter()
+            .find(|entry| entry.hash_index > self.last_hash_index)
+        {
+            anyhow::bail!(
+                "blockhash queue entry {} has future index {} above last_hash_index {}",
+                entry.hash,
+                entry.hash_index,
+                self.last_hash_index,
+            );
+        }
+
+        let max_age = u64::try_from(max_age).context("blockhash max age does not fit u64")?;
         let mut entries: Vec<&BlockhashEntrySeed> = self
             .hashes
             .iter()
-            .filter(|e| self.last_hash_index.saturating_sub(e.hash_index) <= max_age)
+            .filter(|entry| self.last_hash_index - entry.hash_index <= max_age)
             .collect();
         // Newest-first: highest hash_index (age 0) at the front.
-        entries.sort_by_key(|b| std::cmp::Reverse(b.hash_index));
-        entries.into_iter().map(|e| e.hash).collect()
+        entries.sort_by(|a, b| {
+            b.hash_index.cmp(&a.hash_index).then_with(|| {
+                match (a.hash == last_hash, b.hash == last_hash) {
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    _ => std::cmp::Ordering::Equal,
+                }
+            })
+        });
+        let window: Vec<Hash> = entries.into_iter().map(|entry| entry.hash).collect();
+        anyhow::ensure!(
+            !window.is_empty(),
+            "blockhash queue produced an empty validity window"
+        );
+        anyhow::ensure!(
+            window.first() == Some(&last_hash),
+            "blockhash queue validity window does not start with last_hash"
+        );
+        Ok(window)
     }
 }
 
@@ -533,6 +542,28 @@ struct SnapshotNodeVoteAccounts {
 mod tests {
     use super::*;
 
+    fn blockhash_entry(hash: Hash, hash_index: u64) -> BlockhashEntrySeed {
+        BlockhashEntrySeed {
+            hash,
+            lamports_per_signature: 5_000,
+            hash_index,
+            timestamp: 0,
+        }
+    }
+
+    fn blockhash_queue(
+        last_hash_index: u64,
+        last_hash: Option<Hash>,
+        hashes: Vec<BlockhashEntrySeed>,
+    ) -> BlockhashQueueSeed {
+        BlockhashQueueSeed {
+            last_hash_index,
+            last_hash,
+            hashes,
+            max_age: 300,
+        }
+    }
+
     #[test]
     fn manifest_path_requires_matching_leaf() {
         assert_eq!(
@@ -555,5 +586,74 @@ mod tests {
         assert_eq!(hash.0[0], 0);
         assert_eq!(hash.0[17], 17);
         assert_eq!(hash.0[LT_HASH_ELEMENTS - 1], (LT_HASH_ELEMENTS - 1) as u16);
+    }
+
+    #[test]
+    fn blockhash_window_includes_age_150_and_excludes_age_151() {
+        let last = Hash::new_unique();
+        let age_1 = Hash::new_unique();
+        let age_150 = Hash::new_unique();
+        let age_151 = Hash::new_unique();
+        let queue = blockhash_queue(
+            200,
+            Some(last),
+            vec![
+                blockhash_entry(age_151, 49),
+                blockhash_entry(age_150, 50),
+                blockhash_entry(last, 200),
+                blockhash_entry(age_1, 199),
+            ],
+        );
+
+        assert_eq!(queue.valid_window(150).unwrap(), [last, age_1, age_150]);
+    }
+
+    #[test]
+    fn blockhash_window_is_newest_first_with_last_hash_first() {
+        let last = Hash::new_unique();
+        let older = Hash::new_unique();
+        let oldest = Hash::new_unique();
+        let queue = blockhash_queue(
+            10,
+            Some(last),
+            vec![
+                blockhash_entry(oldest, 8),
+                blockhash_entry(last, 10),
+                blockhash_entry(older, 9),
+            ],
+        );
+
+        assert_eq!(queue.valid_window(150).unwrap(), [last, older, oldest]);
+    }
+
+    #[test]
+    fn blockhash_window_rejects_invalid_queue_invariants() {
+        let last = Hash::new_unique();
+        let other = Hash::new_unique();
+
+        assert!(
+            blockhash_queue(10, None, vec![blockhash_entry(last, 10)])
+                .valid_window(150)
+                .is_err()
+        );
+        assert!(
+            blockhash_queue(10, Some(last), vec![blockhash_entry(other, 10)])
+                .valid_window(150)
+                .is_err()
+        );
+        assert!(
+            blockhash_queue(10, Some(last), vec![blockhash_entry(last, 9)])
+                .valid_window(150)
+                .is_err()
+        );
+        assert!(
+            blockhash_queue(
+                10,
+                Some(last),
+                vec![blockhash_entry(last, 10), blockhash_entry(other, 11)],
+            )
+            .valid_window(150)
+            .is_err()
+        );
     }
 }

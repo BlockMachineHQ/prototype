@@ -32,6 +32,14 @@ descendant blocks remain a catch-up input, so canonical-chain verification P0-2
 is only partially mitigated. Shreds arrive over turbine (gossip-advertised TVU)
 or an optional **Jito ShredStream** loopback (`--ingress jito`).
 
+Replay uses one entry-granularity continuous-dataflow scheduler. `prepare_slot`
+remains a normal per-slot stage; cross-slot prep, the old BSP executor, tx-DAG
+measurement, and their runtime selectors are retired. Bounded vote-harvest and
+entry-DAG statistics workers remain, with automatic inline fallback if a worker
+cannot run. Decode owns the only completion sender, so an unexpected completion
+disconnect during replay is fatal; comprehensive stage supervision remains open
+under P0-9.
+
 ## Status and branches
 
 [`PROGRESS.md`](PROGRESS.md) is the single owner of current branch heads, running
@@ -55,6 +63,10 @@ cargo build
 # needs a gossip addr, else phase 5 errors).
 GOSSIP_HOST=<public_ip>:8001 RUST_LOG=info cargo run -p bm --release
 ```
+
+The default `bm` feature set selects jemalloc, matching Agave's production
+allocator. That remains the chosen default; historical host runs did not compare
+it with the available `--no-default-features` system-allocator control.
 
 `bm` defaults `--identity` to `~/.config/solana/id.json` and `--entrypoints` to
 mainnet-beta; ledger/snapshot dirs default under `~/.blockmachine`. Flags live in
@@ -123,8 +135,11 @@ lib/store/          mmap AccountsStore: snapshot append-vec base + bounded slab/
 lib/shred/          TVU substrate + FEC + repair + frontier-anchored resident shred ring
 lib/replay/         solana-svm replay, bank hash, fees, sysvars, vote oracle
 lib/metrics/        Prometheus recorder + std-only HTTP responder
-lib/wire/           Yellowstone protobuf types (no runtime server yet)
 ```
+
+The core workspace has no gRPC server or wire/protobuf crate. A future
+Yellowstone product line must add its serving surface outside core replay
+stabilization.
 
 The retired snapshot-free `shred-probe` / `fork-probe` diagnostics and
 `lib/rpc` were deleted on the zero-RPC line; their design and reception evidence
