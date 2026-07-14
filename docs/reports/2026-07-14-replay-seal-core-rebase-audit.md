@@ -3,14 +3,14 @@
 > **CORRECTION (2026-07-14; original audit preserved below).** This audit missed
 > a second host-blocking T3 invariant: `peek_entries` snapshotted a complete slot,
 > but the window could still accept a new data index beyond `last_index` or a
-> first LAST below the prior received height before `consume_slot`. The current
-> post-`0fc1cca` change-set ports Agave's data/code index bounds and two
+> first LAST below the prior received height before `consume_slot`. Corrected
+> candidate `656b90a` ports Agave's data/code index bounds and two
 > pre-mutation last-index guards, compares exact completion in `u64`, ignores
 > post-completion coding/in-flight recovery output, and rejects malformed
 > recovered shreds without suppressing final bookkeeping for accepted siblings.
 > Changed-file rustfmt, workspace all-target check, release build, `bm` 14/14,
-> `bm-replay` 82/82, and `bm-shred` 42/42 pass. The final code
-> SHA and host A/B remain pending; tested code `57a62d0` alone is not soak-ready.
+> `bm-replay` 82/82, and `bm-shred` 42/42 pass. Host A/B remains pending; tested
+> code `57a62d0` alone is not soak-ready.
 
 - **Date:** 2026-07-14
 - **Branch:** `wip-replay-seal-core-rebase`

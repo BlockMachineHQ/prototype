@@ -2,9 +2,8 @@
 
 > **Status: T0+T1 host-validated; T2 NO-GO; T3 + the
 > `limit_to_load_programs=false` T4 rider rebased onto `wip@6d92601` and locally
-> verified on `wip-replay-seal-core-rebase`; tested code `57a62d0` plus the
-> completed-slot correction in the current post-`0fc1cca` change-set; final code
-> SHA and host A/B pending.** The source `wip-replay-seal@6e8a23c` remains untouched and must not
+> verified on `wip-replay-seal-core-rebase` at tested code `656b90a`; host A/B
+> pending.** The source `wip-replay-seal@6e8a23c` remains untouched and must not
 > be host-A/B'd because it predates the prune-safe harvest correction. This line
 > merges into `wip` only after the corrected candidate passes the host gate.
 > Successor to the S-line (`wip-replay-execute-path.md`, S1–S5 landed) and the
@@ -174,7 +173,7 @@ oracle reconciliation/seal (without decoding it again), preserving the old
 pre-persistence window-error boundary. Worker cancellation is bounded; worker
 spawn/exit degrades loudly to the retained inline paths.
 
-**Completed-slot immutability invariant (post-`0fc1cca` correction).** T3's
+**Completed-slot immutability invariant (`656b90a`).** T3's
 non-destructive `peek_entries` is sound only if the authoritative slot cannot
 change before `consume_slot`. The window now ports Agave blockstore's two
 pre-mutation checks: reject a new data index at or beyond an established
@@ -210,11 +209,11 @@ block, root prune, repair relink, and vote re-application, while asserting that 
 connected descendant remains deduplicated.
 
 New signals: `bm_replay_prep_{worker_ns,hits,misses,discarded,depth}`. Local
-verification on `57a62d0` plus the current completed-slot correction: changed-file
+verification on corrected candidate `656b90a`: changed-file
 rustfmt, workspace all-target check, release build, `bm` 14/14, `bm-replay`
 82/82, and `bm-shred` 42/42. Workspace-wide fmt remains baseline-red on
-pre-existing drift. The exact final code SHA must be pinned before deployment.
-Host throughput and bank-hash evidence remain pending; full evidence and residual risks are in the
+pre-existing drift. Host throughput and bank-hash evidence remain pending; full
+evidence and residual risks are in the
 [core-rebase audit](../reports/2026-07-14-replay-seal-core-rebase-audit.md).
 
 T0 sharpened the target list (per-slot, at tip): sanitize 14.9 + `dag_calc` 5.9
