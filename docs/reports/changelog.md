@@ -10,6 +10,14 @@ compact live-status page.
 
 ## 2026-07-15
 
+- **Item 28 landed on `wip-core-epoch` (`3bc4625`)** — integrated
+  deterministic N→N+1→restart→N+2 boundary test: synthetic 32-slot epochs
+  over a fabricated real base + v2 stake-capture sidecar, both legs driven
+  through the production `init_replay` / `attach_epoch_source` / feed
+  `replay_slot` seams; byte-identical bank hashes straight-through vs
+  restarted (rewards-Active + mid-epoch restarts), generated epoch-3/4
+  artifacts published and restored. Closes the deterministic gap gating the
+  attended phase-D boundary window (`bin/bm/src/boundary_test.rs`)
 - **WSS confirmed-lag smoke on the running pre-boundary soak** — exact
   per-slot join of bm's `slot replayed` log timestamps against a mainnet
   node's `optimisticConfirmation` stream: median **+0.203 s** (p90 +0.324 s)

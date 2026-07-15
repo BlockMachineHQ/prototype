@@ -16,7 +16,7 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `main` | `d0717ec` | 4.1.1 | **Fast-forwarded to `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `d0717ec` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Aligned with `wip-core` by fast-forward.** Cold-bootstrap + ~7 h tip-hold soak passed; open fault/repair-only/epoch/CI gates still block `main`. |
 | `wip-core` | `d0717ec` | 4.1.1 | **Cold fresh-download + 8 h-cap tip-hold soak passed** on artifact `e4ffaf36…`. P0-2 and the remaining core/main gates stay open. |
-| `wip-core-epoch` | `36cfeed` (+ merge of `wip` `9b4eec9`) | 4.1.1 | **Active guarded multi-epoch candidate + 2026-07-15 review fixes (C1–C3/H1–H5 `d03b5f3`, M1–M5 + capability marker `7615338`) + parity-audit fixes (C1–C2/H1–H2/M1–M5 `36cfeed`).** Pre-boundary soak RUNNING on the host at `8d197ba` (phase A passed). No boundary bank hash has been live-validated, so it is not promotable. Phase 9 item 28 (integrated boundary test) open. |
+| `wip-core-epoch` | `3bc4625` | 4.1.1 | **Active guarded multi-epoch candidate + 2026-07-15 review fixes (C1–C3/H1–H5 `d03b5f3`, M1–M5 + capability marker `7615338`) + parity-audit fixes (C1–C2/H1–H2/M1–M5 `36cfeed`) + item 28 landed (`3bc4625`: integrated deterministic N→N+1→restart→N+2 boundary test passes).** Pre-boundary soak RUNNING on the host at `8d197ba` (phase A passed). No boundary bank hash has been live-validated, so it is not promotable; phase D (attended live boundary) is no longer gated on item 28. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
@@ -45,8 +45,8 @@ at driver construction instead of poisoning the store via a later mismatch;
 (M4) a manifest hard fork above the snapshot slot is refused; (M5)
 `lamports_per_signature != 5000` is refused. Two regression tests; workspace:
 248 `--locked` tests, `-D warnings` clippy, changed-file rustfmt, release
-build pass. Open non-blockers filed below (Phase 9 item 30). Item 28 remains
-in progress on the remote host.**
+build pass. Open non-blockers filed below (Phase 9 item 30). Item 28 has
+since LANDED at `3bc4625` (see below; workspace now 249 tests).**
 
 **Review fixes for the epoch candidate are implemented on `wip-core-epoch` (on
 top of `8aa7459`); the candidate remains not live-validated.** A code review
@@ -85,9 +85,16 @@ window with a skip-and-delete resume loader, the SVM stake context is keyed by
 agave's unconditional `epoch + 1` read, and `stake-capture.capable`
 disambiguates a lost sidecar (hard error) from a genuine pre-capture legacy
 store (clean downgrade). Five new regression tests; workspace: 246 tests,
-`-D warnings` clippy, changed-file rustfmt, and the release build pass. The
-integrated N→N+1→restart→N+2 boundary test (item 28) is the remaining
-deterministic gap before a live boundary attempt.
+`-D warnings` clippy, changed-file rustfmt, and the release build pass.
+**Item 28 LANDED at `3bc4625`**: the integrated deterministic
+N→N+1→restart→N+2 boundary test passes — byte-identical per-slot bank hashes
+between a straight-through run and a twice-restarted run (post-boundary with
+partitioned rewards ACTIVE, and mid-epoch), driven through the production
+`init_replay` + `attach_epoch_source` + feed `replay_slot` seams against a
+fabricated real base + v2 sidecar, with generated epoch-3/4 artifacts
+published, pruned-bounded, and restored across restart (Backlog #28). The
+deterministic gap gating an attended live boundary attempt (phase D) is
+closed; the attempt itself remains attended-only.
 
 **The `wip-core-epoch` pre-boundary soak is RUNNING on the `ssh snapshot` host
 (binary `8d197ba`; code-identical to the branch tip), four phases.** (A) **Fresh cold start**: wipe
@@ -117,8 +124,8 @@ pre-soak blocker list. (D)
 (`(epoch+1) * 432000`) from `bm_tip_slot` and schedule presence; the feed will
 either cross (first live boundary-hash attempt — a reconciled mismatch is a
 fatal, store-poisoning halt whose recovery is re-extract) or clean-halt exit
-zero with an explicit reason. Prefer landing item 28 (the integrated
-deterministic boundary test) before phase D. Evidence report:
+zero with an explicit reason. Item 28 (the integrated deterministic boundary
+test) landed at `3bc4625`, so phase D is no longer gated on it. Evidence report:
 `docs/reports/2026-07-1X-core-epoch-presoak.md` with commit/hardware/ingress/
 slot ranges + executed/reconciled/unreconciled counters (promotion-gate 9
 discipline).
@@ -479,7 +486,14 @@ and M1–M5 + the capability marker fixed, the integrated boundary test remains)
 - [ ] 30. Prune `bh.leaders` (fee-recipient slot→leader map) below the
   fork-choice root at each boundary rotation — unbounded today, ~17 MB
   resident per crossed epoch (memory-only; parity report L-1)
-- [ ] 28. Integrated deterministic N→N+1→restart→N+2 boundary test
+- [x] 28. Integrated deterministic N→N+1→restart→N+2 boundary test
+  (`3bc4625`): synthetic 32-slot epochs, real fabricated base + v2 sidecar +
+  constructed `ManifestSeed`; both legs run the production `init_replay`
+  (extracted verbatim from main) + `attach_epoch_source` + feed `replay_slot`
+  (`ReplayHarness`); asserts byte-identical bank hashes straight-through vs
+  restarted (rewards-Active restart + mid-epoch restart), StakeHistory
+  growth, nonzero boundary rewards + full distribution, and generated
+  epoch-artifact publish/restore (`bin/bm/src/boundary_test.rs`)
 
 ## Promotion gates (wip → main)
 

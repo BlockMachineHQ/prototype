@@ -433,6 +433,19 @@ write described above. The next validation target belongs on a future `wip-epoch
 branch cut from a soaked `wip-core`, not on the core stabilization branch. Report:
 `docs/reports/2026-07-08-epoch-boundary-live-soak.md` plus the 2026-07-13 core plan.
 
+**Deterministic coverage (item 28, landed `3bc4625`):** the integrated
+N→N+1→restart→N+2 boundary test (`bin/bm/src/boundary_test.rs`) now covers the
+full offline boundary lifecycle — 32-slot epochs over a fabricated real base +
+v2 stake-capture sidecar, both legs through the production `init_replay` /
+`attach_epoch_source` / feed `replay_slot` seams; byte-identical bank hashes
+between a straight-through run and one restarted post-boundary (partitioned
+rewards ACTIVE, exercising `restore_partitioned_rewards_if_active`) and again
+mid-epoch; the second crossing consumes GENERATED, artifact-restored stakes
+(the 1000→1001 `StakeHistory` regression class). This closes the deterministic
+gap before a live boundary attempt; it does NOT substitute for one — no
+boundary bank hash has been live-validated (P0-6), and unclean-restart fault
+injection stays with promotion gate #2.
+
 ## Fidelity discipline
 
 Per CLAUDE.md. Every epoch-boundary mechanism is a verbatim agave port with
