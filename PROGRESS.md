@@ -13,10 +13,10 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 | Branch | Commit | Agave | Role / state |
 |---|---|---|---|
-| `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
-| `wip` | `b862741` (implementation/host code `d0717ec`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Safe-core cleanup promoted through `wip-core` by fast-forward.** The bounded host gate passed; open core/main gates still block `main`. |
-| `wip-core` | `b862741` (implementation/host code `d0717ec`) | 4.1.1 | **Safe-core cleanup promoted by fast-forward and aligned with `wip`.** P0-2 and the remaining core gates stay open. |
-| `wip-core-epoch` | `36cfeed` | 4.1.1 | **Active guarded multi-epoch candidate + 2026-07-15 review fixes (C1–C3/H1–H5 `d03b5f3`, M1–M5 + capability marker `7615338`) + parity-audit fixes (C1–C2/H1–H2/M1–M5 `36cfeed`).** Deterministic tests pass; no boundary bank hash has been live-validated, so it is not promotable. Phase 9 item 28 (integrated boundary test) open. |
+| `main` | `d0717ec` | 4.1.1 | **Fast-forwarded to `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
+| `wip` | `d0717ec` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Aligned with `wip-core` by fast-forward.** Cold-bootstrap + ~7 h tip-hold soak passed; open fault/repair-only/epoch/CI gates still block `main`. |
+| `wip-core` | `d0717ec` | 4.1.1 | **Cold fresh-download + 8 h-cap tip-hold soak passed** on artifact `e4ffaf36…`. P0-2 and the remaining core/main gates stay open. |
+| `wip-core-epoch` | `36cfeed` (+ merge of `wip` `9b4eec9`) | 4.1.1 | **Active guarded multi-epoch candidate + 2026-07-15 review fixes (C1–C3/H1–H5 `d03b5f3`, M1–M5 + capability marker `7615338`) + parity-audit fixes (C1–C2/H1–H2/M1–M5 `36cfeed`).** Pre-boundary soak RUNNING on the host at `8d197ba` (phase A passed). No boundary bank hash has been live-validated, so it is not promotable. Phase 9 item 28 (integrated boundary test) open. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
@@ -139,6 +139,15 @@ workspace all-target check), but these are deterministic tests only. The first
 fresh live N→N+1 exact-hash run and a subsequent N+1→N+2/restart run remain the
 acceptance gate; do not describe P0-6 as fixed before that evidence.
 
+**`main` was fast-forwarded to `wip`/`wip-core` (code `d0717ec`, 4.1.1) on
+2026-07-15 under an explicit operator override — NOT by satisfying the
+wip→main gate matrix.** Gates #1 (CI suite), #2 (fault-injection matrix), #5
+(repair-only recovery), and #8 (epoch-boundary hygiene) remain open, and #3 is
+only partial (cold start proven, but the snapshot is trusted-not-verified P0-5
+and replay held lag 1, not 0). `main` is consequently no longer a fully-gated
+baseline; treat the open gates as the outstanding work before it can be called
+one again. The evidence backing the override is the cold-soak report below.
+
 **Safe-core cleanup is promoted through `wip-core` into `wip` by fast-forward.**
 Promotion source `b862741` carries implementation/host artifact `d0717ec`, based
 on `f877924`. All 192 workspace tests pass, as do the locked workspace all-target
@@ -155,9 +164,24 @@ strictly reopened that newly written checkpoint in 6.046 seconds, restored three
 pending oracle records, replayed through `432782673`, and again clean-exited
 `rc=0`. Pre-stop accounting was exact (`73,693 computed = 73,663 matched + 27
 explicitly unreconciled + 3 pending`), removed metrics were absent, and captured
-`MemAvailable` stayed at or above about 22.5 GiB with no swap. This is bounded
-warm-resume evidence, not a cold bootstrap, repair-only, multi-hour, fault, epoch,
-or promotion pass → [report](docs/reports/2026-07-14-safe-core-cleanup-soak.md).
+`MemAvailable` stayed at or above about 22.5 GiB with no swap. This was bounded
+warm-resume evidence → [report](docs/reports/2026-07-14-safe-core-cleanup-soak.md).
+
+**The same artifact now has cold-bootstrap + multi-hour tip-hold evidence.** On a
+**wiped disk** it cold-started with zero RPC, streamed a ~117 GB mainnet snapshot
+from a gossip-discovered peer (peer-speed retry churn 08:02→15:26, good peer then
+extract+256-shard base index by 16:19, `bank_slot=432886663`, epoch 1002,
+bank-hash self-check PASSED), handed off `5,378` spool-seed slots, caught up from a
+397-slot backlog to the live tip, and **held the tip for ~7 h** at lag 1 /
+~2.47 slots/s (== cluster) with `frontier_stall≈0`. Across the entire 27 MB log:
+`mismatched=0`, `prefetch_faults=0`, `buffered_slots_dropped=0`, zero fatal/ERROR.
+A `timeout --signal=INT 8h` cap cleanly SIGINT-stopped it at `432949369` (`rc=124`
+= scheduled clean stop, checkpoint persisted, no dirty marker). Exact accounting:
+`62,697 computed = 62,680 matched/reconciled + 16 unreconciled + 1 pending`,
+`cluster_only=0`. Epoch 1002 throughout (no boundary crossing); the snapshot is
+trusted not verified (P0-5). This advances the `main` matrix on cold start,
+multi-hour hold, and reporting only — not the fault, repair-only, epoch, or CI
+gates → [report](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md).
 
 **The runtime surface is reduced to selected production paths.** Replay now uses
 only the entry-granularity continuous-dataflow scheduler. Cross-slot prep, the
@@ -456,18 +480,25 @@ and M1–M5 + the capability marker fixed, the integrated boundary test remains)
 
 From [audit §10](docs/reports/2026-07-13-full-implementation-audit.md) —
 `wip-core` entered `wip` under the explicit early-integration override recorded
-above, not by satisfying this matrix. Promotion from `wip` to `main` remains
-blocked until **all** of:
+above, not by satisfying this matrix.
+
+**`wip` was fast-forwarded into `main` on 2026-07-15 under an explicit
+operator override, with this matrix NOT satisfied.** Only gates #3 (cold start,
+partial — snapshot trusted-not-verified P0-5, lag held at 1), #4 (a single
+~7 h tip hold, no injected spikes), #6, #7, and #9 have evidence; #1 (CI suite),
+#2 (fault-injection matrix), #5 (repair-only recovery), #8 (epoch-boundary
+hygiene), and #10 remain **open**. `main` is therefore no longer a fully-gated
+baseline until those close. The matrix below is retained as the true bar:
 
 - [ ] 1. Deterministic suite green (every audit §8 highest-value test, in CI)
 - [ ] 2. Fault-injection matrix green (SIGKILL at every persistence step; Nth-write failures; stage panics → nonzero exit)
-- [ ] 3. Fresh cold start (wiped disk) → verified snapshot build → catch-up → `lag=0`
-- [ ] 4. Multi-hour tip hold through traffic spikes
+- [ ] 3. Fresh cold start (wiped disk) → verified snapshot build → catch-up → `lag=0` — cold start + catch-up (to lag 1) demonstrated 2026-07-15, but the snapshot is **trusted, not verified** (P0-5), so this stays unchecked → [cold-soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md)
+- [ ] 4. Multi-hour tip hold through traffic spikes — ~7 h stall-free tip hold observed 2026-07-15 (single run, no injected spikes) → [cold-soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md)
 - [ ] 5. Repair-only recovery after ingress loss
 - [x] 6. Clean Ctrl+C resume + literal SIGKILL recovery passed: 3.17–3.71s store reopen, bounded suffix replay, pending oracle state intact ([smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
 - [x] 7. Spill/promotion path exercised in `phase2-soak`: 1,725 promotions, 72 MB overflow, `prefetch_faults=0` at the 2026-07-13 18:26 UTC sample ([smoke report addendum](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
 - [ ] 8. Epoch-boundary hygiene: proactive halt fires; no boundary hash; no poisoned checkpoint; exit zero with reason
-- [ ] 9. Reporting: exact commit/hardware/ingress/slot-range + executed / oracle-reconciled / unreconciled-dropped counters (not just `mismatched=0`)
+- [ ] 9. Reporting: exact commit/hardware/ingress/slot-range + executed / oracle-reconciled / unreconciled-dropped counters (not just `mismatched=0`) — format exercised by the 2026-07-15 cold-soak report (exact accounting `62,697 = 62,680 + 16 + 1`) → [cold-soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md)
 - [ ] 10. Docs updated in the same change-set (this file + fidelity matrix)
 
 ## Known-broken (P0 register)

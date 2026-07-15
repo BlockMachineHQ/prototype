@@ -59,6 +59,27 @@ compact live-status page.
   no boundary hash has yet been live-validated, so P0-6 remains open
   ([status](../../PROGRESS.md)).
 
+- **`wip` fast-forwarded into `main` under an explicit operator override** —
+  `main` moved from `18b732d` (4.0.0-beta.7) to the current `wip` head (code
+  `d0717ec`, 4.1.1). The
+  wip→main gate matrix is **NOT** satisfied: #1 CI suite, #2 fault-injection
+  matrix, #5 repair-only recovery, and #8 epoch-boundary hygiene remain open, and
+  #3 is partial (cold start proven, snapshot trusted-not-verified P0-5, lag held
+  at 1). Recorded as an override, not a gate pass; `main` is not a fully-gated
+  baseline until those close ([status](../../PROGRESS.md)).
+
+- **Cold fresh-download + 8 h-cap tip-hold soak passed on `wip-core` (artifact
+  `e4ffaf36…`)** — wiped-disk zero-RPC cold start streamed a ~117 GB mainnet
+  snapshot, built the base index (`bank_slot=432886663`, epoch 1002), caught up
+  from a 397-slot backlog, and held the tip for ~7 h at lag 1 / ~2.47 slots/s.
+  Whole-run `mismatched=0`, `prefetch_faults=0`, `drops=0`, zero fatal;
+  `timeout --signal=INT 8h` clean-stopped at `432949369` (`rc=124`, no dirty
+  marker); exact accounting `62,697 = 62,680 + 16 + 1`. Upgrades the same binary's
+  prior warm-resume-only evidence; advances the `main` matrix on cold start
+  (trusted not verified, P0-5), multi-hour hold, and reporting only. `wip`
+  fast-forwarded to match
+  ([report](2026-07-15-cold-fresh-download-8h-soak.md)).
+
 ## 2026-07-14
 
 - **Safe-core cleanup promoted through `wip-core` into `wip` by fast-forward** —
