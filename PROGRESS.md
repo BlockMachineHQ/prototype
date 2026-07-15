@@ -11,24 +11,39 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 ## Branches
 
-| Branch | Commit | Agave | Role / state |
+| Branch | Code milestone | Agave | Role / state |
 |---|---|---|---|
-| `main` | `d0717ec` | 4.1.1 | **Fast-forwarded to `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
-| `wip` | `d0717ec` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Aligned with `wip-core` by fast-forward.** Cold-bootstrap + ~7 h tip-hold soak passed; open fault/repair-only/epoch/CI gates still block `main`. |
-| `wip-core` | `d0717ec` | 4.1.1 | **Cold fresh-download + 8 h-cap tip-hold soak passed** on artifact `e4ffaf36…`. P0-2 and the remaining core/main gates stay open. |
-| `wip-core-epoch` | `3bc4625` | 4.1.1 | **Active guarded multi-epoch candidate + 2026-07-15 review fixes (C1–C3/H1–H5 `d03b5f3`, M1–M5 + capability marker `7615338`) + parity-audit fixes (C1–C2/H1–H2/M1–M5 `36cfeed`) + item 28 landed (`3bc4625`: integrated deterministic N→N+1→restart→N+2 boundary test passes).** Pre-boundary soak RUNNING on the host at `8d197ba` (phase A passed). No boundary bank hash has been live-validated, so it is not promotable; phase D (attended live boundary) is no longer gated on item 28. |
+| `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
+| `wip` | `3bc4625` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Guarded multi-epoch replay integrated by fast-forward under an explicit early-integration override.** Deterministic N→N+1→restart→N+2 coverage passes; no boundary hash has matched live, so P0-6 and the main gates remain open. |
+| `wip-core` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`; unchanged by the epoch integration. Cold fresh-download + 8 h-cap tip-hold soak passed on artifact `e4ffaf36…`; P0-2 and the remaining core/main gates stay open. |
+| `wip-safe-core-hardening` | `2b0a492` | 4.1.1 | **Active local-only hardening line, deliberately separate from this promotion.** H1a carries six malformed-state regression tests; its worktree also has uncommitted follow-on edits that are not included in `wip`. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
-| `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
+| `archive/wip-wire` (tag) | `52b23b8` | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
 
-**A full 1:1 agave-4.1.1 replay parity audit completed on `wip-core-epoch`;
+**The guarded epoch candidate is promoted into `wip` by fast-forward under an
+explicit early-integration override.** Promotion code milestone `3bc4625`
+contains the shared epoch catalog, durable stake capture/artifacts, boundary
+rewards and `StakeHistory`, generated N+2+ stakes, restart restoration, all
+review/parity fixes, and the integrated deterministic
+N→N+1→restart→N+2 test. The promotion gate passes 249 locked workspace tests,
+the locked all-target check, `-D warnings` clippy, changed-file rustfmt,
+default-jemalloc and system-control release builds, metadata, and
+`git diff --check`. This integration
+does **not** claim a live boundary match, close P0-6, satisfy the wip→main matrix,
+or transfer the separate `wip-safe-core-hardening` work. The fully merged
+`wip-core-epoch` branch is retired after the fast-forward →
+[promotion record](docs/reports/2026-07-15-epoch-wip-integration-promotion.md).
+
+**A full 1:1 agave-4.1.1 replay parity audit completed on the epoch line;
 its nine findings are fixed at `36cfeed`
 ([report](docs/reports/2026-07-15-replay-agave-parity-compat.md) — the
 compatibility matrix, exit-path table, and pre-soak blocker list live there).**
 Every mainnet-reachable boundary and per-slot mechanism audited is MATCH or
-explicitly GUARDED; no live divergence was found. Fixed: (C1) a raw harvested
+explicitly GUARDED; no mainnet-reachable divergence was found in the source
+audit (the report contains no live run). Fixed: (C1) a raw harvested
 vote naming a slot whose epoch is not in the stake catalog panicked the feed
 thread outside its catch_unwind regions — `add_vote` now credits zero stake
 and counts (`bm_forkchoice_unknown_epoch_votes_total`), agave
@@ -45,11 +60,11 @@ at driver construction instead of poisoning the store via a later mismatch;
 (M4) a manifest hard fork above the snapshot slot is refused; (M5)
 `lamports_per_signature != 5000` is refused. Two regression tests; workspace:
 248 `--locked` tests, `-D warnings` clippy, changed-file rustfmt, release
-build pass. Open non-blockers filed below (Phase 9 item 30). Item 28 has
-since LANDED at `3bc4625` (see below; workspace now 249 tests).**
+build pass. Open non-blockers are filed below (Phase 9 items 30–31). Item 28 has
+since LANDED at `3bc4625` (see below; workspace now 249 tests).
 
-**Review fixes for the epoch candidate are implemented on `wip-core-epoch` (on
-top of `8aa7459`); the candidate remains not live-validated.** A code review
+**Review fixes for the epoch candidate are integrated in `wip` (on
+top of `8aa7459`); the candidate remains live-exact-match-unvalidated.** A code review
 against Agave 4.1.1 found and fixed, before any live boundary attempt: (C1)
 partitioned reward distribution now serializes the new stake state IN PLACE
 (agave `set_state` parity, distribution.rs:219-225) instead of shrinking
@@ -80,8 +95,10 @@ warn+drop for invalid manifest vote accounts (positive-stake frozen drops still
 refuse loud — serialized-total divergence), exception candidates on every
 member removal (remove-then-owner-transition restart divergence closed), a
 forward checkpoint on a sidecar store without `replay_stakes_v1` is refused,
-generated epoch state is pruned to agave's `MAX_LEADER_SCHEDULE_STAKES = 5`
-window with a skip-and-delete resume loader, the SVM stake context is keyed by
+live publication prunes the active catalog, newly generated vote maps, and
+checkpoint artifact refs to agave's `MAX_LEADER_SCHEDULE_STAKES = 5` window
+with a skip-and-delete resume loader (startup/restored raw-map normalization is
+the non-blocking Backlog #31 follow-up), the SVM stake context is keyed by
 agave's unconditional `epoch + 1` read, and `stake-capture.capable`
 disambiguates a lost sidecar (hard error) from a genuine pre-capture legacy
 store (clean downgrade). Five new regression tests; workspace: 246 tests,
@@ -91,13 +108,21 @@ N→N+1→restart→N+2 boundary test passes — byte-identical per-slot bank ha
 between a straight-through run and a twice-restarted run (post-boundary with
 partitioned rewards ACTIVE, and mid-epoch), driven through the production
 `init_replay` + `attach_epoch_source` + feed `replay_slot` seams against a
-fabricated real base + v2 sidecar, with generated epoch-3/4 artifacts
-published, pruned-bounded, and restored across restart (Backlog #28). The
+fabricated real base + v2 sidecar, with generated epoch-3/4 artifacts published,
+epoch 3 restored across both restart legs, and epoch 4 left durable for a future
+restart (Backlog #28). Retention arithmetic and catalog
+pruning have separate unit coverage; this two-boundary test does not exercise
+more than five generated epochs. The
 deterministic gap gating an attended live boundary attempt (phase D) is
 closed; the attempt itself remains attended-only.
 
-**The `wip-core-epoch` pre-boundary soak is RUNNING on the `ssh snapshot` host
-(binary `8d197ba`; code-identical to the branch tip), four phases.** (A) **Fresh cold start**: wipe
+**The pre-boundary soak on the `ssh snapshot` host runs binary `8d197ba`
+(`4ac1974d…c046692`), code-identical to launch-time source `8e65c93`, not to
+current code milestone `3bc4625`.** The item-28 production-seam extraction is
+locally verified and intended to be behavior-preserving, but it has no exact-code
+host run. Phase A passed and the first cold process reached tip hold; phase-B
+warm resume ×2 and therefore the ordered phase-C/D acceptance sequence remain
+incomplete. The soak has four phases. (A) **Fresh cold start**: wipe
 `<ledger>/extracted/db` (the existing store's pre-v2 sidecar is now refused by
 design — optionally confirm that loud refusal first), fresh
 download/extract, then verify `db/stake-capture.bin` (v2) + a
@@ -111,8 +136,9 @@ refusal must NOT fire) and replay continues. (C) **Tip hold ≥ 6 h**:
 `epoch_advance`/`epoch_advance_panic`/`feed_dead` reasons), `*_dropped_total`
 flat, `shred_prefetch_faults=0`, stable RSS (8 GiB read-cache override);
 `bm_forkchoice_unknown_epoch_votes_total` is expected to stay near zero — a
-sustained climb means garbage vote slots are entering the harvest. A
-mid-phase-C external cross-check (2026-07-15) measured bm replaying each slot
+sustained climb means garbage vote slots are entering the harvest. A tip-hold
+sample from the first cold process (2026-07-15; before phase-B warm resumes)
+measured bm replaying each slot
 median **+0.203 s** after mainnet optimistic confirmation with 100 % slot
 coverage and a 74 %-idle executor — confirmation-gate-bound, not
 ingest- or execution-bound
@@ -121,17 +147,16 @@ multi-day run: the 24 h watchdog clean-exits daily, so the run is a chain of
 warm resumes, each without a status cache (P0-3) — see the parity report's
 pre-soak blocker list. (D)
 **Boundary window — ATTENDED only**: compute the next epoch boundary slot
-(`(epoch+1) * 432000`) from `bm_tip_slot` and schedule presence; the feed will
-either cross (first live boundary-hash attempt — a reconciled mismatch is a
-fatal, store-poisoning halt whose recovery is re-extract) or clean-halt exit
-zero with an explicit reason. Item 28 (the integrated deterministic boundary
-test) landed at `3bc4625`, so phase D is no longer gated on it. Evidence report:
-`docs/reports/2026-07-1X-core-epoch-presoak.md` with commit/hardware/ingress/
-slot ranges + executed/reconciled/unreconciled counters (promotion-gate 9
-discipline).
+(`(epoch+1) * 432000`) from `bm_tip_slot` and schedule presence; the feed may
+clean-halt before block take on an unsupported preflight, cross on a supported
+path, or halt fatally nonzero on publication/integrity/reward failure or panic;
+a reconciled mismatch is fatal and store-poisoning. Item 28 (the integrated deterministic boundary
+test) landed at `3bc4625`, so phase D is no longer gated on it. A terminal
+dated report remains required with commit/hardware/ingress/slot ranges plus
+executed/reconciled/unreconciled counters (promotion-gate 9 discipline).
 
-**Guarded multi-epoch candidate `8aa7459` is implemented on `wip-core-epoch`, but no
-boundary bank hash has yet been live-validated.** The candidate restores Agave's
+**Guarded multi-epoch candidate `8aa7459` is integrated in `wip`, but no
+boundary bank hash has yet matched live.** The candidate restores Agave's
 live stakes cache from the manifest plus extraction-time `stake-capture.bin`,
 tracks only sparse owner-transition exceptions in each checkpoint, writes the
 boundary `StakeHistory`, uses distinct bank-E and SVM-E+1 frozen contexts, and
@@ -142,21 +167,22 @@ the same slot checkpoint; active partitioned rewards rebuild from the durable
 SVM callbacks, and shred sigverify all consume the shared epoch catalog.
 
 **Boundary crossing is fail-closed, not generally enabled.** The feed attempts a
-boundary only for its selected produced child and clean-halts before taking it if
-the store predates stake capture, durable epoch state or a frozen context is
-missing, a pending feature transition exists, or VAT, custom commission
-collectors, or Alpenglow are active. Current checks pass (`bm` 22,
-`bm-replay` 98, `bm-snapshot` 19, `bm-shred` 60, `bm-store` 37 plus locked
-workspace all-target check), but these are deterministic tests only. The first
+boundary only for its selected produced child. Missing preflight state/context
+and unsupported pending feature/VAT/custom-commission/Alpenglow transitions
+clean-halt before block take. Already-active Alpenglow, VAT, or custom-commission
+refuse at construction; publication/integrity failures, a missing E+1 context after
+publication, and unsupported reward inputs are fatal. Current verified tests are `bm` 24,
+`bm-replay` 102, `bm-snapshot` 22, `bm-shred` 62, `bm-store` 37, and
+`bm-metrics` 2 (249 workspace tests total), but these are deterministic tests
+only. The first
 fresh live N→N+1 exact-hash run and a subsequent N+1→N+2/restart run remain the
 acceptance gate; do not describe P0-6 as fixed before that evidence.
 
 **`main` was fast-forwarded to `wip`/`wip-core` (code `d0717ec`, 4.1.1) on
 2026-07-15 under an explicit operator override — NOT by satisfying the
-wip→main gate matrix.** Gates #1 (CI suite), #2 (fault-injection matrix), #5
-(repair-only recovery), and #8 (epoch-boundary hygiene) remain open, and #3 is
-only partial (cold start proven, but the snapshot is trusted-not-verified P0-5
-and replay held lag 1, not 0). `main` is consequently no longer a fully-gated
+wip→main gate matrix.** At that override, gates #3 and #4 had partial evidence,
+#6 and #7 passed, and #9's reporting format was exercised; #1, #2, #5, #8, and
+#10 remained open. `main` is consequently no longer a fully-gated
 baseline; treat the open gates as the outstanding work before it can be called
 one again. The evidence backing the override is the cold-soak report below.
 
@@ -225,9 +251,11 @@ open.
 `wip-replay-seal`, `wip-replay-seal-core-rebase`, `wip-safe-core-cleanup`, and
 the local pre-rebase backup were deleted without archive tags after their
 selected work reached `wip`; their dedicated worktrees were removed. Historical
-commit IDs and local convenience refs may remain in the evidence trail, but no
-unmerged source line remains. The two Yellowstone reference branches remain
-intact pending their later salvage or replacement.
+commit IDs and local convenience refs may remain in the evidence trail. The
+separate local-only `wip-safe-core-hardening` line remains active at `2b0a492`
+with additional uncommitted follow-on work; it is not part of the epoch
+promotion. The two Yellowstone reference branches remain intact pending their
+later salvage or replacement.
 
 **The replay-seal candidate is promoted through `wip-core` into `wip` by
 fast-forward.** Promotion base `5b526e4` carries tested implementation `36bcc0d`:
@@ -428,7 +456,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 **Phase 4 — transaction admission (P0-3)**
 - [ ] 13. Preserve/restore/maintain/checkpoint the snapshot status cache
 - [ ] 14. `AlreadyProcessed`, same-batch dup-hash, lock limits, v1 gate
-- [ ] 15. `limit_to_load_programs=false` (**landed + host-exercised on `wip`**); port block cost limits (F2, unblocked); real epoch-stake callbacks; real account-modification slots
+- [ ] 15. `limit_to_load_programs=false` (**landed + host-exercised on `wip`**) and real epoch-stake callbacks (**landed deterministically with the epoch candidate**); port block cost limits (F2, unblocked) and real account-modification slots
 - [ ] 16. Fail-loud guards for every known-unported active-feature path (SIMD-0232, Alpenglow, hard forks)
 
 **Phase 5 — snapshot trust (P0-5)**
@@ -447,8 +475,8 @@ later invalidates earlier soak evidence. Checked items roll into the
 persistence architecture, snapshot-trust design, validation runbook, 1000→1001
 run report) and run the §10 gates.
 
-**Phase 9 — epoch-candidate review follow-ups (2026-07-15 review; C1–C3/H1–H5
-and M1–M5 + the capability marker fixed, the integrated boundary test remains)**
+**Phase 9 — epoch integration follow-ups (items 23–29 and 28b landed; items
+30–31 remain non-blocking integration follow-ups)**
 - [x] 23. M1: invalid manifest vote accounts now warn+drop at the single
   manifest-parse boundary (agave `deserialize_accounts_hash_map` parity,
   vote_account.rs:504-549) for both live and frozen maps; a FROZEN drop that
@@ -462,16 +490,25 @@ and M1–M5 + the capability marker fixed, the integrated boundary test remains)
 - [x] 25. M3: a forward checkpoint on a sidecar-carrying store that lacks the
   `replay_stakes_v1` section is refused as stripped/corrupt (a capture-capable
   build always writes it; a pre-capture build cannot open a v2 sidecar store)
-- [x] 26. M4: generated epoch state (catalog contexts, vote-stake maps,
-  artifact refs + files) is pruned at each publish to agave's
+- [x] 26. M4: live publication prunes the active catalog, newly generated
+  vote-stake map, and checkpoint artifact refs to agave's
   `MAX_LEADER_SCHEDULE_STAKES = 5` window (bank.rs:243, 2399-2407); the resume
-  loader skips-and-deletes refs below the bound so pruning can never wedge an
-  unclean restart (`bin/bm/src/main.rs`, `lib/shred/src/epoch.rs`)
+  loader skips-and-deletes refs below the bound so pruning cannot wedge an
+  unclean restart (`bin/bm/src/epoch_source.rs`, `lib/shred/src/epoch.rs`).
+  Startup/restored raw-map normalization is tracked separately in item 31
 - [x] 27. M5: the SVM stake context is now keyed by agave's unconditional
   `epoch + 1` read (bank.rs:5277-5284) at construction and at every boundary;
   generation stays keyed by `get_leader_schedule_epoch` exactly as agave
   populates the map, and a schedule where the two diverge fails loud
   (`lib/replay/src/driver.rs`)
+- [x] 28. Integrated deterministic N→N+1→restart→N+2 boundary test
+  (`3bc4625`): synthetic 32-slot epochs, real fabricated base + v2 sidecar +
+  constructed `ManifestSeed`; both legs run the production `init_replay`
+  (extracted verbatim from main) + `attach_epoch_source` + feed `replay_slot`
+  (`ReplayHarness`); asserts byte-identical bank hashes straight-through vs
+  restarted (rewards-Active restart + mid-epoch restart), StakeHistory
+  growth, nonzero boundary rewards + full distribution, and generated
+  epoch-artifact publish/restore (`bin/bm/src/boundary_test.rs`)
 - [x] 28b. Capability marker: extraction durably writes
   `stake-capture.capable` beside the sidecar; a marker without its sidecar is
   a lost-sidecar hard error, marker+sidecar absent is the explicit legacy
@@ -486,14 +523,14 @@ and M1–M5 + the capability marker fixed, the integrated boundary test remains)
 - [ ] 30. Prune `bh.leaders` (fee-recipient slot→leader map) below the
   fork-choice root at each boundary rotation — unbounded today, ~17 MB
   resident per crossed epoch (memory-only; parity report L-1)
-- [x] 28. Integrated deterministic N→N+1→restart→N+2 boundary test
-  (`3bc4625`): synthetic 32-slot epochs, real fabricated base + v2 sidecar +
-  constructed `ManifestSeed`; both legs run the production `init_replay`
-  (extracted verbatim from main) + `attach_epoch_source` + feed `replay_slot`
-  (`ReplayHarness`); asserts byte-identical bank hashes straight-through vs
-  restarted (rewards-Active restart + mid-epoch restart), StakeHistory
-  growth, nonzero boundary rewards + full distribution, and generated
-  epoch-artifact publish/restore (`bin/bm/src/boundary_test.rs`)
+- [ ] 31. Normalize epoch-stake retention to Agave's rolling five-context
+  window across startup, publication, checkpoint, and restart; use one
+  prunable authoritative source map, make catalog publish+prune atomic, and
+  add >5-epoch restart coverage. Today valid replay inputs remain correct and
+  growth is bounded, but a mature restart can retain roughly 9–14 raw epoch
+  maps and expose more than five catalog contexts until the next boundary
+  publication (memory/state-shape parity housekeeping, not a known bank-hash
+  blocker)
 
 ## Promotion gates (wip → main)
 
@@ -502,21 +539,20 @@ From [audit §10](docs/reports/2026-07-13-full-implementation-audit.md) —
 above, not by satisfying this matrix.
 
 **`wip` was fast-forwarded into `main` on 2026-07-15 under an explicit
-operator override, with this matrix NOT satisfied.** Only gates #3 (cold start,
-partial — snapshot trusted-not-verified P0-5, lag held at 1), #4 (a single
-~7 h tip hold, no injected spikes), #6, #7, and #9 have evidence; #1 (CI suite),
-#2 (fault-injection matrix), #5 (repair-only recovery), #8 (epoch-boundary
-hygiene), and #10 remain **open**. `main` is therefore no longer a fully-gated
-baseline until those close. The matrix below is retained as the true bar:
+operator override, with this matrix NOT satisfied.** Gates #3 and #4 have
+partial evidence, #6 and #7 pass, and the gate-#9 reporting format has been
+exercised on an older exact artifact; #1–#5 and #8–#10 remain open
+for an exact candidate. `main` is therefore no longer a fully-gated baseline
+until those close. The matrix below is retained as the true bar:
 
 - [ ] 1. Deterministic suite green (every audit §8 highest-value test, in CI)
 - [ ] 2. Fault-injection matrix green (SIGKILL at every persistence step; Nth-write failures; stage panics → nonzero exit)
 - [ ] 3. Fresh cold start (wiped disk) → verified snapshot build → catch-up → `lag=0` — cold start + catch-up (to lag 1) demonstrated 2026-07-15, but the snapshot is **trusted, not verified** (P0-5), so this stays unchecked → [cold-soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md)
 - [ ] 4. Multi-hour tip hold through traffic spikes — ~7 h stall-free tip hold observed 2026-07-15 (single run, no injected spikes) → [cold-soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md)
-- [ ] 5. Repair-only recovery after ingress loss
+- [ ] 5. Repair-only recovery after ingress loss on the exact candidate (the historical ~103k-slot repair-only result predates it)
 - [x] 6. Clean Ctrl+C resume + literal SIGKILL recovery passed: 3.17–3.71s store reopen, bounded suffix replay, pending oracle state intact ([smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
 - [x] 7. Spill/promotion path exercised in `phase2-soak`: 1,725 promotions, 72 MB overflow, `prefetch_faults=0` at the 2026-07-13 18:26 UTC sample ([smoke report addendum](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
-- [ ] 8. Epoch-boundary hygiene: proactive halt fires; no boundary hash; no poisoned checkpoint; exit zero with reason
+- [ ] 8. Epoch-boundary hygiene: supported boundaries reconcile exactly; unsupported pending feature/VAT/custom-commission/Alpenglow transitions halt before block take with an explicit reason and no poisoned checkpoint
 - [ ] 9. Reporting: exact commit/hardware/ingress/slot-range + executed / oracle-reconciled / unreconciled-dropped counters (not just `mismatched=0`) — format exercised by the 2026-07-15 cold-soak report (exact accounting `62,697 = 62,680 + 16 + 1`) → [cold-soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md)
 - [ ] 10. Docs updated in the same change-set (this file + fidelity matrix)
 
@@ -531,16 +567,16 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | P0-3 | No status cache (discarded at unpack); `AlreadyProcessed`/lock/v1/cost checks missing |
 | P0-4 | **IMPLEMENTED + host-smoked:** transactional slot commit + schema-v8 checksummed COW generations + dirty/poison contract + lifecycle/open-store locks; clean + literal-SIGKILL smoke passed, but the exhaustive persistence-step/Nth-write fault matrix remains |
 | P0-5 | Snapshot download + manifest trusted, not verified |
-| P0-6 | **IMPLEMENTED CANDIDATE, NOT LIVE-VALIDATED:** `wip-core-epoch` writes `StakeHistory`, rotates one shared epoch catalog across all stake consumers, supplies E+1 SVM callbacks, generates/persists N+2+, and restores active rewards/cache state. Unsupported feature/VAT/custom-commission/Alpenglow boundaries still clean-halt before block take. No boundary hash has yet matched on this candidate; P0-6 remains open pending fresh N→N+1 and N+1→N+2/restart evidence. |
+| P0-6 | **IMPLEMENTED IN `wip`, NOT LIVE-VALIDATED:** the guarded candidate writes `StakeHistory`, rotates one shared epoch catalog across all stake consumers, supplies E+1 SVM callbacks, generates/persists N+2+, and restores active rewards/cache state. Unsupported preflight transitions clean-halt before block take; integrity/publication and unsupported reward failures remain fatal. No boundary hash has yet matched on this candidate; P0-6 remains open pending fresh N→N+1 and N+1→N+2/restart evidence. |
 | P0-7 | Completion-hint trimming can wedge a slot (lossy one-shot hints) |
 | P0-8 | **FIXED 2026-07-13** (Backlog #1): `open` deletes only its marked `window/` child; root/`$HOME`/unmarked dirs refused |
 | P0-9 | **PARTIALLY CONTAINED:** decode owns the only completion sender (unexpected disconnect = fatal nonzero), and since `36cfeed` main supervises the feed thread — any feed death without an orderly halt is `bm_fatal{reason="feed_dead"}` + nonzero (was: zombie until the watchdog's false-clean rc=0). Vote-listener/tip/repair/harvest worker panics themselves remain unsupervised (a listener panic that poisons the fork-choice mutex now surfaces as a loud feed death) |
 | P0-10 | Slot-only block identity — hash-blind window/fork-choice/repair |
 
 P1s: `limit_to_load_programs=false` is landed + host-exercised on `wip`;
-F2 block cost limits remain unported (unblocked, non-hash), and
-real epoch-stake SVM callbacks are present only on the unvalidated
-`wip-core-epoch` candidate. All tracked in the Backlog above.
+F2 block cost limits remain unported (unblocked, non-hash), and real epoch-stake
+SVM callbacks are integrated in `wip` but remain live-boundary-unvalidated. All
+tracked in the Backlog above.
 
 ## Landed capabilities
 
@@ -562,13 +598,13 @@ linked reports. Every `mismatched=0` claim = among oracle-reconciled slots (P0-1
 | Replay-seal T0/T1 + bounded harvest/DAG workers + T4 config parity | [corrected A-B-A](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md), [worker split](docs/reports/2026-07-14-replay-seal-hd8-ab.md) | `replay-seal-throughput.md` |
 | D1 parent capture at load (`6e3a901`; unit-tested, NOT separately host-soaked) | — | `wip-replay-execute-path.md` |
 | Resumable replay (~9 s clean baseline) + schema-v8 periodic COW/oracle crash recovery (3.17–4.22s store reopen smoke) | [2026-06-29 baseline](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md), [2026-07-13 fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md) | `resumable-replay-checkpoint.md` |
-| Epoch E0–E2+E2b (boundary UNSUPPORTED: no boundary hash has ever matched; 998→999 = E1 only; 1000→1001 mismatched on `StakeHistory`) | [2026-07-08](docs/reports/2026-07-08-epoch-boundary-live-soak.md) | `epoch-boundary-replay.md` |
+| Guarded multi-epoch candidate: E0–E2b + `StakeHistory`, shared stake consumers, N+2+ generation, restart restoration (deterministic only; no boundary hash has matched live) | item 28 (`3bc4625`), [historical 2026-07-08 attempt](docs/reports/2026-07-08-epoch-boundary-live-soak.md) | `epoch-boundary-replay.md` |
 | agave 4.1.1 migration (~20.5 h / 178 k-slot soak) | [2026-07-09](docs/reports/2026-07-09-agave-4.1-jito-soak.md) | `agave-4.1-migration.md` |
 | Jito ingress + metrics endpoint (the snapshot-free `fork-probe` was later retired with `lib/rpc`) | [2026-06-27](docs/reports/2026-06-27-jito-ingress-catchup.md) | — |
 
-## Parked / deferred
+## Deferred / follow-up
 
-Not scheduled in the Backlog; detailed plans live in the linked docs.
+Detailed plans and validation targets live in the linked docs.
 
 - **S4 cross-slot prep — RETIRED** — two depth-16 checks found no causal net
   uplift after workload normalization; the final run spent 195 ms/slot in the
@@ -577,11 +613,12 @@ Not scheduled in the Backlog; detailed plans live in the linked docs.
   Bounded harvest+DAG workers, prune-safe vote re-harvest, and completed-slot
   immutability remain independently of prep →
   [final report](docs/reports/2026-07-14-jemalloc-prep16-final.md).
-- **`wip-core-epoch` active candidate:** guarded Tower-era crossing,
+- **Epoch candidate integrated in `wip`:** guarded Tower-era crossing,
   `StakeHistory`, shared stake consumers, restartable stake/reward state, and
-  N+2+ generation are under deterministic validation. Exact pending-feature and
-  builtin/core-BPF transitions remain unported and fail closed; Alpenglow remains
-  explicitly unsupported → `docs/design/epoch-boundary-replay.md` +
+  N+2+ generation have deterministic coverage but no live exact boundary match.
+  Exact pending-feature and builtin/core-BPF transitions remain unported and
+  fail closed; Alpenglow remains explicitly unsupported →
+  `docs/design/epoch-boundary-replay.md` +
   [core-before-epoch plan](docs/reports/2026-07-13-core-before-epoch-plan.md).
 - **`wip-yellowstone`** (branch after core soaks): Yellowstone-surface egress over
   the `seal_slot` tap (seal precedes exact reconciliation, so verified output must

@@ -1,5 +1,14 @@
 # Cold fresh-download + 8 h tip-hold soak (2026-07-15)
 
+> **Gate-list correction (2026-07-15):** synchronized promotion documentation
+> gate #10 also remained open. This report exercises the gate-#9 accounting
+> format for exact artifact `d0717ec`; it is not an exact-candidate report for
+> the later guarded epoch integration. `PASS` below applies to this run's cold
+> bootstrap and tip-hold objectives, not completed promotion gates: #3 remained
+> partial because the snapshot was trusted rather than verified and hold reported
+> lag 1, #4 remained partial because no traffic spikes were injected, and #9
+> only exercised the reporting format.
+
 > **Prepend-only update (2026-07-15):** the "Limits" line below stating `main`
 > stays unchanged was true at write time. `main` was subsequently
 > fast-forwarded to this artifact under an explicit operator override — **not**

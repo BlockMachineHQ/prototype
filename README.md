@@ -72,7 +72,7 @@ supervision of every remaining stage is still open under P0-9.
 | 2026-07-09 | The full stack moved to Agave 4.1.1 and held lag 0 through a ~20.5 h, 178k-slot soak | [Agave 4.1.1 soak](docs/reports/2026-07-09-agave-4.1-jito-soak.md) |
 | 2026-07-13 | Checksummed COW generations, pending-oracle persistence, clean restart, and literal-`SIGKILL` recovery were validated on the host | [COW/oracle fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md) |
 | 2026-07-14 | Bootstrap became zero-RPC, verified gossip votes joined the gate, and the selected replay path measured 4.230 slots/s | [zero-RPC soak](docs/reports/2026-07-14-core-norpc-integration-soak.md), [throughput report](docs/reports/2026-07-14-replay-seal-hd8-ab.md) |
-| 2026-07-15 | A wiped-disk bootstrap held the tip for ~7 h; the epoch candidate produced byte-identical straight-through and restarted bank hashes in a deterministic `N -> N+1 -> restart -> N+2` test | [cold soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md), [epoch milestone](docs/reports/changelog.md#2026-07-15) |
+| 2026-07-15 | A wiped-disk bootstrap held the tip for ~7 h; the epoch candidate produced byte-identical BM straight-through versus BM clean-restart bank hashes across two synthetic 32-slot boundaries (`N -> N+1 -> restart -> N+2`) — deterministic restart coverage, not an Agave golden test or live boundary match | [cold soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md), [epoch milestone](docs/reports/changelog.md#2026-07-15) |
 
 ### Next milestones
 

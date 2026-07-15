@@ -1,5 +1,10 @@
 # Soak: frontier-anchored shred ring PASSES; repair-only survives a Jito crash (2026-07-05)
 
+> **Metric-name correction (2026-07-15):** the resident-slot gauge named below
+> as `bm_shred_resident_slots` is `bm_shred_zone_h_resident_slots` in the
+> artifact and current metric surface. The measured value and conclusion are
+> unchanged.
+
 > **Corrections (2026-07-13,
 > `2026-07-13-full-implementation-audit.md`):** (1) bm's repair is **not** "a
 > verbatim agave port" — it is a faithful subset (wire format + sign-then-splice

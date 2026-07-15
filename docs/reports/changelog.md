@@ -10,13 +10,23 @@ compact live-status page.
 
 ## 2026-07-15
 
+- **Guarded epoch candidate promoted into `wip` by fast-forward under an
+  explicit early-integration override** — code milestone `3bc4625` carries
+  deterministic N→N+1→restart→N+2 coverage and all review/parity fixes, but no
+  boundary hash has matched live, the running host artifact predates item 28,
+  and P0-6 remains open. The promotion corrects branch/test/soak documentation,
+  records five-epoch startup retention as non-blocking Backlog #31, retires the
+  merged epoch feature branch, and leaves `main`, `wip-core`, and the separate
+  dirty `wip-safe-core-hardening` worktree untouched →
+  [promotion record](2026-07-15-epoch-wip-integration-promotion.md)
 - **Item 28 landed on `wip-core-epoch` (`3bc4625`)** — integrated
   deterministic N→N+1→restart→N+2 boundary test: synthetic 32-slot epochs
   over a fabricated real base + v2 stake-capture sidecar, both legs driven
   through the production `init_replay` / `attach_epoch_source` / feed
   `replay_slot` seams; byte-identical bank hashes straight-through vs
   restarted (rewards-Active + mid-epoch restarts), generated epoch-3/4
-  artifacts published and restored. Closes the deterministic gap gating the
+  artifacts published, epoch 3 restored across both restart legs, and epoch 4
+  left durable for a future restart. Closes the deterministic gap gating the
   attended phase-D boundary window (`bin/bm/src/boundary_test.rs`)
 - **WSS confirmed-lag smoke on the running pre-boundary soak** — exact
   per-slot join of bm's `slot replayed` log timestamps against a mainnet
@@ -26,7 +36,8 @@ compact live-status page.
   slot's execution, by design →
   [report](2026-07-15-wss-confirmed-lag-smoke.md)
 - **Full 1:1 agave-4.1.1 replay parity audit + nine fixes landed on
-  `wip-core-epoch` (`36cfeed`)** — 30-item boundary/per-slot comparison: all
+  `wip-core-epoch` (`36cfeed`)** — 24-row published compatibility matrix from
+  a 30-item working inventory: all
   mainnet-reachable paths MATCH or GUARDED; fixed the unknown-epoch harvested
   vote feed-thread panic (agave zero-stake parity + counter), feed-thread
   supervision (`bm_fatal{reason="feed_dead"}`, closing the false-clean rc=0
@@ -42,9 +53,9 @@ compact live-status page.
   loud), every stake-cache member removal records an exception candidate
   (remove-then-owner-transition restart divergence closed, regression-tested),
   a forward checkpoint on a sidecar store missing `replay_stakes_v1` is
-  refused, generated epoch state is pruned to agave's
-  `MAX_LEADER_SCHEDULE_STAKES = 5` window (catalog + maps + refs + files, with
-  a skip-and-delete resume loader so pruning cannot wedge an unclean restart),
+  refused, live generated epoch state and checkpoint refs are pruned to agave's
+  `MAX_LEADER_SCHEDULE_STAKES = 5` window (startup/restored raw-map normalization
+  is the later Backlog #31 follow-up),
   the SVM stake context is keyed by agave's unconditional `epoch + 1`
   (bank.rs:5277-5284), and `stake-capture.capable` makes a lost sidecar a hard
   error instead of a silent intra-epoch downgrade. 246 workspace tests,
@@ -53,7 +64,8 @@ compact live-status page.
   ([status](../../PROGRESS.md)).
 
 - **Epoch-candidate review fixes landed on `wip-core-epoch`** — a review of
-  `8aa7459` against Agave 4.1.1 fixed six defects before any live boundary
+  `8aa7459` against Agave 4.1.1 fixed eight labeled findings in six grouped
+  implementation changes before any live boundary
   attempt: in-place stake-state writes in partitioned reward distribution
   (200-byte account length preserved — was a guaranteed lattice-hash
   divergence), zero-stake vote accounts no longer panic driver construction,
@@ -66,21 +78,12 @@ compact live-status page.
   open findings are tracked as Backlog Phase 9 (items 23–28) in
   [PROGRESS.md](../../PROGRESS.md).
 
-- **Guarded multi-epoch implementation candidate `8aa7459` assembled on
-  `wip-core-epoch`** — deterministic tests cover shared epoch stake consumers,
-  extraction-time stake restoration, sparse crossed-epoch cache checkpoints,
-  active reward reconstruction, `StakeHistory`, and durable N+2 artifacts.
-  Unsupported feature/VAT/custom-commission/Alpenglow transitions fail closed;
-  no boundary hash has yet been live-validated, so P0-6 remains open
-  ([status](../../PROGRESS.md)).
-
 - **`wip` fast-forwarded into `main` under an explicit operator override** —
-  `main` moved from `18b732d` (4.0.0-beta.7) to the current `wip` head (code
-  `d0717ec`, 4.1.1). The
-  wip→main gate matrix is **NOT** satisfied: #1 CI suite, #2 fault-injection
-  matrix, #5 repair-only recovery, and #8 epoch-boundary hygiene remain open, and
-  #3 is partial (cold start proven, snapshot trusted-not-verified P0-5, lag held
-  at 1). Recorded as an override, not a gate pass; `main` is not a fully-gated
+  `main` moved from `18b732d` (4.0.0-beta.7) to the then-current `wip` head
+  (code `d0717ec`, 4.1.1). At that override, gates #3 and #4 had partial
+  evidence, #6 and #7 passed, and #9's reporting format was exercised; #1, #2,
+  #5, #8, and #10 remained open. Recorded as an override, not a gate pass;
+  `main` is not a fully-gated
   baseline until those close ([status](../../PROGRESS.md)).
 
 - **Cold fresh-download + 8 h-cap tip-hold soak passed on `wip-core` (artifact
@@ -95,7 +98,21 @@ compact live-status page.
   fast-forwarded to match
   ([report](2026-07-15-cold-fresh-download-8h-soak.md)).
 
+- **Guarded multi-epoch implementation candidate `8aa7459` assembled on
+  `wip-core-epoch`** — deterministic tests cover shared epoch stake consumers,
+  extraction-time stake restoration, sparse crossed-epoch cache checkpoints,
+  active reward reconstruction, `StakeHistory`, and durable N+2 artifacts.
+  Unsupported transitions fail closed; no boundary hash had matched live, so
+  P0-6 remained open ([status](../../PROGRESS.md)).
+
 ## 2026-07-14
+
+- **Local-only `wip-safe-core-hardening` H1a landed at `2b0a492` and remains
+  separate** — six regression-tested fail-loud fixes cover malformed base
+  locators, executable bytes, short append-vec tails, append-vec filenames,
+  extract cleanup errors, and unreadable archive directories. The branch and
+  its later uncommitted follow-on work are not included in `wip`
+  ([status](../../PROGRESS.md)).
 
 - **Safe-core cleanup promoted through `wip-core` into `wip` by fast-forward** —
   source `b862741` carries implementation/host artifact `d0717ec`: retired

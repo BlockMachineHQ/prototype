@@ -381,8 +381,8 @@ execution-verified.
   it at agave's 100 ms cadence. It accepts only a sanitized legacy simple-vote
   transaction with an exact required-signature count of 1 or 2 and exactly one
   vote-program instruction; it then full-sigverifies the transaction, requires
-  the vote to target the supported replay epoch, requires the manifest's
-  authorized voter for that epoch to be a signer, and applies only votes in
+  an available frozen catalog context for the vote slot's epoch, requires that
+  context's authorized voter to be a signer, and applies only votes in
   `(root, root+128]`. Unsupported-epoch and out-of-window votes are dropped and
   counted, so they cannot be weighted with stale stakes or pin `latest_vote`
   above a lagging catch-up frontier. The independently-cursored tip proxy also
@@ -425,9 +425,10 @@ execution-verified.
   and remains the catch-up source. Streaming confirmed-state output remains out
   of scope; the core workspace has no wire/protobuf crate.
 
-### Not addressed (known follow-ups)
+### Remaining follow-ups
 
-Cross-epoch stake/leader refresh (fork choice inherits bm's single-epoch
-limitation); duplicate-slot/equivocation representation (bare-`Slot` keying, the
-two-parents guard backstops it); heaviest-fork repair *prioritization* (only the
-safe skip-exclusion + confirmed-tip probe anchoring landed).
+Cross-epoch stake/leader refresh is implemented through the shared epoch catalog
+and generated schedules but remains live-exact-match-unvalidated under P0-6.
+Duplicate-slot/equivocation representation (bare-`Slot` keying, with the
+two-parents guard as a backstop) and heaviest-fork repair *prioritization* remain
+open; only the safe skip-exclusion + confirmed-tip probe anchoring has landed.

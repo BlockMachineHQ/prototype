@@ -1,5 +1,12 @@
 # 2026-07-15 — WSS confirmed-lag smoke: bm vs mainnet optimistic confirmation
 
+> **Correction (2026-07-15):** this sampled the first cold-start process after
+> phase A had reached tip hold; the planned phase-B warm resume ×2 had not run,
+> so "phase C" below describes tip-hold behavior, not completion of the ordered
+> four-phase pre-boundary soak. Build provenance remains exact for `8d197ba` /
+> launch-time tip `8e65c93`; it is not exact-source evidence for the later
+> item-28 milestone `3bc4625`.
+
 **Verdict: bm replays each slot a median +0.203 s after the mainnet node
 observes optimistic confirmation, with 100 % slot coverage and a 74 %-idle
 executor — the pipeline is confirmation-gate-bound (by design), not

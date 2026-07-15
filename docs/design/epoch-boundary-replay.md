@@ -1,15 +1,18 @@
 # Epoch-boundary replay: crossing epochs with a bit-faithful bank hash
 
-> **IMPLEMENTATION UPDATE (2026-07-15) — guarded candidate, not live
-> validation.** `wip-core-epoch` now carries the shared epoch catalog, real E+1
+> **IMPLEMENTATION UPDATE (2026-07-15) — integrated in `wip` under an explicit
+> early-integration override, not live validation.** `wip` now carries the shared epoch catalog, real E+1
 > SVM stake callbacks, extraction-time full-stake capture, replay-maintained
 > StakesCache, sparse cache-history checkpoints, active reward reconstruction,
 > Agave-ordered `StakeHistory`, and content-addressed N+2+ frozen artifacts.
-> The feed attempts only a selected produced boundary child; any missing durable
-> state/context or pending feature, VAT, custom-commission, or Alpenglow path
-> clean-halts before block take. Deterministic package tests and the locked
-> workspace check pass, but **no boundary bank hash has matched on this
-> candidate yet**. The historical findings below remain evidence; claims that
+> The feed attempts only a selected produced boundary child. Missing preflight
+> state/context and unsupported pending feature/VAT/custom-commission/Alpenglow
+> transitions clean-halt before block take; already-active Alpenglow, VAT, or
+> custom-commission refuse at construction, while publication/integrity and unsupported reward
+> failures are fatal. The 249-test deterministic workspace gate passes, but **no
+> boundary bank hash has matched on this candidate yet**. Live publication prunes
+> active generated state to Agave's five-epoch window; startup/restored raw-map
+> normalization remains non-blocking Backlog #31. The historical findings below remain evidence; claims that
 > `StakeHistory` was the only divergence cause remain unproven until fresh live
 > N→N+1 plus N+1→N+2/restart runs reconcile exactly.
 
@@ -83,7 +86,7 @@
 > (`RewardStatus` always resets to `Inactive`), and legacy checkpoints without
 > `running_state` silently fall back to snapshot capitalization/block-height.
 
-## Why this is hard (and why it wedged live)
+## Historical failure mode (why it wedged live)
 
 The 2026-07-06 S1+S2 soak ran the full length of the snapshot epoch (997) and
 stalled at the first slot of epoch 998 — the first time a soak crossed a boundary.
@@ -96,11 +99,12 @@ the boundary two independent things break:
    rejects them all** (`repair sigverify_failed` climbs, nothing inserts). Replay
    can't even *see* the next epoch's blocks.
 
-2. **The bank hash would break even if ingested.** Epoch-boundary account writes —
-   chiefly **partitioned epoch rewards** and **feature activation** — are never
-   applied, so the first new-epoch slot's accounts-delta lattice would diverge.
-   Rewards depend on **running capitalization** and are distributed indexed by
-   **block height** (see below), neither of which bm maintains today.
+2. **The bank hash would break even if ingested.** The original line did not
+   apply epoch-boundary account writes, chiefly **partitioned epoch rewards** and
+   **feature activation**, so the first new-epoch slot's accounts-delta lattice
+   would diverge. Rewards depend on **running capitalization** and are distributed
+   by **block height** (see below); the current candidate maintains both, while
+   unsupported feature transitions remain guarded.
 
 `mismatched=0` at the wedge — it's a scope limit, not a divergence. The clean-halt
 stopgap (`epoch_beyond_support`) is the seam this line extends: "halt at the boundary"
@@ -123,9 +127,9 @@ whole line is about **recomputing each at the epoch boundary**:
 | leader schedule / `SlotPubkeys` | `main.rs`, `leaders.rs` | new epoch's schedule (see stakes sourcing below) |
 | `ticks_per_slot`/`hashes_per_tick` | :274-275 | constant across epochs (genesis) — no change |
 
-Plus **two pieces of running state bm does not maintain today** — both seedable
-from the manifest but that must be updated *every replayed slot*, not just at the
-boundary (grep confirms neither exists in `lib/replay/src` today):
+The original line also lacked **two pieces of running state**. The current
+candidate seeds both from the manifest (or mandatory schema-v8 `running_state`)
+and updates them *every replayed slot*, not just at the boundary:
 
 - **`capitalization`** (manifest `capitalization`) — fees burn ↓, rewards mint ↑.
   It is the multiplicand of the inflation reward
@@ -160,9 +164,10 @@ Agave ordering:
 5. `new_from_parent` then calls `update_stake_history(Some(parent.epoch()))` before
    transaction execution, storing the `StakeHistory` sysvar account.
 
-BM currently performs reward math using a read of the old `StakeHistory` but has no
-equivalent boundary write. Since the bank hash is the accounts lattice over the slot's
-account writes, omitting a sysvar write is a deterministic mismatch.
+The historical 1000→1001 line performed reward math using the old
+`StakeHistory` but had no equivalent boundary write. The current candidate now
+computes, stores, and lattice-folds the boundary `StakeHistory` before transaction
+execution; that fix has deterministic coverage but no live exact match.
 
 Ruled out in the run:
 
@@ -186,12 +191,13 @@ Collateral findings for the future epoch line:
 
 - **N+1 (the first boundary) is manifest-assisted.** The snapshot manifest's
   `epoch_vote_stakes: HashMap<Epoch, …>` (manifest.rs:43) carries the bank's full
-  `epoch_stakes` map — **5 epochs, keyed `[N-3 … N+1]`** (`MAX_LEADER_SCHEDULE_STAKES
-  = 5`, agave `bank.rs:238`), i.e. exactly **one future epoch (N+1)**. agave freezes
+  `epoch_stakes` map — **at most 5 epochs, normally keyed `[N-3 … N+1]`**
+  (`MAX_LEADER_SCHEDULE_STAKES = 5`, agave `bank.rs:243`), including N+1 when
+  that frozen schedule is present. agave freezes
   epoch N+1's leader-schedule stakes at the *start* of epoch N (`update_epoch_stakes`
   insert-if-absent, `bank.rs:2337`), so N+1's stakes are already present. bm just
-  doesn't build/extend the schedule past `clock.epoch` today. → the N→N+1 leader
-  schedule needs **no recompute**.
+  now builds every available current/future schedule and extends sigverify at
+  boundaries. The N→N+1 leader schedule needs **no recompute**.
 - **N+2 and beyond must be recomputed from accounts.** The manifest bootstraps only
   up to N+1 (one future epoch). For every subsequent boundary, bm must recompute the epoch stake
   distribution from the **stake + vote accounts it maintains in the store** (agave's
@@ -294,8 +300,8 @@ height — bm wrote `distribution_starting_block_height` one too low into the *h
 `EpochRewards` sysvar. Fixed by using `block_height() + 1` as the canonical current-bank
 height in both `begin` and `distribute` (agave `calculation.rs:118`,
 `distribution.rs:55`; `REWARD_CALCULATION_NUM_BLOCKS == 1`, `mod.rs:28`). Also added a
-fail-loud guard: `begin` `assert!`s `stake_minimum_delegation_for_rewards` +
-`delay_commission_updates` are inactive rather than silently diverging if they activate.
+fail-loud guard: `stake_minimum_delegation_for_rewards` remains unsupported;
+`delay_commission_updates` is implemented by E2b below.
 
 > **LIVE RESULT (2026-07-08):** the guard **fired** at the first slot of epoch 999
 > (`431,568,000`, `driver.rs:932`) — **`delay_commission_updates` is active at 999**, so
@@ -397,7 +403,7 @@ This is the crux — most of the boundary's bank-hash effect. The precise mechan
   `redeem_rewards` with a **one-epoch-delayed commission in basis points**
   (`calculation.rs:476-491`). Requires the running `capitalization` and `slots_per_year`.
 
-### E3 — Feature-activation writes + builtins
+### E3 — Feature-activation writes + builtins — **GUARDED, NOT IMPLEMENTED**
 
 Activating a feature writes its account (`activated_at = slot`, bank-hash-affecting,
 `bank.rs:5646-5657`) and (de)registers builtins. Port
@@ -410,18 +416,16 @@ BPF program & programdata accounts** — all bank-hash-affecting — plus precom
 processor's builtin registry must be (de)registered to match, or *every subsequent
 slot* diverges. Higher-risk than a single account write.
 
-### E4 — StakeHistory + multi-epoch stakes recompute (warmup/cooldown)
+### E4 — StakeHistory + multi-epoch stakes recompute — **IMPLEMENTED CANDIDATE; NOT LIVE-MATCHED**
 
-P0 for the next epoch branch is now the Agave `StakeHistory` boundary write, not an
-optional later recompute. The port must compute the just-ended epoch's
-`StakeActivationStatus`, add it to `StakeHistory`, store the `StakeHistory` sysvar in
-the boundary slot, and activate the replay-side stake cache with the updated history.
-Only after that does the broader E4 work continue: recompute the epoch stake
-distribution from stake/vote accounts at each boundary for N+2+ leader schedules +
-`epoch_stakes` — byte-exact warmup/cooldown. This is what lifts "one boundary" to
-"arbitrary epochs."
+The candidate computes the just-ended epoch's `StakeActivationStatus`, adds it
+to `StakeHistory`, stores the sysvar in the boundary slot, activates the
+replay-side stake cache, and recomputes N+2+ frozen stakes and leader schedules
+from maintained stake/vote accounts with the feature-selected warmup/cooldown
+rate. Item 28 covers straight-through versus clean-restart determinism across two
+synthetic boundaries. A live exact boundary match remains the acceptance gate.
 
-### E5 — Validation — **PARTIAL: E1 crossed, first boundary hash exposed StakeHistory**
+### E5 — Validation — **DETERMINISTIC RESTART PASS; LIVE EXACT MATCH PENDING**
 
 Host soak to the **998→999** boundary (2026-07-08): `mismatched=0` held across ~132k+
 approach slots and through the E1 advance into epoch 999; it survived a mid-soak
@@ -429,8 +433,9 @@ Jito-proxy crash on repair-only. **The crossing then halted at the E2 guard** �
 `delay_commission_updates` active at 999 (see E2b) — with `mismatched=0` (no
 divergence). So E1 is live-validated. A later 1000→1001 run got past the E2b guard and
 computed the first boundary hash; that run halted on the missing `StakeHistory` sysvar
-write described above. The next validation target belongs on a future `wip-epoch`
-branch cut from a soaked `wip-core`, not on the core stabilization branch. Report:
+write described above. The guarded successor is now integrated in `wip`; its next
+validation target is an exact live N→N+1 match followed by an N+1→N+2/restart
+match. Report:
 `docs/reports/2026-07-08-epoch-boundary-live-soak.md` plus the 2026-07-13 core plan.
 
 **Deterministic coverage (item 28, landed `3bc4625`):** the integrated
@@ -443,15 +448,16 @@ rewards ACTIVE, exercising `restore_partitioned_rewards_if_active`) and again
 mid-epoch; the second crossing consumes GENERATED, artifact-restored stakes
 (the 1000→1001 `StakeHistory` regression class). This closes the deterministic
 gap before a live boundary attempt; it does NOT substitute for one — no
-boundary bank hash has been live-validated (P0-6), and unclean-restart fault
+boundary bank hash has matched live (P0-6), and unclean-restart fault
 injection stays with promotion gate #2.
 
 ## Fidelity discipline
 
 Per CLAUDE.md. Every epoch-boundary mechanism is a verbatim agave port with
 `file:line` citations; the vote oracle stays the arbiter (a reconciled mismatch is
-fatal); no approximate reward math or stakes shuffle. The clean-halt (`wip-replay`)
-remains the fallback for any epoch bm cannot yet handle correctly.
+fatal); no approximate reward math or stakes shuffle. The clean-halt applies
+only to unsupported or missing boundary preflight inputs before block
+take; publication/integrity/reward failures and reconciled mismatches remain fatal.
 
 ## Open risks
 
@@ -459,15 +465,15 @@ remains the fallback for any epoch bm cannot yet handle correctly.
   distribution touches many accounts across many *blocks* in a specific order, with
   f64 inflation math, a one-epoch-delayed bps commission, and SipHasher13 partition
   assignment — all of which must be bit-exact.
-- **Running capitalization + block_height** (backbone): silent since bm never tracked
-  them. A drift in either is invisible until the rewards boundary, where it becomes a
-  bank-hash mismatch. Must be exact from the snapshot seed onward, and `block_height`
-  must count produced blocks (not slots — skipped slots don't advance it). **This bit
+- **Running capitalization + block_height** (backbone): the original line did not
+  track them. The candidate seeds them from the manifest or mandatory schema-v8
+  `running_state` and maintains them per produced block/slot. A drift in either
+  remains invisible until the rewards boundary, where it becomes a bank-hash
+  mismatch; `block_height` must count produced blocks, not slots. **This bit
   the `EpochRewards` sysvar** — the `distribution_starting_block_height` off-by-one
   (bm's finalize-time increment vs agave's construction-time increment) — resolved in
-  E2 (`edadabd`). Capitalization is exact on a **fresh** run; a *resumed* pre-Phase-0
-  store mis-seeds it from a stale manifest (~2.2e-6 pool scaling), so validation uses
-  fresh cold-starts.
+  E2 (`edadabd`). Schema-v8 resumes require exact persisted running state;
+  incompatible older state is refused rather than reseeded from the manifest.
 - **Warmup/cooldown stakes recompute** (E4): a subtly-wrong effective-stake → wrong
   leader shuffle → total sigverify failure (loud, at least). Thread the correct
   `new_rate_activation_epoch` (from `reduce_stake_warmup_cooldown`).

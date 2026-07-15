@@ -28,6 +28,11 @@
 > **warm-cache** measurement; a cold reopen still eagerly maps ~500 k files.
 > Store schema is now **v8** (bounded slab + COW generations; the "v4" note
 > below, the v5 reference, and the whole §"Design" `WriteBatch`/CF-keys plan are historical).
+> Since 2026-07-15 the guarded epoch candidate in `wip` also checkpoints replay
+> stake-cache state and content-addressed generated epoch-artifact references,
+> and reconstructs active partitioned rewards. The "single-epoch resume"
+> constraint below is historical; live boundary exact-match validation remains
+> open under P0-6.
 > The *resume seed selection* (checkpoint vs pristine vs fail-fast, §5) survives
 > unchanged.
 

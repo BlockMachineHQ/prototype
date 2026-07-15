@@ -70,8 +70,9 @@ release watermark. Do not mix serving into core replay work).
 Core-first branch model; promotion flows left→right as work hardens. Current
 per-branch commits + state live in the **PROGRESS.md branch table**.
 
-- **`main`** — **tested + soaked.** Only merges that have survived a long host soak
-  on `wip` land here. This is the trustworthy baseline.
+- **`main`** — normally the tested + soaked baseline. As of 2026-07-15 it
+  contains an explicit early-promotion override and is not fully gated; the open
+  matrix in PROGRESS.md remains the bar for restoring trustworthy-baseline status.
 - **`wip`** — **the integration baseline.** Not automatically the next promotion
   candidate.
 - **`wip-core`** — **the stabilization target.** Cut from `wip`. It must prove fresh
@@ -80,8 +81,8 @@ per-branch commits + state live in the **PROGRESS.md branch table**.
   The epoch boundary is a known unsupported edge in core and must be explicit/safe,
   not silently treated as success.
 - **`wip-<feature>`** — **implementation + design-in-progress** for one feature
-  line (next: `wip-epoch` for `StakeHistory`/E3/E4 or `wip-yellowstone` for
-  serving, branched after `wip-core` soaks). Retired examples: `wip-storage`,
+  line (for example the active local-only `wip-safe-core-hardening` or a future
+  `wip-yellowstone` serving line). Retired examples: `wip-core-epoch`, `wip-storage`,
   `wip-wire`, `wip-replay-optimize`. Carries the design doc under `docs/design/`
   and the code until it's ready to merge into `wip`. Deleted once fully merged
   (or, if superseded, once anything worth salvaging has been — `wip-wire`'s
@@ -91,10 +92,11 @@ per-branch commits + state live in the **PROGRESS.md branch table**.
 The whole agave 4.1.1 stack builds from the `BlockMachineHQ/agave` fork
 (`bm-4.1-shred-exports`) via `[patch.crates-io]` — mechanism + runbook in
 "Verify before changing" and `docs/design/agave-4.1-migration.md`. Replay is
-bit-faithful **within** an epoch. `wip-core-epoch` carries a guarded multi-epoch
-candidate, but no boundary bank hash has yet been live-validated; unsupported
-feature/VAT/custom-commission/Alpenglow transitions fail closed before block
-take (PROGRESS.md Known-broken P0-6, `docs/design/epoch-boundary-replay.md`).
+bit-faithful **within** an epoch. `wip` carries a guarded multi-epoch candidate,
+but no boundary bank hash has yet matched live. Missing preflight state and
+unsupported pending feature/VAT/custom-commission/Alpenglow transitions halt
+before block take; integrity/publication and unsupported reward failures are
+fatal (PROGRESS.md Known-broken P0-6, `docs/design/epoch-boundary-replay.md`).
 
 ## Build & run
 
@@ -189,8 +191,9 @@ running, by phase 5.
 A separate phase-5 **verified vote listener** has its own CRDS cursor and 100 ms
 sleep/drain cadence. For each legacy `Transaction` it requires successful
 sanitization, an exact required-signature count of 1 or 2, exactly one instruction
-targeting the vote program, full transaction signature verification, the supported
-replay epoch, and the manifest-authorized voter as a signer. Only then can a vote
+targeting the vote program, full transaction signature verification, an available
+frozen context for the vote slot's epoch, and that context's authorized voter as
+a signer. Only then can a vote
 inside `(root, root+128]` enter `ForkChoice`; unsupported-epoch and out-of-window
 votes are dropped and counted. Raw descendant-block harvest remains an
 execution-unverified catch-up source, so this listener only partially mitigates
@@ -274,7 +277,7 @@ bin/
     src/tip.rs           Gossip-vote tip proxy (no RPC): independently drains CRDS through its own cursor every
                          100 ms, anchors the spool prefilter from manifest capture, and is adopted by phase 5.
     src/vote_listener.rs Phase-5 async listener with its own CRDS cursor: 100 ms drain, legacy-transaction sanitize,
-                         exact 1-2 required signatures, one vote instruction, full sigverify, supported-epoch +
+                         exact 1-2 required signatures, one vote instruction, full sigverify, frozen-context +
                          authorized-signer + `(root, root+128]` gates → ForkChoice; rejects are counted.
     src/metrics.rs       bm-binary metric names + the coarse bm_phase gauge.
                        (The snapshot-free shred-probe / fork-probe diagnostics were deleted with lib/rpc —
@@ -402,8 +405,9 @@ lib/
     src/bankhash.rs      Bank-hash byte-identical to agave 4.1.1: the bank hash IS the accounts lattice hash
                          (no Merkle delta). One 2 KiB accumulator seeded from the manifest's accounts_lt_hash.
     src/fees.rs          Per-slot fee distribution + incinerator, byte-exact to 4.1.1 (leader credit + 50% burn).
-                         NOTE: only the pre-SIMD-0232 path is ported — if custom_commission_collector is active in a
-                         replayed epoch the deposit target changes and the oracle halts loud (docs/design/agave-4.1-migration.md).
+                         NOTE: only the pre-SIMD-0232 path is ported — an already-active custom_commission_collector
+                         refuses at construction; a pending boundary transition halts before block take
+                         (docs/design/agave-4.1-migration.md).
     src/features.rs      active_feature_set — reconstructs the real FeatureSet at the replay slot (not all_enabled).
     src/timestamp.rs     Stake-weighted timestamp estimate, ported verbatim from agave; feeds Clock.unix_timestamp.
     src/rewards.rs       E2 partitioned epoch rewards: points/redeem/commission split (incl. E2b delayed commission),
@@ -431,8 +435,9 @@ The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
    decode/land/scatter overlap the download). The bank manifest is captured
    inline AND handed mid-stream to main (it sits before the accounts section in
    the tar, so it lands minutes in); main then keeps gossip ALIVE and
-   `start_spool`s — the manifest's frozen epoch stakes supply the sigverify
-   leader schedule (whole epochs N + N+1, no refresh machinery) and the gossip
+   `start_spool`s — the manifest's frozen epoch stakes supply the initial
+   sigverify leader schedule (normally whole epochs N + N+1; phase 5 can later
+   install generated N+2+ schedules) and the gossip
    vote-tip proxy independently drains CRDS every 100 ms and anchors the
    prefilter at its conservative monotone tip estimate (zero RPC; slots
    broadcast before the manifest lands join the post-hand-off repair gap; no
@@ -440,8 +445,9 @@ The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
    download, see `docs/design/continuous-spool-to-tip.md`). End:
    `Arc<AccountsStore>`.
 2. **Leader schedule.** Deserialize Clock + EpochSchedule; `build_leader_schedule`
-   parses the manifest's frozen epoch stakes → a `SlotPubkeys` map (empty → fail
-   fast). The manifest is MANDATORY and must stay alongside the store.
+   combines manifest-frozen contexts with restored generated epoch artifacts → a
+   `SlotPubkeys` map (empty → fail fast). The manifest is MANDATORY and must stay
+   alongside the store.
 3. **Replay driver.** `OverlayStore::spawn` + `ReplayDriver::new` + `refresh_sysvar_cache`.
    Seed is RESUME (persisted checkpoint), PRISTINE (fresh manifest seed), or fail-fast.
 4. **Hand-off / re-connect.** Spool path: retire the spool window slider,
@@ -454,8 +460,9 @@ The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
    (`docs/design/continuous-spool-to-tip.md`). Adopt the spool's tip proxy (or
    start one cold on the reuse path) + shared **fork
    choice** + `spawn_feed`. A separate asynchronous vote listener starts with its
-   own CRDS cursor and applies only sanitized, fully signature-verified,
-   supported-epoch, manifest-authorized votes in `(root, root+128]`; rejected
+   own CRDS cursor and applies only sanitized, fully signature-verified votes
+   whose slot has a frozen catalog context and whose authorized voter signed,
+   in `(root, root+128]`; rejected
    votes are counted. Because it can release the 52% gate between slot
    completions, an idle feed rechecks the gate every 100 ms. Raw descendant-block
    harvest remains the execution-unverified catch-up source (P0-2). If `--repair`,
@@ -492,14 +499,16 @@ supplement but still counts raw, execution-unverified descendant votes (P0-2); t
 status cache is absent — no `AlreadyProcessed`/lock/v1/cost checks (P0-3);
 `limit_to_load_programs=false` is landed and host-exercised on `wip`;
 block cost limits remain unported (F2 — unblocked in 4.1.1, non-hash). On
-`wip-core-epoch`, SVM callbacks use the real leader-schedule epoch stakes and the
+`wip`, SVM callbacks use the real leader-schedule epoch stakes and the
 epoch boundary is **guarded but unproven**: the feed preflights the selected
 produced child and crosses only when durable stake/cache/artifact state and all
 supported Tower-era inputs are present. It writes `StakeHistory`, rotates all
 stake consumers, generates N+2+, and reconstructs active rewards after restart.
-Missing state or pending feature, VAT, custom-commission, or Alpenglow behavior
-clean-halts before the block is taken. No candidate boundary hash has yet matched
-live; see `docs/design/epoch-boundary-replay.md` and PROGRESS.md P0-6.
+Missing preflight state and unsupported pending feature/VAT/custom-commission/
+Alpenglow transitions clean-halt before the block is taken; publication,
+integrity, and unsupported reward failures are fatal. No candidate boundary hash
+has yet matched live; see `docs/design/epoch-boundary-replay.md` and PROGRESS.md
+P0-6.
 
 The four agave-parity fixes that got the first slots bit-identical (each a real
 divergence the oracle caught) — institutional knowledge, do not regress:
@@ -578,8 +587,9 @@ Prose docs live under `docs/`:
     current retained dataflow/harvest/DAG runtime; tx-DAG and prep measurements
     are historical and their runtime paths are retired), `agave-4.1-migration.md`
     (the landed 4.1.1 migration + fork runbook),
-   `epoch-boundary-replay.md` (the E0–E4 epoch line, E0–E2 landed; the 1000→1001
-   `StakeHistory` miss is now the P0 future epoch fix), `bm-stream-egress.md` (the
+   `epoch-boundary-replay.md` (the E0–E4 epoch line; the guarded candidate now
+   implements `StakeHistory`, shared stake consumers, N+2+ generation, and
+   restart restoration but remains live-boundary-unmatched), `bm-stream-egress.md` (the
     confirmed-state gRPC egress — its `bm.stream.v1` surface is SUPERSEDED by a future
     `wip-yellowstone` line's Yellowstone-surface design, which inherits the
     tap/transport mechanisms; no wire/protobuf crate remains in the core

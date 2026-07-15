@@ -8,7 +8,7 @@
 > dirty/poison markers make crash recovery fail closed. The append-only/
 > clean-exit-only design below is historical.
 
-> **Status: LANDED** (one-shot cutover, branch `wip-mmap-accounts-store`; code
+> **Original landing status (historical): LANDED** (one-shot cutover, branch `wip-mmap-accounts-store`; code
 > merged + 69 tests pass; host-validation in progress). Replaced the
 > rocksdb-of-accounts store **and** the `scatter → sort → SST → ingest` unpack with
 > an mmap'd **snapshot append-vec base + a per-shard sorted location index + an

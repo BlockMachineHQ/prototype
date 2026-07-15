@@ -18,8 +18,8 @@
 > below remain historical.
 > **F2 remains deferred** (the "blocked" rationale below is
 > obsolete — `loaded_accounts_data_size()` is public in the 4.1.1 SVM, 2026-07-13
-> audit §5); epoch-boundary completion
-> is its own future `wip-epoch` line.
+> audit §5); guarded epoch-boundary work is now integrated in `wip` but remains
+> live-exact-match-unvalidated (`epoch-boundary-replay.md`).
 > Supersedes the forward proposal in `agave-parity-throughput.md` (the measured
 > record + arithmetic); this doc is the ordered execution plan. W1+W2+W4 landed
 > earlier.
@@ -331,12 +331,12 @@ bit-faithful within the snapshot epoch.
 
 ## Out of scope (own line)
 
-**Epoch-boundary multi-epoch fidelity** (audit gap #4). E0–E2b machinery exists
-(swappable epoch context, sigverify extension, partitioned rewards), but the feed
-proactively clean-halts before invoking it because the boundary write set still
-lacks at least `StakeHistory` and no boundary hash has matched. External stake
-consumers also retain startup-epoch context. Completing and auditing that path is
-the separate `wip-epoch` line in `epoch-boundary-replay.md`.
+**Epoch-boundary multi-epoch fidelity** (audit gap #4) was outside this execute
+path line. The later guarded candidate now integrated in `wip` adds
+`StakeHistory`, shared rotating stake consumers, generated N+2+ contexts, and
+restart restoration. It has deterministic restart coverage but no live exact
+boundary match; P0-6 and the detailed status remain in
+`epoch-boundary-replay.md` and `PROGRESS.md`.
 
 **Reached live + clean-halt stopgap landed (2026-07-06).** The S1+S2 soak ran the
 full length of the snapshot epoch (997) and stalled at the first slot of epoch 998 —

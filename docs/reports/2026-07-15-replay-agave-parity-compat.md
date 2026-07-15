@@ -1,5 +1,20 @@
 # 2026-07-15 — Replay 1:1 agave-parity audit + epoch-boundary compatibility report
 
+> **Subsequent-status/correction banner (2026-07-15):** item 28 landed at
+> `3bc4625` and the guarded candidate was later integrated into `wip` under an
+> explicit early-integration override; no boundary hash has matched live. The
+> historical 1000→1001 attempt did compute and mismatch a boundary hash, so
+> "live-validated" below means "live exact-match validated." Section 2 publishes
+> 24 rows; the "30-item" wording describes the underlying working inventory,
+> which is not reproduced item-for-item. Row 5's eventual live retained set
+> matches for the active catalog, generated map, and checkpoint refs, but catalog
+> publish+prune is non-atomic and restart shape differs: startup can retain
+> additional raw manifest/restored maps and expose more than five catalog
+> contexts until publication. That bounded memory/state-shape
+> discrepancy is non-blocking Backlog #31, not a known bank-hash divergence.
+> The Headline's "No live parity divergence" means no source-audited divergence
+> on current-mainnet-reachable paths; this report contains no live run.
+
 **Scope.** Full 1:1 parity audit of bm replay against agave 4.1.1 (fork
 `bm-4.1-shred-exports @ d0c32ce4`, worktree `~/Projects/Solana/agave-4.1`),
 focused on the epoch boundary, ahead of the first multi-day live boundary soak.

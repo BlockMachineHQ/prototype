@@ -1,6 +1,7 @@
 //! AccountRecord byte layout. The only place in the crate that touches the
-//! on-disk delta record format (schema v6 — persisted in slab segments; any
-//! layout change requires a `SCHEMA_VERSION` bump + rebuild).
+//! on-disk delta record format (introduced with schema v6 and unchanged under
+//! the current schema-v8 envelope; any layout change requires a
+//! `SCHEMA_VERSION` bump + rebuild).
 //!
 //! ```text
 //! off  size  field

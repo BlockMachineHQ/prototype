@@ -747,8 +747,9 @@ struct Spool {
 /// Bind TVU + bootstrap the spool entirely from the mid-stream manifest: the
 /// frozen epoch stakes supply the shred-sigverify leader schedule (every epoch
 /// the manifest carries from the snapshot's onward — N and the one-ahead N+1 —
-/// installed whole, so no refresh machinery exists) AND the gossip vote-tip
-/// proxy's stake weights. No RPC. The window opens at the snapshot slot `S` so
+/// installed whole for bootstrap; phase 5 later extends the same schedule with
+/// generated epochs) AND the gossip vote-tip proxy's stake weights. No RPC. The
+/// window opens at the snapshot slot `S` so
 /// nothing below it is ignored; the far-ahead spool lead spills to disk as
 /// Zone C prefetch overflow (RAM budget in `window_config`), while the
 /// prefilter is anchored at the live gossip tip (not `S`) so live turbine
