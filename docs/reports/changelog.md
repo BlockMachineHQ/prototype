@@ -8,6 +8,20 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-07-15
+
+- **Cold fresh-download + 8 h-cap tip-hold soak passed on `wip-core` (artifact
+  `e4ffaf36…`)** — wiped-disk zero-RPC cold start streamed a ~117 GB mainnet
+  snapshot, built the base index (`bank_slot=432886663`, epoch 1002), caught up
+  from a 397-slot backlog, and held the tip for ~7 h at lag 1 / ~2.47 slots/s.
+  Whole-run `mismatched=0`, `prefetch_faults=0`, `drops=0`, zero fatal;
+  `timeout --signal=INT 8h` clean-stopped at `432949369` (`rc=124`, no dirty
+  marker); exact accounting `62,697 = 62,680 + 16 + 1`. Upgrades the same binary's
+  prior warm-resume-only evidence; advances the `main` matrix on cold start
+  (trusted not verified, P0-5), multi-hour hold, and reporting only. `wip`
+  fast-forwarded to match
+  ([report](2026-07-15-cold-fresh-download-8h-soak.md)).
+
 ## 2026-07-14
 
 - **Safe-core cleanup promoted through `wip-core` into `wip` by fast-forward** —

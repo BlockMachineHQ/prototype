@@ -14,8 +14,8 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | Branch | Commit | Agave | Role / state |
 |---|---|---|---|
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
-| `wip` | `b862741` (implementation/host code `d0717ec`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Safe-core cleanup promoted through `wip-core` by fast-forward.** The bounded host gate passed; open core/main gates still block `main`. |
-| `wip-core` | `b862741` (implementation/host code `d0717ec`) | 4.1.1 | **Safe-core cleanup promoted by fast-forward and aligned with `wip`.** P0-2 and the remaining core gates stay open. |
+| `wip` | `d0717ec` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Aligned with `wip-core` by fast-forward.** Cold-bootstrap + ~7 h tip-hold soak passed; open fault/repair-only/epoch/CI gates still block `main`. |
+| `wip-core` | `d0717ec` | 4.1.1 | **Cold fresh-download + 8 h-cap tip-hold soak passed** on artifact `e4ffaf36…`. P0-2 and the remaining core/main gates stay open. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
@@ -38,9 +38,24 @@ strictly reopened that newly written checkpoint in 6.046 seconds, restored three
 pending oracle records, replayed through `432782673`, and again clean-exited
 `rc=0`. Pre-stop accounting was exact (`73,693 computed = 73,663 matched + 27
 explicitly unreconciled + 3 pending`), removed metrics were absent, and captured
-`MemAvailable` stayed at or above about 22.5 GiB with no swap. This is bounded
-warm-resume evidence, not a cold bootstrap, repair-only, multi-hour, fault, epoch,
-or promotion pass → [report](docs/reports/2026-07-14-safe-core-cleanup-soak.md).
+`MemAvailable` stayed at or above about 22.5 GiB with no swap. This was bounded
+warm-resume evidence → [report](docs/reports/2026-07-14-safe-core-cleanup-soak.md).
+
+**The same artifact now has cold-bootstrap + multi-hour tip-hold evidence.** On a
+**wiped disk** it cold-started with zero RPC, streamed a ~117 GB mainnet snapshot
+from a gossip-discovered peer (peer-speed retry churn 08:02→15:26, good peer then
+extract+256-shard base index by 16:19, `bank_slot=432886663`, epoch 1002,
+bank-hash self-check PASSED), handed off `5,378` spool-seed slots, caught up from a
+397-slot backlog to the live tip, and **held the tip for ~7 h** at lag 1 /
+~2.47 slots/s (== cluster) with `frontier_stall≈0`. Across the entire 27 MB log:
+`mismatched=0`, `prefetch_faults=0`, `buffered_slots_dropped=0`, zero fatal/ERROR.
+A `timeout --signal=INT 8h` cap cleanly SIGINT-stopped it at `432949369` (`rc=124`
+= scheduled clean stop, checkpoint persisted, no dirty marker). Exact accounting:
+`62,697 computed = 62,680 matched/reconciled + 16 unreconciled + 1 pending`,
+`cluster_only=0`. Epoch 1002 throughout (no boundary crossing); the snapshot is
+trusted not verified (P0-5). This advances the `main` matrix on cold start,
+multi-hour hold, and reporting only — not the fault, repair-only, epoch, or CI
+gates → [report](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md).
 
 **The runtime surface is reduced to selected production paths.** Replay now uses
 only the entry-granularity continuous-dataflow scheduler. Cross-slot prep, the
@@ -303,13 +318,13 @@ blocked until **all** of:
 
 - [ ] 1. Deterministic suite green (every audit §8 highest-value test, in CI)
 - [ ] 2. Fault-injection matrix green (SIGKILL at every persistence step; Nth-write failures; stage panics → nonzero exit)
-- [ ] 3. Fresh cold start (wiped disk) → verified snapshot build → catch-up → `lag=0`
-- [ ] 4. Multi-hour tip hold through traffic spikes
+- [ ] 3. Fresh cold start (wiped disk) → verified snapshot build → catch-up → `lag=0` — cold start + catch-up (to lag 1) demonstrated 2026-07-15, but the snapshot is **trusted, not verified** (P0-5), so this stays unchecked → [cold-soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md)
+- [ ] 4. Multi-hour tip hold through traffic spikes — ~7 h stall-free tip hold observed 2026-07-15 (single run, no injected spikes) → [cold-soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md)
 - [ ] 5. Repair-only recovery after ingress loss
 - [x] 6. Clean Ctrl+C resume + literal SIGKILL recovery passed: 3.17–3.71s store reopen, bounded suffix replay, pending oracle state intact ([smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
 - [x] 7. Spill/promotion path exercised in `phase2-soak`: 1,725 promotions, 72 MB overflow, `prefetch_faults=0` at the 2026-07-13 18:26 UTC sample ([smoke report addendum](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
 - [ ] 8. Epoch-boundary hygiene: proactive halt fires; no boundary hash; no poisoned checkpoint; exit zero with reason
-- [ ] 9. Reporting: exact commit/hardware/ingress/slot-range + executed / oracle-reconciled / unreconciled-dropped counters (not just `mismatched=0`)
+- [ ] 9. Reporting: exact commit/hardware/ingress/slot-range + executed / oracle-reconciled / unreconciled-dropped counters (not just `mismatched=0`) — format exercised by the 2026-07-15 cold-soak report (exact accounting `62,697 = 62,680 + 16 + 1`) → [cold-soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md)
 - [ ] 10. Docs updated in the same change-set (this file + fidelity matrix)
 
 ## Known-broken (P0 register)
