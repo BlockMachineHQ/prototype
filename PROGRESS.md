@@ -16,7 +16,7 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
 | `wip` | `b862741` (implementation/host code `d0717ec`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Safe-core cleanup promoted through `wip-core` by fast-forward.** The bounded host gate passed; open core/main gates still block `main`. |
 | `wip-core` | `b862741` (implementation/host code `d0717ec`) | 4.1.1 | **Safe-core cleanup promoted by fast-forward and aligned with `wip`.** P0-2 and the remaining core gates stay open. |
-| `wip-core-epoch` | `d03b5f3` | 4.1.1 | **Active guarded multi-epoch candidate + 2026-07-15 review fixes (C1–C3/H1–H5).** Deterministic tests pass; no boundary bank hash has been live-validated, so it is not promotable. Phase 9 follow-ups open. |
+| `wip-core-epoch` | `7615338` | 4.1.1 | **Active guarded multi-epoch candidate + 2026-07-15 review fixes (C1–C3/H1–H5 `d03b5f3`, M1–M5 + capability marker `7615338`).** Deterministic tests pass; no boundary bank hash has been live-validated, so it is not promotable. Phase 9 item 28 (integrated boundary test) open. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
@@ -48,8 +48,23 @@ can be checkpoint-referenced, and uses unique per-attempt temporaries cleaned
 on failure. Regression tests cover each fix (data-length preservation,
 zero-stake v1 restore, parseable sidecar corruption). Workspace: 241 `--locked`
 tests, `-D warnings` clippy, changed-file rustfmt, and the release build pass.
-The review's remaining open findings (M1–M5 + the missing integrated boundary
-test) are tracked as **Backlog Phase 9** below.
+
+**The M1–M5 review follow-ups + the stake-capture capability marker are now
+fixed on top (Backlog Phase 9, items 23–28b — details there):** agave-parity
+warn+drop for invalid manifest vote accounts (positive-stake frozen drops still
+refuse loud — serialized-total divergence), exception candidates on every
+member removal (remove-then-owner-transition restart divergence closed), a
+forward checkpoint on a sidecar store without `replay_stakes_v1` is refused,
+generated epoch state is pruned to agave's `MAX_LEADER_SCHEDULE_STAKES = 5`
+window with a skip-and-delete resume loader, the SVM stake context is keyed by
+agave's unconditional `epoch + 1` read, and `stake-capture.capable`
+disambiguates a lost sidecar (hard error) from a genuine pre-capture legacy
+store (clean downgrade). Five new regression tests; workspace: 246 tests,
+`-D warnings` clippy, changed-file rustfmt, and the release build pass. The
+integrated N→N+1→restart→N+2 boundary test (item 28) is the remaining
+deterministic gap before a live boundary attempt. **Next: the wip-core-epoch
+warm-resume + boundary-approach soak** (see Backlog Phase 9 / soak plan in the
+2026-07-15 changelog entry).
 
 **Guarded multi-epoch candidate `8aa7459` is implemented on `wip-core-epoch`, but no
 boundary bank hash has yet been live-validated.** The candidate restores Agave's
@@ -345,23 +360,35 @@ persistence architecture, snapshot-trust design, validation runbook, 1000→1001
 run report) and run the §10 gates.
 
 **Phase 9 — epoch-candidate review follow-ups (2026-07-15 review; C1–C3/H1–H5
-fixed, these remain)**
-- [ ] 23. M1: live `VoteAccounts` parsing is stricter than agave's
-  drop-with-warning deserializer — refuses manifests agave accepts
-  (`lib/snapshot/src/manifest.rs`)
-- [ ] 24. M2: remove-then-owner-transition histories can escape the
-  stake-cache checkpoint overrides — restart-only membership divergence
-  (`lib/replay/src/stakes.rs`)
-- [ ] 25. M3: a forward checkpoint carrying a sidecar but no
-  `replay_stakes_v1` section is still accepted
-- [ ] 26. M4: generated epoch artifacts/state are retained unbounded across
-  epochs (`bin/bm/src/main.rs`)
-- [ ] 27. M5: SVM stake context uses `get_leader_schedule_epoch(slot)` where
-  agave uses unconditional `epoch + 1` — equivalent only on mainnet's
-  schedule, unasserted (`lib/replay/src/driver.rs`)
-- [ ] 28. Integrated deterministic N→N+1→restart→N+2 boundary test; a
-  schema/capability marker so a missing stake-capture sidecar is an explicit
-  legacy downgrade, not an ambiguous absence
+and M1–M5 + the capability marker fixed, the integrated boundary test remains)**
+- [x] 23. M1: invalid manifest vote accounts now warn+drop at the single
+  manifest-parse boundary (agave `deserialize_accounts_hash_map` parity,
+  vote_account.rs:504-549) for both live and frozen maps; a FROZEN drop that
+  carries stake still refuses loud (agave keeps that weight in its serialized
+  epoch total, which bm recomputes — dropping it would silently shift the 52%
+  denominators) (`lib/snapshot/src/manifest.rs`)
+- [x] 24. M2: every removal of a current cache member (zero-lamport AND
+  malformed same-owner replacement) records an exception candidate, so
+  remove-then-owner-transition histories are carried as checkpoint overrides
+  and restart membership matches live (`lib/replay/src/stakes.rs`)
+- [x] 25. M3: a forward checkpoint on a sidecar-carrying store that lacks the
+  `replay_stakes_v1` section is refused as stripped/corrupt (a capture-capable
+  build always writes it; a pre-capture build cannot open a v2 sidecar store)
+- [x] 26. M4: generated epoch state (catalog contexts, vote-stake maps,
+  artifact refs + files) is pruned at each publish to agave's
+  `MAX_LEADER_SCHEDULE_STAKES = 5` window (bank.rs:243, 2399-2407); the resume
+  loader skips-and-deletes refs below the bound so pruning can never wedge an
+  unclean restart (`bin/bm/src/main.rs`, `lib/shred/src/epoch.rs`)
+- [x] 27. M5: the SVM stake context is now keyed by agave's unconditional
+  `epoch + 1` read (bank.rs:5277-5284) at construction and at every boundary;
+  generation stays keyed by `get_leader_schedule_epoch` exactly as agave
+  populates the map, and a schedule where the two diverge fails loud
+  (`lib/replay/src/driver.rs`)
+- [x] 28b. Capability marker: extraction durably writes
+  `stake-capture.capable` beside the sidecar; a marker without its sidecar is
+  a lost-sidecar hard error, marker+sidecar absent is the explicit legacy
+  intra-epoch downgrade (`lib/snapshot/src/stake_capture.rs`)
+- [ ] 28. Integrated deterministic N→N+1→restart→N+2 boundary test
 
 ## Promotion gates (wip → main)
 

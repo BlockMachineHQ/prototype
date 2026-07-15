@@ -10,6 +10,23 @@ compact live-status page.
 
 ## 2026-07-15
 
+- **Phase 9 review follow-ups (M1–M5 + capability marker) landed on
+  `wip-core-epoch`** — layered on `d03b5f3`: invalid manifest vote accounts
+  warn+drop at the manifest-parse boundary (agave
+  `deserialize_accounts_hash_map` parity; positive-stake frozen drops refuse
+  loud), every stake-cache member removal records an exception candidate
+  (remove-then-owner-transition restart divergence closed, regression-tested),
+  a forward checkpoint on a sidecar store missing `replay_stakes_v1` is
+  refused, generated epoch state is pruned to agave's
+  `MAX_LEADER_SCHEDULE_STAKES = 5` window (catalog + maps + refs + files, with
+  a skip-and-delete resume loader so pruning cannot wedge an unclean restart),
+  the SVM stake context is keyed by agave's unconditional `epoch + 1`
+  (bank.rs:5277-5284), and `stake-capture.capable` makes a lost sidecar a hard
+  error instead of a silent intra-epoch downgrade. 246 workspace tests,
+  `-D warnings` clippy, and the release build pass; the integrated
+  N→N+1→restart→N+2 boundary test remains open
+  ([status](../../PROGRESS.md)).
+
 - **Epoch-candidate review fixes landed on `wip-core-epoch`** — a review of
   `8aa7459` against Agave 4.1.1 fixed six defects before any live boundary
   attempt: in-place stake-state writes in partitioned reward distribution
