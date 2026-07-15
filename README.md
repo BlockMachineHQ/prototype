@@ -20,7 +20,10 @@ transactions. Hashes that receive sufficient oracle coverage are reconciled;
 those still uncovered at the explicit retention bound age out visibly rather
 than being treated as verified. Exact reconciliation coverage is bounded and counted
 ([audit P0-1](docs/reports/2026-07-13-full-implementation-audit.md)); a reconciled
-mismatch is fatal.
+mismatch is fatal. On the epoch line, a guarded boundary candidate crosses into
+the next epoch only when every supported input is durably present and
+clean-halts before taking the block otherwise; no boundary bank hash has been
+live-validated yet (P0-6).
 
 It is **not a validator**: no voting, turbine retransmit, shred blockstore, or
 snapshot production. It is a confirmation-gated linear replayer: a slot-keyed
@@ -37,8 +40,9 @@ remains a normal per-slot stage; cross-slot prep, the old BSP executor, tx-DAG
 measurement, and their runtime selectors are retired. Bounded vote-harvest and
 entry-DAG statistics workers remain, with automatic inline fallback if a worker
 cannot run. Decode owns the only completion sender, so an unexpected completion
-disconnect during replay is fatal; comprehensive stage supervision remains open
-under P0-9.
+disconnect during replay is fatal, and main supervises the feed thread itself —
+a dead feed is declared `bm_fatal{reason="feed_dead"}`, never a silent hang.
+Comprehensive supervision of the remaining stages stays open under P0-9.
 
 ## Status and branches
 
@@ -114,7 +118,10 @@ The ingest, tip-proxy, fork-choice, and replay gauges update at different cadenc
 so values from one asynchronous scrape must not be subtracted as if they were an
 aligned sample. The 100 ms CRDS polling and idle-gate cadence removes avoidable
 polling and wakeup delay; it does not remove intrinsic validator-vote or 52%
-confirmation depth.
+confirmation depth. An exact log-timestamp measurement against a mainnet node's
+optimistic-confirmation stream (median +0.2 s, confirmation-gate-bound, 100%
+slot coverage) is recorded in
+[`docs/reports/2026-07-15-wss-confirmed-lag-smoke.md`](docs/reports/2026-07-15-wss-confirmed-lag-smoke.md).
 
 The verified listener reports
 `bm_votelistener_{drained,sigverify_failed,parse_failed,unauthorized,unsupported_epoch,applied,out_of_window,heartbeat}_total`.

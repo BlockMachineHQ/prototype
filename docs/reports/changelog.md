@@ -10,6 +10,13 @@ compact live-status page.
 
 ## 2026-07-15
 
+- **WSS confirmed-lag smoke on the running pre-boundary soak** — exact
+  per-slot join of bm's `slot replayed` log timestamps against a mainnet
+  node's `optimisticConfirmation` stream: median **+0.203 s** (p90 +0.324 s)
+  behind mainnet confirmed with 100 % slot coverage; the executor is 74 %
+  idle (~4× headroom), so the tail is the 52 % confirmation gate plus one
+  slot's execution, by design →
+  [report](2026-07-15-wss-confirmed-lag-smoke.md)
 - **Full 1:1 agave-4.1.1 replay parity audit + nine fixes landed on
   `wip-core-epoch` (`36cfeed`)** — 30-item boundary/per-slot comparison: all
   mainnet-reachable paths MATCH or GUARDED; fixed the unknown-epoch harvested

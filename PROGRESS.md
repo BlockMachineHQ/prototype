@@ -89,8 +89,8 @@ store (clean downgrade). Five new regression tests; workspace: 246 tests,
 integrated N→N+1→restart→N+2 boundary test (item 28) is the remaining
 deterministic gap before a live boundary attempt.
 
-**Next: the `wip-core-epoch` pre-boundary soak on the `ssh snapshot` host, at
-`7615338`, four phases.** (A) **Fresh cold start**: wipe
+**The `wip-core-epoch` pre-boundary soak is RUNNING on the `ssh snapshot` host
+(binary `8d197ba`; code-identical to the branch tip), four phases.** (A) **Fresh cold start**: wipe
 `<ledger>/extracted/db` (the existing store's pre-v2 sidecar is now refused by
 design — optionally confirm that loud refusal first), fresh
 download/extract, then verify `db/stake-capture.bin` (v2) + a
@@ -104,7 +104,12 @@ refusal must NOT fire) and replay continues. (C) **Tip hold ≥ 6 h**:
 `epoch_advance`/`epoch_advance_panic`/`feed_dead` reasons), `*_dropped_total`
 flat, `shred_prefetch_faults=0`, stable RSS (8 GiB read-cache override);
 `bm_forkchoice_unknown_epoch_votes_total` is expected to stay near zero — a
-sustained climb means garbage vote slots are entering the harvest. NOTE for a
+sustained climb means garbage vote slots are entering the harvest. A
+mid-phase-C external cross-check (2026-07-15) measured bm replaying each slot
+median **+0.203 s** after mainnet optimistic confirmation with 100 % slot
+coverage and a 74 %-idle executor — confirmation-gate-bound, not
+ingest- or execution-bound
+([evidence](docs/reports/2026-07-15-wss-confirmed-lag-smoke.md)). NOTE for a
 multi-day run: the 24 h watchdog clean-exits daily, so the run is a chain of
 warm resumes, each without a status cache (P0-3) — see the parity report's
 pre-soak blocker list. (D)
