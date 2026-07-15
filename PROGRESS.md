@@ -13,7 +13,7 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 | Branch | Commit | Agave | Role / state |
 |---|---|---|---|
-| `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
+| `main` | `d0717ec` | 4.1.1 | **Fast-forwarded to `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `d0717ec` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Aligned with `wip-core` by fast-forward.** Cold-bootstrap + ~7 h tip-hold soak passed; open fault/repair-only/epoch/CI gates still block `main`. |
 | `wip-core` | `d0717ec` | 4.1.1 | **Cold fresh-download + 8 h-cap tip-hold soak passed** on artifact `e4ffaf36…`. P0-2 and the remaining core/main gates stay open. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
@@ -21,6 +21,15 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
+
+**`main` was fast-forwarded to `wip`/`wip-core` (code `d0717ec`, 4.1.1) on
+2026-07-15 under an explicit operator override — NOT by satisfying the
+wip→main gate matrix.** Gates #1 (CI suite), #2 (fault-injection matrix), #5
+(repair-only recovery), and #8 (epoch-boundary hygiene) remain open, and #3 is
+only partial (cold start proven, but the snapshot is trusted-not-verified P0-5
+and replay held lag 1, not 0). `main` is consequently no longer a fully-gated
+baseline; treat the open gates as the outstanding work before it can be called
+one again. The evidence backing the override is the cold-soak report below.
 
 **Safe-core cleanup is promoted through `wip-core` into `wip` by fast-forward.**
 Promotion source `b862741` carries implementation/host artifact `d0717ec`, based
@@ -313,8 +322,15 @@ run report) and run the §10 gates.
 
 From [audit §10](docs/reports/2026-07-13-full-implementation-audit.md) —
 `wip-core` entered `wip` under the explicit early-integration override recorded
-above, not by satisfying this matrix. Promotion from `wip` to `main` remains
-blocked until **all** of:
+above, not by satisfying this matrix.
+
+**`wip` was fast-forwarded into `main` on 2026-07-15 under an explicit
+operator override, with this matrix NOT satisfied.** Only gates #3 (cold start,
+partial — snapshot trusted-not-verified P0-5, lag held at 1), #4 (a single
+~7 h tip hold, no injected spikes), #6, #7, and #9 have evidence; #1 (CI suite),
+#2 (fault-injection matrix), #5 (repair-only recovery), #8 (epoch-boundary
+hygiene), and #10 remain **open**. `main` is therefore no longer a fully-gated
+baseline until those close. The matrix below is retained as the true bar:
 
 - [ ] 1. Deterministic suite green (every audit §8 highest-value test, in CI)
 - [ ] 2. Fault-injection matrix green (SIGKILL at every persistence step; Nth-write failures; stage panics → nonzero exit)

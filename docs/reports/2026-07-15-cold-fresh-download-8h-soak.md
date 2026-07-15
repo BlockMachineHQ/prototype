@@ -1,5 +1,12 @@
 # Cold fresh-download + 8 h tip-hold soak (2026-07-15)
 
+> **Prepend-only update (2026-07-15):** the "Limits" line below stating `main`
+> stays unchanged was true at write time. `main` was subsequently
+> fast-forwarded to this artifact under an explicit operator override — **not**
+> by satisfying the wip→main gate matrix (#1/#2/#5/#8 still open; #3 partial).
+> See PROGRESS.md "Promotion gates" and the changelog. The gate qualifications in
+> this report are unchanged and remain the true bar.
+
 **Result:** PASS for the cold-bootstrap and multi-hour tip-hold gates. The exact
 `wip-core` artifact cold-started from a **wiped disk** — no local store — streamed
 a full mainnet snapshot from a gossip-discovered peer, extracted and indexed it,
