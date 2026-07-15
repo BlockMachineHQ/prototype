@@ -887,7 +887,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }));
     driver.restore_partitioned_rewards_if_active()?;
 
-    stage.attach_thread(bm_replay::spawn_feed(
+    // Held separately (not `attach_thread`) so the run loop can supervise it:
+    // the feed is the one thread whose silent death turns the whole process
+    // into a zombie that the daily watchdog would later misreport as a CLEAN
+    // rc=0 exit.
+    let feed_thread = bm_replay::spawn_feed(
         decoded_rx,
         shred_window.clone(),
         driver,
@@ -899,7 +903,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         fatal.clone(),
         replay_exec_threads,
         legacy_stake_weights,
-    ));
+    );
     metrics::set_phase(metrics::Phase::Replay);
     // Close any still-open bootstrap lanes (covers the reuse/local path, which
     // never hits the hand-off branch) and open the replay lane.
@@ -955,6 +959,20 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     flush_failed_during_run = true;
                     break;
                 }
+                // The feed sets `exit` on EVERY orderly return (fatal halt,
+                // epoch-boundary clean halt, external shutdown), so a finished
+                // feed with `exit` unset means the thread died un-caught — a
+                // panic outside its catch_unwind regions (e.g. a poisoned
+                // fork-choice mutex). Without this check the process would
+                // idle until the daily watchdog and exit 0, misreporting a
+                // dead replay as a clean run.
+                if feed_thread.is_finished() && !exit.load(Ordering::Relaxed) {
+                    ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "feed_dead")
+                        .set(1.0);
+                    tracing::error!("replay feed thread died without an orderly halt");
+                    fatal.store(true, Ordering::Relaxed);
+                    break;
+                }
                 if exit.load(Ordering::Relaxed) {
                     // The feed flipped `exit`. `fatal` distinguishes a divergence
                     // (exit non-zero below) from a clean scope-limit stop like the
@@ -983,17 +1001,25 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     exit.store(true, Ordering::Relaxed);
-    // Order matters for resume determinism. `stage.join()` joins the replay feed
-    // thread, which owns the driver and thus the last `Arc<OverlayStore>` (main
-    // dropped its clone above). The feed only ever exits on a fully-sealed slot
-    // boundary, so when it returns the driver drops, dropping the flush-channel
-    // sender; the flush worker then drains every queued (already-sealed) slot —
-    // including the latest — into the in-RAM delta before its `recv` reports
-    // disconnect. Only after the worker has drained do we `persist_on_shutdown`
-    // to publish the final synced, checksummed state envelope, so a clean
-    // restart resumes from the latest slot.
-    stage.join();
+    // Order matters for resume determinism. The replay feed thread owns the
+    // driver and thus the last `Arc<OverlayStore>` (main dropped its clone
+    // above). The feed only ever exits on a fully-sealed slot boundary, so when
+    // it returns the driver drops, dropping the flush-channel sender; the flush
+    // worker then drains every queued (already-sealed) slot — including the
+    // latest — into the in-RAM delta before its `recv` reports disconnect. Only
+    // after the worker has drained do we `persist_on_shutdown` to publish the
+    // final synced, checksummed state envelope, so a clean restart resumes from
+    // the latest slot.
     let mut shutdown_failed = flush_failed_during_run;
+    // The feed owns the driver (and thus the last flush-channel sender), so it
+    // is joined first — see the ordering note above. A panicked feed is a
+    // fatal, un-clean run even when discovered only at shutdown.
+    if feed_thread.join().is_err() {
+        ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "feed_dead").set(1.0);
+        tracing::error!("replay feed thread panicked");
+        shutdown_failed = true;
+    }
+    stage.join();
     if let Err(e) = overlay_flush.join() {
         ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "overlay").set(1.0);
         tracing::error!(%e, "replay flush worker failed");

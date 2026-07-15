@@ -32,9 +32,9 @@ use crate::metrics::{
     BANKHASH_PENDING, BANKHASH_RECONCILED, BM_FATAL, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO,
     CATCHUP_SECONDS, FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE,
     FORKCHOICE_HEAVIEST_TIP, FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS,
-    OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_HIT, OVERLAY_BASE_CACHE_MISS,
-    OVERLAY_BASE_CACHE_SEED, OVERLAY_DELTA_ALIVE_BYTES, OVERLAY_DELTA_ALLOCATIONS,
-    OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
+    FORKCHOICE_UNKNOWN_EPOCH_VOTES, OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_HIT,
+    OVERLAY_BASE_CACHE_MISS, OVERLAY_BASE_CACHE_SEED, OVERLAY_DELTA_ALIVE_BYTES,
+    OVERLAY_DELTA_ALLOCATIONS, OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
     OVERLAY_DELTA_PENDING_FREE_BYTES, OVERLAY_DELTA_READ_RETRIES, OVERLAY_DELTA_REUSED_ALLOCATIONS,
     OVERLAY_DELTA_SEGMENTS, OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_COMMIT_NS, OVERLAY_FLUSH_ERROR,
     OVERLAY_GET_BASE, OVERLAY_GET_HOT, OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS,
@@ -2417,6 +2417,7 @@ fn emit_log(
         fc_heaviest_tip,
         fc_threshold,
         fc_heaviest_child_stake,
+        fc_unknown_epoch_votes,
     ) = {
         let guard = fork_choice.lock().unwrap();
         let waiting = guard.confirmed_child(current_slot).is_none() && !slots.is_empty();
@@ -2433,6 +2434,7 @@ fn emit_log(
             guard.heaviest_tip(),
             guard.threshold(),
             heaviest_child_stake,
+            guard.unknown_epoch_votes(),
         )
     };
 
@@ -2577,6 +2579,7 @@ fn emit_log(
     gauge!(FORKCHOICE_HEAVIEST_TIP).set(fc_heaviest_tip as f64);
     gauge!(FORKCHOICE_THRESHOLD_STAKE).set(fc_threshold as f64);
     gauge!(FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE).set(fc_heaviest_child_stake as f64);
+    counter!(FORKCHOICE_UNKNOWN_EPOCH_VOTES).absolute(fc_unknown_epoch_votes);
     gauge!(REPLAY_HARVEST_WINDOW_BUFFERED).set(harvest_window_buffered as f64);
     gauge!(REPLAY_FIRST_GAP_ABOVE_FRONTIER).set(first_gap_above_frontier as f64);
     gauge!(REPLAY_FRONTIER_STALL_SECONDS).set(frontier_stall_seconds);

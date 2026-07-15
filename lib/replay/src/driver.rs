@@ -628,6 +628,30 @@ impl ReplayDriver {
         // Real features active at the snapshot epoch — `all_enabled` would
         // activate not-yet-live features and diverge execution from the cluster.
         let feature_set = features::active_feature_set(&store, slot);
+        // The advance_epoch guards refuse these transitions AT a boundary, but a
+        // snapshot taken inside an epoch where one is already active would slip
+        // past them and only surface as an oracle mismatch (fatal + store
+        // poisoning) on the first divergent slot. Refuse at construction
+        // instead: bm has no port of Alpenglow execution, VAT filtering/burn,
+        // or the SIMD-0232 fee-collector switch, so no slot of such an epoch
+        // can replay bit-faithfully.
+        for (gate, name) in [
+            (agave_feature_set::alpenglow::id(), "alpenglow"),
+            (
+                agave_feature_set::validator_admission_ticket::id(),
+                "validator_admission_ticket",
+            ),
+            (
+                agave_feature_set::custom_commission_collector::id(),
+                "custom_commission_collector",
+            ),
+        ] {
+            assert!(
+                !feature_set.is_active(&gate),
+                "{name} is active in the snapshot epoch — bm cannot replay it bit-faithfully; \
+                 refusing at startup instead of diverging (unported feature path)"
+            );
+        }
         let new_warmup_cooldown_rate_epoch =
             feature_set.new_warmup_cooldown_rate_epoch(&epoch_schedule);
         if let Some(cache) = &stakes_cache {
@@ -1573,12 +1597,20 @@ impl ReplayDriver {
                 Some(
                     accounts
                         .into_iter()
-                        .filter_map(|(pk, acct)| {
-                            let va = VoteAccount::try_from(acct).ok()?;
-                            Some((
+                        .map(|(pk, acct)| {
+                            // Every frozen epoch-stakes account passed
+                            // `VoteAccount::try_from` at manifest parse /
+                            // publish time; one failing HERE means a corrupt
+                            // artifact, and silently dropping it would fall
+                            // through to the wrong commission tier (the
+                            // restore path already hard-errors on this).
+                            let va = VoteAccount::try_from(acct).unwrap_or_else(|error| {
+                                panic!("frozen epoch-{epoch} vote account {pk} is invalid: {error}")
+                            });
+                            (
                                 pk,
                                 rewards::commission_bps(va.vote_state_view(), commission_in_bps),
-                            ))
+                            )
                         })
                         .collect(),
                 )
@@ -1590,9 +1622,14 @@ impl ReplayDriver {
                      (agave calculation.rs:487)"
                 )
             });
-            // `rewarded_epoch+1` is the fallback tier; best-effort (agave falls to
-            // the live vote state per-account when it's absent too).
-            let rewarded = commissions_for(rewarded_epoch + 1).unwrap_or_default();
+            // The fallback tier is keyed by the CURRENT (boundary) epoch — agave
+            // `rewarded_epoch_vote_accounts = epoch_stakes(self.epoch())`
+            // (bank.rs:1672-1674), which equals `rewarded_epoch + 1` only when no
+            // epoch was skipped whole. Best-effort (agave falls to the live vote
+            // state per-account when it's absent too); the restore path already
+            // keys by the current epoch.
+            let rewarded =
+                commissions_for(self.epoch_schedule.get_epoch(boundary_slot)).unwrap_or_default();
             (snapshot, rewarded)
         } else {
             (HashMap::new(), HashMap::new())
@@ -1640,10 +1677,22 @@ impl ReplayDriver {
         };
 
         // Redeem each stake: staker reward deferred, voter reward accrued to the
-        // vote account's commission (paid now).
+        // vote account's commission (paid now). With zero total points agave
+        // never redeems at all — `calculate_reward_points_partitioned` returns
+        // `None` (calculation.rs:701) and `calculate_validator_rewards`
+        // `unwrap_or_default()`s to an EMPTY reward set (calculation.rs:338) —
+        // so no credits-only stake writes happen and `num_partitions` is
+        // computed from the empty set (= 1). Running the redeem loop here with
+        // `PointValue{0,0}` would instead emit force-credit updates for every
+        // delegation and a diverging hashed `num_partitions`.
         let mut all_stake_rewards: Vec<StakeRewardItem> = Vec::new();
         let mut commissions: HashMap<Pubkey, u64> = HashMap::new();
-        for (pk, state) in &stake_accounts {
+        let redeemable: &[(Pubkey, StakeStateV2)] = if total_points == 0 {
+            &[]
+        } else {
+            &stake_accounts
+        };
+        for (pk, state) in redeemable {
             let StakeStateV2::Stake(_m, stake, _f) = state else {
                 continue;
             };
@@ -1707,6 +1756,16 @@ impl ReplayDriver {
             writes.push((*vote_pubkey, acct));
             total_commissions = total_commissions.saturating_add(*commission);
         }
+        // "verify that we didn't pay any more than we expected to" — agave
+        // distribute_reward_commissions (calculation.rs:249): the inflation
+        // pool bounds commissions + deferred stake rewards.
+        let total_stake_rewards: u64 = all_stake_rewards.iter().map(|item| item.stake_reward).sum();
+        assert!(
+            point_value.rewards >= total_commissions + total_stake_rewards,
+            "epoch reward over-payment: pool {} < commissions {total_commissions} + stake \
+             rewards {total_stake_rewards} (agave calculation.rs:249)",
+            point_value.rewards,
+        );
         self.capitalization
             .fetch_add(total_commissions, Ordering::Relaxed);
 
@@ -1742,6 +1801,14 @@ impl ReplayDriver {
             .front()
             .expect("recency window seeded");
 
+        // agave asserts this at sysvar creation (sysvar.rs:31) independently of
+        // the over-payment check above.
+        assert!(
+            point_value.rewards >= total_commissions,
+            "EpochRewards distributed_rewards {total_commissions} exceeds pool {} \
+             (agave sysvar.rs:31)",
+            point_value.rewards,
+        );
         let epoch_rewards = EpochRewards {
             distribution_starting_block_height,
             num_partitions: num_partitions as u64,
@@ -1825,6 +1892,15 @@ impl ReplayDriver {
             ));
         }
         let num_partition_blocks = active.partitions.as_ref().unwrap().len() as u64;
+        // agave asserts the distribution fits inside one epoch of blocks
+        // (distribution.rs:102-108); the partition-count clamp guarantees it.
+        assert!(
+            self.epoch_schedule
+                .get_slots_in_epoch(self.epoch_schedule.get_epoch(slot))
+                > num_partition_blocks,
+            "epoch reward distribution spans a whole epoch: {num_partition_blocks} partition \
+             blocks (agave distribution.rs:102-108)",
+        );
         let distribution_end = active.distribution_starting_block_height + num_partition_blocks;
         let partition_index = (block_height - active.distribution_starting_block_height) as usize;
 
@@ -1904,6 +1980,14 @@ impl ReplayDriver {
             .checked_add(distributed)
             .and_then(|total| total.checked_add(burned))
             .expect("EpochRewards distributed rewards overflow");
+        // agave `EpochRewards::distribute` asserts the running total never
+        // exceeds the pool (solana-epoch-rewards `distribute`).
+        assert!(
+            active.distributed_rewards <= active.total_rewards,
+            "EpochRewards distributed {} exceeds total {} (EpochRewards::distribute invariant)",
+            active.distributed_rewards,
+            active.total_rewards,
+        );
 
         let is_last = block_height + 1 >= distribution_end;
         let epoch_rewards = EpochRewards {
@@ -2906,6 +2990,14 @@ fn register_builtins(
     processor: &TransactionBatchProcessor<SingleForkGraph>,
     feature_set: &FeatureSet,
 ) {
+    // agave additionally skips a builtin whose program account was core-BPF
+    // migrated (`builtin_is_bpf`, bank.rs:5841-5852). The 4.1.1 production
+    // BUILTINS list carries zero `core_bpf_migration_config` entries (the
+    // stake/config/ALT migrations already shipped and were removed from the
+    // list), so the skip is statically dead here — but on a future agave
+    // rebase that reintroduces a migration config, registering the native
+    // builtin over a migrated BPF program would diverge every slot; re-check
+    // this against bank.rs `add_active_builtin_programs` on every rebase.
     for builtin in BUILTINS {
         if !is_builtin_enabled(builtin.enable_feature_id, feature_set) {
             continue;
@@ -3296,6 +3388,87 @@ mod tests {
         // reward is burned, never a truncated write).
         let mut tiny = AccountSharedData::new(1, 8, &solana_stake_interface::program::id());
         assert!(serialize_stake_state_in_place(&mut tiny, &new_state).is_err());
+    }
+
+    /// D1 regression: with zero cluster-wide points agave never redeems —
+    /// `calculate_reward_points_partitioned` returns `None` (calculation.rs:701)
+    /// and `calculate_validator_rewards` `unwrap_or_default()`s to an EMPTY
+    /// reward set (calculation.rs:338). Running the redeem loop with
+    /// `PointValue{0,0}` instead emits a credits-only force-update per
+    /// delegation — spurious stake writes agave never performs.
+    #[test]
+    fn zero_total_points_boundary_produces_empty_reward_set() {
+        use solana_vote_program::vote_state::{VoteInit, VoteStateV3, VoteStateVersions};
+
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+
+        // One delegation to a vote account with ZERO epoch credits (fresh vote
+        // state) → calculate_points sums to 0. credits_observed is nonzero so
+        // an (incorrect) PointValue{0,0} redeem would force-rewind credits and
+        // produce a reward item.
+        let vote_pubkey = Pubkey::new_unique();
+        let vote_state = VoteStateV3::new(
+            &VoteInit {
+                node_pubkey: Pubkey::new_unique(),
+                authorized_voter: Pubkey::new_unique(),
+                authorized_withdrawer: vote_pubkey,
+                commission: 7,
+            },
+            &Clock::default(),
+        );
+        let versioned = VoteStateVersions::new_v3(vote_state);
+        let mut vote_data = vec![0; VoteStateV3::size_of()];
+        VoteStateV3::serialize(&versioned, &mut vote_data).unwrap();
+        let mut vote_account =
+            AccountSharedData::new(99, VoteStateV3::size_of(), &solana_vote_program::id());
+        vote_account.set_data_from_slice(&vote_data);
+        cache.check_and_store(&vote_pubkey, &vote_account, None);
+
+        let stake_pubkey = Pubkey::new_unique();
+        let stake_state = StakeStateV2::Stake(
+            Meta::default(),
+            Stake {
+                delegation: Delegation::new(&vote_pubkey, 42, Epoch::MAX),
+                credits_observed: 11,
+            },
+            StakeFlags::empty(),
+        );
+        let mut stake_data = vec![0; StakeStateV2::size_of()];
+        bincode::serialize_into(&mut stake_data[..], &stake_state).unwrap();
+        let mut stake_account = AccountSharedData::new(
+            43,
+            StakeStateV2::size_of(),
+            &solana_stake_interface::program::id(),
+        );
+        stake_account.set_data_from_slice(&stake_data);
+        cache.check_and_store(&stake_pubkey, &stake_account, None);
+
+        let rewarded_epoch = cache.epoch();
+        let boundary_slot = driver
+            .epoch_schedule
+            .get_first_slot_in_epoch(rewarded_epoch + 1);
+        driver
+            .begin_partitioned_rewards(rewarded_epoch, boundary_slot)
+            .unwrap();
+
+        let guard = driver.reward_status.lock().unwrap();
+        let crate::rewards::RewardStatus::Active(active) = &*guard else {
+            panic!("boundary rewards must activate");
+        };
+        assert!(
+            active.all_stake_rewards.is_empty(),
+            "zero total points must produce an EMPTY reward set (agave calculation.rs:338,701)"
+        );
+        assert_eq!(active.num_partitions, 1);
+        assert_eq!(active.total_points, 0);
+        assert_eq!(active.total_rewards, 0);
+        assert_eq!(active.distributed_rewards, 0);
+        drop(guard);
+
+        drop(driver);
+        drop(cache);
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

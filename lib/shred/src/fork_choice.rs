@@ -100,6 +100,11 @@ pub struct ForkChoice {
     confirmed: HashSet<Slot>,
     /// Frozen stake inputs selected by the voted/candidate slot's epoch.
     catalog: EpochStakeCatalog,
+    /// Votes whose slot's epoch had no catalog context, credited zero stake
+    /// (agave `heaviest_subtree_fork_choice.rs:1073-1077`). Raw harvested votes
+    /// are execution-unverified network data (P0-2), so this is reachable input,
+    /// not an invariant violation.
+    unknown_epoch_votes: u64,
 }
 
 impl ForkChoice {
@@ -166,6 +171,7 @@ impl ForkChoice {
             subtree: HashMap::new(),
             confirmed: HashSet::new(),
             catalog,
+            unknown_epoch_votes: 0,
         }
     }
 
@@ -220,7 +226,19 @@ impl ForkChoice {
             return;
         }
 
-        let stake = self.stake_for_slot(voter, slot);
+        // agave credits ZERO stake to a vote whose slot's epoch has no stakes —
+        // `epoch_stakes.get(&epoch) … .unwrap_or(0)`
+        // (heaviest_subtree_fork_choice.rs:1052, 1073-1077) — never a panic.
+        // Harvested votes are raw network data (any tx can carry a vote
+        // instruction naming an arbitrary slot), so an out-of-catalog epoch is
+        // reachable input for this observer, not an internal invariant.
+        let stake = match self.catalog.for_slot(slot) {
+            Some(context) => context.stakes().get(&voter).copied().unwrap_or(0),
+            None => {
+                self.unknown_epoch_votes += 1;
+                0
+            }
+        };
         if let Some(prev) = self.latest_vote.get(&voter).copied() {
             let entry = self.stake_at.entry(prev.slot).or_default();
             *entry = entry
@@ -274,9 +292,23 @@ impl ForkChoice {
         self.threshold_for_slot(self.root)
     }
 
-    /// The confirmation cutoff for `slot`'s epoch.
+    /// The confirmation cutoff for `slot`'s epoch. A slot whose epoch has no
+    /// catalog context can never confirm — bm has no stake denominator for it —
+    /// so the cutoff saturates to `u64::MAX` (the latch comparison is strictly
+    /// greater-than, so it never fires). This mirrors agave's zero-stake
+    /// treatment of unknown-epoch votes (`heaviest_subtree_fork_choice.rs:1073-1077`)
+    /// on the threshold side instead of panicking on raw network input.
     pub fn threshold_for_slot(&self, slot: Slot) -> u64 {
-        threshold_stake(self.context_for_slot(slot).total_stake().get())
+        self.catalog
+            .for_slot(slot)
+            .map(|context| threshold_stake(context.total_stake().get()))
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Cumulative votes credited zero stake because their slot's epoch had no
+    /// catalog context (observability; drained by the feed's metric flush).
+    pub fn unknown_epoch_votes(&self) -> u64 {
+        self.unknown_epoch_votes
     }
 
     /// `(child, stake_voted_subtree, is_confirmed)` for each child of `parent` —
@@ -424,20 +456,6 @@ impl ForkChoice {
         let wa = self.subtree.get(&a).copied().unwrap_or(0);
         let wb = self.subtree.get(&b).copied().unwrap_or(0);
         wa.cmp(&wb).then(b.cmp(&a))
-    }
-
-    fn context_for_slot(&self, slot: Slot) -> std::sync::Arc<EpochStakeContext> {
-        self.catalog
-            .for_slot(slot)
-            .unwrap_or_else(|| panic!("missing fork-choice epoch stake context for slot {slot}"))
-    }
-
-    fn stake_for_slot(&self, voter: Pubkey, slot: Slot) -> u64 {
-        self.context_for_slot(slot)
-            .stakes()
-            .get(&voter)
-            .copied()
-            .unwrap_or(0)
     }
 }
 
@@ -775,5 +793,44 @@ mod tests {
         fc.add_vote(pk(2), 32);
         assert_eq!(fc.subtree_stake(32), 200);
         assert!(fc.is_confirmed(32));
+    }
+
+    #[test]
+    fn unknown_epoch_vote_credits_zero_stake_and_counts() {
+        // agave credits zero stake to a vote whose slot's epoch has no stakes
+        // (heaviest_subtree_fork_choice.rs:1052, 1073-1077). Harvested votes are
+        // raw network data and can name ANY slot — this must drop+count, never
+        // panic (a panic here killed the feed thread outside its catch_unwind).
+        let catalog = EpochStakeCatalog::new(EpochSchedule::custom(32, 32, false));
+        catalog
+            .publish(epoch_context(0, &[(0, 70), (1, 30)]))
+            .unwrap();
+        catalog
+            .publish(epoch_context(1, &[(0, 70), (1, 30)]))
+            .unwrap();
+        let mut fc = ForkChoice::new_with_catalog(30, catalog);
+        fc.insert(31, 30);
+
+        // A crafted vote tx naming a far-future slot (epoch far beyond catalog).
+        fc.add_vote(pk(0), u64::MAX - 1);
+        assert_eq!(fc.unknown_epoch_votes(), 1);
+        assert_eq!(fc.latest_vote.get(&pk(0)).unwrap().stake, 0);
+        assert_eq!(fc.subtree_stake(31), 0);
+
+        // In-catalog votes still weight normally after an unknown-epoch drop.
+        fc.insert(32, 31);
+        fc.add_vote(pk(1), 32);
+        assert_eq!(fc.latest_vote.get(&pk(1)).unwrap().stake, 30);
+        assert_eq!(fc.subtree_stake(31), 30);
+
+        // Moving a staked voter INTO the epoch beyond the published window
+        // (N+2 before its boundary publication: slot 64 is epoch 2) subtracts
+        // its old weight and credits zero at the new slot.
+        fc.add_vote(pk(1), 64);
+        assert_eq!(fc.unknown_epoch_votes(), 2);
+        assert_eq!(fc.latest_vote.get(&pk(1)).unwrap().stake, 0);
+        assert_eq!(fc.subtree_stake(31), 0);
+        // An unknown-epoch slot can never confirm: its cutoff saturates.
+        assert_eq!(fc.threshold_for_slot(64), u64::MAX);
     }
 }

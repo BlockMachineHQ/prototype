@@ -79,6 +79,10 @@ pub const FORKCHOICE_HEAVIEST_TIP: &str = "bm_forkchoice_heaviest_tip";
 pub const FORKCHOICE_THRESHOLD_STAKE: &str = "bm_forkchoice_threshold_stake";
 pub const FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE: &str =
     "bm_forkchoice_heaviest_child_subtree_stake";
+// Votes credited zero stake because their slot's epoch has no catalog context
+// (agave heaviest_subtree_fork_choice.rs:1073-1077 parity; raw harvested votes
+// can name arbitrary slots).
+pub const FORKCHOICE_UNKNOWN_EPOCH_VOTES: &str = "bm_forkchoice_unknown_epoch_votes_total";
 pub const REPLAY_HARVEST_WINDOW_BUFFERED: &str = "bm_replay_harvest_window_buffered";
 pub const REPLAY_FIRST_GAP_ABOVE_FRONTIER: &str = "bm_replay_first_gap_above_frontier";
 pub const REPLAY_FRONTIER_STALL_SECONDS: &str = "bm_replay_frontier_stall_seconds";
@@ -315,6 +319,10 @@ pub fn describe() {
     describe_gauge!(
         FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE,
         "Subtree-voted stake of the frontier's heaviest child; vs threshold_stake shows how close the gate is to releasing"
+    );
+    describe_counter!(
+        FORKCHOICE_UNKNOWN_EPOCH_VOTES,
+        "Votes credited zero stake because the voted slot's epoch has no stake context (agave unknown-epoch parity; raw harvested votes can name arbitrary slots)"
     );
     describe_gauge!(
         REPLAY_HARVEST_WINDOW_BUFFERED,

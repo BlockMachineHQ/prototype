@@ -174,6 +174,41 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         .valid_window(MAX_PROCESSING_AGE)
         .context("invalid manifest blockhash_queue")?;
 
+    // A hard fork scheduled ABOVE the snapshot slot means agave will rewrite
+    // the LastRestartSlot sysvar and mix the fork hash into that slot's bank
+    // hash (bank.rs:2314-2350 + hash_internal_state hard-fork mixing) —
+    // neither is ported, so replay would diverge exactly there. Past forks
+    // are already reflected in the snapshot state and need nothing.
+    if let Some((fork_slot, _)) = bank
+        .hard_forks
+        .hard_forks
+        .iter()
+        .find(|(fork_slot, _)| *fork_slot > bank.slot)
+    {
+        anyhow::bail!(
+            "manifest declares a hard fork at future slot {fork_slot} (snapshot slot {}) — \
+             LastRestartSlot / hard-fork hash mixing is unported; refusing to replay into it",
+            bank.slot
+        );
+    }
+    // bm hardcodes 5000 lamports/signature where agave reads the fee-rate
+    // governor (RecentBlockhashes registration, fee math). Refuse a manifest
+    // whose actual fee differs; a governor that could move the fee mid-run
+    // (target_signatures_per_slot != 0 enables new_derived adjustment) is
+    // only warned — actual movement surfaces as an oracle bank-hash mismatch.
+    anyhow::ensure!(
+        lamports_per_signature == 5000,
+        "manifest lamports_per_signature is {lamports_per_signature}, bm hardcodes 5000 \
+         (RecentBlockhashes registration + fee math would diverge)"
+    );
+    if bank.fee_rate_governor.target_signatures_per_slot != 0 {
+        tracing::warn!(
+            target_signatures_per_slot = bank.fee_rate_governor.target_signatures_per_slot,
+            "fee-rate governor is dynamic-in-principle; bm assumes a static 5000 \
+             lamports/signature (a mid-run fee move would halt as a bank-hash mismatch)"
+        );
+    }
+
     let mut epoch_vote_stakes = HashMap::new();
     let mut epoch_authorized_voters = HashMap::new();
     for (epoch, versioned) in versioned_epoch_stakes {
@@ -182,8 +217,7 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
             epoch_authorized_voters: authorized_voters,
             ..
         } = versioned;
-        let retained =
-            retain_valid_vote_accounts(stakes.vote_accounts.vote_accounts, Some(epoch))?;
+        let retained = retain_valid_vote_accounts(stakes.vote_accounts.vote_accounts, Some(epoch))?;
         let votes: Vec<(Pubkey, u64, AccountSharedData)> = retained
             .into_iter()
             .map(|(vote_pubkey, (stake, account))| (vote_pubkey, stake, account))
@@ -450,7 +484,7 @@ struct SnapshotBank {
     hash: Hash,
     parent_hash: Hash,
     parent_slot: Slot,
-    _hard_forks: SnapshotHardForks,
+    hard_forks: SnapshotHardForks,
     transaction_count: u64,
     tick_height: u64,
     signature_count: u64,
@@ -503,7 +537,7 @@ struct SnapshotFeeCalculator {
 
 #[derive(Deserialize)]
 struct SnapshotHardForks {
-    _hard_forks: Vec<(u64, usize)>,
+    hard_forks: Vec<(u64, usize)>,
 }
 
 #[derive(Deserialize)]

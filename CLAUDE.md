@@ -211,7 +211,9 @@ shred slot seen, `prefilter_*`/`sigverify_*`/`decode_*` counters, silent channel
 must stay 0, `shred_window_recovered_total`,
 `shred_window_incomplete_slots`/`_complete_slots`/`_span_slots`);
 **repair** (`repair_*` effectiveness); **fork choice** (`forkchoice_confirmed_tip`/
-`_heaviest_tip`/`_tracked_slots`/`_threshold_stake`/`_heaviest_child_subtree_stake`,
+`_heaviest_tip`/`_tracked_slots`/`_threshold_stake`/`_heaviest_child_subtree_stake`/
+`_unknown_epoch_votes_total` (votes credited zero stake — slot's epoch not in the
+catalog, agave-parity drop),
 `replay_gate_waiting`,
 `replay_frontier_stall_seconds`); **replay**
 (`replay_executed_frontier`, `_buffered_slots`, `_parent_stall`, `_lag_slots`,
