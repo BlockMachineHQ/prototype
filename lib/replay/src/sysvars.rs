@@ -152,8 +152,8 @@ impl SlotSysvars {
         );
 
         vec![
-            (sysvar::clock::id(), clock_account),
             (sysvar::slot_hashes::id(), slot_hashes_account),
+            (sysvar::clock::id(), clock_account),
         ]
     }
 
@@ -263,7 +263,7 @@ impl SlotSysvars {
 /// `size_of` length, and its lamports are `max(rent_min(data_len),
 /// inherited_lamports)`. `rent_epoch` is inherited but is irrelevant — the
 /// lattice does not hash it.
-fn sysvar_account<T: serde::Serialize>(
+pub(crate) fn sysvar_account<T: serde::Serialize>(
     template: &AccountSharedData,
     value: &T,
     size_of: usize,
@@ -307,13 +307,12 @@ fn finish_sysvar_account(
     let inherited_lamports = template.lamports().max(1);
     let lamports = rent.minimum_balance(data.len()).max(inherited_lamports);
 
-    // rent_epoch 0 as before (the lattice does not hash it); executable false.
     AccountSharedData::from(solana_account::Account {
         lamports,
         data,
         owner: sysvar::id(),
         executable: false,
-        rent_epoch: 0,
+        rent_epoch: template.rent_epoch(),
     })
 }
 
@@ -441,8 +440,8 @@ mod tests {
         let parent_hash = Hash::new_unique();
         let writes = sysvars.advance(slot, slot - 1, parent_hash, &recent, &stakes, &rent);
 
-        assert_eq!(writes[0].0, sysvar::clock::id());
-        let clock: Clock = bincode::deserialize(writes[0].1.data()).unwrap();
+        assert_eq!(writes[1].0, sysvar::clock::id());
+        let clock: Clock = bincode::deserialize(writes[1].1.data()).unwrap();
         assert_eq!(clock.slot, slot);
         assert_eq!(clock.epoch, epoch_schedule.get_epoch(slot));
         assert_eq!(
@@ -453,14 +452,14 @@ mod tests {
         assert_eq!(clock.unix_timestamp, 1_700_000_000);
 
         // SlotHashes data is always the golden length, zero-padded.
-        assert_eq!(writes[1].0, sysvar::slot_hashes::id());
-        assert_eq!(writes[1].1.data().len(), SLOT_HASHES_LEN);
-        let slot_hashes: SlotHashes = bincode::deserialize(writes[1].1.data()).unwrap();
+        assert_eq!(writes[0].0, sysvar::slot_hashes::id());
+        assert_eq!(writes[0].1.data().len(), SLOT_HASHES_LEN);
+        let slot_hashes: SlotHashes = bincode::deserialize(writes[0].1.data()).unwrap();
         assert_eq!(slot_hashes.slot_hashes()[0], (slot - 1, parent_hash));
         // Owner is the sysvar program, rent-exempt.
-        assert_eq!(writes[1].1.owner(), &sysvar::id());
+        assert_eq!(writes[0].1.owner(), &sysvar::id());
         assert_eq!(
-            writes[1].1.lamports(),
+            writes[0].1.lamports(),
             rent.minimum_balance(SLOT_HASHES_LEN)
         );
     }
@@ -487,7 +486,7 @@ mod tests {
         stakes.insert(v1, (100u64, ()));
 
         let writes = sysvars.advance(slot, slot - 1, Hash::new_unique(), &recent, &stakes, &rent);
-        let clock: Clock = bincode::deserialize(writes[0].1.data()).unwrap();
+        let clock: Clock = bincode::deserialize(writes[1].1.data()).unwrap();
         let ts1 = clock.unix_timestamp;
         // Stake-weighted median of two agreeing votes at the PoH estimate.
         assert_eq!(ts1, poh_matching_ts);
@@ -498,7 +497,7 @@ mod tests {
         recent2.insert(v0, (slot, 1_600_000_000));
         recent2.insert(v1, (slot, 1_600_000_000));
         let writes2 = sysvars.advance(slot + 1, slot, Hash::new_unique(), &recent2, &stakes, &rent);
-        let clock2: Clock = bincode::deserialize(writes2[0].1.data()).unwrap();
+        let clock2: Clock = bincode::deserialize(writes2[1].1.data()).unwrap();
         assert!(clock2.unix_timestamp >= ts1, "clock moved backwards");
         assert_eq!(clock2.unix_timestamp, ts1);
     }

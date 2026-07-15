@@ -91,9 +91,10 @@ per-branch commits + state live in the **PROGRESS.md branch table**.
 The whole agave 4.1.1 stack builds from the `BlockMachineHQ/agave` fork
 (`bm-4.1-shred-exports`) via `[patch.crates-io]` — mechanism + runbook in
 "Verify before changing" and `docs/design/agave-4.1-migration.md`. Replay is
-bit-faithful **within** an epoch; the **epoch boundary is unsupported** (no
-boundary bank hash has ever matched — PROGRESS.md Known-broken P0-6,
-`docs/design/epoch-boundary-replay.md`).
+bit-faithful **within** an epoch. `wip-core-epoch` carries a guarded multi-epoch
+candidate, but no boundary bank hash has yet been live-validated; unsupported
+feature/VAT/custom-commission/Alpenglow transitions fail closed before block
+take (PROGRESS.md Known-broken P0-6, `docs/design/epoch-boundary-replay.md`).
 
 ## Build & run
 
@@ -488,17 +489,15 @@ explicitly bounded at 8192 slots (P0-1); fork choice has a verified gossip-vote
 supplement but still counts raw, execution-unverified descendant votes (P0-2); the
 status cache is absent — no `AlreadyProcessed`/lock/v1/cost checks (P0-3);
 `limit_to_load_programs=false` is landed and host-exercised on `wip`;
-block cost limits remain unported (F2 — unblocked in 4.1.1,
-non-hash); epoch-stake SVM callbacks return trait defaults. The **epoch
-boundary is UNSUPPORTED**: the feed halts CLEANLY **before** any boundary
-attempt (`feed.rs::halt_at_epoch_boundary` — a select-time guard plus a
-top-of-loop `frontier+1` check; no `advance_epoch`, no boundary hash, no stall,
-exit zero with reason). The E0–E2+E2b machinery (swappable per-epoch
-`EpochContext`, cross-boundary ingest + `advance_epoch`, partitioned rewards)
-exists but is unreachable from the feed; boundary hashing still lacks at least
-the `StakeHistory` sysvar write (`Bank::update_stake_history`) plus a full
-boundary write-set audit — `wip-epoch` scope,
-`docs/design/epoch-boundary-replay.md`.
+block cost limits remain unported (F2 — unblocked in 4.1.1, non-hash). On
+`wip-core-epoch`, SVM callbacks use the real leader-schedule epoch stakes and the
+epoch boundary is **guarded but unproven**: the feed preflights the selected
+produced child and crosses only when durable stake/cache/artifact state and all
+supported Tower-era inputs are present. It writes `StakeHistory`, rotates all
+stake consumers, generates N+2+, and reconstructs active rewards after restart.
+Missing state or pending feature, VAT, custom-commission, or Alpenglow behavior
+clean-halts before the block is taken. No candidate boundary hash has yet matched
+live; see `docs/design/epoch-boundary-replay.md` and PROGRESS.md P0-6.
 
 The four agave-parity fixes that got the first slots bit-identical (each a real
 divergence the oracle caught) — institutional knowledge, do not regress:

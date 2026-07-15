@@ -6,6 +6,7 @@ use std::{
 use solana_gossip::cluster_info::ClusterInfo;
 
 pub mod decode;
+pub mod epoch;
 pub mod fork_choice;
 pub mod metrics;
 pub mod prefilter;
@@ -16,6 +17,7 @@ pub mod socket;
 pub mod vote_tally;
 pub mod window;
 
+pub use epoch::{EpochStakeCatalog, EpochStakeContext, EpochStakeError, EpochStakeRecord};
 pub use fork_choice::ForkChoice;
 pub use prefilter::ShredFilterState;
 pub use sigverify::SharedSlotPubkeys;

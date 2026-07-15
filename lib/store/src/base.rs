@@ -374,6 +374,14 @@ impl Base {
         self.shards[arr[0] as usize].get(arr).is_some()
     }
 
+    /// Return the immutable base index location without touching appendvec data.
+    pub(crate) fn locate(&self, pubkey: &Pubkey) -> Option<(u32, u64)> {
+        let arr = pubkey.as_array();
+        self.shards[arr[0] as usize]
+            .get(arr)
+            .map(|entry| (entry.av_index, entry.offset))
+    }
+
     /// Append every base account whose owner is in `owners` and whose pubkey is
     /// NOT shadowed by the delta (`skip`) to `out`. A full immutable-base walk —
     /// used once per epoch by the reward/stakes recompute, not on the hot path.

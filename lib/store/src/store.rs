@@ -72,6 +72,12 @@ pub struct AccountView {
     pub data: Vec<u8>,
 }
 
+/// Current post-snapshot delta state for rebuilding derived replay caches.
+pub struct DeltaAccountScan {
+    pub live: Vec<(Pubkey, AccountView)>,
+    pub tombstones: Vec<Pubkey>,
+}
+
 /// Bounded-delta storage stats sampled at the metrics cadence. `allocations`,
 /// `reused`, and `read_retries` are cumulative counters (the feed emits them via
 /// `.absolute()`); the rest are point-in-time gauges. `occupied_slot_bytes` vs
@@ -492,6 +498,41 @@ impl AccountsStore {
                 None => Ok(None),
             },
         }
+    }
+
+    /// Base-only index location for validating extraction-time captured bytes.
+    pub fn base_location(&self, pubkey: &Pubkey) -> Option<(u32, u64)> {
+        self.base.as_ref().and_then(|base| base.locate(pubkey))
+    }
+
+    /// Read the immutable snapshot version without consulting the delta.
+    pub fn base_get(&self, pubkey: &Pubkey) -> Result<Option<AccountView>> {
+        match &self.base {
+            Some(base) => base.get(pubkey),
+            None => Ok(None),
+        }
+    }
+
+    /// Enumerate the current delta index without walking the immutable base.
+    /// Every live account is returned regardless of owner so owner transitions
+    /// can be replayed into derived caches; tombstones remain explicit.
+    pub fn delta_accounts(&self) -> Result<DeltaAccountScan> {
+        let mut live = Vec::new();
+        let mut tombstones = Vec::new();
+        for (key, is_live) in self.delta.index_snapshot() {
+            let pubkey = Pubkey::new_from_array(key);
+            if is_live {
+                let Lookup::Found(view) = self.delta.get(&pubkey)? else {
+                    return Err(StoreError::Corrupt(format!(
+                        "live delta index entry {pubkey} did not resolve live"
+                    )));
+                };
+                live.push((pubkey, view));
+            } else {
+                tombstones.push(pubkey);
+            }
+        }
+        Ok(DeltaAccountScan { live, tombstones })
     }
 
     /// Every account currently resolvable in the store whose owner is one of

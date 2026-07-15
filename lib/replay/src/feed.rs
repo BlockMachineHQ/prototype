@@ -829,11 +829,15 @@ fn run(
     // first vote seen. The floor is the snapshot slot — votes for earlier slots
     // are irrelevant. Seed it with the snapshot slot's manifest hash so the first
     // cluster votes (which lag, referencing recent slots) cross-check it too.
-    let (stakes, total_stake) = driver.epoch_stake_weights();
+    let epoch_stake_catalog = driver.epoch_stake_catalog();
     let oracle_blob = driver.store.checkpoint_section(oracle::CHECKPOINT_SECTION);
     let mut oracle = match (driver.store.checkpoint_slot(), oracle_blob) {
         (Some(_), Some(blob)) => {
-            match Oracle::restore(&blob, driver.current_slot(), stakes, total_stake) {
+            match Oracle::restore_with_catalog(
+                &blob,
+                driver.current_slot(),
+                epoch_stake_catalog.clone(),
+            ) {
                 Ok(oracle) => {
                     tracing::info!(
                         pending = oracle.pending(),
@@ -863,7 +867,7 @@ fn run(
             return;
         }
         (None, None) => {
-            let mut oracle = Oracle::new(driver.current_slot(), stakes, total_stake);
+            let mut oracle = Oracle::new_with_catalog(driver.current_slot(), epoch_stake_catalog);
             let (head_slot, head_hash) = driver.chain_head();
             oracle.observe_computed(head_slot, head_hash);
             oracle
@@ -945,26 +949,6 @@ fn run(
 
     while !exit.load(Ordering::Relaxed) {
         counter!(REPLAY_HEARTBEAT).increment(1);
-        // Proactive epoch halt (audit P0-6): when the very next slot the frontier
-        // needs lies beyond the supported epoch, NO further supported work exists
-        // — halt now, empty completion buffer or not. Next-epoch shreds fail
-        // sigverify against the frozen leader schedule, so the old reactive path
-        // (which required a non-empty buffer AND a 180 s stall before even
-        // looking) could deadlock waiting on a completion that can never arrive.
-        let frontier_next = driver.current_slot().saturating_add(1);
-        if let Some(epoch) = driver.epoch_beyond_support(frontier_next) {
-            halt_at_epoch_boundary(&driver, frontier_next, epoch, &exit);
-            flush_metrics(
-                &mut stats,
-                &slots,
-                &driver,
-                &oracle,
-                &fork_choice,
-                &tip,
-                &mut dag,
-            );
-            return;
-        }
         let harvest_results = harvest.results();
         enum FeedEvent {
             Complete(Result<SlotComplete, crossbeam_channel::RecvError>),
@@ -1264,35 +1248,6 @@ fn run(
             let buffered_in_window = slots.range(current.saturating_add(1)..=hi).count();
             let first_gap = (current.saturating_add(1)..=hi).find(|s| !slots.contains_key(s));
 
-            // Epoch-boundary wall, defense in depth (audit P0-6). The proactive
-            // top-of-loop guard already halts the moment `current + 1` crosses the
-            // boundary, and the select-time guard halts before a beyond-support
-            // slot is ever taken. This catches the residual stall shape: the first
-            // MISSING slot above the frontier lies in the next epoch (its shreds
-            // fail sigverify against the frozen leader schedule, so it can never
-            // arrive). Halt CLEANLY — no `advance_epoch` attempt (the E0–E2
-            // machinery stays parked for `wip-epoch`; attempting a boundary
-            // computes a bank hash that has never matched and turns a clean stop
-            // into a fatal mismatch).
-            if let Some(new_epoch) = first_gap.and_then(|g| driver.epoch_beyond_support(g)) {
-                halt_at_epoch_boundary(
-                    &driver,
-                    first_gap.expect("first_gap is Some when boundary detected"),
-                    new_epoch,
-                    &exit,
-                );
-                flush_metrics(
-                    &mut stats,
-                    &slots,
-                    &driver,
-                    &oracle,
-                    &fork_choice,
-                    &tip,
-                    &mut dag,
-                );
-                return;
-            }
-
             // The two states the old log conflated:
             //   * a confirmed child whose BLOCK is not yet repaired (waiting on the
             //     child's own shreds), vs
@@ -1397,9 +1352,8 @@ fn fatal_reason(error: &ReplayFeedError) -> &'static str {
 #[derive(Debug, PartialEq, Eq)]
 enum FeedControl {
     Continue,
-    /// P0-6 proactive epoch halt: the confirmed canonical next slot lies in an
-    /// epoch beyond the supported one. Reported BEFORE the slot was taken or
-    /// prepared, so no `advance_epoch` ran and no boundary hash was computed.
+    /// The selected boundary child failed epoch preflight. Reported before the
+    /// slot was taken or prepared, so no boundary account state was committed.
     EpochBoundary {
         slot: Slot,
         epoch: u64,
@@ -1433,20 +1387,16 @@ fn next_action(
     }
 }
 
-/// Clean halt at an epoch boundary bm cannot cross (audit P0-6). Fires BEFORE
-/// the boundary slot is taken or prepared: no `advance_epoch` runs and no
-/// boundary bank hash is ever computed (none has ever matched — the
-/// `StakeHistory` boundary write is missing; multi-epoch replay is the future
-/// `wip-epoch` line). Sets `exit` (NOT `fatal`) so main persists the last
-/// valid slot and exits ZERO — `mismatched=0`, NOT a divergence.
+/// Clean halt when boundary preflight refuses an unsupported transition. Fires
+/// before the boundary slot is taken or prepared and sets `exit` (not `fatal`),
+/// so main persists the last valid slot and exits zero.
 fn halt_at_epoch_boundary(driver: &ReplayDriver, slot: Slot, new_epoch: u64, exit: &AtomicBool) {
     tracing::warn!(
         current_slot = driver.current_slot(),
         boundary_slot = slot,
         new_epoch,
-        "replay reached an EPOCH BOUNDARY it cannot cross (boundary write set \
-         incomplete — wip-epoch scope). Halting CLEANLY at the last valid slot \
-         BEFORE any boundary attempt; mismatched=0, NOT a divergence.",
+        "replay reached an EPOCH BOUNDARY whose preflight is unsupported. Halting CLEANLY at \
+         the last valid slot before taking the boundary block; not a divergence.",
     );
     exit.store(true, Ordering::Relaxed);
 }
@@ -1481,7 +1431,11 @@ fn replay_ready_slots(
         }) {
             NextAction::Replay(slot) => slot,
             NextAction::EpochBoundary { slot, epoch } => {
-                return Ok(FeedControl::EpochBoundary { slot, epoch });
+                if driver.advance_epoch(slot) {
+                    slot
+                } else {
+                    return Ok(FeedControl::EpochBoundary { slot, epoch });
+                }
             }
             NextAction::Wait => return Ok(FeedControl::Continue),
         };
@@ -2809,11 +2763,42 @@ mod tests {
             leader_schedule_epoch: epoch_schedule.get_leader_schedule_epoch(1),
             ..Clock::default()
         };
+        let bank_vote_pubkey = Pubkey::new_from_array([7; 32]);
+        let epoch_stake_catalog = bm_shred::EpochStakeCatalog::new(epoch_schedule.clone());
+        epoch_stake_catalog
+            .publish(
+                bm_shred::EpochStakeContext::new(
+                    clock.epoch,
+                    vec![bm_shred::EpochStakeRecord {
+                        vote_pubkey: bank_vote_pubkey,
+                        stake: 11,
+                        authorized_voter: Pubkey::new_from_array([8; 32]),
+                    }],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        if clock.leader_schedule_epoch != clock.epoch {
+            epoch_stake_catalog
+                .publish(
+                    bm_shred::EpochStakeContext::new(
+                        clock.leader_schedule_epoch,
+                        vec![bm_shred::EpochStakeRecord {
+                            vote_pubkey: Pubkey::new_from_array([9; 32]),
+                            stake: 17,
+                            authorized_voter: Pubkey::new_from_array([10; 32]),
+                        }],
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
         let driver = ReplayDriver::new(
             Arc::new(overlay),
             clock,
             epoch_schedule,
-            0,
+            epoch_stake_catalog,
+            None,
             DriverSeed::Manifest(Box::new(BankHashSeed {
                 snapshot_slot: 1,
                 accounts_lt_hash,
@@ -2824,7 +2809,7 @@ mod tests {
                 ns_per_slot: 400_000_000,
                 ticks_per_slot: 1,
                 hashes_per_tick: Some(1),
-                epoch_stakes: HashMap::new(),
+                epoch_stakes: HashMap::from([(bank_vote_pubkey, (11, ()))]),
                 leaders: Arc::new(HashMap::new()),
                 capitalization: 0,
                 block_height: 0,

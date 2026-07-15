@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use agave_feature_set::FeatureSet;
+use bm_shred::EpochStakeContext;
 use solana_account::AccountSharedData;
 use solana_clock::Slot;
 use solana_precompile_error::PrecompileError;
@@ -18,6 +19,9 @@ pub struct StoreCallback {
     /// recognition + verification gate on the same features agave's bank does
     /// (e.g. `enable_secp256r1_precompile`). Shared so cloning per slot is cheap.
     pub feature_set: Arc<FeatureSet>,
+    /// Agave's `current_epoch_stakes()` context, keyed by the bank's leader-
+    /// schedule epoch (normally bank epoch + 1), for the epoch-stake syscalls.
+    svm_stakes: Arc<EpochStakeContext>,
     /// Phase 0 instrumentation: nanoseconds + call count spent in the store load
     /// path (`OverlayStore::get`) servicing the SVM's account loads for one entry.
     /// Read back by `execute_entry` after `load_and_execute` to split `svm_ns`
@@ -39,10 +43,15 @@ pub struct StoreCallback {
 }
 
 impl StoreCallback {
-    pub fn new(store: Arc<OverlayStore>, feature_set: Arc<FeatureSet>) -> Self {
+    pub fn new(
+        store: Arc<OverlayStore>,
+        feature_set: Arc<FeatureSet>,
+        svm_stakes: Arc<EpochStakeContext>,
+    ) -> Self {
         Self {
             store,
             feature_set,
+            svm_stakes,
             load_ns: AtomicU64::new(0),
             load_count: AtomicU64::new(0),
             initial_states: Mutex::new(HashMap::new()),
@@ -58,6 +67,22 @@ impl StoreCallback {
 }
 
 impl InvokeContextCallback for StoreCallback {
+    /// Mirror agave `Bank::get_current_epoch_total_stake`, whose
+    /// `current_epoch_stakes()` lookup uses the leader-schedule epoch context.
+    fn get_epoch_stake(&self) -> u64 {
+        self.svm_stakes.total_stake().get()
+    }
+
+    /// Mirror agave `Bank::get_current_epoch_vote_accounts`: an unknown vote
+    /// account contributes zero stake.
+    fn get_epoch_stake_for_vote_account(&self, vote_address: &Pubkey) -> u64 {
+        self.svm_stakes
+            .stakes()
+            .get(vote_address)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Mirror agave `Bank::is_precompile` (runtime/src/bank.rs): a program id is
     /// a precompile iff it matches an enabled precompile gate. Without this the
     /// SVM treats an Ed25519/Secp256k1/Secp256r1 instruction as a normal program
@@ -144,6 +169,22 @@ mod tests {
     use super::*;
     use crate::overlay::OverlayStore;
 
+    const SVM_STAKE_SENTINEL: u64 = 987_654_321;
+
+    fn stake_context(epoch: u64, vote_pubkey: Pubkey, stake: u64) -> Arc<EpochStakeContext> {
+        Arc::new(
+            EpochStakeContext::new(
+                epoch,
+                vec![bm_shred::EpochStakeRecord {
+                    vote_pubkey,
+                    stake,
+                    authorized_voter: Pubkey::new_unique(),
+                }],
+            )
+            .unwrap(),
+        )
+    }
+
     fn temp_dir() -> std::path::PathBuf {
         // Unique per call: parallel tests can observe the same nanosecond clock,
         // so a monotonic counter avoids two stores sharing a directory.
@@ -164,7 +205,12 @@ mod tests {
         let dir = temp_dir();
         let base = Arc::new(AccountsStore::open(&dir).unwrap());
         let (overlay, _worker) = OverlayStore::spawn(base, 1024, 0, 512);
-        let cb = StoreCallback::new(Arc::new(overlay), Arc::new(FeatureSet::default()));
+        let vote_pubkey = Pubkey::new_unique();
+        let cb = StoreCallback::new(
+            Arc::new(overlay),
+            Arc::new(FeatureSet::default()),
+            stake_context(2, vote_pubkey, SVM_STAKE_SENTINEL),
+        );
 
         let owner = Pubkey::new_unique();
         let alive = Pubkey::new_unique();
@@ -192,6 +238,41 @@ mod tests {
 
         // Draining leaves the map empty for the next entry's reuse.
         assert!(cb.take_initial_states().is_empty());
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn callback_uses_leader_schedule_epoch_stakes() {
+        let dir = temp_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let (overlay, _worker) = OverlayStore::spawn(base, 1024, 0, 512);
+        let vote_pubkey = Pubkey::new_unique();
+        // Bank epoch E and Agave's leader-schedule epoch E+1 intentionally use
+        // different frozen stake contexts.
+        let bank_stakes = stake_context(7, vote_pubkey, 123);
+        let svm_stakes = stake_context(8, vote_pubkey, SVM_STAKE_SENTINEL);
+        assert_eq!(bank_stakes.epoch(), 7);
+        assert_eq!(svm_stakes.epoch(), 8);
+        assert_ne!(
+            bank_stakes.total_stake().get(),
+            svm_stakes.total_stake().get()
+        );
+
+        let cb = StoreCallback::new(
+            Arc::new(overlay),
+            Arc::new(FeatureSet::default()),
+            svm_stakes,
+        );
+        assert_eq!(cb.get_epoch_stake(), SVM_STAKE_SENTINEL);
+        assert_eq!(
+            cb.get_epoch_stake_for_vote_account(&vote_pubkey),
+            SVM_STAKE_SENTINEL
+        );
+        assert_eq!(
+            cb.get_epoch_stake_for_vote_account(&Pubkey::new_unique()),
+            0
+        );
 
         std::fs::remove_dir_all(dir).ok();
     }

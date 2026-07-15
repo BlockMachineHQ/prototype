@@ -5,7 +5,7 @@
 //! `get_votes` at, `cluster_info_vote_listener.rs:492-513`) it drains new vote
 //! transactions from the in-process CRDS table, verifies them exactly as agave
 //! does — full tx sigverify (`verify_votes`, `:515-528`), then
-//! parse + the-epoch's-authorized-voter-must-be-a-signer
+//! parse + the-voted-epoch's-authorized-voter-must-be-a-signer
 //! (`filter_verified_votes`, `:530-559`) — and feeds the verified
 //! `(voter, last_voted_slot)` pairs into the shared fork choice.
 //!
@@ -32,12 +32,9 @@
 //!
 //! ## The window gate (catch-up safety)
 //!
-//! A verified vote is applied only when its slot belongs to fork choice's frozen
-//! stake epoch and lies inside `(root, root + HARVEST_WINDOW]`; anything else is
-//! DROPPED with a counter, not buffered. The epoch gate is mandatory until
-//! fork choice rotates stakes (P0-6): accepting an N+1 vote with N's weights is
-//! wrong and could pin latest-vote accounting before the clean boundary halt.
-//! `add_vote` is
+//! A verified vote is applied only when its slot has a frozen stake context and
+//! lies inside `(root, root + HARVEST_WINDOW]`; anything else is DROPPED with a
+//! counter, not buffered. `add_vote` is
 //! latest-vote-only, so feeding live-tip votes while the frontier is far behind
 //! (catch-up) would pin every voter's `latest_vote` above the frontier and turn
 //! the nearby block-harvested votes — the ones that actually confirm the next
@@ -51,17 +48,15 @@
 //! handling, and a drop is strictly simpler than a bounded buffer that would
 //! sit unused at tip-hold.)
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
 
 use ::metrics::counter;
-use bm_shred::ForkChoice;
 use bm_shred::fork_choice::HARVEST_WINDOW;
-use solana_clock::{Epoch, Slot};
-use solana_epoch_schedule::EpochSchedule;
+use bm_shred::{EpochStakeCatalog, ForkChoice};
+use solana_clock::Slot;
 use solana_gossip::cluster_info::ClusterInfo;
 use solana_gossip::crds::Cursor;
 use solana_pubkey::Pubkey;
@@ -79,46 +74,35 @@ use crate::tip::sleep_interruptible;
 /// agave `GOSSIP_SLEEP_MILLIS` (`gossip/src/cluster_info.rs:99`).
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// `vote_pubkey → authorized voter` for fork choice's one supported replay
-/// epoch, from the manifest's frozen `versioned_epoch_stakes`.
-pub type AuthorizedVoters = HashMap<Pubkey, Pubkey>;
-
 pub fn spawn(
     cluster_info: Arc<ClusterInfo>,
-    supported_epoch: Epoch,
-    authorized_voters: AuthorizedVoters,
-    epoch_schedule: EpochSchedule,
+    epoch_stake_catalog: EpochStakeCatalog,
     fork_choice: Arc<Mutex<ForkChoice>>,
     exit: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     Builder::new()
         .name("bmVoteListener".into())
-        .spawn(move || {
-            run(
-                cluster_info,
-                supported_epoch,
-                authorized_voters,
-                epoch_schedule,
-                fork_choice,
-                exit,
-            )
-        })
+        .spawn(move || run(cluster_info, epoch_stake_catalog, fork_choice, exit))
         .expect("spawn gossip vote listener")
 }
 
 fn run(
     cluster_info: Arc<ClusterInfo>,
-    supported_epoch: Epoch,
-    authorized_voters: AuthorizedVoters,
-    epoch_schedule: EpochSchedule,
+    epoch_stake_catalog: EpochStakeCatalog,
     fork_choice: Arc<Mutex<ForkChoice>>,
     exit: Arc<AtomicBool>,
 ) {
     let mut cursor = Cursor::default();
+    let contexts = epoch_stake_catalog.snapshot();
+    let supported_epochs: Vec<_> = contexts.keys().copied().collect();
+    let authorized_voters: usize = contexts
+        .values()
+        .map(|context| context.authorized_voters().len())
+        .sum();
     tracing::info!(
         poll_ms = POLL_INTERVAL.as_millis() as u64,
-        supported_epoch,
-        authorized_voters = authorized_voters.len(),
+        ?supported_epochs,
+        authorized_voters,
         harvest_window = HARVEST_WINDOW,
         "gossip vote listener started (verified votes → fork choice)",
     );
@@ -137,13 +121,11 @@ fn run(
             // held behind crypto work).
             let verified: Vec<(Pubkey, Slot)> = votes
                 .iter()
-                .filter_map(|tx| {
-                    match verify_vote(tx, supported_epoch, &authorized_voters, &epoch_schedule) {
-                        Ok(vote) => Some(vote),
-                        Err(reject) => {
-                            stats.count_reject(reject);
-                            None
-                        }
+                .filter_map(|tx| match verify_vote(tx, &epoch_stake_catalog) {
+                    Ok(vote) => Some(vote),
+                    Err(reject) => {
+                        stats.count_reject(reject);
+                        None
                     }
                 })
                 .collect();
@@ -161,15 +143,9 @@ enum VoteReject {
     SigverifyFailed,
     /// Not parseable as a vote transaction, or the vote names no slot.
     ParseFailed,
-    /// The vote names a slot outside fork choice's frozen stake epoch. External
-    /// stake consumers do not rotate yet (P0-6), so accepting N+1 with N's
-    /// weights would be wrong and can pin latest-vote accounting before the
-    /// clean boundary halt.
+    /// The vote names a slot whose frozen epoch stake context is unavailable.
     UnsupportedEpoch,
-    /// The epoch's authorized voter for the vote account did not sign — or the
-    /// voted slot's epoch has no frozen authorized-voter map in the manifest
-    /// (beyond N+1; agave likewise filters votes whose epoch stakes are absent,
-    /// `cluster_info_vote_listener.rs:548-551`).
+    /// The voted epoch's authorized voter for the vote account did not sign.
     Unauthorized,
 }
 
@@ -178,9 +154,7 @@ enum VoteReject {
 /// (`filter_verified_votes`, `cluster_info_vote_listener.rs:530-559`).
 fn verify_vote(
     tx: &Transaction,
-    supported_epoch: Epoch,
-    authorized_voters: &AuthorizedVoters,
-    epoch_schedule: &EpochSchedule,
+    epoch_stake_catalog: &EpochStakeCatalog,
 ) -> Result<(Pubkey, Slot), VoteReject> {
     // Agave `perf::sigverify::ed25519_verify` first builds a sanitized tx view,
     // rejects non-simple votes, then verifies signatures. Reproduce the
@@ -205,11 +179,11 @@ fn verify_vote(
     let (vote_pubkey, vote, _switch_proof, _signature) =
         vote_parser::parse_vote_transaction(tx).ok_or(VoteReject::ParseFailed)?;
     let slot = vote.last_voted_slot().ok_or(VoteReject::ParseFailed)?;
-    let epoch = epoch_schedule.get_epoch(slot);
-    if epoch != supported_epoch {
-        return Err(VoteReject::UnsupportedEpoch);
-    }
-    let authorized = authorized_voters
+    let context = epoch_stake_catalog
+        .for_slot(slot)
+        .ok_or(VoteReject::UnsupportedEpoch)?;
+    let authorized = context
+        .authorized_voters()
         .get(&vote_pubkey)
         .ok_or(VoteReject::Unauthorized)?;
     let mut keys = tx.message.account_keys.iter().enumerate();
@@ -278,6 +252,11 @@ impl TickStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    use bm_shred::{EpochStakeContext, EpochStakeRecord};
+    use solana_clock::Epoch;
+    use solana_epoch_schedule::EpochSchedule;
     use solana_hash::Hash;
     use solana_keypair::Keypair;
     use solana_signer::Signer;
@@ -302,78 +281,138 @@ mod tests {
         )
     }
 
-    fn authorized_map(vote_account: &Keypair, authorized_voter: &Keypair) -> AuthorizedVoters {
-        HashMap::from([(vote_account.pubkey(), authorized_voter.pubkey())])
+    fn test_epoch_schedule() -> EpochSchedule {
+        EpochSchedule::custom(64, 64, false)
+    }
+
+    fn epoch_context(
+        epoch: Epoch,
+        vote_account: &Keypair,
+        authorized_voter: &Keypair,
+    ) -> EpochStakeContext {
+        EpochStakeContext::new(
+            epoch,
+            vec![EpochStakeRecord {
+                vote_pubkey: vote_account.pubkey(),
+                stake: 1,
+                authorized_voter: authorized_voter.pubkey(),
+            }],
+        )
+        .unwrap()
+    }
+
+    fn catalog_with_context(
+        epoch_schedule: &EpochSchedule,
+        epoch: Epoch,
+        vote_account: &Keypair,
+        authorized_voter: &Keypair,
+    ) -> EpochStakeCatalog {
+        let catalog = EpochStakeCatalog::new(epoch_schedule.clone());
+        catalog
+            .publish(epoch_context(epoch, vote_account, authorized_voter))
+            .unwrap();
+        catalog
     }
 
     #[test]
     fn verified_vote_passes() {
-        let epoch_schedule = EpochSchedule::without_warmup();
+        let epoch_schedule = test_epoch_schedule();
         let (node, vote_account, voter) = (Keypair::new(), Keypair::new(), Keypair::new());
-        let slot = 1_000;
+        let epoch = 3;
+        let slot = epoch_schedule.get_first_slot_in_epoch(epoch) + 1;
         let tx = vote_tx(&node, &vote_account, &voter, slot);
-        let epoch = epoch_schedule.get_epoch(slot);
-        let authorized = authorized_map(&vote_account, &voter);
+        let catalog = catalog_with_context(&epoch_schedule, epoch, &vote_account, &voter);
         assert_eq!(
-            verify_vote(&tx, epoch, &authorized, &epoch_schedule),
+            verify_vote(&tx, &catalog),
             Ok((vote_account.pubkey(), slot))
         );
     }
 
     #[test]
     fn corrupt_signature_is_rejected() {
-        let epoch_schedule = EpochSchedule::without_warmup();
+        let epoch_schedule = test_epoch_schedule();
         let (node, vote_account, voter) = (Keypair::new(), Keypair::new(), Keypair::new());
-        let slot = 1_000;
+        let epoch = 3;
+        let slot = epoch_schedule.get_first_slot_in_epoch(epoch) + 1;
         let mut tx = vote_tx(&node, &vote_account, &voter, slot);
         // Flip a byte in the first signature: ed25519 verification must fail.
         let mut bytes: [u8; 64] = tx.signatures[0].as_ref().try_into().unwrap();
         bytes[0] ^= 0x01;
         tx.signatures[0] = solana_signature::Signature::from(bytes);
-        let epoch = epoch_schedule.get_epoch(slot);
-        let authorized = authorized_map(&vote_account, &voter);
-        assert_eq!(
-            verify_vote(&tx, epoch, &authorized, &epoch_schedule),
-            Err(VoteReject::SigverifyFailed)
-        );
+        let catalog = catalog_with_context(&epoch_schedule, epoch, &vote_account, &voter);
+        assert_eq!(verify_vote(&tx, &catalog), Err(VoteReject::SigverifyFailed));
     }
 
     #[test]
     fn wrong_authorized_voter_is_rejected() {
-        let epoch_schedule = EpochSchedule::without_warmup();
+        let epoch_schedule = test_epoch_schedule();
         let (node, vote_account, voter) = (Keypair::new(), Keypair::new(), Keypair::new());
-        let slot = 1_000;
+        let epoch = 3;
+        let slot = epoch_schedule.get_first_slot_in_epoch(epoch) + 1;
         let tx = vote_tx(&node, &vote_account, &voter, slot);
         // The epoch map names a DIFFERENT authorized voter: the signer check fails.
         let other = Keypair::new();
-        let epoch = epoch_schedule.get_epoch(slot);
-        let authorized = authorized_map(&vote_account, &other);
+        let catalog = catalog_with_context(&epoch_schedule, epoch, &vote_account, &other);
+        assert_eq!(verify_vote(&tx, &catalog), Err(VoteReject::Unauthorized));
+    }
+
+    #[test]
+    fn n_plus_one_vote_uses_n_plus_one_authorized_voter() {
+        let epoch_schedule = test_epoch_schedule();
+        let (node, vote_account, epoch_n_voter, epoch_n_plus_one_voter) = (
+            Keypair::new(),
+            Keypair::new(),
+            Keypair::new(),
+            Keypair::new(),
+        );
+        let epoch_n = 3;
+        let epoch_n_plus_one = epoch_n + 1;
+        let next_slot = epoch_schedule.get_first_slot_in_epoch(epoch_n_plus_one) + 1;
+        let catalog = EpochStakeCatalog::new(epoch_schedule);
+        catalog
+            .publish(epoch_context(epoch_n, &vote_account, &epoch_n_voter))
+            .unwrap();
+        catalog
+            .publish(epoch_context(
+                epoch_n_plus_one,
+                &vote_account,
+                &epoch_n_plus_one_voter,
+            ))
+            .unwrap();
+
+        let next_tx = vote_tx(&node, &vote_account, &epoch_n_plus_one_voter, next_slot);
         assert_eq!(
-            verify_vote(&tx, epoch, &authorized, &epoch_schedule),
+            verify_vote(&next_tx, &catalog),
+            Ok((vote_account.pubkey(), next_slot))
+        );
+
+        let stale_tx = vote_tx(&node, &vote_account, &epoch_n_voter, next_slot);
+        assert_eq!(
+            verify_vote(&stale_tx, &catalog),
             Err(VoteReject::Unauthorized)
         );
     }
 
     #[test]
     fn unknown_epoch_is_rejected() {
-        let epoch_schedule = EpochSchedule::without_warmup();
+        let epoch_schedule = test_epoch_schedule();
         let (node, vote_account, voter) = (Keypair::new(), Keypair::new(), Keypair::new());
-        // Vote in an epoch the manifest did not freeze (beyond N+1).
-        let far_slot = epoch_schedule.slots_per_epoch * 10;
+        let known_epoch = 3;
+        let far_slot = epoch_schedule.get_first_slot_in_epoch(known_epoch + 2);
         let tx = vote_tx(&node, &vote_account, &voter, far_slot);
-        let supported_epoch = epoch_schedule.get_epoch(0);
-        let authorized = authorized_map(&vote_account, &voter);
+        let catalog = catalog_with_context(&epoch_schedule, known_epoch, &vote_account, &voter);
         assert_eq!(
-            verify_vote(&tx, supported_epoch, &authorized, &epoch_schedule),
+            verify_vote(&tx, &catalog),
             Err(VoteReject::UnsupportedEpoch)
         );
     }
 
     #[test]
     fn multi_instruction_vote_is_rejected_before_sigverify() {
-        let epoch_schedule = EpochSchedule::without_warmup();
+        let epoch_schedule = test_epoch_schedule();
         let (node, vote_account, voter) = (Keypair::new(), Keypair::new(), Keypair::new());
-        let slot = 1_000;
+        let epoch = 3;
+        let slot = epoch_schedule.get_first_slot_in_epoch(epoch) + 1;
         let mut tx = vote_tx(&node, &vote_account, &voter, slot);
         // A validly signed legacy tx whose first instruction is a vote but which
         // carries a second instruction is NOT an agave simple vote.
@@ -383,20 +422,17 @@ mod tests {
         let blockhash = tx.message.recent_blockhash;
         tx.sign(&[&node, &voter], blockhash);
 
-        let epoch = epoch_schedule.get_epoch(slot);
-        let authorized = authorized_map(&vote_account, &voter);
+        let catalog = catalog_with_context(&epoch_schedule, epoch, &vote_account, &voter);
         assert!(tx.verify().is_ok());
-        assert_eq!(
-            verify_vote(&tx, epoch, &authorized, &epoch_schedule),
-            Err(VoteReject::ParseFailed)
-        );
+        assert_eq!(verify_vote(&tx, &catalog), Err(VoteReject::ParseFailed));
     }
 
     #[test]
     fn extra_valid_signature_is_rejected_before_sigverify() {
-        let epoch_schedule = EpochSchedule::without_warmup();
+        let epoch_schedule = test_epoch_schedule();
         let (node_and_voter, vote_account) = (Keypair::new(), Keypair::new());
-        let slot = 1_000;
+        let epoch = 3;
+        let slot = epoch_schedule.get_first_slot_in_epoch(epoch) + 1;
         // Reusing one key as fee payer + authorized voter gives a valid simple
         // vote requiring exactly one signature.
         let mut tx = vote_tx(&node_and_voter, &vote_account, &node_and_voter, slot);
@@ -410,12 +446,8 @@ mod tests {
         assert!(tx.sanitize().is_ok());
         assert!(tx.verify().is_ok());
 
-        let epoch = epoch_schedule.get_epoch(slot);
-        let authorized = authorized_map(&vote_account, &node_and_voter);
-        assert_eq!(
-            verify_vote(&tx, epoch, &authorized, &epoch_schedule),
-            Err(VoteReject::ParseFailed)
-        );
+        let catalog = catalog_with_context(&epoch_schedule, epoch, &vote_account, &node_and_voter);
+        assert_eq!(verify_vote(&tx, &catalog), Err(VoteReject::ParseFailed));
     }
 
     #[test]

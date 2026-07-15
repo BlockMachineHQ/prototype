@@ -20,7 +20,20 @@ use crate::overlay::OverlayStore;
 /// gate account reports `activated_at <= slot` (agave starts from the
 /// all-inactive default and activates each that has landed).
 pub fn active_feature_set(store: &OverlayStore, slot: Slot) -> FeatureSet {
+    active_feature_set_with_pending(store, slot, false).0
+}
+
+/// Agave boundary variant of `compute_active_feature_set`. Pending feature
+/// accounts (`activated_at == None`) become active at `slot` when requested and
+/// are returned so the caller can either apply their complete transition or
+/// refuse the boundary before mutating state.
+pub fn active_feature_set_with_pending(
+    store: &OverlayStore,
+    slot: Slot,
+    include_pending: bool,
+) -> (FeatureSet, Vec<solana_pubkey::Pubkey>) {
     let mut feature_set = FeatureSet::default();
+    let mut pending = Vec::new();
     for feature_id in FEATURE_NAMES.keys() {
         // A StoreError reading a feature gate is FATAL — a masked error would
         // drop a landed feature and reconstruct the wrong FeatureSet, diverging
@@ -34,9 +47,17 @@ pub fn active_feature_set(store: &OverlayStore, slot: Slot) -> FeatureSet {
         let Some(feature) = feature_from_account(&account.account) else {
             continue;
         };
-        if let Some(activation_slot) = feature.activated_at.filter(|&at| slot >= at) {
-            feature_set.activate(feature_id, activation_slot);
+        match feature.activated_at {
+            Some(activation_slot) if slot >= activation_slot => {
+                feature_set.activate(feature_id, activation_slot);
+            }
+            None if include_pending => {
+                feature_set.activate(feature_id, slot);
+                pending.push(*feature_id);
+            }
+            _ => {}
         }
     }
-    feature_set
+    pending.sort_unstable();
+    (feature_set, pending)
 }

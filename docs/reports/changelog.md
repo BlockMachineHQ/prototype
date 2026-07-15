@@ -8,6 +8,16 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-07-15
+
+- **Guarded multi-epoch implementation candidate assembled on
+  `wip-core-epoch`** — deterministic tests cover shared epoch stake consumers,
+  extraction-time stake restoration, sparse crossed-epoch cache checkpoints,
+  active reward reconstruction, `StakeHistory`, and durable N+2 artifacts.
+  Unsupported feature/VAT/custom-commission/Alpenglow transitions fail closed;
+  no boundary hash has yet been live-validated, so P0-6 remains open
+  ([status](../../PROGRESS.md)).
+
 ## 2026-07-14
 
 - **Safe-core cleanup promoted through `wip-core` into `wip` by fast-forward** —

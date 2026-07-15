@@ -8,6 +8,10 @@ use solana_clock::{Epoch, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
 use solana_hash::Hash;
 use solana_lattice_hash::lt_hash::LtHash;
 use solana_pubkey::Pubkey;
+use solana_stake_interface::{
+    stake_history::{StakeHistory, StakeHistoryEntry},
+    state::Delegation,
+};
 
 const LT_HASH_ELEMENTS: usize = LtHash::NUM_ELEMENTS;
 
@@ -45,6 +49,19 @@ pub struct ManifestSeed {
     /// `ClusterInfoVoteListener::filter_verified_votes` performs
     /// (`core/src/cluster_info_vote_listener.rs:548-555`).
     pub epoch_authorized_voters: HashMap<Epoch, HashMap<Pubkey, Pubkey>>,
+    /// Mutable live stake cache at the snapshot bank. Unlike frozen
+    /// `versioned_epoch_stakes`, this carries every live delegation plus the
+    /// current StakeHistory and is the seed Agave restores before replay.
+    pub live_stakes: LiveStakesSeed,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveStakesSeed {
+    pub vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>,
+    pub stake_delegations: Vec<(Pubkey, Delegation)>,
+    pub unused: u64,
+    pub epoch: Epoch,
+    pub stake_history: StakeHistory,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,6 +192,19 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         epoch_authorized_voters.insert(epoch, authorized_voters);
     }
 
+    let live_stakes = LiveStakesSeed {
+        vote_accounts: bank.stakes.vote_accounts.vote_accounts,
+        stake_delegations: bank
+            .stakes
+            .stake_delegations
+            .into_iter()
+            .map(|(pubkey, delegation)| (pubkey, delegation.into()))
+            .collect(),
+        unused: bank.stakes.unused,
+        epoch: bank.stakes.epoch,
+        stake_history: bank.stakes.stake_history.into(),
+    };
+
     Ok(ManifestSeed {
         manifest_slot,
         bank_slot: bank.slot,
@@ -206,6 +236,7 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         is_delta: bank.is_delta,
         epoch_vote_stakes,
         epoch_authorized_voters,
+        live_stakes,
     })
 }
 
@@ -381,7 +412,7 @@ struct SnapshotBank {
     _unused_rent_collector: SnapshotRentCollector,
     epoch_schedule: EpochScheduleSeed,
     inflation: InflationSeed,
-    _stakes: SnapshotStakes<SnapshotDelegation>,
+    stakes: SnapshotStakes<SnapshotDelegation>,
     _unused_accounts: SnapshotUnusedAccounts,
     unused_epoch_stakes: HashMap<Epoch, ()>,
     is_delta: bool,
@@ -450,18 +481,48 @@ struct SnapshotStakeHistory(Vec<(Epoch, SnapshotStakeHistoryEntry)>);
 
 #[derive(Deserialize)]
 struct SnapshotStakeHistoryEntry {
-    _effective: u64,
-    _activating: u64,
-    _deactivating: u64,
+    effective: u64,
+    activating: u64,
+    deactivating: u64,
+}
+
+impl From<SnapshotStakeHistory> for StakeHistory {
+    fn from(snapshot: SnapshotStakeHistory) -> Self {
+        let mut history = StakeHistory::default();
+        for (epoch, entry) in snapshot.0 {
+            history.add(
+                epoch,
+                StakeHistoryEntry {
+                    effective: entry.effective,
+                    activating: entry.activating,
+                    deactivating: entry.deactivating,
+                },
+            );
+        }
+        history
+    }
 }
 
 #[derive(Deserialize)]
 struct SnapshotDelegation {
-    _voter_pubkey: Pubkey,
-    _stake: u64,
-    _activation_epoch: Epoch,
-    _deactivation_epoch: Epoch,
-    _warmup_cooldown_rate: f64,
+    voter_pubkey: Pubkey,
+    stake: u64,
+    activation_epoch: Epoch,
+    deactivation_epoch: Epoch,
+    warmup_cooldown_rate: f64,
+}
+
+impl From<SnapshotDelegation> for Delegation {
+    #[allow(deprecated)] // Serialized snapshot layout still carries this field.
+    fn from(snapshot: SnapshotDelegation) -> Self {
+        Self {
+            voter_pubkey: snapshot.voter_pubkey,
+            stake: snapshot.stake,
+            activation_epoch: snapshot.activation_epoch,
+            deactivation_epoch: snapshot.deactivation_epoch,
+            warmup_cooldown_rate: snapshot.warmup_cooldown_rate,
+        }
+    }
 }
 
 #[allow(dead_code)]

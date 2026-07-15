@@ -1,5 +1,18 @@
 # Epoch-boundary replay: crossing epochs with a bit-faithful bank hash
 
+> **IMPLEMENTATION UPDATE (2026-07-15) — guarded candidate, not live
+> validation.** `wip-core-epoch` now carries the shared epoch catalog, real E+1
+> SVM stake callbacks, extraction-time full-stake capture, replay-maintained
+> StakesCache, sparse cache-history checkpoints, active reward reconstruction,
+> Agave-ordered `StakeHistory`, and content-addressed N+2+ frozen artifacts.
+> The feed attempts only a selected produced boundary child; any missing durable
+> state/context or pending feature, VAT, custom-commission, or Alpenglow path
+> clean-halts before block take. Deterministic package tests and the locked
+> workspace check pass, but **no boundary bank hash has matched on this
+> candidate yet**. The historical findings below remain evidence; claims that
+> `StakeHistory` was the only divergence cause remain unproven until fresh live
+> N→N+1 plus N+1→N+2/restart runs reconcile exactly.
+
 > **UPDATE (2026-07-13) — first boundary-bank-hash validation found the missing
 > `StakeHistory` write.** The 1000→1001 attempt reached slot `432432000`, computed
 > the boundary slot's bank hash, and halted fatally with a mismatch. Root cause: BM
@@ -445,10 +458,10 @@ remains the fallback for any epoch bm cannot yet handle correctly.
 - **Warmup/cooldown stakes recompute** (E4): a subtly-wrong effective-stake → wrong
   leader shuffle → total sigverify failure (loud, at least). Thread the correct
   `new_rate_activation_epoch` (from `reduce_stake_warmup_cooldown`).
-- **StakeHistory sysvar write** (E4 P0): a missing boundary `StakeHistory` account
-  write already caused the first boundary-bank-hash mismatch at 1000→1001. The write
-  must be generated before boundary-slot transaction execution and folded through the
-  normal accounts lattice path.
+- **StakeHistory sysvar write** (E4 P0): its absence caused the first
+  boundary-bank-hash mismatch at 1000→1001. The guarded candidate now generates
+  it before boundary-slot transaction execution and folds it through the normal
+  accounts lattice path, but that fix remains live-unvalidated.
 - **Feature activations mid-run** — **OBSERVED, not hypothetical.** At 998→999,
   `delay_commission_updates` activated and changed the reward-commission path, halting
   the crossing at the E2 guard (2026-07-08). A feature that activates at the boundary can

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
@@ -8,10 +8,11 @@ use agave_feature_set::{
     relax_intrabatch_account_locks,
 };
 use agave_reserved_account_keys::ReservedAccountKeys;
+use bm_shred::{EpochStakeCatalog, EpochStakeContext};
 use rayon::prelude::*;
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount, accounts_equal};
 use solana_builtins::BUILTINS;
-use solana_clock::{Clock, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
+use solana_clock::{Clock, Epoch, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
 use solana_compute_budget::compute_budget::ComputeBudget;
 use solana_compute_budget_instruction::compute_budget_instruction_details::ComputeBudgetInstructionDetails;
 use solana_epoch_rewards::EpochRewards;
@@ -46,6 +47,7 @@ use solana_svm_feature_set::SVMFeatureSet;
 use solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage};
 use solana_svm_type_overrides::sync::{Arc as SvmArc, RwLock as SvmRwLock};
 use solana_syscalls::create_program_runtime_environment;
+use solana_sysvar::SysvarSerialize;
 use solana_transaction::sanitized::SanitizedTransaction;
 use solana_transaction_error::TransactionError;
 use solana_vote::vote_account::VoteAccount;
@@ -56,6 +58,8 @@ use crate::callback::StoreCallback;
 use crate::features;
 use crate::fees::{self, FeeCollector};
 use crate::overlay::{OverlayError, OverlayStore};
+use crate::rewards::{self, DelegatedVoteState, PointValue, StakeRewardItem};
+use crate::stakes::ReplayStakesCache;
 use crate::sysvars::{MAX_RECENT_BLOCKHASHES, SlotSysvars, parse_recent_blockhashes};
 
 pub struct SingleForkGraph;
@@ -83,6 +87,7 @@ impl ForkGraph for SingleForkGraph {
 }
 
 pub const LAMPORTS_PER_SIGNATURE: u64 = 5000;
+pub const EPOCH_SOURCE_CHECKPOINT_SECTION: &str = "epoch_artifacts_v1";
 /// How many recent slots of the parent-hash chain to retain. Cluster-skipped
 /// slots have no bank, so an actual parent is always a few slots back at most;
 /// 512 matches the SlotHashes ring and comfortably bounds the map.
@@ -297,6 +302,8 @@ struct BankHashState {
     /// slot → bank hash (the verified-or-computed chain). Seeded with the
     /// snapshot slot's manifest hash; each finalized slot inserts its own.
     bank_hashes: HashMap<Slot, Hash>,
+    /// Bank-epoch stakes used for timestamp and oracle semantics. This tuple map
+    /// is derived from `EpochContext::bank_stakes` for the sysvar API.
     epoch_stakes: HashMap<Pubkey, (u64, ())>,
     leaders: Arc<HashMap<Slot, Pubkey>>,
     /// WS1: resident `vote_pubkey -> (last_voted_slot, timestamp)` map, seeded
@@ -337,18 +344,17 @@ pub struct SanitizeParams {
 }
 
 /// The frozen stakes + leader identities for one epoch, produced by an
-/// [`EpochSource`] at a boundary. `vote_stakes` mirrors the `(vote_pubkey ->
-/// (stake, ()))` shape the driver keeps for stake-weighted timestamp + the
-/// oracle/fork-choice denominator; `leaders` is the slot → leader-identity map
-/// for that epoch's slot range (the fee-deposit recipients).
+/// [`EpochSource`] at a boundary. The catalog is authoritative for stake
+/// semantics; this legacy shape remains for boundary leader wiring until the
+/// dormant epoch path is completed.
 pub struct EpochStakes {
     pub vote_stakes: HashMap<Pubkey, (u64, ())>,
     pub total_stake: u64,
     pub leaders: HashMap<Slot, Pubkey>,
 }
 
-/// Supplies the per-epoch stakes/leaders the driver needs to cross an epoch
-/// boundary, and extends shred sigverify so the new epoch's shreds verify.
+/// Supplies the per-epoch boundary data the driver needs to cross an epoch and
+/// extends shred sigverify so the new epoch's shreds verify.
 /// Implemented by the binary (`ManifestEpochSource`): it reads ONLY the frozen
 /// `versioned_epoch_stakes` the manifest carries — recomputing later epochs from
 /// the store is the unimplemented E4 line (`epoch_stakes` returns `None` beyond
@@ -367,6 +373,18 @@ pub trait EpochSource: Send + Sync {
     /// `epoch`. Returns raw accounts (parsed to `VoteAccount` at the call site) so
     /// this trait stays free of `solana_vote`.
     fn epoch_vote_accounts(&self, epoch: u64) -> Option<HashMap<Pubkey, AccountSharedData>>;
+    /// Freeze and publish an epoch-stakes artifact produced from the activated
+    /// replay StakesCache. Implementations build the exact leader schedule,
+    /// selected authorized voters, shared catalog context, and sigverify map.
+    fn publish_epoch(
+        &self,
+        epoch: Epoch,
+        vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>,
+    ) -> Result<(), String>;
+    /// Small durable references to immutable generated epoch artifacts. The
+    /// artifact payloads are fsynced before publication; each slot checkpoint
+    /// carries only this compact reference set.
+    fn checkpoint_blob(&self) -> Vec<u8>;
     /// Extend the shred-sigverify leader schedule to cover `epoch`, so its shreds
     /// pass sigverify. Called once, AFTER the driver has advanced into `epoch`.
     fn extend_sigverify(&self, epoch: u64);
@@ -391,13 +409,19 @@ struct EpochContext {
     /// Sanitize params (reserved keys + instruction-limit flags) from the real
     /// feature set; `Arc` so a slot can borrow it without cloning the key set.
     sanitize: Arc<SanitizeParams>,
-    /// Total active stake for this epoch (the manifest's `versioned_epoch_stakes`
-    /// total). Feeds `TransactionProcessingEnvironment` so the `sol_get_epoch_stake`
-    /// syscall sees a real value, not 0.
-    epoch_total_stake: u64,
+    /// Bank epoch E stakes for Clock timestamp weighting and the vote oracle /
+    /// fork-choice denominator.
+    bank_stakes: Arc<EpochStakeContext>,
+    /// Agave `current_epoch_stakes()` for SVM execution, keyed by
+    /// `get_leader_schedule_epoch(slot)` (normally E+1). Both the callback and
+    /// `TransactionProcessingEnvironment` must use this same context.
+    svm_stakes: Arc<EpochStakeContext>,
     /// On-chain Rent for this epoch. On mainnet-beta this equals the genesis
     /// default byte-for-byte; it only moves if a rent-changing feature activates.
     rent: solana_rent::Rent,
+    /// Feature-derived activation epoch used by every stake warmup/cooldown
+    /// calculation and cache mutation in this epoch.
+    new_warmup_cooldown_rate_epoch: Option<Epoch>,
 }
 
 pub struct ReplayDriver {
@@ -411,15 +435,24 @@ pub struct ReplayDriver {
     /// of the slot's entries execute, so it never overlaps a group execute.
     pub processor: RwLock<TransactionBatchProcessor<SingleForkGraph>>,
     pub fork_graph: SvmArc<SvmRwLock<SingleForkGraph>>,
-    /// Epoch-scoped state (`FeatureSet`, sanitize params, `epoch_total_stake`,
-    /// `rent`, epoch number), swapped atomically at an epoch boundary. Readers go
-    /// through `epoch_ctx()`; intra-epoch it never changes.
+    /// Epoch-scoped state (features, bank/SVM stake contexts, rent, epoch number),
+    /// swapped atomically at an epoch boundary. Readers go through `epoch_ctx()`;
+    /// intra-epoch it never changes.
     epoch: RwLock<Arc<EpochContext>>,
-    /// Source of the next epoch's frozen stakes + leaders, and the hook that
-    /// extends shred sigverify at a boundary. Wired by the binary before the feed
-    /// starts (`set_epoch_source`); `None` means "no epoch-advance support", so
-    /// `advance_epoch` returns false and the feed clean-halts at the boundary
-    /// (the pre-epoch-boundary behavior).
+    /// Shared frozen stake catalog. Construction and every dormant boundary
+    /// advance require both the bank epoch and leader-schedule epoch contexts.
+    epoch_stake_catalog: EpochStakeCatalog,
+    /// Manifest-restored Agave stake cache. `None` keeps fixtures and callers
+    /// that do not yet supply a manifest stake seed on the boundary-disabled
+    /// path.
+    stakes_cache: Option<Arc<ReplayStakesCache>>,
+    /// The cache is usable only after the durable post-snapshot delta has been
+    /// folded into its manifest seed.
+    stakes_cache_ready: AtomicBool,
+    stakes_cache_seed_slot: Slot,
+    /// Source/coordinator for frozen stakes, generated artifact persistence, and
+    /// shred-sigverify schedule publication. Wired before the feed starts;
+    /// absence makes boundary preflight fail closed.
     epoch_source: Option<Arc<dyn EpochSource>>,
     epoch_schedule: EpochSchedule,
     /// Running total lamport supply — seeded from the manifest/checkpoint and
@@ -497,6 +530,10 @@ pub(crate) struct EntryExec {
     /// oracle (Agave `bank_utils::find_and_send_votes`: failed/fees-only votes
     /// never count toward cluster truth).
     pub(crate) successful_tx_indices: Vec<usize>,
+    /// Agave `Bank::update_stakes_cache` input in transaction/account order:
+    /// every message account loaded by a successful executed transaction.
+    /// Failed executions and fees-only results contribute no entries.
+    stake_cache_updates: Vec<(Pubkey, AccountSharedData)>,
     pub(crate) check_ns: u64,
     pub(crate) svm_ns: u64,
     /// Phase 0: nanoseconds of `svm_ns` spent in the store load path (the SVM
@@ -535,15 +572,64 @@ impl ReplayDriver {
         store: Arc<OverlayStore>,
         clock: Clock,
         epoch_schedule: EpochSchedule,
-        epoch_total_stake: u64,
+        epoch_stake_catalog: EpochStakeCatalog,
+        stakes_cache: Option<Arc<ReplayStakesCache>>,
         seed: DriverSeed,
     ) -> Self {
         let slot = clock.slot;
         let epoch = clock.epoch;
+        assert_eq!(
+            epoch_stake_catalog.epoch_schedule(),
+            &epoch_schedule,
+            "replay epoch schedule must match the epoch stake catalog"
+        );
+        let leader_schedule_epoch = epoch_schedule.get_leader_schedule_epoch(slot);
+        let bank_stakes = epoch_stake_catalog
+            .get(epoch)
+            .unwrap_or_else(|| panic!("epoch stake catalog has no bank context for epoch {epoch}"));
+        let svm_stakes = epoch_stake_catalog
+            .get(leader_schedule_epoch)
+            .unwrap_or_else(|| {
+                panic!(
+                    "epoch stake catalog has no SVM context for leader-schedule epoch \
+                     {leader_schedule_epoch} at slot {slot}"
+                )
+            });
+        let seed_stakes: HashMap<Pubkey, u64> = match &seed {
+            DriverSeed::Manifest(seed) => seed
+                .epoch_stakes
+                .iter()
+                .map(|(vote_pubkey, (stake, ()))| (*vote_pubkey, *stake))
+                .collect(),
+            DriverSeed::Resume(resume) => resume
+                .epoch_stakes
+                .iter()
+                .map(|(vote_pubkey, (stake, ()))| (*vote_pubkey, *stake))
+                .collect(),
+        };
+        assert_eq!(
+            &seed_stakes,
+            bank_stakes.stakes().as_ref(),
+            "driver seed epoch-stakes must exactly match catalog epoch {epoch}"
+        );
+        let bank_epoch_stakes: HashMap<Pubkey, (u64, ())> = bank_stakes
+            .stakes()
+            .iter()
+            .map(|(vote_pubkey, stake)| (*vote_pubkey, (*stake, ())))
+            .collect();
 
         // Real features active at the snapshot epoch — `all_enabled` would
         // activate not-yet-live features and diverge execution from the cluster.
         let feature_set = features::active_feature_set(&store, slot);
+        let new_warmup_cooldown_rate_epoch =
+            feature_set.new_warmup_cooldown_rate_epoch(&epoch_schedule);
+        if let Some(cache) = &stakes_cache {
+            // Agave refreshes the deserialized delegation accounting only after
+            // the active FeatureSet is available (`Bank::finish_init`). This
+            // must precede durable-delta mutation replay so removals subtract
+            // stake calculated with the same rate.
+            cache.refresh_delegated_stakes(new_warmup_cooldown_rate_epoch);
+        }
         let svm_feature_set = feature_set.runtime_features();
 
         // Sanitize params from the real feature set (agave bank.rs:5060-5099):
@@ -633,11 +719,11 @@ impl ReplayDriver {
                 self_check(&accumulator, &seed);
                 let mut bank_hashes = HashMap::new();
                 bank_hashes.insert(seed.snapshot_slot, seed.bank_hash);
-                let vote_timestamps = seed_vote_timestamps(&store, &seed.epoch_stakes);
+                let vote_timestamps = seed_vote_timestamps(&store, &bank_epoch_stakes);
                 BankHashState {
                     accumulator,
                     bank_hashes,
-                    epoch_stakes: seed.epoch_stakes,
+                    epoch_stakes: bank_epoch_stakes,
                     leaders: seed.leaders,
                     vote_timestamps,
                     fee_collector: FeeCollector::default(),
@@ -664,11 +750,11 @@ impl ReplayDriver {
                     bank_hashes.contains_key(&resume.resume_slot),
                     "resumed chain must contain the checkpoint slot's hash"
                 );
-                let vote_timestamps = seed_vote_timestamps(&store, &resume.epoch_stakes);
+                let vote_timestamps = seed_vote_timestamps(&store, &bank_epoch_stakes);
                 BankHashState {
                     accumulator,
                     bank_hashes,
-                    epoch_stakes: resume.epoch_stakes,
+                    epoch_stakes: bank_epoch_stakes,
                     leaders: resume.leaders,
                     vote_timestamps,
                     fee_collector: FeeCollector::default(),
@@ -685,8 +771,10 @@ impl ReplayDriver {
             feature_set: Arc::new(feature_set),
             svm_feature_set,
             sanitize: Arc::new(sanitize),
-            epoch_total_stake,
+            bank_stakes,
+            svm_stakes,
             rent,
+            new_warmup_cooldown_rate_epoch,
         };
 
         Self {
@@ -694,6 +782,10 @@ impl ReplayDriver {
             processor: RwLock::new(processor),
             fork_graph,
             epoch: RwLock::new(Arc::new(epoch_ctx)),
+            epoch_stake_catalog,
+            stakes_cache,
+            stakes_cache_ready: AtomicBool::new(false),
+            stakes_cache_seed_slot: slot,
             epoch_source: None,
             epoch_schedule,
             capitalization: AtomicU64::new(capitalization),
@@ -711,38 +803,301 @@ impl ReplayDriver {
         }
     }
 
-    /// Wire the epoch-advance source before the feed starts (single-threaded
-    /// setup). NOTE (P0-6 containment): the feed no longer calls `advance_epoch`
-    /// at all — it halts cleanly BEFORE any boundary attempt (no boundary bank
-    /// hash has ever matched). The source stays wired for the future `wip-epoch`
-    /// line, which re-enables the advance once the boundary write set is complete.
+    /// Wire the epoch coordinator before the feed starts (single-threaded setup).
     pub fn set_epoch_source(&mut self, source: Arc<dyn EpochSource>) {
         self.epoch_source = Some(source);
     }
 
+    /// Fold the current durable post-snapshot delta into the manifest-restored
+    /// stake cache. Call exactly once after construction and before the feed can
+    /// move replay beyond the seed slot. Live values include every owner so
+    /// Agave's owner-directed replacement behavior is preserved; tombstones are
+    /// explicit because their former owner is no longer available.
+    pub fn initialize_stakes_cache_from_durable_delta(
+        &self,
+        live_accounts: impl IntoIterator<Item = (Pubkey, AccountSharedData)>,
+        tombstones: impl IntoIterator<Item = Pubkey>,
+        checkpoint_blob: Option<&[u8]>,
+    ) -> Result<(), String> {
+        let Some(cache) = &self.stakes_cache else {
+            return Ok(());
+        };
+        assert_eq!(
+            self.current_slot(),
+            self.stakes_cache_seed_slot,
+            "stake cache durable-delta initialization must run before replay moves from slot {}",
+            self.stakes_cache_seed_slot,
+        );
+        assert!(
+            !self.stakes_cache_ready.load(Ordering::Acquire),
+            "stake cache durable-delta initialization may run only once"
+        );
+
+        for (pubkey, account) in live_accounts {
+            cache.check_and_store(&pubkey, &account, self.new_warmup_cooldown_rate_epoch());
+        }
+        for pubkey in tombstones {
+            cache.apply_tombstone(&pubkey, self.new_warmup_cooldown_rate_epoch());
+        }
+        let expected_epoch = self.epoch_ctx().epoch;
+        if let Some(blob) = checkpoint_blob {
+            let durable_stake_history =
+                read_sysvar::<StakeHistory>(&self.store, &sysvar::stake_history::id());
+            cache.restore_checkpoint(
+                blob,
+                self.current_slot(),
+                expected_epoch,
+                &durable_stake_history,
+                self.new_warmup_cooldown_rate_epoch(),
+            )?;
+        } else {
+            if cache.epoch() != expected_epoch {
+                return Err(format!(
+                    "durable Clock epoch {expected_epoch} differs from manifest stake-cache \
+                     epoch {} but checkpoint section {} is absent",
+                    cache.epoch(),
+                    crate::stakes::CHECKPOINT_SECTION,
+                ));
+            }
+            cache.refresh_delegated_stakes(self.new_warmup_cooldown_rate_epoch());
+        }
+        self.stakes_cache_ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// True only when a cache was supplied and its durable delta has been folded.
+    pub fn stakes_cache_ready(&self) -> bool {
+        self.stakes_cache.is_some() && self.stakes_cache_ready.load(Ordering::Acquire)
+    }
+
+    /// Current `(vote_accounts, stake_accounts)` cache counts for startup logs
+    /// and future epoch-boundary preflight.
+    pub fn stakes_cache_counts(&self) -> Option<(usize, usize)> {
+        self.stakes_cache
+            .as_ref()
+            .map(|cache| (cache.vote_account_count(), cache.stake_account_count()))
+    }
+
+    /// Agave does not serialize its million-entry partitioned reward plan in a
+    /// snapshot. It reconstructs the remaining stake rewards from the durable
+    /// active EpochRewards sysvar, the restored StakesCache, and frozen epoch
+    /// vote-account snapshots (`recalculate_partitioned_rewards_if_active`).
+    pub fn restore_partitioned_rewards_if_active(&self) -> Result<(), String> {
+        let epoch_rewards_id = sysvar::epoch_rewards::id();
+        let epoch_rewards = self
+            .store
+            .get(&epoch_rewards_id)
+            .map_err(|error| format!("read EpochRewards sysvar: {error}"))?
+            .map(|account| {
+                bincode::deserialize::<EpochRewards>(account.account.data())
+                    .map_err(|error| format!("deserialize EpochRewards sysvar: {error}"))
+            })
+            .transpose()?;
+        let Some(epoch_rewards) = epoch_rewards else {
+            *self.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
+            return Ok(());
+        };
+        if !epoch_rewards.active {
+            *self.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
+            return Ok(());
+        }
+
+        let cache = self.ready_stakes_cache().ok_or_else(|| {
+            "active EpochRewards requires a restored replay stake cache".to_string()
+        })?;
+        let source = self.epoch_source.as_ref().ok_or_else(|| {
+            "active EpochRewards requires frozen epoch vote-account snapshots".to_string()
+        })?;
+        let feature_set = self.epoch_ctx().feature_set.clone();
+        if feature_set.is_active(&agave_feature_set::stake_minimum_delegation_for_rewards::id()) {
+            return Err(
+                "active EpochRewards uses stake_minimum_delegation_for_rewards, which is not \
+                 ported"
+                    .into(),
+            );
+        }
+
+        let current_epoch = cache.epoch();
+        let rewarded_epoch = current_epoch.saturating_sub(1);
+        let distribution_epoch = self
+            .epoch_schedule
+            .get_leader_schedule_epoch(self.current_slot());
+        let distribution_accounts =
+            source
+                .epoch_vote_accounts(distribution_epoch)
+                .ok_or_else(|| {
+                    format!(
+                        "active EpochRewards lacks frozen distribution vote accounts for epoch \
+                     {distribution_epoch}"
+                    )
+                })?;
+        let distribution_vote_accounts: HashMap<Pubkey, VoteAccount> = distribution_accounts
+            .into_iter()
+            .map(|(pubkey, account)| {
+                VoteAccount::try_from(account)
+                    .map(|vote_account| (pubkey, vote_account))
+                    .map_err(|_| {
+                        format!(
+                            "invalid frozen distribution vote account {pubkey} for epoch \
+                             {distribution_epoch}"
+                        )
+                    })
+            })
+            .collect::<Result<_, _>>()?;
+
+        let commission_in_bps =
+            feature_set.is_active(&agave_feature_set::commission_rate_in_basis_points::id());
+        let commissions_for = |epoch: Epoch| -> Result<HashMap<Pubkey, u16>, String> {
+            source
+                .epoch_vote_accounts(epoch)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(pubkey, account)| {
+                    VoteAccount::try_from(account)
+                        .map(|vote_account| {
+                            (
+                                pubkey,
+                                rewards::commission_bps(
+                                    vote_account.vote_state_view(),
+                                    commission_in_bps,
+                                ),
+                            )
+                        })
+                        .map_err(|_| {
+                            format!(
+                                "invalid frozen commission vote account {pubkey} for epoch {epoch}"
+                            )
+                        })
+                })
+                .collect()
+        };
+        let delay_commission =
+            feature_set.is_active(&agave_feature_set::delay_commission_updates::id());
+        let snapshot_commissions = if delay_commission {
+            commissions_for(rewarded_epoch)?
+        } else {
+            HashMap::new()
+        };
+        let rewarded_commissions = if delay_commission {
+            commissions_for(current_epoch)?
+        } else {
+            HashMap::new()
+        };
+
+        let point_value = PointValue {
+            rewards: epoch_rewards.total_rewards,
+            points: epoch_rewards.total_points,
+        };
+        let history = cache.history();
+        let new_rate = feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
+        let mut all_stake_rewards = Vec::new();
+        for (stake_pubkey, (_account, state)) in cache.stake_accounts() {
+            let StakeStateV2::Stake(_meta, stake, _flags) = &state else {
+                continue;
+            };
+            let vote_pubkey = stake.delegation.voter_pubkey;
+            let Some(vote_account) = distribution_vote_accounts.get(&vote_pubkey) else {
+                continue;
+            };
+            let vote_state = vote_account.vote_state_view();
+            let commission_bps = if delay_commission {
+                rewards::delayed_commission_bps(
+                    &snapshot_commissions,
+                    &rewarded_commissions,
+                    &vote_pubkey,
+                    rewards::commission_bps(vote_state, commission_in_bps),
+                )
+            } else {
+                rewards::commission_bps(vote_state, commission_in_bps)
+            };
+            let Some(redeemed) = rewards::redeem_rewards(
+                rewarded_epoch,
+                &state,
+                commission_bps,
+                DelegatedVoteState::from(vote_state),
+                &point_value,
+                &history,
+                new_rate,
+            ) else {
+                continue;
+            };
+            all_stake_rewards.push(StakeRewardItem {
+                stake_pubkey,
+                new_stake: redeemed.stake,
+                stake_reward: redeemed.staker_rewards,
+                commission_bps,
+            });
+        }
+
+        let num_partitions = usize::try_from(epoch_rewards.num_partitions)
+            .map_err(|_| "EpochRewards num_partitions does not fit usize".to_string())?;
+        if num_partitions == 0 {
+            return Err("active EpochRewards has zero partitions".into());
+        }
+        let distribution_end = epoch_rewards
+            .distribution_starting_block_height
+            .checked_add(epoch_rewards.num_partitions)
+            .ok_or_else(|| "EpochRewards distribution block-height overflow".to_string())?;
+        let next_block_height = self.block_height().saturating_add(1);
+        if next_block_height < epoch_rewards.distribution_starting_block_height
+            || next_block_height >= distribution_end
+        {
+            return Err(format!(
+                "active EpochRewards range [{}, {distribution_end}) does not contain next block \
+                 height {next_block_height}",
+                epoch_rewards.distribution_starting_block_height,
+            ));
+        }
+        let partitions = rewards::hash_rewards_into_partitions(
+            all_stake_rewards
+                .iter()
+                .enumerate()
+                .map(|(index, reward)| (index, reward.stake_pubkey)),
+            &epoch_rewards.parent_blockhash,
+            num_partitions,
+        );
+        let remaining_rewards = all_stake_rewards.len();
+        *self.reward_status.lock().unwrap() =
+            crate::rewards::RewardStatus::Active(crate::rewards::ActiveRewards {
+                distribution_starting_block_height: epoch_rewards
+                    .distribution_starting_block_height,
+                parent_blockhash: epoch_rewards.parent_blockhash,
+                num_partitions,
+                all_stake_rewards,
+                partitions: Some(partitions),
+                total_points: epoch_rewards.total_points,
+                total_rewards: epoch_rewards.total_rewards,
+                distributed_rewards: epoch_rewards.distributed_rewards,
+            });
+        tracing::info!(
+            current_epoch,
+            rewarded_epoch,
+            distribution_epoch,
+            remaining_rewards,
+            num_partitions,
+            next_block_height,
+            "restored active partitioned epoch rewards",
+        );
+        Ok(())
+    }
+
     /// Cross into `new_epoch`: recompute all epoch-scoped state (feature set,
-    /// sanitize params, runtime environments + builtins, epoch stakes/total,
-    /// leaders) and extend shred sigverify, then swap it in atomically. Returns
-    /// `false` when the advance is not possible (no source wired, or the source
-    /// can't produce the epoch's stakes) — the feed then clean-halts, exactly as
-    /// before. Called by the feed BETWEEN slots (no execute in flight), the same
-    /// invariant `prepare_slot`'s `new_from` swap relies on.
+    /// sanitize params, runtime environments + builtins, distinct bank/SVM stake
+    /// contexts, leaders) and extend shred sigverify, then swap it in atomically.
+    /// Returns `false` when the replay stake cache is not ready or the source,
+    /// bank epoch context, or leader-schedule epoch context is unavailable.
+    /// Called BETWEEN slots (no execute in flight), the same invariant
+    /// `prepare_slot`'s `new_from` swap relies on.
     ///
-    /// NOTE (fidelity): partitioned rewards (E2 incl. the E2b commission
-    /// snapshot) are applied, but the boundary write set is still incomplete —
-    /// the `StakeHistory` sysvar write is missing (the 1000→1001 live mismatch,
-    /// audit P0-6A) and feature-activation writes (E3) are unported, so the
-    /// first new-epoch slot's bank hash diverges and the vote oracle halts
-    /// fatally. Also P0-6B: this swap rotates DRIVER-internal state only — the
-    /// oracle, fork choice, and gossip-tip estimator keep the startup epoch's
-    /// stakes (no update API), and the SVM epoch-stake callbacks still return
-    /// trait defaults. No epoch-boundary bank hash has ever matched; full
-    /// support is the `wip-epoch` line.
-    ///
-    /// UNCALLED on the core line (P0-6 containment): the feed halts cleanly
-    /// BEFORE any boundary attempt (`feed.rs::halt_at_epoch_boundary`) instead
-    /// of invoking this. Kept (with its E0–E2 machinery) for `wip-epoch`.
-    pub fn advance_epoch(&self, new_epoch: u64) -> bool {
+    /// Boundary preflight remains fail-closed: pending feature transitions,
+    /// Alpenglow, VAT, custom commission collectors, missing durable stake state,
+    /// or unavailable frozen contexts return false before account mutation. No
+    /// epoch-boundary bank hash has yet been live-validated on this candidate.
+    pub fn advance_epoch(&self, boundary_slot: Slot) -> bool {
+        let new_epoch = self.epoch_schedule.get_epoch(boundary_slot);
+        if !self.stakes_cache_ready() {
+            return false;
+        }
         let Some(source) = self.epoch_source.clone() else {
             return false;
         };
@@ -750,12 +1105,79 @@ impl ReplayDriver {
             return false;
         };
 
-        let first_slot = self.epoch_schedule.get_first_slot_in_epoch(new_epoch);
-        // Real feature set as of the new epoch's first slot. Feature ACTIVATION
-        // writes at the boundary are Phase 3; here we recompute from the store's
-        // current feature accounts (the pre-activation baseline), which is correct
-        // for every feature already active at the snapshot.
-        let feature_set = features::active_feature_set(&self.store, first_slot);
+        let leader_schedule_epoch = self.epoch_schedule.get_leader_schedule_epoch(boundary_slot);
+        let Some(bank_stakes) = self.epoch_stake_catalog.get(new_epoch) else {
+            return false;
+        };
+        let (feature_set, pending_features) =
+            features::active_feature_set_with_pending(&self.store, boundary_slot, true);
+        if !pending_features.is_empty() {
+            tracing::warn!(
+                new_epoch,
+                boundary_slot,
+                ?pending_features,
+                "epoch boundary has pending feature activations whose account/program \
+                 transitions are not yet ported",
+            );
+            return false;
+        }
+        if feature_set.is_active(&agave_feature_set::alpenglow::id()) {
+            tracing::warn!(
+                new_epoch,
+                boundary_slot,
+                "Alpenglow boundary is unsupported"
+            );
+            return false;
+        }
+        if feature_set.is_active(&agave_feature_set::validator_admission_ticket::id()) {
+            tracing::warn!(
+                new_epoch,
+                boundary_slot,
+                "validator-admission-ticket filtering is unsupported"
+            );
+            return false;
+        }
+        if feature_set.is_active(&agave_feature_set::custom_commission_collector::id()) {
+            tracing::warn!(
+                new_epoch,
+                boundary_slot,
+                "custom commission collectors are unsupported"
+            );
+            return false;
+        }
+        let new_warmup_cooldown_rate_epoch =
+            feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
+        let cache = self
+            .stakes_cache
+            .as_ref()
+            .expect("stakes_cache_ready requires a cache");
+        let (stake_history, vote_accounts, delegated_stakes) =
+            cache.calculate_activated_stake(new_epoch, new_warmup_cooldown_rate_epoch);
+        if self
+            .epoch_stake_catalog
+            .get(leader_schedule_epoch)
+            .is_none()
+        {
+            let frozen_vote_accounts = vote_accounts
+                .iter()
+                .map(|(&pubkey, (stake, vote_account))| {
+                    (pubkey, (*stake, vote_account.account().clone()))
+                })
+                .collect();
+            if let Err(error) = source.publish_epoch(leader_schedule_epoch, frozen_vote_accounts) {
+                tracing::error!(
+                    new_epoch,
+                    leader_schedule_epoch,
+                    %error,
+                    "failed to publish generated future epoch stakes",
+                );
+                return false;
+            }
+        }
+        let Some(svm_stakes) = self.epoch_stake_catalog.get(leader_schedule_epoch) else {
+            return false;
+        };
+        cache.activate_epoch(new_epoch, stake_history, vote_accounts, delegated_stakes);
         let svm_feature_set = feature_set.runtime_features();
         let sanitize = derive_sanitize(&feature_set);
 
@@ -771,12 +1193,18 @@ impl ReplayDriver {
             register_builtins(&proc, &feature_set);
         }
 
-        // Update replay-side epoch stakes, reseed the WS1 vote-timestamp map for
-        // the new epoch's vote set, and extend the fee-recipient leader map.
+        // Update replay-side BANK epoch stakes, reseed the WS1 vote-timestamp map
+        // for that vote set, and extend the fee-recipient leader map. The SVM
+        // context remains deliberately distinct below.
         {
-            let vote_timestamps = seed_vote_timestamps(&self.store, &stakes.vote_stakes);
+            let epoch_stakes: HashMap<Pubkey, (u64, ())> = bank_stakes
+                .stakes()
+                .iter()
+                .map(|(vote_pubkey, stake)| (*vote_pubkey, (*stake, ())))
+                .collect();
+            let vote_timestamps = seed_vote_timestamps(&self.store, &epoch_stakes);
             let mut bh = lock_recover(&self.bankhash);
-            bh.epoch_stakes = stakes.vote_stakes;
+            bh.epoch_stakes = epoch_stakes;
             bh.vote_timestamps = vote_timestamps;
             let mut leaders = (*bh.leaders).clone();
             leaders.extend(stakes.leaders);
@@ -792,8 +1220,10 @@ impl ReplayDriver {
             feature_set: Arc::new(feature_set),
             svm_feature_set,
             sanitize: Arc::new(sanitize),
-            epoch_total_stake: stakes.total_stake,
+            bank_stakes,
+            svm_stakes,
             rent,
+            new_warmup_cooldown_rate_epoch,
         };
         *self.epoch.write().unwrap() = Arc::new(ctx);
 
@@ -802,8 +1232,10 @@ impl ReplayDriver {
 
         tracing::info!(
             new_epoch,
-            first_slot,
-            epoch_total_stake = self.epoch_ctx().epoch_total_stake,
+            boundary_slot,
+            leader_schedule_epoch,
+            bank_epoch_total_stake = self.epoch_ctx().bank_stakes.total_stake().get(),
+            svm_epoch_total_stake = self.epoch_ctx().svm_stakes.total_stake().get(),
             "advanced replay across the epoch boundary",
         );
         true
@@ -814,6 +1246,10 @@ impl ReplayDriver {
     /// boundary swap takes the write lock between slots.
     fn epoch_ctx(&self) -> Arc<EpochContext> {
         self.epoch.read().unwrap().clone()
+    }
+
+    fn new_warmup_cooldown_rate_epoch(&self) -> Option<Epoch> {
+        self.epoch_ctx().new_warmup_cooldown_rate_epoch
     }
 
     /// Current running total lamport supply (capitalization).
@@ -845,11 +1281,9 @@ impl ReplayDriver {
         (self.ticks_per_slot, self.hashes_per_tick)
     }
 
-    /// If `slot` falls in an epoch AFTER the one bm was built for, return that
-    /// epoch — bm cannot replay it (the leader schedule / `FeatureSet` /
-    /// `epoch_stakes` / `rent` are frozen for the snapshot epoch, so its shreds
-    /// won't even sigverify). `None` means the slot is within the supported epoch.
-    /// The feed uses this to halt CLEANLY at an epoch boundary instead of wedging.
+    /// If `slot` is beyond the currently installed driver epoch, return its
+    /// epoch. The feed then runs boundary preflight and either advances exactly
+    /// once for the selected produced child or clean-halts before taking it.
     pub fn epoch_beyond_support(&self, slot: Slot) -> Option<u64> {
         let epoch = self.epoch_schedule.get_epoch(slot);
         (epoch > self.epoch_ctx().epoch).then_some(epoch)
@@ -886,19 +1320,20 @@ impl ReplayDriver {
             .expect("bank-hash chain is seeded with at least the snapshot/checkpoint slot")
     }
 
-    /// Frozen `(vote_pubkey → delegated_stake)` + total active stake for the
-    /// snapshot epoch, feeding the oracle's + fork choice's stake-weighted
-    /// DUPLICATE_THRESHOLD check. The total is the manifest's frozen
-    /// `epoch_total_stake`, the same denominator agave uses for duplicate
-    /// confirmation.
+    /// Frozen `(vote_pubkey → delegated_stake)` + total active stake for the bank
+    /// epoch E, feeding the oracle's + fork choice's stake-weighted
+    /// DUPLICATE_THRESHOLD check. This deliberately does not use Agave's
+    /// leader-schedule-epoch `current_epoch_stakes()` SVM context.
     pub fn epoch_stake_weights(&self) -> (HashMap<Pubkey, u64>, u64) {
-        let bh = lock_recover(&self.bankhash);
-        let weights = bh
-            .epoch_stakes
-            .iter()
-            .map(|(vote_pubkey, (stake, _))| (*vote_pubkey, *stake))
-            .collect();
-        (weights, self.epoch_ctx().epoch_total_stake)
+        let ec = self.epoch_ctx();
+        (
+            ec.bank_stakes.stakes().as_ref().clone(),
+            ec.bank_stakes.total_stake().get(),
+        )
+    }
+
+    pub fn epoch_stake_catalog(&self) -> EpochStakeCatalog {
+        self.epoch_stake_catalog.clone()
     }
 
     /// Synthesize the per-slot sysvars for `slot`, mix them into the lattice,
@@ -906,10 +1341,17 @@ impl ReplayDriver {
     /// BEFORE the slot's transactions execute (mirrors agave's
     /// `prepare_for_block_execution` / sysvar updates in `new_from_parent`).
     pub fn prepare_slot(&self, slot: Slot, parent_slot: Slot) -> Result<(), OverlayError> {
-        let writes = self.advance_sysvars(slot, parent_slot);
-        // Non-SVM sysvar writes: no `inspect_account` capture, so the parent
-        // value comes from `store.get` (a handful per slot).
-        self.apply_writes(slot, writes, None)?;
+        self.begin_slot();
+        let epoch = self.epoch_schedule.get_epoch(slot);
+        let parent_epoch = self.epoch_schedule.get_epoch(parent_slot);
+
+        // Agave constructs the child processor at (slot, epoch) before any
+        // boundary transition or bank-construction account write.
+        {
+            let mut guard = self.processor.write().unwrap();
+            let advanced = guard.new_from(slot, epoch);
+            *guard = advanced;
+        }
 
         // Epoch-boundary partitioned rewards (agave `process_new_epoch`'s
         // `begin_partitioned_rewards` + `distribute_partitioned_epoch_rewards`, run
@@ -920,25 +1362,64 @@ impl ReplayDriver {
         // context was already swapped to the new epoch by the feed's
         // `advance_epoch` (which also extended shred sigverify — a precondition for
         // the boundary block to have arrived at all).
-        let epoch = self.epoch_schedule.get_epoch(slot);
-        let parent_epoch = self.epoch_schedule.get_epoch(parent_slot);
         if epoch > parent_epoch {
             self.begin_partitioned_rewards(parent_epoch, slot)?;
         }
         self.distribute_partitioned_epoch_rewards(slot)?;
 
-        // Advance the SVM processor's internal (slot, epoch) to this slot. The
-        // processor's slot is private and set once at construction, so the only
-        // way to move it forward (keeping the shared program cache via Arc) is to
-        // rebuild via `new_from`. Without this the bpf-loader deploy/upgrade
-        // path's `assert_eq!(clock.slot, program_cache_for_tx_batch.slot())`
-        // panics, and the program cache's effective-slot gating stays frozen.
-        {
-            let mut guard = self.processor.write().unwrap();
-            let advanced = guard.new_from(slot, epoch);
-            *guard = advanced;
+        // Agave writes SlotHashes, boundary-only StakeHistory, then Clock after
+        // epoch processing and this block's partition distribution.
+        let mut writes = self.advance_sysvars(slot, parent_slot);
+        assert_eq!(writes.len(), 2, "SlotSysvars::advance write shape changed");
+        let clock = writes.pop().expect("clock write");
+        let slot_hashes = writes.pop().expect("SlotHashes write");
+        self.apply_writes(slot, vec![slot_hashes], None)?;
+        if epoch > parent_epoch {
+            self.write_stake_history(slot)?;
         }
+        self.apply_writes(slot, vec![clock], None)?;
         self.refresh_sysvar_cache();
+        Ok(())
+    }
+
+    fn begin_slot(&self) {
+        let mut bh = lock_recover(&self.bankhash);
+        bh.fee_collector.reset();
+        bh.signature_count = 0;
+        bh.touched.clear();
+        bh.slot_initial.clear();
+        bh.slot_final.clear();
+    }
+
+    fn write_stake_history(&self, slot: Slot) -> Result<(), OverlayError> {
+        let cache = self
+            .ready_stakes_cache()
+            .expect("epoch boundary requires a restored replay stake cache");
+        let history = cache.history();
+        let id = sysvar::stake_history::id();
+        let template = self
+            .store
+            .get(&id)?
+            .unwrap_or_else(|| panic!("required StakeHistory sysvar {id} is absent"))
+            .account;
+        let account = crate::sysvars::sysvar_account(
+            &template,
+            &history,
+            StakeHistory::size_of(),
+            &self.epoch_ctx().rent,
+        );
+        match account.lamports().cmp(&template.lamports()) {
+            std::cmp::Ordering::Greater => {
+                self.capitalization
+                    .fetch_add(account.lamports() - template.lamports(), Ordering::Relaxed);
+            }
+            std::cmp::Ordering::Less => {
+                self.capitalization
+                    .fetch_sub(template.lamports() - account.lamports(), Ordering::Relaxed);
+            }
+            std::cmp::Ordering::Equal => {}
+        }
+        self.apply_writes(slot, vec![(id, account)], None)?;
         Ok(())
     }
 
@@ -970,17 +1451,13 @@ impl ReplayDriver {
     /// `create_account` (bincode-serialize into a zero-filled buffer, sysvar
     /// owner, lamports = `max(rent_min(len), inherited)`).
     fn build_epoch_rewards_account(&self, epoch_rewards: &EpochRewards) -> AccountSharedData {
-        let serialized = bincode::serialize(epoch_rewards).expect("serialize EpochRewards");
         let template = read_sysvar_account(&self.store, &sysvar::epoch_rewards::id());
-        let inherited_lamports = template.lamports().max(1);
-        let lamports = self
-            .epoch_ctx()
-            .rent
-            .minimum_balance(serialized.len())
-            .max(inherited_lamports);
-        let mut account = AccountSharedData::new(lamports, serialized.len(), &sysvar::id());
-        account.set_data_from_slice(&serialized);
-        account
+        crate::sysvars::sysvar_account(
+            &template,
+            epoch_rewards,
+            solana_epoch_rewards::SIZE,
+            &self.epoch_ctx().rent,
+        )
     }
 
     /// agave `begin_partitioned_rewards` (`calculation.rs:107`): at the first slot
@@ -1004,9 +1481,6 @@ impl ReplayDriver {
 
         let ec = self.epoch_ctx();
         let feature_set = ec.feature_set.clone();
-        let stake_id = solana_sdk_ids::stake::id();
-        let vote_id = solana_sdk_ids::vote::id();
-
         // Fidelity guard (fail loud, never silently diverge): agave's
         // `filter_stake_delegations` (SIMD, `stake_minimum_delegation_for_rewards`)
         // drops sub-`max(min_delegation,1 SOL)` stakes from rewards
@@ -1021,21 +1495,23 @@ impl ReplayDriver {
              not ported; reward calc would diverge (agave calculation.rs:379)"
         );
 
-        // Enumerate every stake + vote account as of the end of the rewarded epoch.
-        let accounts = self.store.accounts_by_owner(&[stake_id, vote_id])?;
-        let mut vote_accounts: HashMap<Pubkey, VoteAccount> = HashMap::new();
-        let mut stake_accounts: Vec<(Pubkey, StakeStateV2)> = Vec::new();
-        for (pk, acct) in accounts {
-            if acct.owner() == &vote_id {
-                if let Ok(va) = VoteAccount::try_from(acct) {
-                    vote_accounts.insert(pk, va);
-                }
-            } else if let Ok(state) = bincode::deserialize::<StakeStateV2>(acct.data()) {
-                stake_accounts.push((pk, state));
-            }
-        }
-
-        let stake_history = read_sysvar::<StakeHistory>(&self.store, &sysvar::stake_history::id());
+        // Agave calculates rewards from the live StakesCache after computing and
+        // activating the new epoch bundle, not from an owner scan of AccountsDb.
+        // That distinction preserves its owner-transition stale-entry semantics.
+        let cache = self
+            .ready_stakes_cache()
+            .expect("epoch rewards require a restored replay stake cache");
+        let vote_accounts: HashMap<Pubkey, VoteAccount> = cache
+            .vote_accounts()
+            .into_iter()
+            .map(|(pubkey, (_stake, vote_account))| (pubkey, vote_account))
+            .collect();
+        let stake_accounts: Vec<(Pubkey, StakeStateV2)> = cache
+            .stake_accounts()
+            .into_iter()
+            .map(|(pubkey, (_account, state))| (pubkey, state))
+            .collect();
+        let stake_history = cache.history();
         let new_rate = feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
         let commission_in_bps =
             feature_set.is_active(&agave_feature_set::commission_rate_in_basis_points::id());
@@ -1116,14 +1592,21 @@ impl ReplayDriver {
             self.epoch_schedule.get_slots_in_epoch(rewarded_epoch),
             self.slots_per_year,
         );
-        let point_value = PointValue {
-            rewards: rewards::inflation_validator_rewards(
-                &self.inflation,
-                capitalization,
-                slot_in_year,
-                epoch_dur,
-            ),
-            points: total_points,
+        let point_value = if total_points == 0 {
+            PointValue {
+                rewards: 0,
+                points: 0,
+            }
+        } else {
+            PointValue {
+                rewards: rewards::inflation_validator_rewards(
+                    &self.inflation,
+                    capitalization,
+                    slot_in_year,
+                    epoch_dur,
+                ),
+                points: total_points,
+            }
         };
 
         // Redeem each stake: staker reward deferred, voter reward accrued to the
@@ -1182,15 +1665,15 @@ impl ReplayDriver {
         let mut writes: Vec<(Pubkey, AccountSharedData)> = Vec::new();
         let mut total_commissions: u64 = 0;
         for (vote_pubkey, commission) in &commissions {
-            let va = vote_accounts
-                .get(vote_pubkey)
-                .expect("vote account present");
-            let mut acct: AccountSharedData = va.clone().into();
-            let new_lamports = acct
-                .lamports()
-                .checked_add(*commission)
-                .expect("vote commission credit overflow");
-            acct.set_lamports(new_lamports);
+            // Agave deliberately reloads the CURRENT commission destination
+            // after epoch-stake generation (and possible VAT writes) instead of
+            // storing the earlier reward-calculation snapshot.
+            let Some(mut acct) = self.store.get(vote_pubkey)?.map(|entry| entry.account) else {
+                continue;
+            };
+            if acct.checked_add_lamports(*commission).is_err() {
+                continue;
+            }
             writes.push((*vote_pubkey, acct));
             total_commissions = total_commissions.saturating_add(*commission);
         }
@@ -1200,9 +1683,14 @@ impl ReplayDriver {
         // Partition count + distribution schedule (agave get_reward_distribution_num_blocks;
         // mainnet is past warmup so the warmup-forces-1 branch is omitted).
         let slots_per_epoch = self.epoch_schedule.get_slots_in_epoch(current_epoch);
-        let num_partitions =
+        let num_partitions = if self.epoch_schedule.warmup
+            && current_epoch < self.epoch_schedule.first_normal_epoch
+        {
+            1
+        } else {
             rewards::reward_distribution_num_blocks(all_stake_rewards.len(), slots_per_epoch)
-                as usize;
+                as usize
+        };
         // agave (partitioned_epoch_rewards/calculation.rs:118):
         //   distribution_starting_block_height = self.block_height() + REWARD_CALCULATION_NUM_BLOCKS
         // where `REWARD_CALCULATION_NUM_BLOCKS == 1` (mod.rs:28) and `self` is the
@@ -1233,11 +1721,21 @@ impl ReplayDriver {
             distributed_rewards: total_commissions,
             active: true,
         };
-        writes.push((
-            sysvar::epoch_rewards::id(),
-            self.build_epoch_rewards_account(&epoch_rewards),
-        ));
+        let epoch_rewards_id = sysvar::epoch_rewards::id();
+        let old_epoch_rewards_lamports = self
+            .store
+            .get(&epoch_rewards_id)?
+            .map(|account| account.account.lamports())
+            .unwrap_or(0);
+        let epoch_rewards_account = self.build_epoch_rewards_account(&epoch_rewards);
+        let epoch_rewards_lamport_delta = epoch_rewards_account
+            .lamports()
+            .checked_sub(old_epoch_rewards_lamports)
+            .expect("EpochRewards sysvar cannot shrink during boundary creation");
+        writes.push((epoch_rewards_id, epoch_rewards_account));
         self.apply_writes(boundary_slot, writes, None)?;
+        self.capitalization
+            .fetch_add(epoch_rewards_lamport_delta, Ordering::Relaxed);
 
         tracing::info!(
             rewarded_epoch,
@@ -1302,42 +1800,63 @@ impl ReplayDriver {
 
         let mut writes: Vec<(Pubkey, AccountSharedData)> = Vec::new();
         let mut distributed: u64 = 0;
+        let mut burned: u64 = 0;
         if block_height < distribution_end {
             let indices = active.partitions.as_ref().unwrap()[partition_index].clone();
             for idx in indices {
                 let item = &active.all_stake_rewards[idx];
                 // agave reads the CURRENT stake account (from the StakesCache),
                 // adds the reward lamports, and swaps in the pre-computed Stake.
-                let Some(overlay) = self.store.get(&item.stake_pubkey)? else {
-                    continue; // absent → agave burns it (should never happen)
-                };
-                let mut acct = overlay.account;
-                let Ok(StakeStateV2::Stake(meta, old_stake, flags)) =
-                    bincode::deserialize::<StakeStateV2>(acct.data())
+                let Some(mut acct) = self
+                    .ready_stakes_cache()
+                    .and_then(|cache| cache.stake_account(&item.stake_pubkey))
                 else {
+                    burned = burned
+                        .checked_add(item.stake_reward)
+                        .expect("burned stake rewards overflow");
                     continue;
                 };
-                debug_assert_eq!(
+                let StakeStateV2::Stake(meta, old_stake, flags) =
+                    bincode::deserialize::<StakeStateV2>(acct.data()).unwrap_or_else(|error| {
+                        panic!(
+                            "partitioned reward stake account {} is invalid: {error}",
+                            item.stake_pubkey
+                        )
+                    })
+                else {
+                    panic!(
+                        "partitioned reward account {} is not delegated stake",
+                        item.stake_pubkey
+                    );
+                };
+                assert_eq!(
                     old_stake.delegation.stake.saturating_add(item.stake_reward),
                     item.new_stake.delegation.stake,
                     "stake reward assertion (agave distribution.rs:212)"
                 );
-                let new_lamports = acct
-                    .lamports()
-                    .checked_add(item.stake_reward)
-                    .expect("stake reward credit overflow");
-                acct.set_lamports(new_lamports);
+                if acct.checked_add_lamports(item.stake_reward).is_err() {
+                    burned = burned
+                        .checked_add(item.stake_reward)
+                        .expect("burned stake rewards overflow");
+                    continue;
+                }
                 let new_state = StakeStateV2::Stake(meta, item.new_stake, flags);
                 acct.set_data_from_slice(
                     &bincode::serialize(&new_state).expect("serialize stake state"),
                 );
                 writes.push((item.stake_pubkey, acct));
-                distributed = distributed.saturating_add(item.stake_reward);
+                distributed = distributed
+                    .checked_add(item.stake_reward)
+                    .expect("distributed stake rewards overflow");
             }
         }
         self.capitalization
             .fetch_add(distributed, Ordering::Relaxed);
-        active.distributed_rewards = active.distributed_rewards.saturating_add(distributed);
+        active.distributed_rewards = active
+            .distributed_rewards
+            .checked_add(distributed)
+            .and_then(|total| total.checked_add(burned))
+            .expect("EpochRewards distributed rewards overflow");
 
         let is_last = block_height + 1 >= distribution_end;
         let epoch_rewards = EpochRewards {
@@ -1360,23 +1879,15 @@ impl ReplayDriver {
         Ok(())
     }
 
-    /// Build the bank-construction sysvar writes (SlotHashes + Clock), resetting
-    /// the per-slot bank-hash counters in the process.
+    /// Build the bank-construction sysvar writes (SlotHashes + Clock).
     fn advance_sysvars(
         &self,
         slot: Slot,
         parent_slot: Slot,
     ) -> Vec<(Pubkey, solana_account::AccountSharedData)> {
         let slots_per_epoch = self.epoch_schedule.slots_per_epoch;
-        let mut bh = lock_recover(&self.bankhash);
+        let bh = lock_recover(&self.bankhash);
         let mut sysvars = self.sysvars.lock().unwrap();
-        bh.fee_collector.reset();
-        bh.signature_count = 0;
-        bh.touched.clear();
-        // W1: reset the per-slot deferred-lattice capture (mix_slot_delta drains
-        // these at the prior freeze; clearing here is the slot-start invariant).
-        bh.slot_initial.clear();
-        bh.slot_final.clear();
         // The parent is the replay frontier, which fork choice only advances onto
         // a confirmed child — so its hash is always in the chain. An absent parent
         // is a logic bug, not a recoverable case (fidelity: assert, don't default).
@@ -1401,7 +1912,12 @@ impl ReplayDriver {
     }
 
     pub fn refresh_sysvar_cache(&self) {
-        let cb = StoreCallback::new(self.store.clone(), self.epoch_ctx().feature_set.clone());
+        let ec = self.epoch_ctx();
+        let cb = StoreCallback::new(
+            self.store.clone(),
+            ec.feature_set.clone(),
+            ec.svm_stakes.clone(),
+        );
         let processor = self.processor.read().unwrap();
         processor.reset_sysvar_cache();
         processor.fill_missing_sysvar_cache_entries(&cb);
@@ -1463,7 +1979,11 @@ impl ReplayDriver {
         txs: &[SanitizedTransaction],
     ) -> Result<EntryExec, OverlayError> {
         let ec = self.epoch_ctx();
-        let cb = StoreCallback::new(self.store.clone(), ec.feature_set.clone());
+        let cb = StoreCallback::new(
+            self.store.clone(),
+            ec.feature_set.clone(),
+            ec.svm_stakes.clone(),
+        );
 
         // F3: every field set explicitly (no `..Default::default()` on a
         // protocol-execution config) so a new SVM field fails the build and forces
@@ -1522,7 +2042,7 @@ impl ReplayDriver {
                 // bm replays pre-alpenglow mainnet history; agave derives this
                 // from `get_alpenglow_genesis_certificate().is_some()`, false here.
                 alpenglow_migration_succeeded: false,
-                epoch_total_stake: ec.epoch_total_stake,
+                epoch_total_stake: ec.svm_stakes.total_stake().get(),
                 feature_set: ec.svm_feature_set,
                 // agave 4.1: one paired execution+deployment env, mirroring
                 // Bank::load_and_execute_transactions.
@@ -1555,6 +2075,7 @@ impl ReplayDriver {
         let mut prioritization_fee: u64 = 0;
         let mut writes: HashMap<Pubkey, solana_account::AccountSharedData> = HashMap::new();
         let mut successful_tx_indices = Vec::new();
+        let mut stake_cache_updates = Vec::new();
         for (tx_index, (tx, result)) in txs.iter().zip(output.processing_results.iter()).enumerate()
         {
             let Ok(processed) = result else {
@@ -1569,6 +2090,14 @@ impl ReplayDriver {
                 ProcessedTransaction::Executed(executed) => {
                     if executed.was_successful() {
                         successful_tx_indices.push(tx_index);
+                        stake_cache_updates.extend(
+                            executed
+                                .loaded_transaction
+                                .accounts
+                                .iter()
+                                .take(tx.account_keys().len())
+                                .cloned(),
+                        );
                         for (index, (pubkey, account)) in
                             executed.loaded_transaction.accounts.iter().enumerate()
                         {
@@ -1599,6 +2128,7 @@ impl ReplayDriver {
             signature_count,
             fee: FeeDetails::new(transaction_fee, prioritization_fee),
             successful_tx_indices,
+            stake_cache_updates,
             check_ns,
             svm_ns,
             load_ns: cb.load_ns.load(std::sync::atomic::Ordering::Relaxed),
@@ -1631,9 +2161,15 @@ impl ReplayDriver {
             }
         }
 
+        let stakes_cache = self.ready_stakes_cache();
         let mut profile = ApplyWritesProfile::default();
         for entry in group {
             let applied = self.apply_writes(slot, entry.writes, Some(&entry.initial_states))?;
+            if let Some(cache) = stakes_cache {
+                for (pubkey, account) in entry.stake_cache_updates {
+                    cache.check_and_store(&pubkey, &account, self.new_warmup_cooldown_rate_epoch());
+                }
+            }
             profile.ns = profile.ns.saturating_add(applied.ns);
             profile.calls = profile.calls.saturating_add(applied.calls);
             profile.staged_writes = profile.staged_writes.saturating_add(applied.staged_writes);
@@ -1880,6 +2416,23 @@ impl ReplayDriver {
             self.block_height.load(Ordering::Relaxed),
         ))
         .expect("serialize running epoch-boundary state");
+        let mut sections = self
+            .stakes_cache
+            .as_ref()
+            .filter(|_| self.stakes_cache_ready.load(Ordering::Acquire))
+            .map(|cache| {
+                vec![(
+                    crate::stakes::CHECKPOINT_SECTION.to_string(),
+                    cache.checkpoint_blob(slot),
+                )]
+            })
+            .unwrap_or_default();
+        if let Some(source) = &self.epoch_source {
+            sections.push((
+                EPOCH_SOURCE_CHECKPOINT_SECTION.to_string(),
+                source.checkpoint_blob(),
+            ));
+        }
 
         // Return the slot's checkpoint WITHOUT sealing. The feed first records
         // this computed hash + this block's successful vote transactions, then
@@ -1893,7 +2446,7 @@ impl ReplayDriver {
                 running_state,
                 // Extension sections (schema v8). The feed appends the oracle's
                 // pending-reconciliation blob before sealing (Backlog #6).
-                sections: Vec::new(),
+                sections,
             },
         ))
     }
@@ -1945,6 +2498,15 @@ impl ReplayDriver {
         }
         let start = Instant::now();
         let staged_writes = writes.len() as u64;
+        // SVM writes are reflected through EntryExec's successful-transaction
+        // account list, never through their net write-set (which also contains
+        // failed/fees-only rollback accounts). Direct Bank::store_accounts-style
+        // writes use this list after stage_commit succeeds.
+        let direct_stakes_cache = initials
+            .is_none()
+            .then(|| self.ready_stakes_cache())
+            .flatten();
+        let direct_stake_updates = direct_stakes_cache.is_some().then(|| writes.clone());
         if let Some(map) = initials {
             let mut bh = lock_recover(&self.bankhash);
             for (pubkey, new) in &writes {
@@ -2008,11 +2570,25 @@ impl ReplayDriver {
             }
         }
         self.store.stage_commit(slot, writes)?;
+        if let (Some(cache), Some(updates)) = (direct_stakes_cache, direct_stake_updates) {
+            for (pubkey, account) in updates {
+                cache.check_and_store(&pubkey, &account, self.new_warmup_cooldown_rate_epoch());
+            }
+        }
         Ok(ApplyWritesProfile {
             ns: elapsed_ns(start),
             calls: 1,
             staged_writes,
         })
+    }
+
+    fn ready_stakes_cache(&self) -> Option<&ReplayStakesCache> {
+        let cache = self.stakes_cache.as_deref()?;
+        assert!(
+            self.stakes_cache_ready.load(Ordering::Acquire),
+            "replay started before the stake cache durable delta was initialized"
+        );
+        Some(cache)
     }
 
     /// Fold this slot's net accounts-delta lattice hash into the cumulative
@@ -2284,8 +2860,67 @@ fn is_builtin_enabled(enable_feature_id: Option<Pubkey>, feature_set: &FeatureSe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use bm_store::{AccountWrite, AccountsStore};
+    use solana_rent::Rent;
+    use solana_stake_interface::{
+        stake_flags::StakeFlags,
+        state::{Delegation, Meta, Stake},
+    };
+
+    use crate::stakes::ReplayStakesSeed;
 
     const TEST_RESUME_SLOT: Slot = 42;
+
+    struct TestEpochSource {
+        catalog: EpochStakeCatalog,
+        vote_pubkey: Pubkey,
+        published: AtomicBool,
+    }
+
+    impl EpochSource for TestEpochSource {
+        fn epoch_stakes(&self, _epoch: u64) -> Option<EpochStakes> {
+            Some(EpochStakes {
+                vote_stakes: HashMap::from([(self.vote_pubkey, (1, ()))]),
+                total_stake: 1,
+                leaders: HashMap::new(),
+            })
+        }
+
+        fn epoch_vote_accounts(&self, _epoch: u64) -> Option<HashMap<Pubkey, AccountSharedData>> {
+            Some(HashMap::new())
+        }
+
+        fn publish_epoch(
+            &self,
+            epoch: Epoch,
+            _vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>,
+        ) -> Result<(), String> {
+            self.catalog
+                .publish(
+                    EpochStakeContext::new(
+                        epoch,
+                        vec![bm_shred::EpochStakeRecord {
+                            vote_pubkey: self.vote_pubkey,
+                            stake: 1,
+                            authorized_voter: Pubkey::new_unique(),
+                        }],
+                    )
+                    .unwrap(),
+                )
+                .map_err(|error| error.to_string())?;
+            self.published.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn checkpoint_blob(&self) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn extend_sigverify(&self, _epoch: u64) {}
+    }
 
     fn test_hashes(count: usize) -> Vec<Hash> {
         (0..count)
@@ -2328,6 +2963,236 @@ mod tests {
             block_height,
             &test_recent_blockhashes_sysvar(sysvar_hashes),
         )
+    }
+
+    fn stake_cache_test_driver() -> (
+        ReplayDriver,
+        Arc<ReplayStakesCache>,
+        crate::overlay::OverlayFlushWorker,
+        std::path::PathBuf,
+    ) {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "bm-replay-driver-stakes-test-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let rent = Rent::default();
+        let rent_data = bincode::serialize(&rent).unwrap();
+        let stake_history_data = bincode::serialize(&StakeHistory::default()).unwrap();
+        let recent_blockhashes_data = vec![0u8; MAX_RECENT_BLOCKHASHES * 40 + 8];
+        base.commit_slot(
+            1,
+            &[
+                AccountWrite {
+                    pubkey: sysvar::rent::id(),
+                    lamports: rent.minimum_balance(rent_data.len()).max(1),
+                    rent_epoch: 0,
+                    owner: sysvar::id(),
+                    executable: false,
+                    data: &rent_data,
+                },
+                AccountWrite {
+                    pubkey: sysvar::stake_history::id(),
+                    lamports: rent.minimum_balance(StakeHistory::size_of()).max(1),
+                    rent_epoch: 0,
+                    owner: sysvar::id(),
+                    executable: false,
+                    data: &stake_history_data,
+                },
+                AccountWrite {
+                    pubkey: sysvar::recent_blockhashes::id(),
+                    lamports: rent.minimum_balance(recent_blockhashes_data.len()).max(1),
+                    rent_epoch: 0,
+                    owner: sysvar::id(),
+                    executable: false,
+                    data: &recent_blockhashes_data,
+                },
+            ],
+            &[],
+            None,
+        )
+        .unwrap();
+        let (overlay, worker) = OverlayStore::spawn(base, 16, 0, 512);
+
+        let epoch_schedule = EpochSchedule::default();
+        let clock = Clock {
+            slot: 1,
+            epoch: epoch_schedule.get_epoch(1),
+            leader_schedule_epoch: epoch_schedule.get_leader_schedule_epoch(1),
+            ..Clock::default()
+        };
+        let vote_pubkey = Pubkey::new_unique();
+        let epoch_stake_catalog = EpochStakeCatalog::new(epoch_schedule.clone());
+        let context = EpochStakeContext::new(
+            clock.epoch,
+            vec![bm_shred::EpochStakeRecord {
+                vote_pubkey,
+                stake: 1,
+                authorized_voter: Pubkey::new_unique(),
+            }],
+        )
+        .unwrap();
+        epoch_stake_catalog.publish(context).unwrap();
+        if clock.leader_schedule_epoch != clock.epoch {
+            let context = EpochStakeContext::new(
+                clock.leader_schedule_epoch,
+                vec![bm_shred::EpochStakeRecord {
+                    vote_pubkey: Pubkey::new_unique(),
+                    stake: 1,
+                    authorized_voter: Pubkey::new_unique(),
+                }],
+            )
+            .unwrap();
+            epoch_stake_catalog.publish(context).unwrap();
+        }
+
+        let cache = Arc::new(
+            ReplayStakesCache::from_seed(
+                ReplayStakesSeed {
+                    vote_accounts: HashMap::new(),
+                    stake_delegations: Vec::new(),
+                    unused: 0,
+                    epoch: clock.epoch,
+                    stake_history: StakeHistory::default(),
+                },
+                |_| None,
+            )
+            .unwrap(),
+        );
+        let accounts_lt_hash = [0u16; 1024];
+        let parent_hash = Hash::new_unique();
+        let last_blockhash = Hash::new_unique();
+        let bank_hash = bankhash::bank_hash(
+            &parent_hash,
+            0,
+            &last_blockhash,
+            &AccountsLtHash::from_seed(accounts_lt_hash),
+        );
+        let driver = ReplayDriver::new(
+            Arc::new(overlay),
+            clock,
+            epoch_schedule,
+            epoch_stake_catalog,
+            Some(cache.clone()),
+            DriverSeed::Manifest(Box::new(BankHashSeed {
+                snapshot_slot: 1,
+                accounts_lt_hash,
+                bank_hash,
+                parent_hash,
+                signature_count: 0,
+                last_blockhash,
+                ns_per_slot: 400_000_000,
+                ticks_per_slot: 1,
+                hashes_per_tick: Some(1),
+                epoch_stakes: HashMap::from([(vote_pubkey, (1, ()))]),
+                leaders: Arc::new(HashMap::new()),
+                capitalization: 0,
+                block_height: 0,
+                inflation: solana_inflation::Inflation::default(),
+                slots_per_year: 1.0,
+                recent_blockhashes: vec![last_blockhash],
+            })),
+        );
+        driver
+            .initialize_stakes_cache_from_durable_delta(
+                Vec::<(Pubkey, AccountSharedData)>::new(),
+                Vec::<Pubkey>::new(),
+                None,
+            )
+            .unwrap();
+        (driver, cache, worker, dir)
+    }
+
+    #[test]
+    fn epoch_advance_activates_cache_and_publishes_svm_context() {
+        let (mut driver, cache, worker, dir) = stake_cache_test_driver();
+        let old_epoch = cache.epoch();
+        let new_epoch = old_epoch + 1;
+        let boundary_slot = driver.epoch_schedule.get_first_slot_in_epoch(new_epoch);
+        let target_epoch = driver
+            .epoch_schedule
+            .get_leader_schedule_epoch(boundary_slot);
+        let catalog = driver.epoch_stake_catalog();
+        let vote_pubkey = Pubkey::new_unique();
+        if catalog.get(new_epoch).is_none() {
+            catalog
+                .publish(
+                    EpochStakeContext::new(
+                        new_epoch,
+                        vec![bm_shred::EpochStakeRecord {
+                            vote_pubkey,
+                            stake: 1,
+                            authorized_voter: Pubkey::new_unique(),
+                        }],
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let source = Arc::new(TestEpochSource {
+            catalog: catalog.clone(),
+            vote_pubkey,
+            published: AtomicBool::new(false),
+        });
+        driver.set_epoch_source(source.clone());
+
+        assert!(driver.advance_epoch(boundary_slot));
+        assert_eq!(cache.epoch(), new_epoch);
+        assert!(cache.history().get(old_epoch).is_some());
+        assert!(catalog.get(target_epoch).is_some());
+        if target_epoch != new_epoch {
+            assert!(source.published.load(Ordering::Relaxed));
+        }
+        assert_eq!(driver.epoch_beyond_support(boundary_slot), None);
+        driver
+            .prepare_slot(boundary_slot, driver.current_slot())
+            .unwrap();
+        let stored_history: StakeHistory = bincode::deserialize(
+            driver
+                .store
+                .get(&sysvar::stake_history::id())
+                .unwrap()
+                .unwrap()
+                .account
+                .data(),
+        )
+        .unwrap();
+        assert_eq!(stored_history, cache.history());
+        driver.block_height.store(1, Ordering::Relaxed);
+        *driver.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
+        driver.restore_partitioned_rewards_if_active().unwrap();
+        assert!(matches!(
+            *driver.reward_status.lock().unwrap(),
+            crate::rewards::RewardStatus::Active(_)
+        ));
+
+        drop(driver);
+        drop(cache);
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn test_stake_account(voter: Pubkey) -> AccountSharedData {
+        let state = StakeStateV2::Stake(
+            Meta::default(),
+            Stake {
+                delegation: Delegation::new(&voter, 42, Epoch::MAX),
+                credits_observed: 0,
+            },
+            StakeFlags::empty(),
+        );
+        let data = bincode::serialize(&state).unwrap();
+        let mut account =
+            AccountSharedData::new(43, data.len(), &solana_stake_interface::program::id());
+        account.set_data_from_slice(&data);
+        account
     }
 
     #[test]
@@ -2500,6 +3365,53 @@ mod tests {
                 "block height {block_height}"
             );
         }
+    }
+
+    #[test]
+    fn stake_cache_ignores_svm_rollback_writes_but_applies_direct_writes() {
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        assert!(driver.stakes_cache_ready());
+        assert_eq!(driver.stakes_cache_counts(), Some((0, 0)));
+
+        let rollback_pubkey = Pubkey::new_unique();
+        driver
+            .commit_group(
+                1,
+                vec![EntryExec {
+                    writes: vec![(rollback_pubkey, test_stake_account(Pubkey::new_unique()))],
+                    initial_states: HashMap::from([(rollback_pubkey, None)]),
+                    signature_count: 0,
+                    fee: FeeDetails::new(0, 0),
+                    successful_tx_indices: Vec::new(),
+                    stake_cache_updates: Vec::new(),
+                    check_ns: 0,
+                    svm_ns: 0,
+                    load_ns: 0,
+                    load_count: 0,
+                    collect_ns: 0,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            cache.stake_account_count(),
+            0,
+            "failed/fees-only rollback net writes must not update the stake cache"
+        );
+
+        let direct_pubkey = Pubkey::new_unique();
+        driver
+            .apply_writes(
+                1,
+                vec![(direct_pubkey, test_stake_account(Pubkey::new_unique()))],
+                None,
+            )
+            .unwrap();
+        assert_eq!(cache.stake_account_count(), 1);
+        assert!(cache.stake_accounts().contains_key(&direct_pubkey));
+
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// WS1: the in-RAM filter keeps exactly the votes within the epoch window,

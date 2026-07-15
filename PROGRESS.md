@@ -7,7 +7,7 @@ first). Facts live once: *status* here, *mechanisms/how-to-operate* in
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
-**Last updated:** 2026-07-14.
+**Last updated:** 2026-07-15.
 
 ## Branches
 
@@ -16,11 +16,33 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
 | `wip` | `b862741` (implementation/host code `d0717ec`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Safe-core cleanup promoted through `wip-core` by fast-forward.** The bounded host gate passed; open core/main gates still block `main`. |
 | `wip-core` | `b862741` (implementation/host code `d0717ec`) | 4.1.1 | **Safe-core cleanup promoted by fast-forward and aligned with `wip`.** P0-2 and the remaining core gates stay open. |
+| `wip-core-epoch` | `188d8bb` + working tree | 4.1.1 | **Active guarded multi-epoch candidate.** Deterministic tests pass; no boundary bank hash has been live-validated, so it is not promotable. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
+
+**A guarded multi-epoch candidate is implemented on `wip-core-epoch`, but no
+boundary bank hash has yet been live-validated.** The candidate restores Agave's
+live stakes cache from the manifest plus extraction-time `stake-capture.bin`,
+tracks only sparse owner-transition exceptions in each checkpoint, writes the
+boundary `StakeHistory`, uses distinct bank-E and SVM-E+1 frozen contexts, and
+generates N+2+ stake/leader artifacts from the activated cache. Generated
+artifacts are content-addressed, fsynced before publication, and referenced by
+the same slot checkpoint; active partitioned rewards rebuild from the durable
+`EpochRewards` sysvar after restart. Tip, verified votes, fork choice, oracle,
+SVM callbacks, and shred sigverify all consume the shared epoch catalog.
+
+**Boundary crossing is fail-closed, not generally enabled.** The feed attempts a
+boundary only for its selected produced child and clean-halts before taking it if
+the store predates stake capture, durable epoch state or a frozen context is
+missing, a pending feature transition exists, or VAT, custom commission
+collectors, or Alpenglow are active. Current checks pass (`bm` 22,
+`bm-replay` 98, `bm-snapshot` 19, `bm-shred` 60, `bm-store` 37 plus locked
+workspace all-target check), but these are deterministic tests only. The first
+fresh live N→N+1 exact-hash run and a subsequent N+1→N+2/restart run remain the
+acceptance gate; do not describe P0-6 as fixed before that evidence.
 
 **Safe-core cleanup is promoted through `wip-core` into `wip` by fast-forward.**
 Promotion source `b862741` carries implementation/host artifact `d0717ec`, based
@@ -323,7 +345,7 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | P0-3 | No status cache (discarded at unpack); `AlreadyProcessed`/lock/v1/cost checks missing |
 | P0-4 | **IMPLEMENTED + host-smoked:** transactional slot commit + schema-v8 checksummed COW generations + dirty/poison contract + lifecycle/open-store locks; clean + literal-SIGKILL smoke passed, but the exhaustive persistence-step/Nth-write fault matrix remains |
 | P0-5 | Snapshot download + manifest trusted, not verified |
-| P0-6 | Epoch: missing `StakeHistory` boundary write; external stake consumers never rotate (oracle/fork-choice/tip keep startup stakes; SVM callbacks return trait defaults). **C-part contained 2026-07-13** (Backlog #2): the feed halts cleanly BEFORE any boundary attempt — no `advance_epoch`, no boundary hash, no 180 s stall/deadlock. A+B remain (`wip-epoch`) |
+| P0-6 | **IMPLEMENTED CANDIDATE, NOT LIVE-VALIDATED:** `wip-core-epoch` writes `StakeHistory`, rotates one shared epoch catalog across all stake consumers, supplies E+1 SVM callbacks, generates/persists N+2+, and restores active rewards/cache state. Unsupported feature/VAT/custom-commission/Alpenglow boundaries still clean-halt before block take. No boundary hash has yet matched on this candidate; P0-6 remains open pending fresh N→N+1 and N+1→N+2/restart evidence. |
 | P0-7 | Completion-hint trimming can wedge a slot (lossy one-shot hints) |
 | P0-8 | **FIXED 2026-07-13** (Backlog #1): `open` deletes only its marked `window/` child; root/`$HOME`/unmarked dirs refused |
 | P0-9 | **PARTIALLY CONTAINED LOCALLY:** decode owns the only completion sender, so an unexpected completion disconnect becomes a fatal nonzero shutdown; other worker panics/early exits are still not comprehensively supervised |
@@ -331,7 +353,8 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 
 P1s: `limit_to_load_programs=false` is landed + host-exercised on `wip`;
 F2 block cost limits remain unported (unblocked, non-hash), and
-epoch-stake SVM callbacks return trait defaults. All tracked in the Backlog above.
+real epoch-stake SVM callbacks are present only on the unvalidated
+`wip-core-epoch` candidate. All tracked in the Backlog above.
 
 ## Landed capabilities
 
@@ -368,10 +391,11 @@ Not scheduled in the Backlog; detailed plans live in the linked docs.
   Bounded harvest+DAG workers, prune-safe vote re-harvest, and completed-slot
   immutability remain independently of prep →
   [final report](docs/reports/2026-07-14-jemalloc-prep16-final.md).
-- **`wip-epoch`** (branch after core soaks): `StakeHistory` boundary write, full
-  boundary write-set audit, proactive epoch sigverify extension, E3/E4, the
-  audit §6 salvage list (owner-scan fix `a2a342b`, StakesCache line, 1000→1001
-  provenance report) → `docs/design/epoch-boundary-replay.md` +
+- **`wip-core-epoch` active candidate:** guarded Tower-era crossing,
+  `StakeHistory`, shared stake consumers, restartable stake/reward state, and
+  N+2+ generation are under deterministic validation. Exact pending-feature and
+  builtin/core-BPF transitions remain unported and fail closed; Alpenglow remains
+  explicitly unsupported → `docs/design/epoch-boundary-replay.md` +
   [core-before-epoch plan](docs/reports/2026-07-13-core-before-epoch-plan.md).
 - **`wip-yellowstone`** (branch after core soaks): Yellowstone-surface egress over
   the `seal_slot` tap (seal precedes exact reconciliation, so verified output must

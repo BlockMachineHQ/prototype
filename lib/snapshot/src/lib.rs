@@ -5,10 +5,12 @@ mod fetch;
 pub mod manifest;
 mod merge;
 pub mod metrics;
+mod stake_capture;
 mod unpack;
 
-pub use bm_store::AccountsStore;
+pub use bm_store::{AccountView, AccountsStore};
 pub use manifest::ManifestSeed;
+pub use stake_capture::CapturedStakeAccount;
 
 /// The persisted manifest blob, kept alongside the extracted store so the
 /// runtime can rebuild the `ManifestSeed` after the `.tar.zst` is deleted.
@@ -413,7 +415,7 @@ where
     // if the consumer falls behind.
     let (tx, rx) = bounded::<(Slot, u64, Vec<u8>)>(8);
 
-    let scatter = av::Store::init(&rows_dir, &accounts_dir)?;
+    let scatter = av::Store::init(&rows_dir, &accounts_dir, &db_dir)?;
     let writer = thread::Builder::new()
         .name("bm-snap-scatter".into())
         .spawn(move || scatter.run(rx))?;
@@ -503,6 +505,15 @@ fn persist_manifest_bytes(db_dir: &Path, slot: Slot, blob: &[u8]) -> anyhow::Res
     std::fs::write(db_dir.join(MANIFEST_FILE), out)
         .with_context(|| format!("persist manifest to {}", db_dir.display()))?;
     Ok(())
+}
+
+/// Load and fold the extraction-time stake capture. Only stores built before
+/// the sidecar return `None`; a present malformed file is an error.
+pub fn load_stake_capture(
+    extract_dir: &Path,
+) -> anyhow::Result<Option<std::collections::HashMap<solana_pubkey::Pubkey, CapturedStakeAccount>>>
+{
+    stake_capture::load(&extract_dir.join("db"))
 }
 
 /// Rebuild the `ManifestSeed` from the store's persisted `manifest.bin`. This

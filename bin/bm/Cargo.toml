@@ -47,10 +47,12 @@ solana-transaction = { workspace = true, features = ["verify"] }
 solana-vote = { workspace = true }
 
 bincode = { workspace = true }
+blake3 = { workspace = true }
 clap = { workspace = true }
 # Decode → feed/collector SlotComplete channel handed across the spool hand-off.
 crossbeam-channel = { workspace = true }
 metrics = { workspace = true }
+serde = { workspace = true }
 ctrlc = { workspace = true }
 dotenvy = { workspace = true }
 thiserror = { workspace = true }

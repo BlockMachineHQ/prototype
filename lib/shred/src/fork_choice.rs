@@ -49,9 +49,13 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use solana_clock::Slot;
+use solana_epoch_schedule::EpochSchedule;
 use solana_pubkey::Pubkey;
 
-use crate::vote_tally::threshold_stake;
+use crate::{
+    epoch::{EpochStakeCatalog, EpochStakeContext, EpochStakeRecord},
+    vote_tally::threshold_stake,
+};
 
 /// How many slots above the replay frontier (the fork-choice root) votes are
 /// harvested/accepted each pass. A vote for slot S lands in its descendants
@@ -66,6 +70,12 @@ use crate::vote_tally::threshold_stake;
 /// them no-ops), wedging catch-up until a commit that can then never happen.
 pub const HARVEST_WINDOW: Slot = 128;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LatestVote {
+    slot: Slot,
+    stake: u64,
+}
+
 pub struct ForkChoice {
     /// Replay frontier: the last committed (confirmed) slot. Votes/edges at or
     /// below it are irrelevant — bm has already moved past them.
@@ -77,9 +87,9 @@ pub struct ForkChoice {
     /// parent → children, for O(1) sibling iteration. Every tracked slot has an
     /// entry (possibly empty) so leaf queries don't allocate.
     children: HashMap<Slot, BTreeSet<Slot>>,
-    /// Each voter's latest voted slot, for subtract-on-change. Only updated by
-    /// staked voters (an unstaked voter cannot move the heaviest subtree).
-    latest_vote: HashMap<Pubkey, Slot>,
+    /// Each voter's latest voted slot and the exact stake credited there, for
+    /// subtract-on-change across epoch stake transitions.
+    latest_vote: HashMap<Pubkey, LatestVote>,
     /// Stake whose latest vote is exactly this slot (agave `stake_voted_at`).
     stake_at: HashMap<Slot, u64>,
     /// `stake_at[s] + Σ children.subtree` (agave `stake_voted_subtree`), kept
@@ -88,12 +98,8 @@ pub struct ForkChoice {
     /// Slots whose subtree has crossed `threshold_stake` at least once — the
     /// monotone confirmation latch. The commit gate reads this.
     confirmed: HashSet<Slot>,
-    /// Frozen `vote_pubkey → delegated_stake` for the snapshot epoch — the SAME
-    /// map the oracle uses. An absent voter is unstaked (contributes 0).
-    stakes: HashMap<Pubkey, u64>,
-    /// `(total_active_stake * DUPLICATE_THRESHOLD) as u64`, precomputed once. A
-    /// subtree confirms when its stake is strictly greater.
-    threshold_stake: u64,
+    /// Frozen stake inputs selected by the voted/candidate slot's epoch.
+    catalog: EpochStakeCatalog,
 }
 
 impl ForkChoice {
@@ -103,6 +109,52 @@ impl ForkChoice {
     /// so the gate would never release — callers must only construct this when
     /// stake data is present (else use the legacy no-fork-choice path).
     pub fn new(root: Slot, stakes: HashMap<Pubkey, u64>, total_stake: u64) -> Self {
+        let checked_total = stakes
+            .values()
+            .try_fold(0u64, |total, stake| total.checked_add(*stake))
+            .expect("fork-choice stake total overflow");
+        assert_eq!(
+            total_stake, checked_total,
+            "fork-choice total stake does not match stakes map"
+        );
+
+        let last_slot = root
+            .checked_add(HARVEST_WINDOW)
+            .expect("fork-choice static epoch range overflow");
+        let slots_per_epoch = Slot::MAX;
+        let schedule = EpochSchedule::custom(slots_per_epoch, slots_per_epoch, false);
+        let records = stakes
+            .into_iter()
+            .filter(|(_, stake)| *stake != 0)
+            .map(|(vote_pubkey, stake)| EpochStakeRecord {
+                vote_pubkey,
+                stake,
+                // ForkChoice consumes stake only; static callers have no voter
+                // authorization context to preserve.
+                authorized_voter: vote_pubkey,
+            })
+            .collect::<Vec<_>>();
+        let catalog = EpochStakeCatalog::new(schedule);
+        let first_epoch = catalog.epoch_schedule().get_epoch(root);
+        let last_epoch = catalog.epoch_schedule().get_epoch(last_slot);
+        for epoch in first_epoch..=last_epoch {
+            let context = EpochStakeContext::new(epoch, records.clone())
+                .expect("invalid static fork-choice epoch stake context");
+            catalog
+                .publish(context)
+                .expect("failed to publish static fork-choice epoch stake context");
+        }
+
+        Self::new_with_catalog(root, catalog)
+    }
+
+    /// Construct fork choice from slot-addressable frozen epoch stake contexts.
+    /// The catalog must cover the root and every slot admitted into the tree.
+    pub fn new_with_catalog(root: Slot, catalog: EpochStakeCatalog) -> Self {
+        assert!(
+            catalog.for_slot(root).is_some(),
+            "missing fork-choice epoch stake context for root slot {root}"
+        );
         let mut children = HashMap::new();
         children.insert(root, BTreeSet::new());
         Self {
@@ -113,8 +165,7 @@ impl ForkChoice {
             stake_at: HashMap::new(),
             subtree: HashMap::new(),
             confirmed: HashSet::new(),
-            stakes,
-            threshold_stake: threshold_stake(total_stake),
+            catalog,
         }
     }
 
@@ -153,29 +204,36 @@ impl ForkChoice {
 
     /// Fold one `(voter, voted_slot)` harvested from a replayed or peeked block
     /// into the subtree weight: latest-vote-only with subtract-on-change. Votes
-    /// at or below root, and unstaked voters, are ignored (they cannot move the
-    /// heaviest subtree). The attested bank hash is intentionally NOT tracked
-    /// here — fork choice is hash-agnostic (duplicate `(slot, hash)` handling is
-    /// out of scope; the replay oracle verifies the hash post-replay).
+    /// at or below root are ignored. An unstaked vote is retained with zero
+    /// credited stake so a later stale vote cannot restore old-epoch weight. The
+    /// attested bank hash is intentionally NOT tracked here — fork choice is
+    /// hash-agnostic (duplicate `(slot, hash)` handling is out of scope; the
+    /// replay oracle verifies the hash post-replay).
     pub fn add_vote(&mut self, voter: Pubkey, slot: Slot) {
         if slot <= self.root {
             return;
         }
-        let stake = self.stakes.get(&voter).copied().unwrap_or(0);
-        if stake == 0 {
+        if let Some(prev) = self.latest_vote.get(&voter)
+            && prev.slot >= slot
+        {
+            // Older-or-equal vote: leave the latest-vote weight where it is.
             return;
         }
-        if let Some(&prev) = self.latest_vote.get(&voter) {
-            if prev >= slot {
-                // Older-or-equal vote: leave the latest-vote weight where it is.
-                return;
-            }
-            let entry = self.stake_at.entry(prev).or_default();
-            *entry = entry.saturating_sub(stake);
-            self.aggregate_up(prev);
+
+        let stake = self.stake_for_slot(voter, slot);
+        if let Some(prev) = self.latest_vote.get(&voter).copied() {
+            let entry = self.stake_at.entry(prev.slot).or_default();
+            *entry = entry
+                .checked_sub(prev.stake)
+                .expect("latest fork-choice vote stake exceeds slot stake");
+            self.aggregate_up(prev.slot);
         }
-        self.latest_vote.insert(voter, slot);
-        *self.stake_at.entry(slot).or_default() += stake;
+
+        self.latest_vote.insert(voter, LatestVote { slot, stake });
+        let entry = self.stake_at.entry(slot).or_default();
+        *entry = entry
+            .checked_add(stake)
+            .expect("fork-choice slot stake overflow");
         self.aggregate_up(slot);
     }
 
@@ -211,9 +269,14 @@ impl ForkChoice {
         self.subtree.get(&slot).copied().unwrap_or(0)
     }
 
-    /// The confirmation cutoff (`total_active_stake * 0.52`), for diagnostics.
+    /// The root epoch's confirmation cutoff, for existing diagnostics.
     pub fn threshold(&self) -> u64 {
-        self.threshold_stake
+        self.threshold_for_slot(self.root)
+    }
+
+    /// The confirmation cutoff for `slot`'s epoch.
+    pub fn threshold_for_slot(&self, slot: Slot) -> u64 {
+        threshold_stake(self.context_for_slot(slot).total_stake().get())
     }
 
     /// `(child, stake_voted_subtree, is_confirmed)` for each child of `parent` —
@@ -293,7 +356,7 @@ impl ForkChoice {
         self.stake_at.retain(|slot, _| keep.contains(slot));
         self.subtree.retain(|slot, _| keep.contains(slot));
         self.confirmed.retain(|slot| keep.contains(slot));
-        self.latest_vote.retain(|_, slot| keep.contains(slot));
+        self.latest_vote.retain(|_, vote| keep.contains(&vote.slot));
         self.children.entry(new_root).or_default();
         self.root = new_root;
     }
@@ -335,7 +398,7 @@ impl ForkChoice {
             //     would skip the sibling check. `insert` re-aggregates and latches
             //     it once linked.
             if s != self.root
-                && weight > self.threshold_stake
+                && weight > self.threshold_for_slot(s)
                 && !self.confirmed.contains(&s)
                 && let Some(&parent) = self.parents.get(&s)
             {
@@ -361,6 +424,20 @@ impl ForkChoice {
         let wa = self.subtree.get(&a).copied().unwrap_or(0);
         let wb = self.subtree.get(&b).copied().unwrap_or(0);
         wa.cmp(&wb).then(b.cmp(&a))
+    }
+
+    fn context_for_slot(&self, slot: Slot) -> std::sync::Arc<EpochStakeContext> {
+        self.catalog
+            .for_slot(slot)
+            .unwrap_or_else(|| panic!("missing fork-choice epoch stake context for slot {slot}"))
+    }
+
+    fn stake_for_slot(&self, voter: Pubkey, slot: Slot) -> u64 {
+        self.context_for_slot(slot)
+            .stakes()
+            .get(&voter)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -388,6 +465,13 @@ mod tests {
         fc.add_vote(pk(0), 50);
         assert!(fc.stake_at.is_empty());
         assert!(fc.latest_vote.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "fork-choice total stake does not match stakes map")]
+    fn static_constructor_validates_total_stake() {
+        let (stakes, _) = stakes_10();
+        let _ = ForkChoice::new(100, stakes, 99);
     }
 
     #[test]
@@ -477,7 +561,7 @@ mod tests {
         for i in 0..6u8 {
             fc.add_vote(pk(i), 102);
         }
-        assert!(fc.subtree_stake(101) <= fc.threshold_stake);
+        assert!(fc.subtree_stake(101) <= fc.threshold_for_slot(101));
         assert!(fc.is_confirmed(101));
         assert_eq!(fc.confirmed_child(100), Some(101));
     }
@@ -524,7 +608,13 @@ mod tests {
 
         assert_eq!(fc.stake_at.get(&101).copied(), Some(10));
         assert_eq!(fc.subtree_stake(101), 10);
-        assert_eq!(fc.latest_vote.get(&pk(0)), Some(&101));
+        assert_eq!(
+            fc.latest_vote.get(&pk(0)),
+            Some(&LatestVote {
+                slot: 101,
+                stake: 10
+            })
+        );
     }
 
     #[test]
@@ -617,5 +707,73 @@ mod tests {
         assert!(fc.children.contains_key(&103)); // kept descendant
         assert!(!fc.parents.contains_key(&102)); // new root has no parent
         assert!(!fc.stake_at.contains_key(&101)); // its votes dropped
+    }
+
+    fn epoch_context(epoch: u64, stakes: &[(u8, u64)]) -> EpochStakeContext {
+        EpochStakeContext::new(
+            epoch,
+            stakes
+                .iter()
+                .map(|(voter, stake)| EpochStakeRecord {
+                    vote_pubkey: pk(*voter),
+                    stake: *stake,
+                    authorized_voter: pk(*voter),
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn vote_movement_uses_exact_stake_from_each_epoch() {
+        let catalog = EpochStakeCatalog::new(EpochSchedule::custom(32, 32, false));
+        catalog
+            .publish(epoch_context(0, &[(0, 70), (1, 30)]))
+            .unwrap();
+        catalog
+            .publish(epoch_context(1, &[(0, 20), (1, 180)]))
+            .unwrap();
+        let mut fc = ForkChoice::new_with_catalog(30, catalog);
+        fc.insert(31, 30);
+        fc.insert(32, 31);
+
+        fc.add_vote(pk(0), 31);
+        assert_eq!(fc.stake_at.get(&31), Some(&70));
+        assert_eq!(fc.latest_vote.get(&pk(0)).unwrap().stake, 70);
+
+        fc.add_vote(pk(0), 32);
+        assert_eq!(fc.stake_at.get(&31), Some(&0));
+        assert_eq!(fc.stake_at.get(&32), Some(&20));
+        assert_eq!(fc.latest_vote.get(&pk(0)).unwrap().stake, 20);
+        assert_eq!(fc.subtree_stake(31), 20);
+    }
+
+    #[test]
+    fn confirmation_threshold_uses_candidate_slot_epoch() {
+        let catalog = EpochStakeCatalog::new(EpochSchedule::custom(32, 32, false));
+        catalog
+            .publish(epoch_context(0, &[(0, 40), (1, 20), (2, 40)]))
+            .unwrap();
+        catalog
+            .publish(epoch_context(1, &[(0, 10), (1, 50), (2, 140)]))
+            .unwrap();
+        let mut fc = ForkChoice::new_with_catalog(30, catalog);
+        fc.insert(31, 30);
+        fc.insert(32, 31);
+
+        assert_eq!(fc.threshold_for_slot(31), 52);
+        assert_eq!(fc.threshold_for_slot(32), 104);
+        fc.add_vote(pk(0), 31);
+        fc.add_vote(pk(1), 31);
+        assert!(fc.is_confirmed(31));
+
+        fc.add_vote(pk(0), 32);
+        fc.add_vote(pk(1), 32);
+        assert_eq!(fc.subtree_stake(32), 60);
+        assert!(!fc.is_confirmed(32));
+
+        fc.add_vote(pk(2), 32);
+        assert_eq!(fc.subtree_stake(32), 200);
+        assert!(fc.is_confirmed(32));
     }
 }

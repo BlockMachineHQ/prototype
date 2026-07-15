@@ -6,6 +6,7 @@ use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ::metrics::gauge;
+use bm_shred::EpochStakeCatalog;
 use solana_clock::Slot;
 use solana_gossip::cluster_info::ClusterInfo;
 use solana_gossip::crds::Cursor;
@@ -40,28 +41,21 @@ struct TipEstimate {
 
 pub fn spawn(
     cluster_info: Arc<ClusterInfo>,
-    stakes: HashMap<Pubkey, u64>,
-    total_stake: u64,
+    stake_catalog: EpochStakeCatalog,
     tip_out: Arc<AtomicU64>,
     exit: Arc<AtomicBool>,
 ) -> io::Result<JoinHandle<()>> {
-    validate_stakes(&stakes, total_stake)?;
+    validate_stake_catalog(&stake_catalog)?;
     Builder::new()
         .name("bmTipGossip".into())
-        .spawn(move || run(cluster_info, stakes, total_stake, tip_out, exit))
+        .spawn(move || run(cluster_info, stake_catalog, tip_out, exit))
 }
 
-fn validate_stakes(stakes: &HashMap<Pubkey, u64>, total_stake: u64) -> io::Result<()> {
-    if stakes.is_empty() {
+fn validate_stake_catalog(stake_catalog: &EpochStakeCatalog) -> io::Result<()> {
+    if stake_catalog.snapshot().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "gossip tip sampler requires a non-empty frozen stake map",
-        ));
-    }
-    if total_stake == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "gossip tip sampler requires non-zero total stake",
+            "gossip tip sampler requires a non-empty epoch stake catalog",
         ));
     }
     Ok(())
@@ -69,13 +63,19 @@ fn validate_stakes(stakes: &HashMap<Pubkey, u64>, total_stake: u64) -> io::Resul
 
 fn run(
     cluster_info: Arc<ClusterInfo>,
-    stakes: HashMap<Pubkey, u64>,
-    total_stake: u64,
+    stake_catalog: EpochStakeCatalog,
     tip_out: Arc<AtomicU64>,
     exit: Arc<AtomicBool>,
 ) {
     let mut cursor = Cursor::default();
-    let mut voters: HashMap<Pubkey, VoterTip> = HashMap::with_capacity(stakes.len().max(1024));
+    let catalog_snapshot = stake_catalog.snapshot();
+    let voter_capacity = catalog_snapshot
+        .values()
+        .map(|context| context.records().len())
+        .max()
+        .unwrap_or(0);
+    let epochs: Vec<_> = catalog_snapshot.keys().copied().collect();
+    let mut voters: HashMap<Pubkey, VoterTip> = HashMap::with_capacity(voter_capacity.max(1024));
     let mut last_tick = Instant::now();
 
     tracing::info!(
@@ -83,7 +83,7 @@ fn run(
         voter_ttl_secs = VOTER_TTL.as_secs(),
         min_voters = MIN_TIP_VOTERS,
         stake_fraction = TIP_STAKE_FRACTION,
-        total_stake,
+        ?epochs,
         "gossip vote tip sampler started",
     );
 
@@ -115,7 +115,7 @@ fn run(
         voters.retain(|_, tip| now.duration_since(tip.seen) <= VOTER_TTL);
         gauge!(TIP_RECENT_VOTERS).set(voters.len() as f64);
 
-        if let Some(estimate) = estimate_tip(&voters, &stakes, total_stake) {
+        if let Some(estimate) = estimate_tip(&voters, &stake_catalog) {
             let prev = tip_out.load(Ordering::Relaxed);
             let candidate = clamp_tip_advance(prev, estimate.slot, now.duration_since(last_tick));
             let published = publish_tip(&tip_out, candidate);
@@ -149,17 +149,28 @@ fn run(
 
 fn estimate_tip(
     voters: &HashMap<Pubkey, VoterTip>,
-    stakes: &HashMap<Pubkey, u64>,
-    total_stake: u64,
+    stake_catalog: &EpochStakeCatalog,
 ) -> Option<TipEstimate> {
-    if validate_stakes(stakes, total_stake).is_err() {
-        return None;
+    let mut rows_by_epoch = HashMap::new();
+    for (vote_pubkey, tip) in voters {
+        let Some(context) = stake_catalog.for_slot(tip.slot) else {
+            continue;
+        };
+        let stake = context.stakes().get(vote_pubkey).copied().unwrap_or(0);
+        rows_by_epoch
+            .entry(context.epoch())
+            .or_insert_with(|| (context.total_stake().get(), Vec::new()))
+            .1
+            .push((tip.slot, stake));
     }
 
-    let mut rows: Vec<(Slot, u64)> = voters
-        .iter()
-        .map(|(vote_pubkey, tip)| (tip.slot, stakes.get(vote_pubkey).copied().unwrap_or(0)))
-        .collect();
+    rows_by_epoch
+        .into_values()
+        .filter_map(|(total_stake, rows)| estimate_epoch_tip(rows, total_stake))
+        .max_by_key(|estimate| estimate.slot)
+}
+
+fn estimate_epoch_tip(mut rows: Vec<(Slot, u64)>, total_stake: u64) -> Option<TipEstimate> {
     rows.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
 
     let threshold_stake = ((total_stake as f64 * TIP_STAKE_FRACTION) as u64).max(1);
@@ -215,6 +226,11 @@ pub(crate) fn sleep_interruptible(duration: Duration, exit: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bm_shred::{EpochStakeContext, EpochStakeRecord};
+    use solana_clock::Epoch;
+    use solana_epoch_schedule::EpochSchedule;
+
+    const SLOTS_PER_EPOCH: Slot = 32;
 
     fn pk(b: u8) -> Pubkey {
         Pubkey::new_from_array([b; 32])
@@ -227,66 +243,119 @@ mod tests {
         }
     }
 
+    fn catalog(contexts: Vec<(Epoch, Vec<(u8, u64)>)>) -> EpochStakeCatalog {
+        let catalog = EpochStakeCatalog::new(EpochSchedule::custom(
+            SLOTS_PER_EPOCH,
+            SLOTS_PER_EPOCH,
+            false,
+        ));
+        for (epoch, stakes) in contexts {
+            let records = stakes
+                .into_iter()
+                .map(|(vote, stake)| EpochStakeRecord {
+                    vote_pubkey: pk(vote),
+                    stake,
+                    authorized_voter: pk(vote),
+                })
+                .collect();
+            catalog
+                .publish(EpochStakeContext::new(epoch, records).unwrap())
+                .unwrap();
+        }
+        catalog
+    }
+
     #[test]
     fn rejects_single_high_outlier() {
-        let mut stakes = HashMap::new();
-        stakes.insert(pk(1), 10);
-        stakes.insert(pk(2), 15);
-        stakes.insert(pk(3), 10);
-        let total_stake = 1_000;
+        let stakes = catalog(vec![(0, vec![(1, 10), (2, 15), (3, 10), (99, 965)])]);
 
         let mut voters = HashMap::new();
-        voters.insert(pk(1), voter(999));
-        voters.insert(pk(2), voter(100));
-        voters.insert(pk(3), voter(100));
+        voters.insert(pk(1), voter(31));
+        voters.insert(pk(2), voter(10));
+        voters.insert(pk(3), voter(10));
 
-        let estimate = estimate_tip(&voters, &stakes, total_stake).unwrap();
-        assert_eq!(estimate.slot, 100);
+        let estimate = estimate_tip(&voters, &stakes).unwrap();
+        assert_eq!(estimate.slot, 10);
         assert_eq!(estimate.support_voters, 2);
     }
 
     #[test]
     fn requires_two_voters_even_when_one_crosses_stake_threshold() {
-        let mut stakes = HashMap::new();
-        stakes.insert(pk(1), 100);
-        stakes.insert(pk(2), 1);
-        let total_stake = 1_000;
+        let stakes = catalog(vec![(0, vec![(1, 100), (2, 1), (99, 899)])]);
 
         let mut voters = HashMap::new();
-        voters.insert(pk(1), voter(999));
-        voters.insert(pk(2), voter(100));
+        voters.insert(pk(1), voter(31));
+        voters.insert(pk(2), voter(10));
 
-        let estimate = estimate_tip(&voters, &stakes, total_stake).unwrap();
-        assert_eq!(estimate.slot, 100);
+        let estimate = estimate_tip(&voters, &stakes).unwrap();
+        assert_eq!(estimate.slot, 10);
         assert_eq!(estimate.support_voters, 2);
     }
 
     #[test]
-    fn invalid_stake_inputs_fail_validation() {
-        let error = validate_stakes(&HashMap::new(), 1).unwrap_err();
+    fn empty_catalog_fails_validation() {
+        let stakes = EpochStakeCatalog::new(EpochSchedule::custom(
+            SLOTS_PER_EPOCH,
+            SLOTS_PER_EPOCH,
+            false,
+        ));
+        let error = validate_stake_catalog(&stakes).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(
             error.to_string(),
-            "gossip tip sampler requires a non-empty frozen stake map"
-        );
-
-        let stakes = HashMap::from([(pk(1), 1)]);
-        let error = validate_stakes(&stakes, 0).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(
-            error.to_string(),
-            "gossip tip sampler requires non-zero total stake"
+            "gossip tip sampler requires a non-empty epoch stake catalog"
         );
     }
 
     #[test]
     fn low_stake_voters_do_not_produce_tip() {
-        let stakes = HashMap::from([(pk(1), 9), (pk(2), 10)]);
+        let stakes = catalog(vec![(0, vec![(1, 9), (2, 10), (99, 981)])]);
         let mut voters = HashMap::new();
-        voters.insert(pk(1), voter(300));
-        voters.insert(pk(2), voter(200));
+        voters.insert(pk(1), voter(30));
+        voters.insert(pk(2), voter(20));
 
-        assert_eq!(estimate_tip(&voters, &stakes, 1_000), None);
+        assert_eq!(estimate_tip(&voters, &stakes), None);
+    }
+
+    #[test]
+    fn unknown_epoch_votes_do_not_contribute() {
+        let stakes = catalog(vec![(0, vec![(1, 30), (2, 30), (99, 940)])]);
+        let mut voters = HashMap::new();
+        voters.insert(pk(1), voter(SLOTS_PER_EPOCH - 1));
+        voters.insert(pk(2), voter(2 * SLOTS_PER_EPOCH));
+
+        assert_eq!(estimate_tip(&voters, &stakes), None);
+    }
+
+    #[test]
+    fn voters_from_adjacent_epochs_cannot_combine_support() {
+        let stakes = catalog(vec![
+            (0, vec![(1, 10), (2, 10), (98, 980)]),
+            (1, vec![(1, 10), (2, 10), (99, 980)]),
+        ]);
+        let mut voters = HashMap::new();
+        voters.insert(pk(1), voter(SLOTS_PER_EPOCH - 1));
+        voters.insert(pk(2), voter(SLOTS_PER_EPOCH));
+
+        assert_eq!(estimate_tip(&voters, &stakes), None);
+    }
+
+    #[test]
+    fn next_epoch_independently_produces_highest_valid_estimate() {
+        let stakes = catalog(vec![
+            (0, vec![(1, 10), (2, 15), (98, 975)]),
+            (1, vec![(3, 10), (4, 15), (99, 975)]),
+        ]);
+        let mut voters = HashMap::new();
+        voters.insert(pk(1), voter(SLOTS_PER_EPOCH - 1));
+        voters.insert(pk(2), voter(SLOTS_PER_EPOCH - 2));
+        voters.insert(pk(3), voter(2 * SLOTS_PER_EPOCH - 1));
+        voters.insert(pk(4), voter(2 * SLOTS_PER_EPOCH - 2));
+
+        let estimate = estimate_tip(&voters, &stakes).unwrap();
+        assert_eq!(estimate.slot, 2 * SLOTS_PER_EPOCH - 2);
+        assert_eq!(estimate.support_voters, 2);
+        assert_eq!(estimate.support_stake_fraction, 0.025);
     }
 
     #[test]

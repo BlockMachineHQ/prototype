@@ -179,9 +179,13 @@ impl ReadCache {
             Some(old) => {
                 // Net delta; avoids underflow on the AtomicUsize.
                 if new_size >= old {
-                    self.inner.data_size.fetch_add(new_size - old, Ordering::Relaxed);
+                    self.inner
+                        .data_size
+                        .fetch_add(new_size - old, Ordering::Relaxed);
                 } else {
-                    self.inner.data_size.fetch_sub(old - new_size, Ordering::Relaxed);
+                    self.inner
+                        .data_size
+                        .fetch_sub(old - new_size, Ordering::Relaxed);
                 }
             }
             None => {

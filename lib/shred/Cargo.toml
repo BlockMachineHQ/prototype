@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 solana-clock = { workspace = true }
+solana-epoch-schedule = { workspace = true }
 solana-entry = { workspace = true }
 solana-gossip = { workspace = true }
 solana-hash = { workspace = true }
@@ -15,6 +16,7 @@ solana-packet = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-signature = { workspace = true }
 solana-signer = { workspace = true }
+solana-sha256-hasher = { workspace = true, features = ["sha2"] }
 solana-streamer = { workspace = true }
 
 bincode = { workspace = true }

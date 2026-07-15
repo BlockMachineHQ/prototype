@@ -11,6 +11,10 @@
 //! 32B legacy AccountHash = 136B overhead, then `data_len` payload, u64-aligned
 //! to the next record). For each account we scatter a 72B [`Row`].
 //!
+//! Stake-program-owned records are also copied to the sequential capture
+//! sidecar so later stake-cache initialization does not random-read the landed
+//! appendvecs.
+//!
 //! Single consumer is intentional: zstd decompression (~200–500 MB/s) is the
 //! producer bottleneck; landing (a sequential write) + row scatter is cheap.
 
@@ -25,12 +29,16 @@ use crossbeam_channel::Receiver;
 use solana_clock::Slot;
 
 use crate::bytes;
+use crate::stake_capture::CaptureWriter;
 
 /// Agave AppendVec on-disk overhead per account: 48 (StoredMeta) + 56
 /// (AccountMeta, u64-padded) + 32 (legacy AccountHash). Data follows.
 const STORE_META_OVERHEAD: usize = 136;
 /// `AccountMeta` starts immediately after the 48B `StoredMeta`.
 const ACCOUNT_META_OFFSET: usize = 48;
+const RENT_EPOCH_OFFSET: usize = ACCOUNT_META_OFFSET + 8;
+const OWNER_OFFSET: usize = ACCOUNT_META_OFFSET + 16;
+const EXECUTABLE_OFFSET: usize = ACCOUNT_META_OFFSET + 48;
 
 pub const SHARD_COUNT: usize = 256;
 
@@ -62,10 +70,16 @@ pub(super) struct Store {
     rows: Vec<BufWriter<File>>,
     accounts_dir: PathBuf,
     registry: Vec<String>,
+    capture: CaptureWriter,
+    stake_owner: [u8; 32],
 }
 
 impl Store {
-    pub(super) fn init(rows_dir: &Path, accounts_dir: &Path) -> anyhow::Result<Self> {
+    pub(super) fn init(
+        rows_dir: &Path,
+        accounts_dir: &Path,
+        db_dir: &Path,
+    ) -> anyhow::Result<Self> {
         fs::create_dir_all(rows_dir)?;
         fs::create_dir_all(accounts_dir)?;
 
@@ -88,6 +102,8 @@ impl Store {
             rows,
             accounts_dir: accounts_dir.to_path_buf(),
             registry: Vec::new(),
+            capture: CaptureWriter::create(db_dir)?,
+            stake_owner: solana_sdk_ids::stake::id().to_bytes(),
         })
     }
 
@@ -123,6 +139,7 @@ impl Store {
             w.flush()
                 .with_context(|| format!("flush shard_{:03}.row.tmp", i))?;
         }
+        self.capture.finalize()?;
 
         let secs = start.elapsed().as_secs().max(1);
         tracing::info!(
@@ -173,7 +190,9 @@ impl Store {
                 break;
             }
 
-            let data_len_usize = data_len as usize;
+            let data_len_usize: usize = data_len
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("av {slot}.{av_id}: data_len exceeds usize"))?;
             let unaligned = STORE_META_OVERHEAD
                 .checked_add(data_len_usize)
                 .ok_or_else(|| anyhow::anyhow!("av {slot}.{av_id}: data_len overflow"))?;
@@ -207,10 +226,145 @@ impl Store {
                 .write_all(bytemuck::bytes_of(&row))
                 .with_context(|| format!("write row shard {shard}"))?;
 
+            // Include stale and zero-lamport versions. Dedup belongs to the
+            // loader because the full and incremental archives share this
+            // sequential scatter.
+            if bytes::read_pubkey(buf, off + OWNER_OFFSET)
+                .is_some_and(|owner| owner == self.stake_owner)
+            {
+                let rent_epoch = bytes::read_u64_le(buf, off + RENT_EPOCH_OFFSET)
+                    .ok_or_else(|| anyhow::anyhow!("av {slot}.{av_id}: short rent_epoch"))?;
+                let executable = buf[off + EXECUTABLE_OFFSET] != 0;
+                let data_start = off + STORE_META_OVERHEAD;
+                self.capture
+                    .append(
+                        pubkey,
+                        slot,
+                        av_id,
+                        off as u64,
+                        av_index,
+                        lamports,
+                        rent_epoch,
+                        executable,
+                        &buf[data_start..data_start + data_len_usize],
+                    )
+                    .with_context(|| format!("stake capture av {slot}.{av_id}"))?;
+            }
+
             count += 1;
             off += stored_size;
         }
 
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bm_store::IndexEntry;
+    use solana_pubkey::Pubkey;
+
+    fn push_av_record(
+        buf: &mut Vec<u8>,
+        pubkey: &[u8; 32],
+        lamports: u64,
+        owner: &[u8; 32],
+        data: &[u8],
+    ) -> u64 {
+        let start = buf.len();
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        buf.extend_from_slice(pubkey);
+        buf.extend_from_slice(&lamports.to_le_bytes());
+        buf.extend_from_slice(&7u64.to_le_bytes());
+        buf.extend_from_slice(owner);
+        buf.push(0);
+        buf.extend_from_slice(&[0u8; 7]);
+        buf.extend_from_slice(&[0u8; 32]);
+        buf.extend_from_slice(data);
+        let aligned = bytes::u64_align(buf.len() - start);
+        buf.resize(start + aligned, 0);
+        start as u64
+    }
+
+    fn read_index_entry(db_dir: &Path, pubkey: &[u8; 32]) -> Option<IndexEntry> {
+        let path = db_dir
+            .join("base")
+            .join(format!("shard_{:03}.idx", pubkey[0]));
+        let bytes = fs::read(path).ok()?;
+        bytes
+            .chunks_exact(std::mem::size_of::<IndexEntry>())
+            .map(bytemuck::pod_read_unaligned::<IndexEntry>)
+            .find(|entry| &entry.pubkey == pubkey)
+    }
+
+    #[test]
+    fn captured_winner_locations_match_merged_base_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows_dir = dir.path().join("rows");
+        let db_dir = dir.path().join("db");
+        let accounts_dir = db_dir.join("accounts");
+
+        let stake_owner = solana_sdk_ids::stake::id().to_bytes();
+        let non_stake_owner = [8u8; 32];
+        let pubkey = |tag: u8| {
+            let mut pubkey = [0u8; 32];
+            pubkey[0] = tag;
+            pubkey[31] = tag;
+            pubkey
+        };
+        let (a, b, duplicate, closed, non_stake) =
+            (pubkey(1), pubkey(2), pubkey(3), pubkey(4), pubkey(5));
+
+        let mut av0 = Vec::new();
+        push_av_record(&mut av0, &a, 100, &stake_owner, b"a-old");
+        let b_offset = push_av_record(&mut av0, &b, 200, &stake_owner, b"b");
+        push_av_record(&mut av0, &non_stake, 300, &non_stake_owner, b"other");
+        push_av_record(&mut av0, &closed, 400, &stake_owner, b"live");
+        av0.resize(av0.len() + 512, 0);
+
+        let mut av1 = Vec::new();
+        let a_offset = push_av_record(&mut av1, &a, 150, &stake_owner, b"a-new");
+        push_av_record(&mut av1, &duplicate, 500, &stake_owner, b"first");
+        let duplicate_offset = push_av_record(&mut av1, &duplicate, 501, &stake_owner, b"second");
+        push_av_record(&mut av1, &closed, 0, &stake_owner, b"");
+
+        let (tx, rx) = crossbeam_channel::bounded::<(Slot, u64, Vec<u8>)>(4);
+        let scatter = Store::init(&rows_dir, &accounts_dir, &db_dir).unwrap();
+        tx.send((10, 0, av0)).unwrap();
+        tx.send((11, 1, av1)).unwrap();
+        drop(tx);
+        let (total, registry) = scatter.run(rx).unwrap();
+        assert_eq!(total, 8);
+        crate::merge::finalize(&rows_dir, &db_dir).unwrap();
+        bm_store::write_base_registry(&db_dir, &registry).unwrap();
+
+        let winners = crate::stake_capture::load(&db_dir)
+            .unwrap()
+            .expect("scatter finalized capture");
+        let mut captured: Vec<[u8; 32]> = winners.keys().map(Pubkey::to_bytes).collect();
+        captured.sort();
+        assert_eq!(captured, vec![a, b, duplicate, closed]);
+        assert!(!winners.contains_key(&Pubkey::new_from_array(non_stake)));
+
+        for (key, expected_location, expected_data) in [
+            (a, (1, a_offset), b"a-new".as_slice()),
+            (b, (0, b_offset), b"b".as_slice()),
+            (duplicate, (1, duplicate_offset), b"second".as_slice()),
+        ] {
+            let winner = &winners[&Pubkey::new_from_array(key)];
+            let index = read_index_entry(&db_dir, &key).expect("live winner indexed");
+            assert_eq!((winner.av_index, winner.offset), expected_location);
+            assert_eq!(
+                (winner.av_index, winner.offset),
+                (index.av_index, index.offset)
+            );
+            assert_eq!(winner.data, expected_data);
+        }
+
+        let closed_winner = &winners[&Pubkey::new_from_array(closed)];
+        assert_eq!(closed_winner.lamports, 0);
+        assert!(read_index_entry(&db_dir, &closed).is_none());
     }
 }

@@ -28,11 +28,18 @@
 //! so a slot is reconciled when its duplicate-confirming vote is finally
 //! replayed, typically after bm computed the hash.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use bm_shred::vote_tally::{SlotConfirm, threshold_stake};
+use bm_shred::{
+    EpochStakeCatalog,
+    vote_tally::{SlotConfirm, threshold_stake},
+};
+#[cfg(test)]
+use bm_shred::{EpochStakeContext, EpochStakeRecord};
 use serde::{Deserialize, Serialize};
-use solana_clock::Slot;
+use solana_clock::{Epoch, Slot};
+#[cfg(test)]
+use solana_epoch_schedule::EpochSchedule;
 use solana_hash::Hash;
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
@@ -42,7 +49,8 @@ use solana_vote::vote_parser;
 
 /// Named schema-v8 store checkpoint section carrying pending oracle state.
 pub const CHECKPOINT_SECTION: &str = "bankhash_oracle_v1";
-const CHECKPOINT_VERSION: u32 = 1;
+const CHECKPOINT_VERSION: u32 = 2;
+const LEGACY_CHECKPOINT_VERSION: u32 = 1;
 /// Late votes remain eligible for exact reconciliation across this many
 /// executed slots. On overflow the computed hash is dropped EXPLICITLY and
 /// counted — never silently as the old replay-root prune did (audit P0-1).
@@ -132,19 +140,9 @@ pub struct Oracle {
     /// This may advance over slots lacking exact votes; those remain visible in
     /// `computed_unreconciled` if they age out.
     reconciled_frontier: Slot,
-    /// Frozen per-vote-account delegated stake (vote pubkey → stake) for the
-    /// snapshot epoch. A voter absent here is unstaked and contributes zero,
-    /// exactly as agave's `get_delegated_stake` returns 0 for it.
-    stakes: HashMap<Pubkey, u64>,
-    /// Binds restored pending tallies to the manifest stake context that created
-    /// them. The state envelope binds to the store; this additionally refuses an
-    /// inconsistent/replaced manifest on resume.
-    stake_fingerprint: [u8; 32],
-    /// `(total_active_stake as f64 * DUPLICATE_THRESHOLD) as u64`, precomputed
-    /// once. A hash is confirmed when its tallied stake exceeds this — agave's
-    /// `VoteStakeTracker::add_vote_pubkey` uses the identical `threshold_stake`
-    /// and strict-greater test.
-    threshold_stake: u64,
+    /// Shared frozen stake contexts. Every vote resolves through the voted
+    /// slot's epoch; a slot whose epoch is absent contributes no weight.
+    stake_catalog: EpochStakeCatalog,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -156,10 +154,25 @@ struct OracleCheckpoint {
     stats: OracleStats,
     floor: Slot,
     reconciled_frontier: Slot,
+    epoch_fingerprints: BTreeMap<Epoch, [u8; 32]>,
+}
+
+/// Exact schema written before the epoch-aware oracle. Its blake3 fingerprint
+/// covered one stake map + total and did not include an epoch or authorized
+/// voters.
+#[derive(Serialize, Deserialize)]
+struct OracleCheckpointV1 {
+    version: u32,
+    cluster: HashMap<Slot, SlotConfirm>,
+    computed: HashMap<Slot, Hash>,
+    reconciled: HashSet<Slot>,
+    stats: OracleStats,
+    floor: Slot,
+    reconciled_frontier: Slot,
     stake_fingerprint: [u8; 32],
 }
 
-fn stake_fingerprint(stakes: &HashMap<Pubkey, u64>, total_stake: u64) -> [u8; 32] {
+fn legacy_stake_fingerprint(stakes: &HashMap<Pubkey, u64>, total_stake: u64) -> [u8; 32] {
     let mut entries: Vec<_> = stakes.iter().collect();
     entries.sort_unstable_by_key(|(pubkey, _)| **pubkey);
     let mut hasher = blake3::Hasher::new();
@@ -170,6 +183,69 @@ fn stake_fingerprint(stakes: &HashMap<Pubkey, u64>, total_stake: u64) -> [u8; 32
         hasher.update(&stake.to_le_bytes());
     }
     *hasher.finalize().as_bytes()
+}
+
+#[cfg(test)]
+fn static_stake_catalog(
+    stakes: HashMap<Pubkey, u64>,
+    total_stake: u64,
+) -> Result<EpochStakeCatalog, String> {
+    let epoch_schedule = EpochSchedule::custom(Slot::MAX, Slot::MAX, false);
+    let records = stakes
+        .into_iter()
+        .map(|(vote_pubkey, stake)| EpochStakeRecord {
+            vote_pubkey,
+            stake,
+            authorized_voter: vote_pubkey,
+        })
+        .collect();
+    let context = EpochStakeContext::new(0, records)
+        .map_err(|error| format!("invalid oracle stake context: {error}"))?;
+    if context.total_stake().get() != total_stake {
+        return Err(format!(
+            "oracle stake context total {} != {total_stake}",
+            context.total_stake()
+        ));
+    }
+    let catalog = EpochStakeCatalog::new(epoch_schedule);
+    catalog
+        .publish(context)
+        .map_err(|error| format!("publish oracle stake context: {error}"))?;
+    Ok(catalog)
+}
+
+fn epoch_fingerprints(
+    stake_catalog: &EpochStakeCatalog,
+    computed: &HashMap<Slot, Hash>,
+    cluster: &HashMap<Slot, SlotConfirm>,
+) -> Result<BTreeMap<Epoch, [u8; 32]>, String> {
+    let mut fingerprints = BTreeMap::new();
+    for slot in computed.keys().chain(cluster.keys()) {
+        let context = stake_catalog.for_slot(*slot).ok_or_else(|| {
+            format!("oracle checkpoint references slot {slot} with unknown epoch stake context")
+        })?;
+        fingerprints.insert(context.epoch(), context.fingerprint().to_bytes());
+    }
+    Ok(fingerprints)
+}
+
+fn validate_checkpoint_bounds(
+    floor: Slot,
+    computed: &HashMap<Slot, Hash>,
+    cluster: &HashMap<Slot, SlotConfirm>,
+    reconciled_frontier: Slot,
+    current_slot: Slot,
+) -> Result<(), String> {
+    if floor > current_slot
+        || computed.keys().any(|slot| *slot > current_slot)
+        || cluster.keys().any(|slot| *slot > current_slot)
+        || reconciled_frontier > current_slot
+    {
+        return Err(format!(
+            "oracle checkpoint contains state beyond store slot {current_slot}"
+        ));
+    }
+    Ok(())
 }
 
 /// Outcome of reconciling a single slot, returned so the caller can log the
@@ -189,8 +265,14 @@ impl Oracle {
     /// `stakes` maps each vote account to its frozen delegated stake;
     /// `total_stake` is the epoch's total active stake (the duplicate-confirmation
     /// denominator).
+    #[cfg(test)]
     pub fn new(floor: Slot, stakes: HashMap<Pubkey, u64>, total_stake: u64) -> Self {
-        let stake_fingerprint = stake_fingerprint(&stakes, total_stake);
+        let stake_catalog =
+            static_stake_catalog(stakes, total_stake).unwrap_or_else(|error| panic!("{error}"));
+        Self::new_with_catalog(floor, stake_catalog)
+    }
+
+    pub fn new_with_catalog(floor: Slot, stake_catalog: EpochStakeCatalog) -> Self {
         Self {
             cluster: HashMap::new(),
             computed: HashMap::new(),
@@ -200,41 +282,64 @@ impl Oracle {
             // The snapshot/resume seed is the trusted starting point for this
             // run; exact oracle reconciliation applies to slots after it.
             reconciled_frontier: floor,
-            stakes,
-            stake_fingerprint,
-            threshold_stake: threshold_stake(total_stake),
+            stake_catalog,
         }
     }
 
     /// Restore pending exact-reconciliation state from the same account-store
     /// generation as `current_slot`. Stake weights are reconstructed from the
     /// manifest (not serialized) and must match this checkpoint's epoch.
+    #[cfg(test)]
     pub fn restore(
         blob: &[u8],
         current_slot: Slot,
         stakes: HashMap<Pubkey, u64>,
         total_stake: u64,
     ) -> Result<Self, String> {
-        let saved: OracleCheckpoint =
-            bincode::deserialize(blob).map_err(|e| format!("decode oracle checkpoint: {e}"))?;
-        if saved.version != CHECKPOINT_VERSION {
-            return Err(format!(
-                "oracle checkpoint version {} != {}",
-                saved.version, CHECKPOINT_VERSION
-            ));
+        let stake_catalog = static_stake_catalog(stakes, total_stake)?;
+        Self::restore_with_catalog(blob, current_slot, stake_catalog)
+    }
+
+    pub fn restore_with_catalog(
+        blob: &[u8],
+        current_slot: Slot,
+        stake_catalog: EpochStakeCatalog,
+    ) -> Result<Self, String> {
+        let version: u32 = bincode::deserialize_from(&mut std::io::Cursor::new(blob))
+            .map_err(|error| format!("decode oracle checkpoint version: {error}"))?;
+        match version {
+            CHECKPOINT_VERSION => {
+                let saved: OracleCheckpoint = bincode::deserialize(blob)
+                    .map_err(|error| format!("decode v2 oracle checkpoint: {error}"))?;
+                Self::restore_v2(saved, current_slot, stake_catalog)
+            }
+            LEGACY_CHECKPOINT_VERSION => {
+                let saved: OracleCheckpointV1 = bincode::deserialize(blob)
+                    .map_err(|error| format!("decode v1 oracle checkpoint: {error}"))?;
+                Self::restore_v1(saved, current_slot, stake_catalog)
+            }
+            version => Err(format!(
+                "oracle checkpoint version {version} is neither {LEGACY_CHECKPOINT_VERSION} nor \
+                 {CHECKPOINT_VERSION}"
+            )),
         }
-        let stake_fingerprint = stake_fingerprint(&stakes, total_stake);
-        if saved.stake_fingerprint != stake_fingerprint {
-            return Err("oracle checkpoint stake context does not match manifest".into());
-        }
-        if saved.floor > current_slot
-            || saved.computed.keys().any(|slot| *slot > current_slot)
-            || saved.cluster.keys().any(|slot| *slot > current_slot)
-            || saved.reconciled_frontier > current_slot
-        {
-            return Err(format!(
-                "oracle checkpoint contains state beyond store slot {current_slot}"
-            ));
+    }
+
+    fn restore_v2(
+        saved: OracleCheckpoint,
+        current_slot: Slot,
+        stake_catalog: EpochStakeCatalog,
+    ) -> Result<Self, String> {
+        validate_checkpoint_bounds(
+            saved.floor,
+            &saved.computed,
+            &saved.cluster,
+            saved.reconciled_frontier,
+            current_slot,
+        )?;
+        let expected = epoch_fingerprints(&stake_catalog, &saved.computed, &saved.cluster)?;
+        if saved.epoch_fingerprints != expected {
+            return Err("oracle checkpoint epoch stake contexts do not match catalog".into());
         }
         Ok(Self {
             cluster: saved.cluster,
@@ -243,13 +348,68 @@ impl Oracle {
             stats: saved.stats,
             floor: saved.floor,
             reconciled_frontier: saved.reconciled_frontier,
-            stakes,
-            stake_fingerprint,
-            threshold_stake: threshold_stake(total_stake),
+            stake_catalog,
+        })
+    }
+
+    fn restore_v1(
+        saved: OracleCheckpointV1,
+        current_slot: Slot,
+        stake_catalog: EpochStakeCatalog,
+    ) -> Result<Self, String> {
+        validate_checkpoint_bounds(
+            saved.floor,
+            &saved.computed,
+            &saved.cluster,
+            saved.reconciled_frontier,
+            current_slot,
+        )?;
+
+        let mut referenced_epoch = None;
+        for slot in saved.computed.keys().chain(saved.cluster.keys()) {
+            let context = stake_catalog.for_slot(*slot).ok_or_else(|| {
+                format!(
+                    "v1 oracle checkpoint references slot {slot} with unknown epoch stake context"
+                )
+            })?;
+            if referenced_epoch.is_some_and(|epoch| epoch != context.epoch()) {
+                return Err("v1 oracle checkpoint spans multiple epoch stake contexts".into());
+            }
+            referenced_epoch = Some(context.epoch());
+        }
+        let context = if let Some(epoch) = referenced_epoch {
+            stake_catalog
+                .get(epoch)
+                .expect("referenced epoch context was resolved above")
+        } else {
+            stake_catalog.for_slot(saved.floor).ok_or_else(|| {
+                format!(
+                    "v1 oracle checkpoint floor {} has unknown epoch stake context",
+                    saved.floor
+                )
+            })?
+        };
+        let fingerprint =
+            legacy_stake_fingerprint(context.stakes().as_ref(), context.total_stake().get());
+        if saved.stake_fingerprint != fingerprint {
+            return Err("v1 oracle checkpoint stake context does not match catalog".into());
+        }
+
+        Ok(Self {
+            cluster: saved.cluster,
+            computed: saved.computed,
+            reconciled: saved.reconciled,
+            stats: saved.stats,
+            floor: saved.floor,
+            reconciled_frontier: saved.reconciled_frontier,
+            stake_catalog,
         })
     }
 
     pub fn checkpoint_blob(&self) -> Vec<u8> {
+        let epoch_fingerprints =
+            epoch_fingerprints(&self.stake_catalog, &self.computed, &self.cluster)
+                .expect("oracle pending state must have an epoch stake context");
         bincode::serialize(&OracleCheckpoint {
             version: CHECKPOINT_VERSION,
             cluster: self.cluster.clone(),
@@ -258,7 +418,7 @@ impl Oracle {
             stats: self.stats.clone(),
             floor: self.floor,
             reconciled_frontier: self.reconciled_frontier,
-            stake_fingerprint: self.stake_fingerprint,
+            epoch_fingerprints,
         })
         .expect("serialize oracle checkpoint")
     }
@@ -291,8 +451,9 @@ impl Oracle {
         if slot < self.floor || self.reconciled.contains(&slot) {
             return None;
         }
-        let stake = self.stakes.get(&voter).copied().unwrap_or(0);
-        let threshold = self.threshold_stake;
+        let context = self.stake_catalog.for_slot(slot)?;
+        let stake = context.stakes().get(&voter).copied().unwrap_or(0);
+        let threshold = threshold_stake(context.total_stake().get());
 
         // Fold the vote into the shared per-slot tally. `newly_confirmed` is
         // agave's strict-greater crossing (> 52% is a strict majority, so the
@@ -394,6 +555,8 @@ impl Oracle {
 mod tests {
     use super::*;
 
+    const TEST_SLOTS_PER_EPOCH: Slot = 32;
+
     fn h(b: u8) -> Hash {
         Hash::new_from_array([b; 32])
     }
@@ -410,6 +573,35 @@ mod tests {
             m.insert(pk(i), 10);
         }
         (m, 100)
+    }
+
+    fn publish_context(catalog: &EpochStakeCatalog, epoch: Epoch, stakes: &[(u8, u64)]) {
+        let records = stakes
+            .iter()
+            .map(|(voter, stake)| EpochStakeRecord {
+                vote_pubkey: pk(*voter),
+                stake: *stake,
+                authorized_voter: pk(*voter),
+            })
+            .collect();
+        catalog
+            .publish(EpochStakeContext::new(epoch, records).unwrap())
+            .unwrap();
+    }
+
+    fn two_epoch_catalog() -> EpochStakeCatalog {
+        let catalog = EpochStakeCatalog::new(EpochSchedule::custom(
+            TEST_SLOTS_PER_EPOCH,
+            TEST_SLOTS_PER_EPOCH,
+            false,
+        ));
+        publish_context(
+            &catalog,
+            0,
+            &(0..10).map(|voter| (voter, 10)).collect::<Vec<_>>(),
+        );
+        publish_context(&catalog, 1, &[(20, 20), (21, 20), (22, 20)]);
+        catalog
     }
 
     #[test]
@@ -536,13 +728,163 @@ mod tests {
     }
 
     #[test]
+    fn pending_adjacent_epochs_restore_with_distinct_stakes_and_thresholds() {
+        let catalog = two_epoch_catalog();
+        let mut oracle = Oracle::new_with_catalog(0, catalog.clone());
+        oracle.observe_computed(31, h(7));
+        oracle.observe_computed(32, h(8));
+
+        // Epoch 0 totals 100, so 5 * 10 remains below its threshold of 52.
+        for voter in 0..5 {
+            assert_eq!(oracle.observe_cluster_vote(pk(voter), 31, h(7)), None);
+        }
+        // Epoch 1 totals 60, so one 20-stake voter remains below 31.
+        assert_eq!(oracle.observe_cluster_vote(pk(20), 32, h(8)), None);
+
+        let blob = oracle.checkpoint_blob();
+        let saved: OracleCheckpoint = bincode::deserialize(&blob).unwrap();
+        assert_eq!(saved.version, 2);
+        assert_eq!(saved.epoch_fingerprints.len(), 2);
+
+        let mut restored = Oracle::restore_with_catalog(&blob, 32, catalog).unwrap();
+        assert_eq!(
+            restored.observe_cluster_vote(pk(5), 31, h(7)),
+            Some(Reconcile::Match(31))
+        );
+        assert_eq!(
+            restored.observe_cluster_vote(pk(21), 32, h(8)),
+            Some(Reconcile::Match(32))
+        );
+    }
+
+    #[test]
+    fn checkpoint_refuses_changed_fingerprint_for_one_referenced_epoch() {
+        let catalog = two_epoch_catalog();
+        let mut oracle = Oracle::new_with_catalog(0, catalog);
+        oracle.observe_computed(31, h(7));
+        oracle.observe_computed(32, h(8));
+        let blob = oracle.checkpoint_blob();
+
+        let changed = EpochStakeCatalog::new(EpochSchedule::custom(
+            TEST_SLOTS_PER_EPOCH,
+            TEST_SLOTS_PER_EPOCH,
+            false,
+        ));
+        publish_context(
+            &changed,
+            0,
+            &(0..10).map(|voter| (voter, 10)).collect::<Vec<_>>(),
+        );
+        publish_context(&changed, 1, &[(20, 21), (21, 19), (22, 20)]);
+
+        let error = match Oracle::restore_with_catalog(&blob, 32, changed) {
+            Err(error) => error,
+            Ok(_) => panic!("changed epoch context must fail restore"),
+        };
+        assert!(error.contains("epoch stake contexts"));
+    }
+
+    #[test]
+    fn unknown_epoch_is_not_weighted_and_is_rejected_on_restore() {
+        let complete = two_epoch_catalog();
+        let mut oracle = Oracle::new_with_catalog(0, complete);
+        oracle.observe_computed(32, h(8));
+        let blob = oracle.checkpoint_blob();
+
+        let incomplete = EpochStakeCatalog::new(EpochSchedule::custom(
+            TEST_SLOTS_PER_EPOCH,
+            TEST_SLOTS_PER_EPOCH,
+            false,
+        ));
+        publish_context(
+            &incomplete,
+            0,
+            &(0..10).map(|voter| (voter, 10)).collect::<Vec<_>>(),
+        );
+        let mut unknown = Oracle::new_with_catalog(0, incomplete.clone());
+        assert_eq!(unknown.observe_cluster_vote(pk(20), 32, h(8)), None);
+        assert!(unknown.cluster.is_empty());
+
+        let error = match Oracle::restore_with_catalog(&blob, 32, incomplete) {
+            Err(error) => error,
+            Ok(_) => panic!("unknown epoch context must fail restore"),
+        };
+        assert!(error.contains("unknown epoch stake context"));
+    }
+
+    #[test]
+    fn restores_v1_checkpoint_with_matching_single_epoch_context() {
+        let (stakes, total) = stakes_10();
+        let catalog = static_stake_catalog(stakes.clone(), total).unwrap();
+        let blob = bincode::serialize(&OracleCheckpointV1 {
+            version: LEGACY_CHECKPOINT_VERSION,
+            cluster: HashMap::new(),
+            computed: HashMap::from([(5, h(7))]),
+            reconciled: HashSet::new(),
+            stats: OracleStats {
+                computed: 1,
+                ..OracleStats::default()
+            },
+            floor: 0,
+            reconciled_frontier: 0,
+            stake_fingerprint: legacy_stake_fingerprint(&stakes, total),
+        })
+        .unwrap();
+
+        let mut changed_stakes = stakes.clone();
+        changed_stakes.insert(pk(0), 11);
+        let changed_catalog = static_stake_catalog(changed_stakes, total + 1).unwrap();
+        let error = match Oracle::restore_with_catalog(&blob, 5, changed_catalog) {
+            Err(error) => error,
+            Ok(_) => panic!("changed v1 stake context must fail restore"),
+        };
+        assert!(error.contains("v1 oracle checkpoint stake context"));
+
+        let mut restored = Oracle::restore_with_catalog(&blob, 5, catalog).unwrap();
+        for voter in 0..5 {
+            assert_eq!(restored.observe_cluster_vote(pk(voter), 5, h(7)), None);
+        }
+        assert_eq!(
+            restored.observe_cluster_vote(pk(5), 5, h(7)),
+            Some(Reconcile::Match(5))
+        );
+    }
+
+    #[test]
+    fn v1_checkpoint_cannot_span_epoch_contexts() {
+        let catalog = two_epoch_catalog();
+        let context = catalog.get(0).unwrap();
+        let blob = bincode::serialize(&OracleCheckpointV1 {
+            version: LEGACY_CHECKPOINT_VERSION,
+            cluster: HashMap::new(),
+            computed: HashMap::from([(31, h(7)), (32, h(8))]),
+            reconciled: HashSet::new(),
+            stats: OracleStats::default(),
+            floor: 0,
+            reconciled_frontier: 0,
+            stake_fingerprint: legacy_stake_fingerprint(
+                context.stakes().as_ref(),
+                context.total_stake().get(),
+            ),
+        })
+        .unwrap();
+
+        let error = match Oracle::restore_with_catalog(&blob, 32, catalog) {
+            Err(error) => error,
+            Ok(_) => panic!("multi-epoch v1 checkpoint must fail restore"),
+        };
+        assert!(error.contains("multiple epoch stake contexts"));
+    }
+
+    #[test]
     fn checkpoint_refuses_a_different_manifest_stake_context() {
         let (stakes, total) = stakes_10();
-        let oracle = Oracle::new(0, stakes.clone(), total);
+        let mut oracle = Oracle::new(0, stakes.clone(), total);
+        oracle.observe_computed(1, h(1));
         let blob = oracle.checkpoint_blob();
         let mut changed = stakes;
         changed.insert(pk(0), 11);
-        let error = match Oracle::restore(&blob, 0, changed, total) {
+        let error = match Oracle::restore(&blob, 1, changed, total + 1) {
             Err(error) => error,
             Ok(_) => panic!("different stake context must fail restore"),
         };
