@@ -1,0 +1,794 @@
+//! PROGRESS.md item 28 — the integrated deterministic N→N+1→restart→N+2
+//! epoch-boundary test.
+//!
+//! Two runs from byte-identical synthetic fixtures (a real fabricated BASE +
+//! v2 stake-capture sidecar + capability marker + a constructed `ManifestSeed`),
+//! each driven through the PRODUCTION seams: `init_replay` (leader schedule,
+//! catalog, driver-seed decision, stake-cache restore + consistency refusals),
+//! `attach_epoch_source` (the real `ManifestEpochSource`), and
+//! `bm_replay::ReplayHarness` (the literal feed `replay_slot` path: PoH chain +
+//! tick structure + tx sigverify overlapping the dataflow scheduler execute).
+//!
+//! - Run A replays slots 41..=97 straight through both boundaries
+//!   (64: epoch 1→2, 96: epoch 2→3) with no restart.
+//! - Run B clean-restarts twice: immediately after sealing boundary slot 64
+//!   (partitioned rewards ACTIVE and undistributed — exercising
+//!   `restore_partitioned_rewards_if_active`) and mid-epoch at slot 80
+//!   (rewards inactive — the plain resume). Each restart drops every handle,
+//!   joins the overlay flush worker (which publishes the final durable
+//!   generation), reopens the store, and re-runs `init_replay` +
+//!   `attach_epoch_source` — the exact code `main` runs on a warm resume.
+//!
+//! The core assertion is byte-identical per-slot bank hashes across A and B
+//! (the accounts lattice hash covers every account write, so this covers SVM
+//! execution, fee distribution, vote/transfer txs, boundary commission
+//! payouts, reward partitions, and the StakeHistory sysvar write). Explicit
+//! secondary assertions cover the generated-epoch artifact publish/restore
+//! (leader-schedule epochs 3 and 4 — the 1000→1001 `StakeHistory` RCA class),
+//! nonzero first-boundary rewards, and full reward distribution.
+//!
+//! Deliberately OUT of scope (covered elsewhere or open P0s): unclean/SIGKILL
+//! restart (promotion gate #2's fault matrix), live boundary validation
+//! (phase D — this test gates the attempt, it does not close P0-6), E3
+//! feature-activation boundaries (clean-halt by design), and status-cache
+//! behavior across the resume seam (P0-3).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::Arc;
+
+use bm_snapshot::manifest::{
+    AccountsLtHashSeed, BankHashStatsSeed, BlockhashEntrySeed, BlockhashQueueSeed,
+    EpochScheduleSeed, FeeRateGovernorSeed, InflationSeed, LiveStakesSeed, ManifestSeed,
+    TimingSeed,
+};
+use bm_store::IndexEntry;
+use solana_account::{Account, AccountSharedData, ReadableAccount};
+use solana_clock::{Clock, Epoch, Slot};
+use solana_entry::entry::Entry;
+use solana_epoch_schedule::EpochSchedule;
+use solana_hash::Hash;
+use solana_keypair::Keypair;
+use solana_pubkey::Pubkey;
+use solana_rent::Rent;
+use solana_sdk_ids::sysvar;
+use solana_signer::Signer;
+use solana_stake_interface::stake_history::StakeHistory;
+use solana_stake_interface::state::{Delegation, Meta, Stake, StakeStateV2};
+use solana_transaction::Transaction;
+use solana_vote_program::vote_state::{TowerSync, VoteInit, VoteStateV3, VoteStateVersions};
+
+use crate::epoch_source::attach_epoch_source;
+use crate::{ReplayInit, init_replay};
+
+const SLOTS_PER_EPOCH: u64 = 32; // MINIMUM_SLOTS_PER_EPOCH, warmup off.
+const SNAPSHOT_SLOT: Slot = 40; // mid-epoch 1
+const BOUNDARY_1: Slot = 64; // first slot of epoch 2
+const BOUNDARY_2: Slot = 96; // first slot of epoch 3
+const LAST_SLOT: Slot = 97; // one slot past the second boundary
+/// Restart points for run B: right after the boundary slot seals (rewards
+/// Active, distribution pending) and mid-epoch (rewards Inactive).
+const RESTARTS: [Slot; 2] = [BOUNDARY_1, 80];
+const TICKS_PER_SLOT: u64 = 1;
+const LAMPORTS_PER_SIGNATURE: u64 = 5000;
+const SOL: u64 = 1_000_000_000;
+
+struct Validator {
+    node: Keypair,
+    vote: Keypair,
+    voter: Keypair,
+    stake_pubkey: Pubkey,
+    delegated: u64,
+    vote_account: AccountSharedData,
+    stake_account: AccountSharedData,
+    delegation: Delegation,
+}
+
+struct Fixture {
+    validators: Vec<Validator>,
+    payer: Keypair,
+    manifest: ManifestSeed,
+    /// slot → entries (prebuilt PoH chain from the manifest last_blockhash).
+    entries: BTreeMap<Slot, Vec<Entry>>,
+}
+
+fn account(lamports: u64, data: Vec<u8>, owner: Pubkey, executable: bool) -> AccountSharedData {
+    AccountSharedData::from(Account {
+        lamports,
+        data,
+        owner,
+        executable,
+        rent_epoch: u64::MAX,
+    })
+}
+
+fn make_validator(delegated: u64, commission: u8) -> Validator {
+    let node = Keypair::new();
+    let vote = Keypair::new();
+    let voter = Keypair::new();
+
+    let mut vote_state = VoteStateV3::new(
+        &VoteInit {
+            node_pubkey: node.pubkey(),
+            authorized_voter: voter.pubkey(),
+            authorized_withdrawer: node.pubkey(),
+            commission,
+        },
+        &Clock::default(),
+    );
+    // Prior-epoch credit history so the FIRST boundary's rewarded epoch (1)
+    // has nonzero earned credits: entries are (epoch, credits, prev_credits)
+    // and every stake below observes 40 — epoch 1 earns 100-40=60.
+    vote_state.epoch_credits = vec![(0, 40, 0), (1, 100, 40)];
+    let versioned = VoteStateVersions::new_v3(vote_state);
+    let mut vote_data = vec![0u8; VoteStateV3::size_of()];
+    VoteStateV3::serialize(&versioned, &mut vote_data).unwrap();
+    let rent = Rent::default();
+    let vote_account = account(
+        rent.minimum_balance(vote_data.len()) + SOL,
+        vote_data,
+        solana_sdk_ids::vote::id(),
+        false,
+    );
+
+    let delegation = Delegation::new(&vote.pubkey(), delegated, Epoch::MAX);
+    let stake_state = StakeStateV2::Stake(
+        Meta::default(),
+        Stake {
+            delegation,
+            credits_observed: 40,
+        },
+        solana_stake_interface::stake_flags::StakeFlags::empty(),
+    );
+    let mut stake_data = vec![0u8; StakeStateV2::size_of()];
+    bincode::serialize_into(&mut stake_data[..], &stake_state).unwrap();
+    let stake_account = account(
+        delegated + SOL,
+        stake_data,
+        solana_sdk_ids::stake::id(),
+        false,
+    );
+
+    Validator {
+        node,
+        vote,
+        voter,
+        stake_pubkey: Pubkey::new_unique(),
+        delegated,
+        vote_account,
+        stake_account,
+        delegation,
+    }
+}
+
+/// agave append-vec record layout (StoredMeta + AccountMeta + legacy hash +
+/// data, u64-aligned) — the same bytes `lib/snapshot/src/appendvec.rs` parses
+/// and `lib/store`'s `base_round_trip_through_landed_appendvec` fabricates.
+fn push_av_record(buf: &mut Vec<u8>, pubkey: &Pubkey, account: &AccountSharedData) -> u64 {
+    let start = buf.len();
+    let data = account.data();
+    buf.extend_from_slice(&0u64.to_le_bytes()); // write_version
+    buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    buf.extend_from_slice(pubkey.as_array());
+    buf.extend_from_slice(&account.lamports().to_le_bytes());
+    buf.extend_from_slice(&account.rent_epoch().to_le_bytes());
+    buf.extend_from_slice(account.owner().as_array());
+    buf.push(account.executable() as u8);
+    buf.extend_from_slice(&[0u8; 7]);
+    buf.extend_from_slice(&[0u8; 32]); // legacy AccountHash (ignored)
+    buf.extend_from_slice(data);
+    let unaligned = buf.len() - start;
+    let pad = ((unaligned + 7) & !7) - unaligned;
+    buf.extend_from_slice(&vec![0u8; pad]);
+    start as u64
+}
+
+fn epoch_schedule() -> EpochSchedule {
+    EpochSchedule::custom(SLOTS_PER_EPOCH, SLOTS_PER_EPOCH, false)
+}
+
+fn build_manifest(validators: &[Validator]) -> ManifestSeed {
+    let last_blockhash = Hash::new_from_array([40u8; 32]);
+    let parent_hash = Hash::new_from_array([2u8; 32]);
+    // The driver self-checks the seed at construction: the declared bank hash
+    // must equal the recomputed formula over the seed's own components.
+    let bank_hash = bm_replay::bankhash::bank_hash(
+        &parent_hash,
+        0,
+        &last_blockhash,
+        &bm_replay::bankhash::AccountsLtHash::from_seed([0u16; 1024]),
+    );
+    let rows: Vec<(Pubkey, u64, AccountSharedData)> = validators
+        .iter()
+        .map(|v| (v.vote.pubkey(), v.delegated, v.vote_account.clone()))
+        .collect();
+    let voters: HashMap<Pubkey, Pubkey> = validators
+        .iter()
+        .map(|v| (v.vote.pubkey(), v.voter.pubkey()))
+        .collect();
+    // The manifest freezes the snapshot epoch (1) plus the one-ahead
+    // leader-schedule epoch (2) — epochs 3+ must be GENERATED at boundaries.
+    let epoch_vote_stakes: HashMap<Epoch, Vec<(Pubkey, u64, AccountSharedData)>> =
+        HashMap::from([(1, rows.clone()), (2, rows)]);
+    let epoch_authorized_voters: HashMap<Epoch, HashMap<Pubkey, Pubkey>> =
+        HashMap::from([(1, voters.clone()), (2, voters)]);
+
+    ManifestSeed {
+        manifest_slot: SNAPSHOT_SLOT,
+        bank_slot: SNAPSHOT_SLOT,
+        bank_hash,
+        parent_hash,
+        parent_slot: SNAPSHOT_SLOT - 1,
+        accounts_lt_hash: AccountsLtHashSeed([0u16; 1024]),
+        lamports_per_signature: LAMPORTS_PER_SIGNATURE,
+        blockhash_queue: BlockhashQueueSeed {
+            last_hash_index: SNAPSHOT_SLOT,
+            last_hash: Some(last_blockhash),
+            // One hash per produced block since genesis: the resume-checkpoint
+            // validation requires the window length to track block height
+            // (min(block_height + 1, 151)), exactly like a real manifest.
+            hashes: (0..=SNAPSHOT_SLOT)
+                .map(|index| BlockhashEntrySeed {
+                    hash: Hash::new_from_array([index as u8; 32]),
+                    lamports_per_signature: LAMPORTS_PER_SIGNATURE,
+                    hash_index: index,
+                    timestamp: 0,
+                })
+                .collect(),
+            max_age: 300,
+        },
+        fee_rate_governor: FeeRateGovernorSeed {
+            target_lamports_per_signature: LAMPORTS_PER_SIGNATURE,
+            target_signatures_per_slot: 20_000,
+            min_lamports_per_signature: LAMPORTS_PER_SIGNATURE,
+            max_lamports_per_signature: LAMPORTS_PER_SIGNATURE,
+            burn_percent: 50,
+        },
+        timing: TimingSeed {
+            tick_height: SNAPSHOT_SLOT * TICKS_PER_SLOT,
+            max_tick_height: (SNAPSHOT_SLOT + 1) * TICKS_PER_SLOT,
+            // None: only cumulative tick COUNT is enforced, so tx entries can
+            // hash freely — the low-power PoH config, a real protocol value.
+            hashes_per_tick: None,
+            ticks_per_slot: TICKS_PER_SLOT,
+            ns_per_slot: 400_000_000,
+            genesis_creation_time: 1_600_000_000,
+            slots_per_year: 78_892_314.984,
+            block_height: SNAPSHOT_SLOT,
+        },
+        epoch_schedule: EpochScheduleSeed {
+            slots_per_epoch: SLOTS_PER_EPOCH,
+            leader_schedule_slot_offset: SLOTS_PER_EPOCH,
+            warmup: false,
+            first_normal_epoch: 0,
+            first_normal_slot: 0,
+        },
+        inflation: InflationSeed {
+            initial: 0.08,
+            terminal: 0.015,
+            taper: 0.15,
+            foundation: 0.05,
+            foundation_term: 7.0,
+            _unused: 0.0,
+        },
+        bank_hash_stats: BankHashStatsSeed {
+            num_updated_accounts: 0,
+            num_removed_accounts: 0,
+            num_lamports_stored: 0,
+            total_data_len: 0,
+            num_executable_accounts: 0,
+        },
+        capitalization: 0, // patched to the exact base sum by the caller
+        transaction_count: 0,
+        signature_count: 0,
+        accounts_data_len: 0,
+        leader_id: validators[0].node.pubkey(),
+        is_delta: false,
+        epoch_vote_stakes,
+        epoch_authorized_voters,
+        live_stakes: LiveStakesSeed {
+            vote_accounts: validators
+                .iter()
+                .map(|v| (v.vote.pubkey(), (v.delegated, v.vote_account.clone())))
+                .collect(),
+            stake_delegations: validators
+                .iter()
+                .map(|v| (v.stake_pubkey, v.delegation))
+                .collect(),
+            unused: 0,
+            epoch: 1,
+            stake_history: StakeHistory::default(),
+        },
+    }
+}
+
+/// Every account the fabricated base holds at the snapshot slot.
+fn base_accounts(
+    fixture_validators: &[Validator],
+    payer: &Keypair,
+) -> Vec<(Pubkey, AccountSharedData)> {
+    let rent = Rent::default();
+    let sysvar_owner = sysvar::id();
+    let system = solana_sdk_ids::system_program::id();
+
+    let clock = Clock {
+        slot: SNAPSHOT_SLOT,
+        epoch_start_timestamp: 1_600_000_000,
+        epoch: 1,
+        leader_schedule_epoch: 2,
+        unix_timestamp: 1_600_000_016,
+    };
+    let clock_data = bincode::serialize(&clock).unwrap();
+    let schedule_data = bincode::serialize(&epoch_schedule()).unwrap();
+    let rent_data = bincode::serialize(&Rent::default()).unwrap();
+    let stake_history_data = bincode::serialize(&StakeHistory::default()).unwrap();
+    // The real RecentBlockhashes sysvar at the snapshot: newest-first
+    // (hash, lamports_per_signature) entries mirroring the manifest's
+    // blockhash queue. `SlotSysvars` seeds its window from THIS account, and
+    // the resume validation requires its length to track block height.
+    // Fixed 6008-byte account (150-entry capacity), live count in the header.
+    let mut recent_blockhashes_data = Vec::with_capacity(8 + 150 * 40);
+    recent_blockhashes_data.extend_from_slice(&(SNAPSHOT_SLOT + 1).to_le_bytes());
+    for index in (0..=SNAPSHOT_SLOT).rev() {
+        recent_blockhashes_data.extend_from_slice(&[index as u8; 32]);
+        recent_blockhashes_data.extend_from_slice(&LAMPORTS_PER_SIGNATURE.to_le_bytes());
+    }
+    recent_blockhashes_data.resize(8 + 150 * 40, 0);
+
+    let mut accounts = vec![
+        (
+            sysvar::clock::id(),
+            account(
+                rent.minimum_balance(clock_data.len()).max(1),
+                clock_data,
+                sysvar_owner,
+                false,
+            ),
+        ),
+        (
+            sysvar::epoch_schedule::id(),
+            account(
+                rent.minimum_balance(schedule_data.len()).max(1),
+                schedule_data,
+                sysvar_owner,
+                false,
+            ),
+        ),
+        (
+            sysvar::rent::id(),
+            account(
+                rent.minimum_balance(rent_data.len()).max(1),
+                rent_data,
+                sysvar_owner,
+                false,
+            ),
+        ),
+        (
+            sysvar::stake_history::id(),
+            account(
+                rent.minimum_balance(stake_history_data.len()).max(1),
+                stake_history_data,
+                sysvar_owner,
+                false,
+            ),
+        ),
+        (
+            sysvar::recent_blockhashes::id(),
+            account(
+                rent.minimum_balance(recent_blockhashes_data.len()).max(1),
+                recent_blockhashes_data,
+                sysvar_owner,
+                false,
+            ),
+        ),
+        (payer.pubkey(), account(10 * SOL, Vec::new(), system, false)),
+    ];
+    for validator in fixture_validators {
+        accounts.push((validator.vote.pubkey(), validator.vote_account.clone()));
+        accounts.push((validator.stake_pubkey, validator.stake_account.clone()));
+        // Leader identity: fee-deposit recipient, vote-tx fee payer.
+        accounts.push((
+            validator.node.pubkey(),
+            account(SOL, Vec::new(), system, false),
+        ));
+    }
+    accounts
+}
+
+/// Fabricate `<extract_dir>/db`: one landed append-vec + sorted shard
+/// indexes + registry + bootstrap meta (the store base), plus the REAL v2
+/// stake-capture sidecar + capability marker the production stake-cache
+/// restore requires.
+fn build_store_dir(extract_dir: &Path, accounts: &[(Pubkey, AccountSharedData)]) {
+    let db = extract_dir.join("db");
+    let mut av = Vec::new();
+    let mut offsets: Vec<(Pubkey, u64)> = Vec::new();
+    for (pubkey, acct) in accounts {
+        let offset = push_av_record(&mut av, pubkey, acct);
+        offsets.push((*pubkey, offset));
+    }
+    let accounts_dir = bm_store::accounts_dir(&db).unwrap();
+    std::fs::write(accounts_dir.join("40.0"), &av).unwrap();
+
+    let mut by_shard: BTreeMap<u8, Vec<IndexEntry>> = BTreeMap::new();
+    for (pubkey, offset) in &offsets {
+        by_shard
+            .entry(pubkey.as_array()[0])
+            .or_default()
+            .push(IndexEntry {
+                pubkey: *pubkey.as_array(),
+                av_index: 0,
+                _pad: 0,
+                offset: *offset,
+            });
+    }
+    for (shard, mut entries) in by_shard {
+        entries.sort_by_key(|entry| entry.pubkey);
+        bm_store::write_base_shard_index(&db, shard, &entries).unwrap();
+    }
+    bm_store::write_base_registry(&db, &["40.0".to_string()]).unwrap();
+    bm_store::write_bootstrap_meta(&db, SNAPSHOT_SLOT).unwrap();
+
+    // The v2 sidecar + marker, exactly as extraction writes them: every
+    // stake-program-owned record, offsets matching the landed base.
+    let mut capture = bm_snapshot::CaptureWriter::create(&db).unwrap();
+    for ((pubkey, acct), (_, offset)) in accounts.iter().zip(&offsets) {
+        if acct.owner() != &solana_sdk_ids::stake::id() {
+            continue;
+        }
+        capture
+            .append(
+                *pubkey.as_array(),
+                SNAPSHOT_SLOT,
+                0, // sort_av_id
+                *offset,
+                0, // av_index
+                acct.lamports(),
+                acct.rent_epoch(),
+                acct.executable(),
+                acct.data(),
+            )
+            .unwrap();
+    }
+    capture.finalize().unwrap();
+}
+
+/// Prebuild the whole PoH entry chain for slots 41..=LAST_SLOT, interleaving
+/// real transactions. Blockhashes (final entry hash per slot) are computed as
+/// the chain is built, so vote txs can attest the true (slot, blockhash) of
+/// their parent — exactly what a real leader does.
+fn build_entries(fixture_validators: &[Validator], payer: &Keypair) -> BTreeMap<Slot, Vec<Entry>> {
+    let mut blockhashes: BTreeMap<Slot, Hash> = BTreeMap::new();
+    blockhashes.insert(SNAPSHOT_SLOT, Hash::new_from_array([40u8; 32]));
+    let mut entries: BTreeMap<Slot, Vec<Entry>> = BTreeMap::new();
+
+    for slot in (SNAPSHOT_SLOT + 1)..=LAST_SLOT {
+        let parent_hash = blockhashes[&(slot - 1)];
+        let mut slot_entries = Vec::new();
+        let mut prev = parent_hash;
+
+        // Pre-SIMD-83, txs sharing a writable account may not share one entry
+        // (a dead block): the votes' fee payers include node0, which is also
+        // the transfer recipient — so votes and transfers land in SEPARATE
+        // entries, exactly as a real leader packs conflicting txs.
+        if slot % 5 == 0 {
+            // Each validator votes for the parent slot with its REAL blockhash.
+            let votes: Vec<Transaction> = fixture_validators
+                .iter()
+                .map(|validator| {
+                    solana_vote::vote_transaction::new_tower_sync_transaction(
+                        TowerSync::new_from_slot(slot - 1, parent_hash),
+                        parent_hash,
+                        &validator.node,
+                        &validator.vote,
+                        &validator.voter,
+                        None,
+                    )
+                })
+                .collect();
+            let entry = Entry::new(&prev, 1, votes);
+            prev = entry.hash;
+            slot_entries.push(entry);
+        }
+        if slot == 45 || slot == 70 {
+            let ix = solana_system_interface::instruction::transfer(
+                &payer.pubkey(),
+                &fixture_validators[0].node.pubkey(),
+                1_000,
+            );
+            let tx = Transaction::new_signed_with_payer(
+                &[ix],
+                Some(&payer.pubkey()),
+                &[payer],
+                parent_hash,
+            );
+            let entry = Entry::new(&prev, 1, vec![tx]);
+            prev = entry.hash;
+            slot_entries.push(entry);
+        }
+        // TICKS_PER_SLOT=1 and contiguous parents: exactly one trailing tick.
+        let tick = Entry::new(&prev, 1, vec![]);
+        prev = tick.hash;
+        slot_entries.push(tick);
+
+        blockhashes.insert(slot, prev);
+        entries.insert(slot, slot_entries);
+    }
+    entries
+}
+
+fn build_fixture() -> Fixture {
+    let validators = vec![
+        make_validator(6_000 * SOL, 10),
+        make_validator(2_500 * SOL, 0),
+        make_validator(1_500 * SOL, 100),
+    ];
+    let payer = Keypair::new();
+    let mut manifest = build_manifest(&validators);
+    let accounts = base_accounts(&validators, &payer);
+    manifest.capitalization = accounts.iter().map(|(_, a)| a.lamports()).sum();
+    let entries = build_entries(&validators, &payer);
+    Fixture {
+        validators,
+        payer,
+        manifest,
+        entries,
+    }
+}
+
+struct LegReport {
+    hashes: Vec<(Slot, Hash)>,
+    restored_generated_epochs: Vec<Epoch>,
+}
+
+/// One process lifetime: open the store, run the PRODUCTION init + epoch-source
+/// wiring, replay `(resume, upto]` through the real feed path, clean-shutdown
+/// (drain + publish the final durable generation).
+fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
+    let store = Arc::new(bm_snapshot::open_store(extract_dir).unwrap());
+    let bank_slot = store.bank_slot();
+    assert_ne!(bank_slot, 0, "fixture store must open populated");
+
+    let ReplayInit {
+        mut driver,
+        overlay_store,
+        overlay_flush,
+        clock: _,
+        epoch_schedule: init_epoch_schedule,
+        runtime_epoch_vote_stakes,
+        restored_epoch_artifacts,
+        slot_pubkeys,
+        epoch_stake_catalog,
+        total_effective_stake,
+    } = init_replay(
+        &store,
+        extract_dir,
+        &fixture.manifest,
+        bank_slot,
+        0,   // read cache disabled
+        512, // checkpoint interval (final generation publishes at shutdown)
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        total_effective_stake,
+        fixture.validators.iter().map(|v| v.delegated).sum::<u64>()
+    );
+    let restored_generated_epochs: Vec<Epoch> = restored_epoch_artifacts.keys().copied().collect();
+
+    // The live sigverify handle the epoch source extends at each boundary —
+    // production installs the same map into the shred stage at hand-off.
+    let shared_slot_pubkeys = bm_shred::SharedSlotPubkeys::default();
+    shared_slot_pubkeys.install(slot_pubkeys, None).unwrap();
+    attach_epoch_source(
+        &mut driver,
+        runtime_epoch_vote_stakes,
+        &restored_epoch_artifacts,
+        extract_dir,
+        init_epoch_schedule,
+        epoch_stake_catalog.clone(),
+        shared_slot_pubkeys,
+    )
+    .unwrap();
+
+    let harness = bm_replay::ReplayHarness::new(2);
+    let mut hashes = Vec::new();
+    let mut boundary_distributed: Option<u64> = None;
+    for slot in (bank_slot + 1)..=upto {
+        if driver.epoch_beyond_support(slot).is_some() {
+            // Mirrors the feed's boundary branch: Ok(false) is the fail-closed
+            // clean halt — inside the supported fixture it means broken state.
+            let advanced = driver.advance_epoch(slot).unwrap();
+            assert!(advanced, "boundary at slot {slot} must cross, not halt");
+            // The boundary generates + publishes leader-schedule epoch
+            // epoch(slot)+1 from replayed (not manifest) stakes.
+            let generated = epoch_schedule().get_epoch(slot) + 1;
+            assert!(
+                epoch_stake_catalog.get(generated).is_some(),
+                "boundary must publish generated epoch {generated} to the catalog"
+            );
+        }
+        let parent = driver.current_slot();
+        let (hash, checkpoint) = harness
+            .replay(slot, parent, fixture.entries[&slot].clone(), &driver)
+            .unwrap_or_else(|error| panic!("slot {slot} failed to replay: {error}"));
+        driver.seal_slot(slot, checkpoint).unwrap();
+        driver.set_slot(slot);
+        hashes.push((slot, hash));
+
+        if slot == BOUNDARY_1 {
+            // Rewards must be ACTIVE with nonzero total and nothing yet
+            // distributed — the exact state the post-boundary restart resumes.
+            let sysvar_account = overlay_store
+                .get(&sysvar::epoch_rewards::id())
+                .unwrap()
+                .expect("boundary slot writes the EpochRewards sysvar");
+            let rewards: solana_epoch_rewards::EpochRewards =
+                bincode::deserialize(sysvar_account.account.data()).unwrap();
+            assert!(rewards.active, "rewards must be active at the boundary");
+            assert!(
+                rewards.total_rewards > 0,
+                "seeded epoch credits must produce nonzero epoch rewards"
+            );
+            // Vote commissions pay AT the boundary (agave seeds the sysvar's
+            // distributed_rewards with them); the stake partitions are pending
+            // — that pending remainder is what the restart must reconstruct.
+            assert!(
+                rewards.distributed_rewards < rewards.total_rewards,
+                "stake reward partitions must still be undistributed at the boundary"
+            );
+            boundary_distributed = Some(rewards.distributed_rewards);
+        }
+        if slot == BOUNDARY_1 + 1 {
+            // The single partition distributes on the first post-boundary block.
+            let sysvar_account = overlay_store
+                .get(&sysvar::epoch_rewards::id())
+                .unwrap()
+                .expect("EpochRewards sysvar persists through distribution");
+            let rewards: solana_epoch_rewards::EpochRewards =
+                bincode::deserialize(sysvar_account.account.data()).unwrap();
+            assert!(
+                !rewards.active,
+                "one partition must distribute in one block"
+            );
+            // The stake partition credited its floor'd per-stake payouts on
+            // top of the boundary's vote commissions; truncation dust means
+            // distributed may trail total by a few lamports (agave-identical).
+            // `boundary_distributed` is None on the leg that RESUMED at the
+            // boundary (run B's Active-restore restart) — there the per-slot
+            // hash equality against run A proves the exact payout.
+            assert!(
+                rewards.distributed_rewards > 0
+                    && rewards.distributed_rewards <= rewards.total_rewards
+            );
+            if let Some(at_boundary) = boundary_distributed.take() {
+                assert!(
+                    rewards.distributed_rewards > at_boundary,
+                    "stake partition must distribute beyond the boundary's \
+                     commissions: boundary={at_boundary} final={} total={}",
+                    rewards.distributed_rewards,
+                    rewards.total_rewards,
+                );
+            }
+        }
+        if slot == BOUNDARY_2 {
+            // StakeHistory grew one entry per crossed boundary (epochs 1 and 2).
+            let history_account = overlay_store
+                .get(&sysvar::stake_history::id())
+                .unwrap()
+                .expect("StakeHistory sysvar present");
+            let history: StakeHistory =
+                bincode::deserialize(history_account.account.data()).unwrap();
+            assert!(history.get(1).is_some(), "boundary 1 must fold epoch 1");
+            assert!(history.get(2).is_some(), "boundary 2 must fold epoch 2");
+        }
+    }
+
+    // Clean shutdown, production order (main.rs run-loop exit): the driver
+    // (last flush-channel sender) drops, the flush worker drains, join
+    // surfaces any flush error, then `persist_on_shutdown` publishes the
+    // final durable generation + clears the dirty marker before the store
+    // unlocks on final drop.
+    drop(harness);
+    drop(driver);
+    drop(overlay_store);
+    overlay_flush.join().unwrap();
+    store.persist_on_shutdown().unwrap();
+    drop(store);
+
+    LegReport {
+        hashes,
+        restored_generated_epochs,
+    }
+}
+
+#[test]
+fn integrated_boundary_replay_restart_is_deterministic() {
+    let fixture = build_fixture();
+
+    // Run A: straight through both boundaries, one process lifetime.
+    let dir_a = tempfile::tempdir().unwrap();
+    build_store_dir(
+        dir_a.path(),
+        &base_accounts(&fixture.validators, &fixture.payer),
+    );
+    let run_a = run_leg(dir_a.path(), &fixture, LAST_SLOT);
+    assert_eq!(run_a.hashes.len() as u64, LAST_SLOT - SNAPSHOT_SLOT);
+    assert!(run_a.restored_generated_epochs.is_empty());
+
+    // Run B: identical fixture, restarted after the boundary slot (rewards
+    // Active) and mid-epoch (rewards Inactive).
+    let dir_b = tempfile::tempdir().unwrap();
+    build_store_dir(
+        dir_b.path(),
+        &base_accounts(&fixture.validators, &fixture.payer),
+    );
+    let mut run_b: Vec<(Slot, Hash)> = Vec::new();
+    let mut resume_reports: Vec<LegReport> = Vec::new();
+    let mut from = SNAPSHOT_SLOT;
+    for stop in RESTARTS.iter().copied().chain([LAST_SLOT]) {
+        let report = run_leg(dir_b.path(), &fixture, stop);
+        assert_eq!(report.hashes.first().map(|(s, _)| *s), Some(from + 1));
+        run_b.extend(report.hashes.iter().copied());
+        resume_reports.push(report);
+        from = stop;
+    }
+
+    // Both resume legs restored the generated epoch-3 artifact from the
+    // checkpoint refs + content-addressed files (the production
+    // `load_epoch_artifacts` path) — the epoch the first boundary generated.
+    for report in &resume_reports[1..] {
+        assert_eq!(
+            report.restored_generated_epochs,
+            vec![3],
+            "resume must restore the generated epoch artifact"
+        );
+    }
+
+    // THE core assertion: byte-identical bank hashes, slot by slot. The bank
+    // hash is the accounts lattice hash (+ fees, + signature count, + parent
+    // hash), so any divergence anywhere in execution, rewards, StakeHistory,
+    // or restart restoration shows up here.
+    assert_eq!(run_a.hashes.len(), run_b.len());
+    for ((slot_a, hash_a), (slot_b, hash_b)) in run_a.hashes.iter().zip(&run_b) {
+        assert_eq!(slot_a, slot_b);
+        assert_eq!(
+            hash_a, hash_b,
+            "bank hash diverged at slot {slot_a}: straight-through {hash_a} vs restarted {hash_b}"
+        );
+    }
+
+    // The durable end state carries the epoch machinery a further restart
+    // needs: the resume checkpoint at the last slot with the stake-cache and
+    // epoch-artifact sections, and content-addressed artifacts for BOTH
+    // generated leader-schedule epochs (3 and 4).
+    for dir in [dir_a.path(), dir_b.path()] {
+        let store = bm_snapshot::open_store(dir).unwrap();
+        assert_eq!(store.bank_slot(), LAST_SLOT);
+        assert_eq!(store.checkpoint_slot(), Some(LAST_SLOT));
+        assert!(
+            store
+                .checkpoint_section(bm_replay::STAKES_CHECKPOINT_SECTION)
+                .is_some(),
+            "checkpoint must carry the stake-cache section"
+        );
+        assert!(
+            store
+                .checkpoint_section(bm_replay::EPOCH_SOURCE_CHECKPOINT_SECTION)
+                .is_some(),
+            "checkpoint must carry the epoch-artifact refs"
+        );
+        let artifacts: Vec<String> = std::fs::read_dir(dir.join("db/meta/epoch-artifacts"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        for epoch in [3u64, 4] {
+            assert!(
+                artifacts
+                    .iter()
+                    .any(|name| name.starts_with(&format!("{epoch}-"))),
+                "generated epoch {epoch} artifact file must exist (have {artifacts:?})"
+            );
+        }
+    }
+}

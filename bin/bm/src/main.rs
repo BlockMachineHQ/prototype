@@ -11,14 +11,16 @@ use jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
 
+#[cfg(test)]
+mod boundary_test;
 mod cli;
+mod epoch_source;
 mod leaders;
 mod metrics;
 mod tip;
 mod vote_listener;
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -30,6 +32,7 @@ use bm_shred::{ForkChoice, ShredStage, ShredWindow, SlotComplete, WindowConfig};
 use bm_snapshot::{AccountView, AccountsStore, ManifestSeed};
 use clap::Parser;
 use crossbeam_channel::Receiver;
+use epoch_source::{attach_epoch_source, authorized_voters_for_epoch, load_epoch_artifacts};
 
 use solana_account::{Account, AccountSharedData};
 use solana_clock::{Clock, Epoch, MAX_PROCESSING_AGE, Slot};
@@ -37,42 +40,12 @@ use solana_epoch_schedule::EpochSchedule;
 use solana_leader_schedule::LeaderSchedule;
 use solana_pubkey::{Pubkey, pubkey};
 use solana_sdk_ids::sysvar;
-use solana_vote::vote_account::VoteAccount;
 
 /// `SysvarC1ock11111111111111111111111111111111`
 const CLOCK_ID: Pubkey = pubkey!("SysvarC1ock11111111111111111111111111111111");
 /// `SysvarEpochSchedu1e111111111111111111111111`
 const EPOCH_SCHEDULE_ID: Pubkey = pubkey!("SysvarEpochSchedu1e111111111111111111111111");
 const REPLAY_MAX_HOT_ACCOUNTS: usize = 1_000_000;
-const EPOCH_ARTIFACT_VERSION: u32 = 1;
-/// Agave `MAX_LEADER_SCHEDULE_STAKES` (bank.rs:243): its `epoch_stakes` map
-/// retains at most this many epochs, pruned when a new leader-schedule epoch is
-/// inserted (`update_epoch_stakes`, bank.rs:2399-2407). bm bounds generated
-/// epoch state (catalog contexts, vote-stake maps, disk artifacts, checkpoint
-/// refs) with the same constant so retention never grows across epochs.
-const MAX_LEADER_SCHEDULE_STAKES: Epoch = 5;
-type EpochVoteStakeRows = Vec<(Pubkey, u64, AccountSharedData)>;
-type EpochVoteStakes = HashMap<Epoch, EpochVoteStakeRows>;
-
-/// The oldest epoch retained when `leader_schedule_epoch` is inserted —
-/// verbatim agave `update_epoch_stakes` (bank.rs:2402-2407): retain
-/// `epoch >= leader_schedule_epoch - (MAX_LEADER_SCHEDULE_STAKES - 1)`.
-fn generated_epoch_retention_bound(leader_schedule_epoch: Epoch) -> Epoch {
-    leader_schedule_epoch.saturating_sub(MAX_LEADER_SCHEDULE_STAKES - 1)
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct EpochArtifact {
-    version: u32,
-    epoch: Epoch,
-    vote_stakes: EpochVoteStakeRows,
-}
-
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-struct EpochArtifactRefs {
-    version: u32,
-    artifacts: Vec<(Epoch, [u8; 32])>,
-}
 
 /// How long the spool bootstrap waits for the gossip vote-tip proxy's first
 /// estimate before failing loud. Gossip has been alive since discovery, so
@@ -338,337 +311,33 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     metrics::set_phase(metrics::Phase::InitReplay);
     metrics::set_stage(metrics::stage::INIT_REPLAY, true);
 
-    // ---- Phase 2: leader schedule, direct from the in-process store.
-    //
-    // Fail fast if any step can't deliver — verified TVU ingest with an
-    // empty SlotPubkeys map silently discards every shred, which is
-    // invisible at the metric level.
-    tracing::info!("phase 2: building leader schedule from store");
-    let clock_view = store
-        .get(&CLOCK_ID)?
-        .ok_or("Clock sysvar missing from store")?;
-    let clock: Clock = bincode::deserialize(&clock_view.data)?;
-
-    let epoch_schedule_view = store
-        .get(&EPOCH_SCHEDULE_ID)?
-        .ok_or("EpochSchedule sysvar missing from store")?;
-    let epoch_schedule: EpochSchedule = bincode::deserialize(&epoch_schedule_view.data)?;
-
-    tracing::info!(
-        clock_slot = clock.slot,
-        clock_epoch = clock.epoch,
-        unix_ts = clock.unix_timestamp,
-        "clock + epoch_schedule loaded",
-    );
-
-    // Load the snapshot manifest once: it carries both the cluster's frozen
-    // epoch stakes (the correct leader schedule) AND the bank-hash seed (lattice
-    // hash, bank/parent hash, timing). bm is a confirmed-commitment replayer, so
-    // the manifest is MANDATORY — without the frozen stakes the leader schedule
-    // would not match the cluster (shreds fail sigverify) and there would be no
-    // seed to verify bank hashes or run fork choice against. Bootstrap persists
-    // the manifest blob to `<store>/manifest.bin` (so the `.tar.zst` can be
-    // deleted). Once a store has opened, this persisted copy is the only valid
-    // manifest source: missing or corrupt data means the store is incomplete and
-    // must be rebuilt, never paired with an unrelated archive still on disk.
+    // ---- Phases 2+3: leader schedule + replay driver, extracted into
+    // `init_replay` so the integrated boundary test's restart leg runs the
+    // literal production restore seam (PROGRESS.md item 28). The manifest is
+    // loaded here (not inside the seam) because only the disk parse differs
+    // between production and the test's synthetic seed.
     let manifest_seed: ManifestSeed = bm_snapshot::load_manifest_seed(&extract_dir)
         .map_err(|error| format!("load required persisted store manifest: {error:#}"))?;
-    let restored_epoch_artifacts = load_epoch_artifacts(&store, &extract_dir, clock.epoch)?;
-    let mut runtime_epoch_vote_stakes = manifest_seed.epoch_vote_stakes.clone();
-    let mut runtime_epoch_authorized_voters = manifest_seed.epoch_authorized_voters.clone();
-    for artifact in restored_epoch_artifacts.values() {
-        if runtime_epoch_vote_stakes.contains_key(&artifact.epoch) {
-            return Err(format!(
-                "generated epoch artifact {} overlaps the immutable manifest epoch window",
-                artifact.epoch
-            )
-            .into());
-        }
-        runtime_epoch_authorized_voters.insert(
-            artifact.epoch,
-            authorized_voters_for_epoch(artifact.epoch, &artifact.vote_stakes)?,
-        );
-        runtime_epoch_vote_stakes.insert(artifact.epoch, artifact.vote_stakes.clone());
-    }
-
-    // A forward store paired with a stale manifest seed would diverge on the
-    // first slot, so the driver-seed decision below (Phase 3) chooses between
-    // RESUME (persisted checkpoint), PRISTINE (fresh manifest seed), and a
-    // fail-fast for any forward store with no valid checkpoint. The leader
-    // schedule itself is fine to (re)build from the manifest's frozen epoch
-    // stakes whether we resume or start fresh (single-epoch resume).
-    let (schedule, stats) =
-        build_leader_schedule(&runtime_epoch_vote_stakes, &clock, &epoch_schedule)?;
-    tracing::info!(
-        epoch = clock.epoch,
-        slots_per_epoch = stats.slots_per_epoch,
-        vote_in_store = stats.vote_accounts_in_store,
-        vote_with_stake = stats.vote_accounts_with_stake,
-        total_stake = %stats.total_effective_stake,
-        "leader schedule built",
-    );
-
-    // Install the current epoch from the durable frontier onward plus every
-    // future epoch already frozen in the manifest (normally N+1). The future
-    // schedule must be live before its shreds arrive; waiting until replay
-    // selects the boundary child creates a circular sigverify stall.
-    let epoch_end = epoch_schedule
-        .get_first_slot_in_epoch(clock.epoch)
-        .saturating_add(stats.slots_per_epoch);
-    let mut slot_pubkeys = leaders::slot_pubkeys_for_range(
-        &schedule,
-        &epoch_schedule,
-        clock.epoch,
+    let ReplayInit {
+        mut driver,
+        overlay_store,
+        overlay_flush,
+        clock,
+        epoch_schedule,
+        runtime_epoch_vote_stakes,
+        restored_epoch_artifacts,
+        slot_pubkeys,
+        epoch_stake_catalog,
+        total_effective_stake,
+    } = init_replay(
+        &store,
+        &extract_dir,
+        &manifest_seed,
         bank_slot,
-        epoch_end,
-    );
-    let mut future_epochs: Vec<_> = runtime_epoch_vote_stakes
-        .keys()
-        .copied()
-        .filter(|epoch| *epoch > clock.epoch)
-        .collect();
-    future_epochs.sort_unstable();
-    for epoch in future_epochs {
-        let slots_per_epoch = epoch_schedule.get_slots_in_epoch(epoch);
-        let (schedule, _) = leaders::build_from_epoch_stakes(
-            epoch,
-            slots_per_epoch,
-            &runtime_epoch_vote_stakes[&epoch],
-        )?;
-        let start = epoch_schedule.get_first_slot_in_epoch(epoch);
-        let end = start.saturating_add(slots_per_epoch);
-        slot_pubkeys.extend(leaders::slot_pubkeys_for_range(
-            &schedule,
-            &epoch_schedule,
-            epoch,
-            start,
-            end,
-        ));
-    }
-    if slot_pubkeys.is_empty() {
-        return Err(
-            "leader-slot map is empty for the requested window — refusing to ingest".into(),
-        );
-    }
-    tracing::info!(
-        size = slot_pubkeys.len(),
-        snapshot_slot = bank_slot,
-        epoch_end,
-        covered_through = slot_pubkeys.keys().max().copied().unwrap_or(bank_slot),
-        "current + future SlotPubkeys map ready",
-    );
-
-    // One immutable catalog is shared by every stake-sensitive consumer. On the
-    // network path the tip proxy already owns the catalog built from the full
-    // manifest captured mid-stream; reconcile the persisted freshest manifest
-    // into that same object so hand-off never creates two stake contexts.
-    let persisted_catalog = epoch_stake_catalog(
-        &runtime_epoch_vote_stakes,
-        &runtime_epoch_authorized_voters,
-        &epoch_schedule,
+        read_cache_bytes,
+        checkpoint_interval_slots,
+        spool.as_ref().map(|spool| &spool.epoch_stake_catalog),
     )?;
-    let epoch_stake_catalog = if let Some(spool) = spool.as_ref() {
-        for context in persisted_catalog.snapshot().values() {
-            spool
-                .epoch_stake_catalog
-                .publish((**context).clone())
-                .map_err(|error| {
-                    format!(
-                        "spool and persisted manifest disagree on epoch {} stakes: {error}",
-                        context.epoch()
-                    )
-                })?;
-        }
-        spool.epoch_stake_catalog.clone()
-    } else {
-        persisted_catalog
-    };
-    if epoch_stake_catalog.get(clock.epoch).is_none() {
-        return Err(format!(
-            "epoch stake catalog has no context for replay epoch {}",
-            clock.epoch
-        )
-        .into());
-    }
-
-    // ---- Phase 3: replay driver. This is initialized before TVU gossip
-    // reconnects so ingest can start immediately once the TVU sockets are
-    // advertised.
-    tracing::info!("phase 3: initializing replay driver");
-    let epoch_total_stake = stats.total_effective_stake;
-
-    // Slot → leader identity map (fee-deposit recipient), shared by both the
-    // resume and pristine seeds.
-    let leaders: Arc<HashMap<Slot, Pubkey>> = Arc::new(
-        slot_pubkeys
-            .iter()
-            .map(|(slot, leader)| (*slot, *leader))
-            .collect(),
-    );
-    let epoch_stakes = epoch_stakes_for(&runtime_epoch_vote_stakes, clock.epoch)?;
-
-    // Driver-seed decision: any persisted checkpoint is a mandatory RESUME;
-    // otherwise a pristine store starts from its matching manifest. The
-    // checkpoint + accounts are persisted together in periodic checksummed COW
-    // generations. A partial or corrupt checkpoint is refused, never ignored in
-    // favor of the snapshot seed.
-    let driver_seed = if let Some(resume_slot) = store.checkpoint_slot() {
-        if resume_slot != bank_slot {
-            return Err(format!(
-                "persisted checkpoint slot {resume_slot} does not match opened store slot \
-                 {bank_slot}"
-            )
-            .into());
-        }
-        let (accounts_lt_hash_bytes, bank_hashes_bytes, recent_blockhashes_bytes, running_state) =
-            resolve_resume_checkpoint(&store, resume_slot)?;
-        tracing::info!(
-            resume_slot,
-            "resuming replay from persisted checkpoint (no re-extract)",
-        );
-        bm_replay::DriverSeed::Resume(Box::new(bm_replay::ResumeSeed {
-            resume_slot,
-            accounts_lt_hash_bytes,
-            bank_hashes_bytes,
-            recent_blockhashes_bytes,
-            ns_per_slot: manifest_seed.timing.ns_per_slot,
-            ticks_per_slot: manifest_seed.timing.ticks_per_slot,
-            hashes_per_tick: manifest_seed.timing.hashes_per_tick,
-            epoch_stakes,
-            leaders: leaders.clone(),
-            // Restore the running capitalization + block height from the
-            // checkpoint's `running_state` blob — mandatory under schema v8; a
-            // checkpoint lacking it is refused, never reseeded from the manifest.
-            running_state,
-            inflation: manifest_inflation(&manifest_seed),
-            slots_per_year: manifest_seed.timing.slots_per_year,
-        }))
-    } else if manifest_seed.bank_slot == bank_slot {
-        let recent_blockhashes = manifest_seed
-            .blockhash_queue
-            .valid_window(MAX_PROCESSING_AGE)
-            .map_err(|error| {
-                format!("invalid blockhash queue in manifest at slot {bank_slot}: {error:#}")
-            })?;
-        let last_blockhash = recent_blockhashes[0];
-        bm_replay::DriverSeed::Manifest(Box::new(bm_replay::BankHashSeed {
-            snapshot_slot: bank_slot,
-            accounts_lt_hash: manifest_seed.accounts_lt_hash.0,
-            bank_hash: manifest_seed.bank_hash,
-            parent_hash: manifest_seed.parent_hash,
-            signature_count: manifest_seed.signature_count,
-            last_blockhash,
-            ns_per_slot: manifest_seed.timing.ns_per_slot,
-            ticks_per_slot: manifest_seed.timing.ticks_per_slot,
-            hashes_per_tick: manifest_seed.timing.hashes_per_tick,
-            epoch_stakes,
-            leaders: leaders.clone(),
-            // Running-supply + block-height seed at the snapshot slot.
-            capitalization: manifest_seed.capitalization,
-            block_height: manifest_seed.timing.block_height,
-            inflation: manifest_inflation(&manifest_seed),
-            slots_per_year: manifest_seed.timing.slots_per_year,
-            // The real 151-entry blockhash-validity window (age <=
-            // MAX_PROCESSING_AGE) from the manifest's blockhash_queue — NOT
-            // the truncated 150-entry recent_blockhashes sysvar.
-            recent_blockhashes,
-        }))
-    } else {
-        return Err(format!(
-            "extracted store is at slot {bank_slot} but the snapshot manifest froze at slot \
-             {} and no valid resume checkpoint exists at {bank_slot} — refusing to pair a \
-             forward store with a stale manifest seed (replay would diverge on the first \
-             slot). Clear {}/db to re-extract a pristine store (from a local snapshot archive \
-             if one is still on disk — the streaming-fetch path keeps none — else a fresh \
-             download).",
-            manifest_seed.bank_slot,
-            extract_dir.display(),
-        )
-        .into());
-    };
-
-    let stakes_cache = build_replay_stakes_cache(&store, &manifest_seed, &extract_dir)?;
-    let stakes_checkpoint = store.checkpoint_section(bm_replay::STAKES_CHECKPOINT_SECTION);
-    if stakes_cache.is_none() && stakes_checkpoint.is_some() {
-        return Err(format!(
-            "checkpoint contains {} but the required stake-capture sidecar is absent",
-            bm_replay::STAKES_CHECKPOINT_SECTION,
-        )
-        .into());
-    }
-    // The inverse is equally inconsistent: every checkpoint written by a
-    // capture-capable build carries the stakes section (the cache is ready
-    // before the feed starts), and a pre-capture build cannot run on a store
-    // with a v2 sidecar (its loader refuses the version). A forward checkpoint
-    // on a sidecar store that LACKS the section is therefore a stripped or
-    // corrupt checkpoint — resuming it would silently discard the
-    // exception-override repairs and diverge restart cache membership.
-    if stakes_cache.is_some() && store.checkpoint_slot().is_some() && stakes_checkpoint.is_none() {
-        return Err(format!(
-            "store carries a stake-capture sidecar and a resume checkpoint at slot {bank_slot}, \
-             but the checkpoint lacks the required {} section — refusing the resume (re-extract \
-             to recover)",
-            bm_replay::STAKES_CHECKPOINT_SECTION,
-        )
-        .into());
-    }
-    let durable_stake_delta = if stakes_cache.is_some() {
-        Some(
-            store
-                .delta_accounts()
-                .map_err(|error| format!("scan durable stake-cache delta: {error}"))?,
-        )
-    } else {
-        None
-    };
-
-    let (overlay_store, overlay_flush) = bm_replay::OverlayStore::spawn(
-        store.clone(),
-        REPLAY_MAX_HOT_ACCOUNTS,
-        read_cache_bytes,
-        checkpoint_interval_slots,
-    );
-    let overlay_store = Arc::new(overlay_store);
-    let mut driver = bm_replay::ReplayDriver::new(
-        overlay_store.clone(),
-        clock.clone(),
-        epoch_schedule.clone(),
-        epoch_stake_catalog.clone(),
-        stakes_cache,
-        driver_seed,
-    );
-    if let Some(delta) = durable_stake_delta {
-        let live_count = delta.live.len();
-        let tombstone_count = delta.tombstones.len();
-        driver.initialize_stakes_cache_from_durable_delta(
-            delta
-                .live
-                .into_iter()
-                .map(|(pubkey, view)| (pubkey, account_from_view(view))),
-            delta.tombstones,
-            stakes_checkpoint.as_deref(),
-        )?;
-        let (vote_accounts, stake_accounts) = driver
-            .stakes_cache_counts()
-            .expect("initialized replay stake cache must report counts");
-        tracing::info!(
-            live_delta_accounts = live_count,
-            delta_tombstones = tombstone_count,
-            vote_accounts,
-            stake_accounts,
-            "replay stake cache restored from manifest base plus durable delta",
-        );
-    }
-    driver.refresh_sysvar_cache();
-    tracing::info!(
-        bank_slot,
-        epoch = clock.epoch,
-        epoch_total_stake,
-        max_hot_accounts = REPLAY_MAX_HOT_ACCOUNTS,
-        read_cache_bytes,
-        checkpoint_interval_slots,
-        "replay driver ready",
-    );
 
     // ---- Phase 4/5: TVU ingest + replay hand-off.
     //
@@ -869,23 +538,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let legacy_stake_weights = legacy_oracle_stake_weights(
         &runtime_epoch_vote_stakes,
         clock.epoch,
-        stats.total_effective_stake,
+        total_effective_stake,
     );
-    driver.set_epoch_source(Arc::new(ManifestEpochSource {
-        epoch_vote_stakes: runtime_epoch_vote_stakes,
-        generated_epoch_vote_stakes: Mutex::new(HashMap::new()),
-        artifact_refs: Mutex::new(
-            restored_epoch_artifacts
-                .iter()
-                .map(|(epoch, artifact)| (*epoch, epoch_artifact_hash(artifact)))
-                .collect(),
-        ),
-        artifact_dir: extract_dir.join("db/meta/epoch-artifacts"),
-        epoch_schedule: epoch_schedule.clone(),
-        epoch_stake_catalog: epoch_stake_catalog.clone(),
-        slot_pubkeys: stage.slot_pubkeys.clone(),
-    }));
-    driver.restore_partitioned_rewards_if_active()?;
+    attach_epoch_source(
+        &mut driver,
+        runtime_epoch_vote_stakes,
+        &restored_epoch_artifacts,
+        &extract_dir,
+        epoch_schedule.clone(),
+        epoch_stake_catalog.clone(),
+        stage.slot_pubkeys.clone(),
+    )?;
 
     // Held separately (not `attach_thread`) so the run loop can supervise it:
     // the feed is the one thread whose silent death turns the whole process
@@ -1277,267 +940,378 @@ fn start_spool(
     })
 }
 
+/// Everything `run` (and the integrated boundary test) needs back from the
+/// phase-2/3 initialization seam.
+struct ReplayInit {
+    driver: bm_replay::ReplayDriver,
+    overlay_store: Arc<bm_replay::OverlayStore>,
+    overlay_flush: bm_replay::OverlayFlushWorker,
+    clock: Clock,
+    epoch_schedule: EpochSchedule,
+    runtime_epoch_vote_stakes: epoch_source::EpochVoteStakes,
+    restored_epoch_artifacts: std::collections::BTreeMap<Epoch, epoch_source::EpochArtifact>,
+    slot_pubkeys: bm_shred::SlotPubkeys,
+    epoch_stake_catalog: bm_shred::EpochStakeCatalog,
+    total_effective_stake: u64,
+}
+
+/// Phases 2+3 verbatim: leader schedule from the persisted manifest (+ restored
+/// generated-epoch artifacts), the shared epoch-stake catalog, the driver-seed
+/// decision (mandatory RESUME on any persisted checkpoint), the stake-cache
+/// restore with its sidecar/section consistency refusals, and driver
+/// construction. One function so a production start, a warm resume, and the
+/// integrated boundary test's restart leg cannot diverge.
+fn init_replay(
+    store: &Arc<AccountsStore>,
+    extract_dir: &std::path::Path,
+    manifest_seed: &ManifestSeed,
+    bank_slot: Slot,
+    read_cache_bytes: usize,
+    checkpoint_interval_slots: u64,
+    spool_catalog: Option<&bm_shred::EpochStakeCatalog>,
+) -> Result<ReplayInit, Box<dyn std::error::Error + Send + Sync>> {
+    // ---- Phase 2: leader schedule, direct from the in-process store.
+    //
+    // Fail fast if any step can't deliver — verified TVU ingest with an
+    // empty SlotPubkeys map silently discards every shred, which is
+    // invisible at the metric level.
+    tracing::info!("phase 2: building leader schedule from store");
+    let clock_view = store
+        .get(&CLOCK_ID)?
+        .ok_or("Clock sysvar missing from store")?;
+    let clock: Clock = bincode::deserialize(&clock_view.data)?;
+
+    let epoch_schedule_view = store
+        .get(&EPOCH_SCHEDULE_ID)?
+        .ok_or("EpochSchedule sysvar missing from store")?;
+    let epoch_schedule: EpochSchedule = bincode::deserialize(&epoch_schedule_view.data)?;
+
+    tracing::info!(
+        clock_slot = clock.slot,
+        clock_epoch = clock.epoch,
+        unix_ts = clock.unix_timestamp,
+        "clock + epoch_schedule loaded",
+    );
+
+    // The manifest (loaded by the caller) carries both the cluster's frozen
+    // epoch stakes (the correct leader schedule) AND the bank-hash seed (lattice
+    // hash, bank/parent hash, timing). bm is a confirmed-commitment replayer, so
+    // the manifest is MANDATORY — without the frozen stakes the leader schedule
+    // would not match the cluster (shreds fail sigverify) and there would be no
+    // seed to verify bank hashes or run fork choice against.
+    let restored_epoch_artifacts = load_epoch_artifacts(store, extract_dir, clock.epoch)?;
+    let mut runtime_epoch_vote_stakes = manifest_seed.epoch_vote_stakes.clone();
+    let mut runtime_epoch_authorized_voters = manifest_seed.epoch_authorized_voters.clone();
+    for artifact in restored_epoch_artifacts.values() {
+        if runtime_epoch_vote_stakes.contains_key(&artifact.epoch) {
+            return Err(format!(
+                "generated epoch artifact {} overlaps the immutable manifest epoch window",
+                artifact.epoch
+            )
+            .into());
+        }
+        runtime_epoch_authorized_voters.insert(
+            artifact.epoch,
+            authorized_voters_for_epoch(artifact.epoch, &artifact.vote_stakes)?,
+        );
+        runtime_epoch_vote_stakes.insert(artifact.epoch, artifact.vote_stakes.clone());
+    }
+
+    // A forward store paired with a stale manifest seed would diverge on the
+    // first slot, so the driver-seed decision below (Phase 3) chooses between
+    // RESUME (persisted checkpoint), PRISTINE (fresh manifest seed), and a
+    // fail-fast for any forward store with no valid checkpoint. The leader
+    // schedule itself is fine to (re)build from the manifest's frozen epoch
+    // stakes whether we resume or start fresh (single-epoch resume).
+    let (schedule, stats) =
+        build_leader_schedule(&runtime_epoch_vote_stakes, &clock, &epoch_schedule)?;
+    tracing::info!(
+        epoch = clock.epoch,
+        slots_per_epoch = stats.slots_per_epoch,
+        vote_in_store = stats.vote_accounts_in_store,
+        vote_with_stake = stats.vote_accounts_with_stake,
+        total_stake = %stats.total_effective_stake,
+        "leader schedule built",
+    );
+
+    // Install the current epoch from the durable frontier onward plus every
+    // future epoch already frozen in the manifest (normally N+1). The future
+    // schedule must be live before its shreds arrive; waiting until replay
+    // selects the boundary child creates a circular sigverify stall.
+    let epoch_end = epoch_schedule
+        .get_first_slot_in_epoch(clock.epoch)
+        .saturating_add(stats.slots_per_epoch);
+    let mut slot_pubkeys = leaders::slot_pubkeys_for_range(
+        &schedule,
+        &epoch_schedule,
+        clock.epoch,
+        bank_slot,
+        epoch_end,
+    );
+    let mut future_epochs: Vec<_> = runtime_epoch_vote_stakes
+        .keys()
+        .copied()
+        .filter(|epoch| *epoch > clock.epoch)
+        .collect();
+    future_epochs.sort_unstable();
+    for epoch in future_epochs {
+        let slots_per_epoch = epoch_schedule.get_slots_in_epoch(epoch);
+        let (schedule, _) = leaders::build_from_epoch_stakes(
+            epoch,
+            slots_per_epoch,
+            &runtime_epoch_vote_stakes[&epoch],
+        )?;
+        let start = epoch_schedule.get_first_slot_in_epoch(epoch);
+        let end = start.saturating_add(slots_per_epoch);
+        slot_pubkeys.extend(leaders::slot_pubkeys_for_range(
+            &schedule,
+            &epoch_schedule,
+            epoch,
+            start,
+            end,
+        ));
+    }
+    if slot_pubkeys.is_empty() {
+        return Err(
+            "leader-slot map is empty for the requested window — refusing to ingest".into(),
+        );
+    }
+    tracing::info!(
+        size = slot_pubkeys.len(),
+        snapshot_slot = bank_slot,
+        epoch_end,
+        covered_through = slot_pubkeys.keys().max().copied().unwrap_or(bank_slot),
+        "current + future SlotPubkeys map ready",
+    );
+
+    // One immutable catalog is shared by every stake-sensitive consumer. On the
+    // network path the tip proxy already owns the catalog built from the full
+    // manifest captured mid-stream; reconcile the persisted freshest manifest
+    // into that same object so hand-off never creates two stake contexts.
+    let persisted_catalog = epoch_stake_catalog(
+        &runtime_epoch_vote_stakes,
+        &runtime_epoch_authorized_voters,
+        &epoch_schedule,
+    )?;
+    let epoch_stake_catalog = if let Some(spool_catalog) = spool_catalog {
+        for context in persisted_catalog.snapshot().values() {
+            spool_catalog
+                .publish((**context).clone())
+                .map_err(|error| {
+                    format!(
+                        "spool and persisted manifest disagree on epoch {} stakes: {error}",
+                        context.epoch()
+                    )
+                })?;
+        }
+        spool_catalog.clone()
+    } else {
+        persisted_catalog
+    };
+    if epoch_stake_catalog.get(clock.epoch).is_none() {
+        return Err(format!(
+            "epoch stake catalog has no context for replay epoch {}",
+            clock.epoch
+        )
+        .into());
+    }
+
+    // ---- Phase 3: replay driver. This is initialized before TVU gossip
+    // reconnects so ingest can start immediately once the TVU sockets are
+    // advertised.
+    tracing::info!("phase 3: initializing replay driver");
+    let epoch_total_stake = stats.total_effective_stake;
+
+    // Slot → leader identity map (fee-deposit recipient), shared by both the
+    // resume and pristine seeds.
+    let leaders: Arc<HashMap<Slot, Pubkey>> = Arc::new(
+        slot_pubkeys
+            .iter()
+            .map(|(slot, leader)| (*slot, *leader))
+            .collect(),
+    );
+    let epoch_stakes = epoch_stakes_for(&runtime_epoch_vote_stakes, clock.epoch)?;
+
+    // Driver-seed decision: any persisted checkpoint is a mandatory RESUME;
+    // otherwise a pristine store starts from its matching manifest. The
+    // checkpoint + accounts are persisted together in periodic checksummed COW
+    // generations. A partial or corrupt checkpoint is refused, never ignored in
+    // favor of the snapshot seed.
+    let driver_seed = if let Some(resume_slot) = store.checkpoint_slot() {
+        if resume_slot != bank_slot {
+            return Err(format!(
+                "persisted checkpoint slot {resume_slot} does not match opened store slot \
+                 {bank_slot}"
+            )
+            .into());
+        }
+        let (accounts_lt_hash_bytes, bank_hashes_bytes, recent_blockhashes_bytes, running_state) =
+            resolve_resume_checkpoint(store, resume_slot)?;
+        tracing::info!(
+            resume_slot,
+            "resuming replay from persisted checkpoint (no re-extract)",
+        );
+        bm_replay::DriverSeed::Resume(Box::new(bm_replay::ResumeSeed {
+            resume_slot,
+            accounts_lt_hash_bytes,
+            bank_hashes_bytes,
+            recent_blockhashes_bytes,
+            ns_per_slot: manifest_seed.timing.ns_per_slot,
+            ticks_per_slot: manifest_seed.timing.ticks_per_slot,
+            hashes_per_tick: manifest_seed.timing.hashes_per_tick,
+            epoch_stakes,
+            leaders: leaders.clone(),
+            // Restore the running capitalization + block height from the
+            // checkpoint's `running_state` blob — mandatory under schema v8; a
+            // checkpoint lacking it is refused, never reseeded from the manifest.
+            running_state,
+            inflation: manifest_inflation(manifest_seed),
+            slots_per_year: manifest_seed.timing.slots_per_year,
+        }))
+    } else if manifest_seed.bank_slot == bank_slot {
+        let recent_blockhashes = manifest_seed
+            .blockhash_queue
+            .valid_window(MAX_PROCESSING_AGE)
+            .map_err(|error| {
+                format!("invalid blockhash queue in manifest at slot {bank_slot}: {error:#}")
+            })?;
+        let last_blockhash = recent_blockhashes[0];
+        bm_replay::DriverSeed::Manifest(Box::new(bm_replay::BankHashSeed {
+            snapshot_slot: bank_slot,
+            accounts_lt_hash: manifest_seed.accounts_lt_hash.0,
+            bank_hash: manifest_seed.bank_hash,
+            parent_hash: manifest_seed.parent_hash,
+            signature_count: manifest_seed.signature_count,
+            last_blockhash,
+            ns_per_slot: manifest_seed.timing.ns_per_slot,
+            ticks_per_slot: manifest_seed.timing.ticks_per_slot,
+            hashes_per_tick: manifest_seed.timing.hashes_per_tick,
+            epoch_stakes,
+            leaders: leaders.clone(),
+            // Running-supply + block-height seed at the snapshot slot.
+            capitalization: manifest_seed.capitalization,
+            block_height: manifest_seed.timing.block_height,
+            inflation: manifest_inflation(manifest_seed),
+            slots_per_year: manifest_seed.timing.slots_per_year,
+            // The real 151-entry blockhash-validity window (age <=
+            // MAX_PROCESSING_AGE) from the manifest's blockhash_queue — NOT
+            // the truncated 150-entry recent_blockhashes sysvar.
+            recent_blockhashes,
+        }))
+    } else {
+        return Err(format!(
+            "extracted store is at slot {bank_slot} but the snapshot manifest froze at slot \
+             {} and no valid resume checkpoint exists at {bank_slot} — refusing to pair a \
+             forward store with a stale manifest seed (replay would diverge on the first \
+             slot). Clear {}/db to re-extract a pristine store (from a local snapshot archive \
+             if one is still on disk — the streaming-fetch path keeps none — else a fresh \
+             download).",
+            manifest_seed.bank_slot,
+            extract_dir.display(),
+        )
+        .into());
+    };
+
+    let stakes_cache = build_replay_stakes_cache(store, manifest_seed, extract_dir)?;
+    let stakes_checkpoint = store.checkpoint_section(bm_replay::STAKES_CHECKPOINT_SECTION);
+    if stakes_cache.is_none() && stakes_checkpoint.is_some() {
+        return Err(format!(
+            "checkpoint contains {} but the required stake-capture sidecar is absent",
+            bm_replay::STAKES_CHECKPOINT_SECTION,
+        )
+        .into());
+    }
+    // The inverse is equally inconsistent: every checkpoint written by a
+    // capture-capable build carries the stakes section (the cache is ready
+    // before the feed starts), and a pre-capture build cannot run on a store
+    // with a v2 sidecar (its loader refuses the version). A forward checkpoint
+    // on a sidecar store that LACKS the section is therefore a stripped or
+    // corrupt checkpoint — resuming it would silently discard the
+    // exception-override repairs and diverge restart cache membership.
+    if stakes_cache.is_some() && store.checkpoint_slot().is_some() && stakes_checkpoint.is_none() {
+        return Err(format!(
+            "store carries a stake-capture sidecar and a resume checkpoint at slot {bank_slot}, \
+             but the checkpoint lacks the required {} section — refusing the resume (re-extract \
+             to recover)",
+            bm_replay::STAKES_CHECKPOINT_SECTION,
+        )
+        .into());
+    }
+    let durable_stake_delta = if stakes_cache.is_some() {
+        Some(
+            store
+                .delta_accounts()
+                .map_err(|error| format!("scan durable stake-cache delta: {error}"))?,
+        )
+    } else {
+        None
+    };
+
+    let (overlay_store, overlay_flush) = bm_replay::OverlayStore::spawn(
+        store.clone(),
+        REPLAY_MAX_HOT_ACCOUNTS,
+        read_cache_bytes,
+        checkpoint_interval_slots,
+    );
+    let overlay_store = Arc::new(overlay_store);
+    let driver = bm_replay::ReplayDriver::new(
+        overlay_store.clone(),
+        clock.clone(),
+        epoch_schedule.clone(),
+        epoch_stake_catalog.clone(),
+        stakes_cache,
+        driver_seed,
+    );
+    if let Some(delta) = durable_stake_delta {
+        let live_count = delta.live.len();
+        let tombstone_count = delta.tombstones.len();
+        driver.initialize_stakes_cache_from_durable_delta(
+            delta
+                .live
+                .into_iter()
+                .map(|(pubkey, view)| (pubkey, account_from_view(view))),
+            delta.tombstones,
+            stakes_checkpoint.as_deref(),
+        )?;
+        let (vote_accounts, stake_accounts) = driver
+            .stakes_cache_counts()
+            .expect("initialized replay stake cache must report counts");
+        tracing::info!(
+            live_delta_accounts = live_count,
+            delta_tombstones = tombstone_count,
+            vote_accounts,
+            stake_accounts,
+            "replay stake cache restored from manifest base plus durable delta",
+        );
+    }
+    driver.refresh_sysvar_cache();
+    tracing::info!(
+        bank_slot,
+        epoch = clock.epoch,
+        epoch_total_stake,
+        max_hot_accounts = REPLAY_MAX_HOT_ACCOUNTS,
+        read_cache_bytes,
+        checkpoint_interval_slots,
+        "replay driver ready",
+    );
+
+    Ok(ReplayInit {
+        driver,
+        overlay_store,
+        overlay_flush,
+        clock,
+        epoch_schedule,
+        runtime_epoch_vote_stakes,
+        restored_epoch_artifacts,
+        slot_pubkeys,
+        epoch_stake_catalog,
+        total_effective_stake: stats.total_effective_stake,
+    })
+}
+
 /// The frozen `(vote_pubkey → (delegated_stake, ()))` map for `epoch` from the
 /// manifest, shared by the pristine and resume driver seeds (stake-weighted
 /// timestamp + oracle weighting). Empty when the manifest lacks this epoch.
-/// Supplies the driver with per-epoch stakes + leaders at an epoch boundary, and
-/// extends shred sigverify so the next epoch's shreds verify. This is the
-/// manifest-backed source: it serves the epochs the snapshot manifest froze
-/// (`versioned_epoch_stakes` — the current epoch plus the one-ahead N+1). Epochs
-/// beyond that return `None` (the driver then clean-halts) until the multi-epoch
-/// store-recompute lands.
-struct ManifestEpochSource {
-    epoch_vote_stakes: EpochVoteStakes,
-    generated_epoch_vote_stakes: Mutex<EpochVoteStakes>,
-    artifact_refs: Mutex<BTreeMap<Epoch, [u8; 32]>>,
-    artifact_dir: std::path::PathBuf,
-    epoch_schedule: EpochSchedule,
-    epoch_stake_catalog: bm_shred::EpochStakeCatalog,
-    /// The live shred-sigverify leader schedule handle (hot-swappable).
-    slot_pubkeys: bm_shred::SharedSlotPubkeys,
-}
-
-impl ManifestEpochSource {
-    fn vote_stakes(&self, epoch: Epoch) -> Option<EpochVoteStakeRows> {
-        self.epoch_vote_stakes.get(&epoch).cloned().or_else(|| {
-            self.generated_epoch_vote_stakes
-                .lock()
-                .unwrap()
-                .get(&epoch)
-                .cloned()
-        })
-    }
-
-    /// Build the epoch's `SlotPubkeys` (slot → leader identity) from the frozen
-    /// stakes, or `None` if the manifest doesn't carry that epoch / it has no
-    /// stake. Shared by `epoch_stakes` and `extend_sigverify`.
-    fn build_slot_pubkeys(&self, epoch: u64) -> Option<(bm_shred::SlotPubkeys, u64)> {
-        let vote_stakes = self.vote_stakes(epoch)?;
-        let slots_per_epoch = self.epoch_schedule.get_slots_in_epoch(epoch);
-        let (schedule, stats) = leaders::build_from_epoch_stakes(
-            epoch,
-            slots_per_epoch,
-            &vote_stakes,
-        )
-        .unwrap_or_else(|error| {
-            panic!("failed to build required manifest leader schedule for epoch {epoch}: {error}")
-        });
-        let start = self.epoch_schedule.get_first_slot_in_epoch(epoch);
-        let end = start.saturating_add(slots_per_epoch);
-        let sp =
-            leaders::slot_pubkeys_for_range(&schedule, &self.epoch_schedule, epoch, start, end);
-        Some((sp, stats.total_effective_stake))
-    }
-}
-
-impl bm_replay::EpochSource for ManifestEpochSource {
-    fn epoch_stakes(&self, epoch: u64) -> Option<bm_replay::EpochStakes> {
-        let vote_stakes = self.vote_stakes(epoch)?;
-        let (sp, total_effective_stake) = self.build_slot_pubkeys(epoch)?;
-        let leaders_map: HashMap<Slot, Pubkey> = sp.iter().map(|(s, p)| (*s, *p)).collect();
-        let vote_stakes_map = vote_stakes
-            .iter()
-            .map(|(pk, stake, _)| (*pk, (*stake, ())))
-            .collect();
-        Some(bm_replay::EpochStakes {
-            vote_stakes: vote_stakes_map,
-            total_stake: total_effective_stake,
-            leaders: leaders_map,
-        })
-    }
-
-    fn epoch_vote_accounts(
-        &self,
-        epoch: u64,
-    ) -> Option<HashMap<Pubkey, solana_account::AccountSharedData>> {
-        // The frozen `(vote_pubkey, stake, account)` tuples for `epoch` from the
-        // manifest's `versioned_epoch_stakes`. The `account` carries the vote state
-        // (incl. commission) as of that epoch-stake's computation — the lagged
-        // commission `delay_commission_updates` splits rewards with.
-        let vote_stakes = self.vote_stakes(epoch)?;
-        Some(
-            vote_stakes
-                .iter()
-                .map(|(pk, _stake, account)| (*pk, account.clone()))
-                .collect(),
-        )
-    }
-
-    fn publish_epoch(
-        &self,
-        epoch: Epoch,
-        vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>,
-    ) -> Result<(), String> {
-        let mut vote_stakes: Vec<_> = vote_accounts
-            .into_iter()
-            .map(|(pubkey, (stake, account))| (pubkey, stake, account))
-            .collect();
-        vote_stakes.sort_unstable_by_key(|(pubkey, _, _)| *pubkey);
-        let artifact = EpochArtifact {
-            version: EPOCH_ARTIFACT_VERSION,
-            epoch,
-            vote_stakes: vote_stakes.clone(),
-        };
-        let artifact_hash = persist_epoch_artifact(&self.artifact_dir, &artifact)?;
-
-        let slots_per_epoch = self.epoch_schedule.get_slots_in_epoch(epoch);
-        let (schedule, stats) =
-            leaders::build_from_epoch_stakes(epoch, slots_per_epoch, &vote_stakes)
-                .map_err(|error| format!("build generated epoch {epoch} leaders: {error}"))?;
-        let start = self.epoch_schedule.get_first_slot_in_epoch(epoch);
-        let end = start.saturating_add(slots_per_epoch);
-        let slot_pubkeys =
-            leaders::slot_pubkeys_for_range(&schedule, &self.epoch_schedule, epoch, start, end);
-
-        let records = vote_stakes
-            .iter()
-            .filter(|(_, stake, _)| *stake != 0)
-            .map(|(vote_pubkey, stake, account)| {
-                let vote_account = VoteAccount::try_from(account.clone()).map_err(|error| {
-                    format!(
-                        "generated epoch {epoch} vote account {vote_pubkey} is invalid: \
-                         {error:?}"
-                    )
-                })?;
-                let authorized_voter = vote_account
-                    .vote_state_view()
-                    .get_authorized_voter(epoch)
-                    .copied()
-                    .ok_or_else(|| {
-                        format!(
-                            "generated epoch {epoch} positive-stake vote account {vote_pubkey} \
-                             has no authorized voter"
-                        )
-                    })?;
-                Ok(bm_shred::EpochStakeRecord {
-                    vote_pubkey: *vote_pubkey,
-                    stake: *stake,
-                    authorized_voter,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let context = bm_shred::EpochStakeContext::new(epoch, records)
-            .map_err(|error| format!("build generated epoch {epoch} stake context: {error}"))?;
-        if context.total_stake().get() != stats.total_effective_stake {
-            return Err(format!(
-                "generated epoch {epoch} context total {} != leader total {}",
-                context.total_stake(),
-                stats.total_effective_stake,
-            ));
-        }
-        self.epoch_stake_catalog
-            .publish(context)
-            .map_err(|error| format!("publish generated epoch {epoch} context: {error}"))?;
-        self.generated_epoch_vote_stakes
-            .lock()
-            .unwrap()
-            .insert(epoch, vote_stakes);
-        self.artifact_refs
-            .lock()
-            .unwrap()
-            .insert(epoch, artifact_hash);
-
-        // Retention, verbatim agave `update_epoch_stakes` (bank.rs:2399-2407):
-        // inserting leader-schedule epoch `epoch` prunes everything below
-        // `epoch - (MAX_LEADER_SCHEDULE_STAKES - 1)` from every generated-state
-        // holder — catalog contexts, vote-stake maps, checkpoint artifact refs,
-        // and the content-addressed files those refs point at. Without this the
-        // maps, the catalog, the checkpoint section, and the artifact directory
-        // all grow one epoch per boundary, unbounded. File deletion is
-        // best-effort: a leftover file is dead weight the resume loader skips
-        // below the bound anyway, never a correctness input.
-        let retention_bound = generated_epoch_retention_bound(epoch);
-        let pruned_contexts = self.epoch_stake_catalog.prune_below(retention_bound);
-        self.generated_epoch_vote_stakes
-            .lock()
-            .unwrap()
-            .retain(|&generated_epoch, _| generated_epoch >= retention_bound);
-        let stale_refs: Vec<(Epoch, [u8; 32])> = {
-            let mut refs = self.artifact_refs.lock().unwrap();
-            let stale = refs
-                .range(..retention_bound)
-                .map(|(&stale_epoch, &hash)| (stale_epoch, hash))
-                .collect();
-            refs.retain(|&ref_epoch, _| ref_epoch >= retention_bound);
-            stale
-        };
-        for (stale_epoch, hash) in &stale_refs {
-            let path = epoch_artifact_path(&self.artifact_dir, *stale_epoch, hash);
-            if let Err(error) = std::fs::remove_file(&path)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(
-                    stale_epoch,
-                    path = %path.display(),
-                    %error,
-                    "failed to delete pruned epoch artifact",
-                );
-            }
-        }
-        if pruned_contexts > 0 || !stale_refs.is_empty() {
-            tracing::info!(
-                leader_schedule_epoch = epoch,
-                retention_bound,
-                pruned_contexts,
-                pruned_artifacts = stale_refs.len(),
-                "pruned generated epoch state below the agave retention bound",
-            );
-        }
-
-        let prune_before = self
-            .epoch_schedule
-            .get_first_slot_in_epoch(epoch.saturating_sub(2));
-        self.slot_pubkeys
-            .install(slot_pubkeys, Some(prune_before))
-            .map_err(|error| format!("install generated epoch {epoch} leaders: {error}"))?;
-        tracing::info!(
-            epoch,
-            total_stake = stats.total_effective_stake,
-            "generated and published future epoch stakes",
-        );
-        Ok(())
-    }
-
-    fn checkpoint_blob(&self) -> Vec<u8> {
-        let artifacts = self
-            .artifact_refs
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(&epoch, &fingerprint)| (epoch, fingerprint))
-            .collect();
-        bincode::serialize(&EpochArtifactRefs {
-            version: EPOCH_ARTIFACT_VERSION,
-            artifacts,
-        })
-        .expect("serialize epoch artifact references")
-    }
-
-    fn extend_sigverify(&self, epoch: u64) {
-        let Some((sp, _)) = self.build_slot_pubkeys(epoch) else {
-            tracing::warn!(epoch, "extend_sigverify: no manifest stakes for epoch");
-            return;
-        };
-        // Merge the new epoch's leaders into the live schedule so slots from BOTH
-        // the prior and new epoch verify (straddling FEC sets), then prune epochs
-        // older than the previous one to bound growth.
-        let prune_before = self
-            .epoch_schedule
-            .get_first_slot_in_epoch(epoch.saturating_sub(1));
-        let size = self
-            .slot_pubkeys
-            .install(sp, Some(prune_before))
-            .unwrap_or_else(|error| {
-                panic!("conflicting shred leader schedule while extending epoch {epoch}: {error}")
-            });
-        tracing::info!(
-            epoch,
-            slot_pubkeys = size,
-            "extended shred sigverify to epoch"
-        );
-    }
-}
-
 /// Resolve the running `(capitalization, block_height)` for a resume from the
 /// checkpoint's persisted `running_state` blob (exact at the resume slot).
 ///
@@ -1679,209 +1453,6 @@ fn legacy_oracle_stake_weights(
         votes.iter().map(|(pk, stake, _)| (*pk, *stake)).collect(),
         total_effective_stake,
     ))
-}
-
-fn epoch_artifact_hash(artifact: &EpochArtifact) -> [u8; 32] {
-    let bytes = bincode::serialize(artifact).expect("serialize epoch artifact");
-    *blake3::hash(&bytes).as_bytes()
-}
-
-fn epoch_artifact_path(
-    artifact_dir: &std::path::Path,
-    epoch: Epoch,
-    hash: &[u8; 32],
-) -> std::path::PathBuf {
-    artifact_dir.join(format!(
-        "{epoch}-{}.bin",
-        blake3::Hash::from_bytes(*hash).to_hex()
-    ))
-}
-
-fn fsync_dir(dir: &std::path::Path) -> Result<(), String> {
-    std::fs::File::open(dir)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|error| format!("sync directory {}: {error}", dir.display()))
-}
-
-fn persist_epoch_artifact(
-    artifact_dir: &std::path::Path,
-    artifact: &EpochArtifact,
-) -> Result<[u8; 32], String> {
-    std::fs::create_dir_all(artifact_dir).map_err(|error| {
-        format!(
-            "create epoch artifact directory {}: {error}",
-            artifact_dir.display()
-        )
-    })?;
-    // A checkpoint referencing this artifact survives a crash only if the
-    // `epoch-artifacts` directory ENTRY survives in its parent — fsyncing the
-    // new directory itself does not persist that entry.
-    if let Some(parent) = artifact_dir.parent() {
-        fsync_dir(parent)?;
-    }
-    let bytes = bincode::serialize(artifact)
-        .map_err(|error| format!("serialize epoch {} artifact: {error}", artifact.epoch))?;
-    let hash = *blake3::hash(&bytes).as_bytes();
-    let path = epoch_artifact_path(artifact_dir, artifact.epoch, &hash);
-    if path.exists() {
-        let existing = std::fs::read(&path)
-            .map_err(|error| format!("read existing epoch artifact {}: {error}", path.display()))?;
-        if existing != bytes {
-            return Err(format!(
-                "existing epoch artifact {} does not match its content-addressed payload",
-                path.display()
-            ));
-        }
-        // A file left visible by an earlier attempt may never have become
-        // durable (crash between rename and directory sync). Re-establish
-        // durability before this hash can be checkpoint-referenced.
-        std::fs::File::open(&path)
-            .and_then(|file| file.sync_all())
-            .map_err(|error| format!("sync existing epoch artifact {}: {error}", path.display()))?;
-        fsync_dir(artifact_dir)?;
-        return Ok(hash);
-    }
-
-    // Unique per attempt: PID reuse after a crash (or a fixed PID 1 in a
-    // container) must never collide with a stale temporary, and every failure
-    // path removes its temporary so retries are not wedged by `create_new`.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
-    let tmp = artifact_dir.join(format!(
-        ".{}-{}-{nanos}.tmp",
-        artifact.epoch,
-        std::process::id(),
-    ));
-    let write = (|| -> Result<(), String> {
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)
-            .map_err(|error| format!("create epoch artifact {}: {error}", tmp.display()))?;
-        file.write_all(&bytes)
-            .map_err(|error| format!("write epoch artifact {}: {error}", tmp.display()))?;
-        file.sync_all()
-            .map_err(|error| format!("sync epoch artifact {}: {error}", tmp.display()))?;
-        Ok(())
-    })();
-    if let Err(error) = write {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error);
-    }
-    if let Err(error) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!(
-            "publish epoch artifact {} to {}: {error}",
-            tmp.display(),
-            path.display()
-        ));
-    }
-    fsync_dir(artifact_dir)?;
-    Ok(hash)
-}
-
-fn load_epoch_artifacts(
-    store: &AccountsStore,
-    extract_dir: &std::path::Path,
-    resume_epoch: Epoch,
-) -> Result<BTreeMap<Epoch, EpochArtifact>, String> {
-    let Some(blob) = store.checkpoint_section(bm_replay::EPOCH_SOURCE_CHECKPOINT_SECTION) else {
-        return Ok(BTreeMap::new());
-    };
-    let refs: EpochArtifactRefs = bincode::deserialize(&blob)
-        .map_err(|error| format!("decode epoch artifact checkpoint references: {error}"))?;
-    if refs.version != EPOCH_ARTIFACT_VERSION {
-        return Err(format!(
-            "epoch artifact reference version {} != {EPOCH_ARTIFACT_VERSION}",
-            refs.version
-        ));
-    }
-    // A restorable checkpoint can lag a boundary that already pruned artifacts
-    // (an unclean restart restores the last durable COW generation, at most one
-    // boundary behind the pruning publish). That publish deleted files below
-    // `(resume_epoch + 2) - (MAX_LEADER_SCHEDULE_STAKES - 1)` in the worst case,
-    // so refs below that are stale-by-construction: skip them (nothing reads
-    // epochs that old — the oracle's pending window spans at most 2 epochs and
-    // leaders need N-1..N+1) instead of hard-failing on their pruned files. A
-    // missing file for a ref AT or ABOVE the bound remains fatal.
-    let skip_below = generated_epoch_retention_bound(resume_epoch.saturating_add(2));
-    let artifact_dir = extract_dir.join("db/meta/epoch-artifacts");
-    let mut artifacts = BTreeMap::new();
-    let mut prior = None;
-    for (epoch, expected_hash) in refs.artifacts {
-        if prior.is_some_and(|prior| prior >= epoch) {
-            return Err("epoch artifact references are not sorted and unique".into());
-        }
-        prior = Some(epoch);
-        if epoch < skip_below {
-            tracing::info!(
-                epoch,
-                skip_below,
-                resume_epoch,
-                "skipping checkpoint-referenced epoch artifact below the retention bound",
-            );
-            let stale = epoch_artifact_path(&artifact_dir, epoch, &expected_hash);
-            if let Err(error) = std::fs::remove_file(&stale)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(
-                    epoch,
-                    path = %stale.display(),
-                    %error,
-                    "failed to delete stale epoch artifact",
-                );
-            }
-            continue;
-        }
-        let path = epoch_artifact_path(&artifact_dir, epoch, &expected_hash);
-        let bytes = std::fs::read(&path)
-            .map_err(|error| format!("read required epoch artifact {}: {error}", path.display()))?;
-        let actual_hash = *blake3::hash(&bytes).as_bytes();
-        if actual_hash != expected_hash {
-            return Err(format!(
-                "epoch artifact {} checksum mismatch",
-                path.display()
-            ));
-        }
-        let artifact: EpochArtifact = bincode::deserialize(&bytes)
-            .map_err(|error| format!("decode epoch artifact {}: {error}", path.display()))?;
-        if artifact.version != EPOCH_ARTIFACT_VERSION || artifact.epoch != epoch {
-            return Err(format!(
-                "epoch artifact {} identity/version mismatch",
-                path.display()
-            ));
-        }
-        artifacts.insert(epoch, artifact);
-    }
-    Ok(artifacts)
-}
-
-fn authorized_voters_for_epoch(
-    epoch: Epoch,
-    vote_stakes: &[(Pubkey, u64, AccountSharedData)],
-) -> Result<HashMap<Pubkey, Pubkey>, String> {
-    vote_stakes
-        .iter()
-        .filter(|(_, stake, _)| *stake != 0)
-        .map(|(vote_pubkey, _, account)| {
-            let vote_account = VoteAccount::try_from(account.clone()).map_err(|error| {
-                format!("epoch {epoch} vote account {vote_pubkey} is invalid: {error:?}")
-            })?;
-            let authorized = vote_account
-                .vote_state_view()
-                .get_authorized_voter(epoch)
-                .copied()
-                .ok_or_else(|| {
-                    format!(
-                        "epoch {epoch} positive-stake vote account {vote_pubkey} has no \
-                         authorized voter"
-                    )
-                })?;
-            Ok((*vote_pubkey, authorized))
-        })
-        .collect()
 }
 
 fn build_replay_stakes_cache(
@@ -2034,21 +1605,7 @@ fn build_leader_schedule(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use super::{
-        EPOCH_ARTIFACT_VERSION, EpochArtifact, decode_running_state, epoch_artifact_hash,
-        epoch_artifact_path, generated_epoch_retention_bound, persist_epoch_artifact,
-    };
-
-    fn temp_dir() -> std::path::PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        std::env::temp_dir().join(format!(
-            "bm-epoch-artifact-test-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ))
-    }
+    use super::decode_running_state;
 
     /// P0-6 (Backlog #3): a resume must REFUSE a checkpoint without running
     /// state — the old manifest fallback silently reseeded snapshot-slot
@@ -2062,44 +1619,9 @@ mod tests {
         assert!(decode_running_state(Some(vec![1, 2, 3])).is_err());
     }
 
-    /// Agave `update_epoch_stakes` retention arithmetic (bank.rs:2399-2407,
-    /// MAX_LEADER_SCHEDULE_STAKES = 5, bank.rs:243): inserting leader-schedule
-    /// epoch L retains exactly the 5 epochs [L-4, L]; the bound saturates so
-    /// epoch 0 is retained (the greater-than-or-equal + `- 1` agave notes).
-    #[test]
-    fn generated_epoch_retention_matches_agave() {
-        assert_eq!(generated_epoch_retention_bound(1001), 997);
-        assert_eq!(generated_epoch_retention_bound(4), 0);
-        assert_eq!(generated_epoch_retention_bound(3), 0);
-        assert_eq!(generated_epoch_retention_bound(0), 0);
-    }
-
     #[test]
     fn resume_decodes_a_valid_running_state_blob() {
         let blob = bincode::serialize(&(123_456_789u64, 42u64)).unwrap();
         assert_eq!(decode_running_state(Some(blob)).unwrap(), (123_456_789, 42));
-    }
-
-    #[test]
-    fn generated_epoch_artifact_is_content_addressed_and_idempotent() {
-        let dir = temp_dir();
-        let artifact = EpochArtifact {
-            version: EPOCH_ARTIFACT_VERSION,
-            epoch: 42,
-            vote_stakes: Vec::new(),
-        };
-        let expected = epoch_artifact_hash(&artifact);
-
-        assert_eq!(persist_epoch_artifact(&dir, &artifact).unwrap(), expected);
-        assert_eq!(persist_epoch_artifact(&dir, &artifact).unwrap(), expected);
-        let path = epoch_artifact_path(&dir, artifact.epoch, &expected);
-        let decoded: EpochArtifact = bincode::deserialize(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(decoded.version, EPOCH_ARTIFACT_VERSION);
-        assert_eq!(decoded.epoch, artifact.epoch);
-        assert!(decoded.vote_stakes.is_empty());
-
-        std::fs::write(&path, b"corrupt").unwrap();
-        assert!(persist_epoch_artifact(&dir, &artifact).is_err());
-        std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -118,7 +118,9 @@ fn read_u32(bytes: &[u8; RECORD_HEADER_SIZE], offset: usize) -> u32 {
 }
 
 /// Append-only writer owned by the single appendvec scatter consumer.
-pub(super) struct CaptureWriter {
+/// Public so an integrated test can build a real v2 sidecar + capability
+/// marker without duplicating the on-disk format.
+pub struct CaptureWriter {
     out: BufWriter<File>,
     tmp_path: PathBuf,
     final_path: PathBuf,
@@ -130,7 +132,7 @@ pub(super) struct CaptureWriter {
 }
 
 impl CaptureWriter {
-    pub(super) fn create(db_dir: &Path) -> anyhow::Result<Self> {
+    pub fn create(db_dir: &Path) -> anyhow::Result<Self> {
         fs::create_dir_all(db_dir)?;
         let final_path = capture_path(db_dir);
         let tmp_path = capture_tmp_path(db_dir);
@@ -158,7 +160,7 @@ impl CaptureWriter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn append(
+    pub fn append(
         &mut self,
         pubkey: [u8; 32],
         sort_slot: u64,
@@ -206,7 +208,7 @@ impl CaptureWriter {
     /// db directory so the rename itself is durable — `bank_slot` (written
     /// after this returns) gates store reuse, and a reused store whose sidecar
     /// entry did not survive a crash would silently downgrade to intra-epoch.
-    pub(super) fn finalize(mut self) -> anyhow::Result<()> {
+    pub fn finalize(mut self) -> anyhow::Result<()> {
         use std::io::{Seek, SeekFrom};
 
         self.out

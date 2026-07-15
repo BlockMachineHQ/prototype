@@ -10,7 +10,7 @@ mod unpack;
 
 pub use bm_store::{AccountView, AccountsStore};
 pub use manifest::ManifestSeed;
-pub use stake_capture::CapturedStakeAccount;
+pub use stake_capture::{CaptureWriter, CapturedStakeAccount};
 
 /// The persisted manifest blob, kept alongside the extracted store so the
 /// runtime can rebuild the `ManifestSeed` after the `.tar.zst` is deleted.

@@ -1739,6 +1739,65 @@ fn record_store_mismatch(driver: &ReplayDriver, slot: Slot, computed: Hash, clus
     }
 }
 
+/// Deterministic replay harness: drives the exact `replay_slot` path (PoH
+/// entry-hash chain + tick structure + tx sig-verify overlapping the dataflow
+/// scheduler execute, then finalize) outside a live feed. Exists so the
+/// integrated epoch-boundary test in `bin/bm` (PROGRESS.md item 28) exercises
+/// the literal production replay path against a synthetic store; the feed's
+/// private error/outcome types stay private behind it.
+pub struct ReplayHarness {
+    pool: ThreadPool,
+    exec_pool: ThreadPool,
+    exec_threads: usize,
+}
+
+impl ReplayHarness {
+    pub fn new(exec_threads: usize) -> Self {
+        assert!(exec_threads > 0, "replay harness needs an execution thread");
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(REPLAY_VERIFY_THREADS)
+            .thread_name(|i| format!("bmHarnessVerify{i:02}"))
+            .build()
+            .expect("build harness verification thread pool");
+        let exec_pool = ThreadPoolBuilder::new()
+            .num_threads(exec_threads)
+            .thread_name(|i| format!("bmHarnessExec{i:02}"))
+            .build()
+            .expect("build harness execution thread pool");
+        Self {
+            pool,
+            exec_pool,
+            exec_threads,
+        }
+    }
+
+    /// Replay one completed slot's entries. Returns bm's computed bank hash +
+    /// the unsealed resume checkpoint; the caller seals via
+    /// `ReplayDriver::seal_slot`, exactly as the feed does after appending its
+    /// oracle section. Any replay failure is returned as the feed's fatal
+    /// error text — never tolerated or skipped.
+    pub fn replay(
+        &self,
+        slot: Slot,
+        parent_slot: Slot,
+        entries: Vec<Entry>,
+        driver: &ReplayDriver,
+    ) -> Result<(Hash, bm_store::Checkpoint), String> {
+        let outcome = replay_slot(
+            slot,
+            parent_slot,
+            entries,
+            driver,
+            &self.pool,
+            &self.exec_pool,
+            self.exec_threads,
+            0,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok((outcome.computed_hash, outcome.checkpoint))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replay_slot(
     slot: Slot,
