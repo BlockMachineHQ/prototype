@@ -1084,30 +1084,34 @@ impl ReplayDriver {
     /// Cross into `new_epoch`: recompute all epoch-scoped state (feature set,
     /// sanitize params, runtime environments + builtins, distinct bank/SVM stake
     /// contexts, leaders) and extend shred sigverify, then swap it in atomically.
-    /// Returns `false` when the replay stake cache is not ready or the source,
-    /// bank epoch context, or leader-schedule epoch context is unavailable.
-    /// Called BETWEEN slots (no execute in flight), the same invariant
-    /// `prepare_slot`'s `new_from` swap relies on.
+    /// Returns `Ok(false)` when the replay stake cache is not ready or the
+    /// source, bank epoch context, or leader-schedule epoch context is
+    /// unavailable — the INTENTIONAL fail-closed preflight (the feed clean-halts
+    /// with exit zero). Returns `Err` for a hard failure while publishing or
+    /// installing generated epoch state — a storage/integrity fault on a
+    /// supported transition, which the feed treats as FATAL (never a clean
+    /// scope limit). Called BETWEEN slots (no execute in flight), the same
+    /// invariant `prepare_slot`'s `new_from` swap relies on.
     ///
     /// Boundary preflight remains fail-closed: pending feature transitions,
     /// Alpenglow, VAT, custom commission collectors, missing durable stake state,
-    /// or unavailable frozen contexts return false before account mutation. No
+    /// or unavailable frozen contexts refuse before account mutation. No
     /// epoch-boundary bank hash has yet been live-validated on this candidate.
-    pub fn advance_epoch(&self, boundary_slot: Slot) -> bool {
+    pub fn advance_epoch(&self, boundary_slot: Slot) -> Result<bool, String> {
         let new_epoch = self.epoch_schedule.get_epoch(boundary_slot);
         if !self.stakes_cache_ready() {
-            return false;
+            return Ok(false);
         }
         let Some(source) = self.epoch_source.clone() else {
-            return false;
+            return Ok(false);
         };
         let Some(stakes) = source.epoch_stakes(new_epoch) else {
-            return false;
+            return Ok(false);
         };
 
         let leader_schedule_epoch = self.epoch_schedule.get_leader_schedule_epoch(boundary_slot);
         let Some(bank_stakes) = self.epoch_stake_catalog.get(new_epoch) else {
-            return false;
+            return Ok(false);
         };
         let (feature_set, pending_features) =
             features::active_feature_set_with_pending(&self.store, boundary_slot, true);
@@ -1119,7 +1123,7 @@ impl ReplayDriver {
                 "epoch boundary has pending feature activations whose account/program \
                  transitions are not yet ported",
             );
-            return false;
+            return Ok(false);
         }
         if feature_set.is_active(&agave_feature_set::alpenglow::id()) {
             tracing::warn!(
@@ -1127,7 +1131,7 @@ impl ReplayDriver {
                 boundary_slot,
                 "Alpenglow boundary is unsupported"
             );
-            return false;
+            return Ok(false);
         }
         if feature_set.is_active(&agave_feature_set::validator_admission_ticket::id()) {
             tracing::warn!(
@@ -1135,7 +1139,7 @@ impl ReplayDriver {
                 boundary_slot,
                 "validator-admission-ticket filtering is unsupported"
             );
-            return false;
+            return Ok(false);
         }
         if feature_set.is_active(&agave_feature_set::custom_commission_collector::id()) {
             tracing::warn!(
@@ -1143,7 +1147,7 @@ impl ReplayDriver {
                 boundary_slot,
                 "custom commission collectors are unsupported"
             );
-            return false;
+            return Ok(false);
         }
         let new_warmup_cooldown_rate_epoch =
             feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
@@ -1164,18 +1168,25 @@ impl ReplayDriver {
                     (pubkey, (*stake, vote_account.account().clone()))
                 })
                 .collect();
-            if let Err(error) = source.publish_epoch(leader_schedule_epoch, frozen_vote_accounts) {
-                tracing::error!(
-                    new_epoch,
-                    leader_schedule_epoch,
-                    %error,
-                    "failed to publish generated future epoch stakes",
-                );
-                return false;
-            }
+            // A publication failure on a SUPPORTED transition is a hard
+            // storage/integrity fault, not a scope limit — surface it as Err so
+            // the feed goes fatal instead of reporting a clean boundary halt.
+            source
+                .publish_epoch(leader_schedule_epoch, frozen_vote_accounts)
+                .map_err(|error| {
+                    format!(
+                        "publish generated epoch {leader_schedule_epoch} stakes at boundary \
+                         {boundary_slot}: {error}"
+                    )
+                })?;
         }
         let Some(svm_stakes) = self.epoch_stake_catalog.get(leader_schedule_epoch) else {
-            return false;
+            // publish_epoch succeeded (or the context pre-existed) yet the
+            // catalog still lacks it — an internal consistency failure.
+            return Err(format!(
+                "epoch stake catalog lacks the leader-schedule epoch \
+                 {leader_schedule_epoch} context after successful publication"
+            ));
         };
         cache.activate_epoch(new_epoch, stake_history, vote_accounts, delegated_stakes);
         let svm_feature_set = feature_set.runtime_features();
@@ -1238,7 +1249,7 @@ impl ReplayDriver {
             svm_epoch_total_stake = self.epoch_ctx().svm_stakes.total_stake().get(),
             "advanced replay across the epoch boundary",
         );
-        true
+        Ok(true)
     }
 
     /// Clone the current epoch context (a cheap `Arc` bump). Readers use this so
@@ -1840,10 +1851,27 @@ impl ReplayDriver {
                         .expect("burned stake rewards overflow");
                     continue;
                 }
+                // Agave stores the new stake state IN PLACE (`account.set_state`,
+                // partitioned_epoch_rewards/distribution.rs:219-225): bincode into
+                // the EXISTING data buffer, length unchanged. Canonical stake
+                // accounts are 200 bytes while `StakeStateV2::Stake` serializes to
+                // 197 — replacing the buffer (`set_data_from_slice`) would shrink
+                // the account and diverge the accounts lattice hash on the first
+                // nonempty reward partition. A failed in-place write burns the
+                // reward, exactly as agave (distribution.rs:288-294).
                 let new_state = StakeStateV2::Stake(meta, item.new_stake, flags);
-                acct.set_data_from_slice(
-                    &bincode::serialize(&new_state).expect("serialize stake state"),
-                );
+                if let Err(error) = serialize_stake_state_in_place(&mut acct, &new_state) {
+                    tracing::error!(
+                        stake_pubkey = %item.stake_pubkey,
+                        reward = item.stake_reward,
+                        %error,
+                        "partitioned reward set_state failed; lamports burned",
+                    );
+                    burned = burned
+                        .checked_add(item.stake_reward)
+                        .expect("burned stake rewards overflow");
+                    continue;
+                }
                 writes.push((item.stake_pubkey, acct));
                 distributed = distributed
                     .checked_add(item.stake_reward)
@@ -2661,6 +2689,23 @@ fn elapsed_ns(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
+/// Verbatim `solana-account 4.3.1` `shared_serialize_data` (lib.rs:361-369),
+/// the implementation behind agave's `account.set_state` in partitioned reward
+/// distribution (distribution.rs:219-225): refuse a state larger than the
+/// existing buffer, else serialize into the buffer PREFIX — the account's data
+/// length (and any trailing bytes) is preserved. The `bincode` feature of
+/// `solana-account` is not enabled workspace-wide, so the exact semantics are
+/// reproduced here instead of calling `StateMut::set_state`.
+fn serialize_stake_state_in_place(
+    account: &mut AccountSharedData,
+    state: &StakeStateV2,
+) -> Result<(), bincode::Error> {
+    if bincode::serialized_size(state)? > account.data().len() as u64 {
+        return Err(Box::new(bincode::ErrorKind::SizeLimit));
+    }
+    bincode::serialize_into(account.data_as_mut_slice(), state)
+}
+
 /// Recompute the snapshot bank's OWN hash from the manifest seed and confirm it
 /// matches the manifest's recorded `bank_hash`. A MATCH proves the bank-hash
 /// formula, the per-account lattice preimage, and the seed parsing are all
@@ -3143,7 +3188,7 @@ mod tests {
         });
         driver.set_epoch_source(source.clone());
 
-        assert!(driver.advance_epoch(boundary_slot));
+        assert!(driver.advance_epoch(boundary_slot).unwrap());
         assert_eq!(cache.epoch(), new_epoch);
         assert!(cache.history().get(old_epoch).is_some());
         assert!(catalog.get(target_epoch).is_some());
@@ -3188,11 +3233,50 @@ mod tests {
             },
             StakeFlags::empty(),
         );
-        let data = bincode::serialize(&state).unwrap();
-        let mut account =
-            AccountSharedData::new(43, data.len(), &solana_stake_interface::program::id());
-        account.set_data_from_slice(&data);
+        // Canonical on-chain allocation: 200 bytes (StakeStateV2::size_of()),
+        // 3 bytes larger than the serialized Stake payload — the same shape as
+        // every mainnet stake account, so length-changing writes are caught.
+        let mut account = AccountSharedData::new(
+            43,
+            StakeStateV2::size_of(),
+            &solana_stake_interface::program::id(),
+        );
+        bincode::serialize_into(account.data_as_mut_slice(), &state).unwrap();
         account
+    }
+
+    /// C1 regression: partitioned reward distribution must write the new stake
+    /// state IN PLACE (agave `account.set_state`, distribution.rs:219-225).
+    /// Replacing the data buffer shrinks the canonical 200-byte account to the
+    /// 197-byte payload and diverges the accounts lattice hash.
+    #[test]
+    fn reward_stake_state_write_preserves_account_data_length() {
+        let voter = Pubkey::new_unique();
+        let mut account = test_stake_account(voter);
+        assert_eq!(account.data().len(), StakeStateV2::size_of());
+        // Poison the trailing bytes to prove they are preserved verbatim.
+        let len = account.data().len();
+        account.data_as_mut_slice()[len - 3..].copy_from_slice(&[0xAA, 0xBB, 0xCC]);
+
+        let new_state = StakeStateV2::Stake(
+            Meta::default(),
+            Stake {
+                delegation: Delegation::new(&voter, 43, Epoch::MAX),
+                credits_observed: 7,
+            },
+            StakeFlags::empty(),
+        );
+        serialize_stake_state_in_place(&mut account, &new_state).unwrap();
+
+        assert_eq!(account.data().len(), StakeStateV2::size_of());
+        assert_eq!(&account.data()[len - 3..], &[0xAA, 0xBB, 0xCC]);
+        let round_trip: StakeStateV2 = bincode::deserialize(account.data()).unwrap();
+        assert_eq!(round_trip, new_state);
+
+        // A buffer smaller than the payload is refused (agave SizeLimit → the
+        // reward is burned, never a truncated write).
+        let mut tiny = AccountSharedData::new(1, 8, &solana_stake_interface::program::id());
+        assert!(serialize_stake_state_in_place(&mut tiny, &new_state).is_err());
     }
 
     #[test]

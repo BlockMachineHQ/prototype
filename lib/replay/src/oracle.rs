@@ -297,13 +297,22 @@ impl Oracle {
         total_stake: u64,
     ) -> Result<Self, String> {
         let stake_catalog = static_stake_catalog(stakes, total_stake)?;
-        Self::restore_with_catalog(blob, current_slot, stake_catalog)
+        Self::restore_with_catalog(blob, current_slot, stake_catalog, None)
     }
 
+    /// `legacy_stake_weights` is the UNfiltered `(vote_pubkey → stake)` map
+    /// (zero-stake entries included) plus the effective total for the resume
+    /// epoch — the exact inputs pre-catalog builds hashed into their v1
+    /// checkpoint `stake_fingerprint` (`Oracle::new` over
+    /// `driver.epoch_stake_weights()`). The catalog holds only positive-stake
+    /// records, so it cannot reproduce that fingerprint on manifests that
+    /// carry zero-stake vote accounts (mainnet does); without this input a v1
+    /// checkpoint from such a manifest is unverifiable and refused.
     pub fn restore_with_catalog(
         blob: &[u8],
         current_slot: Slot,
         stake_catalog: EpochStakeCatalog,
+        legacy_stake_weights: Option<&(HashMap<Pubkey, u64>, u64)>,
     ) -> Result<Self, String> {
         let version: u32 = bincode::deserialize_from(&mut std::io::Cursor::new(blob))
             .map_err(|error| format!("decode oracle checkpoint version: {error}"))?;
@@ -316,7 +325,7 @@ impl Oracle {
             LEGACY_CHECKPOINT_VERSION => {
                 let saved: OracleCheckpointV1 = bincode::deserialize(blob)
                     .map_err(|error| format!("decode v1 oracle checkpoint: {error}"))?;
-                Self::restore_v1(saved, current_slot, stake_catalog)
+                Self::restore_v1(saved, current_slot, stake_catalog, legacy_stake_weights)
             }
             version => Err(format!(
                 "oracle checkpoint version {version} is neither {LEGACY_CHECKPOINT_VERSION} nor \
@@ -356,6 +365,7 @@ impl Oracle {
         saved: OracleCheckpointV1,
         current_slot: Slot,
         stake_catalog: EpochStakeCatalog,
+        legacy_stake_weights: Option<&(HashMap<Pubkey, u64>, u64)>,
     ) -> Result<Self, String> {
         validate_checkpoint_bounds(
             saved.floor,
@@ -389,8 +399,18 @@ impl Oracle {
                 )
             })?
         };
-        let fingerprint =
-            legacy_stake_fingerprint(context.stakes().as_ref(), context.total_stake().get());
+        // v1 writers fingerprinted the FULL manifest stake map — zero-stake
+        // vote accounts included — while catalog contexts hold only the
+        // positive-stake subset. Verify against the caller-supplied legacy map
+        // when present (the production upgrade path); the catalog recompute
+        // remains only for maps without zero-stake entries, where the two are
+        // identical.
+        let fingerprint = match legacy_stake_weights {
+            Some((stakes, total_stake)) => legacy_stake_fingerprint(stakes, *total_stake),
+            None => {
+                legacy_stake_fingerprint(context.stakes().as_ref(), context.total_stake().get())
+            }
+        };
         if saved.stake_fingerprint != fingerprint {
             return Err("v1 oracle checkpoint stake context does not match catalog".into());
         }
@@ -746,7 +766,7 @@ mod tests {
         assert_eq!(saved.version, 2);
         assert_eq!(saved.epoch_fingerprints.len(), 2);
 
-        let mut restored = Oracle::restore_with_catalog(&blob, 32, catalog).unwrap();
+        let mut restored = Oracle::restore_with_catalog(&blob, 32, catalog, None).unwrap();
         assert_eq!(
             restored.observe_cluster_vote(pk(5), 31, h(7)),
             Some(Reconcile::Match(31))
@@ -777,7 +797,7 @@ mod tests {
         );
         publish_context(&changed, 1, &[(20, 21), (21, 19), (22, 20)]);
 
-        let error = match Oracle::restore_with_catalog(&blob, 32, changed) {
+        let error = match Oracle::restore_with_catalog(&blob, 32, changed, None) {
             Err(error) => error,
             Ok(_) => panic!("changed epoch context must fail restore"),
         };
@@ -805,7 +825,7 @@ mod tests {
         assert_eq!(unknown.observe_cluster_vote(pk(20), 32, h(8)), None);
         assert!(unknown.cluster.is_empty());
 
-        let error = match Oracle::restore_with_catalog(&blob, 32, incomplete) {
+        let error = match Oracle::restore_with_catalog(&blob, 32, incomplete, None) {
             Err(error) => error,
             Ok(_) => panic!("unknown epoch context must fail restore"),
         };
@@ -834,13 +854,13 @@ mod tests {
         let mut changed_stakes = stakes.clone();
         changed_stakes.insert(pk(0), 11);
         let changed_catalog = static_stake_catalog(changed_stakes, total + 1).unwrap();
-        let error = match Oracle::restore_with_catalog(&blob, 5, changed_catalog) {
+        let error = match Oracle::restore_with_catalog(&blob, 5, changed_catalog, None) {
             Err(error) => error,
             Ok(_) => panic!("changed v1 stake context must fail restore"),
         };
         assert!(error.contains("v1 oracle checkpoint stake context"));
 
-        let mut restored = Oracle::restore_with_catalog(&blob, 5, catalog).unwrap();
+        let mut restored = Oracle::restore_with_catalog(&blob, 5, catalog, None).unwrap();
         for voter in 0..5 {
             assert_eq!(restored.observe_cluster_vote(pk(voter), 5, h(7)), None);
         }
@@ -848,6 +868,64 @@ mod tests {
             restored.observe_cluster_vote(pk(5), 5, h(7)),
             Some(Reconcile::Match(5))
         );
+    }
+
+    /// C3 regression: pre-catalog builds fingerprinted the FULL manifest stake
+    /// map, which on mainnet includes zero-stake vote accounts. The catalog
+    /// holds only positive-stake records, so the recompute-from-catalog path
+    /// cannot verify such a checkpoint — the caller must supply the legacy
+    /// full-map weights, and with them the warm resume must succeed.
+    #[test]
+    fn restores_v1_checkpoint_written_with_zero_stake_entries() {
+        let (stakes, total) = stakes_10();
+        let catalog = static_stake_catalog(stakes.clone(), total).unwrap();
+        // The v1 writer's map carried a zero-stake vote account the catalog
+        // cannot represent.
+        let mut legacy_map = stakes.clone();
+        legacy_map.insert(pk(200), 0);
+        let blob = bincode::serialize(&OracleCheckpointV1 {
+            version: LEGACY_CHECKPOINT_VERSION,
+            cluster: HashMap::new(),
+            computed: HashMap::from([(5, h(7))]),
+            reconciled: HashSet::new(),
+            stats: OracleStats {
+                computed: 1,
+                ..OracleStats::default()
+            },
+            floor: 0,
+            reconciled_frontier: 0,
+            stake_fingerprint: legacy_stake_fingerprint(&legacy_map, total),
+        })
+        .unwrap();
+
+        // Without the legacy weights the fingerprint is unverifiable → refused.
+        let error = match Oracle::restore_with_catalog(&blob, 5, catalog.clone(), None) {
+            Err(error) => error,
+            Ok(_) => panic!("zero-stake v1 fingerprint must fail the catalog recompute"),
+        };
+        assert!(error.contains("v1 oracle checkpoint stake context"));
+
+        // With them, the checkpoint restores and reconciles normally.
+        let legacy = (legacy_map, total);
+        let mut restored =
+            Oracle::restore_with_catalog(&blob, 5, catalog.clone(), Some(&legacy)).unwrap();
+        for voter in 0..5 {
+            assert_eq!(restored.observe_cluster_vote(pk(voter), 5, h(7)), None);
+        }
+        assert_eq!(
+            restored.observe_cluster_vote(pk(5), 5, h(7)),
+            Some(Reconcile::Match(5))
+        );
+
+        // A replaced manifest (different weights) still fails loud.
+        let mut changed = legacy.0.clone();
+        changed.insert(pk(0), 11);
+        let changed = (changed, total + 1);
+        let error = match Oracle::restore_with_catalog(&blob, 5, catalog, Some(&changed)) {
+            Err(error) => error,
+            Ok(_) => panic!("changed legacy stake weights must fail restore"),
+        };
+        assert!(error.contains("v1 oracle checkpoint stake context"));
     }
 
     #[test]
@@ -869,7 +947,7 @@ mod tests {
         })
         .unwrap();
 
-        let error = match Oracle::restore_with_catalog(&blob, 32, catalog) {
+        let error = match Oracle::restore_with_catalog(&blob, 32, catalog, None) {
             Err(error) => error,
             Ok(_) => panic!("multi-epoch v1 checkpoint must fail restore"),
         };

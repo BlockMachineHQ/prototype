@@ -15,10 +15,17 @@ use solana_pubkey::Pubkey;
 pub const STAKE_CAPTURE_FILE: &str = "stake-capture.bin";
 
 const MAGIC: [u8; 8] = *b"BMSTKCAP";
-const VERSION: u32 = 1;
-const FILE_HEADER_SIZE: u64 = 12;
+// v2 adds a record count + blake3 checksum over the record payload to the file
+// header (patched in at finalize). The sidecar duplicates immutable base
+// account bytes; without a checksum a parseable corruption (flipped
+// `credits_observed`, lamports, rent_epoch…) would silently seed the replay
+// stake cache with state that disagrees with the base and diverge reward math.
+const VERSION: u32 = 2;
+// magic[8] + version u32 + record_count u64 + payload blake3 [32].
+const FILE_HEADER_SIZE: u64 = 52;
+const COUNT_OFFSET: u64 = 12;
 
-// v1 record layout, followed immediately by `data_len` bytes:
+// Record layout (unchanged from v1), followed immediately by `data_len` bytes:
 // pubkey[32], slot u64, av_id u64, offset u64, lamports u64,
 // rent_epoch u64, data_len u64, av_index u32, executable u32.
 const RECORD_HEADER_SIZE: usize = 88;
@@ -107,6 +114,9 @@ pub(super) struct CaptureWriter {
     final_path: PathBuf,
     records: u64,
     bytes: u64,
+    /// Running checksum over every record byte written after the file header;
+    /// patched into the header at finalize.
+    hasher: blake3::Hasher,
 }
 
 impl CaptureWriter {
@@ -121,12 +131,19 @@ impl CaptureWriter {
             .with_context(|| format!("write {} magic", tmp_path.display()))?;
         out.write_all(&VERSION.to_le_bytes())
             .with_context(|| format!("write {} version", tmp_path.display()))?;
+        // Count + checksum placeholders, patched at finalize once the record
+        // stream is complete.
+        out.write_all(&0u64.to_le_bytes())
+            .with_context(|| format!("write {} count placeholder", tmp_path.display()))?;
+        out.write_all(&[0u8; 32])
+            .with_context(|| format!("write {} checksum placeholder", tmp_path.display()))?;
         Ok(Self {
             out,
             tmp_path,
             final_path,
             records: 0,
             bytes: 0,
+            hasher: blake3::Hasher::new(),
         })
     }
 
@@ -156,7 +173,10 @@ impl CaptureWriter {
             av_index,
             executable,
         };
-        self.out.write_all(&header.encode())?;
+        let encoded = header.encode();
+        self.hasher.update(&encoded);
+        self.hasher.update(data);
+        self.out.write_all(&encoded)?;
         self.out.write_all(data)?;
         self.records = self
             .records
@@ -170,17 +190,31 @@ impl CaptureWriter {
         Ok(())
     }
 
-    /// Publish only after the scatter channel has drained. Flush and sync the
-    /// temporary file before the atomic rename makes it visible to readers.
+    /// Publish only after the scatter channel has drained. Patch the header's
+    /// record count + payload checksum, flush and sync the temporary file
+    /// before the atomic rename makes it visible to readers, then fsync the
+    /// db directory so the rename itself is durable — `bank_slot` (written
+    /// after this returns) gates store reuse, and a reused store whose sidecar
+    /// entry did not survive a crash would silently downgrade to intra-epoch.
     pub(super) fn finalize(mut self) -> anyhow::Result<()> {
+        use std::io::{Seek, SeekFrom};
+
         self.out
             .flush()
             .with_context(|| format!("flush {}", self.tmp_path.display()))?;
-        self.out
-            .get_ref()
-            .sync_all()
+        let mut file = self
+            .out
+            .into_inner()
+            .with_context(|| format!("flush {}", self.tmp_path.display()))?;
+        file.seek(SeekFrom::Start(COUNT_OFFSET))
+            .with_context(|| format!("seek {} header", self.tmp_path.display()))?;
+        file.write_all(&self.records.to_le_bytes())
+            .with_context(|| format!("patch {} record count", self.tmp_path.display()))?;
+        file.write_all(self.hasher.finalize().as_bytes())
+            .with_context(|| format!("patch {} checksum", self.tmp_path.display()))?;
+        file.sync_all()
             .with_context(|| format!("sync {}", self.tmp_path.display()))?;
-        drop(self.out);
+        drop(file);
         fs::rename(&self.tmp_path, &self.final_path).with_context(|| {
             format!(
                 "rename {} to {}",
@@ -188,6 +222,13 @@ impl CaptureWriter {
                 self.final_path.display()
             )
         })?;
+        let db_dir = self
+            .final_path
+            .parent()
+            .expect("capture path has a db parent");
+        File::open(db_dir)
+            .and_then(|dir| dir.sync_all())
+            .with_context(|| format!("sync capture directory {}", db_dir.display()))?;
         tracing::info!(
             records = self.records,
             mb = self.bytes / (1024 * 1024),
@@ -262,8 +303,19 @@ pub(super) fn load(db_dir: &Path) -> anyhow::Result<Option<HashMap<Pubkey, Captu
         "stake capture {} has unsupported version {version} (expected {VERSION})",
         path.display()
     );
+    let mut expected_records = [0u8; 8];
+    reader
+        .read_exact(&mut expected_records)
+        .with_context(|| format!("stake capture {} has a truncated count", path.display()))?;
+    let expected_records = u64::from_le_bytes(expected_records);
+    let mut expected_checksum = [0u8; 32];
+    reader
+        .read_exact(&mut expected_checksum)
+        .with_context(|| format!("stake capture {} has a truncated checksum", path.display()))?;
 
     let mut consumed = FILE_HEADER_SIZE;
+    let mut records = 0u64;
+    let mut hasher = blake3::Hasher::new();
     let mut winners: HashMap<Pubkey, CapturedStakeAccount> = HashMap::new();
     let mut header_bytes = [0u8; RECORD_HEADER_SIZE];
     loop {
@@ -321,6 +373,11 @@ pub(super) fn load(db_dir: &Path) -> anyhow::Result<Option<HashMap<Pubkey, Captu
         consumed = consumed
             .checked_add(header.data_len)
             .context("stake capture file position overflow")?;
+        hasher.update(&header_bytes);
+        hasher.update(&data);
+        records = records
+            .checked_add(1)
+            .context("stake capture record count overflow")?;
 
         let key = (header.sort_slot, header.sort_av_id, header.offset);
         let pubkey = Pubkey::new_from_array(header.pubkey);
@@ -348,6 +405,19 @@ pub(super) fn load(db_dir: &Path) -> anyhow::Result<Option<HashMap<Pubkey, Captu
     anyhow::ensure!(
         consumed == file_len,
         "stake capture {} parsed {consumed} of {file_len} bytes",
+        path.display()
+    );
+    anyhow::ensure!(
+        records == expected_records,
+        "stake capture {} holds {records} records but its header claims {expected_records}",
+        path.display()
+    );
+    let checksum = *hasher.finalize().as_bytes();
+    anyhow::ensure!(
+        checksum == expected_checksum,
+        "stake capture {} payload checksum mismatch — the sidecar duplicates immutable base \
+         account state and a corrupt copy must never seed the replay stake cache; delete it (or \
+         re-extract) to recover",
         path.display()
     );
     Ok(Some(winners))
@@ -531,9 +601,58 @@ mod tests {
 
         write_capture(dir.path(), &[]);
         let mut bytes = fs::read(&path).unwrap();
-        bytes[MAGIC.len()..FILE_HEADER_SIZE as usize].copy_from_slice(&99u32.to_le_bytes());
+        bytes[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&99u32.to_le_bytes());
         fs::write(path, bytes).unwrap();
         assert!(load(dir.path()).is_err());
+    }
+
+    /// H1 regression: the sidecar duplicates immutable base account bytes, so a
+    /// parseable single-byte corruption (e.g. a flipped `credits_observed` or
+    /// lamports byte that preserves the record structure) must be rejected by
+    /// the payload checksum, never silently seed the replay stake cache.
+    #[test]
+    fn parseable_payload_corruption_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        write_capture(
+            dir.path(),
+            &[TestRecord {
+                pubkey: [3u8; 32],
+                slot: 5,
+                av_id: 1,
+                offset: 64,
+                av_index: 2,
+                lamports: 1_000,
+                data: b"delegation-bytes",
+            }],
+        );
+        let path = capture_path(dir.path());
+        let clean = fs::read(&path).unwrap();
+        // Sanity: the untouched file loads.
+        assert_eq!(load(dir.path()).unwrap().unwrap().len(), 1);
+
+        // Flip one lamports byte (record header offset 56) — structurally valid.
+        let mut corrupt = clean.clone();
+        let lamports = FILE_HEADER_SIZE as usize + 56;
+        corrupt[lamports] ^= 0x01;
+        fs::write(&path, &corrupt).unwrap();
+        let error = load(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("checksum mismatch"), "{error}");
+
+        // Flip one account-data byte — also structurally valid.
+        let mut corrupt = clean.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x01;
+        fs::write(&path, &corrupt).unwrap();
+        let error = load(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("checksum mismatch"), "{error}");
+
+        // A wrong header record count is rejected even with a matching payload.
+        let mut corrupt = clean;
+        corrupt[COUNT_OFFSET as usize..COUNT_OFFSET as usize + 8]
+            .copy_from_slice(&2u64.to_le_bytes());
+        fs::write(&path, &corrupt).unwrap();
+        let error = load(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("header claims"), "{error}");
     }
 
     #[test]

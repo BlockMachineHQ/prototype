@@ -835,6 +835,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // source extends the shred-sigverify schedule. Epochs beyond N+1 aren't in the
     // manifest, so the driver still clean-halts there until the store-recompute
     // (multi-epoch) lands.
+    // Captured before the map moves into the epoch source: the full-map legacy
+    // weights that verify a pre-catalog (v1) oracle checkpoint on warm resume.
+    let legacy_stake_weights = legacy_oracle_stake_weights(
+        &runtime_epoch_vote_stakes,
+        clock.epoch,
+        stats.total_effective_stake,
+    );
     driver.set_epoch_source(Arc::new(ManifestEpochSource {
         epoch_vote_stakes: runtime_epoch_vote_stakes,
         generated_epoch_vote_stakes: Mutex::new(HashMap::new()),
@@ -862,6 +869,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         exit.clone(),
         fatal.clone(),
         replay_exec_threads,
+        legacy_stake_weights,
     ));
     metrics::set_phase(metrics::Phase::Replay);
     // Close any still-open bootstrap lanes (covers the reuse/local path, which
@@ -1538,10 +1546,36 @@ fn epoch_stakes_for(
     let votes = epoch_vote_stakes
         .get(&epoch)
         .ok_or_else(|| format!("no required frozen vote stakes for epoch {epoch}"))?;
+    // Mainnet `versioned_epoch_stakes` retains zero-stake vote accounts (agave
+    // keeps them in the map and only skips them when deriving voter maps,
+    // epoch_stakes.rs:319-324). The shared `EpochStakeCatalog` rejects
+    // zero-stake records by construction, and `ReplayDriver::new` asserts the
+    // seed matches the catalog exactly — so the seed must carry the same
+    // positive-stake subset. Dropping a zero-stake entry is hash-neutral: it
+    // contributes zero weight to the stake-weighted timestamp and zero stake
+    // to every confirmation tally.
     Ok(votes
         .iter()
+        .filter(|(_, stake, _)| *stake != 0)
         .map(|(pk, stake, _)| (*pk, (*stake, ())))
         .collect())
+}
+
+/// The UNfiltered `(vote_pubkey → stake)` map (zero-stake entries included) plus
+/// the effective total for `epoch` — the exact shape pre-catalog builds
+/// fingerprinted into their v1 oracle checkpoints (`Oracle::new(...,
+/// epoch_stake_weights())` hashed the full map). Needed only to verify a legacy
+/// v1 checkpoint on upgrade; new checkpoints fingerprint catalog contexts.
+fn legacy_oracle_stake_weights(
+    epoch_vote_stakes: &HashMap<Epoch, Vec<(Pubkey, u64, AccountSharedData)>>,
+    epoch: Epoch,
+    total_effective_stake: u64,
+) -> Option<(HashMap<Pubkey, u64>, u64)> {
+    let votes = epoch_vote_stakes.get(&epoch)?;
+    Some((
+        votes.iter().map(|(pk, stake, _)| (*pk, *stake)).collect(),
+        total_effective_stake,
+    ))
 }
 
 fn epoch_artifact_hash(artifact: &EpochArtifact) -> [u8; 32] {
@@ -1560,6 +1594,12 @@ fn epoch_artifact_path(
     ))
 }
 
+fn fsync_dir(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| format!("sync directory {}: {error}", dir.display()))
+}
+
 fn persist_epoch_artifact(
     artifact_dir: &std::path::Path,
     artifact: &EpochArtifact,
@@ -1570,6 +1610,12 @@ fn persist_epoch_artifact(
             artifact_dir.display()
         )
     })?;
+    // A checkpoint referencing this artifact survives a crash only if the
+    // `epoch-artifacts` directory ENTRY survives in its parent — fsyncing the
+    // new directory itself does not persist that entry.
+    if let Some(parent) = artifact_dir.parent() {
+        fsync_dir(parent)?;
+    }
     let bytes = bincode::serialize(artifact)
         .map_err(|error| format!("serialize epoch {} artifact: {error}", artifact.epoch))?;
     let hash = *blake3::hash(&bytes).as_bytes();
@@ -1583,35 +1629,53 @@ fn persist_epoch_artifact(
                 path.display()
             ));
         }
+        // A file left visible by an earlier attempt may never have become
+        // durable (crash between rename and directory sync). Re-establish
+        // durability before this hash can be checkpoint-referenced.
+        std::fs::File::open(&path)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| format!("sync existing epoch artifact {}: {error}", path.display()))?;
+        fsync_dir(artifact_dir)?;
         return Ok(hash);
     }
 
+    // Unique per attempt: PID reuse after a crash (or a fixed PID 1 in a
+    // container) must never collide with a stale temporary, and every failure
+    // path removes its temporary so retries are not wedged by `create_new`.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
     let tmp = artifact_dir.join(format!(
-        ".{}-{}-{}.tmp",
+        ".{}-{}-{nanos}.tmp",
         artifact.epoch,
         std::process::id(),
-        std::thread::current().name().unwrap_or("epoch")
     ));
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&tmp)
-        .map_err(|error| format!("create epoch artifact {}: {error}", tmp.display()))?;
-    file.write_all(&bytes)
-        .map_err(|error| format!("write epoch artifact {}: {error}", tmp.display()))?;
-    file.sync_all()
-        .map_err(|error| format!("sync epoch artifact {}: {error}", tmp.display()))?;
-    drop(file);
-    std::fs::rename(&tmp, &path).map_err(|error| {
-        format!(
+    let write = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|error| format!("create epoch artifact {}: {error}", tmp.display()))?;
+        file.write_all(&bytes)
+            .map_err(|error| format!("write epoch artifact {}: {error}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("sync epoch artifact {}: {error}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
             "publish epoch artifact {} to {}: {error}",
             tmp.display(),
             path.display()
-        )
-    })?;
-    std::fs::File::open(artifact_dir)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|error| format!("sync epoch artifact directory: {error}"))?;
+        ));
+    }
+    fsync_dir(artifact_dir)?;
     Ok(hash)
 }
 

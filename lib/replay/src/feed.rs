@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{Builder, JoinHandle};
@@ -498,6 +498,19 @@ enum ReplayFeedError {
     /// a hard halt, not a skip (fidelity discipline).
     #[error("slot {slot} replay panicked")]
     SlotReplayPanicked { slot: Slot },
+    /// A SUPPORTED epoch boundary failed while mutating durable/published state
+    /// (artifact publication, catalog/leader installation). Distinct from the
+    /// clean `FeedControl::EpochBoundary` halt: an intentionally unsupported
+    /// transition stops BEFORE the boundary with exit zero, while this is a
+    /// storage/integrity failure that must be fatal, never reported as a clean
+    /// scope limit.
+    #[error("epoch boundary at slot {slot} failed: {error}")]
+    EpochAdvance { slot: Slot, error: String },
+    /// `advance_epoch` panicked (leader-schedule build, stake activation,
+    /// sigverify extension). Caught like an SVM panic so the feed thread never
+    /// dies silently with `exit`/`fatal` unset (P0-9 boundary containment).
+    #[error("epoch boundary advance panicked at slot {slot}")]
+    EpochAdvancePanicked { slot: Slot },
     /// bm's computed bank hash disagreed with the cluster-attested hash carried
     /// in a replayed vote. Fatal, mirroring agave: `Bank::freeze_and_verify_bank_hash`
     /// (runtime/src/bank.rs) and `ValidatorError::BankHashMismatch`
@@ -759,6 +772,7 @@ pub fn spawn_feed(
     exit: Arc<AtomicBool>,
     fatal: Arc<AtomicBool>,
     exec_threads: usize,
+    legacy_stake_weights: Option<(HashMap<Pubkey, u64>, u64)>,
 ) -> JoinHandle<()> {
     Builder::new()
         .name("bmReplayFeed".into())
@@ -774,6 +788,7 @@ pub fn spawn_feed(
                 exit,
                 fatal,
                 exec_threads,
+                legacy_stake_weights,
             )
         })
         .expect("spawn replay feed")
@@ -791,6 +806,7 @@ fn run(
     exit: Arc<AtomicBool>,
     fatal: Arc<AtomicBool>,
     exec_threads: usize,
+    legacy_stake_weights: Option<(HashMap<Pubkey, u64>, u64)>,
 ) {
     let pool = ThreadPoolBuilder::new()
         .num_threads(REPLAY_VERIFY_THREADS)
@@ -837,6 +853,7 @@ fn run(
                 &blob,
                 driver.current_slot(),
                 epoch_stake_catalog.clone(),
+                legacy_stake_weights.as_ref(),
             ) {
                 Ok(oracle) => {
                     tracing::info!(
@@ -1337,6 +1354,8 @@ fn fatal_reason(error: &ReplayFeedError) -> &'static str {
     match error {
         ReplayFeedError::BankHashMismatch { .. } => "bank_hash_mismatch",
         ReplayFeedError::SlotReplayPanicked { .. } => "svm_panic",
+        ReplayFeedError::EpochAdvance { .. } => "epoch_advance",
+        ReplayFeedError::EpochAdvancePanicked { .. } => "epoch_advance_panic",
         ReplayFeedError::MissingCompletedSlot { .. } => "missing_completed_slot",
         ReplayFeedError::BlockVerify { .. } => "block_verify",
         ReplayFeedError::Transaction(_) => "transaction",
@@ -1431,7 +1450,19 @@ fn replay_ready_slots(
         }) {
             NextAction::Replay(slot) => slot,
             NextAction::EpochBoundary { slot, epoch } => {
-                if driver.advance_epoch(slot) {
+                // The boundary path builds leader schedules, activates stakes,
+                // and installs sigverify state — all outside `replay_slot`'s
+                // catch_unwind. Catch here too, so a boundary panic becomes a
+                // supervised fatal halt instead of a silently dead feed thread
+                // (P0-9). `Ok(false)` is the intentional fail-closed preflight
+                // (clean halt); `Err` is a hard publication/integrity failure
+                // and is FATAL — never reported as a clean scope limit.
+                let advanced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    driver.advance_epoch(slot)
+                }))
+                .map_err(|_| ReplayFeedError::EpochAdvancePanicked { slot })?
+                .map_err(|error| ReplayFeedError::EpochAdvance { slot, error })?;
+                if advanced {
                     slot
                 } else {
                     return Ok(FeedControl::EpochBoundary { slot, epoch });
