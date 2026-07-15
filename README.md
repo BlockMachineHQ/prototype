@@ -1,48 +1,91 @@
-# BlockMachine — `bm` substrate prototype
+# BlockMachine: `bm`
 
-> **A mainnet snapshot and a live shred stream go in. One thread-based Rust
-> process builds persistent account state and replays the selected chain through
-> `solana-svm`.**
+> **4.23 slots/s measured mainnet replay on 12 vCPU. One Rust process streams a
+> snapshot, ingests live shreds, repairs gaps, and drives `solana-svm` without
+> JSON-RPC.**
 
-`bm` streams a Solana snapshot into a persistent mmap'd `AccountsStore`
-(immutable append-vec base + bounded slab/free-list delta), builds the leader
-schedule from frozen epoch stakes, ingests and repairs shreds, and replays
-completed slots. It has no validator voting, RocksDB shred blockstore, or tokio
-hot path, and it makes no JSON-RPC calls.
+`bm` turns a Solana snapshot and a live turbine or Jito shred stream into
+persistent account state and confirmation-gated SVM replay. It uses an mmap'd
+account store instead of a RocksDB account database, has no tokio hot path, and
+stops on a reconciled bank-hash mismatch rather than continuing past divergence.
 
----
+This is a substrate prototype, **not a validator**: no voting, turbine
+retransmit, shred blockstore, snapshot production, or external serving API.
 
-The replay path reproduces agave's protocol mechanics within the supported epoch:
-shreds flow through gossip/Jito receive → prefilter → sigverify → FEC decode →
-resident shred ring, UDP **repair** fills gaps, and computed bank hashes are
-retained for cross-checking against hashes carried in successfully executed vote
-transactions. Hashes that receive sufficient oracle coverage are reconciled;
-those still uncovered at the explicit retention bound age out visibly rather
-than being treated as verified. Exact reconciliation coverage is bounded and counted
-([audit P0-1](docs/reports/2026-07-13-full-implementation-audit.md)); a reconciled
-mismatch is fatal. On the epoch line, a guarded boundary candidate crosses into
-the next epoch only when every supported input is durably present and
-clean-halts before taking the block otherwise; no boundary bank hash has been
-live-validated yet (P0-6).
+## Mainnet numbers
 
-It is **not a validator**: no voting, turbine retransmit, shred blockstore, or
-snapshot production. It is a confirmation-gated linear replayer: a slot-keyed
-`HeaviestSubtreeForkChoice` minus Tower commits the child released by bm's **52%
-duplicate-confirmation latch**. That is bm's duplicate-confirmed canonical
-selection, not Solana's ~2/3-stake `confirmed` commitment level. Verified gossip
-votes now supplement the gate, but raw votes harvested from not-yet-executed
-descendant blocks remain a catch-up input, so canonical-chain verification P0-2
-is only partially mitigated. Shreds arrive over turbine (gossip-advertised TVU)
-or an optional **Jito ShredStream** loopback (`--ingress jito`).
+These are measured results from immutable reports, not estimates or current
+branch status.
 
-Replay uses one entry-granularity continuous-dataflow scheduler. `prepare_slot`
-remains a normal per-slot stage; cross-slot prep, the old BSP executor, tx-DAG
-measurement, and their runtime selectors are retired. Bounded vote-harvest and
-entry-DAG statistics workers remain, with automatic inline fallback if a worker
-cannot run. Decode owns the only completion sender, so an unexpected completion
-disconnect during replay is fatal, and main supervises the feed thread itself —
-a dead feed is declared `bm_fatal{reason="feed_dead"}`, never a silent hang.
-Comprehensive supervision of the remaining stages stays open under P0-9.
+| Measure | Result | Evidence |
+|---|---|---|
+| Replay throughput | **4.230 slots/s** and **5,511 tx/s** over an aligned 317-second window, slots `432766788-432768137` | [`656b90a`, Jito](docs/reports/2026-07-14-replay-seal-hd8-ab.md) |
+| Live tip hold | **~7 h** at lag 1 and cluster pace of **~2.47 slots/s** after a wiped-disk bootstrap | [`d0717ec`, Jito + repair](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md) |
+| Confirmation tail | Median **+0.203 s**, p90 **+0.324 s**, with **100% slot coverage** against mainnet optimistic confirmation (`n=359`) | [`8d197ba`, same-host timestamp join](docs/reports/2026-07-15-wss-confirmed-lag-smoke.md) |
+| Successful bootstrap attempt | **~117.4 GB** snapshot streamed without landing the archive; good peer to replay hand-off in **~53 min** | [cold-bootstrap report](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md) |
+| Bank-hash accounting | **62,697 computed = 62,680 reconciled matches + 16 unreconciled + 1 pending**, with zero reconciled mismatches | [62.7k-slot cold soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md) |
+| Store recovery | **3.172 s** clean reopen and **3.713 s** reopen after literal `SIGKILL`, with bounded rollback and oracle state restored | [COW/oracle fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md) |
+| Repair-only recovery | **~103k slots** pulled after primary ingress loss; a **7,858-slot** excursion returned to lag 0 | [resident-ring soak](docs/reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md) |
+
+Measurement scope: the runs above used mainnet on a Nuremberg 12-vCPU AMD EPYC
+host with 31 GiB RAM unless a report says otherwise. Every report pins the exact
+build, ingress, epoch, and slot range. The 4.230 slots/s result is a 317-second
+live-slot window, not a demonstrated sustained 5 slots/s result. `mismatched=0`
+always means among oracle-reconciled slots; coverage is bounded and explicitly
+counted ([P0-1](PROGRESS.md#known-broken-p0-register)). Snapshot contents remain
+trusted rather than cryptographically verified ([P0-5](PROGRESS.md#known-broken-p0-register)),
+and repair does not yet carry block identity or duplicate-version handling
+([P0-10](PROGRESS.md#known-broken-p0-register)).
+
+## From wire to state
+
+```text
+mainnet snapshot + turbine/Jito shreds
+    -> streaming extract + mmap AccountsStore
+    -> prefilter -> sigverify -> FEC -> resident shred ring + UDP repair
+    -> 52% duplicate-confirmation latch -> solana-svm replay
+    -> lattice bank hash -> vote oracle -> durable checkpoint
+```
+
+The `AccountsStore` is an immutable append-vec snapshot base plus a bounded
+slab/free-list delta. Replay uses one entry-granularity continuous-dataflow
+scheduler, and computed bank hashes are cross-checked against hashes carried in
+successfully executed vote transactions. Hashes without oracle coverage age out
+visibly at the retention bound; they are never silently called verified.
+
+The 52% latch is bm's duplicate-confirmed classification, not Solana's
+~2/3-stake `confirmed` commitment. Fully verified gossip votes supplement the
+gate, but raw votes harvested from not-yet-executed descendant blocks remain a
+catch-up input ([P0-2](PROGRESS.md#known-broken-p0-register)). Decode owns the
+only completion sender and main supervises the replay feed, while complete
+supervision of every remaining stage is still open under P0-9.
+
+## Milestones
+
+| Date | Landed result | Evidence |
+|---|---|---|
+| 2026-06-20 | Vote-oracle replay established 8,398 consecutive reconciled bank-hash matches | [parallel-spool soak](docs/reports/2026-06-20-parallel-spool-soak.md) |
+| 2026-06-29 | Pure-pipe snapshot extraction went from wiped disk to caught-up replay in ~40 minutes; Jito catch-up later closed a 2,147-slot gap in ~11 minutes and held lag 0 | [streaming-extract report](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md) |
+| 2026-07-03 | The mmap snapshot base and bounded slab delta replaced the RocksDB account store; the read cache lifted replay from ~0.8 to ~3.45 slots/s | [bounded-delta report](docs/reports/2026-07-03-jito-cold-start-bounded-delta.md), [throughput design](docs/design/agave-parity-throughput.md) |
+| 2026-07-05 | The frontier-anchored resident shred ring survived a 7,858-slot excursion, and UDP repair carried ~103k slots after Jito ingress failed | [ring and repair soak](docs/reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md) |
+| 2026-07-06 | PoH/tick verification overlap and handler-thread commit held mainnet tip through a ~19 h, 170k-slot run | [execute-path soak](docs/reports/2026-07-05-wip-replay-s1-s2-soak.md) |
+| 2026-07-09 | The full stack moved to Agave 4.1.1 and held lag 0 through a ~20.5 h, 178k-slot soak | [Agave 4.1.1 soak](docs/reports/2026-07-09-agave-4.1-jito-soak.md) |
+| 2026-07-13 | Checksummed COW generations, pending-oracle persistence, clean restart, and literal-`SIGKILL` recovery were validated on the host | [COW/oracle fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md) |
+| 2026-07-14 | Bootstrap became zero-RPC, verified gossip votes joined the gate, and the selected replay path measured 4.230 slots/s | [zero-RPC soak](docs/reports/2026-07-14-core-norpc-integration-soak.md), [throughput report](docs/reports/2026-07-14-replay-seal-hd8-ab.md) |
+| 2026-07-15 | A wiped-disk bootstrap held the tip for ~7 h; the epoch candidate produced byte-identical straight-through and restarted bank hashes in a deterministic `N -> N+1 -> restart -> N+2` test | [cold soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md), [epoch milestone](docs/reports/changelog.md#2026-07-15) |
+
+### Next milestones
+
+Current ordering, ownership, and check state live in
+[`PROGRESS.md`](PROGRESS.md#backlog-living). The next outcomes are:
+
+- Live-validate `N -> N+1` and `N+1 -> N+2` epoch boundaries, including restart.
+- Admit only verified or successfully executed votes into fork choice and carry
+  block identity through window, completion, fork choice, and repair.
+- Restore the snapshot transaction status cache and Agave admission checks.
+- Cryptographically verify snapshot state before publishing the store.
+- Complete stage supervision, persistence fault injection, and the CI gate.
+- Demonstrate sustained 5 slots/s replay on representative mainnet traffic.
 
 ## Status and branches
 
@@ -118,10 +161,9 @@ The ingest, tip-proxy, fork-choice, and replay gauges update at different cadenc
 so values from one asynchronous scrape must not be subtracted as if they were an
 aligned sample. The 100 ms CRDS polling and idle-gate cadence removes avoidable
 polling and wakeup delay; it does not remove intrinsic validator-vote or 52%
-confirmation depth. An exact log-timestamp measurement against a mainnet node's
-optimistic-confirmation stream (median +0.2 s, confirmation-gate-bound, 100%
-slot coverage) is recorded in
-[`docs/reports/2026-07-15-wss-confirmed-lag-smoke.md`](docs/reports/2026-07-15-wss-confirmed-lag-smoke.md).
+confirmation depth. For aligned latency, use the per-slot log-timestamp method
+linked in [Mainnet numbers](#mainnet-numbers), not subtraction of asynchronously
+flushed gauges.
 
 The verified listener reports
 `bm_votelistener_{drained,sigverify_failed,parse_failed,unauthorized,unsupported_epoch,applied,out_of_window,heartbeat}_total`.
