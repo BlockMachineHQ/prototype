@@ -10,7 +10,7 @@ compact live-status page.
 
 ## 2026-07-15
 
-- **Guarded multi-epoch implementation candidate assembled on
+- **Guarded multi-epoch implementation candidate `8aa7459` assembled on
   `wip-core-epoch`** — deterministic tests cover shared epoch stake consumers,
   extraction-time stake restoration, sparse crossed-epoch cache checkpoints,
   active reward reconstruction, `StakeHistory`, and durable N+2 artifacts.

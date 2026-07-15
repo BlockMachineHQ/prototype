@@ -16,14 +16,14 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
 | `wip` | `b862741` (implementation/host code `d0717ec`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Safe-core cleanup promoted through `wip-core` by fast-forward.** The bounded host gate passed; open core/main gates still block `main`. |
 | `wip-core` | `b862741` (implementation/host code `d0717ec`) | 4.1.1 | **Safe-core cleanup promoted by fast-forward and aligned with `wip`.** P0-2 and the remaining core gates stay open. |
-| `wip-core-epoch` | `188d8bb` + working tree | 4.1.1 | **Active guarded multi-epoch candidate.** Deterministic tests pass; no boundary bank hash has been live-validated, so it is not promotable. |
+| `wip-core-epoch` | `8aa7459` | 4.1.1 | **Active guarded multi-epoch candidate.** Deterministic tests pass; no boundary bank hash has been live-validated, so it is not promotable. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
 
-**A guarded multi-epoch candidate is implemented on `wip-core-epoch`, but no
+**Guarded multi-epoch candidate `8aa7459` is implemented on `wip-core-epoch`, but no
 boundary bank hash has yet been live-validated.** The candidate restores Agave's
 live stakes cache from the manifest plus extraction-time `stake-capture.bin`,
 tracks only sparse owner-transition exceptions in each checkpoint, writes the
