@@ -10,6 +10,20 @@ compact live-status page.
 
 ## 2026-07-15
 
+- **Epoch-candidate review fixes landed on `wip-core-epoch`** — a review of
+  `8aa7459` against Agave 4.1.1 fixed six defects before any live boundary
+  attempt: in-place stake-state writes in partitioned reward distribution
+  (200-byte account length preserved — was a guaranteed lattice-hash
+  divergence), zero-stake vote accounts no longer panic driver construction,
+  v1 oracle checkpoints warm-resume via the legacy full-map fingerprint, hard
+  boundary publication failures are fatal (`epoch_advance`/
+  `epoch_advance_panic`) instead of clean rc=0 halts, the stake-capture
+  sidecar is v2 (count + blake3 checksum, durable rename), and epoch-artifact
+  publication is crash-durable with unique cleaned temporaries. 241 locked
+  workspace tests, `-D warnings` clippy, and the release build pass; remaining
+  open findings are tracked as Backlog Phase 9 (items 23–28) in
+  [PROGRESS.md](../../PROGRESS.md).
+
 - **Guarded multi-epoch implementation candidate `8aa7459` assembled on
   `wip-core-epoch`** — deterministic tests cover shared epoch stake consumers,
   extraction-time stake restoration, sparse crossed-epoch cache checkpoints,
