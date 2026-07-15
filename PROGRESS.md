@@ -62,9 +62,31 @@ disambiguates a lost sidecar (hard error) from a genuine pre-capture legacy
 store (clean downgrade). Five new regression tests; workspace: 246 tests,
 `-D warnings` clippy, changed-file rustfmt, and the release build pass. The
 integrated N→N+1→restart→N+2 boundary test (item 28) is the remaining
-deterministic gap before a live boundary attempt. **Next: the wip-core-epoch
-warm-resume + boundary-approach soak** (see Backlog Phase 9 / soak plan in the
-2026-07-15 changelog entry).
+deterministic gap before a live boundary attempt.
+
+**Next: the `wip-core-epoch` pre-boundary soak on the `ssh snapshot` host, at
+`7615338`, four phases.** (A) **Fresh cold start**: wipe
+`<ledger>/extracted/db` (the existing store's pre-v2 sidecar is now refused by
+design — optionally confirm that loud refusal first), fresh
+download/extract, then verify `db/stake-capture.bin` (v2) + a
+`db/stake-capture.capable` marker exist, the stake cache restores
+(`manifest replay stake cache restored` with nonzero counts), and catch-up
+reaches `lag=0` with `mismatched=0`. (B) **Warm resume ×2**: clean Ctrl+C
+(rc=0, no dirty marker), restart, verify the resume takes the
+`replay_stakes_v1` + epoch-artifact sections (the new sidecar-without-section
+refusal must NOT fire) and replay continues. (C) **Tip hold ≥ 6 h**:
+`bm_bankhash_mismatched_total=0`, `bm_fatal` unset (incl. the new
+`epoch_advance`/`epoch_advance_panic` reasons), `*_dropped_total` flat,
+`shred_prefetch_faults=0`, stable RSS (8 GiB read-cache override). (D)
+**Boundary window — ATTENDED only**: compute the next epoch boundary slot
+(`(epoch+1) * 432000`) from `bm_tip_slot` and schedule presence; the feed will
+either cross (first live boundary-hash attempt — a reconciled mismatch is a
+fatal, store-poisoning halt whose recovery is re-extract) or clean-halt exit
+zero with an explicit reason. Prefer landing item 28 (the integrated
+deterministic boundary test) before phase D. Evidence report:
+`docs/reports/2026-07-1X-core-epoch-presoak.md` with commit/hardware/ingress/
+slot ranges + executed/reconciled/unreconciled counters (promotion-gate 9
+discipline).
 
 **Guarded multi-epoch candidate `8aa7459` is implemented on `wip-core-epoch`, but no
 boundary bank hash has yet been live-validated.** The candidate restores Agave's
