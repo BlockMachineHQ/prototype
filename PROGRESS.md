@@ -16,12 +16,37 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `main` | `18b732d` | 4.0.0-beta.7 | Soaked baseline (last promotion: S1/S2 line). Stays at beta.7 until `wip` promotes. |
 | `wip` | `b862741` (implementation/host code `d0717ec`) | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Safe-core cleanup promoted through `wip-core` by fast-forward.** The bounded host gate passed; open core/main gates still block `main`. |
 | `wip-core` | `b862741` (implementation/host code `d0717ec`) | 4.1.1 | **Safe-core cleanup promoted by fast-forward and aligned with `wip`.** P0-2 and the remaining core gates stay open. |
-| `wip-core-epoch` | `7615338` | 4.1.1 | **Active guarded multi-epoch candidate + 2026-07-15 review fixes (C1–C3/H1–H5 `d03b5f3`, M1–M5 + capability marker `7615338`).** Deterministic tests pass; no boundary bank hash has been live-validated, so it is not promotable. Phase 9 item 28 (integrated boundary test) open. |
+| `wip-core-epoch` | `36cfeed` | 4.1.1 | **Active guarded multi-epoch candidate + 2026-07-15 review fixes (C1–C3/H1–H5 `d03b5f3`, M1–M5 + capability marker `7615338`) + parity-audit fixes (C1–C2/H1–H2/M1–M5 `36cfeed`).** Deterministic tests pass; no boundary bank hash has been live-validated, so it is not promotable. Phase 9 item 28 (integrated boundary test) open. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | — | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
+
+**A full 1:1 agave-4.1.1 replay parity audit completed on `wip-core-epoch`;
+its nine findings are fixed at `36cfeed`
+([report](docs/reports/2026-07-15-replay-agave-parity-compat.md) — the
+compatibility matrix, exit-path table, and pre-soak blocker list live there).**
+Every mainnet-reachable boundary and per-slot mechanism audited is MATCH or
+explicitly GUARDED; no live divergence was found. Fixed: (C1) a raw harvested
+vote naming a slot whose epoch is not in the stake catalog panicked the feed
+thread outside its catch_unwind regions — `add_vote` now credits zero stake
+and counts (`bm_forkchoice_unknown_epoch_votes_total`), agave
+`heaviest_subtree_fork_choice.rs:1052,1073-1077` parity; (C2) that silent feed
+death ended as a FALSE-CLEAN rc=0 exit when the daily watchdog fired — main
+now supervises the feed thread and declares `bm_fatal{reason="feed_dead"}` +
+nonzero; (H1) a zero-total-points boundary now produces agave's empty reward
+set instead of credits-only writes + a diverging hashed `num_partitions`;
+(H2) the E2b "rewarded" commission tier is keyed by the current boundary
+epoch (agave bank.rs:1672-1674); (M1) four agave reward invariant asserts
+ported; (M2) a corrupt frozen E2b vote account fails loud; (M3)
+already-active Alpenglow/VAT/custom-commission in the snapshot epoch refuse
+at driver construction instead of poisoning the store via a later mismatch;
+(M4) a manifest hard fork above the snapshot slot is refused; (M5)
+`lamports_per_signature != 5000` is refused. Two regression tests; workspace:
+248 `--locked` tests, `-D warnings` clippy, changed-file rustfmt, release
+build pass. Open non-blockers filed below (Phase 9 item 30). Item 28 remains
+in progress on the remote host.**
 
 **Review fixes for the epoch candidate are implemented on `wip-core-epoch` (on
 top of `8aa7459`); the candidate remains not live-validated.** A code review
@@ -75,9 +100,14 @@ reaches `lag=0` with `mismatched=0`. (B) **Warm resume ×2**: clean Ctrl+C
 (rc=0, no dirty marker), restart, verify the resume takes the
 `replay_stakes_v1` + epoch-artifact sections (the new sidecar-without-section
 refusal must NOT fire) and replay continues. (C) **Tip hold ≥ 6 h**:
-`bm_bankhash_mismatched_total=0`, `bm_fatal` unset (incl. the new
-`epoch_advance`/`epoch_advance_panic` reasons), `*_dropped_total` flat,
-`shred_prefetch_faults=0`, stable RSS (8 GiB read-cache override). (D)
+`bm_bankhash_mismatched_total=0`, `bm_fatal` unset (incl. the
+`epoch_advance`/`epoch_advance_panic`/`feed_dead` reasons), `*_dropped_total`
+flat, `shred_prefetch_faults=0`, stable RSS (8 GiB read-cache override);
+`bm_forkchoice_unknown_epoch_votes_total` is expected to stay near zero — a
+sustained climb means garbage vote slots are entering the harvest. NOTE for a
+multi-day run: the 24 h watchdog clean-exits daily, so the run is a chain of
+warm resumes, each without a status cache (P0-3) — see the parity report's
+pre-soak blocker list. (D)
 **Boundary window — ATTENDED only**: compute the next epoch boundary slot
 (`(epoch+1) * 432000`) from `bm_tip_slot` and schedule presence; the feed will
 either cross (first live boundary-hash attempt — a reconciled mismatch is a
@@ -410,6 +440,16 @@ and M1–M5 + the capability marker fixed, the integrated boundary test remains)
   `stake-capture.capable` beside the sidecar; a marker without its sidecar is
   a lost-sidecar hard error, marker+sidecar absent is the explicit legacy
   intra-epoch downgrade (`lib/snapshot/src/stake_capture.rs`)
+- [x] 29. 2026-07-15 parity-audit fixes C1–C2/H1–H2/M1–M5 (`36cfeed`):
+  unknown-epoch harvest vote zero-stake gate + counter, feed-thread
+  supervision (`feed_dead`), zero-points empty reward set, E2b current-epoch
+  tier keying, four ported reward asserts, loud corrupt-snapshot-account
+  panic, construction-time active-feature refusal, future-hard-fork +
+  non-5000-fee manifest refusals
+  ([report](docs/reports/2026-07-15-replay-agave-parity-compat.md))
+- [ ] 30. Prune `bh.leaders` (fee-recipient slot→leader map) below the
+  fork-choice root at each boundary rotation — unbounded today, ~17 MB
+  resident per crossed epoch (memory-only; parity report L-1)
 - [ ] 28. Integrated deterministic N→N+1→restart→N+2 boundary test
 
 ## Promotion gates (wip → main)
@@ -444,7 +484,7 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | P0-6 | **IMPLEMENTED CANDIDATE, NOT LIVE-VALIDATED:** `wip-core-epoch` writes `StakeHistory`, rotates one shared epoch catalog across all stake consumers, supplies E+1 SVM callbacks, generates/persists N+2+, and restores active rewards/cache state. Unsupported feature/VAT/custom-commission/Alpenglow boundaries still clean-halt before block take. No boundary hash has yet matched on this candidate; P0-6 remains open pending fresh N→N+1 and N+1→N+2/restart evidence. |
 | P0-7 | Completion-hint trimming can wedge a slot (lossy one-shot hints) |
 | P0-8 | **FIXED 2026-07-13** (Backlog #1): `open` deletes only its marked `window/` child; root/`$HOME`/unmarked dirs refused |
-| P0-9 | **PARTIALLY CONTAINED LOCALLY:** decode owns the only completion sender, so an unexpected completion disconnect becomes a fatal nonzero shutdown; other worker panics/early exits are still not comprehensively supervised |
+| P0-9 | **PARTIALLY CONTAINED:** decode owns the only completion sender (unexpected disconnect = fatal nonzero), and since `36cfeed` main supervises the feed thread — any feed death without an orderly halt is `bm_fatal{reason="feed_dead"}` + nonzero (was: zombie until the watchdog's false-clean rc=0). Vote-listener/tip/repair/harvest worker panics themselves remain unsupervised (a listener panic that poisons the fork-choice mutex now surfaces as a loud feed death) |
 | P0-10 | Slot-only block identity — hash-blind window/fork-choice/repair |
 
 P1s: `limit_to_load_programs=false` is landed + host-exercised on `wip`;

@@ -10,6 +10,16 @@ compact live-status page.
 
 ## 2026-07-15
 
+- **Full 1:1 agave-4.1.1 replay parity audit + nine fixes landed on
+  `wip-core-epoch` (`36cfeed`)** — 30-item boundary/per-slot comparison: all
+  mainnet-reachable paths MATCH or GUARDED; fixed the unknown-epoch harvested
+  vote feed-thread panic (agave zero-stake parity + counter), feed-thread
+  supervision (`bm_fatal{reason="feed_dead"}`, closing the false-clean rc=0
+  watchdog exit), the zero-points reward-set divergence, the E2b warp-edge
+  tier keying, four missing agave asserts, a silent corrupt-snapshot
+  fall-through, construction-time active-feature refusal, and future-hard-fork
+  + non-5000-fee manifest refusals →
+  [compat report](2026-07-15-replay-agave-parity-compat.md)
 - **Phase 9 review follow-ups (M1–M5 + capability marker) landed on
   `wip-core-epoch`** — layered on `d03b5f3`: invalid manifest vote accounts
   warn+drop at the manifest-parse boundary (agave
