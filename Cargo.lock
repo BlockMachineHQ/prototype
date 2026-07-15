@@ -1257,6 +1257,8 @@ dependencies = [
  "solana-pubkey 4.2.0",
  "solana-sdk-ids",
  "solana-stake-interface",
+ "solana-vote",
+ "solana-vote-program",
  "tar",
  "tempfile",
  "tracing",

@@ -45,8 +45,21 @@ const CLOCK_ID: Pubkey = pubkey!("SysvarC1ock11111111111111111111111111111111");
 const EPOCH_SCHEDULE_ID: Pubkey = pubkey!("SysvarEpochSchedu1e111111111111111111111111");
 const REPLAY_MAX_HOT_ACCOUNTS: usize = 1_000_000;
 const EPOCH_ARTIFACT_VERSION: u32 = 1;
+/// Agave `MAX_LEADER_SCHEDULE_STAKES` (bank.rs:243): its `epoch_stakes` map
+/// retains at most this many epochs, pruned when a new leader-schedule epoch is
+/// inserted (`update_epoch_stakes`, bank.rs:2399-2407). bm bounds generated
+/// epoch state (catalog contexts, vote-stake maps, disk artifacts, checkpoint
+/// refs) with the same constant so retention never grows across epochs.
+const MAX_LEADER_SCHEDULE_STAKES: Epoch = 5;
 type EpochVoteStakeRows = Vec<(Pubkey, u64, AccountSharedData)>;
 type EpochVoteStakes = HashMap<Epoch, EpochVoteStakeRows>;
+
+/// The oldest epoch retained when `leader_schedule_epoch` is inserted —
+/// verbatim agave `update_epoch_stakes` (bank.rs:2402-2407): retain
+/// `epoch >= leader_schedule_epoch - (MAX_LEADER_SCHEDULE_STAKES - 1)`.
+fn generated_epoch_retention_bound(leader_schedule_epoch: Epoch) -> Epoch {
+    leader_schedule_epoch.saturating_sub(MAX_LEADER_SCHEDULE_STAKES - 1)
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct EpochArtifact {
@@ -360,7 +373,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // must be rebuilt, never paired with an unrelated archive still on disk.
     let manifest_seed: ManifestSeed = bm_snapshot::load_manifest_seed(&extract_dir)
         .map_err(|error| format!("load required persisted store manifest: {error:#}"))?;
-    let restored_epoch_artifacts = load_epoch_artifacts(&store, &extract_dir)?;
+    let restored_epoch_artifacts = load_epoch_artifacts(&store, &extract_dir, clock.epoch)?;
     let mut runtime_epoch_vote_stakes = manifest_seed.epoch_vote_stakes.clone();
     let mut runtime_epoch_authorized_voters = manifest_seed.epoch_authorized_voters.clone();
     for artifact in restored_epoch_artifacts.values() {
@@ -579,6 +592,22 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if stakes_cache.is_none() && stakes_checkpoint.is_some() {
         return Err(format!(
             "checkpoint contains {} but the required stake-capture sidecar is absent",
+            bm_replay::STAKES_CHECKPOINT_SECTION,
+        )
+        .into());
+    }
+    // The inverse is equally inconsistent: every checkpoint written by a
+    // capture-capable build carries the stakes section (the cache is ready
+    // before the feed starts), and a pre-capture build cannot run on a store
+    // with a v2 sidecar (its loader refuses the version). A forward checkpoint
+    // on a sidecar store that LACKS the section is therefore a stripped or
+    // corrupt checkpoint — resuming it would silently discard the
+    // exception-override repairs and diverge restart cache membership.
+    if stakes_cache.is_some() && store.checkpoint_slot().is_some() && stakes_checkpoint.is_none() {
+        return Err(format!(
+            "store carries a stake-capture sidecar and a resume checkpoint at slot {bank_slot}, \
+             but the checkpoint lacks the required {} section — refusing the resume (re-extract \
+             to recover)",
             bm_replay::STAKES_CHECKPOINT_SECTION,
         )
         .into());
@@ -1381,6 +1410,54 @@ impl bm_replay::EpochSource for ManifestEpochSource {
             .lock()
             .unwrap()
             .insert(epoch, artifact_hash);
+
+        // Retention, verbatim agave `update_epoch_stakes` (bank.rs:2399-2407):
+        // inserting leader-schedule epoch `epoch` prunes everything below
+        // `epoch - (MAX_LEADER_SCHEDULE_STAKES - 1)` from every generated-state
+        // holder — catalog contexts, vote-stake maps, checkpoint artifact refs,
+        // and the content-addressed files those refs point at. Without this the
+        // maps, the catalog, the checkpoint section, and the artifact directory
+        // all grow one epoch per boundary, unbounded. File deletion is
+        // best-effort: a leftover file is dead weight the resume loader skips
+        // below the bound anyway, never a correctness input.
+        let retention_bound = generated_epoch_retention_bound(epoch);
+        let pruned_contexts = self.epoch_stake_catalog.prune_below(retention_bound);
+        self.generated_epoch_vote_stakes
+            .lock()
+            .unwrap()
+            .retain(|&generated_epoch, _| generated_epoch >= retention_bound);
+        let stale_refs: Vec<(Epoch, [u8; 32])> = {
+            let mut refs = self.artifact_refs.lock().unwrap();
+            let stale = refs
+                .range(..retention_bound)
+                .map(|(&stale_epoch, &hash)| (stale_epoch, hash))
+                .collect();
+            refs.retain(|&ref_epoch, _| ref_epoch >= retention_bound);
+            stale
+        };
+        for (stale_epoch, hash) in &stale_refs {
+            let path = epoch_artifact_path(&self.artifact_dir, *stale_epoch, hash);
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    stale_epoch,
+                    path = %path.display(),
+                    %error,
+                    "failed to delete pruned epoch artifact",
+                );
+            }
+        }
+        if pruned_contexts > 0 || !stale_refs.is_empty() {
+            tracing::info!(
+                leader_schedule_epoch = epoch,
+                retention_bound,
+                pruned_contexts,
+                pruned_artifacts = stale_refs.len(),
+                "pruned generated epoch state below the agave retention bound",
+            );
+        }
+
         let prune_before = self
             .epoch_schedule
             .get_first_slot_in_epoch(epoch.saturating_sub(2));
@@ -1682,6 +1759,7 @@ fn persist_epoch_artifact(
 fn load_epoch_artifacts(
     store: &AccountsStore,
     extract_dir: &std::path::Path,
+    resume_epoch: Epoch,
 ) -> Result<BTreeMap<Epoch, EpochArtifact>, String> {
     let Some(blob) = store.checkpoint_section(bm_replay::EPOCH_SOURCE_CHECKPOINT_SECTION) else {
         return Ok(BTreeMap::new());
@@ -1694,6 +1772,15 @@ fn load_epoch_artifacts(
             refs.version
         ));
     }
+    // A restorable checkpoint can lag a boundary that already pruned artifacts
+    // (an unclean restart restores the last durable COW generation, at most one
+    // boundary behind the pruning publish). That publish deleted files below
+    // `(resume_epoch + 2) - (MAX_LEADER_SCHEDULE_STAKES - 1)` in the worst case,
+    // so refs below that are stale-by-construction: skip them (nothing reads
+    // epochs that old — the oracle's pending window spans at most 2 epochs and
+    // leaders need N-1..N+1) instead of hard-failing on their pruned files. A
+    // missing file for a ref AT or ABOVE the bound remains fatal.
+    let skip_below = generated_epoch_retention_bound(resume_epoch.saturating_add(2));
     let artifact_dir = extract_dir.join("db/meta/epoch-artifacts");
     let mut artifacts = BTreeMap::new();
     let mut prior = None;
@@ -1702,6 +1789,26 @@ fn load_epoch_artifacts(
             return Err("epoch artifact references are not sorted and unique".into());
         }
         prior = Some(epoch);
+        if epoch < skip_below {
+            tracing::info!(
+                epoch,
+                skip_below,
+                resume_epoch,
+                "skipping checkpoint-referenced epoch artifact below the retention bound",
+            );
+            let stale = epoch_artifact_path(&artifact_dir, epoch, &expected_hash);
+            if let Err(error) = std::fs::remove_file(&stale)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    epoch,
+                    path = %stale.display(),
+                    %error,
+                    "failed to delete stale epoch artifact",
+                );
+            }
+            continue;
+        }
         let path = epoch_artifact_path(&artifact_dir, epoch, &expected_hash);
         let bytes = std::fs::read(&path)
             .map_err(|error| format!("read required epoch artifact {}: {error}", path.display()))?;
@@ -1905,7 +2012,7 @@ mod tests {
 
     use super::{
         EPOCH_ARTIFACT_VERSION, EpochArtifact, decode_running_state, epoch_artifact_hash,
-        epoch_artifact_path, persist_epoch_artifact,
+        epoch_artifact_path, generated_epoch_retention_bound, persist_epoch_artifact,
     };
 
     fn temp_dir() -> std::path::PathBuf {
@@ -1927,6 +2034,18 @@ mod tests {
         assert!(decode_running_state(Some(Vec::new())).is_err());
         // Truncated/corrupt blob is refused too, never guessed.
         assert!(decode_running_state(Some(vec![1, 2, 3])).is_err());
+    }
+
+    /// Agave `update_epoch_stakes` retention arithmetic (bank.rs:2399-2407,
+    /// MAX_LEADER_SCHEDULE_STAKES = 5, bank.rs:243): inserting leader-schedule
+    /// epoch L retains exactly the 5 epochs [L-4, L]; the bound saturates so
+    /// epoch 0 is retained (the greater-than-or-equal + `- 1` agave notes).
+    #[test]
+    fn generated_epoch_retention_matches_agave() {
+        assert_eq!(generated_epoch_retention_bound(1001), 997);
+        assert_eq!(generated_epoch_retention_bound(4), 0);
+        assert_eq!(generated_epoch_retention_bound(3), 0);
+        assert_eq!(generated_epoch_retention_bound(0), 0);
     }
 
     #[test]

@@ -15,6 +15,7 @@ solana-lattice-hash = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-sdk-ids = { workspace = true }
 solana-stake-interface = { workspace = true }
+solana-vote = { workspace = true }
 
 anyhow = { workspace = true }
 bincode = { workspace = true }
@@ -33,4 +34,5 @@ serde = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+solana-vote-program = { workspace = true }
 tempfile = "3"

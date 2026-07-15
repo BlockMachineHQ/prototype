@@ -182,9 +182,9 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
             epoch_authorized_voters: authorized_voters,
             ..
         } = versioned;
-        let votes: Vec<(Pubkey, u64, AccountSharedData)> = stakes
-            .vote_accounts
-            .vote_accounts
+        let retained =
+            retain_valid_vote_accounts(stakes.vote_accounts.vote_accounts, Some(epoch))?;
+        let votes: Vec<(Pubkey, u64, AccountSharedData)> = retained
             .into_iter()
             .map(|(vote_pubkey, (stake, account))| (vote_pubkey, stake, account))
             .collect();
@@ -193,7 +193,7 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
     }
 
     let live_stakes = LiveStakesSeed {
-        vote_accounts: bank.stakes.vote_accounts.vote_accounts,
+        vote_accounts: retain_valid_vote_accounts(bank.stakes.vote_accounts.vote_accounts, None)?,
         stake_delegations: bank
             .stakes
             .stake_delegations
@@ -238,6 +238,67 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         epoch_authorized_voters,
         live_stakes,
     })
+}
+
+/// Agave's snapshot `VoteAccounts` deserializer DROPS entries whose account
+/// fails `VoteAccount::try_from` with a warning instead of erroring
+/// (`deserialize_accounts_hash_map`, vote/src/vote_account.rs:504-549 — a
+/// compatibility shim for pre-PR#2659 snapshots that could carry invalid vote
+/// accounts). It covers both the live bank stakes (serde_stakes.rs:189-190)
+/// and every frozen `versioned_epoch_stakes` entry (epoch_stakes.rs:414-415),
+/// so bm reproduces the drop at its single manifest-parse boundary and every
+/// downstream `try_from` stays a hard internal invariant.
+///
+/// One divergence agave tolerates that bm cannot: agave's frozen epoch
+/// `total_stake` is a SERIALIZED field carried verbatim, so a dropped
+/// positive-stake entry still weights agave's 52% denominators, while bm
+/// recomputes totals from surviving entries. Dropping positive stake would
+/// therefore silently shift every confirmation threshold — refuse loud instead
+/// (fidelity discipline). Zero-stake invalid entries (the plausible real-world
+/// case) drop exactly like agave, weight- and hash-neutral. The LIVE map has
+/// no serialized total (all stake weight derives from delegations), so its
+/// drops are unconditionally faithful; `frozen_epoch` is `None` there.
+fn retain_valid_vote_accounts(
+    vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>,
+    frozen_epoch: Option<Epoch>,
+) -> Result<HashMap<Pubkey, (u64, AccountSharedData)>> {
+    let mut retained = HashMap::with_capacity(vote_accounts.len());
+    let mut dropped = 0u64;
+    let mut dropped_stake = 0u64;
+    for (pubkey, (stake, account)) in vote_accounts {
+        match solana_vote::vote_account::VoteAccount::try_from(account) {
+            Ok(vote_account) => {
+                // Keep the raw account (downstream consumers re-parse); the
+                // conversion existing is the retention criterion, exactly
+                // agave's.
+                retained.insert(pubkey, (stake, vote_account.account().clone()));
+            }
+            Err(error) => {
+                tracing::warn!(%pubkey, stake, ?frozen_epoch, "failed to deserialize vote account: {error}");
+                dropped += 1;
+                dropped_stake = dropped_stake.saturating_add(stake);
+            }
+        }
+    }
+    if let Some(epoch) = frozen_epoch
+        && dropped_stake > 0
+    {
+        anyhow::bail!(
+            "frozen epoch {epoch} stakes drop {dropped} invalid vote account(s) carrying \
+             {dropped_stake} stake — agave keeps that weight in its serialized epoch total \
+             while bm recomputes totals from surviving entries, which would silently shift \
+             the 52% confirmation denominators; refusing the manifest"
+        );
+    }
+    if dropped > 0 {
+        tracing::warn!(
+            dropped,
+            dropped_stake,
+            ?frozen_epoch,
+            "dropped invalid snapshot vote accounts (agave deserialize_accounts_hash_map parity)",
+        );
+    }
+    Ok(retained)
 }
 
 pub(crate) fn parse_manifest_path(path: &Path) -> Option<Slot> {
@@ -623,6 +684,68 @@ mod tests {
             hashes,
             max_age: 300,
         }
+    }
+
+    fn valid_vote_account() -> AccountSharedData {
+        use solana_vote_program::vote_state::{VoteInit, VoteStateV3, VoteStateVersions};
+        let vote_state = VoteStateV3::new(
+            &VoteInit {
+                node_pubkey: Pubkey::new_unique(),
+                authorized_voter: Pubkey::new_unique(),
+                authorized_withdrawer: Pubkey::new_unique(),
+                commission: 7,
+            },
+            &solana_clock::Clock::default(),
+        );
+        let versioned = VoteStateVersions::new_v3(vote_state);
+        let mut data = vec![0; VoteStateV3::size_of()];
+        VoteStateV3::serialize(&versioned, &mut data).unwrap();
+        let account = solana_account::Account {
+            lamports: 42,
+            data,
+            owner: solana_sdk_ids::vote::id(),
+            executable: false,
+            rent_epoch: u64::MAX,
+        };
+        AccountSharedData::from(account)
+    }
+
+    /// Agave `deserialize_accounts_hash_map` parity (vote_account.rs:504-549):
+    /// invalid vote accounts drop with a warning instead of refusing the
+    /// snapshot — except a frozen-epoch drop that carries stake, which would
+    /// silently shift bm's recomputed 52% denominators and must refuse loud.
+    #[test]
+    fn invalid_vote_accounts_drop_like_agave() {
+        let valid_pubkey = Pubkey::new_unique();
+        let invalid_pubkey = Pubkey::new_unique();
+        let invalid = AccountSharedData::from(solana_account::Account {
+            lamports: 1,
+            data: vec![0; 8],
+            owner: solana_sdk_ids::vote::id(),
+            executable: false,
+            rent_epoch: u64::MAX,
+        });
+        let map = HashMap::from([
+            (valid_pubkey, (10u64, valid_vote_account())),
+            (invalid_pubkey, (0u64, invalid.clone())),
+        ]);
+
+        // Live map: unconditional drop, valid entry preserved verbatim.
+        let live = retain_valid_vote_accounts(map.clone(), None).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[&valid_pubkey].0, 10);
+        assert_eq!(live[&valid_pubkey].1, map[&valid_pubkey].1);
+
+        // Frozen map: a zero-stake invalid entry drops (weight-neutral)…
+        let frozen = retain_valid_vote_accounts(map.clone(), Some(700)).unwrap();
+        assert_eq!(frozen.len(), 1);
+        assert!(frozen.contains_key(&valid_pubkey));
+
+        // …but positive dropped stake refuses the manifest.
+        let mut staked = map;
+        staked.insert(invalid_pubkey, (5, invalid));
+        let error = retain_valid_vote_accounts(staked, Some(700)).unwrap_err();
+        assert!(error.to_string().contains("52%"), "{error}");
     }
 
     #[test]

@@ -13,6 +13,12 @@ use solana_account::{Account, AccountSharedData};
 use solana_pubkey::Pubkey;
 
 pub const STAKE_CAPTURE_FILE: &str = "stake-capture.bin";
+/// Capability marker written durably alongside the sidecar at finalize. It
+/// disambiguates the two indistinguishable `NotFound` cases: a store extracted
+/// by a pre-capture build (marker absent → clean intra-epoch downgrade) versus
+/// a capture-capable store whose sidecar was lost or deleted (marker present →
+/// hard error; the loss must never silently downgrade multi-epoch replay).
+pub const STAKE_CAPTURE_MARKER_FILE: &str = "stake-capture.capable";
 
 const MAGIC: [u8; 8] = *b"BMSTKCAP";
 // v2 adds a record count + blake3 checksum over the record payload to the file
@@ -39,6 +45,10 @@ fn capture_path(db_dir: &Path) -> PathBuf {
 
 fn capture_tmp_path(db_dir: &Path) -> PathBuf {
     db_dir.join(format!("{STAKE_CAPTURE_FILE}.tmp"))
+}
+
+fn marker_path(db_dir: &Path) -> PathBuf {
+    db_dir.join(STAKE_CAPTURE_MARKER_FILE)
 }
 
 #[derive(Debug)]
@@ -215,6 +225,28 @@ impl CaptureWriter {
         file.sync_all()
             .with_context(|| format!("sync {}", self.tmp_path.display()))?;
         drop(file);
+        let db_dir = self
+            .final_path
+            .parent()
+            .expect("capture path has a db parent")
+            .to_path_buf();
+        // Capability marker BEFORE the sidecar becomes visible, so the single
+        // directory fsync below persists both entries and a sidecar can never
+        // exist durably without its marker. Content mirrors the file header
+        // (magic + version) for forensics; `load` keys on existence only.
+        let marker = marker_path(&db_dir);
+        let mut marker_bytes = Vec::with_capacity(MAGIC.len() + 4);
+        marker_bytes.extend_from_slice(&MAGIC);
+        marker_bytes.extend_from_slice(&VERSION.to_le_bytes());
+        let mut marker_file = File::create(&marker)
+            .with_context(|| format!("create capture marker {}", marker.display()))?;
+        marker_file
+            .write_all(&marker_bytes)
+            .with_context(|| format!("write capture marker {}", marker.display()))?;
+        marker_file
+            .sync_all()
+            .with_context(|| format!("sync capture marker {}", marker.display()))?;
+        drop(marker_file);
         fs::rename(&self.tmp_path, &self.final_path).with_context(|| {
             format!(
                 "rename {} to {}",
@@ -222,11 +254,7 @@ impl CaptureWriter {
                 self.final_path.display()
             )
         })?;
-        let db_dir = self
-            .final_path
-            .parent()
-            .expect("capture path has a db parent");
-        File::open(db_dir)
+        File::open(&db_dir)
             .and_then(|dir| dir.sync_all())
             .with_context(|| format!("sync capture directory {}", db_dir.display()))?;
         tracing::info!(
@@ -264,14 +292,26 @@ impl CapturedStakeAccount {
     }
 }
 
-/// Load and fold `<db>/stake-capture.bin`. Absence is the only `None` case so
-/// stores built before this sidecar remain usable; every malformed present
-/// file is an error.
+/// Load and fold `<db>/stake-capture.bin`. `None` means a genuine pre-capture
+/// legacy store (sidecar AND capability marker absent); a marker without its
+/// sidecar is a lost/deleted sidecar and fails loud — it must never silently
+/// downgrade replay to intra-epoch. Every malformed present file is an error.
 pub(super) fn load(db_dir: &Path) -> anyhow::Result<Option<HashMap<Pubkey, CapturedStakeAccount>>> {
     let path = capture_path(db_dir);
     let file = match File::open(&path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let marker = marker_path(db_dir);
+            anyhow::ensure!(
+                !marker.exists(),
+                "stake capture {} is missing but its capability marker {} exists — the store \
+                 was extracted with stake capture and the sidecar was lost or deleted; \
+                 re-extract to recover (a silent intra-epoch downgrade would hide the loss)",
+                path.display(),
+                marker.display(),
+            );
+            return Ok(None);
+        }
         Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
     };
     let file_len = file
@@ -462,6 +502,25 @@ mod tests {
     #[test]
     fn absent_file_is_none() {
         let dir = tempfile::tempdir().unwrap();
+        assert!(load(dir.path()).unwrap().is_none());
+    }
+
+    /// H2 regression: a lost/deleted sidecar on a capture-capable store must
+    /// fail loud (the capability marker survives), never masquerade as a
+    /// legacy pre-capture store and silently downgrade to intra-epoch replay.
+    #[test]
+    fn lost_sidecar_with_capability_marker_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        write_capture(dir.path(), &[]);
+        assert!(marker_path(dir.path()).exists());
+        assert!(load(dir.path()).unwrap().is_some());
+
+        fs::remove_file(capture_path(dir.path())).unwrap();
+        let error = load(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("capability marker"), "{error}");
+
+        // Marker gone too → genuine legacy store, clean downgrade.
+        fs::remove_file(marker_path(dir.path())).unwrap();
         assert!(load(dir.path()).unwrap().is_none());
     }
 

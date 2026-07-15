@@ -412,9 +412,13 @@ struct EpochContext {
     /// Bank epoch E stakes for Clock timestamp weighting and the vote oracle /
     /// fork-choice denominator.
     bank_stakes: Arc<EpochStakeContext>,
-    /// Agave `current_epoch_stakes()` for SVM execution, keyed by
-    /// `get_leader_schedule_epoch(slot)` (normally E+1). Both the callback and
-    /// `TransactionProcessingEnvironment` must use this same context.
+    /// Agave `current_epoch_stakes()` for SVM execution: the unconditional
+    /// `epoch + 1` read (bank.rs:5277-5284 — "the stakes for the current epoch
+    /// are stored at self.epoch_stakes[E + 1]"), NOT
+    /// `get_leader_schedule_epoch(slot)`, which only equals E+1 when
+    /// `leader_schedule_slot_offset == slots_per_epoch` (mainnet). Both the
+    /// callback and `TransactionProcessingEnvironment` must use this same
+    /// context.
     svm_stakes: Arc<EpochStakeContext>,
     /// On-chain Rent for this epoch. On mainnet-beta this equals the genesis
     /// default byte-for-byte; it only moves if a rent-changing feature activates.
@@ -583,16 +587,19 @@ impl ReplayDriver {
             &epoch_schedule,
             "replay epoch schedule must match the epoch stake catalog"
         );
-        let leader_schedule_epoch = epoch_schedule.get_leader_schedule_epoch(slot);
+        // Agave reads the SVM ("current") epoch stakes at the unconditional
+        // key `epoch + 1` (bank.rs:5277-5284), regardless of what
+        // `get_leader_schedule_epoch(slot)` returns for warmup/offset schedules.
+        let svm_stakes_epoch = epoch.saturating_add(1);
         let bank_stakes = epoch_stake_catalog
             .get(epoch)
             .unwrap_or_else(|| panic!("epoch stake catalog has no bank context for epoch {epoch}"));
         let svm_stakes = epoch_stake_catalog
-            .get(leader_schedule_epoch)
+            .get(svm_stakes_epoch)
             .unwrap_or_else(|| {
                 panic!(
-                    "epoch stake catalog has no SVM context for leader-schedule epoch \
-                     {leader_schedule_epoch} at slot {slot}"
+                    "epoch stake catalog has no SVM context for epoch \
+                     {svm_stakes_epoch} (= replay epoch {epoch} + 1) at slot {slot}"
                 )
             });
         let seed_stakes: HashMap<Pubkey, u64> = match &seed {
@@ -1109,7 +1116,15 @@ impl ReplayDriver {
             return Ok(false);
         };
 
+        // Generation is keyed by the leader-schedule epoch, exactly as agave
+        // POPULATES epoch_stakes (bank.rs:1440-1441 `new_from_parent` →
+        // `update_epoch_stakes(get_leader_schedule_epoch(slot))`). The SVM READ
+        // below uses the unconditional `new_epoch + 1` (bank.rs:5277-5284); the
+        // two agree on any schedule with `leader_schedule_slot_offset ==
+        // slots_per_epoch` (mainnet), and a schedule where they diverge fails
+        // loud at the read rather than silently substituting a context.
         let leader_schedule_epoch = self.epoch_schedule.get_leader_schedule_epoch(boundary_slot);
+        let svm_stakes_epoch = new_epoch.saturating_add(1);
         let Some(bank_stakes) = self.epoch_stake_catalog.get(new_epoch) else {
             return Ok(false);
         };
@@ -1180,12 +1195,16 @@ impl ReplayDriver {
                     )
                 })?;
         }
-        let Some(svm_stakes) = self.epoch_stake_catalog.get(leader_schedule_epoch) else {
-            // publish_epoch succeeded (or the context pre-existed) yet the
-            // catalog still lacks it — an internal consistency failure.
+        // Agave `current_epoch_stakes()`: the unconditional `epoch + 1` read
+        // (bank.rs:5277-5284). After a successful publication of the
+        // leader-schedule epoch this must exist on a mainnet-shaped schedule;
+        // its absence is an internal consistency failure (or a warmup/offset
+        // schedule bm does not support), never a clean scope limit.
+        let Some(svm_stakes) = self.epoch_stake_catalog.get(svm_stakes_epoch) else {
             return Err(format!(
-                "epoch stake catalog lacks the leader-schedule epoch \
-                 {leader_schedule_epoch} context after successful publication"
+                "epoch stake catalog lacks the SVM epoch {svm_stakes_epoch} (= new epoch \
+                 {new_epoch} + 1) context after successful publication of leader-schedule \
+                 epoch {leader_schedule_epoch}"
             ));
         };
         cache.activate_epoch(new_epoch, stake_history, vote_accounts, delegated_stakes);

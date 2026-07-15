@@ -215,13 +215,23 @@ impl ReplayStakesCache {
         if account.lamports() == 0 {
             if solana_vote_program::check_id(owner) {
                 let mut state = self.write();
-                if state.stake_accounts.contains_key(pubkey) {
+                // Any removal of a current member is history the final durable
+                // image cannot always reproduce: if this pubkey is later reused
+                // under an unrelated owner, that final image hits the
+                // owner-dispatch else branch, which (per the preserved agave
+                // stale-entry quirk) does NOT evict the reseeded manifest entry
+                // — so the removal must be carried as a checkpoint override.
+                if state.stake_accounts.contains_key(pubkey)
+                    || state.vote_accounts.contains_key(pubkey)
+                {
                     state.exception_candidates.insert(*pubkey);
                 }
                 state.vote_accounts.remove(pubkey);
             } else if stake_program::check_id(owner) {
                 let mut state = self.write();
-                if state.vote_accounts.contains_key(pubkey) {
+                if state.vote_accounts.contains_key(pubkey)
+                    || state.stake_accounts.contains_key(pubkey)
+                {
                     state.exception_candidates.insert(*pubkey);
                 }
                 state.remove_stake_delegation(pubkey, new_rate_activation_epoch);
@@ -237,7 +247,12 @@ impl ReplayStakesCache {
                 None
             };
             let mut state = self.write();
-            if state.stake_accounts.contains_key(pubkey) {
+            // Cross-map contamination, or a MALFORMED replacement removing a
+            // current member (remove-then-owner-transition histories escape
+            // final-image reconstruction, same as the zero-lamport removals).
+            if state.stake_accounts.contains_key(pubkey)
+                || (vote_account.is_none() && state.vote_accounts.contains_key(pubkey))
+            {
                 state.exception_candidates.insert(*pubkey);
             }
             if let Some(vote_account) = vote_account {
@@ -248,7 +263,9 @@ impl ReplayStakesCache {
         } else if stake_program::check_id(owner) {
             let stake_account = CachedStakeAccount::try_from_account(*pubkey, account.clone()).ok();
             let mut state = self.write();
-            if state.vote_accounts.contains_key(pubkey) {
+            if state.vote_accounts.contains_key(pubkey)
+                || (stake_account.is_none() && state.stake_accounts.contains_key(pubkey))
+            {
                 state.exception_candidates.insert(*pubkey);
             }
             if let Some(stake_account) = stake_account {
@@ -267,9 +284,10 @@ impl ReplayStakesCache {
 
     /// Apply a durable delta tombstone when its original account owner is no
     /// longer available. Removing from both maps is equivalent to the original
-    /// zero-lamport write unless the account changed between vote/stake and an
-    /// unrelated owner first; crossed-epoch checkpoints will carry the exact
-    /// cache journal before that history is accepted.
+    /// zero-lamport write; the one history it cannot reproduce (the account
+    /// changed between vote/stake and an unrelated owner first) records an
+    /// exception candidate at the live removal, so the checkpoint override
+    /// repairs membership after this replay.
     pub fn apply_tombstone(&self, pubkey: &Pubkey, new_rate_activation_epoch: Option<Epoch>) {
         let mut state = self.write();
         state.vote_accounts.remove(pubkey);
@@ -1088,6 +1106,53 @@ mod tests {
 
         assert_eq!(restored.epoch(), uninterrupted.epoch());
         assert_eq!(restored.history(), uninterrupted.history());
+        assert_eq!(restored.vote_accounts(), uninterrupted.vote_accounts());
+        assert_eq!(restored.stake_accounts(), uninterrupted.stake_accounts());
+        assert_eq!(
+            restored.delegated_stakes(),
+            uninterrupted.delegated_stakes()
+        );
+    }
+
+    /// Remove-then-owner-transition regression: a seed member REMOVED by a
+    /// zero-lamport (or malformed) same-owner write and then reused under an
+    /// unrelated owner leaves a final durable image that — per the preserved
+    /// agave stale-entry quirk — does not evict the reseeded manifest entry.
+    /// The removal itself must therefore record an exception candidate so the
+    /// checkpoint override repairs restart membership.
+    #[test]
+    fn checkpoint_restores_remove_then_owner_transition_history() {
+        let (seed, accounts, vote_pubkey, stake_pubkey, _) = one_stake_fixture(42);
+        let uninterrupted = load_cache(seed.clone(), &accounts).unwrap();
+
+        // Live history: zero-lamport stake removal, malformed vote removal,
+        // then both pubkeys reused under an unrelated owner.
+        let mut zero_stake = accounts[&stake_pubkey].clone();
+        zero_stake.set_lamports(0);
+        uninterrupted.check_and_store(&stake_pubkey, &zero_stake, None);
+        let malformed_vote = AccountSharedData::new(1, 0, &solana_vote_program::id());
+        uninterrupted.check_and_store(&vote_pubkey, &malformed_vote, None);
+        let other_owner = solana_system_program::id();
+        let final_stake_image = AccountSharedData::new(5, 0, &other_owner);
+        let final_vote_image = AccountSharedData::new(7, 0, &other_owner);
+        uninterrupted.check_and_store(&stake_pubkey, &final_stake_image, None);
+        uninterrupted.check_and_store(&vote_pubkey, &final_vote_image, None);
+        assert_eq!(uninterrupted.vote_account_count(), 0);
+        assert_eq!(uninterrupted.stake_account_count(), 0);
+        let history = uninterrupted.history();
+        let blob = uninterrupted.checkpoint_blob(99);
+
+        // Restart: seed re-inserts both members; the final unrelated-owner
+        // images do not evict them (agave quirk) — only the override repairs.
+        let restored = load_cache(seed, &accounts).unwrap();
+        restored.check_and_store(&stake_pubkey, &final_stake_image, None);
+        restored.check_and_store(&vote_pubkey, &final_vote_image, None);
+        assert_eq!(restored.vote_account_count(), 1);
+        assert_eq!(restored.stake_account_count(), 1);
+        restored
+            .restore_checkpoint(&blob, 99, 4, &history, None)
+            .unwrap();
+
         assert_eq!(restored.vote_accounts(), uninterrupted.vote_accounts());
         assert_eq!(restored.stake_accounts(), uninterrupted.stake_accounts());
         assert_eq!(

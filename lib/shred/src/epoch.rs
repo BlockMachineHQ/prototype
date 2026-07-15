@@ -155,6 +155,25 @@ impl EpochStakeCatalog {
             .clone()
     }
 
+    /// Drop every context whose epoch is below `bound`, returning how many were
+    /// removed. Mirrors agave's epoch-stakes retention: `update_epoch_stakes`
+    /// retains `epoch >= leader_schedule_epoch - (MAX_LEADER_SCHEDULE_STAKES -
+    /// 1)` when a new leader-schedule epoch is inserted (bank.rs:2399-2407).
+    pub fn prune_below(&self, bound: Epoch) -> usize {
+        let mut contexts = self
+            .contexts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if contexts.keys().next().is_none_or(|&oldest| oldest >= bound) {
+            return 0;
+        }
+        let mut next = (**contexts).clone();
+        next.retain(|&epoch, _| epoch >= bound);
+        let pruned = contexts.len() - next.len();
+        *contexts = Arc::new(next);
+        pruned
+    }
+
     pub fn publish(&self, context: EpochStakeContext) -> Result<(), EpochStakeError> {
         let mut contexts = self
             .contexts
@@ -298,6 +317,25 @@ mod tests {
         assert_eq!(error, EpochStakeError::ConflictingEpoch(4));
         assert!(Arc::ptr_eq(&before, &after));
         assert_eq!(after.get(&4).unwrap().total_stake().get(), 10);
+    }
+
+    #[test]
+    fn prune_below_drops_only_older_epochs() {
+        let catalog = EpochStakeCatalog::new(EpochSchedule::without_warmup());
+        for epoch in 1..=5 {
+            catalog.publish(context(epoch, 10 * epoch)).unwrap();
+        }
+        let before = catalog.snapshot();
+
+        // No-op prune leaves the snapshot untouched (same Arc).
+        assert_eq!(catalog.prune_below(1), 0);
+        assert!(Arc::ptr_eq(&before, &catalog.snapshot()));
+
+        assert_eq!(catalog.prune_below(4), 3);
+        let after = catalog.snapshot();
+        assert_eq!(after.keys().copied().collect::<Vec<_>>(), vec![4, 5]);
+        assert!(catalog.get(3).is_none());
+        assert!(catalog.get(4).is_some());
     }
 
     #[test]
