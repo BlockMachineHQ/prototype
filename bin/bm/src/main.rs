@@ -551,9 +551,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )?;
 
     // Held separately (not `attach_thread`) so the run loop can supervise it:
-    // the feed is the one thread whose silent death turns the whole process
-    // into a zombie that the daily watchdog would later misreport as a CLEAN
-    // rc=0 exit.
+    // the feed is the one thread whose silent death would otherwise leave the
+    // whole process alive but inert.
     let feed_thread = bm_replay::spawn_feed(
         decoded_rx,
         shred_window.clone(),
@@ -594,7 +593,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     drop(overlay_store);
 
-    // ---- Block until ctrl-c or daily watchdog.
+    // ---- Block until ctrl-c or an orderly/fatal replay halt.
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
     ctrlc::set_handler(move || {
         let _ = shutdown_tx.send(());
@@ -602,12 +601,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
         format!("install ctrl-c handler: {e}").into()
     })?;
-    // Wake on ctrl-c, the daily watchdog, OR the feed flipping `exit` on a fatal
-    // divergence — polling `exit` so a fatal halt routes through THIS graceful
-    // shutdown (drain flush worker + persist) instead of a raw process::exit that
-    // would discard the run's replay progress.
-    let watchdog_start = std::time::Instant::now();
-    let watchdog = Duration::from_secs(60 * 60 * 24);
+    // Wake on ctrl-c OR the feed flipping `exit` on a fatal divergence — polling
+    // `exit` so a fatal halt routes through THIS graceful shutdown (drain flush
+    // worker + persist) instead of a raw process::exit that would discard the
+    // run's replay progress.
     let mut flush_failed_during_run = false;
     loop {
         match shutdown_rx.recv_timeout(Duration::from_secs(2)) {
@@ -627,8 +624,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 // feed with `exit` unset means the thread died un-caught — a
                 // panic outside its catch_unwind regions (e.g. a poisoned
                 // fork-choice mutex). Without this check the process would
-                // idle until the daily watchdog and exit 0, misreporting a
-                // dead replay as a clean run.
+                // stay alive but inert, misreporting a dead replay as a live run.
                 if feed_thread.is_finished() && !exit.load(Ordering::Relaxed) {
                     ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "feed_dead")
                         .set(1.0);
@@ -649,10 +645,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             "replay halt (clean) — shutting down to persist last valid slot"
                         );
                     }
-                    break;
-                }
-                if watchdog_start.elapsed() >= watchdog {
-                    tracing::info!("daily watchdog elapsed, shutting down");
                     break;
                 }
             }

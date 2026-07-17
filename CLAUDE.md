@@ -466,8 +466,10 @@ The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
    votes are counted. Because it can release the 52% gate between slot
    completions, an idle feed rechecks the gate every 100 ms. Raw descendant-block
    harvest remains the execution-unverified catch-up source (P0-2). If `--repair`,
-   a `RepairConfig::steady_state` repair coexists. Block on ctrl-c / 24 h watchdog;
-   the flush worker checkpoints every `--checkpoint-interval-slots` slot IDs
+   a `RepairConfig::steady_state` repair coexists. Block on ctrl-c or a
+   replay/fatal halt; there is no automatic runtime watchdog, and none may be
+   added without explicit operator authorization. The flush worker checkpoints
+   every `--checkpoint-interval-slots` slot IDs
    (default 512). On exit it drains then publishes the final generation. Clean
    restart resumes the final slot; an unclean restart restores the last COW
    generation and replays the later suffix (up to 64 queued sealed blocks can sit

@@ -8,6 +8,15 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-07-17
+
+- **Removed the unrequested hard-coded 24 h process watchdog and launched a
+  timer-free fresh host run** — the active artifact is runtime-code-identical to
+  this shutdown-only change on `wip` base `135c0e4`; all 24 `bm` tests pass, the
+  release binary contains no runtime-watchdog shutdown path, and the first tip
+  sample has zero reconciled mismatches, drops, or prefetch faults →
+  [status](../../PROGRESS.md)
+
 ## 2026-07-15
 
 - **Guarded epoch candidate promoted into `wip` by fast-forward under an

@@ -459,7 +459,7 @@ impl OverlayStore {
 
 impl OverlayFlushWorker {
     /// Pollable by main's shutdown loop so a worker that fails while the feed is
-    /// idle triggers prompt process-fatal shutdown instead of waiting 24 hours.
+    /// idle triggers prompt process-fatal shutdown.
     pub fn check_error(&self) -> Result<()> {
         match self.inner.flush_error.lock().unwrap().clone() {
             Some(error) => Err(OverlayError::FlushFailed(error)),

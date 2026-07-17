@@ -1307,9 +1307,9 @@ fn run(
         }
     }
 
-    // Terminal flush for the remaining exit paths (external `exit` — Ctrl+C /
-    // watchdog — and a disconnected completion channel): final counter deltas
-    // must not die with the thread (Backlog #5).
+    // Terminal flush for the remaining exit paths (external `exit` via Ctrl+C
+    // and a disconnected completion channel): final counter deltas must not die
+    // with the thread (Backlog #5).
     flush_metrics(
         &mut stats,
         &slots,

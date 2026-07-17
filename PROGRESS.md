@@ -7,14 +7,14 @@ first). Facts live once: *status* here, *mechanisms/how-to-operate* in
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
-**Last updated:** 2026-07-15.
+**Last updated:** 2026-07-17.
 
 ## Branches
 
 | Branch | Code milestone | Agave | Role / state |
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
-| `wip` | `3bc4625` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Guarded multi-epoch replay integrated by fast-forward under an explicit early-integration override.** Deterministic N→N+1→restart→N+2 coverage passes; no boundary hash has matched live, so P0-6 and the main gates remain open. |
+| `wip` | `3bc4625` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Guarded multi-epoch replay integrated by fast-forward under an explicit early-integration override.** Runtime now has no automatic watchdog. Deterministic N→N+1→restart→N+2 coverage passes; no boundary hash has matched live, so P0-6 and the main gates remain open. |
 | `wip-core` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`; unchanged by the epoch integration. Cold fresh-download + 8 h-cap tip-hold soak passed on artifact `e4ffaf36…`; P0-2 and the remaining core/main gates stay open. |
 | `wip-safe-core-hardening` | `2b0a492` | 4.1.1 | **Active local-only hardening line, deliberately separate from this promotion.** H1a carries six malformed-state regression tests; its worktree also has uncommitted follow-on edits that are not included in `wip`. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
@@ -22,6 +22,20 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `archive/wip-wire` (tag) | `52b23b8` | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
+
+**A timer-free fresh host run is active on `ssh snapshot`.** The artifact is
+runtime-code-identical to the shutdown-only change landed here on `wip` base
+`135c0e4`; the affected files are `bin/bm/src/main.rs`,
+`lib/replay/src/feed.rs`, and `lib/replay/src/overlay.rs`. Binary SHA-256:
+`a40cef7b0634c456449a9e71b6ed6c8bc9915cc98184d597e4c3dddb7ed08a34`.
+It started a wiped Jito-ingress cold run at 2026-07-17 09:16:40 UTC in tmux
+`bm-clean-no-watchdog` with 8 GiB read cache. The first phase-9 sample covered
+slots `433455363..=433461203`: `5,813 computed = 5,809 matched/reconciled + 4
+pending`, `mismatched=0` among reconciled slots, computed-unreconciled=0, all
+channel-drop counters=0, and prefetch-faults=0. This is an active-run sample,
+not boundary evidence; the process has no timer deadline and may stop only by
+operator signal or an orderly/fatal replay halt. Log:
+`/home/sol/logs/bm/wip-clean-135c0e4-no-watchdog-20260717T091612Z.log`.
 
 **The guarded epoch candidate is promoted into `wip` by fast-forward under an
 explicit early-integration override.** Promotion code milestone `3bc4625`
@@ -139,13 +153,14 @@ flat, `shred_prefetch_faults=0`, stable RSS (8 GiB read-cache override);
 sustained climb means garbage vote slots are entering the harvest. A tip-hold
 sample from the first cold process (2026-07-15; before phase-B warm resumes)
 measured bm replaying each slot
-median **+0.203 s** after mainnet optimistic confirmation with 100 % slot
-coverage and a 74 %-idle executor — confirmation-gate-bound, not
-ingest- or execution-bound
-([evidence](docs/reports/2026-07-15-wss-confirmed-lag-smoke.md)). NOTE for a
-multi-day run: the 24 h watchdog clean-exits daily, so the run is a chain of
-warm resumes, each without a status cache (P0-3) — see the parity report's
-pre-soak blocker list. (D)
+median **+0.203 s** after local receipt of the WSS optimistic-confirmation event
+with 100 % bare-slot coverage and a 74 %-idle executor — confirmation-gate-bound,
+not ingest- or execution-bound
+([evidence](docs/reports/2026-07-15-wss-confirmed-lag-smoke.md)). The active
+2026-07-17 host artifact has no automatic runtime watchdog; any future bounded
+run requires explicit operator authorization. Every operator-requested restart
+still lacks a status cache (P0-3) — see the parity report's pre-soak blocker
+list. (D)
 **Boundary window — ATTENDED only**: compute the next epoch boundary slot
 (`(epoch+1) * 432000`) from `bm_tip_slot` and schedule presence; the feed may
 clean-halt before block take on an unsupported preflight, cross on a supported
@@ -464,7 +479,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 
 **Phase 6 — liveness (P0-7, P0-9, §3.4)**
 - [ ] 18. Authoritative complete-slot readiness from the window (replace lossy one-shot hints)
-- [ ] 19. Stage supervision: worker panic/early-exit → process-fatal; SIGINT/SIGTERM from process start; configurable watchdog. The decode completion sender is now single-owner and an unexpected disconnect is process-fatal, but the other stages remain unsupervised (P0-9)
+- [ ] 19. Stage supervision: worker panic/early-exit → process-fatal; SIGINT/SIGTERM from process start. The automatic runtime watchdog is removed; any future bounded-run timer requires explicit operator authorization. The decode completion sender is now single-owner and an unexpected disconnect is process-fatal, but the other stages remain unsupervised (P0-9)
 - [ ] 20. Repair discovery cursor; account all ring/FEC/channel memory; retryable spill/promote/take; handoff root reconciliation. Prune-safe vote re-harvest (`57a62d0`) + completed-slot immutability are landed on `wip`
 
 **Phase 7 — gates + hygiene (§3.7)**
