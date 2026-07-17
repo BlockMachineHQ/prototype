@@ -1,5 +1,23 @@
 # Design: agave 4.0.0-beta.7 → 4.1.1 migration
 
+> **4.1.2 maintenance update (2026-07-18):** isolated branch
+> `wip-deps-upgrade` advances the full Agave stack to 4.1.2 from published fork
+> branch `bm-4.1.2-shred-exports @ 31086c97` (upstream `v4.1.2 @ 182084b8` plus
+> the unchanged 25-line Bank-free `shred::recover` export). The bm and Agave
+> worktrees are respectively `prototype-deps-upgrade` and `agave-4.1.2-bm`.
+> No bm source adaptation was required. Compatible direct pins also moved to
+> `tikv-jemallocator 0.6.1`, `anyhow 1.0.103`, `rand 0.9.5`, `memmap2 0.9.11`,
+> `bytemuck 1.25.1`, `crossbeam-channel 0.5.16`, `crossbeam-epoch 0.9.20`, and
+> `tar 0.4.46`; incompatible `ureq`/`rand`/`wincode`/`bincode` major migrations
+> remain out. Local gates pass: 249 locked tests, all-target check, clippy
+> `-D warnings`, duplicate-tree audit, and both allocator release builds. The
+> standalone Agave-worktree check was host-blocked by the local arm64
+> `protobuf-src` native link, but bm's gates compile the patched
+> `solana-ledger 4.1.2` and exercise both FEC-recovery tests. No host soak or live
+> fidelity evidence exists for this candidate. Repository-wide `cargo fmt --all
+> --check` remains red on five unchanged baseline Rust files; this branch changes
+> no `.rs` files and `git diff --check` passes.
+
 **Branch:** landed on `wip` (the `wip-replay-4.1` line was fast-forwarded in and deleted).
 **Status:** **LANDED + HOST-SOAKED PASS** — a ~20.5 h Jito cold-start soak held `lag=0`
 at the tip with `mismatched=0` across 178 k slots
@@ -260,12 +278,23 @@ assembly, and `calculate_delta_lt_hash` are **unchanged** at 4.1 — so bm's
 - [x] `cargo build --workspace` clean, 0 warnings; `bm-replay` 58/58, window/FEC 11/11.
 - [x] **Host soak** — PASS: ~20.5 h / 178 k slots, `lag=0`, `mismatched=0`
   (`docs/reports/2026-07-09-agave-4.1-jito-soak.md`).
+- [x] **4.1.2 local candidate** — fork `31086c97`; 249 locked tests, all-target
+  check, clippy `-D warnings`, duplicate-tree audit, and both allocator release
+  builds pass. No host soak or live bank-hash evidence.
 - [ ] SIMD-0232 collector path — still open (halts loud via the oracle if it activates).
 - [ ] (optional) Upstream a `Bank`-free `recover` to anza → retire the fork.
 
-### Rebasing the fork onto a later 4.1.x
-1. `git -C <agave> fetch && git rebase v4.1.<n> bm-4.1-shred-exports` (the single
-   `shred.rs` commit; conflicts are near-impossible — it's an additive function).
-2. `git push -f bm-fork bm-4.1-shred-exports`.
-3. In bm `Cargo.toml`, bump every `rev = "…"` in `[patch.crates-io]` to the new
-   fork HEAD, bump the `=4.1.<n>` pins, `cargo update`, rebuild.
+### Advancing the fork onto a later 4.1.x
+1. Fetch the upstream `v4.1.<n>` tag, then create a new worktree and branch named
+   `bm-4.1.<n>-shred-exports` from that tag. Do not force-move the branch consumed
+   by an existing bm revision.
+2. Cherry-pick the single additive `shred.rs` export commit and verify that the
+   tag-to-branch diff is exactly its 25 lines.
+3. `git push -u bm-fork bm-4.1.<n>-shred-exports`.
+4. In bm `Cargo.toml`, bump every `rev = "…"` in `[patch.crates-io]` to the new
+   fork HEAD, bump the `=4.1.<n>` pins, align exact SDK/direct pins, run
+   `cargo update`, and rebuild.
+
+Agave 4.1.2's root still carries a stale `crossbeam-epoch` git patch whose package
+declares version 0.9.5; its 4.1.2 lock update instead selects crates.io 0.9.20.
+bm pins crates.io `crossbeam-epoch =0.9.20` and does not copy the unusable patch.

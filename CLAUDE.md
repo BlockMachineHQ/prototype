@@ -89,8 +89,8 @@ per-branch commits + state live in the **PROGRESS.md branch table**.
   unmerged lib/stream + seal_slot-tap code survives at the local tag
   `archive/wip-wire`).
 
-The whole agave 4.1.1 stack builds from the `BlockMachineHQ/agave` fork
-(`bm-4.1-shred-exports`) via `[patch.crates-io]` — mechanism + runbook in
+The whole agave 4.1.2 stack builds from the `BlockMachineHQ/agave` fork
+(`bm-4.1.2-shred-exports`) via `[patch.crates-io]` — mechanism + runbook in
 "Verify before changing" and `docs/design/agave-4.1-migration.md`. Replay is
 bit-faithful **within** an epoch. `wip` carries a guarded multi-epoch candidate,
 but no boundary bank hash has yet matched live. Missing preflight state and
@@ -613,12 +613,12 @@ Prose docs live under `docs/`:
 
 Before re-implementing any pipeline stage, **read the agave source first**. The
 agave tree is at `/Users/aniket/Projects/Solana/agave` (a full checkout, incl.
-`unified-scheduler-logic`/`-pool`, `svm`, `accounts-db`, `runtime`). For the 4.1.1
-baseline (now on `wip`) the reference lives in the worktree
-`/Users/aniket/Projects/Solana/agave-4.1` (checked out at the fork branch
-`bm-4.1-shred-exports` @ `d0c32ce4` = the v4.1.1 version bump + the one shred-exports
-commit; no `v4.1.1` tag exists in that clone), and the crates bm actually builds come
-from that same `BlockMachineHQ/agave` fork branch — see
+`unified-scheduler-logic`/`-pool`, `svm`, `accounts-db`, `runtime`). For this 4.1.2
+candidate the reference lives in the worktree
+`/Users/aniket/Projects/Solana/agave-4.1.2-bm` on fork branch
+`bm-4.1.2-shred-exports` @ `31086c97` (upstream `v4.1.2` plus the one
+shred-exports commit), and the crates bm actually builds come from that same
+`BlockMachineHQ/agave` fork branch — see
 `docs/design/agave-4.1-migration.md`. (The old standalone pipeline-map documents
 `gossip_to_accounts_pipeline.md` / `shred_ingestion_pipeline.md` are no longer on
 disk — 2026-07-09 audit; restore them or rely on the source + `docs/reference/`.)
@@ -626,23 +626,23 @@ disk — 2026-07-09 audit; restore them or rely on the source + `docs/reference/
 ## "Verify before changing" rules
 
 - Don't add `litesvm` — it pulls a full 3.1.14 stack that reintroduces the dual
-  stack the workspace consolidated to `=4.1.1`. `lib/replay` drives
+  stack the workspace consolidated to `=4.1.2`. `lib/replay` drives
   `solana-svm` directly; extend that.
 - Don't add a `solana-*` / `agave-*` crate at a version that duplicates an
   already-resolved version. Run `cargo tree -d` first; the per-crate pin reasoning
   in `Cargo.toml` is source-of-truth. NOTE the SDK crates (solana-pubkey, -account,
-  …) are pinned to the versions the `solana-svm 4.1.1` boundary uses, so bm's types
+  …) are pinned to the versions the `solana-svm 4.1.2` boundary uses, so bm's types
   unify across the SVM boundary — don't bump them independently.
 - Don't drop the `[patch.crates-io]` agave-fork block. agave 4.1 sealed the shred
   pipeline behind `Arc<Bank>` (both `should_discard_shred` and FEC `recover` became
-  Bank-coupled; internals `pub(super)`). bm has no Bank, so the whole agave 4.1.1
+  Bank-coupled; internals `pub(super)`). bm has no Bank, so the whole agave 4.1.2
   stack (75 crates) is built from the `BlockMachineHQ/agave` fork branch
-  `bm-4.1-shred-exports`, which re-exposes the public `shred::recover` wrapper
+  `bm-4.1.2-shred-exports`, which re-exposes the public `shred::recover` wrapper
   (a single +25-line additive commit). Rebase that one commit forward per 4.1.x and
   bump the `rev` (runbook in `docs/design/agave-4.1-migration.md`).
 - Don't bump `rocksdb` off `=0.24.0` — bm-store no longer uses rocksdb (it's the
   mmap base+delta now), but rocksdb still arrives **transitively** via solana-ledger
-  4.1.1, and `links = "rocksdb"` forbids a second version. The workspace pin
+  4.1.2, and `links = "rocksdb"` forbids a second version. The workspace pin
   stays to hold that single transitive resolution.
 - Don't add serving, protobuf codegen, or an async runtime back to the core
   workspace; build the future Yellowstone product surface on its own feature

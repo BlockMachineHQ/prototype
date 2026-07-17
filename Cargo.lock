@@ -56,8 +56,8 @@ dependencies = [
 
 [[package]]
 name = "agave-bls-cert-verify"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-votor-messages",
  "bitvec",
@@ -71,8 +71,8 @@ dependencies = [
 
 [[package]]
 name = "agave-feature-set"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "ahash 0.8.12",
  "solana-epoch-schedule",
@@ -85,8 +85,8 @@ dependencies = [
 
 [[package]]
 name = "agave-fs"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-io-uring",
  "io-uring",
@@ -100,8 +100,8 @@ dependencies = [
 
 [[package]]
 name = "agave-io-uring"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "io-uring",
  "libc",
@@ -112,8 +112,8 @@ dependencies = [
 
 [[package]]
 name = "agave-logger"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "env_logger",
  "libc",
@@ -123,8 +123,8 @@ dependencies = [
 
 [[package]]
 name = "agave-precompiles"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-feature-set",
  "bincode",
@@ -143,16 +143,16 @@ dependencies = [
 
 [[package]]
 name = "agave-random"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
- "rand 0.9.4",
+ "rand 0.9.5",
 ]
 
 [[package]]
 name = "agave-reserved-account-keys"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-feature-set",
  "solana-pubkey 4.2.0",
@@ -161,8 +161,8 @@ dependencies = [
 
 [[package]]
 name = "agave-snapshots"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-fs",
  "bincode",
@@ -170,7 +170,7 @@ dependencies = [
  "crossbeam-channel",
  "log",
  "lz4",
- "rand 0.9.4",
+ "rand 0.9.5",
  "regex",
  "semver",
  "solana-accounts-db",
@@ -191,8 +191,8 @@ dependencies = [
 
 [[package]]
 name = "agave-transaction-view"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "solana-hash",
  "solana-message",
@@ -209,8 +209,8 @@ dependencies = [
 
 [[package]]
 name = "agave-votor-messages"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-feature-set",
  "log",
@@ -229,8 +229,8 @@ dependencies = [
 
 [[package]]
 name = "agave-xdp"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-xdp-ebpf",
  "arc-swap",
@@ -246,8 +246,8 @@ dependencies = [
 
 [[package]]
 name = "agave-xdp-ebpf"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "aya",
  "aya-ebpf",
@@ -368,9 +368,9 @@ dependencies = [
 
 [[package]]
 name = "anyhow"
-version = "1.0.102"
+version = "1.0.103"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
+checksum = "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3"
 
 [[package]]
 name = "aquamarine"
@@ -383,7 +383,7 @@ dependencies = [
  "proc-macro-error2",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -518,7 +518,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62945a2f7e6de02a31fe400aa489f0e0f5b2502e69f95f853adb82a96c7a6b60"
 dependencies = [
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -544,7 +544,7 @@ dependencies = [
  "num-traits",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -619,7 +619,7 @@ checksum = "213888f660fddcca0d257e88e54ac05bca01885f258ccdf695bafd77031bb69d"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -629,7 +629,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94893f1e0c6eeab764ade8dc4c0db24caf4fe7cbbaafc0eba0a9030f447b5185"
 dependencies = [
  "num-traits",
- "rand 0.8.6",
+ "rand 0.8.7",
 ]
 
 [[package]]
@@ -639,7 +639,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "246a225cc6131e9ee4f24619af0f19d67761fff15d7ccc22e42b80846e69449a"
 dependencies = [
  "num-traits",
- "rand 0.8.6",
+ "rand 0.8.7",
 ]
 
 [[package]]
@@ -684,7 +684,7 @@ checksum = "3109e49b1e4909e9db6515a30c633684d68cdeaa252f215214cb4fa1a5bfee2c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
  "synstructure",
 ]
 
@@ -696,7 +696,7 @@ checksum = "7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -736,7 +736,7 @@ checksum = "9035ad2d096bed7955a320ee7e2230574d28fd3c3a0f186cbea1ff3c7eed5dbb"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -828,7 +828,7 @@ checksum = "d18bc4e506fbb85ab7392ed993a7db4d1a452c71b75a246af4a80ab8c9d2dd50"
 dependencies = [
  "assert_matches",
  "aya-obj",
- "bitflags 2.13.0",
+ "bitflags 2.13.1",
  "bytes",
  "libc",
  "log",
@@ -887,7 +887,7 @@ dependencies = [
  "proc-macro2",
  "proc-macro2-diagnostics",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -943,7 +943,7 @@ version = "0.72.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags 2.13.1",
  "cexpr",
  "clang-sys",
  "itertools 0.13.0",
@@ -952,7 +952,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex 1.3.0",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -963,9 +963,9 @@ checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
 
 [[package]]
 name = "bitflags"
-version = "2.13.0"
+version = "2.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4388bee8683e3d04af747c73422af53102d2bd24d9eadb6cbc100baef4b43f8"
+checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 dependencies = [
  "serde_core",
 ]
@@ -1151,7 +1151,7 @@ dependencies = [
  "bm-store",
  "crossbeam-channel",
  "metrics",
- "rand 0.9.4",
+ "rand 0.9.5",
  "rayon",
  "serde",
  "solana-account 4.3.1",
@@ -1217,7 +1217,7 @@ dependencies = [
  "crossbeam-channel",
  "lazy-lru",
  "metrics",
- "rand 0.9.4",
+ "rand 0.9.5",
  "rayon",
  "serde",
  "solana-clock",
@@ -1252,7 +1252,7 @@ dependencies = [
  "bs58",
  "bytemuck",
  "crossbeam-channel",
- "memmap2 0.9.10",
+ "memmap2 0.9.11",
  "metrics",
  "rayon",
  "rustix",
@@ -1281,7 +1281,7 @@ dependencies = [
  "blake3",
  "bytemuck",
  "crossbeam-epoch",
- "memmap2 0.9.10",
+ "memmap2 0.9.11",
  "rayon",
  "rustix",
  "serde",
@@ -1294,9 +1294,9 @@ dependencies = [
 
 [[package]]
 name = "borsh"
-version = "1.7.0"
+version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f3f6da4992df95bbcd9af42a6c7dcb994498fc9048230405f3b36ff7cd3f145"
+checksum = "a88b7ea17d208c4193f2c1e6de3c35fe71f98c96982d5ced308bdcc749ff6e1f"
 dependencies = [
  "borsh-derive",
  "bytes",
@@ -1305,15 +1305,15 @@ dependencies = [
 
 [[package]]
 name = "borsh-derive"
-version = "1.7.0"
+version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ae8fb4fb5740e4b2c4884ff95f5f32f5e8479db1e8fd8eb49ddbe09eb09bb7c"
+checksum = "d8f347189c62a579b8cd5f80714efa178f52e461dc2e6d701d264f5ff22e566c"
 dependencies = [
  "once_cell",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1370,22 +1370,22 @@ checksum = "7575182f7272186991736b70173b0ea045398f984bf5ebbb3804736ce1330c9d"
 
 [[package]]
 name = "bytemuck"
-version = "1.25.0"
+version = "1.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8efb64bd706a16a1bdde310ae86b351e4d21550d98d056f22f8a7f7a2183fec"
+checksum = "d6aedf8ae72766347502cf3cb4f41cf5e9cc37d28bee90f1fdaaae15f9cf9424"
 dependencies = [
  "bytemuck_derive",
 ]
 
 [[package]]
 name = "bytemuck_derive"
-version = "1.10.2"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9abbd1bc6865053c427f7198e6af43bfdedc55ab791faed4fbd361d789575ff"
+checksum = "f65693059b6b9c588b9f62fed1cedbf0a8b805631457ea162d68f0de186f3de5"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1466,9 +1466,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.2.66"
+version = "1.2.67"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5d6cac793997bd970000024b2934968efe83b382de4fdcf4fcb46b6ee4ad996"
+checksum = "e17dd265a7d0f31ef544e1b20e03add05d3b45b491b633b10d67145d2acc1a38"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -1493,9 +1493,9 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "cfg_aliases"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "cfg_eval"
@@ -1505,7 +1505,7 @@ checksum = "45565fc9416b9896014f5732ac776f810ee53a66730c17e4020c3ec064a8f88f"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1563,9 +1563,9 @@ dependencies = [
 
 [[package]]
 name = "clap"
-version = "4.6.1"
+version = "4.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ddb117e43bbf7dacf0a4190fef4d345b9bad68dfc649cb349e7d17d28428e51"
+checksum = "dd059f9da4f5c36b3787f65d38ccaab1cc315f07b01f89abc8359ee6a8205011"
 dependencies = [
  "clap_builder",
  "clap_derive",
@@ -1573,9 +1573,9 @@ dependencies = [
 
 [[package]]
 name = "clap_builder"
-version = "4.6.0"
+version = "4.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "714a53001bf66416adb0e2ef5ac857140e7dc3a0c48fb28b2f10762fc4b5069f"
+checksum = "f09628afdcc538b57f3c6341e9c8e9970f18e4a481690a64974d7023bd33548b"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1592,7 +1592,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1765,9 +1765,9 @@ dependencies = [
 
 [[package]]
 name = "crossbeam-channel"
-version = "0.5.15"
+version = "0.5.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82b8f8f868b36967f9606790d1903570de9ceaf870a7bf9fbbd3016d636a2cb2"
+checksum = "d85363c37faeca707aef026efa9f3b34d077bce547e48f770770625c6013679e"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -1784,9 +1784,9 @@ dependencies = [
 
 [[package]]
 name = "crossbeam-epoch"
-version = "0.9.18"
+version = "0.9.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b82ac4a3c2ca9c3460964f020e1402edd5753411d7737aa39c3714ad1b5420e"
+checksum = "2d6914041f254d6e9176c01941b21115dcfb7089e55135a35411081bd106ef3f"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -1913,7 +1913,7 @@ checksum = "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1936,7 +1936,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "strsim",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1947,7 +1947,7 @@ checksum = "ac3984ec7bd6cfa798e62b4a642426a5be0e68f9401cfc2a01e3fa9ea2fcdb8d"
 dependencies = [
  "darling_core",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1990,7 +1990,7 @@ dependencies = [
  "defmt-parser",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2087,7 +2087,7 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags 2.13.1",
  "block2",
  "libc",
  "objc2",
@@ -2101,7 +2101,7 @@ checksum = "1ac70aa55017e108007fbaf5aa0f54b021c98f92ff8af59d42eda9da96e3dd4f"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2124,7 +2124,7 @@ checksum = "0fbbb781877580993a8707ec48672673ec7b81eeba04cfd2310bd28c08e47c8f"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2228,7 +2228,7 @@ dependencies = [
  "enum-ordinalize",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2279,7 +2279,7 @@ checksum = "685adfa4d6f3d765a26bc5dbc936577de9abf756c1feeb3089b01dd395034842"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2299,7 +2299,7 @@ checksum = "42e528e2d34ba8a67a1a650b86beae8ef69fc5fdb638016f386b973226590432"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2587,7 +2587,7 @@ checksum = "e835b70203e41293343137df5c0664546da5745f82ec9b84d40be8336958447b"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2720,7 +2720,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0f9ef7462f7c099f518d754361858f86d8a07af53ba9af0fe635bbccb151a63"
 dependencies = [
  "ff",
- "rand 0.8.6",
+ "rand 0.8.7",
  "rand_core 0.6.4",
  "rand_xorshift",
  "subtle",
@@ -2860,9 +2860,9 @@ dependencies = [
 
 [[package]]
 name = "http-body"
-version = "1.0.1"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1efedce1fb8e6913f23e0c92de8e62cd5b772a67e7b3946df930a62566c93184"
+checksum = "ca2a8f2913ee65f60facd6a5905613afaa448497a0230cc41ce022d93290bc2c"
 dependencies = [
  "bytes",
  "http",
@@ -2870,9 +2870,9 @@ dependencies = [
 
 [[package]]
 name = "http-body-util"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b021d93e26becf5dc7e1b75b1bed1fd93124b374ceb73f43d4d4eafec896a64a"
+checksum = "e9f41fd6a08e4d4ec69df65976da761afd5ad5e58a9d4acb46bd1c953a9e3ff2"
 dependencies = [
  "bytes",
  "futures-core",
@@ -3224,7 +3224,7 @@ version = "0.7.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9080b15e63775b9a2ac7dca720f7050a8b955e092ea0f6020a4a80f69998cdc0"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags 2.13.1",
  "cfg-if",
  "libc",
 ]
@@ -3285,9 +3285,9 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jiff"
-version = "0.2.31"
+version = "0.2.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccfe6121cbe750cf81efa362d85c0bde7ea298ec43092d3a193baca59cdbd634"
+checksum = "961d16382652bfdd8c6f68b223b26a8c93e0d475c672f414411db31c6c5c900e"
 dependencies = [
  "defmt",
  "jiff-static",
@@ -3299,13 +3299,13 @@ dependencies = [
 
 [[package]]
 name = "jiff-static"
-version = "0.2.31"
+version = "0.2.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e165e897f662d428f3cd3828a919dbe067c2d42bb1031eede74ef9d27ecdedd2"
+checksum = "d0879bd39df99c4c5e2c6615ccc026391a423dde10532c573e6086eb94a802cc"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3335,7 +3335,7 @@ dependencies = [
  "quote",
  "rustc_version",
  "simd_cesu8",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3354,7 +3354,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38c0b942f458fe50cdac086d2f946512305e5631e720728f2a61aabcd47a6264"
 dependencies = [
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3476,7 +3476,7 @@ dependencies = [
  "libsecp256k1-core",
  "libsecp256k1-gen-ecmult",
  "libsecp256k1-gen-genmult",
- "rand 0.8.6",
+ "rand 0.8.7",
  "serde",
  "sha2 0.9.9",
  "typenum",
@@ -3584,9 +3584,9 @@ dependencies = [
 
 [[package]]
 name = "lru"
-version = "0.18.0"
+version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a860605968fce16869fd239cf4237a82f3ac470723415db603b0e8b6c8d4fb9"
+checksum = "0b6180140927ee907000b0aa540091f6ea512ead4447c92b8fc35bc72788a5a6"
 dependencies = [
  "hashbrown 0.17.1",
 ]
@@ -3648,9 +3648,9 @@ dependencies = [
 
 [[package]]
 name = "memmap2"
-version = "0.9.10"
+version = "0.9.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "714098028fe011992e1c3962653c96b2d578c4b4bce9036e15ff220319b1e0e3"
+checksum = "d1219ed1b7f229ee7104d281dd01d6802fe28bb6e95d292942c4daacdeb798c0"
 dependencies = [
  "libc",
 ]
@@ -3710,9 +3710,9 @@ dependencies = [
 
 [[package]]
 name = "mio"
-version = "1.2.1"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02bd0af71c67b473010cbbc60715ee815645a4dc942899111f494b4b737d6fda"
+checksum = "30d65c71f1ce40ab09135ce117d742b9f8a19ff91a41a8b57ed50bc2de59c427"
 dependencies = [
  "libc",
  "wasi 0.11.1+wasi-snapshot-preview1",
@@ -3742,7 +3742,7 @@ dependencies = [
  "cfg-if",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3763,7 +3763,7 @@ checksum = "59b43b4fd69e3437618106f7754f34021b831a514f9e1a98ae863cabcd8d8dad"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3795,7 +3795,7 @@ version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags 2.13.1",
  "cfg-if",
  "cfg_aliases",
  "libc",
@@ -3880,7 +3880,7 @@ checksum = "ed3955f1a9c7c0c15e092f9c887db08b1fc683305fdf6eb6684f22555355e202"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3952,7 +3952,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4015,7 +4015,7 @@ version = "0.10.81"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77823a27f0babb03091cb9ed9ef80af3b39dbc82f97e8fa530374b7dafd87a45"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags 2.13.1",
  "cfg-if",
  "foreign-types",
  "libc",
@@ -4031,7 +4031,7 @@ checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4198,7 +4198,7 @@ checksum = "c96395f0a926bc13b1c17622aaddda1ecb55d49c8f1bf9777e4d877800a43f8b"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4237,9 +4237,9 @@ dependencies = [
 
 [[package]]
 name = "portable-atomic"
-version = "1.13.1"
+version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c33a9471896f1c69cecef8d20cbe2f7accd12527ce60845ff44c153bb2a21b49"
+checksum = "3d20d5497ef88037a52ff98267d066e7f11fcc5e99bbfbd58a42336193aacec3"
 
 [[package]]
 name = "portable-atomic-util"
@@ -4307,7 +4307,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
 dependencies = [
  "proc-macro2",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4357,7 +4357,7 @@ checksum = "af066a9c399a26e020ada66a034357a868728e72cd426f3adcd35f80d88d88c8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
  "version_check",
 ]
 
@@ -4388,7 +4388,7 @@ dependencies = [
  "pulldown-cmark",
  "pulldown-cmark-to-cmark",
  "regex",
- "syn 2.0.118",
+ "syn 2.0.119",
  "tempfile",
 ]
 
@@ -4402,7 +4402,7 @@ dependencies = [
  "itertools 0.14.0",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4429,7 +4429,7 @@ version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e9f068eba8e7071c5f9511831b44f32c740d5adf574e990f946ddb53db2f314e"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags 2.13.1",
  "memchr",
  "unicase",
 ]
@@ -4460,7 +4460,7 @@ checksum = "9e2e25ee72f5b24d773cae88422baddefff7714f97aab68d96fe2b6fc4a28fb2"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4563,9 +4563,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ca0ecfa931c29007047d1bc58e623ab12e5590e8c7cc53200d5202b69266d8a"
+checksum = "22f6172bdec972074665ed81ed53b71da00bfc44b65a753cfde883ec4c702a1a"
 dependencies = [
  "libc",
  "rand_chacha 0.3.1",
@@ -4574,9 +4574,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.9.4"
+version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44c5af06bb1b7d3216d91932aed5265164bf384dc89cd6ba05cf59a35f5f76ea"
+checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
 dependencies = [
  "rand_chacha 0.9.0",
  "rand_core 0.9.5",
@@ -4736,7 +4736,7 @@ version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags 2.13.1",
 ]
 
 [[package]]
@@ -4756,9 +4756,9 @@ dependencies = [
 
 [[package]]
 name = "regex"
-version = "1.12.4"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1292b7759ae1cb9ec195452d1390a074f0cd8541ab7a5a8c31cd6db45d4a6ba"
+checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -4768,9 +4768,9 @@ dependencies = [
 
 [[package]]
 name = "regex-automata"
-version = "0.4.14"
+version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e1dd4122fc1595e8162618945476892eefca7b88c52820e74af6262213cae8f"
+checksum = "8fcfdb36bda0c880c5931cdc7a2bcdc8ba4556847b9d912bca70bc94708711ad"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -4911,9 +4911,9 @@ dependencies = [
 
 [[package]]
 name = "rustc-demangle"
-version = "0.1.27"
+version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b50b8869d9fc858ce7266cce0194bd74df58b9d0e3f6df3a9fc8eb470d95c09d"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rustc-hash"
@@ -4945,7 +4945,7 @@ version = "1.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags 2.13.1",
  "errno",
  "libc",
  "linux-raw-sys",
@@ -4954,9 +4954,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.41"
+version = "0.23.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b92b125634d9b795e7beca796cc790df15a7fb38323bf3196fda83292d06b1f"
+checksum = "3c54fcab019b409d04215d3a17cb438fd7fbf192ee61461f20f4fe18704bc138"
 dependencies = [
  "log",
  "once_cell",
@@ -5092,7 +5092,7 @@ version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags 2.13.1",
  "core-foundation",
  "core-foundation-sys",
  "libc",
@@ -5174,14 +5174,14 @@ checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.150"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
 dependencies = [
  "itoa",
  "memchr",
@@ -5221,14 +5221,14 @@ dependencies = [
  "darling",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
 name = "sha1"
-version = "0.10.6"
+version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
@@ -5334,15 +5334,15 @@ dependencies = [
 
 [[package]]
 name = "simd-adler32"
-version = "0.3.9"
+version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "703d5c7ef118737c72f1af64ad2f6f8c5e1921f818cdcb97b8fe6fc69bf66214"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "simd_cesu8"
-version = "1.1.1"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94f90157bb87cddf702797c5dadfa0be7d266cdf49e22da2fcaa32eff75b2c33"
+checksum = "11031e251abf8611c80f460e19dbdeb54a66db918e49c65a7065b46ac7aec520"
 dependencies = [
  "rustc_version",
  "simdutf8",
@@ -5405,9 +5405,9 @@ dependencies = [
 
 [[package]]
 name = "socket2"
-version = "0.6.4"
+version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
+checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -5446,8 +5446,8 @@ dependencies = [
 
 [[package]]
 name = "solana-account-decoder"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "Inflector",
  "base64 0.22.1",
@@ -5487,8 +5487,8 @@ dependencies = [
 
 [[package]]
 name = "solana-account-decoder-client-types"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -5512,8 +5512,8 @@ dependencies = [
 
 [[package]]
 name = "solana-accounts-db"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-fs",
  "ahash 0.8.12",
@@ -5522,10 +5522,10 @@ dependencies = [
  "dashmap",
  "itertools 0.14.0",
  "log",
- "memmap2 0.9.10",
+ "memmap2 0.9.11",
  "modular-bitfield",
  "num_cpus",
- "rand 0.9.4",
+ "rand 0.9.5",
  "rayon",
  "seqlock",
  "serde",
@@ -5579,7 +5579,7 @@ dependencies = [
  "curve25519-dalek 4.1.3",
  "five8",
  "five8_const",
- "rand 0.9.4",
+ "rand 0.9.5",
  "serde",
  "serde_derive",
  "sha2-const-stable",
@@ -5654,12 +5654,12 @@ dependencies = [
 
 [[package]]
 name = "solana-bloom"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "bv",
  "fnv",
- "rand 0.9.4",
+ "rand 0.9.5",
  "serde",
  "solana-sanitize",
  "solana-time-utils",
@@ -5679,7 +5679,7 @@ dependencies = [
  "ff",
  "group",
  "pairing",
- "rand 0.8.6",
+ "rand 0.8.7",
  "rayon",
  "serde",
  "serde_json",
@@ -5732,8 +5732,8 @@ dependencies = [
 
 [[package]]
 name = "solana-bpf-loader-program"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "bincode",
  "qualifier_attr",
@@ -5758,17 +5758,17 @@ dependencies = [
 
 [[package]]
 name = "solana-bucket-map"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "ahash 0.8.12",
  "bv",
  "bytemuck",
  "bytemuck_derive",
- "memmap2 0.9.10",
+ "memmap2 0.9.11",
  "modular-bitfield",
  "num_enum",
- "rand 0.9.4",
+ "rand 0.9.5",
  "solana-clock",
  "solana-measure",
  "solana-pubkey 4.2.0",
@@ -5777,8 +5777,8 @@ dependencies = [
 
 [[package]]
 name = "solana-builtins"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-feature-set",
  "solana-bpf-loader-program",
@@ -5795,8 +5795,8 @@ dependencies = [
 
 [[package]]
 name = "solana-builtins-default-costs"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-feature-set",
  "ahash 0.8.12",
@@ -5806,8 +5806,8 @@ dependencies = [
 
 [[package]]
 name = "solana-client"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "async-trait",
  "bincode",
@@ -5898,8 +5898,8 @@ dependencies = [
 
 [[package]]
 name = "solana-compute-budget"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "solana-fee-structure",
  "solana-program-runtime",
@@ -5907,8 +5907,8 @@ dependencies = [
 
 [[package]]
 name = "solana-compute-budget-instruction"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-feature-set",
  "solana-borsh",
@@ -5936,8 +5936,8 @@ dependencies = [
 
 [[package]]
 name = "solana-compute-budget-program"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "solana-program-runtime",
 ]
@@ -5961,14 +5961,14 @@ dependencies = [
 
 [[package]]
 name = "solana-connection-cache"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "async-trait",
  "crossbeam-channel",
  "indexmap",
  "log",
- "rand 0.9.4",
+ "rand 0.9.5",
  "solana-keypair",
  "solana-measure",
  "solana-metrics",
@@ -5979,8 +5979,8 @@ dependencies = [
 
 [[package]]
 name = "solana-cost-model"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-feature-set",
  "ahash 0.8.12",
@@ -6074,8 +6074,8 @@ dependencies = [
 
 [[package]]
 name = "solana-download-utils"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-snapshots",
  "log",
@@ -6099,8 +6099,8 @@ dependencies = [
 
 [[package]]
 name = "solana-entry"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-votor-messages",
  "crossbeam-channel",
@@ -6199,8 +6199,8 @@ dependencies = [
 
 [[package]]
 name = "solana-fee"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-feature-set",
  "solana-fee-structure",
@@ -6272,8 +6272,8 @@ dependencies = [
 
 [[package]]
 name = "solana-genesis-utils"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-snapshots",
  "log",
@@ -6297,8 +6297,8 @@ dependencies = [
 
 [[package]]
 name = "solana-gossip"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-logger",
  "agave-random",
@@ -6314,7 +6314,7 @@ dependencies = [
  "lazy-lru",
  "log",
  "num-traits",
- "rand 0.9.4",
+ "rand 0.9.5",
  "rand_chacha 0.9.0",
  "rayon",
  "serde",
@@ -6430,7 +6430,7 @@ version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e0732294560e88ecdb2bbc656e67383e9f88c78ec09469cef172f0d28cd1bcd"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags 2.13.1",
  "solana-account-info",
  "solana-instruction",
  "solana-instruction-error",
@@ -6462,7 +6462,7 @@ dependencies = [
  "ed25519-dalek-bip32",
  "five8",
  "five8_core",
- "rand 0.9.4",
+ "rand 0.9.5",
  "solana-address 2.6.1",
  "solana-derivation-path",
  "solana-seed-derivable",
@@ -6487,8 +6487,8 @@ dependencies = [
 
 [[package]]
 name = "solana-lattice-hash"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -6498,8 +6498,8 @@ dependencies = [
 
 [[package]]
 name = "solana-leader-schedule"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-random",
  "itertools 0.14.0",
@@ -6511,8 +6511,8 @@ dependencies = [
 
 [[package]]
 name = "solana-ledger"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-feature-set",
  "agave-reserved-account-keys",
@@ -6521,7 +6521,7 @@ dependencies = [
  "anyhow",
  "assert_matches",
  "bincode",
- "bitflags 2.13.0",
+ "bitflags 2.13.1",
  "bytes",
  "bzip2",
  "chrono",
@@ -6534,13 +6534,13 @@ dependencies = [
  "itertools 0.14.0",
  "lazy-lru",
  "log",
- "lru 0.18.0",
+ "lru 0.18.1",
  "mockall",
  "num_cpus",
  "num_enum",
  "prost",
  "qualifier_attr",
- "rand 0.9.4",
+ "rand 0.9.5",
  "rand_chacha 0.9.0",
  "rayon",
  "reed-solomon-erasure",
@@ -6647,13 +6647,13 @@ dependencies = [
 
 [[package]]
 name = "solana-measure"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 
 [[package]]
 name = "solana-merkle-tree"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "fast-math",
  "solana-hash",
@@ -6681,8 +6681,8 @@ dependencies = [
 
 [[package]]
 name = "solana-metrics"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "crossbeam-channel",
  "gethostname",
@@ -6711,8 +6711,8 @@ checksum = "ae8dd4c280dca9d046139eb5b7a5ac9ad10403fbd64964c7d7571214950d758f"
 
 [[package]]
 name = "solana-net-utils"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "bincode",
  "bytes",
@@ -6721,7 +6721,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "nix",
- "rand 0.9.4",
+ "rand 0.9.5",
  "serde",
  "socket2",
  "solana-serde",
@@ -6781,7 +6781,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ad62e1045c2347a0c0e219a6ceb0abfe904be622920996bfcac8d116fabe3c7"
 dependencies = [
  "bincode",
- "bitflags 2.13.0",
+ "bitflags 2.13.1",
  "cfg_eval",
  "serde",
  "serde_derive",
@@ -6791,8 +6791,8 @@ dependencies = [
 
 [[package]]
 name = "solana-perf"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-transaction-view",
  "ahash 0.8.12",
@@ -6803,7 +6803,7 @@ dependencies = [
  "log",
  "nix",
  "num_cpus",
- "rand 0.9.4",
+ "rand 0.9.5",
  "rayon",
  "serde",
  "solana-hash",
@@ -6898,8 +6898,8 @@ dependencies = [
 
 [[package]]
 name = "solana-program-runtime"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -6907,7 +6907,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "percentage",
- "rand 0.9.4",
+ "rand 0.9.5",
  "serde",
  "solana-account 4.3.1",
  "solana-account-info",
@@ -6956,14 +6956,14 @@ version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7db719574990de7e8b0f55a8593ac92a5ccb42c8ce67b3e4bf05b139d5d9ee71"
 dependencies = [
- "rand 0.9.4",
+ "rand 0.9.5",
  "solana-address 2.6.1",
 ]
 
 [[package]]
 name = "solana-pubsub-client"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "crossbeam-channel",
  "futures-util",
@@ -6985,8 +6985,8 @@ dependencies = [
 
 [[package]]
 name = "solana-quic-client"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -7010,8 +7010,8 @@ dependencies = [
 
 [[package]]
 name = "solana-rayon-threadlimit"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "log",
  "num_cpus",
@@ -7044,8 +7044,8 @@ dependencies = [
 
 [[package]]
 name = "solana-rpc-client"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7083,8 +7083,8 @@ dependencies = [
 
 [[package]]
 name = "solana-rpc-client-api"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "anyhow",
  "jsonrpc-core",
@@ -7102,8 +7102,8 @@ dependencies = [
 
 [[package]]
 name = "solana-rpc-client-nonce-utils"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "solana-account 4.3.1",
  "solana-commitment-config",
@@ -7118,8 +7118,8 @@ dependencies = [
 
 [[package]]
 name = "solana-rpc-client-types"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -7142,8 +7142,8 @@ dependencies = [
 
 [[package]]
 name = "solana-runtime"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-bls-cert-verify",
  "agave-feature-set",
@@ -7172,7 +7172,7 @@ dependencies = [
  "num_cpus",
  "percentage",
  "qualifier_attr",
- "rand 0.9.4",
+ "rand 0.9.5",
  "rayon",
  "regex",
  "semver",
@@ -7272,8 +7272,8 @@ dependencies = [
 
 [[package]]
 name = "solana-runtime-transaction"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-feature-set",
  "agave-transaction-view",
@@ -7309,7 +7309,7 @@ dependencies = [
  "hash32",
  "libc",
  "log",
- "rand 0.8.6",
+ "rand 0.8.7",
  "rustc-demangle",
  "thiserror 2.0.18",
  "winapi",
@@ -7333,7 +7333,7 @@ dependencies = [
  "bs58",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -7575,8 +7575,8 @@ dependencies = [
 
 [[package]]
 name = "solana-storage-bigtable"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-reserved-account-keys",
  "base64 0.22.1",
@@ -7612,8 +7612,8 @@ dependencies = [
 
 [[package]]
 name = "solana-storage-proto"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "bincode",
  "bs58",
@@ -7637,8 +7637,8 @@ dependencies = [
 
 [[package]]
 name = "solana-streamer"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-xdp",
  "bytes",
@@ -7654,7 +7654,7 @@ dependencies = [
  "pem",
  "percentage",
  "quinn",
- "rand 0.9.4",
+ "rand 0.9.5",
  "rustls",
  "smallvec",
  "solana-keypair",
@@ -7674,8 +7674,8 @@ dependencies = [
 
 [[package]]
 name = "solana-svm"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "ahash 0.8.12",
  "log",
@@ -7715,8 +7715,8 @@ dependencies = [
 
 [[package]]
 name = "solana-svm-callback"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "solana-account 4.3.1",
  "solana-clock",
@@ -7726,26 +7726,26 @@ dependencies = [
 
 [[package]]
 name = "solana-svm-feature-set"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 
 [[package]]
 name = "solana-svm-log-collector"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "solana-svm-measure"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 
 [[package]]
 name = "solana-svm-timings"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "eager",
  "enum-iterator",
@@ -7754,8 +7754,8 @@ dependencies = [
 
 [[package]]
 name = "solana-svm-transaction"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "solana-hash",
  "solana-message",
@@ -7767,16 +7767,16 @@ dependencies = [
 
 [[package]]
 name = "solana-svm-type-overrides"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
- "rand 0.9.4",
+ "rand 0.9.5",
 ]
 
 [[package]]
 name = "solana-syscalls"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "bincode",
  "libsecp256k1",
@@ -7847,8 +7847,8 @@ dependencies = [
 
 [[package]]
 name = "solana-system-program"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "bincode",
  "log",
@@ -7935,8 +7935,8 @@ checksum = "0ced92c60aa76ec4780a9d93f3bd64dfa916e1b998eacc6f1c110f3f444f02c9"
 
 [[package]]
 name = "solana-tls-utils"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "rustls",
  "solana-keypair",
@@ -7947,8 +7947,8 @@ dependencies = [
 
 [[package]]
 name = "solana-tpu-client"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "futures-util",
  "indicatif",
@@ -7997,8 +7997,8 @@ dependencies = [
 
 [[package]]
 name = "solana-transaction-context"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "bincode",
  "serde",
@@ -8027,8 +8027,8 @@ dependencies = [
 
 [[package]]
 name = "solana-transaction-status"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "Inflector",
  "agave-reserved-account-keys",
@@ -8069,8 +8069,8 @@ dependencies = [
 
 [[package]]
 name = "solana-transaction-status-client-types"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -8092,8 +8092,8 @@ dependencies = [
 
 [[package]]
 name = "solana-udp-client"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "async-trait",
  "solana-connection-cache",
@@ -8105,8 +8105,8 @@ dependencies = [
 
 [[package]]
 name = "solana-unified-scheduler-logic"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "assert_matches",
  "solana-clock",
@@ -8120,11 +8120,11 @@ dependencies = [
 
 [[package]]
 name = "solana-version"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-feature-set",
- "rand 0.9.4",
+ "rand 0.9.5",
  "semver",
  "serde",
  "solana-sanitize",
@@ -8133,8 +8133,8 @@ dependencies = [
 
 [[package]]
 name = "solana-vote"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "log",
  "serde",
@@ -8184,8 +8184,8 @@ dependencies = [
 
 [[package]]
 name = "solana-vote-program"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "agave-feature-set",
  "bincode",
@@ -8221,8 +8221,8 @@ dependencies = [
 
 [[package]]
 name = "solana-zk-elgamal-proof-program"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "bytemuck",
  "solana-instruction",
@@ -8250,7 +8250,7 @@ dependencies = [
  "merlin",
  "num-derive",
  "num-traits",
- "rand 0.8.6",
+ "rand 0.8.7",
  "serde",
  "serde_derive",
  "serde_json",
@@ -8285,7 +8285,7 @@ dependencies = [
  "merlin",
  "num-derive",
  "num-traits",
- "rand 0.8.6",
+ "rand 0.8.7",
  "serde",
  "serde_derive",
  "serde_json",
@@ -8305,17 +8305,17 @@ dependencies = [
 
 [[package]]
 name = "solana-zk-token-proof-program"
-version = "4.1.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=d0c32ce410c9bd97cf976ae8124abbd96a030101#d0c32ce410c9bd97cf976ae8124abbd96a030101"
+version = "4.1.2"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=31086c97670a80e136342241085643028415ed89#31086c97670a80e136342241085643028415ed89"
 dependencies = [
  "solana-program-runtime",
 ]
 
 [[package]]
 name = "spin"
-version = "0.9.8"
+version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6980e8d7511241f8acf4aebddbb1ff938df5eebe98691418c4468d0b72a96a67"
+checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "spki"
@@ -8358,7 +8358,7 @@ checksum = "d9e8418ea6269dcfb01c712f0444d2c75542c04448b480e87de59d2865edc750"
 dependencies = [
  "quote",
  "spl-discriminator-syn",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -8370,7 +8370,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "sha2 0.10.9",
- "syn 2.0.118",
+ "syn 2.0.119",
  "thiserror 1.0.69",
 ]
 
@@ -8584,7 +8584,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -8612,9 +8612,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "2.0.118"
+version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b9ae57f904213ebb649ce6895b8a66c66f0203b9319718f69a5612a065b1422"
+checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8638,7 +8638,7 @@ checksum = "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -8649,9 +8649,9 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "tar"
-version = "0.4.45"
+version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22692a6476a21fa75fdfc11d452fda482af402c008cdbaf3476414e122040973"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
 dependencies = [
  "filetime",
  "libc",
@@ -8703,7 +8703,7 @@ checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -8714,14 +8714,14 @@ checksum = "ebc4ee7f67670e9b64d05fa4253e753e016c6c95ff35b89b7941d6b856dec1d5"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
 name = "thread_local"
-version = "1.1.9"
+version = "1.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f60246a4944f24f6e018aa17cdeffb7818b76356965d03b07d6a9886e8962185"
+checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
 ]
@@ -8747,9 +8747,9 @@ dependencies = [
 
 [[package]]
 name = "tikv-jemallocator"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cec5ff18518d81584f477e9bfdf957f5bb0979b0bac3af4ca30b5b3ae2d2865"
+checksum = "0359b4327f954e0567e69fb191cf1436617748813819c94b8cd4a431422d053a"
 dependencies = [
  "libc",
  "tikv-jemalloc-sys",
@@ -8797,9 +8797,9 @@ dependencies = [
 
 [[package]]
 name = "tinyvec"
-version = "1.11.0"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e61e67053d25a4e82c844e8424039d9745781b3fc4f32b8d55ed50f5f667ef3"
+checksum = "bb4ebadaa0af04fab11ae01eb5f9fdb5f9c5b875506e210e71c07873528baa7f"
 dependencies = [
  "tinyvec_macros",
 ]
@@ -8812,9 +8812,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.52.3"
+version = "1.53.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fc7f01b389ac15039e4dc9531aa973a135d7a4135281b12d7c1bc79fd57fffe"
+checksum = "d988bcd52dbe076d3d46903332f58c912b87a2c49b1428419a5845154762ffee"
 dependencies = [
  "bytes",
  "libc",
@@ -8829,13 +8829,13 @@ dependencies = [
 
 [[package]]
 name = "tokio-macros"
-version = "2.7.0"
+version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "385a6cb71ab9ab790c5fe8d67f1645e6c450a7ce006a33de03daa956cf70a496"
+checksum = "6328af13490e73a9b4694030fafd93f8c8c6a9dede33e821c3fc63eddf8042ba"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -8910,9 +8910,9 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
-version = "0.25.12+spec-1.1.0"
+version = "0.25.13+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2153edc6955a6c354fad8f5efd38b6a8769bdccf9fe50f8e1329f81b0baa5d7"
+checksum = "6975367e4d2ef766d86af01ffad14b622fecc8d4357a998fbc4deb6e9bacaf9b"
 dependencies = [
  "indexmap",
  "toml_datetime",
@@ -8968,7 +8968,7 @@ dependencies = [
  "prettyplease",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -8993,7 +8993,7 @@ dependencies = [
  "prost-build",
  "prost-types",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
  "tempfile",
  "tonic-build",
 ]
@@ -9024,7 +9024,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
 dependencies = [
  "async-compression",
- "bitflags 2.13.0",
+ "bitflags 2.13.1",
  "bytes",
  "futures-core",
  "futures-util",
@@ -9072,7 +9072,7 @@ checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -9137,7 +9137,7 @@ dependencies = [
  "http",
  "httparse",
  "log",
- "rand 0.9.4",
+ "rand 0.9.5",
  "rustls",
  "rustls-pki-types",
  "sha1",
@@ -9365,7 +9365,7 @@ dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
  "wasm-bindgen-shared",
 ]
 
@@ -9489,7 +9489,7 @@ dependencies = [
  "darling",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -9513,7 +9513,7 @@ checksum = "053e2e040ab57b9dc951b72c264860db7eb3b0200ba345b4e4c3b14f67855ddf"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -9524,7 +9524,7 @@ checksum = "3f316c4a2570ba26bbec722032c4099d8c8bc095efccdc15688708623367e358"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -9644,9 +9644,9 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "winnow"
-version = "1.0.3"
+version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0592e1c9d151f854e6fd382574c3a0855250e1d9b2f99d9281c6e6391af352f1"
+checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
 dependencies = [
  "memchr",
 ]
@@ -9718,28 +9718,28 @@ checksum = "de844c262c8848816172cef550288e7dc6c7b7814b4ee56b3e1553f275f1858e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
  "synstructure",
 ]
 
 [[package]]
 name = "zerocopy"
-version = "0.8.53"
+version = "0.8.54"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75726053136156d419e285b9b7eddaaea9e3fea6ce32eed44a89901f0bd98de1"
+checksum = "b7cbbc0a705a0fd05cc3676525980d2bf5a9bc4adac6d6475209a7887cf59d19"
 dependencies = [
  "zerocopy-derive",
 ]
 
 [[package]]
 name = "zerocopy-derive"
-version = "0.8.53"
+version = "0.8.54"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4714fd92cf900833d49538023a9b3915155210801d1c1169eba513b2addefd71"
+checksum = "e2e817b7b52d0c7358d3246da9d69935ebb18116b2b102b4230dac079b4862f5"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -9759,7 +9759,7 @@ checksum = "11532158c46691caf0f2593ea8358fed6bbf68a0315e80aae9bd41fbade684a1"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
  "synstructure",
 ]
 
@@ -9780,7 +9780,7 @@ checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -9813,14 +9813,14 @@ checksum = "625dc425cab0dca6dc3c3319506e6593dcb08a9f387ea3b284dbd52a92c40555"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 2.0.119",
 ]
 
 [[package]]
 name = "zmij"
-version = "1.0.21"
+version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zstd"

@@ -8,6 +8,16 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-07-18
+
+- **Opened and locally verified the isolated `wip-deps-upgrade` Agave 4.1.2
+  experiment** — published `BlockMachineHQ/agave` branch
+  `bm-4.1.2-shred-exports` at `31086c97` (upstream `v4.1.2` plus the unchanged
+  25-line recovery export), advanced compatible direct dependencies, and passed
+  249 locked tests, all-target check, clippy `-D warnings`, duplicate-tree audit,
+  and both allocator release builds with no bm source changes; no host soak or
+  live fidelity claim → [migration notes](../design/agave-4.1-migration.md)
+
 ## 2026-07-17
 
 - **Removed the unrequested hard-coded 24 h process watchdog and launched a
