@@ -10,6 +10,12 @@ compact live-status page.
 
 ## 2026-07-19
 
+- **Consolidated the Yellowstone/processed-replayer prototype stack into archived
+  attempt 1** — `archive/spec-replayer-attempt-1 @ f30f71d` preserves the
+  confirmed-stream milestone `c2934cd` and all 19 descendant processed-replay and
+  StakesCache experiment commits; the two former local and origin `wip` refs are
+  retired with no rebase, squash, integration, or validation claim →
+  [audit §6](2026-07-13-full-implementation-audit.md#6-branch-matrix-and-salvage)
 - **Consolidated local bm and Agave worktrees onto their current baselines** —
   preserved `wip-safe-core-hardening @ e6cfb84` locally and on `origin`, retired
   its worktree plus the integrated dependency-upgrade worktree, removed all three

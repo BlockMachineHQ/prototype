@@ -18,8 +18,7 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `wip-core` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`; unchanged by the epoch integration. Cold fresh-download + 8 h-cap tip-hold soak passed on artifact `e4ffaf36…`; P0-2 and the remaining core/main gates stay open. |
 | `wip-safe-core-hardening` | `e6cfb84` | 4.1.1 | **Preserved unmerged hardening reference.** H1a carries six malformed-state regression tests; the unvalidated H1b follow-on is committed and pushed, its dedicated worktree is removed, and none of this work is included in `wip`. |
-| `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
-| `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
+| `archive/spec-replayer-attempt-1` | `f30f71d` | — | **Archived attempt 1.** Preserves the full stacked prototype: confirmed-stream milestone `c2934cd` plus 19 processed-replay/StakesCache experiment commits. Reference only; do not merge wholesale; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | `52b23b8` | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
@@ -291,8 +290,9 @@ commit IDs and local convenience refs may remain in the evidence trail. The
 separate `wip-safe-core-hardening` line is preserved locally and on `origin` at
 `e6cfb84`: H1a is regression-tested, the H1b follow-on is explicitly unvalidated,
 and its dedicated worktree is removed. It is not part of the epoch promotion.
-The two Yellowstone reference branches remain intact pending their later salvage
-or replacement.
+The stacked Yellowstone/processed-replayer prototype is preserved as the single
+`archive/spec-replayer-attempt-1` branch; its two former active refs are retired.
+It remains reference/salvage material, not an integration candidate.
 
 **The replay-seal candidate is promoted through `wip-core` into `wip` by
 fast-forward.** Promotion base `5b526e4` carries tested implementation `36bcc0d`:
@@ -657,11 +657,13 @@ Detailed plans and validation targets live in the linked docs.
   fail closed; Alpenglow remains explicitly unsupported →
   `docs/design/epoch-boundary-replay.md` +
   [core-before-epoch plan](docs/reports/2026-07-13-core-before-epoch-plan.md).
-- **`wip-yellowstone`** (branch after core soaks): Yellowstone-surface egress over
-  the `seal_slot` tap (seal precedes exact reconciliation, so verified output must
-  gate each slot on an exact match or maintain a separate contiguous verified
-  frontier; the highest-match gauge is not a release watermark) →
-  `docs/design/bm-stream-egress.md` (surface superseded; mechanisms inherited).
+- **Future Yellowstone serving line** (cut fresh after core/replayer gates):
+  Yellowstone-surface egress over the `seal_slot` tap (seal precedes exact
+  reconciliation, so verified output must gate each slot on an exact match or
+  maintain a separate contiguous verified frontier; the highest-match gauge is
+  not a release watermark). Attempt 1 is preserved at
+  `archive/spec-replayer-attempt-1` → `docs/design/bm-stream-egress.md` (surface
+  superseded; mechanisms inherited).
 - **SIMD-0232 `custom_commission_collector`** — port only if a soak shows it
   active (fail-loud guard until then) → `docs/design/agave-4.1-migration.md`.
 - **Upstream a `Bank`-free FEC `recover` to anza** → retire the agave fork.
