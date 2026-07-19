@@ -10,6 +10,12 @@ compact live-status page.
 
 ## 2026-07-19
 
+- **Consolidated local bm and Agave worktrees onto their current baselines** —
+  preserved `wip-safe-core-hardening @ e6cfb84` locally and on `origin`, retired
+  its worktree plus the integrated dependency-upgrade worktree, removed all three
+  clean version-specific Agave worktrees, and made the sole Agave checkout
+  `bm-4.1.2-shred-exports @ 31086c97` tracking `bm-fork` →
+  [migration notes](../design/agave-4.1-migration.md)
 - **Promoted the locally verified Agave 4.1.2 dependency baseline into `wip` by
   fast-forward** — code milestone `72d5fec` advances the full Agave stack and
   compatible direct dependencies without bm source changes; all recorded local

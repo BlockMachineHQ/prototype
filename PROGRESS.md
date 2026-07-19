@@ -17,7 +17,7 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `wip` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The locally verified dependency upgrade is integrated by fast-forward.** The entire Agave stack and compatible direct dependencies compile without bm source adaptation; 249 locked tests, all-target check, clippy `-D warnings`, duplicate-tree audit, and both allocator release builds pass locally. The guarded multi-epoch candidate remains live-boundary-unmatched, and 4.1.2 has no host soak or live bank-hash evidence. |
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `wip-core` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`; unchanged by the epoch integration. Cold fresh-download + 8 h-cap tip-hold soak passed on artifact `e4ffaf36…`; P0-2 and the remaining core/main gates stay open. |
-| `wip-safe-core-hardening` | `2b0a492` | 4.1.1 | **Active local-only hardening line, deliberately separate from this promotion.** H1a carries six malformed-state regression tests; its worktree also has uncommitted follow-on edits that are not included in `wip`. |
+| `wip-safe-core-hardening` | `e6cfb84` | 4.1.1 | **Preserved unmerged hardening reference.** H1a carries six malformed-state regression tests; the unvalidated H1b follow-on is committed and pushed, its dedicated worktree is removed, and none of this work is included in `wip`. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
 | `wip-yellowstone-processed` | `f30f71d` | — | Reference only (+19: processed speculation, StakesCache experiments). Do not merge; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | `52b23b8` | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
@@ -25,17 +25,19 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 ## NOW
 
 **The Agave 4.1.2 dependency baseline is integrated into `wip` without changing
-bm source.** The bm worktree is
-`/Users/aniket/Projects/BlockMachine/prototype-deps-upgrade`; the separate Agave
-worktree is `/Users/aniket/Projects/Solana/agave-4.1.2-bm`. The published fork
-branch `bm-4.1.2-shred-exports` at `31086c97` is upstream `v4.1.2` plus only the
-existing 25-line Bank-free `shred::recover` export. Compatible direct updates are
+bm source.** The live bm checkout is
+`/Users/aniket/Projects/BlockMachine/prototype` on `wip`; the sole local Agave
+checkout is `/Users/aniket/Projects/Solana/agave` on fork branch
+`bm-4.1.2-shred-exports` at `31086c97`, tracking `bm-fork`. That commit is upstream
+`v4.1.2` plus only the existing 25-line Bank-free `shred::recover` export. The
+isolated dependency-upgrade and version-specific Agave worktrees were removed
+after their refs were preserved. Compatible direct updates are
 `tikv-jemallocator 0.6.1`, `anyhow 1.0.103`, `rand 0.9.5`, `memmap2 0.9.11`,
 `bytemuck 1.25.1`, `crossbeam-channel 0.5.16`, `crossbeam-epoch 0.9.20`, and
 `tar 0.4.46`; incompatible serialization/network major bumps remain out. Local
 gates pass: 249 locked tests, locked all-target check, clippy `-D warnings`,
 `cargo tree -d`, and default-jemalloc plus system-allocator release builds. A
-standalone Agave-worktree check was host-blocked before Rust validation by the
+standalone Agave source check was host-blocked before Rust validation by the
 local arm64 `protobuf-src` native link, while the bm gates compiled the patched
 `solana-ledger 4.1.2` and passed both FEC-recovery tests. This is local build/test
 evidence only, not a soak or fidelity claim. Repository-wide `cargo fmt --all
@@ -286,10 +288,11 @@ open.
 the local pre-rebase backup were deleted without archive tags after their
 selected work reached `wip`; their dedicated worktrees were removed. Historical
 commit IDs and local convenience refs may remain in the evidence trail. The
-separate local-only `wip-safe-core-hardening` line remains active at `2b0a492`
-with additional uncommitted follow-on work; it is not part of the epoch
-promotion. The two Yellowstone reference branches remain intact pending their
-later salvage or replacement.
+separate `wip-safe-core-hardening` line is preserved locally and on `origin` at
+`e6cfb84`: H1a is regression-tested, the H1b follow-on is explicitly unvalidated,
+and its dedicated worktree is removed. It is not part of the epoch promotion.
+The two Yellowstone reference branches remain intact pending their later salvage
+or replacement.
 
 **The replay-seal candidate is promoted through `wip-core` into `wip` by
 fast-forward.** Promotion base `5b526e4` carries tested implementation `36bcc0d`:

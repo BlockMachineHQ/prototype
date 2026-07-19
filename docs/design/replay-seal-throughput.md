@@ -62,8 +62,8 @@ measured), DAG-calc, post-commit housekeeping.
 
 ## The agave 4.1.1 re-audit: what bm still lacks that agave ships
 
-Reference worktree `/Users/aniket/Projects/Solana/agave-4.1`
-(`bm-4.1-shred-exports` @ `d0c32ce4`).
+Reference revision `BlockMachineHQ/agave:bm-4.1-shred-exports` @ `d0c32ce4`;
+the former dedicated local worktree has been retired.
 
 1. **Per-TRANSACTION scheduler granularity.** agave's unified scheduler takes
    "new tasks (= transactions)" (`unified-scheduler-logic/src/lib.rs:3-7`);

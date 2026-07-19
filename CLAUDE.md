@@ -81,8 +81,9 @@ per-branch commits + state live in the **PROGRESS.md branch table**.
   The epoch boundary is a known unsupported edge in core and must be explicit/safe,
   not silently treated as success.
 - **`wip-<feature>`** — **implementation + design-in-progress** for one feature
-  line (for example the active local-only `wip-safe-core-hardening` or a future
-  `wip-yellowstone` serving line). Retired examples: `wip-core-epoch`, `wip-storage`,
+  line (for example a future `wip-yellowstone` serving line). The unmerged
+  `wip-safe-core-hardening` work is preserved remotely without a dedicated
+  worktree. Retired examples: `wip-core-epoch`, `wip-storage`,
   `wip-wire`, `wip-replay-optimize`. Carries the design doc under `docs/design/`
   and the code until it's ready to merge into `wip`. Deleted once fully merged
   (or, if superseded, once anything worth salvaging has been — `wip-wire`'s
@@ -612,13 +613,11 @@ Prose docs live under `docs/`:
   `2026-07-14-replay-seal-core-rebase-audit.md`.
 
 Before re-implementing any pipeline stage, **read the agave source first**. The
-agave tree is at `/Users/aniket/Projects/Solana/agave` (a full checkout, incl.
-`unified-scheduler-logic`/`-pool`, `svm`, `accounts-db`, `runtime`). For this 4.1.2
-candidate the reference lives in the worktree
-`/Users/aniket/Projects/Solana/agave-4.1.2-bm` on fork branch
-`bm-4.1.2-shred-exports` @ `31086c97` (upstream `v4.1.2` plus the one
-shred-exports commit), and the crates bm actually builds come from that same
-`BlockMachineHQ/agave` fork branch — see
+sole local agave checkout is `/Users/aniket/Projects/Solana/agave` (a full tree,
+incl. `unified-scheduler-logic`/`-pool`, `svm`, `accounts-db`, `runtime`) on fork
+branch `bm-4.1.2-shred-exports` @ `31086c97` (upstream `v4.1.2` plus the one
+shred-exports commit), tracking `bm-fork`. The crates bm actually builds come from
+that same `BlockMachineHQ/agave` fork branch — see
 `docs/design/agave-4.1-migration.md`. (The old standalone pipeline-map documents
 `gossip_to_accounts_pipeline.md` / `shred_ingestion_pipeline.md` are no longer on
 disk — 2026-07-09 audit; restore them or rely on the source + `docs/reference/`.)
