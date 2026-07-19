@@ -82,8 +82,8 @@ per-branch commits + state live in the **PROGRESS.md branch table**.
   not silently treated as success.
 - **`wip-<feature>`** — **implementation + design-in-progress** for one feature
   line (for example a future `wip-yellowstone` serving line). The unmerged
-  `wip-safe-core-hardening` work is preserved remotely without a dedicated
-  worktree. Retired examples: `wip-core-epoch`, `wip-storage`,
+  safe-core hardening work is preserved at `archive/core-hardening` without a
+  dedicated worktree. Retired examples: `wip-core-epoch`, `wip-storage`,
   `wip-wire`, `wip-replay-optimize`. Carries the design doc under `docs/design/`
   and the code until it's ready to merge into `wip`. Deleted once fully merged
   (or, if superseded, once anything worth salvaging has been — `wip-wire`'s

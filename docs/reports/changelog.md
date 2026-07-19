@@ -10,6 +10,12 @@ compact live-status page.
 
 ## 2026-07-19
 
+- **Archived the unmerged core-hardening reference** —
+  `archive/core-hardening @ e6cfb84` preserves the complete three-commit H0/H1a/H1b
+  line, including H1a's six regression-tested malformed-state fixes and the
+  explicitly unvalidated H1b follow-on; the former local and origin
+  `wip-safe-core-hardening` refs are retired with no history rewrite or integration
+  claim → [status](../../PROGRESS.md)
 - **Consolidated the Yellowstone/processed-replayer prototype stack into archived
   attempt 1** — `archive/spec-replayer-attempt-1 @ f30f71d` preserves the
   confirmed-stream milestone `c2934cd` and all 19 descendant processed-replay and

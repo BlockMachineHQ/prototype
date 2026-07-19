@@ -17,7 +17,7 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `wip` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The locally verified dependency upgrade is integrated by fast-forward.** The entire Agave stack and compatible direct dependencies compile without bm source adaptation; 249 locked tests, all-target check, clippy `-D warnings`, duplicate-tree audit, and both allocator release builds pass locally. The guarded multi-epoch candidate remains live-boundary-unmatched, and 4.1.2 has no host soak or live bank-hash evidence. |
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `wip-core` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`; unchanged by the epoch integration. Cold fresh-download + 8 h-cap tip-hold soak passed on artifact `e4ffaf36…`; P0-2 and the remaining core/main gates stay open. |
-| `wip-safe-core-hardening` | `e6cfb84` | 4.1.1 | **Preserved unmerged hardening reference.** H1a carries six malformed-state regression tests; the unvalidated H1b follow-on is committed and pushed, its dedicated worktree is removed, and none of this work is included in `wip`. |
+| `archive/core-hardening` | `e6cfb84` | 4.1.1 | **Archived unmerged hardening reference.** Preserves the H0 design/status commit, H1a's six malformed-state regression tests, and the explicitly unvalidated H1b follow-on. No dedicated worktree; none of this work is included in `wip`. |
 | `archive/spec-replayer-attempt-1` | `f30f71d` | — | **Archived attempt 1.** Preserves the full stacked prototype: confirmed-stream milestone `c2934cd` plus 19 processed-replay/StakesCache experiment commits. Reference only; do not merge wholesale; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | `52b23b8` | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
@@ -67,7 +67,8 @@ the locked all-target check, `-D warnings` clippy, changed-file rustfmt,
 default-jemalloc and system-control release builds, metadata, and
 `git diff --check`. This integration
 does **not** claim a live boundary match, close P0-6, satisfy the wip→main matrix,
-or transfer the separate `wip-safe-core-hardening` work. The fully merged
+or transfer the separate hardening work now preserved at
+`archive/core-hardening`. The fully merged
 `wip-core-epoch` branch is retired after the fast-forward →
 [promotion record](docs/reports/2026-07-15-epoch-wip-integration-promotion.md).
 
@@ -287,9 +288,10 @@ open.
 the local pre-rebase backup were deleted without archive tags after their
 selected work reached `wip`; their dedicated worktrees were removed. Historical
 commit IDs and local convenience refs may remain in the evidence trail. The
-separate `wip-safe-core-hardening` line is preserved locally and on `origin` at
-`e6cfb84`: H1a is regression-tested, the H1b follow-on is explicitly unvalidated,
-and its dedicated worktree is removed. It is not part of the epoch promotion.
+separate hardening line is preserved locally and on `origin` as
+`archive/core-hardening @ e6cfb84`: H1a is regression-tested, the H1b follow-on
+is explicitly unvalidated, and its dedicated worktree is removed. It is not
+part of the epoch promotion.
 The stacked Yellowstone/processed-replayer prototype is preserved as the single
 `archive/spec-replayer-attempt-1` branch; its two former active refs are retired.
 It remains reference/salvage material, not an integration candidate.
