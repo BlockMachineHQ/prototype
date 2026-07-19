@@ -10,6 +10,7 @@ compact live-status page.
 
 ## 2026-07-19
 
+- **Retired the `wip-core` branch (local + `origin`)** — it was a full ancestor of `wip-spec-replay` (which carries its 4.1.1 docs head), so deletion lost no work; its open stabilization gates (fresh cold start, catch-up, tip hold, repair-only recovery, clean resume, fault-injection matrix, CI) now live solely in the PROGRESS.md wip→main promotion matrix → [status](../../PROGRESS.md)
 - **Archived the unmerged core-hardening reference** —
   `archive/core-hardening @ e6cfb84` preserves the complete three-commit H0/H1a/H1b
   line, including H1a's six regression-tested malformed-state fixes and the

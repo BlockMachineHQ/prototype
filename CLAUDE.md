@@ -74,12 +74,13 @@ per-branch commits + state live in the **PROGRESS.md branch table**.
   contains an explicit early-promotion override and is not fully gated; the open
   matrix in PROGRESS.md remains the bar for restoring trustworthy-baseline status.
 - **`wip`** — **the integration baseline.** Not automatically the next promotion
-  candidate.
-- **`wip-core`** — **the stabilization target.** Cut from `wip`. It must prove fresh
-  cold start, catch-up, tip hold, repair-only recovery, clean resume, and all landed
-  plain-replay optimizations with `mismatched=0` (gates + backlog in PROGRESS.md).
-  The epoch boundary is a known unsupported edge in core and must be explicit/safe,
-  not silently treated as success.
+  candidate. The open stabilization work (fresh cold start, catch-up, tip hold,
+  repair-only recovery, clean resume, the fault-injection matrix, and CI) is
+  tracked by the **wip→main promotion gates in PROGRESS.md**; there is no longer
+  a separate `wip-core` stabilization branch (retired 2026-07-19 — it was a full
+  ancestor of `wip-spec-replay`, which carries its docs head). The epoch boundary
+  is a known unsupported edge and must be explicit/safe, not silently treated as
+  success.
 - **`wip-<feature>`** — **implementation + design-in-progress** for one feature
   line (for example a future `wip-yellowstone` serving line). The unmerged
   safe-core hardening work is preserved at `archive/core-hardening` without a

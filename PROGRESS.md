@@ -9,6 +9,12 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 **Last updated:** 2026-07-19.
 
+**`wip-core` is retired (2026-07-19).** It was a full ancestor of
+`wip-spec-replay` (which carries its 4.1.1 docs head), so deleting it lost no
+work. Its open stabilization gates (fresh cold start, catch-up, tip hold,
+repair-only recovery, clean resume, the fault-injection matrix, and CI) now live
+solely in the **Promotion gates (wip → main)** matrix below.
+
 ## Branches
 
 | Branch | Code milestone | Agave | Role / state |
@@ -16,7 +22,6 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The locally verified dependency upgrade is integrated by fast-forward.** The entire Agave stack and compatible direct dependencies compile without bm source adaptation; 249 locked tests, all-target check, clippy `-D warnings`, duplicate-tree audit, and both allocator release builds pass locally. The guarded multi-epoch candidate remains live-boundary-unmatched, and 4.1.2 has no host soak or live bank-hash evidence. |
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
-| `wip-core` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`; unchanged by the epoch integration. Cold fresh-download + 8 h-cap tip-hold soak passed on artifact `e4ffaf36…`; P0-2 and the remaining core/main gates stay open. |
 | `archive/core-hardening` | `e6cfb84` | 4.1.1 | **Archived unmerged hardening reference.** Preserves the H0 design/status commit, H1a's six malformed-state regression tests, and the explicitly unvalidated H1b follow-on. No dedicated worktree; none of this work is included in `wip`. |
 | `archive/spec-replayer-attempt-1` | `f30f71d` | — | **Archived attempt 1.** Preserves the full stacked prototype: confirmed-stream milestone `c2934cd` plus 19 processed-replay/StakesCache experiment commits. Reference only; do not merge wholesale; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | `52b23b8` | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
@@ -353,7 +358,7 @@ mid-stream (`epochs=[1001, 1002]`), catch-up to `lag=0` pacing the cluster with
 no dirty marker) at slot `432714812`, and a warm resume that reused the store,
 restored the pending oracle state, and continued without divergence
 ([report](docs/reports/2026-07-14-core-norpc-integration-soak.md)). The full
-`wip-core` promotion matrix (multi-hour hold, repair-only recovery, the
+wip→main promotion matrix (multi-hour hold, repair-only recovery, the
 persistence-step/Nth-write fault matrix, CI suite) still remains.
 
 **Verified gossip votes now supplement the fork-choice gate; launch smoke and a
@@ -573,9 +578,12 @@ run report) and run the §10 gates.
 
 ## Promotion gates (wip → main)
 
-From [audit §10](docs/reports/2026-07-13-full-implementation-audit.md) —
-`wip-core` entered `wip` under the explicit early-integration override recorded
-above, not by satisfying this matrix.
+From [audit §10](docs/reports/2026-07-13-full-implementation-audit.md) — the
+core line entered `wip` under the explicit early-integration override recorded
+above, not by satisfying this matrix. Since the `wip-core` branch was retired
+(2026-07-19), this matrix is the sole owner of the open core-stabilization gates
+(fresh cold start, catch-up, tip hold, repair-only recovery, clean resume, the
+fault-injection matrix, and CI).
 
 **`wip` was fast-forwarded into `main` on 2026-07-15 under an explicit
 operator override, with this matrix NOT satisfied.** Gates #3 and #4 have
