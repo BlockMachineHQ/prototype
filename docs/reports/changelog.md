@@ -10,6 +10,7 @@ compact live-status page.
 
 ## 2026-07-19
 
+- **Launched the fresh `wip @ 509a5b1` cold epoch-crossing soak on `ssh snapshot`** — cleaned the host (wiped the 522G `m55-acc56a4` store, old bins, stale logs, and all legacy script harnesses; kept jito proxy + repo), rebuilt bm fresh (binary sha256 `5245d600…0fb387`), and started a timer-free wiped Jito-ingress cold run in tmux `wip-soak` (no watchdog/self-kill/auto-restart) to ride catch-up into the next crossing; promotion candidate for `wip → main` after a clean boundary → [status](../../PROGRESS.md)
 - **Retired the `wip-core` branch (local + `origin`)** — it was a full ancestor of `wip-spec-replay` (which carries its 4.1.1 docs head), so deletion lost no work; its open stabilization gates (fresh cold start, catch-up, tip hold, repair-only recovery, clean resume, fault-injection matrix, CI) now live solely in the PROGRESS.md wip→main promotion matrix → [status](../../PROGRESS.md)
 - **Archived the unmerged core-hardening reference** —
   `archive/core-hardening @ e6cfb84` preserves the complete three-commit H0/H1a/H1b

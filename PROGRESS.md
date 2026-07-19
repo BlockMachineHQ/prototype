@@ -48,19 +48,24 @@ evidence only, not a soak or fidelity claim. Repository-wide `cargo fmt --all
 --check` remains red on five unchanged baseline Rust files; the dependency update
 changes no `.rs` files and `git diff --check` passes.
 
-**A timer-free fresh host run is active on `ssh snapshot`.** The artifact is
-runtime-code-identical to the shutdown-only change landed here on `wip` base
-`135c0e4`; the affected files are `bin/bm/src/main.rs`,
-`lib/replay/src/feed.rs`, and `lib/replay/src/overlay.rs`. Binary SHA-256:
-`a40cef7b0634c456449a9e71b6ed6c8bc9915cc98184d597e4c3dddb7ed08a34`.
-It started a wiped Jito-ingress cold run at 2026-07-17 09:16:40 UTC in tmux
-`bm-clean-no-watchdog` with 8 GiB read cache. The first phase-9 sample covered
-slots `433455363..=433461203`: `5,813 computed = 5,809 matched/reconciled + 4
-pending`, `mismatched=0` among reconciled slots, computed-unreconciled=0, all
-channel-drop counters=0, and prefetch-faults=0. This is an active-run sample,
-not boundary evidence; the process has no timer deadline and may stop only by
-operator signal or an orderly/fatal replay halt. Log:
-`/home/sol/logs/bm/wip-clean-135c0e4-no-watchdog-20260717T091612Z.log`.
+**A timer-free fresh `wip` cold soak is active on `ssh snapshot` — the
+epoch-crossing promotion soak.** The host was cleaned (the prior 522G
+`m55-acc56a4` spec-replay store, old bins, stale logs, and all legacy
+`/home/sol` + `/tmp` script harnesses removed; only the jito proxy and the repo
+kept), the repo checked out to `wip @ 509a5b1` (runtime code == `42b697a`
+"remove hard-coded runtime watchdog" + docs), and the binary rebuilt fresh.
+Binary `/home/sol/bins/bm-wip-509a5b1`, SHA-256:
+`5245d6007a0aa5fabe3dd51d977edb3a5675a7af21f3d61de2903175d80fb387`. It started a
+wiped Jito-ingress cold run at 2026-07-19 15:07:02 UTC in tmux `wip-soak` with
+8 GiB read cache, fresh store `/home/sol/.blockmachine/wip-509a5b1`,
+`GOSSIP_HOST=152.53.86.48:8002`. **No watchdog, no timer, no auto-restart** — the
+code is timer-free (verified: the only `process::exit` is the fatal-divergence
+path; every "watchdog"/"deadline" is snapshot-download kbps floor or gossip
+bootstrap). It runs catch-up into the next epoch crossing and stops only on
+operator signal or an orderly/fatal replay halt. The intent is to promote
+`wip → main` after a clean boundary crossing (`mismatched=0` among reconciled,
+no fatal halt). Not yet boundary evidence. Log:
+`/home/sol/logs/bm/wip-509a5b1.log`.
 
 **The guarded epoch candidate is promoted into `wip` by fast-forward under an
 explicit early-integration override.** Promotion code milestone `3bc4625`
