@@ -7,15 +7,15 @@ first). Facts live once: *status* here, *mechanisms/how-to-operate* in
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
-**Last updated:** 2026-07-18.
+**Last updated:** 2026-07-19.
 
 ## Branches
 
 | Branch | Code milestone | Agave | Role / state |
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
-| `wip` | `3bc4625` | 4.1.1 (fork `bm-4.1-shred-exports @ d0c32ce4`) | **Guarded multi-epoch replay integrated by fast-forward under an explicit early-integration override.** Runtime now has no automatic watchdog. Deterministic N→N+1→restart→N+2 coverage passes; no boundary hash has matched live, so P0-6 and the main gates remain open. |
-| `wip-deps-upgrade` | 4.1.2 dependency candidate | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Isolated dependency-upgrade experiment off `wip`.** The entire Agave stack and compatible direct dependencies compile without source adaptation; 249 locked tests, all-target check, clippy `-D warnings`, duplicate-tree audit, and both allocator release builds pass locally. No host soak or live bank-hash evidence. |
+| `wip` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The locally verified dependency upgrade is integrated by fast-forward.** The entire Agave stack and compatible direct dependencies compile without bm source adaptation; 249 locked tests, all-target check, clippy `-D warnings`, duplicate-tree audit, and both allocator release builds pass locally. The guarded multi-epoch candidate remains live-boundary-unmatched, and 4.1.2 has no host soak or live bank-hash evidence. |
+| `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `wip-core` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`; unchanged by the epoch integration. Cold fresh-download + 8 h-cap tip-hold soak passed on artifact `e4ffaf36…`; P0-2 and the remaining core/main gates stay open. |
 | `wip-safe-core-hardening` | `2b0a492` | 4.1.1 | **Active local-only hardening line, deliberately separate from this promotion.** H1a carries six malformed-state regression tests; its worktree also has uncommitted follow-on edits that are not included in `wip`. |
 | `wip-yellowstone` | `c2934cd` | — | Reference only (+7: confirmed-stream prototype). Do not merge. |
@@ -24,8 +24,8 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 ## NOW
 
-**The isolated `wip-deps-upgrade` worktree advances the dependency baseline to
-Agave 4.1.2 without changing bm source.** The bm worktree is
+**The Agave 4.1.2 dependency baseline is integrated into `wip` without changing
+bm source.** The bm worktree is
 `/Users/aniket/Projects/BlockMachine/prototype-deps-upgrade`; the separate Agave
 worktree is `/Users/aniket/Projects/Solana/agave-4.1.2-bm`. The published fork
 branch `bm-4.1.2-shred-exports` at `31086c97` is upstream `v4.1.2` plus only the
@@ -39,8 +39,8 @@ standalone Agave-worktree check was host-blocked before Rust validation by the
 local arm64 `protobuf-src` native link, while the bm gates compiled the patched
 `solana-ledger 4.1.2` and passed both FEC-recovery tests. This is local build/test
 evidence only, not a soak or fidelity claim. Repository-wide `cargo fmt --all
---check` remains red on five unchanged baseline Rust files; this dependency-only
-branch changes no `.rs` files and `git diff --check` passes.
+--check` remains red on five unchanged baseline Rust files; the dependency update
+changes no `.rs` files and `git diff --check` passes.
 
 **A timer-free fresh host run is active on `ssh snapshot`.** The artifact is
 runtime-code-identical to the shutdown-only change landed here on `wip` base

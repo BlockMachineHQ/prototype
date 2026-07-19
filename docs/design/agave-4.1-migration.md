@@ -1,7 +1,7 @@
 # Design: agave 4.0.0-beta.7 → 4.1.1 migration
 
-> **4.1.2 maintenance update (2026-07-18):** isolated branch
-> `wip-deps-upgrade` advances the full Agave stack to 4.1.2 from published fork
+> **4.1.2 maintenance update (2026-07-19):** integrated into `wip` from
+> `wip-deps-upgrade`, advancing the full Agave stack to 4.1.2 from published fork
 > branch `bm-4.1.2-shred-exports @ 31086c97` (upstream `v4.1.2 @ 182084b8` plus
 > the unchanged 25-line Bank-free `shred::recover` export). The bm and Agave
 > worktrees are respectively `prototype-deps-upgrade` and `agave-4.1.2-bm`.
@@ -14,9 +14,9 @@
 > standalone Agave-worktree check was host-blocked by the local arm64
 > `protobuf-src` native link, but bm's gates compile the patched
 > `solana-ledger 4.1.2` and exercise both FEC-recovery tests. No host soak or live
-> fidelity evidence exists for this candidate. Repository-wide `cargo fmt --all
-> --check` remains red on five unchanged baseline Rust files; this branch changes
-> no `.rs` files and `git diff --check` passes.
+> fidelity evidence exists for this baseline. Repository-wide `cargo fmt --all
+> --check` remains red on five unchanged baseline Rust files; the dependency
+> update changes no `.rs` files and `git diff --check` passes.
 
 **Branch:** landed on `wip` (the `wip-replay-4.1` line was fast-forwarded in and deleted).
 **Status:** **LANDED + HOST-SOAKED PASS** — a ~20.5 h Jito cold-start soak held `lag=0`

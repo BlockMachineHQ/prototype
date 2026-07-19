@@ -8,6 +8,14 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-07-19
+
+- **Promoted the locally verified Agave 4.1.2 dependency baseline into `wip` by
+  fast-forward** — code milestone `72d5fec` advances the full Agave stack and
+  compatible direct dependencies without bm source changes; all recorded local
+  gates pass, while host soak and live bank-hash evidence remain open →
+  [migration notes](../design/agave-4.1-migration.md)
+
 ## 2026-07-18
 
 - **Opened and locally verified the isolated `wip-deps-upgrade` Agave 4.1.2
