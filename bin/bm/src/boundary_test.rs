@@ -22,16 +22,23 @@
 //! The core assertion is byte-identical per-slot bank hashes across A and B
 //! (the accounts lattice hash covers every account write, so this covers SVM
 //! execution, fee distribution, vote/transfer txs, boundary commission
-//! payouts, reward partitions, and the StakeHistory sysvar write). Explicit
-//! secondary assertions cover the generated-epoch artifact publish/restore
-//! (leader-schedule epochs 3 and 4 — the 1000→1001 `StakeHistory` RCA class),
-//! nonzero first-boundary rewards, and full reward distribution.
+//! payouts, reward partitions, the StakeHistory sysvar write, and the generic
+//! feature-activation gate write). Explicit secondary assertions cover the
+//! generated-epoch artifact publish/restore (leader-schedule epochs 3 and 4 —
+//! the 1000→1001 `StakeHistory` RCA class), nonzero first-boundary rewards,
+//! full reward distribution, and the pending-feature fixture: the base seeds
+//! `discard_unexpected_data_complete_shreds` (the exact gate that live-fired
+//! the 2026-07-20 boundary halt) with `activated_at: None`, and the first
+//! boundary must stamp `activated_at = Some(BOUNDARY_1)` (agave
+//! bank.rs:5592-5603) — with run B restarting right at that boundary, so the
+//! write's durability is proven by the post-restart hash equality.
 //!
 //! Deliberately OUT of scope (covered elsewhere or open P0s): unclean/SIGKILL
 //! restart (promotion gate #2's fault matrix), live boundary validation
-//! (phase D — this test gates the attempt, it does not close P0-6), E3
-//! feature-activation boundaries (clean-halt by design), and status-cache
-//! behavior across the resume seam (P0-3).
+//! (phase D — this test gates the attempt, it does not close P0-6),
+//! side-effect feature transitions (rent/builtin/migration/reward/VAT classes
+//! still refuse by design until wip-epoch Phases 2-6 land their fixtures),
+//! and status-cache behavior across the resume seam (P0-3).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -302,6 +309,14 @@ fn build_manifest(validators: &[Validator]) -> ManifestSeed {
     }
 }
 
+/// The pending-feature fixture gate: `discard_unexpected_data_complete_shreds`,
+/// the exact feature whose pending activation clean-halted the 2026-07-20 live
+/// 1004→1005 boundary. Shred-layer-only (no SVM/sanitize behavior change in
+/// replay), so the fixture isolates the generic gate-account write.
+fn pending_feature_id() -> Pubkey {
+    agave_feature_set::discard_unexpected_data_complete_shreds::id()
+}
+
 /// Every account the fabricated base holds at the snapshot slot.
 fn base_accounts(
     fixture_validators: &[Validator],
@@ -382,6 +397,20 @@ fn base_accounts(
             ),
         ),
         (payer.pubkey(), account(10 * SOL, Vec::new(), system, false)),
+        // A real FEATURE_NAMES gate account, pending (`activated_at: None`) at
+        // the snapshot — the generic activation write must stamp it at the
+        // first boundary. On-chain layout: `Feature::size_of()` = 9 bytes, a
+        // bincode `None` tag byte + zero padding, owned by the feature program.
+        (
+            pending_feature_id(),
+            account(
+                rent.minimum_balance(solana_feature_gate_interface::state::Feature::size_of())
+                    .max(1),
+                vec![0u8; solana_feature_gate_interface::state::Feature::size_of()],
+                solana_sdk_ids::feature::id(),
+                false,
+            ),
+        ),
     ];
     for validator in fixture_validators {
         accounts.push((validator.vote.pubkey(), validator.vote_account.clone()));
@@ -617,6 +646,21 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
         hashes.push((slot, hash));
 
         if slot == BOUNDARY_1 {
+            // The generic feature-activation write (agave bank.rs:5592-5603):
+            // the pending gate account must now carry the boundary slot. Run B
+            // restarts immediately after this slot seals, so the post-restart
+            // hash equality against run A also proves the write is durable.
+            let gate = overlay_store
+                .get(&pending_feature_id())
+                .unwrap()
+                .expect("pending feature gate account present at the boundary");
+            let feature = solana_feature_gate_interface::state::from_account(&gate.account)
+                .expect("gate account must remain parseable after activation");
+            assert_eq!(
+                feature.activated_at,
+                Some(BOUNDARY_1),
+                "boundary must stamp activated_at with the boundary slot"
+            );
             // Rewards must be ACTIVE with nonzero total and nothing yet
             // distributed — the exact state the post-boundary restart resumes.
             let sysvar_account = overlay_store

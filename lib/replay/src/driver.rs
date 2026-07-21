@@ -1124,9 +1124,13 @@ impl ReplayDriver {
     /// scope limit). Called BETWEEN slots (no execute in flight), the same
     /// invariant `prepare_slot`'s `new_from` swap relies on.
     ///
-    /// Boundary preflight remains fail-closed: pending feature transitions,
-    /// Alpenglow, VAT, custom commission collectors, missing durable stake state,
-    /// or unavailable frozen contexts refuse before account mutation. No
+    /// Boundary preflight remains fail-closed for the UNPORTED transition
+    /// classes: a pending feature with side effects beyond the generic
+    /// `activated_at` write (`features::unported_boundary_transition`),
+    /// Alpenglow, VAT, custom commission collectors, missing durable stake
+    /// state, or unavailable frozen contexts refuse before account mutation.
+    /// Generic-write-only pending features no longer refuse: `prepare_slot`
+    /// applies their gate-account writes at the boundary block. No
     /// epoch-boundary bank hash has yet been live-validated on this candidate.
     pub fn advance_epoch(&self, boundary_slot: Slot) -> Result<bool, String> {
         let new_epoch = self.epoch_schedule.get_epoch(boundary_slot);
@@ -1154,15 +1158,32 @@ impl ReplayDriver {
         };
         let (feature_set, pending_features) =
             features::active_feature_set_with_pending(&self.store, boundary_slot, true);
-        if !pending_features.is_empty() {
+        // The generic `activated_at` gate-account write is ported (applied by
+        // `prepare_slot` at the boundary block — agave bank.rs:5592-5603, first
+        // boundary action per process_new_epoch bank.rs:1749-1751). A pending
+        // feature whose transition carries UNPORTED side effects beyond that
+        // write still refuses the boundary (fail-closed scope limit).
+        let unported: Vec<(Pubkey, &'static str)> = pending_features
+            .iter()
+            .filter_map(|id| features::unported_boundary_transition(id).map(|class| (*id, class)))
+            .collect();
+        if !unported.is_empty() {
             tracing::warn!(
                 new_epoch,
                 boundary_slot,
-                ?pending_features,
-                "epoch boundary has pending feature activations whose account/program \
+                ?unported,
+                "epoch boundary has pending feature activations whose side-effect \
                  transitions are not yet ported",
             );
             return Ok(false);
+        }
+        if !pending_features.is_empty() {
+            tracing::info!(
+                new_epoch,
+                boundary_slot,
+                ?pending_features,
+                "epoch boundary will activate pending features (generic gate-account write)",
+            );
         }
         if feature_set.is_active(&agave_feature_set::alpenglow::id()) {
             tracing::warn!(
@@ -1416,7 +1437,17 @@ impl ReplayDriver {
         // context was already swapped to the new epoch by the feed's
         // `advance_epoch` (which also extended shred sigverify — a precondition for
         // the boundary block to have arrived at all).
+        //
+        // Feature activation is the FIRST boundary action (agave
+        // `process_new_epoch` bank.rs:1749-1751 runs
+        // `compute_and_apply_new_feature_activations` before the stake/reward
+        // machinery at :1753-1786): a feature activating at this boundary gates
+        // the reward math computed moments later. bm reads that gating through
+        // the epoch context's feature set — already swapped post-activation by
+        // `advance_epoch` — so the account WRITES land here, in the boundary
+        // block, before any transaction can observe the gate accounts.
         if epoch > parent_epoch {
+            self.apply_new_feature_activations(slot)?;
             self.begin_partitioned_rewards(parent_epoch, slot)?;
         }
         self.distribute_partitioned_epoch_rewards(slot)?;
@@ -1443,6 +1474,62 @@ impl ReplayDriver {
         bh.touched.clear();
         bh.slot_initial.clear();
         bh.slot_final.clear();
+    }
+
+    /// The generic feature-activation gate-account write, ported verbatim from
+    /// agave `Bank::compute_and_apply_new_feature_activations`
+    /// (bank.rs:5592-5603): every feature pending at this boundary gets
+    /// `activated_at = Some(boundary_slot)` written into its gate account,
+    /// staged into THIS slot's lattice fold (parent value via the non-SVM
+    /// `apply_writes` capture — agave seeds the same lt-hash parent from
+    /// ancestors, bank.rs:1467-1485).
+    ///
+    /// Lamports are unchanged, so there is no capitalization adjustment, and
+    /// gate accounts are neither stake nor vote accounts, so the direct
+    /// stakes-cache mirror ignores them.
+    ///
+    /// The reserved-account-keys refresh that follows in agave
+    /// (bank.rs:5605-5610) is covered structurally: `advance_epoch` rebuilt
+    /// sanitize state via `derive_sanitize(post-activation feature_set)`,
+    /// whose `ReservedAccountKeys::update_active_set` is the same call.
+    fn apply_new_feature_activations(&self, slot: Slot) -> Result<(), OverlayError> {
+        // Recompute the pending set from the store (identical to the
+        // `advance_epoch` preflight's — nothing writes between the preflight
+        // and the boundary block's prepare).
+        let (_, pending) = features::active_feature_set_with_pending(&self.store, slot, true);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut writes: Vec<(Pubkey, AccountSharedData)> = Vec::with_capacity(pending.len());
+        for feature_id in &pending {
+            // `advance_epoch` refused any pending feature whose transition has
+            // unported side effects; reaching here with one is a broken
+            // preflight invariant, never a state to press past.
+            assert!(
+                features::unported_boundary_transition(feature_id).is_none(),
+                "pending feature {feature_id} with an unported side-effect transition \
+                 reached the boundary block's prepare — advance_epoch must refuse it"
+            );
+            // agave bank.rs:5593-5602 verbatim: a missing or unparseable gate
+            // account is skipped (tolerant), and the write lands only if the
+            // serialized Feature fits the existing account data.
+            if let Some(overlay) = self.store.get(feature_id)? {
+                let mut account = overlay.account;
+                if let Some(mut feature) =
+                    solana_feature_gate_interface::state::from_account(&account)
+                {
+                    feature.activated_at = Some(slot);
+                    if solana_feature_gate_interface::state::to_account(&feature, &mut account)
+                        .is_some()
+                    {
+                        writes.push((*feature_id, account));
+                    }
+                    tracing::info!(%feature_id, slot, "feature activated");
+                }
+            }
+        }
+        self.apply_writes(slot, writes, None)?;
+        Ok(())
     }
 
     fn write_stake_history(&self, slot: Slot) -> Result<(), OverlayError> {

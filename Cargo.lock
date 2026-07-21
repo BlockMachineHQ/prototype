@@ -1072,6 +1072,7 @@ dependencies = [
 name = "bm"
 version = "0.1.0"
 dependencies = [
+ "agave-feature-set",
  "bincode",
  "blake3",
  "bm-gossip",
@@ -1091,6 +1092,7 @@ dependencies = [
  "solana-entry",
  "solana-epoch-rewards",
  "solana-epoch-schedule",
+ "solana-feature-gate-interface",
  "solana-gossip",
  "solana-hash",
  "solana-inflation",

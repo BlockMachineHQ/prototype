@@ -105,6 +105,21 @@
 
 ## `wip-epoch` — full feature-gate support plan (2026-07-22)
 
+> **STATUS (2026-07-22): Phase 1 LANDED on `wip-epoch`.** The generic
+> `activated_at` write is applied by `prepare_slot` at the boundary block
+> (activation-first, agave `process_new_epoch` ordering), and `advance_epoch`'s
+> blanket pending-feature refusal is replaced by the per-class
+> `features::unported_boundary_transition` gate: generic-write-only pending
+> features (e.g. `discard_unexpected_data_complete_shreds`,
+> `raise_block_limits_to_100m`) now cross; the side-effect classes of Phases
+> 2–6 (+ Alpenglow) still refuse cleanly. Guard tests pin every 4.1.2
+> builtin-transition feature + feature-gated precompile to the classified set,
+> and the integrated deterministic boundary test seeds a real pending gate and
+> proves the stamped write byte-identical across restart. The reserved-keys
+> refresh (bank.rs:5605-5610) is covered structurally by the boundary
+> `derive_sanitize`. Phases 2–8 and the 9a/9b host session (runbook below)
+> remain open.
+
 Branch `wip-epoch` (worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`,
 branched from `wip` at this plan change-set — code milestone `72d5fec`, docs
 base `141ae43`). Objective: **mark the epoch 1:1 agave match
@@ -303,6 +318,53 @@ rustfmt, default-jemalloc + system-allocator release builds.
   Honest bar: a live boundary exercises only what mainnet actually has
   pending — the special-case classes are provable only by deterministic
   byte-exact fixtures until mainnet schedules them.
+
+### 9a/9b operator runbook (attended host session — prepared 2026-07-22, not executed)
+
+Host `ssh snapshot` (fish shell — wrap bash syntax in `bash -lc`; every
+long-lived process in a named tmux session; no bash redirects inside tmux
+command strings — see CLAUDE.md). The preserved pre-boundary store is
+`/home/sol/.blockmachine/wip-509a5b1` (`bank_slot=434159999`, un-poisoned,
+[2026-07-20 report](../reports/2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md)).
+
+1. **9a — backup FIRST (non-destructive).** Check runway, then copy the whole
+   ledger dir (the 2026-07-08 fixture learning rules out `state.bin`-only
+   backups):
+
+   ```sh
+   ssh snapshot "bash -lc 'df -h /home/sol; du -sh /home/sol/.blockmachine/wip-509a5b1'"
+   # write /tmp/start-9a-backup.sh locally, scp it over, then:
+   #   cp -a /home/sol/.blockmachine/wip-509a5b1 /home/sol/.blockmachine/fixture-434159999
+   ssh snapshot 'tmux new-session -d -s backup9a "bash /tmp/start-9a-backup.sh"'
+   # verify from a SEPARATE connection when the pane exits:
+   ssh snapshot "bash -lc 'du -sh /home/sol/.blockmachine/fixture-434159999'"
+   ```
+
+   After 9a, `wip-509a5b1` itself becomes the first disposable working copy;
+   every later attempt starts from a fresh `cp -a` of `fixture-434159999`.
+2. **Build the exact candidate on-host.** Fetch branch `wip-epoch` at the
+   Phase-1 commit, `cargo build -p bm --release --locked`, record the binary
+   SHA-256 into `/home/sol/bins/bm-wip-epoch-<commit>` (report discipline).
+3. **9b — crossing attempt (ATTENDED; doubles as the repair probe).** Launch
+   on a disposable copy via a scp'd script (tmux session `epoch9b`), standard
+   quiet-log env (`RUST_LOG=info,solana_metrics=warn,solana_gossip::cluster_info=warn`,
+   `REPLAY_READ_CACHE_BYTES=8589934592`, `GOSSIP_HOST=152.53.86.48:8001` — or
+   `:8002` + `--ingress jito --jito-bind 127.0.0.1:8001` if the Jito proxy
+   runs), pointing `--ledger` at the copy so bm reopens the store and resumes
+   `434159999`. Repair must fetch the `434160000` window + a few hundred
+   descendants; raw descendant-harvest votes release the 52% latch and the
+   oracle reconciles the boundary hash. Watch: the
+   `epoch boundary will activate pending features` line, `advanced replay
+   across the epoch boundary`, `bm_bankhash_matched_total` covering
+   `434160000`, `bm_repair_*` effectiveness, `bm_fatal` unset. **No repair
+   peer serving the window** (repair stalls with zero window progress) = the
+   retention clock expired → fall back to 9c (fresh cold soak to 1005→1006 at
+   `434592000`). Stop cleanly after boundary reconciliation; closing the lag
+   is a non-goal. A reconciled mismatch poisons ONLY the copy — delete it,
+   keep the fixture, fix, retry.
+4. **9e reporting** in the same change-set as the outcome: terminal dated
+   report (commit, binary SHA-256, hardware, ingress, slot range, exact
+   executed/reconciled/unreconciled counters), PROGRESS.md + changelog.
 
 ### Sequencing + definition of done
 
