@@ -8,6 +8,10 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-07-22
+
+- **Planned the `wip-epoch` full feature-gate-support line and created its worktree** — full phased plan (agave 4.1.2 `file:line`-cited) to remove every epoch-boundary feature exit gate: full E3 (generic `activated_at` write for all pending features, rent gates, builtin enables, inflation handlers, core-BPF/p-token/stake-v5 migration machinery), SIMD-0232 custom commission, VAT filter+burn, `filter_stake_delegations`, hard-fork/LastRestartSlot; Alpenglow stays the sole documented fail-closed exception and structural integrity gates remain; time-critical first deliverable = generic write + the preserved-`434159999`-store 1004→1005 live crossing (back up the store first — mismatch poisons); branch `wip-epoch` from `wip` at this plan change-set (docs base `141ae43`, code `72d5fec`), worktree `/Users/aniket/Projects/BlockMachine/wip-epoch` → [plan](../design/epoch-boundary-replay.md), Backlog #32–33
+
 ## 2026-07-20
 
 - **The `wip @ 509a5b1` promotion soak ended in a clean fail-closed halt at the 1004→1005 boundary — NOT a crossing** — 28h37m timer-free run: catch-up + tip hold with `239,523` reconciled slots `mismatched=0` over `433919942..=434159999`, then the P0-6 preflight refused the pending `discard_unexpected_data_complete_shreds` activation at `434160000` and clean-halted (`BM_RC=0`, resumable checkpoint at `434159999`); surfaced that the generic `activated_at` boundary account write (agave bank.rs:5592-5603) is unported → [report](2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md), backlog #32

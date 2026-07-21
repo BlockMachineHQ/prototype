@@ -1,5 +1,22 @@
 # Epoch-boundary replay: crossing epochs with a bit-faithful bank hash
 
+> **PLAN UPDATE (2026-07-22) — the `wip-epoch` full gate-removal line is
+> planned; see "`wip-epoch` — full feature-gate support plan" below.** Goal:
+> remove every epoch-boundary *feature* exit gate (pending-feature, SIMD-0232
+> custom-commission, VAT, `stake_minimum_delegation_for_rewards`, hard-fork
+> refusal) by porting the full agave 4.1.2 mechanisms verbatim, so a healthy
+> store on the normal lifecycle never clean-halts at a boundary for an
+> unsupported transition. **Alpenglow is the sole documented exception** (it is
+> a consensus + block-format replacement, ~14k lines, not activation-scheduled
+> on mainnet — supporting its activation without alpenglow block replay would
+> only move the halt one slot). Structural fail-closed integrity gates (missing
+> v2 sidecar / EpochSource / frozen stakes / catalog context) stay — they match
+> agave's own missing-snapshot-state posture. First deliverable: the generic
+> `activated_at` write (Phase 1) + the preserved-`434159999`-store live
+> crossing test (Phase 9a/9b) — the repair-retention clock on the `434160000`
+> shred window is running, so those jump the queue. Backlog #32 is absorbed as
+> Phase 1 + 9a/9b; the remaining phases are Backlog #33.
+
 > **IMPLEMENTATION UPDATE (2026-07-15) — integrated in `wip` under an explicit
 > early-integration override, not live validation.** `wip` now carries the shared epoch catalog, real E+1
 > SVM stake callbacks, extraction-time full-stake capture, replay-maintained
@@ -85,6 +102,215 @@
 > hints). Also: active partitioned rewards do **not** survive resume
 > (`RewardStatus` always resets to `Inactive`), and legacy checkpoints without
 > `running_state` silently fall back to snapshot capitalization/block-height.
+
+## `wip-epoch` — full feature-gate support plan (2026-07-22)
+
+Branch `wip-epoch` (worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`,
+branched from `wip` at this plan change-set — code milestone `72d5fec`, docs
+base `141ae43`). Objective: **mark the epoch 1:1 agave match
+complete** — every feature-gate exit path removed except the documented
+Alpenglow exception, proven by a live exact boundary-hash match. All agave
+citations are against the sole local checkout
+`/Users/aniket/Projects/Solana/agave` @ fork `bm-4.1.2-shred-exports`
+(`31086c97`, upstream v4.1.2).
+
+### Gate → work mapping
+
+| Exit gate today | Disposition | Phase |
+|---|---|---|
+| Pending feature activations (`lib/replay/src/driver.rs:1155`) — live-fired 2026-07-20 | Full E3 port (supersedes the #32 allowlist) | 1–3 |
+| SIMD-0232 custom commission (`driver.rs:1183` + construction assert `driver.rs:631-654`) | Port collector fee path | 4 |
+| `stake_minimum_delegation_for_rewards` fatal assert (`driver.rs:1538-1550`) | Port `filter_stake_delegations` | 4 |
+| VAT (`driver.rs:1175` + construction assert) | Port filter + burn (burn stays alpenglow-conditional, exactly agave) | 5 |
+| Hard-fork manifest refusal (`lib/snapshot/src/manifest.rs:177-193`) | Port LastRestartSlot sysvar + hash mixing | 6 |
+| Alpenglow (`driver.rs:1167` + construction assert) | **KEPT** — sole documented exception | 7 |
+| Structural gates (sidecar / EpochSource / frozen stakes / catalog, `driver.rs:1131-1154`) | **KEPT** — fail-closed integrity, agave-equivalent posture | — |
+
+### Phase 1 — E3 core: generic activation write (unblocks the only gate that has fired)
+
+Port the `Bank::compute_and_apply_new_feature_activations` skeleton
+(bank.rs:5586-5693) into `advance_epoch`, replacing the pending-feature
+clean-halt:
+
+- **Ordering is load-bearing**: activation is the *first* boundary action
+  (agave `process_new_epoch` bank.rs:1749-1751), *before* StakeHistory /
+  rewards (1761-1786) — a feature activating at this boundary (e.g.
+  `stake_minimum_delegation_for_rewards`) gates the reward math computed
+  moments later. bm's existing post-advance sanitize/runtime-env/builtins
+  rebuild (`driver.rs:1236-1248`) must consume the post-activation set
+  (bank.rs:1814-1817 parity).
+- **Generic write** (bank.rs:5592-5603): `activated_at = Some(boundary_slot)`
+  into each pending gate account, staged into the boundary slot's overlay
+  commit so `mix_slot_delta` folds it (lattice parent = the pre-write gate
+  account via the existing non-SVM `store.get` fallback; agave seeds initial
+  lt-hash state from ancestors, bank.rs:1467-1485 — same result).
+- **Reserved-account-keys refresh** (bank.rs:5605-5610): provably empty in
+  4.1.2 (`reserved-account-keys/src/lib.rs:141-185` has no feature-pending
+  keys) — `assert!`-empty with citation.
+- `compute_active_feature_set` pending semantics (bank.rs:5775-5807): a
+  pending feature requires an existing, parseable gate account with
+  `activated_at == None`; the returned set already includes the just-activated
+  features. bm's `active_feature_set_with_pending`
+  (`lib/replay/src/features.rs:30-63`) matches — the write side is the gap.
+
+### Phase 2 — non-migration special classes
+
+- **Rent gates**: SIMD-0194 `deprecate_rent_exemption_threshold`
+  (bank.rs:5612-5616) + the five SIMD-0437 `set_lamports_per_byte_*` gates in
+  listed order (bank.rs:5618-5650) — mutate a now-dynamic rent collector +
+  write the rent sysvar account (`update_rent` bank.rs:2494-2501,
+  hash-bearing, `inherit_specially_retained_account_fields` semantics). The
+  driver's frozen `rent` becomes boundary-dynamic.
+- **Builtin enables** (bank.rs:5699-5712): `zk_token_sdk_enabled`,
+  `zk_elgamal_proof_program_enabled` → register builtin + write a
+  native-loader-owned executable account with `data = name` bytes
+  (`add_builtin` 5987-5992, `add_builtin_account` 5996-6036, capitalization
+  delta, `burn_and_purge_account` squatter handling 2844-2853).
+- **Inflation** (bank.rs:5652-5661): `pico_inflation` / `full_inflation` pair
+  handlers (`FULL_INFLATION_FEATURE_PAIRS`, feature-set lib.rs:2644-2653)
+  wired into the reward inflation selection — already active on mainnet
+  (unreachable-as-pending), ported for completeness.
+- **`raise_block_limits_to_100m`** (bank.rs:5664-5666 →
+  `apply_cost_tracker_limits_for_active_features` 4390-4406): non-hash; bm
+  has no cost tracker — recognized-supported with a comment tying it to F2.
+
+### Phase 3 — core-BPF migration machinery (the long pole, highest risk)
+
+Port `runtime/src/bank/core_bpf_migration/mod.rs` shared machinery: target
+checks (`target_builtin.rs:25-90`), Program/ProgramData account synthesis
+(`slot = boundary_slot`, rent-exempt lamports, buffer ELF, mod.rs:50-121),
+**ELF validation + program-cache deploy** (mod.rs:132-226 — the deployed
+program must land in bm's SVM program cache or every subsequent slot
+diverges), capitalization burn/fund (mod.rs:484-502), buffer cleared to
+default = deletion (mixes out of the lattice, mod.rs:298-303/380-384/471-476),
+builtin-registry removal (mod.rs:306-310). Three consumers:
+
+- `enshrine_slashing_program` — stateless migration with a verified-build-hash
+  check (builtins/src/lib.rs:113-143)
+- `replace_spl_token_with_p_token` — loader-v2 upgrade path (bank.rs:5668-5682
+  → mod.rs:410-482)
+- `upgrade_bpf_stake_program_to_v5` (bank.rs:5684-5692 → mod.rs:332-390)
+
+Precompile additions (bank.rs:5757-5763) are **empty in 4.1.2** (all three
+ship `feature: None`, precompiles/src/lib.rs:54-72) — assert-empty.
+
+**Deliberate fidelity exception**: agave *warns-and-continues* on
+migration/upgrade failure (bank.rs:5677-5681, 5690-5691, 5726-5730,
+5748-5752) — bm must reproduce log-and-continue here, with an explicit
+comment + counter, as a documented exception to the hard-error rule
+(diverging by halting where agave proceeds would itself be a divergence).
+
+### Phase 4 — reward + fee feature paths
+
+- **`filter_stake_delegations`** (calculation.rs:393-411,
+  `FilteredStakeDelegations` mod.rs:253-289): effective min is always 1 SOL
+  (`get_minimum_delegation(v5).max(LAMPORTS_PER_SOL)`); must gate *both* the
+  points denominator and the reward pass. Replaces the fatal assert.
+- **SIMD-0232** (`fee_distribution.rs:116-257`): collector = the leader's vote
+  account's `block_revenue_collector` (VoteStateV4 view,
+  vote_state_view.rs:93-99; `None` for pre-v4 → fallback to leader identity),
+  sourced from the **leader-schedule-epoch** stakes snapshot, NOT the current
+  cache (comment fee_distribution.rs:121-125); burn split unchanged (static
+  50%, computed before selection, :57-111); validation
+  (`check_collector_account` :231-257 — system-owned, non-reserved,
+  rent-exempt post-deposit, skipped when depositing to the leader's own vote
+  account, :190); any deposit error → the deposit is **burned** +
+  capitalization decrement. Vote-program-side changes (vote_processor.rs)
+  ride free via SVM + the real `FeatureSet`. Removes preflight gate +
+  construction assert; extends `lib/replay/src/fees.rs`.
+
+### Phase 5 — VAT (`validator_admission_ticket`, SIMD-0357)
+
+- **Filter** (`get_top_epoch_stakes` bank.rs:6082-6104,
+  `clone_and_filter_for_vat` vote_account.rs:197-256; gated on VAT **alone**):
+  BLS-pubkey-present + nonzero stake + min-balance
+  (`rent_exempt_min(VoteStateV4::size_of()) + (alpenglow ? 1.6 SOL : 0)`),
+  top-`MAX_ALPENGLOW_VOTE_ACCOUNTS = 2000` (bank.rs:247) by stake with **all
+  border ties dropped** — applied to bm's N+2+ stake generation, epoch
+  stakes, `epoch_total_stake`, and fork-choice weights.
+- **Burn** (`maybe_burn_vat_from_staked_accounts` bank.rs:2441-2487, fired
+  from `update_epoch_stakes` once per boundary): `VAT_TO_BURN_PER_EPOCH =
+  1.6 SOL` (bank.rs:251) per filtered vote account → incinerator, boundary
+  account writes into the lattice. Gated on `alpenglow && vat` (:2444) —
+  ported **with the conditional intact**, so VAT-alone activation behaves
+  exactly as agave (filter fires, burn does not).
+
+### Phase 6 — hard forks / LastRestartSlot
+
+`update_last_restart_slot` on every bank (bank.rs:2314-2347; write-on-change
+sysvar, value = greatest hard-fork slot ≤ bank slot else 0); hard-fork count
+hash-mix in `hash_internal_state` (bank.rs:4783-4809, solana-hard-forks
+lib.rs:47 — mixed exactly at the fork slot's first bank). Persist the
+manifest's `HardForks`; replace the `manifest.rs:177-193` refusal.
+Steady-state mainnet: constant value, no write.
+
+### Phase 7 — gate consolidation
+
+Collapse the preflight to: structural gates (unchanged) + **one** documented
+Alpenglow refusal (pending or already-active). Delete the pending-feature,
+VAT, and custom-commission gates, the VAT/CCC construction asserts, and the
+`stake_minimum_delegation` assert. Update the `halt_at_epoch_boundary`
+message and the metrics/doc language accordingly.
+
+### Phase 8 — deterministic fixtures
+
+Extend `bin/bm/src/boundary_test.rs` + unit tests: pending-feature
+generic-write fixture (straight-through vs restart byte-identical),
+builtin-enable, rent-gate, one migration fixture (fabricated buffer with a
+valid minimal ELF through the real deploy path), stake-min-delegation active
+at the boundary, custom-commission fee crediting (incl. burned-invalid-
+collector), VAT filter (incl. the border-tie drop), hard-fork hash mix.
+Workspace gates: `--locked` tests, clippy `-D warnings`, changed-file
+rustfmt, default-jemalloc + system-allocator release builds.
+
+### Phase 9 — staged validation
+
+- **9a. Preserve the fixture FIRST (before any attempt).** Copy the
+  un-poisoned `<ledger>/extracted/db` at `434159999` on the `ssh snapshot`
+  host to a pristine backup. Load-bearing: a reconciled mismatch is fatal +
+  **store-poisoning**, so every crossing attempt runs on a disposable copy;
+  the store is irreplaceable real pre-boundary state (fresh snapshots are
+  past the 1004→1005 boundary), and the 2026-07-08 fixture learning rules
+  out `state.bin`-only backups — copy the whole db dir.
+- **9b. Boundary-crossing test on the preserved store — immediately after
+  Phase 1.** The only pending feature at `434160000` was
+  `discard_unexpected_data_complete_shreds` (generic-write-only), so Phase 1
+  alone makes this boundary crossable. Full tip catch-up is NOT required:
+  repair fetches the boundary block + a few hundred descendants; raw
+  descendant-harvest votes (the designed catch-up input, P0-2 caveat)
+  release the 52% latch for `434160000`, and descendant votes naming
+  `(434160000, hash)` let the oracle reconcile the boundary hash exactly —
+  the same mechanism as the historical ~103k-slot repair-only catch-up.
+  Epoch-1005 stakes are in the manifest window (N+1). Stop cleanly after
+  reconciliation; closing the lag is a non-goal. Optional cheap pre-step: a
+  repair-availability probe for the `434160000` window to learn early
+  whether 9b or the 9c fallback is the live path. Success = the first live
+  boundary-hash match ever (the P0-6 N→N+1 half). Repeatable from fresh
+  fixture copies.
+- **9c. Fallback + second half.** If no repair peer still serves the window
+  (the retention clock runs daily), fall back to a fresh cold soak to the
+  next natural boundary (1005→1006 at `434592000`). Either way the
+  N+1→N+2/restart evidence (the second P0-6 half) comes from a subsequent
+  run: preferably resume-across-restart on the crossed store, else the next
+  natural boundary.
+- **9d. Regression anchor.** After Phases 2–6 land, re-run the crossing on a
+  fixture copy to prove the expanded `advance_epoch` still reproduces the
+  identical `434160000` hash — a real-state anchor `boundary_test.rs`
+  cannot provide.
+- **9e. Reporting** per gate-9 discipline: terminal dated report
+  (commit/hardware/ingress/slot-range + exact executed/reconciled/
+  unreconciled counters); PROGRESS.md + changelog in the same change-set.
+  Honest bar: a live boundary exercises only what mainnet actually has
+  pending — the special-case classes are provable only by deterministic
+  byte-exact fixtures until mainnet schedules them.
+
+### Sequencing + definition of done
+
+Phase 1 → 9a/9b **jump the queue** ahead of Phases 2–8 (repair-retention
+clock). Then 2 → 3 (long pole) → 4 → 5 → 6 → 7 → 8 → 9d/9e. Done =
+all feature-gate exit paths removed except the documented Alpenglow
+exception; live N→N+1 exact boundary-hash match + an N+1→N+2/restart match
+(P0-6 acceptance); deterministic fixtures green for every ported class.
 
 ## Historical failure mode (why it wedged live)
 
@@ -437,6 +663,12 @@ Findings against agave 4.1.2 (`Bank::compute_and_apply_new_feature_activations`,
   appears in **none** of the special-migration paths (rent gates, inflation,
   builtin transitions, p-token replacement, bpf-stake upgrade, cost-limit
   raise). For it, the generic write is the *complete* transition.
+
+> **2026-07-22:** the minimal allowlist slice below is SUPERSEDED by the
+> `wip-epoch` full plan above — Phase 1 ports the generic write for **all**
+> pending features (no allowlist needed once Phases 2–3 cover every
+> special-case class); the proof path (resume `434159999`, repair-backfill,
+> reconcile the live boundary) is carried forward as Phase 9a/9b.
 
 **Minimal E3 slice (backlog #32), fail-closed for everything else:** a vetted
 `NON_MIGRATION_PENDING_FEATURES` allowlist (first entry: this feature, with the

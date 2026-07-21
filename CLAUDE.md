@@ -593,7 +593,10 @@ Prose docs live under `docs/`:
     (the landed 4.1.1 migration + fork runbook),
    `epoch-boundary-replay.md` (the E0–E4 epoch line; the guarded candidate now
    implements `StakeHistory`, shared stake consumers, N+2+ generation, and
-   restart restoration but remains live-boundary-unmatched), `bm-stream-egress.md` (the
+   restart restoration but remains live-boundary-unmatched; carries the
+   2026-07-22 `wip-epoch` full feature-gate-support plan — remove every
+   feature exit gate except the documented Alpenglow exception),
+   `bm-stream-egress.md` (the
     confirmed-state gRPC egress — its `bm.stream.v1` surface is SUPERSEDED by a future
     `wip-yellowstone` line's Yellowstone-surface design, which inherits the
     tap/transport mechanisms; no wire/protobuf crate remains in the core
