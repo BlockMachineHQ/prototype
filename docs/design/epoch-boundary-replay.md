@@ -416,6 +416,39 @@ BPF program & programdata accounts** — all bank-hash-affecting — plus precom
 processor's builtin registry must be (de)registered to match, or *every subsequent
 slot* diverges. Higher-risk than a single account write.
 
+**2026-07-20 addendum — the live 1004→1005 boundary hit exactly this guard,
+and the minimal E3 slice is now scoped.** The `wip @ 509a5b1` promotion soak
+reached `434160000` with `mismatched=0` and the preflight refused a single
+pending feature, `discard_unexpected_data_complete_shreds`
+(`disCA4e…`, agave `feature-set/src/lib.rs:1394`) →
+clean halt at `434159999`, RC=0, resumable checkpoint
+([evidence](../reports/2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md)).
+Findings against agave 4.1.2 (`Bank::compute_and_apply_new_feature_activations`,
+`runtime/src/bank.rs:5586`):
+
+- The **generic write** (bank.rs:5592-5603) — load the gate account,
+  `feature.activated_at = Some(boundary_slot)`, `store_account` — applies to
+  *every* activating feature and is hashed into the boundary block. bm's
+  `advance_epoch` performs **no** feature-gate account write today (the
+  driver.rs "Phase 3" comment is aspirational; the preflight bails first), so
+  even a behaviorally irrelevant feature blocks a bit-exact crossing.
+- `discard_unexpected_data_complete_shreds` is referenced **only** in the agave
+  shred layer (`ledger/src/shred/filter.rs`, `ledger/src/blockstore.rs`) and
+  appears in **none** of the special-migration paths (rent gates, inflation,
+  builtin transitions, p-token replacement, bpf-stake upgrade, cost-limit
+  raise). For it, the generic write is the *complete* transition.
+
+**Minimal E3 slice (backlog #32), fail-closed for everything else:** a vetted
+`NON_MIGRATION_PENDING_FEATURES` allowlist (first entry: this feature, with the
+citations above) + a faithful port of the generic write, staged into the
+boundary slot's overlay commit so `mix_slot_delta` folds it (lattice parent =
+the pre-write gate account, via the existing non-SVM `store.get` fallback).
+`advance_epoch` refuses as today if any pending feature is off-list, and
+asserts that no allowlisted feature appears in a special-migration path. The
+full E3 (builtin/core-BPF/precompile/rent/inflation transitions) remains
+guarded and unimplemented. Proof path: resume the preserved `434159999` store,
+repair-backfill, and reconcile the live boundary block exactly.
+
 ### E4 — StakeHistory + multi-epoch stakes recompute — **IMPLEMENTED CANDIDATE; NOT LIVE-MATCHED**
 
 The candidate computes the just-ended epoch's `StakeActivationStatus`, adds it

@@ -8,6 +8,10 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-07-20
+
+- **The `wip @ 509a5b1` promotion soak ended in a clean fail-closed halt at the 1004→1005 boundary — NOT a crossing** — 28h37m timer-free run: catch-up + tip hold with `239,523` reconciled slots `mismatched=0` over `433919942..=434159999`, then the P0-6 preflight refused the pending `discard_unexpected_data_complete_shreds` activation at `434160000` and clean-halted (`BM_RC=0`, resumable checkpoint at `434159999`); surfaced that the generic `activated_at` boundary account write (agave bank.rs:5592-5603) is unported → [report](2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md), backlog #32
+
 ## 2026-07-19
 
 - **Launched the fresh `wip @ 509a5b1` cold epoch-crossing soak on `ssh snapshot`** — cleaned the host (wiped the 522G `m55-acc56a4` store, old bins, stale logs, and all legacy script harnesses; kept jito proxy + repo), rebuilt bm fresh (binary sha256 `5245d600…0fb387`), and started a timer-free wiped Jito-ingress cold run in tmux `wip-soak` (no watchdog/self-kill/auto-restart) to ride catch-up into the next crossing; promotion candidate for `wip → main` after a clean boundary → [status](../../PROGRESS.md)

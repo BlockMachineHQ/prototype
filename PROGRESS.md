@@ -7,7 +7,7 @@ first). Facts live once: *status* here, *mechanisms/how-to-operate* in
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
-**Last updated:** 2026-07-19.
+**Last updated:** 2026-07-20.
 
 **`wip-core` is retired (2026-07-19).** It was a full ancestor of
 `wip-spec-replay` (which carries its 4.1.1 docs head), so deleting it lost no
@@ -48,24 +48,28 @@ evidence only, not a soak or fidelity claim. Repository-wide `cargo fmt --all
 --check` remains red on five unchanged baseline Rust files; the dependency update
 changes no `.rs` files and `git diff --check` passes.
 
-**A timer-free fresh `wip` cold soak is active on `ssh snapshot` — the
-epoch-crossing promotion soak.** The host was cleaned (the prior 522G
-`m55-acc56a4` spec-replay store, old bins, stale logs, and all legacy
-`/home/sol` + `/tmp` script harnesses removed; only the jito proxy and the repo
-kept), the repo checked out to `wip @ 509a5b1` (runtime code == `42b697a`
-"remove hard-coded runtime watchdog" + docs), and the binary rebuilt fresh.
-Binary `/home/sol/bins/bm-wip-509a5b1`, SHA-256:
-`5245d6007a0aa5fabe3dd51d977edb3a5675a7af21f3d61de2903175d80fb387`. It started a
-wiped Jito-ingress cold run at 2026-07-19 15:07:02 UTC in tmux `wip-soak` with
-8 GiB read cache, fresh store `/home/sol/.blockmachine/wip-509a5b1`,
-`GOSSIP_HOST=152.53.86.48:8002`. **No watchdog, no timer, no auto-restart** — the
-code is timer-free (verified: the only `process::exit` is the fatal-divergence
-path; every "watchdog"/"deadline" is snapshot-download kbps floor or gossip
-bootstrap). It runs catch-up into the next epoch crossing and stops only on
-operator signal or an orderly/fatal replay halt. The intent is to promote
-`wip → main` after a clean boundary crossing (`mismatched=0` among reconciled,
-no fatal halt). Not yet boundary evidence. Log:
-`/home/sol/logs/bm/wip-509a5b1.log`.
+**The `wip` epoch-crossing promotion soak completed: clean epoch-1004 tail
+replay, then a fail-closed halt at the 1004→1005 boundary — NOT a crossing.**
+The timer-free `wip @ 509a5b1` cold run (binary `bm-wip-509a5b1`, SHA-256
+`5245d600…0fb387`) ran 2026-07-19 15:07 → 2026-07-20 19:44 UTC (28h37m):
+cold start → store build → catch-up → `lag=0` in under 27 minutes, then
+tip-following for ~28 h. Replayed span `433919942..=434159999`
+(240,058 slot IDs, the tail of epoch 1004): `239,570 computed = 239,523
+matched/reconciled + 1 pending + 46 unreconciled`, **`mismatched=0`** among
+reconciled slots, `prefetch_faults=0`, all channel-drop counters 0, 0
+ERROR/panic lines — the first host-soak evidence on the 4.1.2 baseline. At
+`434160000` the P0-6 preflight refused ONE pending feature activation
+(`discard_unexpected_data_complete_shreds`, shred-layer-only) and clean-halted
+at `434159999` with `BM_RC=0` and an un-poisoned resumable checkpoint →
+[terminal report](docs/reports/2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md).
+The concrete blocker it surfaced: bm has not ported the generic
+`activated_at` feature-gate account write (agave bank.rs:5592-5603) that is
+hashed into every boundary block — plan in
+`docs/design/epoch-boundary-replay.md` (addendum). **Next:** land the generic
+activation write + a vetted non-migration pending-feature allowlist (backlog
+item below), resume the preserved store from `434159999`, repair-backfill, and
+prove the live crossing. `wip → main` promotion waits on that evidence; this
+run does NOT satisfy it.
 
 **The guarded epoch candidate is promoted into `wip` by fast-forward under an
 explicit early-integration override.** Promotion code milestone `3bc4625`
@@ -580,6 +584,19 @@ run report) and run the §10 gates.
   maps and expose more than five catalog contexts until the next boundary
   publication (memory/state-shape parity housekeeping, not a known bank-hash
   blocker)
+- [ ] 32. Port the generic boundary feature-activation account write (agave
+  `Bank::compute_and_apply_new_feature_activations`, bank.rs:5592-5603:
+  `activated_at = Some(boundary_slot)` stored into each activating gate
+  account, hashed into the boundary block) + a vetted allowlist of
+  non-migration pending features (first entry:
+  `discard_unexpected_data_complete_shreds` — shred-layer only, in no
+  special-migration list), staged into the boundary slot's lattice fold with a
+  fail-closed assert against any allowlisted feature appearing in a
+  special-migration path; extend `bin/bm/src/boundary_test.rs` with a pending
+  allowlisted feature; then resume the preserved `434159999` store,
+  repair-backfill, and prove the live 1004→1005 crossing (gate 8 / P0-6; plan
+  in `docs/design/epoch-boundary-replay.md` addendum, evidence baseline in the
+  [2026-07-20 boundary-halt report](docs/reports/2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md))
 
 ## Promotion gates (wip → main)
 
@@ -604,7 +621,7 @@ until those close. The matrix below is retained as the true bar:
 - [ ] 5. Repair-only recovery after ingress loss on the exact candidate (the historical ~103k-slot repair-only result predates it)
 - [x] 6. Clean Ctrl+C resume + literal SIGKILL recovery passed: 3.17–3.71s store reopen, bounded suffix replay, pending oracle state intact ([smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
 - [x] 7. Spill/promotion path exercised in `phase2-soak`: 1,725 promotions, 72 MB overflow, `prefetch_faults=0` at the 2026-07-13 18:26 UTC sample ([smoke report addendum](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
-- [ ] 8. Epoch-boundary hygiene: supported boundaries reconcile exactly; unsupported pending feature/VAT/custom-commission/Alpenglow transitions halt before block take with an explicit reason and no poisoned checkpoint
+- [ ] 8. Epoch-boundary hygiene: supported boundaries reconcile exactly; unsupported pending feature/VAT/custom-commission/Alpenglow transitions halt before block take with an explicit reason and no poisoned checkpoint — the **unsupported-halt half is live-demonstrated** 2026-07-20 (pending-feature refusal at 434160000: explicit reason, clean pre-block-take halt, `BM_RC=0`, un-poisoned resumable checkpoint → [boundary-halt report](docs/reports/2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md)); the supported-reconcile half remains open, so the box stays unchecked
 - [ ] 9. Reporting: exact commit/hardware/ingress/slot-range + executed / oracle-reconciled / unreconciled-dropped counters (not just `mismatched=0`) — format exercised by the 2026-07-15 cold-soak report (exact accounting `62,697 = 62,680 + 16 + 1`) → [cold-soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md)
 - [ ] 10. Docs updated in the same change-set (this file + fidelity matrix)
 
@@ -619,7 +636,7 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | P0-3 | No status cache (discarded at unpack); `AlreadyProcessed`/lock/v1/cost checks missing |
 | P0-4 | **IMPLEMENTED + host-smoked:** transactional slot commit + schema-v8 checksummed COW generations + dirty/poison contract + lifecycle/open-store locks; clean + literal-SIGKILL smoke passed, but the exhaustive persistence-step/Nth-write fault matrix remains |
 | P0-5 | Snapshot download + manifest trusted, not verified |
-| P0-6 | **IMPLEMENTED IN `wip`, NOT LIVE-VALIDATED:** the guarded candidate writes `StakeHistory`, rotates one shared epoch catalog across all stake consumers, supplies E+1 SVM callbacks, generates/persists N+2+, and restores active rewards/cache state. Unsupported preflight transitions clean-halt before block take; integrity/publication and unsupported reward failures remain fatal. No boundary hash has yet matched on this candidate; P0-6 remains open pending fresh N→N+1 and N+1→N+2/restart evidence. |
+| P0-6 | **IMPLEMENTED IN `wip`, NOT LIVE-VALIDATED:** the guarded candidate writes `StakeHistory`, rotates one shared epoch catalog across all stake consumers, supplies E+1 SVM callbacks, generates/persists N+2+, and restores active rewards/cache state. Unsupported preflight transitions clean-halt before block take; integrity/publication and unsupported reward failures remain fatal. **2026-07-20 live evidence:** the guard fired correctly at the real 1004→1005 boundary (pending `discard_unexpected_data_complete_shreds` → clean halt, RC=0, resumable checkpoint at 434159999) after a `mismatched=0` epoch-1004 tail replay — and surfaced the concrete gap that bm has NOT ported the generic `activated_at` feature-gate account write (agave bank.rs:5592-5603) hashed into every boundary block ([report](docs/reports/2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md)). No boundary hash has yet matched on this candidate; P0-6 remains open pending fresh N→N+1 and N+1→N+2/restart evidence. |
 | P0-7 | Completion-hint trimming can wedge a slot (lossy one-shot hints) |
 | P0-8 | **FIXED 2026-07-13** (Backlog #1): `open` deletes only its marked `window/` child; root/`$HOME`/unmarked dirs refused |
 | P0-9 | **PARTIALLY CONTAINED:** decode owns the only completion sender (unexpected disconnect = fatal nonzero), and since `36cfeed` main supervises the feed thread — any feed death without an orderly halt is `bm_fatal{reason="feed_dead"}` + nonzero (was: zombie until the watchdog's false-clean rc=0). Vote-listener/tip/repair/harvest worker panics themselves remain unsupervised (a listener panic that poisons the fork-choice mutex now surfaces as a loud feed death) |
