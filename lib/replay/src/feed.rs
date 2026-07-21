@@ -2848,6 +2848,9 @@ mod tests {
             0,
             &last_blockhash,
             &crate::bankhash::AccountsLtHash::from_seed(accounts_lt_hash),
+            &solana_hard_forks::HardForks::default(),
+            1,
+            0,
         );
         let epoch_schedule = EpochSchedule::default();
         let clock = Clock {
@@ -2897,6 +2900,7 @@ mod tests {
                 accounts_lt_hash,
                 bank_hash,
                 parent_hash,
+                parent_slot: 0,
                 signature_count: 0,
                 last_blockhash,
                 ns_per_slot: 400_000_000,
@@ -2909,6 +2913,7 @@ mod tests {
                 inflation: solana_inflation::Inflation::default(),
                 slots_per_year: 1.0,
                 recent_blockhashes: vec![last_blockhash],
+                hard_forks: Vec::new(),
             })),
         );
         (driver, worker, dir, last_blockhash)

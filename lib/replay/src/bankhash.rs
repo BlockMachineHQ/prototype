@@ -1,5 +1,5 @@
-//! Bank-hash computation, byte-identical to agave `v4.1.1` (ported at
-//! v4.0.0-beta.7; verified unchanged at 4.1.1 — 2026-07-09 audit).
+//! Bank-hash computation, byte-identical to agave `v4.1.2` (ported at
+//! v4.0.0-beta.7; hard-fork mixing added on the epoch line).
 //!
 //! At this version the bank hash is purely the **accounts lattice hash** (the
 //! older Merkle accounts-delta-hash is gone). The lattice hash is homomorphic,
@@ -15,6 +15,7 @@
 //! - `accounts-db/src/accounts_db.rs::{lt_hash_account, hash_account_helper}`
 
 use solana_account::ReadableAccount;
+use solana_hard_forks::HardForks;
 use solana_hash::Hash;
 use solana_lattice_hash::lt_hash::LtHash;
 use solana_pubkey::Pubkey;
@@ -119,21 +120,28 @@ impl AccountsLtHash {
 /// Assemble the slot's bank hash, matching `Bank::hash_internal_state`.
 ///
 /// `hash = sha256(parent_hash ‖ signature_count_le ‖ last_blockhash)`, then
-/// `hash = sha256(hash ‖ accounts_lt_hash_bytes)`. Hard-fork mixing is omitted:
-/// it only applies at hard-fork slots, which an intra-epoch catch-up replay
-/// does not cross.
+/// `hash = sha256(hash ‖ accounts_lt_hash_bytes)`, then (only when one or more
+/// registered forks lie in `(parent_slot, slot]`) `hash = sha256(hash ‖
+/// fork_count_le)`. This is agave `hash_internal_state` bank.rs:4783-4809.
 pub fn bank_hash(
     parent_hash: &Hash,
     signature_count: u64,
     last_blockhash: &Hash,
     accounts_lt_hash: &AccountsLtHash,
+    hard_forks: &HardForks,
+    slot: u64,
+    parent_slot: u64,
 ) -> Hash {
     let stage1 = sha256v(&[
         parent_hash.as_ref(),
         &signature_count.to_le_bytes(),
         last_blockhash.as_ref(),
     ]);
-    sha256v(&[stage1.as_ref(), &accounts_lt_hash.lt_bytes()])
+    let mut hash = sha256v(&[stage1.as_ref(), &accounts_lt_hash.lt_bytes()]);
+    if let Some(buf) = hard_forks.get_hash_data(slot, parent_slot) {
+        hash = sha256v(&[hash.as_ref(), &buf]);
+    }
+    hash
 }
 
 fn sha256v(slices: &[&[u8]]) -> Hash {
@@ -223,10 +231,37 @@ mod tests {
         let acc = AccountsLtHash::from_seed([7u16; LtHash::NUM_ELEMENTS]);
         let parent = Hash::new_unique();
         let blockhash = Hash::new_unique();
-        let h1 = bank_hash(&parent, 42, &blockhash, &acc);
-        let h2 = bank_hash(&parent, 42, &blockhash, &acc);
+        let hard_forks = HardForks::default();
+        let h1 = bank_hash(&parent, 42, &blockhash, &acc, &hard_forks, 9, 8);
+        let h2 = bank_hash(&parent, 42, &blockhash, &acc, &hard_forks, 9, 8);
         assert_eq!(h1, h2);
         // signature_count is part of the preimage
-        assert_ne!(h1, bank_hash(&parent, 43, &blockhash, &acc));
+        assert_ne!(
+            h1,
+            bank_hash(&parent, 43, &blockhash, &acc, &hard_forks, 9, 8)
+        );
+    }
+
+    #[test]
+    fn bank_hash_mixes_hard_fork_registration_count_once() {
+        let acc = AccountsLtHash::from_seed([7u16; LtHash::NUM_ELEMENTS]);
+        let parent = Hash::new_unique();
+        let blockhash = Hash::new_unique();
+        let without = bank_hash(&parent, 42, &blockhash, &acc, &HardForks::default(), 10, 9);
+        let mut hard_forks = HardForks::default();
+        hard_forks.register(10);
+        hard_forks.register(10);
+        let at_fork = bank_hash(&parent, 42, &blockhash, &acc, &hard_forks, 10, 9);
+        assert_ne!(at_fork, without);
+        assert_eq!(
+            at_fork,
+            sha256v(&[without.as_ref(), &2u64.to_le_bytes()]),
+            "duplicate hard-fork registrations mix their count"
+        );
+        assert_eq!(
+            bank_hash(&parent, 42, &blockhash, &acc, &hard_forks, 11, 10),
+            without,
+            "the fork count is not mixed again once the parent crossed it"
+        );
     }
 }

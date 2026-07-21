@@ -22,6 +22,10 @@ pub struct ManifestSeed {
     pub bank_hash: Hash,
     pub parent_hash: Hash,
     pub parent_slot: Slot,
+    /// Sorted `(slot, registration_count)` entries from Agave's serialized
+    /// `HardForks`. Replay preserves both fields: the slot drives
+    /// LastRestartSlot and the count is mixed into the bank hash.
+    pub hard_forks: Vec<(Slot, usize)>,
     pub accounts_lt_hash: AccountsLtHashSeed,
     pub lamports_per_signature: u64,
     pub blockhash_queue: BlockhashQueueSeed,
@@ -174,23 +178,23 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         .valid_window(MAX_PROCESSING_AGE)
         .context("invalid manifest blockhash_queue")?;
 
-    // A hard fork scheduled ABOVE the snapshot slot means agave will rewrite
-    // the LastRestartSlot sysvar and mix the fork hash into that slot's bank
-    // hash (bank.rs:2314-2350 + hash_internal_state hard-fork mixing) —
-    // neither is ported, so replay would diverge exactly there. Past forks
-    // are already reflected in the snapshot state and need nothing.
-    if let Some((fork_slot, _)) = bank
-        .hard_forks
-        .hard_forks
-        .iter()
-        .find(|(fork_slot, _)| *fork_slot > bank.slot)
-    {
-        anyhow::bail!(
-            "manifest declares a hard fork at future slot {fork_slot} (snapshot slot {}) — \
-             LastRestartSlot / hard-fork hash mixing is unported; refusing to replay into it",
-            bank.slot
-        );
-    }
+    // Snapshot HardForks is an internal sorted map serialized as a vector.
+    // Preserve it verbatim; replay reconstructs registrations (including the
+    // count at each slot) for LastRestartSlot + bank-hash mixing.
+    anyhow::ensure!(
+        bank.hard_forks
+            .hard_forks
+            .iter()
+            .all(|(_, count)| *count > 0),
+        "manifest hard-fork registration count must be nonzero"
+    );
+    anyhow::ensure!(
+        bank.hard_forks
+            .hard_forks
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0),
+        "manifest hard-fork registrations must be strictly slot-sorted"
+    );
     // bm hardcodes 5000 lamports/signature where agave reads the fee-rate
     // governor (RecentBlockhashes registration, fee math). Refuse a manifest
     // whose actual fee differs; a governor that could move the fee mid-run
@@ -245,6 +249,7 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         bank_hash: bank.hash,
         parent_hash: bank.parent_hash,
         parent_slot: bank.parent_slot,
+        hard_forks: bank.hard_forks.hard_forks,
         accounts_lt_hash,
         lamports_per_signature,
         blockhash_queue,

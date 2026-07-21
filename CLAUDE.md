@@ -298,7 +298,8 @@ lib/
     src/av.rs/merge.rs   av.rs: LAND each append-vec verbatim to <db>/accounts/<slot>.<id> + scatter 72-byte slim
                          Rows (pubkey → av_id, offset, slot — NO account-data copy) across 256 shards by pubkey[0].
                          merge.rs: per-shard sort+dedup (max-slot wins) → write the base .idx shard index (no SST).
-    src/manifest.rs      extract_manifest_blob: pull the snapshot manifest out of the tar → persisted <db>/manifest.bin.
+    src/manifest.rs      extract_manifest_blob: pull the snapshot manifest out of the tar → persisted <db>/manifest.bin;
+                         preserves HardForks (slot + registration count) for LastRestartSlot + bank-hash mixing.
                          NOTE: the download + manifest are TRUSTED, not cryptographically verified (audit P0-5).
     src/discover.rs      Gossip-peer snapshot discovery (parallel probe pools) → ranked (full, incremental) candidates.
     src/unpack.rs        Shared tar-walk extract pipeline (streaming AND local-archive paths feed it).
@@ -375,7 +376,8 @@ lib/
                          load-time capture — no commit-path store.get; non-SVM sysvar/fee/reward writes keep a
                          store.get fallback). mix_slot_delta folds the accounts-delta
                          lattice ONCE at freeze (W1, agave calculate_delta_lt_hash). prepare_slot synthesizes
-                         sysvars + advances the processor's (slot,epoch) via new_from (bpf-loader slot assert).
+                         sysvars (incl. write-on-change LastRestartSlot) + advances the processor's (slot,epoch)
+                         via new_from (bpf-loader slot assert).
     src/sysvars.rs       SlotSysvars — per-slot Clock/SlotHashes/recent_blockhashes, mirroring agave prepare_for_block_execution.
     src/feed.rs          spawn_feed — consumes SlotComplete, buffers (slot→parent), commits ONLY the fork-choice
                           child released by the 52% latch. A bounded worker parses raw, execution-unverified
@@ -404,8 +406,8 @@ lib/
                          inspect_account_for_accounts_lt_hash, accounts_lt_hash.rs:284) — the lattice parent,
                          harvested into EntryExec so commit needs no parent store.get.
     src/alt.rs           StoreAddressLoader — resolves v0 ALT accounts; a missing ALT yields LookupTableAccountNotFound.
-    src/bankhash.rs      Bank-hash byte-identical to agave 4.1.1: the bank hash IS the accounts lattice hash
-                         (no Merkle delta). One 2 KiB accumulator seeded from the manifest's accounts_lt_hash.
+    src/bankhash.rs      Bank-hash byte-identical to agave 4.1.2: accounts lattice hash + hard-fork registration-count
+                         mix when `(parent_slot, slot]` crosses a fork. One 2 KiB accumulator seeded from the manifest.
     src/fees.rs          Per-slot fee distribution + incinerator: legacy leader credit + 50% burn and the SIMD-0232
                          custom collector path (`deposit_to_collector` + exact owner/reserved/rent validation).
     src/features.rs      active_feature_set — reconstructs the real FeatureSet at the replay slot (not all_enabled).

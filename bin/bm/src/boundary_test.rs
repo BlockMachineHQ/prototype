@@ -81,6 +81,7 @@ const SLOTS_PER_EPOCH: u64 = 32; // MINIMUM_SLOTS_PER_EPOCH, warmup off.
 const SNAPSHOT_SLOT: Slot = 40; // mid-epoch 1
 const BOUNDARY_1: Slot = 64; // first slot of epoch 2
 const BOUNDARY_2: Slot = 96; // first slot of epoch 3
+const HARD_FORK_SLOT: Slot = 70;
 const LAST_SLOT: Slot = 97; // one slot past the second boundary
 /// Restart points for run B: right after the boundary slot seals (rewards
 /// Active, distribution pending) and mid-epoch (rewards Inactive).
@@ -239,11 +240,17 @@ fn build_manifest(validators: &[Validator]) -> ManifestSeed {
     let parent_hash = Hash::new_from_array([2u8; 32]);
     // The driver self-checks the seed at construction: the declared bank hash
     // must equal the recomputed formula over the seed's own components.
+    let mut hard_forks = solana_hard_forks::HardForks::default();
+    hard_forks.register(HARD_FORK_SLOT);
+    hard_forks.register(HARD_FORK_SLOT);
     let bank_hash = bm_replay::bankhash::bank_hash(
         &parent_hash,
         0,
         &last_blockhash,
         &bm_replay::bankhash::AccountsLtHash::from_seed([0u16; 1024]),
+        &hard_forks,
+        SNAPSHOT_SLOT,
+        SNAPSHOT_SLOT - 1,
     );
     let rows: Vec<(Pubkey, u64, AccountSharedData)> = validators
         .iter()
@@ -266,6 +273,7 @@ fn build_manifest(validators: &[Validator]) -> ManifestSeed {
         bank_hash,
         parent_hash,
         parent_slot: SNAPSHOT_SLOT - 1,
+        hard_forks: vec![(HARD_FORK_SLOT, 2)],
         accounts_lt_hash: AccountsLtHashSeed([0u16; 1024]),
         lamports_per_signature: LAMPORTS_PER_SIGNATURE,
         blockhash_queue: BlockhashQueueSeed {
@@ -420,6 +428,10 @@ fn base_accounts(
     let schedule_data = bincode::serialize(&epoch_schedule()).unwrap();
     let rent_data = bincode::serialize(&Rent::default()).unwrap();
     let stake_history_data = bincode::serialize(&StakeHistory::default()).unwrap();
+    let last_restart_slot_data = bincode::serialize(&solana_last_restart_slot::LastRestartSlot {
+        last_restart_slot: 0,
+    })
+    .unwrap();
     // The real RecentBlockhashes sysvar at the snapshot: newest-first
     // (hash, lamports_per_signature) entries mirroring the manifest's
     // blockhash queue. `SlotSysvars` seeds its window from THIS account, and
@@ -466,6 +478,15 @@ fn base_accounts(
             account(
                 rent.minimum_balance(stake_history_data.len()).max(1),
                 stake_history_data,
+                sysvar_owner,
+                false,
+            ),
+        ),
+        (
+            sysvar::last_restart_slot::id(),
+            account(
+                rent.minimum_balance(last_restart_slot_data.len()).max(1),
+                last_restart_slot_data,
                 sysvar_owner,
                 false,
             ),
@@ -935,6 +956,23 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
                     rewards.total_rewards,
                 );
             }
+        }
+        if (HARD_FORK_SLOT - 1..=HARD_FORK_SLOT + 1).contains(&slot) {
+            let account = overlay_store
+                .get(&sysvar::last_restart_slot::id())
+                .unwrap()
+                .expect("LastRestartSlot sysvar present");
+            let value: solana_last_restart_slot::LastRestartSlot =
+                bincode::deserialize(account.account.data()).unwrap();
+            assert_eq!(
+                value.last_restart_slot,
+                if slot < HARD_FORK_SLOT {
+                    0
+                } else {
+                    HARD_FORK_SLOT
+                },
+                "LastRestartSlot must change exactly when the future manifest fork is crossed"
+            );
         }
         if slot == BOUNDARY_2 {
             // StakeHistory grew one entry per crossed boundary (epochs 1 and 2).

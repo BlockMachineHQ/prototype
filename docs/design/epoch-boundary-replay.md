@@ -105,7 +105,7 @@
 
 ## `wip-epoch` — full feature-gate support plan (2026-07-22)
 
-> **STATUS (2026-07-22): Phases 1–5 LANDED on `wip-epoch`.** Phase 1: the
+> **STATUS (2026-07-22): Phases 1–6 LANDED on `wip-epoch`.** Phase 1: the
 > generic `activated_at` write is applied by `prepare_slot` at the boundary
 > block (activation-first, agave `process_new_epoch` ordering), and
 > `advance_epoch`'s blanket pending-feature refusal is replaced by the
@@ -158,7 +158,13 @@
 > conditional and only runs when a new leader-schedule epoch is inserted. The
 > VAT refusal + construction assert are removed; focused tie/admission tests
 > and live-V4/BLS integrated fixture accounts cover activation and both
-> generated epochs across restart. Phases 6–8 and the 9a/9b host session
+> generated epochs across restart. Phase 6 preserves the manifest's exact
+> `(hard_fork_slot, registration_count)` vector in pristine + resume seeds,
+> runs agave's write-on-change `update_last_restart_slot` on every bank, and
+> appends the fork-count hash stage exactly when `(parent_slot, slot]` crosses
+> registrations. The future-fork manifest refusal is removed. A double-
+> registered slot-70 fixture proves the sysvar transition + restart identity;
+> focused tests pin count restoration and one-time hash mixing. Phases 7–8 and the 9a/9b host session
 > (runbook below) remain open.
 
 Branch `wip-epoch` (worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`,
@@ -291,7 +297,7 @@ comment + counter, as a documented exception to the hard-error rule
   ported **with the conditional intact**, so VAT-alone activation behaves
   exactly as agave (filter fires, burn does not).
 
-### Phase 6 — hard forks / LastRestartSlot
+### Phase 6 — hard forks / LastRestartSlot (LANDED 2026-07-22 — see STATUS)
 
 `update_last_restart_slot` on every bank (bank.rs:2314-2347; write-on-change
 sysvar, value = greatest hard-fork slot ≤ bank slot else 0); hard-fork count

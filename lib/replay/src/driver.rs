@@ -20,8 +20,10 @@ use solana_epoch_rewards::EpochRewards;
 use solana_epoch_schedule::EpochSchedule;
 use solana_fee::{FeeFeatures, calculate_fee_details};
 use solana_fee_structure::FeeDetails;
+use solana_hard_forks::HardForks;
 use solana_hash::Hash;
 use solana_instruction::error::InstructionError;
+use solana_last_restart_slot::LastRestartSlot;
 use solana_lattice_hash::lt_hash::LtHash;
 use solana_leader_schedule::SlotLeader;
 use solana_loader_v3_interface::state::UpgradeableLoaderState;
@@ -141,6 +143,7 @@ pub struct BankHashSeed {
     /// blockhash — only used by the startup self-check (recompute the
     /// snapshot's own bank hash from the seed and confirm it matches).
     pub parent_hash: Hash,
+    pub parent_slot: Slot,
     pub signature_count: u64,
     pub last_blockhash: Hash,
     /// `ns_per_slot` from the manifest's bank timing (the stake-weighted
@@ -174,6 +177,9 @@ pub struct BankHashSeed {
     /// which wrongly rejects the handful of txs referencing it on the first
     /// replayed slot. Must come from the queue, not the sysvar.
     pub recent_blockhashes: Vec<Hash>,
+    /// Serialized manifest registrations `(slot, count)`, reconstructed into
+    /// `HardForks` without losing duplicate registration counts.
+    pub hard_forks: Vec<(Slot, usize)>,
 }
 
 /// Reconstructs a forward driver from a persisted resume checkpoint. The
@@ -208,6 +214,8 @@ pub struct ResumeSeed {
     /// Genesis inflation curve + `slots_per_year` (kept manifest, epoch-constant).
     pub inflation: solana_inflation::Inflation,
     pub slots_per_year: f64,
+    /// Static manifest hard-fork registrations remain authoritative on resume.
+    pub hard_forks: Vec<(Slot, usize)>,
 }
 
 /// Validate the opaque replay checkpoint blobs before driver construction. The
@@ -327,6 +335,13 @@ impl DriverSeed {
         match self {
             DriverSeed::Manifest(seed) => (seed.inflation, seed.slots_per_year),
             DriverSeed::Resume(resume) => (resume.inflation, resume.slots_per_year),
+        }
+    }
+
+    fn hard_forks(&self) -> &[(Slot, usize)] {
+        match self {
+            DriverSeed::Manifest(seed) => &seed.hard_forks,
+            DriverSeed::Resume(resume) => &resume.hard_forks,
         }
     }
 }
@@ -523,6 +538,9 @@ pub struct ReplayDriver {
     /// absence makes boundary preflight fail closed.
     epoch_source: Option<Arc<dyn EpochSource>>,
     epoch_schedule: EpochSchedule,
+    /// Static hard-fork registrations restored from the mandatory manifest.
+    /// Shared by every-slot LastRestartSlot updates and bank-hash assembly.
+    hard_forks: Arc<HardForks>,
     /// Running total lamport supply — seeded from the manifest/checkpoint and
     /// maintained every slot (fee burn ↓ at freeze; reward mint ↑ at a boundary).
     /// The inflation-reward multiplicand at an epoch boundary, so it must be exact
@@ -646,6 +664,7 @@ impl ReplayDriver {
     ) -> Self {
         let slot = clock.slot;
         let epoch = clock.epoch;
+        let hard_forks = Arc::new(restore_hard_forks(seed.hard_forks()));
         assert_eq!(
             epoch_stake_catalog.epoch_schedule(),
             &epoch_schedule,
@@ -801,7 +820,7 @@ impl ReplayDriver {
             DriverSeed::Manifest(seed) => {
                 let seed = *seed;
                 let accumulator = AccountsLtHash::from_seed(seed.accounts_lt_hash);
-                self_check(&accumulator, &seed);
+                self_check(&accumulator, &seed, &hard_forks);
                 let mut bank_hashes = HashMap::new();
                 bank_hashes.insert(seed.snapshot_slot, seed.bank_hash);
                 let vote_timestamps = seed_vote_timestamps(&store, &bank_epoch_stakes);
@@ -877,6 +896,7 @@ impl ReplayDriver {
             stakes_cache_seed_slot: slot,
             epoch_source: None,
             epoch_schedule,
+            hard_forks,
             capitalization: AtomicU64::new(capitalization),
             block_height: AtomicU64::new(block_height),
             slots_per_year,
@@ -1543,6 +1563,7 @@ impl ReplayDriver {
             self.write_stake_history(slot)?;
         }
         self.apply_writes(slot, vec![clock], None)?;
+        self.update_last_restart_slot(slot)?;
         self.refresh_sysvar_cache();
         Ok(())
     }
@@ -2115,6 +2136,50 @@ impl ReplayDriver {
             &template,
             &history,
             StakeHistory::size_of(),
+            &self.epoch_ctx().rent,
+        );
+        match account.lamports().cmp(&template.lamports()) {
+            std::cmp::Ordering::Greater => {
+                self.capitalization
+                    .fetch_add(account.lamports() - template.lamports(), Ordering::Relaxed);
+            }
+            std::cmp::Ordering::Less => {
+                self.capitalization
+                    .fetch_sub(template.lamports() - account.lamports(), Ordering::Relaxed);
+            }
+            std::cmp::Ordering::Equal => {}
+        }
+        self.apply_writes(slot, vec![(id, account)], None)?;
+        Ok(())
+    }
+
+    /// Agave `Bank::update_last_restart_slot` (bank.rs:2314-2347): run for
+    /// every bank and write only when the greatest registered fork at or below
+    /// this slot differs from the stored sysvar value.
+    fn update_last_restart_slot(&self, slot: Slot) -> Result<(), OverlayError> {
+        let id = sysvar::last_restart_slot::id();
+        let current_account = self.store.get(&id)?.map(|entry| entry.account);
+        let current_last_restart_slot = current_account
+            .as_ref()
+            .and_then(|account| bincode::deserialize::<LastRestartSlot>(account.data()).ok())
+            .map(|value| value.last_restart_slot);
+        let last_restart_slot = self
+            .hard_forks
+            .iter()
+            .rev()
+            .find(|(hard_fork, _)| *hard_fork <= slot)
+            .map(|(slot, _)| *slot)
+            .unwrap_or(0);
+
+        if current_last_restart_slot == Some(last_restart_slot) {
+            return Ok(());
+        }
+
+        let template = current_account.unwrap_or_default();
+        let account = crate::sysvars::sysvar_account(
+            &template,
+            &LastRestartSlot { last_restart_slot },
+            solana_last_restart_slot::SIZE,
             &self.epoch_ctx().rent,
         );
         match account.lamports().cmp(&template.lamports()) {
@@ -3331,6 +3396,9 @@ impl ReplayDriver {
             signature_count,
             &last_blockhash,
             &bh.accumulator,
+            &self.hard_forks,
+            slot,
+            parent_slot,
         );
         bh.bank_hashes.insert(slot, bank_hash);
         bh.bank_hashes
@@ -3636,12 +3704,15 @@ fn serialize_stake_state_in_place(
 /// A MISMATCH means every computed hash this run produces is untrustworthy, so it
 /// is a hard fail (fidelity discipline: assert invariants, never press past a
 /// known divergence). This runs once at construction, before any slot replays.
-fn self_check(accumulator: &AccountsLtHash, seed: &BankHashSeed) {
+fn self_check(accumulator: &AccountsLtHash, seed: &BankHashSeed, hard_forks: &HardForks) {
     let recomputed = bankhash::bank_hash(
         &seed.parent_hash,
         seed.signature_count,
         &seed.last_blockhash,
         accumulator,
+        hard_forks,
+        seed.snapshot_slot,
+        seed.parent_slot,
     );
     assert_eq!(
         recomputed, seed.bank_hash,
@@ -3655,6 +3726,22 @@ fn self_check(accumulator: &AccountsLtHash, seed: &BankHashSeed) {
         bank_hash = %seed.bank_hash,
         "bank-hash self-check PASSED (formula + lattice seed verified against manifest)"
     );
+}
+
+fn restore_hard_forks(entries: &[(Slot, usize)]) -> HardForks {
+    let mut hard_forks = HardForks::default();
+    for (slot, count) in entries {
+        assert!(*count > 0, "hard-fork registration count must be nonzero");
+        for _ in 0..*count {
+            hard_forks.register(*slot);
+        }
+    }
+    let restored = hard_forks.iter().copied().collect::<Vec<_>>();
+    assert_eq!(
+        restored, entries,
+        "manifest hard-fork entries must be strictly slot-sorted and unique"
+    );
+    hard_forks
 }
 
 fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -4049,6 +4136,9 @@ mod tests {
             0,
             &last_blockhash,
             &AccountsLtHash::from_seed(accounts_lt_hash),
+            &HardForks::default(),
+            1,
+            0,
         );
         let driver = ReplayDriver::new(
             Arc::new(overlay),
@@ -4061,6 +4151,7 @@ mod tests {
                 accounts_lt_hash,
                 bank_hash,
                 parent_hash,
+                parent_slot: 0,
                 signature_count: 0,
                 last_blockhash,
                 ns_per_slot: 400_000_000,
@@ -4073,6 +4164,7 @@ mod tests {
                 inflation: solana_inflation::Inflation::default(),
                 slots_per_year: 1.0,
                 recent_blockhashes: vec![last_blockhash],
+                hard_forks: Vec::new(),
             })),
         );
         driver
@@ -4532,5 +4624,15 @@ mod tests {
         assert_eq!(out.get(&edge), Some(&(slot - slots_per_epoch, 333)));
         assert!(!out.contains_key(&stale));
         assert!(!out.contains_key(&future));
+    }
+
+    #[test]
+    fn manifest_hard_fork_counts_restore_exactly() {
+        let hard_forks = restore_hard_forks(&[(10, 1), (20, 2)]);
+        assert_eq!(
+            hard_forks.iter().copied().collect::<Vec<_>>(),
+            vec![(10, 1), (20, 2)]
+        );
+        assert_eq!(hard_forks.get_hash_data(20, 9), Some(3u64.to_le_bytes()));
     }
 }

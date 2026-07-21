@@ -1185,6 +1185,7 @@ fn init_replay(
                 None => manifest_inflation(manifest_seed),
             },
             slots_per_year: manifest_seed.timing.slots_per_year,
+            hard_forks: manifest_seed.hard_forks.clone(),
         }))
     } else if manifest_seed.bank_slot == bank_slot {
         let recent_blockhashes = manifest_seed
@@ -1199,6 +1200,7 @@ fn init_replay(
             accounts_lt_hash: manifest_seed.accounts_lt_hash.0,
             bank_hash: manifest_seed.bank_hash,
             parent_hash: manifest_seed.parent_hash,
+            parent_slot: manifest_seed.parent_slot,
             signature_count: manifest_seed.signature_count,
             last_blockhash,
             ns_per_slot: manifest_seed.timing.ns_per_slot,
@@ -1215,6 +1217,7 @@ fn init_replay(
             // MAX_PROCESSING_AGE) from the manifest's blockhash_queue — NOT
             // the truncated 150-entry recent_blockhashes sysvar.
             recent_blockhashes,
+            hard_forks: manifest_seed.hard_forks.clone(),
         }))
     } else {
         return Err(format!(
