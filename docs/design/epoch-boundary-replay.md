@@ -126,7 +126,21 @@
 > gate per ported class (generic / zk-token builtin enable / rent-696 /
 > pico-inflation) and proves stamped writes, the builtin account, the rent
 > sysvar rewrite, and the inflation-section restore byte-identical across two
-> restarts. Phases 3–8 and the 9a/9b host session (runbook below) remain open.
+> restarts. Phase 3: the core-BPF migration machinery is ported
+> (`lib/replay/src/core_bpf_migration.rs` — the verbatim
+> target/source/synthesis checks — plus the driver's
+> `migrate_builtin_to_core_bpf` / `upgrade_core_bpf_program` /
+> `upgrade_loader_v2_program_with_loader_v3_program` and the REAL loader-v3
+> `deploy_program` into the global program cache), applied generically over
+> the BUILTINS/STATELESS_BUILTINS migration configs (slashing enshrinement)
+> plus p-token and stake-v5, with agave's warn/error-and-continue failure
+> semantics reproduced as the documented log-and-continue exception
+> (`bm_replay_core_bpf_migration_failed_total`). The boundary fixture now
+> also drives a pending stake-v5 upgrade through the real deploy path
+> (agave's own `noop_aligned.so` test ELF): ProgramData rewritten with the
+> boundary slot + buffer ELF, buffer deleted, byte-identical across
+> restarts. Phases 4–8 and the 9a/9b host session (runbook below) remain
+> open.
 
 Branch `wip-epoch` (worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`,
 branched from `wip` at this plan change-set — code milestone `72d5fec`, docs
@@ -197,7 +211,7 @@ clean-halt:
   `apply_cost_tracker_limits_for_active_features` 4390-4406): non-hash; bm
   has no cost tracker — recognized-supported with a comment tying it to F2.
 
-### Phase 3 — core-BPF migration machinery (the long pole, highest risk)
+### Phase 3 — core-BPF migration machinery (LANDED 2026-07-22 — see STATUS)
 
 Port `runtime/src/bank/core_bpf_migration/mod.rs` shared machinery: target
 checks (`target_builtin.rs:25-90`), Program/ProgramData account synthesis

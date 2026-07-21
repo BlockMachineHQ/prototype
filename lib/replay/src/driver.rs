@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
+use ::metrics::counter;
 use agave_feature_set::{
     FeatureSet, limit_instruction_accounts, raise_cpi_nesting_limit_to_8,
     relax_intrabatch_account_locks,
@@ -20,15 +21,22 @@ use solana_epoch_schedule::EpochSchedule;
 use solana_fee::{FeeFeatures, calculate_fee_details};
 use solana_fee_structure::FeeDetails;
 use solana_hash::Hash;
+use solana_instruction::error::InstructionError;
 use solana_lattice_hash::lt_hash::LtHash;
+use solana_loader_v3_interface::state::UpgradeableLoaderState;
 use solana_nonce::state::DurableNonce;
 use solana_nonce_account::verify_nonce_account;
+use solana_program_runtime::deploy::deploy_program;
+use solana_program_runtime::invoke_context::{EnvironmentConfig, InvokeContext};
 use solana_program_runtime::loaded_programs::{
-    BlockRelation, ForkGraph, ProgramRuntimeEnvironment, ProgramRuntimeEnvironments,
+    BlockRelation, ForkGraph, ProgramCacheForTxBatch, ProgramRuntimeEnvironment,
+    ProgramRuntimeEnvironments,
 };
 use solana_program_runtime::program_cache_entry::{
     DELAY_VISIBILITY_SLOT_OFFSET, ProgramCacheEntry,
 };
+use solana_program_runtime::program_metrics::LoadProgramMetrics;
+use solana_program_runtime::sysvar_cache::SysvarCache;
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::{incinerator, sysvar};
 use solana_slot_hashes::SlotHashes;
@@ -43,12 +51,14 @@ use solana_svm::{
         TransactionProcessingEnvironment,
     },
 };
+use solana_svm_callback::InvokeContextCallback;
 use solana_svm_feature_set::SVMFeatureSet;
 use solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage};
 use solana_svm_type_overrides::sync::{Arc as SvmArc, RwLock as SvmRwLock};
 use solana_syscalls::create_program_runtime_environment;
 use solana_sysvar::SysvarSerialize;
 use solana_transaction::sanitized::SanitizedTransaction;
+use solana_transaction_context::transaction::TransactionContext;
 use solana_transaction_error::TransactionError;
 use solana_vote::vote_account::VoteAccount;
 
@@ -88,6 +98,22 @@ impl ForkGraph for SingleForkGraph {
 
 pub const LAMPORTS_PER_SIGNATURE: u64 = 5000;
 pub const EPOCH_SOURCE_CHECKPOINT_SECTION: &str = "epoch_artifacts_v1";
+
+/// `Bank::get_account_with_fixed_root` adapter for the core-BPF migration
+/// checks: a store I/O error is a process fault (fail loud), never a "missing
+/// account" that a warn-and-continue migration could paper over.
+struct MigrationStoreReader<'a>(&'a Arc<OverlayStore>);
+
+impl crate::core_bpf_migration::AccountReader for MigrationStoreReader<'_> {
+    fn read(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
+        self.0
+            .get(pubkey)
+            .unwrap_or_else(|error| {
+                panic!("fatal store error reading {pubkey} during core-BPF migration: {error}")
+            })
+            .map(|overlay| overlay.account)
+    }
+}
 /// Checkpoint section carrying the RUNNING inflation curve (the bank value,
 /// post any boundary pico/full transition — bank.rs:5652-5661). A resume
 /// restores it from here; a legacy checkpoint without the section is exact on
@@ -1586,56 +1612,461 @@ impl ReplayDriver {
             self.apply_writes(slot, vec![(id, account)], None)?;
         }
 
-        // Builtin program enables (bank.rs:5695-5712): the PROCESSOR half is
-        // `advance_epoch`'s `register_builtins` rebuild from the
-        // post-activation feature set; here the hash-bearing ACCOUNT half —
-        // agave `add_builtin_account` (bank.rs:5996-6036). A genuine
-        // native-loader-owned account is kept as-is; a squatter is burned +
-        // purged (bank.rs:2844-2853) and the bogus executable native account
-        // (data = name, inherited-lamports fallback 1, INITIAL_RENT_EPOCH)
-        // is stored with `store_account_and_update_capitalization`'s delta.
-        // The squatter's intermediate zero-lamport store is collapsed into the
-        // final account write (state- and lattice-identical: the fold mixes
-        // pre-slot initial out and the final account in).
+        // Builtin program transitions (agave
+        // `apply_new_builtin_program_feature_transitions`, bank.rs:5695-5755):
+        // per builtin, first the enable, then a configured core-BPF migration;
+        // then the stateless-builtin migrations; precompiles are assert-empty
+        // in 4.1.2 (guard-tested in `features`).
+        //
+        // Enables (bank.rs:5699-5712): the PROCESSOR half is `advance_epoch`'s
+        // `register_builtins` rebuild from the post-activation feature set;
+        // here the hash-bearing ACCOUNT half — agave `add_builtin_account`
+        // (bank.rs:5996-6036). A genuine native-loader-owned account is kept
+        // as-is; a squatter is burned + purged (bank.rs:2844-2853) and the
+        // bogus executable native account (data = name, inherited-lamports
+        // fallback 1, INITIAL_RENT_EPOCH) is stored with
+        // `store_account_and_update_capitalization`'s delta. The squatter's
+        // intermediate zero-lamport store is collapsed into the final account
+        // write (state- and lattice-identical: the fold mixes the pre-slot
+        // initial out and the final account in).
+        //
+        // Migrations: agave WARNS AND CONTINUES on a migration/upgrade failure
+        // (bank.rs:5726-5730, 5748-5752, 5677-5681; error-and-continue
+        // 5690-5691) — bm reproduces log-and-continue as a DOCUMENTED
+        // exception to the hard-error rule (halting where agave proceeds would
+        // itself be a divergence), with the
+        // `bm_replay_core_bpf_migration_failed_total` counter.
+        let allow_prefunded = self
+            .epoch_ctx()
+            .feature_set
+            .is_active(&agave_feature_set::relax_programdata_account_check_migration::id());
         for builtin in BUILTINS {
-            let Some(feature_id) = builtin.enable_feature_id else {
-                continue;
-            };
-            if !pending.contains(&feature_id) {
-                continue;
-            }
-            let existing = self.store.get(&builtin.program_id)?.map(|o| o.account);
-            if let Some(account) = &existing {
-                if solana_sdk_ids::native_loader::check_id(account.owner()) {
-                    // Genuine program account already present — sufficient
-                    // (bank.rs:6012-6016).
-                    continue;
+            if let Some(feature_id) = builtin.enable_feature_id
+                && pending.contains(&feature_id)
+            {
+                let existing = self.store.get(&builtin.program_id)?.map(|o| o.account);
+                let genuine = existing
+                    .as_ref()
+                    .is_some_and(|a| solana_sdk_ids::native_loader::check_id(a.owner()));
+                if !genuine {
+                    if let Some(account) = &existing {
+                        // Malicious squatter at the program id: burn its
+                        // lamports (bank.rs:2844-2853).
+                        self.capitalization
+                            .fetch_sub(account.lamports(), Ordering::Relaxed);
+                    }
+                    let account = AccountSharedData::from(solana_account::Account {
+                        // `inherit_specially_retained_account_fields(&None)`:
+                        // RENT_UNADJUSTED_INITIAL_BALANCE = 1,
+                        // INITIAL_RENT_EPOCH = 0 (bank.rs:2232-2250).
+                        lamports: 1,
+                        data: builtin.name.as_bytes().to_vec(),
+                        owner: solana_sdk_ids::native_loader::id(),
+                        executable: true,
+                        rent_epoch: 0,
+                    });
+                    self.capitalization
+                        .fetch_add(account.lamports(), Ordering::Relaxed);
+                    tracing::info!(
+                        name = builtin.name,
+                        program_id = %builtin.program_id,
+                        slot,
+                        "builtin program enabled at epoch boundary"
+                    );
+                    self.apply_writes(slot, vec![(builtin.program_id, account)], None)?;
                 }
-                // Malicious squatter at the program id: burn its lamports
-                // (bank.rs:2844-2853).
-                self.capitalization
-                    .fetch_sub(account.lamports(), Ordering::Relaxed);
             }
-            let account = AccountSharedData::from(solana_account::Account {
-                // `inherit_specially_retained_account_fields(&None)`:
-                // RENT_UNADJUSTED_INITIAL_BALANCE = 1, INITIAL_RENT_EPOCH = 0
-                // (bank.rs:2232-2250).
-                lamports: 1,
-                data: builtin.name.as_bytes().to_vec(),
-                owner: solana_sdk_ids::native_loader::id(),
-                executable: true,
-                rent_epoch: 0,
-            });
-            self.capitalization
-                .fetch_add(account.lamports(), Ordering::Relaxed);
-            tracing::info!(
-                name = builtin.name,
-                program_id = %builtin.program_id,
-                slot,
-                "builtin program enabled at epoch boundary"
-            );
-            self.apply_writes(slot, vec![(builtin.program_id, account)], None)?;
+            if let Some(config) = &builtin.core_bpf_migration_config
+                && pending.contains(&config.feature_id)
+                && let Err(error) = self.migrate_builtin_to_core_bpf(
+                    slot,
+                    &builtin.program_id,
+                    config,
+                    allow_prefunded,
+                )
+            {
+                // agave bank.rs:5726-5730 — warn and continue.
+                counter!(crate::metrics::CORE_BPF_MIGRATION_FAILED).increment(1);
+                tracing::warn!(
+                    name = builtin.name,
+                    slot,
+                    %error,
+                    "failed to migrate builtin to Core BPF (agave warns-and-continues)"
+                );
+            }
         }
+        for stateless in solana_builtins::STATELESS_BUILTINS {
+            if let Some(config) = &stateless.core_bpf_migration_config
+                && pending.contains(&config.feature_id)
+                && let Err(error) = self.migrate_builtin_to_core_bpf(
+                    slot,
+                    &stateless.program_id,
+                    config,
+                    allow_prefunded,
+                )
+            {
+                // agave bank.rs:5748-5752 — warn and continue.
+                counter!(crate::metrics::CORE_BPF_MIGRATION_FAILED).increment(1);
+                tracing::warn!(
+                    name = stateless.name,
+                    slot,
+                    %error,
+                    "failed to migrate stateless builtin to Core BPF \
+                     (agave warns-and-continues)"
+                );
+            }
+        }
+        // p-token loader-v2 replacement (bank.rs:5668-5682) — warn-continue.
+        if pending.contains(&agave_feature_set::replace_spl_token_with_p_token::id())
+            && let Err(error) = self.upgrade_loader_v2_program_with_loader_v3_program(
+                slot,
+                &agave_feature_set::replace_spl_token_with_p_token::SPL_TOKEN_PROGRAM_ID,
+                &agave_feature_set::replace_spl_token_with_p_token::PTOKEN_PROGRAM_BUFFER,
+                allow_prefunded,
+            )
+        {
+            counter!(crate::metrics::CORE_BPF_MIGRATION_FAILED).increment(1);
+            tracing::warn!(
+                slot,
+                %error,
+                "failed to replace SPL Token with p-token buffer \
+                 (agave warns-and-continues)"
+            );
+        }
+        // stake-v5 core-BPF upgrade (bank.rs:5684-5692) — error-and-continue.
+        if pending.contains(&agave_feature_set::upgrade_bpf_stake_program_to_v5::id())
+            && let Err(error) = self.upgrade_core_bpf_program(
+                slot,
+                &solana_sdk_ids::stake::id(),
+                &agave_feature_set::upgrade_bpf_stake_program_to_v5::buffer::id(),
+                "upgrade_stake_program_to_v5",
+            )
+        {
+            counter!(crate::metrics::CORE_BPF_MIGRATION_FAILED).increment(1);
+            tracing::error!(
+                slot,
+                %error,
+                "failed to upgrade Core BPF Stake program (agave errors-and-continues)"
+            );
+        }
+        Ok(())
+    }
+
+    /// Verbatim `Bank::migrate_builtin_to_core_bpf`
+    /// (core_bpf_migration/mod.rs:228-316). agave's accounts-data-size delta
+    /// tracking (mod.rs:258-270, 312-313) is off-chain accounting bm does not
+    /// keep (non-hash). A store fault while STAGING the migration writes is a
+    /// process fault (panic → the feed's catch_unwind goes fatal), never a
+    /// warn-and-continue migration error.
+    fn migrate_builtin_to_core_bpf(
+        &self,
+        slot: Slot,
+        builtin_program_id: &Pubkey,
+        config: &solana_builtins::core_bpf_migration::CoreBpfMigrationConfig,
+        allow_prefunded: bool,
+    ) -> Result<(), crate::core_bpf_migration::CoreBpfMigrationError> {
+        use crate::core_bpf_migration as mig;
+        // agave datapoint_info!(config.datapoint_name, slot) — mod.rs:234.
+        tracing::info!(
+            name = config.datapoint_name,
+            slot,
+            "core-BPF builtin migration"
+        );
+        let reader = MigrationStoreReader(&self.store);
+        let target = mig::TargetBuiltin::new_checked(
+            &reader,
+            builtin_program_id,
+            &config.migration_target,
+            allow_prefunded,
+        )?;
+        let source = if let Some(expected_hash) = config.verified_build_hash {
+            mig::SourceBuffer::new_checked_with_verified_build_hash(
+                &reader,
+                &config.source_buffer_address,
+                expected_hash,
+            )?
+        } else {
+            mig::SourceBuffer::new_checked(&reader, &config.source_buffer_address)?
+        };
+        let ec = self.epoch_ctx();
+        // Attempt serialization first before modifying anything (mod.rs:252-256).
+        let new_target_program_account =
+            mig::new_target_program_account(&ec.rent, &target.program_data_address)?;
+        let new_target_program_data_account = mig::new_target_program_data_account(
+            &ec.rent,
+            slot,
+            &source,
+            config.upgrade_authority_address,
+        )?;
+        // ELF validation + program-cache deploy (mod.rs:272-278).
+        self.directly_invoke_loader_v3_deploy(
+            slot,
+            &target.program_address,
+            new_target_program_data_account.data(),
+        )?;
+        // Capitalization burn/fund (mod.rs:280-295).
+        let lamports_to_burn = mig::checked_add(
+            target.program_account.lamports(),
+            source.buffer_account.lamports(),
+        )
+        .and_then(|v| mig::checked_add(v, target.program_data_account_lamports))?;
+        let lamports_to_fund = mig::checked_add(
+            new_target_program_account.lamports(),
+            new_target_program_data_account.lamports(),
+        )?;
+        self.update_migration_capitalization(lamports_to_burn, lamports_to_fund)?;
+        // Store the new program accounts and clear the source buffer
+        // (mod.rs:297-303). The clear-to-default is a zero-lamport write =
+        // deletion; the lattice mixes the buffer out.
+        self.apply_writes(
+            slot,
+            vec![
+                (target.program_address, new_target_program_account),
+                (target.program_data_address, new_target_program_data_account),
+                (source.buffer_address, AccountSharedData::default()),
+            ],
+            None,
+        )
+        .unwrap_or_else(|error| {
+            panic!("fatal store error staging core-BPF migration writes at slot {slot}: {error}")
+        });
+        // Remove the built-in from the processor's builtin registry
+        // (mod.rs:305-310).
+        self.processor
+            .read()
+            .unwrap()
+            .builtin_program_ids
+            .write()
+            .unwrap()
+            .remove(&target.program_address);
+        Ok(())
+    }
+
+    /// Verbatim `Bank::upgrade_core_bpf_program`
+    /// (core_bpf_migration/mod.rs:332-390).
+    fn upgrade_core_bpf_program(
+        &self,
+        slot: Slot,
+        core_bpf_program_address: &Pubkey,
+        source_buffer_address: &Pubkey,
+        datapoint_name: &'static str,
+    ) -> Result<(), crate::core_bpf_migration::CoreBpfMigrationError> {
+        use crate::core_bpf_migration as mig;
+        tracing::info!(name = datapoint_name, slot, "core-BPF program upgrade");
+        let reader = MigrationStoreReader(&self.store);
+        let target = mig::TargetCoreBpf::new_checked(&reader, core_bpf_program_address)?;
+        let source = mig::SourceBuffer::new_checked(&reader, source_buffer_address)?;
+        let ec = self.epoch_ctx();
+        // Attempt serialization first (mod.rs:343-345); the upgrade keeps the
+        // target's existing upgrade authority.
+        let new_target_program_data_account = mig::new_target_program_data_account(
+            &ec.rent,
+            slot,
+            &source,
+            target.upgrade_authority_address,
+        )?;
+        self.directly_invoke_loader_v3_deploy(
+            slot,
+            &target.program_address,
+            new_target_program_data_account.data(),
+        )?;
+        // Capitalization (mod.rs:365-377): the program account is not
+        // replaced — only the data account and the buffer are involved.
+        let lamports_to_burn = mig::checked_add(
+            target.program_data_account.lamports(),
+            source.buffer_account.lamports(),
+        )?;
+        let lamports_to_fund = new_target_program_data_account.lamports();
+        self.update_migration_capitalization(lamports_to_burn, lamports_to_fund)?;
+        self.apply_writes(
+            slot,
+            vec![
+                (target.program_data_address, new_target_program_data_account),
+                (source.buffer_address, AccountSharedData::default()),
+            ],
+            None,
+        )
+        .unwrap_or_else(|error| {
+            panic!("fatal store error staging core-BPF upgrade writes at slot {slot}: {error}")
+        });
+        Ok(())
+    }
+
+    /// Verbatim `Bank::upgrade_loader_v2_program_with_loader_v3_program`
+    /// (core_bpf_migration/mod.rs:410-482).
+    fn upgrade_loader_v2_program_with_loader_v3_program(
+        &self,
+        slot: Slot,
+        loader_v2_bpf_program_address: &Pubkey,
+        source_buffer_address: &Pubkey,
+        allow_prefunded: bool,
+    ) -> Result<(), crate::core_bpf_migration::CoreBpfMigrationError> {
+        use crate::core_bpf_migration as mig;
+        tracing::info!(slot, "loader-v2 → loader-v3 program replacement");
+        let reader = MigrationStoreReader(&self.store);
+        let target =
+            mig::TargetBpfV2::new_checked(&reader, loader_v2_bpf_program_address, allow_prefunded)?;
+        let source = mig::SourceBuffer::new_checked(&reader, source_buffer_address)?;
+        let ec = self.epoch_ctx();
+        // Loader v2 programs have no upgrade authority — pass `None`
+        // (mod.rs:426-429).
+        let new_target_program_account =
+            mig::new_target_program_account(&ec.rent, &target.program_data_address)?;
+        let new_target_program_data_account =
+            mig::new_target_program_data_account(&ec.rent, slot, &source, None)?;
+        self.directly_invoke_loader_v3_deploy(
+            slot,
+            &target.program_address,
+            new_target_program_data_account.data(),
+        )?;
+        let lamports_to_burn = mig::checked_add(
+            target.program_account.lamports(),
+            source.buffer_account.lamports(),
+        )
+        .and_then(|v| mig::checked_add(v, target.program_data_account_lamports))?;
+        let lamports_to_fund = mig::checked_add(
+            new_target_program_account.lamports(),
+            new_target_program_data_account.lamports(),
+        )?;
+        self.update_migration_capitalization(lamports_to_burn, lamports_to_fund)?;
+        self.apply_writes(
+            slot,
+            vec![
+                (target.program_address, new_target_program_account),
+                (target.program_data_address, new_target_program_data_account),
+                (source.buffer_address, AccountSharedData::default()),
+            ],
+            None,
+        )
+        .unwrap_or_else(|error| {
+            panic!("fatal store error staging loader-v2 upgrade writes at slot {slot}: {error}")
+        });
+        Ok(())
+    }
+
+    /// Verbatim `Bank::update_captalization` [sic] (mod.rs:484-502).
+    fn update_migration_capitalization(
+        &self,
+        lamports_to_burn: u64,
+        lamports_to_fund: u64,
+    ) -> Result<(), crate::core_bpf_migration::CoreBpfMigrationError> {
+        use crate::core_bpf_migration::CoreBpfMigrationError;
+        match lamports_to_burn.cmp(&lamports_to_fund) {
+            std::cmp::Ordering::Greater => {
+                self.capitalization.fetch_sub(
+                    lamports_to_burn
+                        .checked_sub(lamports_to_fund)
+                        .ok_or(CoreBpfMigrationError::ArithmeticOverflow)?,
+                    Ordering::Relaxed,
+                );
+            }
+            std::cmp::Ordering::Less => {
+                self.capitalization.fetch_add(
+                    lamports_to_fund
+                        .checked_sub(lamports_to_burn)
+                        .ok_or(CoreBpfMigrationError::ArithmeticOverflow)?,
+                    Ordering::Relaxed,
+                );
+            }
+            std::cmp::Ordering::Equal => (),
+        }
+        Ok(())
+    }
+
+    /// Verbatim `Bank::directly_invoke_loader_v3_deploy`
+    /// (core_bpf_migration/mod.rs:132-226): validate the ELF against the
+    /// current runtime environment through the REAL loader-v3 deploy path and
+    /// merge the produced entry into the global program cache — a migrated
+    /// program missing from the cache would diverge every subsequent slot.
+    fn directly_invoke_loader_v3_deploy(
+        &self,
+        slot: Slot,
+        program_id: &Pubkey,
+        programdata: &[u8],
+    ) -> Result<(), InstructionError> {
+        let data_len = programdata.len();
+        let programdata_metadata_size = UpgradeableLoaderState::size_of_programdata_metadata();
+        let elf = &programdata[programdata_metadata_size..];
+        // Set up the batch cache as if processing a new transaction batch
+        // (mod.rs:140-145).
+        let mut program_cache_for_tx_batch = ProgramCacheForTxBatch::new(slot);
+        let proc = self.processor.read().unwrap();
+        // agave: `program_runtime_environment_for_epoch(epoch)` — with no
+        // staged upcoming-epoch environment it falls back to the CURRENT
+        // environment (transaction_processor.rs:379-385), which bm rebuilt for
+        // the post-activation epoch in `advance_epoch`.
+        let program_runtime_environment =
+            ProgramRuntimeEnvironment::clone(&proc.program_runtime_environment);
+        {
+            // agave: `self.compute_budget().unwrap_or(new_with_defaults(false))`
+            // (mod.rs:151-155) — the runtime-config override is None on a
+            // validator; the fallback hardcodes `simd_0268_active = false`.
+            let compute_budget = ComputeBudget::new_with_defaults(false);
+            let mut sysvar_cache = SysvarCache::default();
+            sysvar_cache.fill_missing_entries(|pubkey, set_sysvar| match self.store.get(pubkey) {
+                Ok(Some(overlay)) => set_sysvar(overlay.account.data()),
+                Ok(None) => {}
+                Err(error) => panic!(
+                    "fatal store error reading sysvar {pubkey} for migration deploy: {error}"
+                ),
+            });
+            let ec = self.epoch_ctx();
+            let mut dummy_transaction_context = TransactionContext::new(
+                vec![],
+                ec.rent.clone(),
+                compute_budget.max_instruction_stack_depth,
+                compute_budget.max_instruction_trace_length,
+                1,
+            );
+            struct MockCallback {}
+            impl InvokeContextCallback for MockCallback {}
+            let program_runtime_environments = ProgramRuntimeEnvironments::new(
+                ProgramRuntimeEnvironment::clone(&program_runtime_environment),
+                ProgramRuntimeEnvironment::clone(&program_runtime_environment),
+            );
+            let mut dummy_invoke_context = InvokeContext::new(
+                &mut dummy_transaction_context,
+                &mut program_cache_for_tx_batch,
+                EnvironmentConfig::new(
+                    Hash::default(),
+                    0,
+                    false,
+                    &MockCallback {},
+                    // agave recomputes `self.feature_set.runtime_features()`
+                    // (mod.rs:173); `ec.svm_feature_set` is that exact value.
+                    &ec.svm_feature_set,
+                    &program_runtime_environments,
+                    &sysvar_cache,
+                ),
+                None,
+                compute_budget.to_budget(),
+                compute_budget.to_cost(),
+            );
+            let mut load_program_metrics = LoadProgramMetrics::default();
+            deploy_program(
+                dummy_invoke_context.get_log_collector(),
+                &mut load_program_metrics,
+                dummy_invoke_context.program_cache_for_tx_batch,
+                ProgramRuntimeEnvironment::clone(&program_runtime_environment),
+                // explicitly continue to allow v0/v1/v2 for core migrations
+                // (mod.rs:201).
+                false,
+                program_id,
+                &solana_sdk_ids::bpf_loader_upgradeable::id(),
+                // Cache-entry size = program account + program data account
+                // (mod.rs:204-206).
+                UpgradeableLoaderState::size_of_program().saturating_add(data_len),
+                elf,
+                slot,
+            )?;
+            load_program_metrics.submit_datapoint(&mut dummy_invoke_context.timings);
+        }
+        // Propagate the modified entries into the active cache (mod.rs:213-223).
+        proc.global_program_cache.write().unwrap().merge(
+            &proc.program_runtime_environment,
+            slot,
+            &program_cache_for_tx_batch.drain_modified_entries(),
+        );
         Ok(())
     }
 

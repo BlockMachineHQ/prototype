@@ -149,6 +149,11 @@ solana-sha256-hasher = "=3.1.0"
 # Parse feature-gate accounts to reconstruct the real active FeatureSet at the
 # replay slot (vs all_enabled). Already in the lockfile.
 solana-feature-gate-interface = "=4.0.0"
+# Core-BPF migration machinery (wip-epoch Phase 3): UpgradeableLoaderState +
+# get_program_data_address for the boundary program/programdata synthesis
+# (agave runtime/src/bank/builtins/core_bpf_migration). Version already
+# resolved transitively via the SVM boundary — do not bump independently.
+solana-loader-v3-interface = { version = "=7.0.0", features = ["bincode"] }
 solana-inflation = "=3.1.1"
 solana-epoch-rewards-hasher = "=3.1.0"
 solana-epoch-rewards = "=3.1.0"

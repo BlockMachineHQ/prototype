@@ -79,4 +79,7 @@ solana-system-interface = { workspace = true }
 # gate id + the Feature account layout the generic activation write mutates.
 agave-feature-set = { workspace = true }
 solana-feature-gate-interface = { workspace = true }
+# Core-BPF migration fixture (wip-epoch Phase 3): fabricate the loader-v3
+# stake program/programdata/buffer accounts the stake-v5 upgrade rewrites.
+solana-loader-v3-interface = { workspace = true }
 tempfile = "3"

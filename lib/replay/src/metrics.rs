@@ -87,6 +87,13 @@ pub const REPLAY_HARVEST_WINDOW_BUFFERED: &str = "bm_replay_harvest_window_buffe
 pub const REPLAY_FIRST_GAP_ABOVE_FRONTIER: &str = "bm_replay_first_gap_above_frontier";
 pub const REPLAY_FRONTIER_STALL_SECONDS: &str = "bm_replay_frontier_stall_seconds";
 
+// ---- epoch boundary (feature transitions) ----
+/// Core-BPF migration/upgrade failures at an epoch boundary. agave
+/// warns-and-continues on these (bank.rs:5726-5730, 5748-5752, 5677-5681,
+/// 5690-5691) — bm reproduces that as a documented exception to the
+/// hard-error rule, surfaced here instead of a halt.
+pub const CORE_BPF_MIGRATION_FAILED: &str = "bm_replay_core_bpf_migration_failed_total";
+
 // ---- vote oracle (bank-hash reconciliation) ----
 pub const BANKHASH_MATCHED: &str = "bm_bankhash_matched_total";
 pub const BANKHASH_MISMATCHED: &str = "bm_bankhash_mismatched_total";
@@ -181,6 +188,11 @@ pub fn describe() {
     describe_counter!(REPLAY_SLOTS, "Slots replayed");
     describe_counter!(REPLAY_ENTRIES, "Entries replayed");
     describe_counter!(REPLAY_TRANSACTIONS, "Transactions replayed");
+    describe_counter!(
+        CORE_BPF_MIGRATION_FAILED,
+        "Epoch-boundary core-BPF migration/upgrade failures (agave warns-and-continues; \
+         documented log-and-continue exception)"
+    );
     describe_counter!(
         REPLAY_COMPLETED_SEEN,
         "SlotComplete signals the feed observed (ingest rate)"

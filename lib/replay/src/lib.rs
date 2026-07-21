@@ -10,6 +10,7 @@ pub mod stakes;
 // Internal-only helpers — not part of the crate's public API.
 mod alt;
 mod callback;
+mod core_bpf_migration;
 mod features;
 mod fees;
 mod locks;

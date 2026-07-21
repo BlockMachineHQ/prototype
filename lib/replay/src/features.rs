@@ -189,40 +189,21 @@ pub fn inflation_after_activations(
 /// `docs/design/epoch-boundary-replay.md`; each class's port deletes its arm.
 pub fn unported_boundary_transition(feature_id: &Pubkey) -> Option<&'static str> {
     use agave_feature_set as fs;
-    // PORTED Phase-2 classes no longer refuse: the rent gates (SIMD-0194 + the
-    // five SIMD-0437 gates — `rent_after_activations` + the boundary rent
-    // sysvar write), the inflation pair handlers
-    // (`inflation_after_activations`), and the builtin enables (the generic
-    // BUILTINS `enable_feature_id` loop in the driver's
-    // `apply_new_feature_activations` + the boundary `register_builtins`
-    // rebuild).
-    //
-    // Core-BPF migration machinery (Phase 3): program/programdata synthesis,
-    // ELF validation + program-cache deploy, capitalization burn/fund
-    // (bank/builtins/core_bpf_migration/mod.rs). Classified DYNAMICALLY over
-    // the builtin tables so a rebase that adds a migration config
-    // auto-refuses instead of silently taking the generic path (in 4.1.2 this
-    // matches exactly the stateless slashing enshrinement,
-    // builtins/src/lib.rs:113-124); the two bank-hardcoded consumers follow
-    // explicitly.
-    let is_migration_feature = solana_builtins::BUILTINS
-        .iter()
-        .filter_map(|builtin| builtin.core_bpf_migration_config.as_ref())
-        .chain(
-            solana_builtins::STATELESS_BUILTINS
-                .iter()
-                .filter_map(|stateless| stateless.core_bpf_migration_config.as_ref()),
-        )
-        .any(|config| config.feature_id == *feature_id);
-    if is_migration_feature {
-        return Some("core-BPF builtin migration (bank.rs:5714-5755; Phase 3)");
-    }
-    if *feature_id == fs::replace_spl_token_with_p_token::id() {
-        return Some("loader-v2 program replacement (bank.rs:5668-5682; Phase 3)");
-    }
-    if *feature_id == fs::upgrade_bpf_stake_program_to_v5::id() {
-        return Some("core-BPF program upgrade (bank.rs:5684-5692; Phase 3)");
-    }
+    // PORTED classes no longer refuse:
+    // - Phase 2: the rent gates (SIMD-0194 + the five SIMD-0437 gates —
+    //   `rent_after_activations` + the boundary rent sysvar write), the
+    //   inflation pair handlers (`inflation_after_activations`), and the
+    //   builtin enables (the generic BUILTINS `enable_feature_id` loop in the
+    //   driver's `apply_new_feature_activations` + the boundary
+    //   `register_builtins` rebuild).
+    // - Phase 3: the core-BPF migration machinery
+    //   (`crate::core_bpf_migration` + the driver's
+    //   `migrate_builtin_to_core_bpf` / `upgrade_core_bpf_program` /
+    //   `upgrade_loader_v2_program_with_loader_v3_program`, applied
+    //   generically over the BUILTINS/STATELESS_BUILTINS migration configs
+    //   plus the two bank-hardcoded consumers p-token and stake-v5, with
+    //   agave's warn-and-continue failure semantics as the documented
+    //   log-and-continue exception).
     // bm-specific (Phase 4): agave has no boundary side effect for this gate,
     // but activation-first ordering (bank.rs:1749-1751) makes it gate THIS
     // boundary's reward calculation, and bm has not ported
@@ -276,9 +257,6 @@ mod tests {
     #[test]
     fn side_effect_classes_are_refused() {
         for id in [
-            agave_feature_set::enshrine_slashing_program::id(),
-            agave_feature_set::replace_spl_token_with_p_token::id(),
-            agave_feature_set::upgrade_bpf_stake_program_to_v5::id(),
             agave_feature_set::stake_minimum_delegation_for_rewards::id(),
             agave_feature_set::custom_commission_collector::id(),
             agave_feature_set::validator_admission_ticket::id(),
@@ -291,9 +269,10 @@ mod tests {
         }
     }
 
-    /// The Phase-2 side-effect classes are ported: their pending activations
+    /// The Phase-2/3 side-effect classes are ported: their pending activations
     /// no longer refuse the boundary (the driver applies rent/inflation/
-    /// builtin-account transitions alongside the generic write).
+    /// builtin-account/core-BPF-migration transitions alongside the generic
+    /// write).
     #[test]
     fn ported_side_effect_classes_are_supported() {
         for id in [
@@ -304,6 +283,9 @@ mod tests {
             agave_feature_set::full_inflation::mainnet::certusone::enable::id(),
             agave_feature_set::zk_token_sdk_enabled::id(),
             agave_feature_set::zk_elgamal_proof_program_enabled::id(),
+            agave_feature_set::enshrine_slashing_program::id(),
+            agave_feature_set::replace_spl_token_with_p_token::id(),
+            agave_feature_set::upgrade_bpf_stake_program_to_v5::id(),
         ] {
             assert_eq!(
                 unported_boundary_transition(&id),
@@ -313,10 +295,11 @@ mod tests {
         }
     }
 
-    /// Every 4.1.2 builtin `core_bpf_migration_config` feature must refuse
-    /// (Phase 3 unported), and every `enable_feature_id` must NOT (the generic
-    /// BUILTINS enable loop is ported) — a new agave builtin transition
-    /// landing in a rebase is forced through this classification.
+    /// Every BUILTINS/STATELESS_BUILTINS transition (enable or migration) is
+    /// handled generically by the driver's boundary loops, and every 4.1.2
+    /// precompile ships `feature: None` (precompiles/src/lib.rs:54-72) — a
+    /// rebase that introduces a feature-gated PRECOMPILE (bank.rs:5757-5763,
+    /// `add_precompiled_account` is unported) must classify it above.
     #[test]
     fn all_builtin_transition_features_are_classified() {
         for builtin in solana_builtins::BUILTINS {
@@ -329,9 +312,10 @@ mod tests {
                 );
             }
             if let Some(config) = &builtin.core_bpf_migration_config {
-                assert!(
-                    unported_boundary_transition(&config.feature_id).is_some(),
-                    "builtin {} migration feature {} must be classified",
+                assert_eq!(
+                    unported_boundary_transition(&config.feature_id),
+                    None,
+                    "builtin {} migration feature {} is handled generically",
                     builtin.name,
                     config.feature_id
                 );
@@ -339,18 +323,15 @@ mod tests {
         }
         for stateless in solana_builtins::STATELESS_BUILTINS {
             if let Some(config) = &stateless.core_bpf_migration_config {
-                assert!(
-                    unported_boundary_transition(&config.feature_id).is_some(),
-                    "stateless builtin {} migration feature {} must be classified",
+                assert_eq!(
+                    unported_boundary_transition(&config.feature_id),
+                    None,
+                    "stateless builtin {} migration feature {} is handled generically",
                     stateless.name,
                     config.feature_id
                 );
             }
         }
-        // Precompile additions (bank.rs:5757-5763): every 4.1.2 precompile
-        // ships `feature: None` (precompiles/src/lib.rs:54-72), so no boundary
-        // precompile transition exists. A rebase introducing a feature-gated
-        // precompile fails here and must be classified above.
         for precompile in agave_precompiles::get_precompiles() {
             assert!(
                 precompile.feature.is_none(),

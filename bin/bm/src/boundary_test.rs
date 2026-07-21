@@ -332,15 +332,28 @@ fn pending_feature_id() -> Pubkey {
 ///   rewrite, bank.rs:5618-5650),
 /// - `pico_inflation` (→ the running-inflation swap, bank.rs:5652-5655, whose
 ///   checkpoint-section restore run B's restarts must reproduce or the
-///   BOUNDARY_2 reward hashes diverge from run A).
-fn pending_gate_ids() -> [Pubkey; 4] {
+///   BOUNDARY_2 reward hashes diverge from run A),
+/// - `upgrade_bpf_stake_program_to_v5` (→ the core-BPF upgrade through the
+///   REAL loader-v3 deploy path, bank.rs:5684-5692 + core_bpf_migration
+///   mod.rs:332-390, against the fabricated stake program/programdata/buffer).
+fn pending_gate_ids() -> [Pubkey; 5] {
     [
         pending_feature_id(),
         agave_feature_set::zk_token_sdk_enabled::id(),
         agave_feature_set::set_lamports_per_byte_to_696::id(),
         agave_feature_set::pico_inflation::id(),
+        agave_feature_set::upgrade_bpf_stake_program_to_v5::id(),
     ]
 }
+
+/// The ELF the stake-v5 upgrade fixture deploys — the exact test ELF agave's
+/// own `core_bpf_migration` tests push through `deploy_program`
+/// (programs/bpf_loader/test_elfs/out/noop_aligned.so @ fork `31086c97`,
+/// referenced from core_bpf_migration/mod.rs:578-581).
+const MIGRATION_ELF: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/noop_aligned.so"
+));
 
 /// Every account the fabricated base holds at the snapshot slot.
 fn base_accounts(
@@ -437,6 +450,62 @@ fn base_accounts(
                 solana_sdk_ids::feature::id(),
                 false,
             ),
+        ));
+    }
+    // The stake-v5 upgrade fixture (mirrors mainnet, where the stake program
+    // is already core-BPF): the loader-v3 stake Program account, its
+    // ProgramData (old dummy ELF), and the source buffer carrying the new ELF
+    // the boundary deploys. `upgrade_core_bpf_program` rewrites the
+    // ProgramData with `slot = BOUNDARY_1` + the buffer ELF and deletes the
+    // buffer.
+    {
+        use solana_loader_v3_interface::state::UpgradeableLoaderState;
+        let stake_program = solana_sdk_ids::stake::id();
+        let program_data_address =
+            solana_loader_v3_interface::get_program_data_address(&stake_program);
+        let loader = solana_sdk_ids::bpf_loader_upgradeable::id();
+
+        let program_state = UpgradeableLoaderState::Program {
+            programdata_address: program_data_address,
+        };
+        let mut program_data_bytes = bincode::serialize(&program_state).unwrap();
+        program_data_bytes.resize(UpgradeableLoaderState::size_of_program(), 0);
+        let program_account = account(
+            rent.minimum_balance(program_data_bytes.len()),
+            program_data_bytes,
+            loader,
+            true,
+        );
+        accounts.push((stake_program, program_account));
+
+        let old_metadata = UpgradeableLoaderState::ProgramData {
+            slot: 0,
+            upgrade_authority_address: None,
+        };
+        let metadata_size = UpgradeableLoaderState::size_of_programdata_metadata();
+        let mut programdata = bincode::serialize(&old_metadata).unwrap();
+        programdata.resize(metadata_size, 0);
+        programdata.extend_from_slice(&[7u8; 8]); // old dummy ELF, replaced wholesale
+        accounts.push((
+            program_data_address,
+            account(
+                rent.minimum_balance(programdata.len()),
+                programdata,
+                loader,
+                false,
+            ),
+        ));
+
+        let buffer_metadata = UpgradeableLoaderState::Buffer {
+            authority_address: None,
+        };
+        let buffer_metadata_size = UpgradeableLoaderState::size_of_buffer_metadata();
+        let mut buffer = bincode::serialize(&buffer_metadata).unwrap();
+        buffer.resize(buffer_metadata_size, 0);
+        buffer.extend_from_slice(MIGRATION_ELF);
+        accounts.push((
+            agave_feature_set::upgrade_bpf_stake_program_to_v5::buffer::id(),
+            account(rent.minimum_balance(buffer.len()), buffer, loader, false),
         ));
     }
     for validator in fixture_validators {
@@ -713,6 +782,47 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
                 rent.lamports_per_byte, 696,
                 "boundary must rewrite the rent sysvar with the activated value"
             );
+            // Core-BPF stake-v5 upgrade (core_bpf_migration/mod.rs:332-390):
+            // the ProgramData now carries the boundary slot + the buffer's
+            // ELF (deployed through the REAL loader-v3 deploy path), and the
+            // source buffer is deleted.
+            {
+                use solana_loader_v3_interface::state::UpgradeableLoaderState;
+                let program_data_address = solana_loader_v3_interface::get_program_data_address(
+                    &solana_sdk_ids::stake::id(),
+                );
+                let programdata = overlay_store
+                    .get(&program_data_address)
+                    .unwrap()
+                    .expect("upgraded stake ProgramData present");
+                let metadata_size = UpgradeableLoaderState::size_of_programdata_metadata();
+                match bincode::deserialize::<UpgradeableLoaderState>(
+                    &programdata.account.data()[..metadata_size],
+                )
+                .unwrap()
+                {
+                    UpgradeableLoaderState::ProgramData {
+                        slot: written_slot,
+                        upgrade_authority_address,
+                    } => {
+                        assert_eq!(written_slot, BOUNDARY_1);
+                        assert_eq!(upgrade_authority_address, None);
+                    }
+                    other => panic!("wrong ProgramData state {other:?}"),
+                }
+                assert_eq!(
+                    &programdata.account.data()[metadata_size..],
+                    MIGRATION_ELF,
+                    "ProgramData must carry the deployed buffer ELF"
+                );
+                assert!(
+                    overlay_store
+                        .get(&agave_feature_set::upgrade_bpf_stake_program_to_v5::buffer::id())
+                        .unwrap()
+                        .is_none(),
+                    "the source buffer must be cleared (deleted) by the upgrade"
+                );
+            }
             // Rewards must be ACTIVE with nonzero total and nothing yet
             // distributed — the exact state the post-boundary restart resumes.
             let sysvar_account = overlay_store
