@@ -139,8 +139,17 @@
 > also drives a pending stake-v5 upgrade through the real deploy path
 > (agave's own `noop_aligned.so` test ELF): ProgramData rewritten with the
 > boundary slot + buffer ELF, buffer deleted, byte-identical across
-> restarts. Phases 4–8 and the 9a/9b host session (runbook below) remain
-> open.
+> restarts. Phase 4: `filter_stake_delegations` parity gates the reward stake
+> set (calculation.rs:393-411 — the fatal assert is deleted), and the
+> SIMD-0232 fee path is ported (`fees::deposit_to_collector` +
+> `check_collector_account` verbatim; the driver resolves the leader's
+> `block_revenue_collector` from the leader-schedule epoch-stakes vote
+> accounts via a lazy per-epoch map, with the pre-v4 leader-identity
+> fallback; the leaders maps now carry the full `SlotLeader` identity + vote
+> address; the CCC preflight gate + construction assert are removed). The
+> boundary fixture seeds a pending `custom_commission_collector` and crosses
+> both the manifest and generated epochs through the 0232 deposit path.
+> Phases 5–8 and the 9a/9b host session (runbook below) remain open.
 
 Branch `wip-epoch` (worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`,
 branched from `wip` at this plan change-set — code milestone `72d5fec`, docs
@@ -237,7 +246,7 @@ migration/upgrade failure (bank.rs:5677-5681, 5690-5691, 5726-5730,
 comment + counter, as a documented exception to the hard-error rule
 (diverging by halting where agave proceeds would itself be a divergence).
 
-### Phase 4 — reward + fee feature paths
+### Phase 4 — reward + fee feature paths (LANDED 2026-07-22 — see STATUS)
 
 - **`filter_stake_delegations`** (calculation.rs:393-411,
   `FilteredStakeDelegations` mod.rs:253-289): effective min is always 1 SOL

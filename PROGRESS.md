@@ -21,7 +21,7 @@ solely in the **Promotion gates (wip → main)** matrix below.
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The locally verified dependency upgrade is integrated by fast-forward.** The entire Agave stack and compatible direct dependencies compile without bm source adaptation; 249 locked tests, all-target check, clippy `-D warnings`, duplicate-tree audit, and both allocator release builds pass locally. The guarded multi-epoch candidate remains live-boundary-unmatched; the 2026-07-19/20 cold soak is the first 4.1.2 host evidence (clean boundary halt, no crossing). |
-| `wip-epoch` | Phases 1–3 landed 2026-07-22 (branched from `wip @ 72d5fec`, docs base `141ae43`) | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Full epoch feature-gate support line — Phase 1 (generic activation write) + Phase 2 (rent gates, builtin enables, inflation handlers) + Phase 3 (core-BPF migration machinery incl. the real loader-v3 deploy into the program cache) LANDED; 9a/9b host session + Phases 4–8 open.** Worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`. Generic-write-only, Phase-2, and migration-class pending features now cross (per-class `unported_boundary_transition` gate); reward-filter/SIMD-0232/VAT classes + Alpenglow still refuse cleanly, migration failures reproduce agave's warn-and-continue (documented exception + counter). 260 locked workspace tests (the boundary fixture seeds one pending gate per ported class incl. a real-deploy stake-v5 upgrade), clippy `-D warnings`, both release builds pass. Plan + 9a/9b runbook: `docs/design/epoch-boundary-replay.md`; Backlog #32 (9a/9b remain, time-critical) and #33 (Phases 4–8). |
+| `wip-epoch` | Phases 1–4 landed 2026-07-22 (branched from `wip @ 72d5fec`, docs base `141ae43`) | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Full epoch feature-gate support line — Phases 1–4 LANDED (generic activation write; rent gates/builtin enables/inflation; core-BPF migration incl. real loader-v3 deploy; reward filter + SIMD-0232 fee path); 9a/9b host session + Phases 5–8 open.** Worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`. Only VAT + Alpenglow still refuse cleanly; migration failures reproduce agave's warn-and-continue (documented exception + counter); leaders maps carry full `SlotLeader` (identity + vote address) for the 0232 collector lookup. 261 locked workspace tests (the boundary fixture seeds one pending gate per ported class incl. a real-deploy stake-v5 upgrade and the 0232 fee path across manifest + generated epochs), clippy `-D warnings`, both release builds pass. Plan + 9a/9b runbook: `docs/design/epoch-boundary-replay.md`; Backlog #32 (9a/9b remain, time-critical) and #33 (Phases 5–8). |
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `archive/core-hardening` | `e6cfb84` | 4.1.1 | **Archived unmerged hardening reference.** Preserves the H0 design/status commit, H1a's six malformed-state regression tests, and the explicitly unvalidated H1b follow-on. No dedicated worktree; none of this work is included in `wip`. |
 | `archive/spec-replayer-attempt-1` | `f30f71d` | — | **Archived attempt 1.** Preserves the full stacked prototype: confirmed-stream milestone `c2934cd` plus 19 processed-replay/StakesCache experiment commits. Reference only; do not merge wholesale; salvage list in audit §6. |
@@ -55,8 +55,12 @@ with the REAL loader-v3 `deploy_program` merged into the global program
 cache), applied generically over the BUILTINS/STATELESS migration configs
 (slashing) plus p-token and stake-v5, with agave's warn/error-and-continue
 failure semantics as the documented log-and-continue exception
-(`bm_replay_core_bpf_migration_failed_total`). Still refusing: reward-filter
-+ SIMD-0232 (Phase 4), VAT (Phase 5), Alpenglow (permanent). The integrated
+(`bm_replay_core_bpf_migration_failed_total`). Phase 4: `filter_stake_delegations`
+parity gates the reward stake set (the fatal assert is deleted) and the
+SIMD-0232 fee path is ported (`deposit_to_collector` + collector resolution
+from the leader-schedule epoch stakes; leaders maps carry the full
+`SlotLeader`; CCC preflight gate + construction assert removed). Still
+refusing: VAT (Phase 5), Alpenglow (permanent). The integrated
 boundary test seeds one pending gate per ported class — including a stake-v5
 upgrade through the real deploy path (agave's own `noop_aligned.so` test
 ELF) — and proves stamps, the builtin account, the rent-sysvar rewrite, the
@@ -661,9 +665,12 @@ run report) and run the §10 gates.
   verbatim checks + real loader-v3 deploy into the program cache, agave's
   log-and-continue failure semantics as the documented fidelity exception +
   `bm_replay_core_bpf_migration_failed_total`), stake-v5 fixture-covered
-  through the real deploy path. **Remaining:**
-  `filter_stake_delegations` (replaces the fatal assert), SIMD-0232
-  custom-commission fee path, VAT filter + alpenglow-conditional burn,
+  through the real deploy path. **Phase 4 LANDED 2026-07-22**: `filter_stake_delegations` parity (fatal
+  assert deleted) + the SIMD-0232 custom-commission fee path
+  (`deposit_to_collector`/`check_collector_account` verbatim, per-epoch lazy
+  collector resolution, SlotLeader plumbing, CCC gates removed,
+  fixture-covered incl. a generated epoch). **Remaining:**
+  VAT filter + alpenglow-conditional burn,
   hard-fork/LastRestartSlot sysvar + bank-hash mix (replaces the manifest
   refusal), preflight consolidation to structural gates + the single
   documented Alpenglow refusal, and the full deterministic fixture set; then

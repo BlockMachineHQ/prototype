@@ -23,6 +23,7 @@ use solana_fee_structure::FeeDetails;
 use solana_hash::Hash;
 use solana_instruction::error::InstructionError;
 use solana_lattice_hash::lt_hash::LtHash;
+use solana_leader_schedule::SlotLeader;
 use solana_loader_v3_interface::state::UpgradeableLoaderState;
 use solana_nonce::state::DurableNonce;
 use solana_nonce_account::verify_nonce_account;
@@ -152,7 +153,7 @@ pub struct BankHashSeed {
     /// shape; only the stake matters to `calculate_stake_weighted_timestamp`.
     pub epoch_stakes: HashMap<Pubkey, (u64, ())>,
     /// Slot → leader identity pubkey (the fee-deposit recipient).
-    pub leaders: Arc<HashMap<Slot, Pubkey>>,
+    pub leaders: Arc<HashMap<Slot, SlotLeader>>,
     /// Manifest bank `capitalization` (total lamport supply) at the snapshot
     /// slot — the running-supply seed (fee burn ↓ / reward mint ↑ from here).
     pub capitalization: u64,
@@ -197,7 +198,7 @@ pub struct ResumeSeed {
     /// Frozen per-epoch vote stake weighting, keyed by vote pubkey.
     pub epoch_stakes: HashMap<Pubkey, (u64, ())>,
     /// Slot → leader identity pubkey (the fee-deposit recipient).
-    pub leaders: Arc<HashMap<Slot, Pubkey>>,
+    pub leaders: Arc<HashMap<Slot, SlotLeader>>,
     /// Running `capitalization` + `block_height` at the RESUME slot, restored
     /// from the checkpoint's mandatory `running_state` blob.
     pub running_state: (u64, u64),
@@ -337,7 +338,7 @@ struct BankHashState {
     /// Bank-epoch stakes used for timestamp and oracle semantics. This tuple map
     /// is derived from `EpochContext::bank_stakes` for the sysvar API.
     epoch_stakes: HashMap<Pubkey, (u64, ())>,
-    leaders: Arc<HashMap<Slot, Pubkey>>,
+    leaders: Arc<HashMap<Slot, SlotLeader>>,
     /// WS1: resident `vote_pubkey -> (last_voted_slot, timestamp)` map, seeded
     /// once from the store's vote accounts and updated in commit order from
     /// vote-program writes at each freeze. Makes `gather_recent_timestamps` a
@@ -382,7 +383,7 @@ pub struct SanitizeParams {
 pub struct EpochStakes {
     pub vote_stakes: HashMap<Pubkey, (u64, ())>,
     pub total_stake: u64,
-    pub leaders: HashMap<Slot, Pubkey>,
+    pub leaders: HashMap<Slot, SlotLeader>,
 }
 
 /// Supplies the per-epoch boundary data the driver needs to cross an epoch and
@@ -465,6 +466,15 @@ struct EpochContext {
     /// per checkpoint (`INFLATION_CHECKPOINT_SECTION`) so a resume restores the
     /// running value exactly.
     inflation: solana_inflation::Inflation,
+    /// SIMD-0232 block-revenue collectors for this epoch, keyed by the
+    /// leader's VOTE address — from the frozen epoch-stakes vote accounts
+    /// that built THIS epoch's leader schedule (agave
+    /// `epoch_stakes.get(&self.epoch)`, fee_distribution.rs:127-137,
+    /// explicitly NOT `current_epoch_stakes`). Built lazily on the first fee
+    /// deposit with `custom_commission_collector` active (the epoch source is
+    /// wired after construction); `None` per vote account = pre-v4 vote state
+    /// without a collector → fall back to the leader identity.
+    block_revenue_collectors: std::sync::OnceLock<Arc<HashMap<Pubkey, Option<Pubkey>>>>,
     /// Feature-derived activation epoch used by every stake warmup/cooldown
     /// calculation and cache mutation in this epoch.
     new_warmup_cooldown_rate_epoch: Option<Epoch>,
@@ -674,18 +684,16 @@ impl ReplayDriver {
         // snapshot taken inside an epoch where one is already active would slip
         // past them and only surface as an oracle mismatch (fatal + store
         // poisoning) on the first divergent slot. Refuse at construction
-        // instead: bm has no port of Alpenglow execution, VAT filtering/burn,
-        // or the SIMD-0232 fee-collector switch, so no slot of such an epoch
-        // can replay bit-faithfully.
+        // instead: bm has no port of Alpenglow execution or VAT
+        // filtering/burn, so no slot of such an epoch can replay
+        // bit-faithfully. (The SIMD-0232 fee-collector switch IS ported —
+        // `block_revenue_collector` resolves lazily once the epoch source is
+        // wired, covering an already-active mid-epoch start too.)
         for (gate, name) in [
             (agave_feature_set::alpenglow::id(), "alpenglow"),
             (
                 agave_feature_set::validator_admission_ticket::id(),
                 "validator_admission_ticket",
-            ),
-            (
-                agave_feature_set::custom_commission_collector::id(),
-                "custom_commission_collector",
             ),
         ] {
             assert!(
@@ -848,6 +856,7 @@ impl ReplayDriver {
             svm_stakes,
             rent,
             inflation,
+            block_revenue_collectors: std::sync::OnceLock::new(),
             new_warmup_cooldown_rate_epoch,
         };
 
@@ -1243,14 +1252,6 @@ impl ReplayDriver {
             );
             return Ok(false);
         }
-        if feature_set.is_active(&agave_feature_set::custom_commission_collector::id()) {
-            tracing::warn!(
-                new_epoch,
-                boundary_slot,
-                "custom commission collectors are unsupported"
-            );
-            return Ok(false);
-        }
         let new_warmup_cooldown_rate_epoch =
             feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
         let cache = self
@@ -1348,6 +1349,7 @@ impl ReplayDriver {
             svm_stakes,
             rent,
             inflation,
+            block_revenue_collectors: std::sync::OnceLock::new(),
             new_warmup_cooldown_rate_epoch,
         };
         *self.epoch.write().unwrap() = Arc::new(ctx);
@@ -2160,19 +2162,6 @@ impl ReplayDriver {
 
         let ec = self.epoch_ctx();
         let feature_set = ec.feature_set.clone();
-        // Fidelity guard (fail loud, never silently diverge): agave's
-        // `filter_stake_delegations` (SIMD, `stake_minimum_delegation_for_rewards`)
-        // drops sub-`max(min_delegation,1 SOL)` stakes from rewards
-        // (calculation.rs:379) — NOT ported here. Verified INACTIVE on mainnet
-        // through the epoch-998 boundary (num_partitions=304 == on-chain implies
-        // the full unfiltered stake set), and features never deactivate. If it ever
-        // activates the reward calc below would produce a wrong bank hash — halt
-        // instead, exactly as agave aborts on divergence.
-        assert!(
-            !feature_set.is_active(&agave_feature_set::stake_minimum_delegation_for_rewards::id()),
-            "stake_minimum_delegation_for_rewards active — filter_stake_delegations \
-             not ported; reward calc would diverge (agave calculation.rs:379)"
-        );
 
         // Agave calculates rewards from the live StakesCache after computing and
         // activating the new epoch bundle, not from an owner scan of AccountsDb.
@@ -2185,10 +2174,37 @@ impl ReplayDriver {
             .into_iter()
             .map(|(pubkey, (_stake, vote_account))| (pubkey, vote_account))
             .collect();
+        // agave `filter_stake_delegations` (calculation.rs:393-411), applied
+        // ONCE (calculation.rs:192) before `calculate_rewards_for_partitioning`
+        // so it gates BOTH the points denominator and the reward pass: with
+        // `stake_minimum_delegation_for_rewards` active, delegations below
+        // `get_minimum_delegation(v5).max(LAMPORTS_PER_SOL)` are excluded.
+        // `get_minimum_delegation` (stake_utils.rs:20-27) is 1 SOL when
+        // stake-v5 is active, else 1 lamport — the `.max` makes the effective
+        // minimum exactly 1 SOL either way.
+        let min_stake_delegation = if feature_set
+            .is_active(&agave_feature_set::stake_minimum_delegation_for_rewards::id())
+        {
+            const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
+            let v5_min = if feature_set
+                .is_active(&agave_feature_set::upgrade_bpf_stake_program_to_v5::id())
+            {
+                LAMPORTS_PER_SOL
+            } else {
+                1
+            };
+            Some(v5_min.max(LAMPORTS_PER_SOL))
+        } else {
+            None
+        };
         let stake_accounts: Vec<(Pubkey, StakeStateV2)> = cache
             .stake_accounts()
             .into_iter()
             .map(|(pubkey, (_account, state))| (pubkey, state))
+            .filter(|(_pubkey, state)| match (min_stake_delegation, state) {
+                (Some(min), StakeStateV2::Stake(_m, stake, _f)) => stake.delegation.stake >= min,
+                _ => true,
+            })
             .collect();
         let stake_history = cache.history();
         let new_rate = feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
@@ -3026,6 +3042,54 @@ impl ReplayDriver {
         Some(*nonce_address)
     }
 
+    /// agave `Bank::deposit_or_burn_fee`'s SIMD-0232 collector selection
+    /// (fee_distribution.rs:121-147): the collector is the slot leader's vote
+    /// account's `block_revenue_collector` — read from the epoch-stakes
+    /// snapshot that built THIS epoch's leader schedule — with the leader
+    /// identity as the pre-v4 fallback (a dormant pre-v4 vote state accruing
+    /// stake has no collector field). The per-epoch map builds lazily on
+    /// first use; a missing leader vote account is agave's own `.expect`
+    /// (fee_distribution.rs:137).
+    fn block_revenue_collector(&self, ec: &EpochContext, leader: &SlotLeader) -> Pubkey {
+        let collectors = ec.block_revenue_collectors.get_or_init(|| {
+            let source = self.epoch_source.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "custom_commission_collector active but no EpochSource wired — cannot \
+                     source the leader-schedule epoch-stakes vote accounts \
+                     (fee_distribution.rs:127-137)"
+                )
+            });
+            let accounts = source.epoch_vote_accounts(ec.epoch).unwrap_or_else(|| {
+                panic!(
+                    "custom_commission_collector active but epoch {} vote accounts are \
+                     unavailable from the epoch source",
+                    ec.epoch
+                )
+            });
+            let map = accounts
+                .into_iter()
+                .map(|(vote_pubkey, account)| {
+                    let va = VoteAccount::try_from(account).unwrap_or_else(|error| {
+                        panic!(
+                            "frozen epoch-{} vote account {vote_pubkey} is invalid: {error}",
+                            ec.epoch
+                        )
+                    });
+                    (
+                        vote_pubkey,
+                        va.vote_state_view().block_revenue_collector().copied(),
+                    )
+                })
+                .collect();
+            Arc::new(map)
+        });
+        *collectors
+            .get(&leader.vote_address)
+            .expect("The vote account for the leader must exist")
+            .as_ref()
+            .unwrap_or(&leader.id)
+    }
+
     /// Distribute the slot's fees, run the incinerator, mark the slot in
     /// SlotHistory, then compute + chain the bank hash. Returns the computed hash
     /// (the feed compares it against the vote oracle). `pool` is the exec pool
@@ -3079,21 +3143,60 @@ impl ReplayDriver {
         let mut cap_burn = burn;
 
         let mut writes = Vec::new();
-        // Leader fee credit (burned if no leader, non-system owner, or the
-        // credit would leave the account rent-paying).
+        // Fee credit (burned if no leader, or the deposit fails validation).
+        // With SIMD-0232 (`custom_commission_collector`) active, the recipient
+        // is the leader's block-revenue collector (fee_distribution.rs:121-147)
+        // and validation is `check_collector_account` unless depositing to the
+        // leader's own vote account; otherwise the legacy leader-identity path
+        // (system owner + rent-transition guards). agave's RewardInfo push
+        // (fee_distribution.rs:151-159) is RPC metadata, not hashed — skipped.
         if deposit > 0 {
             let credited = if let Some(leader) = leader {
-                let account = self
-                    .store
-                    .get(&leader)?
-                    .map(|overlay| overlay.account)
-                    .unwrap_or_default();
-                match fees::deposit_to_leader(&account, deposit, &ec.rent) {
-                    Some(updated) => {
-                        writes.push((leader, updated));
-                        true
+                if ec
+                    .feature_set
+                    .is_active(&agave_feature_set::custom_commission_collector::id())
+                {
+                    let collector_id = self.block_revenue_collector(&ec, &leader);
+                    let account = self
+                        .store
+                        .get(&collector_id)?
+                        .map(|overlay| overlay.account)
+                        .unwrap_or_default();
+                    let relax = ec
+                        .feature_set
+                        .is_active(&agave_feature_set::relax_post_exec_min_balance_check::id());
+                    match fees::deposit_to_collector(
+                        &collector_id,
+                        &account,
+                        deposit,
+                        collector_id == leader.vote_address,
+                        &ec.sanitize.reserved_account_keys,
+                        &ec.rent,
+                        relax,
+                    ) {
+                        Ok(updated) => {
+                            writes.push((collector_id, updated));
+                            true
+                        }
+                        Err(error) => {
+                            // agave debug-logs and burns (fee_distribution.rs:162-174).
+                            tracing::debug!(slot, %collector_id, %error, "burned tx fee deposit");
+                            false
+                        }
                     }
-                    None => false,
+                } else {
+                    let account = self
+                        .store
+                        .get(&leader.id)?
+                        .map(|overlay| overlay.account)
+                        .unwrap_or_default();
+                    match fees::deposit_to_leader(&account, deposit, &ec.rent) {
+                        Some(updated) => {
+                            writes.push((leader.id, updated));
+                            true
+                        }
+                        None => false,
+                    }
                 }
             } else {
                 false

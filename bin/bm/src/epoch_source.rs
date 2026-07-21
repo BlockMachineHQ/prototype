@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use bm_snapshot::AccountsStore;
 use solana_account::AccountSharedData;
-use solana_clock::{Epoch, Slot};
+use solana_clock::Epoch;
 use solana_epoch_schedule::EpochSchedule;
 use solana_pubkey::Pubkey;
 use solana_vote::vote_account::VoteAccount;
@@ -126,8 +126,19 @@ impl ManifestEpochSource {
 impl bm_replay::EpochSource for ManifestEpochSource {
     fn epoch_stakes(&self, epoch: u64) -> Option<bm_replay::EpochStakes> {
         let vote_stakes = self.vote_stakes(epoch)?;
-        let (sp, total_effective_stake) = self.build_slot_pubkeys(epoch)?;
-        let leaders_map: HashMap<Slot, Pubkey> = sp.iter().map(|(s, p)| (*s, *p)).collect();
+        let (_sp, total_effective_stake) = self.build_slot_pubkeys(epoch)?;
+        // Rebuild the schedule for the FULL (identity + vote address) leader
+        // map — the replay fee path needs the vote address for SIMD-0232's
+        // collector lookup.
+        let slots_per_epoch = self.epoch_schedule.get_slots_in_epoch(epoch);
+        let (schedule, _) = leaders::build_from_epoch_stakes(epoch, slots_per_epoch, &vote_stakes)
+            .unwrap_or_else(|error| {
+                panic!("failed to build manifest leader schedule for epoch {epoch}: {error}")
+            });
+        let start = self.epoch_schedule.get_first_slot_in_epoch(epoch);
+        let end = start.saturating_add(slots_per_epoch);
+        let leaders_map =
+            leaders::slot_leaders_for_range(&schedule, &self.epoch_schedule, epoch, start, end);
         let vote_stakes_map = vote_stakes
             .iter()
             .map(|(pk, stake, _)| (*pk, (*stake, ())))

@@ -204,21 +204,14 @@ pub fn unported_boundary_transition(feature_id: &Pubkey) -> Option<&'static str>
     //   plus the two bank-hardcoded consumers p-token and stake-v5, with
     //   agave's warn-and-continue failure semantics as the documented
     //   log-and-continue exception).
-    // bm-specific (Phase 4): agave has no boundary side effect for this gate,
-    // but activation-first ordering (bank.rs:1749-1751) makes it gate THIS
-    // boundary's reward calculation, and bm has not ported
-    // `filter_stake_delegations` (calculation.rs:393-411) — crossing would hit
-    // the fatal reward assert mid-flight instead of a clean preflight halt.
-    if *feature_id == fs::stake_minimum_delegation_for_rewards::id() {
-        return Some("reward filter_stake_delegations (calculation.rs:393-411; Phase 4)");
-    }
-    // SIMD-0232 (Phase 4): the block-revenue collector fee path
-    // (fee_distribution.rs:116-257).
-    if *feature_id == fs::custom_commission_collector::id() {
-        return Some(
-            "SIMD-0232 custom commission collector (fee_distribution.rs:116-257; Phase 4)",
-        );
-    }
+    // Phase 4 is ported: `stake_minimum_delegation_for_rewards` (the reward
+    // stake set is filtered by `filter_stake_delegations` parity in
+    // `begin_partitioned_rewards`, calculation.rs:393-411, gating both the
+    // points denominator and the reward pass) and SIMD-0232
+    // `custom_commission_collector` (the block-revenue-collector fee path,
+    // fee_distribution.rs:116-257 — `fees::deposit_to_collector` + the
+    // driver's `block_revenue_collector` resolution from the leader-schedule
+    // epoch stakes).
     // VAT (Phase 5): epoch-stake filtering + conditional burn
     // (bank.rs:6082-6104, 2441-2487).
     if *feature_id == fs::validator_admission_ticket::id() {
@@ -257,8 +250,6 @@ mod tests {
     #[test]
     fn side_effect_classes_are_refused() {
         for id in [
-            agave_feature_set::stake_minimum_delegation_for_rewards::id(),
-            agave_feature_set::custom_commission_collector::id(),
             agave_feature_set::validator_admission_ticket::id(),
             agave_feature_set::alpenglow::id(),
         ] {
@@ -286,6 +277,8 @@ mod tests {
             agave_feature_set::enshrine_slashing_program::id(),
             agave_feature_set::replace_spl_token_with_p_token::id(),
             agave_feature_set::upgrade_bpf_stake_program_to_v5::id(),
+            agave_feature_set::stake_minimum_delegation_for_rewards::id(),
+            agave_feature_set::custom_commission_collector::id(),
         ] {
             assert_eq!(
                 unported_boundary_transition(&id),

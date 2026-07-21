@@ -32,6 +32,8 @@ solana-inflation = { workspace = true }
 solana-instruction = { workspace = true }
 # Core-BPF migration (wip-epoch Phase 3): loader-v3 account state synthesis.
 solana-loader-v3-interface = { workspace = true }
+# SlotLeader (identity + vote address) for the SIMD-0232 fee-collector path.
+solana-leader-schedule = { workspace = true }
 solana-lattice-hash = { workspace = true }
 solana-message = { workspace = true }
 solana-nonce = { workspace = true }

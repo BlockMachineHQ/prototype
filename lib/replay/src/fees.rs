@@ -105,6 +105,81 @@ pub fn incinerated() -> AccountSharedData {
     AccountSharedData::default()
 }
 
+/// agave `DepositFeeError` (fee_distribution.rs:22-31) — why a fee deposit was
+/// burned instead of credited.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DepositFeeError {
+    #[error("fee account became rent paying")]
+    InvalidRentPayingAccount,
+    #[error("lamport overflow")]
+    LamportOverflow,
+    #[error("invalid fee account owner")]
+    InvalidAccountOwner,
+    #[error("collector is a reserved account")]
+    ReservedCollector,
+}
+
+/// The SIMD-0232 (`custom_commission_collector`) branch of agave
+/// `Bank::deposit_fees` (fee_distribution.rs:184-199): unconditionally credit,
+/// then validate with `check_collector_account` UNLESS depositing to the
+/// leader's own vote account (`collector_id == leader.vote_address`, :190).
+/// Returns the updated collector account, or the burn reason.
+pub fn deposit_to_collector(
+    collector_id: &solana_pubkey::Pubkey,
+    collector: &AccountSharedData,
+    deposit: u64,
+    is_leader_vote_account: bool,
+    reserved_account_keys: &std::collections::HashSet<solana_pubkey::Pubkey>,
+    rent: &Rent,
+    relax_post_execution_balance_checks: bool,
+) -> Result<AccountSharedData, DepositFeeError> {
+    let pre_lamports = collector.lamports();
+    let new_lamports = pre_lamports
+        .checked_add(deposit)
+        .ok_or(DepositFeeError::LamportOverflow)?;
+    let mut updated = collector.clone();
+    updated.set_lamports(new_lamports);
+    if !is_leader_vote_account {
+        check_collector_account(
+            collector_id,
+            pre_lamports,
+            &updated,
+            reserved_account_keys,
+            rent,
+            relax_post_execution_balance_checks,
+        )?;
+    }
+    Ok(updated)
+}
+
+/// Verbatim `Bank::check_collector_account` (fee_distribution.rs:231-257):
+/// system-owned, not reserved, and rent-exempt after the deposit — except the
+/// incinerator (always allowed; it is cleaned right after), and, with
+/// `relax_post_exec_min_balance_check`, any account that was already funded
+/// before the deposit.
+fn check_collector_account(
+    collector_id: &solana_pubkey::Pubkey,
+    pre_lamports: u64,
+    account: &AccountSharedData,
+    reserved_account_keys: &std::collections::HashSet<solana_pubkey::Pubkey>,
+    rent: &Rent,
+    relax_post_execution_balance_checks: bool,
+) -> Result<(), DepositFeeError> {
+    if !solana_sdk_ids::system_program::check_id(account.owner()) {
+        return Err(DepositFeeError::InvalidAccountOwner);
+    }
+    if reserved_account_keys.contains(collector_id) {
+        return Err(DepositFeeError::ReservedCollector);
+    }
+    if *collector_id != solana_sdk_ids::incinerator::id()
+        && !rent.is_exempt(account.lamports(), account.data().len())
+        && (!relax_post_execution_balance_checks || pre_lamports == 0)
+    {
+        return Err(DepositFeeError::InvalidRentPayingAccount);
+    }
+    Ok(())
+}
+
 /// Port of agave `svm/src/rent_calculator.rs::{RentState, get_account_rent_state,
 /// transition_allowed}`. Kept private to this module — only the fee-deposit
 /// guard needs it, and re-expressing it here avoids pulling a bank-private path.
@@ -204,5 +279,97 @@ mod tests {
         let owner = solana_sdk_ids::system_program::id();
         let leader = AccountSharedData::new(1_000_000, 0, &owner);
         assert!(deposit_to_leader(&leader, 0, &rent).is_none());
+    }
+
+    /// SIMD-0232 `deposit_fees` branch + `check_collector_account`
+    /// (fee_distribution.rs:184-199, 231-257).
+    #[test]
+    fn collector_deposit_checks() {
+        use std::collections::HashSet;
+        let rent = Rent::default();
+        let system = solana_sdk_ids::system_program::id();
+        let reserved = HashSet::new();
+        let collector_id = Pubkey::new_unique();
+        let exempt = rent.minimum_balance(0).max(1);
+
+        // Happy path: system-owned, unreserved, rent-exempt post-deposit.
+        let account = AccountSharedData::new(exempt, 0, &system);
+        let updated =
+            deposit_to_collector(&collector_id, &account, 100, false, &reserved, &rent, false)
+                .expect("credited");
+        assert_eq!(updated.lamports(), exempt + 100);
+
+        // Non-system owner refuses…
+        let vote_owned = AccountSharedData::new(exempt, 0, &Pubkey::new_unique());
+        assert_eq!(
+            deposit_to_collector(
+                &collector_id,
+                &vote_owned,
+                100,
+                false,
+                &reserved,
+                &rent,
+                false
+            ),
+            Err(DepositFeeError::InvalidAccountOwner)
+        );
+        // …unless depositing to the leader's own vote account, which skips
+        // every check (fee_distribution.rs:190).
+        assert!(
+            deposit_to_collector(
+                &collector_id,
+                &vote_owned,
+                100,
+                true,
+                &reserved,
+                &rent,
+                false
+            )
+            .is_ok()
+        );
+
+        // Reserved collector refuses.
+        let reserved_set: HashSet<Pubkey> = HashSet::from([collector_id]);
+        assert_eq!(
+            deposit_to_collector(
+                &collector_id,
+                &account,
+                100,
+                false,
+                &reserved_set,
+                &rent,
+                false
+            ),
+            Err(DepositFeeError::ReservedCollector)
+        );
+
+        // Rent-paying post-deposit refuses — except with
+        // `relax_post_exec_min_balance_check` and a pre-funded account, or for
+        // the incinerator (always allowed).
+        let poor = AccountSharedData::new(1, 0, &system);
+        assert_eq!(
+            deposit_to_collector(&collector_id, &poor, 1, false, &reserved, &rent, false),
+            Err(DepositFeeError::InvalidRentPayingAccount)
+        );
+        assert!(
+            deposit_to_collector(&collector_id, &poor, 1, false, &reserved, &rent, true).is_ok()
+        );
+        let empty = AccountSharedData::new(0, 0, &system);
+        assert_eq!(
+            deposit_to_collector(&collector_id, &empty, 1, false, &reserved, &rent, true),
+            Err(DepositFeeError::InvalidRentPayingAccount)
+        );
+        assert!(
+            deposit_to_collector(
+                &solana_sdk_ids::incinerator::id(),
+                &empty,
+                1,
+                false,
+                &reserved,
+                &rent,
+                false
+            )
+            .is_ok()
+        );
     }
 }

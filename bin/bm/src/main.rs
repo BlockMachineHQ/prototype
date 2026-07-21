@@ -1041,6 +1041,15 @@ fn init_replay(
         bank_slot,
         epoch_end,
     );
+    // Full (identity + vote address) per-slot leaders for the replay fee path
+    // (SIMD-0232 needs the leader's vote address); same schedules, same range.
+    let mut slot_leaders = leaders::slot_leaders_for_range(
+        &schedule,
+        &epoch_schedule,
+        clock.epoch,
+        bank_slot,
+        epoch_end,
+    );
     let mut future_epochs: Vec<_> = runtime_epoch_vote_stakes
         .keys()
         .copied()
@@ -1057,6 +1066,13 @@ fn init_replay(
         let start = epoch_schedule.get_first_slot_in_epoch(epoch);
         let end = start.saturating_add(slots_per_epoch);
         slot_pubkeys.extend(leaders::slot_pubkeys_for_range(
+            &schedule,
+            &epoch_schedule,
+            epoch,
+            start,
+            end,
+        ));
+        slot_leaders.extend(leaders::slot_leaders_for_range(
             &schedule,
             &epoch_schedule,
             epoch,
@@ -1115,14 +1131,10 @@ fn init_replay(
     tracing::info!("phase 3: initializing replay driver");
     let epoch_total_stake = stats.total_effective_stake;
 
-    // Slot → leader identity map (fee-deposit recipient), shared by both the
-    // resume and pristine seeds.
-    let leaders: Arc<HashMap<Slot, Pubkey>> = Arc::new(
-        slot_pubkeys
-            .iter()
-            .map(|(slot, leader)| (*slot, *leader))
-            .collect(),
-    );
+    // Slot → leader (identity = fee-deposit recipient, vote address = the
+    // SIMD-0232 collector lookup key) map, shared by both the resume and
+    // pristine seeds.
+    let leaders: Arc<HashMap<Slot, solana_leader_schedule::SlotLeader>> = Arc::new(slot_leaders);
     let epoch_stakes = epoch_stakes_for(&runtime_epoch_vote_stakes, clock.epoch)?;
 
     // Driver-seed decision: any persisted checkpoint is a mandatory RESUME;

@@ -138,6 +138,33 @@ pub fn slot_pubkeys_for_range(
     map
 }
 
+/// As [`slot_pubkeys_for_range`], but keeps the full [`SlotLeader`] (identity
+/// AND vote address) per slot — the replay fee path needs the leader's vote
+/// address for SIMD-0232's block-revenue-collector lookup (agave
+/// `Bank::deposit_or_burn_fee` reads `self.leader.vote_address`,
+/// fee_distribution.rs:127-147).
+pub fn slot_leaders_for_range(
+    schedule: &LeaderSchedule,
+    epoch_schedule: &EpochSchedule,
+    epoch: Epoch,
+    start_slot: Slot,
+    end_slot: Slot,
+) -> std::collections::HashMap<Slot, solana_leader_schedule::SlotLeader> {
+    let epoch_start = epoch_schedule.get_first_slot_in_epoch(epoch);
+    let epoch_end = epoch_start.saturating_add(epoch_schedule.get_slots_in_epoch(epoch));
+    let lo = start_slot.max(epoch_start);
+    let hi = end_slot.min(epoch_end);
+    let num_slots = schedule.num_slots();
+    let mut map = std::collections::HashMap::with_capacity(hi.saturating_sub(lo) as usize);
+    for slot in lo..hi {
+        let idx = (slot - epoch_start) as usize;
+        if idx < num_slots {
+            map.insert(slot, schedule.get_slot_leader_at_index(idx));
+        }
+    }
+    map
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

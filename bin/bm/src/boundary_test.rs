@@ -335,14 +335,21 @@ fn pending_feature_id() -> Pubkey {
 ///   BOUNDARY_2 reward hashes diverge from run A),
 /// - `upgrade_bpf_stake_program_to_v5` (→ the core-BPF upgrade through the
 ///   REAL loader-v3 deploy path, bank.rs:5684-5692 + core_bpf_migration
-///   mod.rs:332-390, against the fabricated stake program/programdata/buffer).
-fn pending_gate_ids() -> [Pubkey; 5] {
+///   mod.rs:332-390, against the fabricated stake program/programdata/buffer),
+/// - `custom_commission_collector` (SIMD-0232 → every post-boundary fee
+///   deposit resolves the leader's block-revenue collector from the
+///   leader-schedule epoch stakes, fee_distribution.rs:121-199; the fixture's
+///   VoteStateV3 accounts have no collector → the leader-identity fallback +
+///   `check_collector_account` path, across both the manifest epoch 2 and the
+///   GENERATED epoch 3).
+fn pending_gate_ids() -> [Pubkey; 6] {
     [
         pending_feature_id(),
         agave_feature_set::zk_token_sdk_enabled::id(),
         agave_feature_set::set_lamports_per_byte_to_696::id(),
         agave_feature_set::pico_inflation::id(),
         agave_feature_set::upgrade_bpf_stake_program_to_v5::id(),
+        agave_feature_set::custom_commission_collector::id(),
     ]
 }
 
