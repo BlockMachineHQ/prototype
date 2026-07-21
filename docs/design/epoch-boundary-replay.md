@@ -105,20 +105,28 @@
 
 ## `wip-epoch` — full feature-gate support plan (2026-07-22)
 
-> **STATUS (2026-07-22): Phase 1 LANDED on `wip-epoch`.** The generic
-> `activated_at` write is applied by `prepare_slot` at the boundary block
-> (activation-first, agave `process_new_epoch` ordering), and `advance_epoch`'s
-> blanket pending-feature refusal is replaced by the per-class
-> `features::unported_boundary_transition` gate: generic-write-only pending
-> features (e.g. `discard_unexpected_data_complete_shreds`,
-> `raise_block_limits_to_100m`) now cross; the side-effect classes of Phases
-> 2–6 (+ Alpenglow) still refuse cleanly. Guard tests pin every 4.1.2
-> builtin-transition feature + feature-gated precompile to the classified set,
-> and the integrated deterministic boundary test seeds a real pending gate and
-> proves the stamped write byte-identical across restart. The reserved-keys
-> refresh (bank.rs:5605-5610) is covered structurally by the boundary
-> `derive_sanitize`. Phases 2–8 and the 9a/9b host session (runbook below)
-> remain open.
+> **STATUS (2026-07-22): Phases 1 AND 2 LANDED on `wip-epoch`.** Phase 1: the
+> generic `activated_at` write is applied by `prepare_slot` at the boundary
+> block (activation-first, agave `process_new_epoch` ordering), and
+> `advance_epoch`'s blanket pending-feature refusal is replaced by the
+> per-class `features::unported_boundary_transition` gate; guard tests pin
+> every 4.1.2 builtin-transition feature + feature-gated precompile to the
+> classified set, and the reserved-keys refresh (bank.rs:5605-5610) is covered
+> structurally by the boundary `derive_sanitize`. Phase 2: the rent gates
+> (SIMD-0194 + 5× SIMD-0437 — `features::rent_after_activations` + the
+> boundary `update_rent` sysvar write), the builtin enables (the generic
+> BUILTINS `enable_feature_id` loop: `add_builtin_account` synthesis,
+> squatter burn, capitalization delta; the processor half is the existing
+> boundary `register_builtins` rebuild), and the inflation pair handlers
+> (`features::inflation_after_activations`; the running inflation moved into
+> the epoch context and travels with every checkpoint as the
+> `replay_inflation_v1` section — legacy checkpoints fall back to the
+> manifest value, exact because pre-section binaries refused inflation
+> boundaries). The integrated deterministic boundary test seeds one pending
+> gate per ported class (generic / zk-token builtin enable / rent-696 /
+> pico-inflation) and proves stamped writes, the builtin account, the rent
+> sysvar rewrite, and the inflation-section restore byte-identical across two
+> restarts. Phases 3–8 and the 9a/9b host session (runbook below) remain open.
 
 Branch `wip-epoch` (worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`,
 branched from `wip` at this plan change-set — code milestone `72d5fec`, docs
@@ -141,7 +149,7 @@ citations are against the sole local checkout
 | Alpenglow (`driver.rs:1167` + construction assert) | **KEPT** — sole documented exception | 7 |
 | Structural gates (sidecar / EpochSource / frozen stakes / catalog, `driver.rs:1131-1154`) | **KEPT** — fail-closed integrity, agave-equivalent posture | — |
 
-### Phase 1 — E3 core: generic activation write (unblocks the only gate that has fired)
+### Phase 1 — E3 core: generic activation write (LANDED 2026-07-22 — see STATUS)
 
 Port the `Bank::compute_and_apply_new_feature_activations` skeleton
 (bank.rs:5586-5693) into `advance_epoch`, replacing the pending-feature
@@ -168,7 +176,7 @@ clean-halt:
   features. bm's `active_feature_set_with_pending`
   (`lib/replay/src/features.rs:30-63`) matches — the write side is the gap.
 
-### Phase 2 — non-migration special classes
+### Phase 2 — non-migration special classes (LANDED 2026-07-22 — see STATUS)
 
 - **Rent gates**: SIMD-0194 `deprecate_rent_exemption_threshold`
   (bank.rs:5612-5616) + the five SIMD-0437 `set_lamports_per_byte_*` gates in

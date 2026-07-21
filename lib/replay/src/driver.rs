@@ -88,6 +88,12 @@ impl ForkGraph for SingleForkGraph {
 
 pub const LAMPORTS_PER_SIGNATURE: u64 = 5000;
 pub const EPOCH_SOURCE_CHECKPOINT_SECTION: &str = "epoch_artifacts_v1";
+/// Checkpoint section carrying the RUNNING inflation curve (the bank value,
+/// post any boundary pico/full transition — bank.rs:5652-5661). A resume
+/// restores it from here; a legacy checkpoint without the section is exact on
+/// the manifest value, because every binary that wrote such checkpoints
+/// refused inflation-transition boundaries outright.
+pub const INFLATION_CHECKPOINT_SECTION: &str = "replay_inflation_v1";
 /// How many recent slots of the parent-hash chain to retain. Cluster-skipped
 /// slots have no bank, so an actual parent is always a few slots back at most;
 /// 512 matches the SlotHashes ring and comfortably bounds the map.
@@ -421,8 +427,18 @@ struct EpochContext {
     /// context.
     svm_stakes: Arc<EpochStakeContext>,
     /// On-chain Rent for this epoch. On mainnet-beta this equals the genesis
-    /// default byte-for-byte; it only moves if a rent-changing feature activates.
+    /// default byte-for-byte; it only moves if a rent-changing feature activates
+    /// (SIMD-0194/-0437, `features::rent_after_activations`), applied at the
+    /// boundary swap with the sysvar account write landing in the boundary
+    /// block (`apply_new_feature_activations`).
     rent: solana_rent::Rent,
+    /// Inflation curve for this epoch — the manifest/checkpoint-seeded bank
+    /// value (post any past transition), the reward multiplicand at a boundary.
+    /// Moves only if `pico_inflation`/full-inflation newly activates
+    /// (bank.rs:5652-5661, `features::inflation_after_activations`); persisted
+    /// per checkpoint (`INFLATION_CHECKPOINT_SECTION`) so a resume restores the
+    /// running value exactly.
+    inflation: solana_inflation::Inflation,
     /// Feature-derived activation epoch used by every stake warmup/cooldown
     /// calculation and cache mutation in this epoch.
     new_warmup_cooldown_rate_epoch: Option<Epoch>,
@@ -469,9 +485,9 @@ pub struct ReplayDriver {
     /// slot; cluster-skipped slots never enter the feed). Partitioned epoch-reward
     /// distribution is indexed by block height, so this must be exact.
     block_height: AtomicU64,
-    /// Genesis inflation curve + `slots_per_year`, epoch-constant, for the
-    /// epoch-boundary reward total (`rewards::inflation_validator_rewards`).
-    inflation: solana_inflation::Inflation,
+    /// Genesis `slots_per_year`, constant, for the epoch-boundary reward total
+    /// (`rewards::inflation_validator_rewards`). The inflation curve itself is
+    /// epoch-scoped (`EpochContext.inflation`).
     slots_per_year: f64,
     /// Partitioned-epoch-reward machine state (agave `EpochRewardStatus`):
     /// `Inactive` between epochs, `Active` while a boundary's rewards are being
@@ -805,6 +821,7 @@ impl ReplayDriver {
             bank_stakes,
             svm_stakes,
             rent,
+            inflation,
             new_warmup_cooldown_rate_epoch,
         };
 
@@ -821,7 +838,6 @@ impl ReplayDriver {
             epoch_schedule,
             capitalization: AtomicU64::new(capitalization),
             block_height: AtomicU64::new(block_height),
-            inflation,
             slots_per_year,
             reward_status: Mutex::new(crate::rewards::RewardStatus::Inactive),
             ticks_per_slot,
@@ -1286,10 +1302,17 @@ impl ReplayDriver {
             bh.leaders = Arc::new(leaders);
         }
 
-        // `rent` is carried forward: it moves only if a rent-changing feature
-        // activates (handled with the other feature-activation writes in Phase 3),
-        // a no-op on current mainnet.
-        let rent = self.epoch_ctx().rent.clone();
+        // Rent + inflation transitions for features newly activating at this
+        // boundary (agave bank.rs:5612-5661); both carry forward unchanged
+        // otherwise — a no-op on current mainnet. The new values are installed
+        // in the epoch context BEFORE `prepare_slot` runs the boundary block,
+        // so the reward calculation and the rent sysvar write (which land in
+        // that block) observe the post-activation state, exactly agave's
+        // activation-first ordering (process_new_epoch bank.rs:1749-1786).
+        let rent = features::rent_after_activations(&self.epoch_ctx().rent, &pending_features)
+            .unwrap_or_else(|| self.epoch_ctx().rent.clone());
+        let inflation = features::inflation_after_activations(&pending_features, &feature_set)
+            .unwrap_or(self.epoch_ctx().inflation);
         let ctx = EpochContext {
             epoch: new_epoch,
             feature_set: Arc::new(feature_set),
@@ -1298,6 +1321,7 @@ impl ReplayDriver {
             bank_stakes,
             svm_stakes,
             rent,
+            inflation,
             new_warmup_cooldown_rate_epoch,
         };
         *self.epoch.write().unwrap() = Arc::new(ctx);
@@ -1529,6 +1553,89 @@ impl ReplayDriver {
             }
         }
         self.apply_writes(slot, writes, None)?;
+
+        // Rent gates (bank.rs:5612-5650): `advance_epoch` already installed the
+        // transitioned Rent in the epoch context; the boundary block rewrites
+        // the rent sysvar account exactly as agave `update_rent`
+        // (bank.rs:2494-2501 → `update_sysvar_account` bank.rs:2216-2230:
+        // create with inherited lamports/rent_epoch, then
+        // `adjust_sysvar_balance_for_rent` against the NEW rent — both
+        // reproduced by `sysvars::sysvar_account`) with
+        // `store_account_and_update_capitalization`'s lamports delta.
+        if features::activates_rent_gate(&pending) {
+            let ec = self.epoch_ctx();
+            let id = sysvar::rent::id();
+            let template = self
+                .store
+                .get(&id)?
+                .unwrap_or_else(|| panic!("required Rent sysvar {id} is absent"))
+                .account;
+            let account =
+                crate::sysvars::sysvar_account(&template, &ec.rent, solana_rent::SIZE, &ec.rent);
+            match account.lamports().cmp(&template.lamports()) {
+                std::cmp::Ordering::Greater => {
+                    self.capitalization
+                        .fetch_add(account.lamports() - template.lamports(), Ordering::Relaxed);
+                }
+                std::cmp::Ordering::Less => {
+                    self.capitalization
+                        .fetch_sub(template.lamports() - account.lamports(), Ordering::Relaxed);
+                }
+                std::cmp::Ordering::Equal => {}
+            }
+            self.apply_writes(slot, vec![(id, account)], None)?;
+        }
+
+        // Builtin program enables (bank.rs:5695-5712): the PROCESSOR half is
+        // `advance_epoch`'s `register_builtins` rebuild from the
+        // post-activation feature set; here the hash-bearing ACCOUNT half —
+        // agave `add_builtin_account` (bank.rs:5996-6036). A genuine
+        // native-loader-owned account is kept as-is; a squatter is burned +
+        // purged (bank.rs:2844-2853) and the bogus executable native account
+        // (data = name, inherited-lamports fallback 1, INITIAL_RENT_EPOCH)
+        // is stored with `store_account_and_update_capitalization`'s delta.
+        // The squatter's intermediate zero-lamport store is collapsed into the
+        // final account write (state- and lattice-identical: the fold mixes
+        // pre-slot initial out and the final account in).
+        for builtin in BUILTINS {
+            let Some(feature_id) = builtin.enable_feature_id else {
+                continue;
+            };
+            if !pending.contains(&feature_id) {
+                continue;
+            }
+            let existing = self.store.get(&builtin.program_id)?.map(|o| o.account);
+            if let Some(account) = &existing {
+                if solana_sdk_ids::native_loader::check_id(account.owner()) {
+                    // Genuine program account already present — sufficient
+                    // (bank.rs:6012-6016).
+                    continue;
+                }
+                // Malicious squatter at the program id: burn its lamports
+                // (bank.rs:2844-2853).
+                self.capitalization
+                    .fetch_sub(account.lamports(), Ordering::Relaxed);
+            }
+            let account = AccountSharedData::from(solana_account::Account {
+                // `inherit_specially_retained_account_fields(&None)`:
+                // RENT_UNADJUSTED_INITIAL_BALANCE = 1, INITIAL_RENT_EPOCH = 0
+                // (bank.rs:2232-2250).
+                lamports: 1,
+                data: builtin.name.as_bytes().to_vec(),
+                owner: solana_sdk_ids::native_loader::id(),
+                executable: true,
+                rent_epoch: 0,
+            });
+            self.capitalization
+                .fetch_add(account.lamports(), Ordering::Relaxed);
+            tracing::info!(
+                name = builtin.name,
+                program_id = %builtin.program_id,
+                slot,
+                "builtin program enabled at epoch boundary"
+            );
+            self.apply_writes(slot, vec![(builtin.program_id, account)], None)?;
+        }
         Ok(())
     }
 
@@ -1754,7 +1861,7 @@ impl ReplayDriver {
         } else {
             PointValue {
                 rewards: rewards::inflation_validator_rewards(
-                    &self.inflation,
+                    &ec.inflation,
                     capitalization,
                     slot_in_year,
                     epoch_dur,
@@ -2651,6 +2758,13 @@ impl ReplayDriver {
                 source.checkpoint_blob(),
             ));
         }
+        // The running inflation curve travels with every checkpoint so a
+        // resume after an inflation-transition boundary (bank.rs:5652-5661)
+        // restores the exact bank value instead of the manifest's.
+        sections.push((
+            INFLATION_CHECKPOINT_SECTION.to_string(),
+            bincode::serialize(&self.epoch_ctx().inflation).expect("serialize running inflation"),
+        ));
 
         // Return the slot's checkpoint WITHOUT sealing. The feed first records
         // this computed hash + this block's successful vote transactions, then

@@ -22,7 +22,7 @@ mod timestamp;
 
 pub use driver::{
     BankHashSeed, DriverSeed, EPOCH_SOURCE_CHECKPOINT_SECTION, EpochSource, EpochStakes,
-    ReplayDriver, ResumeSeed,
+    INFLATION_CHECKPOINT_SECTION, ReplayDriver, ResumeSeed,
 };
 pub use feed::{ReplayHarness, forward_prefilter_max, spawn_feed, spawn_spool_collector};
 pub use overlay::{OverlayAccount, OverlayError, OverlayFlushWorker, OverlayStore};

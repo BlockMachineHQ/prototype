@@ -22,23 +22,29 @@
 //! The core assertion is byte-identical per-slot bank hashes across A and B
 //! (the accounts lattice hash covers every account write, so this covers SVM
 //! execution, fee distribution, vote/transfer txs, boundary commission
-//! payouts, reward partitions, the StakeHistory sysvar write, and the generic
-//! feature-activation gate write). Explicit secondary assertions cover the
+//! payouts, reward partitions, the StakeHistory sysvar write, and the
+//! feature-activation transitions). Explicit secondary assertions cover the
 //! generated-epoch artifact publish/restore (leader-schedule epochs 3 and 4 —
 //! the 1000→1001 `StakeHistory` RCA class), nonzero first-boundary rewards,
-//! full reward distribution, and the pending-feature fixture: the base seeds
+//! full reward distribution, and the pending-feature fixture
+//! (`pending_gate_ids`): the base seeds one pending gate per ported
+//! transition class — the generic-write-only
 //! `discard_unexpected_data_complete_shreds` (the exact gate that live-fired
-//! the 2026-07-20 boundary halt) with `activated_at: None`, and the first
-//! boundary must stamp `activated_at = Some(BOUNDARY_1)` (agave
-//! bank.rs:5592-5603) — with run B restarting right at that boundary, so the
-//! write's durability is proven by the post-restart hash equality.
+//! the 2026-07-20 boundary halt), the `zk_token_sdk_enabled` builtin enable,
+//! the `set_lamports_per_byte_to_696` rent gate, and `pico_inflation` — and
+//! the first boundary must stamp each `activated_at = Some(BOUNDARY_1)`
+//! (agave bank.rs:5592-5603), write the zk-token native-loader account,
+//! rewrite the rent sysvar, and swap the running inflation. Run B restarts
+//! right at that boundary, so write durability AND the inflation
+//! checkpoint-section restore are proven by the post-restart hash equality
+//! (a broken restore diverges the BOUNDARY_2 reward hashes).
 //!
 //! Deliberately OUT of scope (covered elsewhere or open P0s): unclean/SIGKILL
 //! restart (promotion gate #2's fault matrix), live boundary validation
-//! (phase D — this test gates the attempt, it does not close P0-6),
-//! side-effect feature transitions (rent/builtin/migration/reward/VAT classes
-//! still refuse by design until wip-epoch Phases 2-6 land their fixtures),
-//! and status-cache behavior across the resume seam (P0-3).
+//! (phase D — this test gates the attempt, it does not close P0-6), the
+//! still-unported transition classes (core-BPF migration / reward-filter /
+//! SIMD-0232 / VAT — refuse by design until wip-epoch Phases 3-5 land their
+//! fixtures), and status-cache behavior across the resume seam (P0-3).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -317,6 +323,25 @@ fn pending_feature_id() -> Pubkey {
     agave_feature_set::discard_unexpected_data_complete_shreds::id()
 }
 
+/// Every feature gate the base seeds PENDING (`activated_at: None`) — one per
+/// ported boundary-transition class, all stamped at BOUNDARY_1:
+/// - the generic-write-only gate (`pending_feature_id`),
+/// - a builtin enable (`zk_token_sdk_enabled` → the zk-token program account
+///   write, bank.rs:5699-5712/5996-6036),
+/// - a SIMD-0437 rent gate (`set_lamports_per_byte_to_696` → the rent sysvar
+///   rewrite, bank.rs:5618-5650),
+/// - `pico_inflation` (→ the running-inflation swap, bank.rs:5652-5655, whose
+///   checkpoint-section restore run B's restarts must reproduce or the
+///   BOUNDARY_2 reward hashes diverge from run A).
+fn pending_gate_ids() -> [Pubkey; 4] {
+    [
+        pending_feature_id(),
+        agave_feature_set::zk_token_sdk_enabled::id(),
+        agave_feature_set::set_lamports_per_byte_to_696::id(),
+        agave_feature_set::pico_inflation::id(),
+    ]
+}
+
 /// Every account the fabricated base holds at the snapshot slot.
 fn base_accounts(
     fixture_validators: &[Validator],
@@ -397,12 +422,14 @@ fn base_accounts(
             ),
         ),
         (payer.pubkey(), account(10 * SOL, Vec::new(), system, false)),
-        // A real FEATURE_NAMES gate account, pending (`activated_at: None`) at
-        // the snapshot — the generic activation write must stamp it at the
-        // first boundary. On-chain layout: `Feature::size_of()` = 9 bytes, a
-        // bincode `None` tag byte + zero padding, owned by the feature program.
-        (
-            pending_feature_id(),
+    ];
+    // Real FEATURE_NAMES gate accounts, pending (`activated_at: None`) at the
+    // snapshot — the boundary must stamp each and apply its class transition.
+    // On-chain layout: `Feature::size_of()` = 9 bytes, a bincode `None` tag
+    // byte + zero padding, owned by the feature program.
+    for gate in pending_gate_ids() {
+        accounts.push((
+            gate,
             account(
                 rent.minimum_balance(solana_feature_gate_interface::state::Feature::size_of())
                     .max(1),
@@ -410,8 +437,8 @@ fn base_accounts(
                 solana_sdk_ids::feature::id(),
                 false,
             ),
-        ),
-    ];
+        ));
+    }
     for validator in fixture_validators {
         accounts.push((validator.vote.pubkey(), validator.vote_account.clone()));
         accounts.push((validator.stake_pubkey, validator.stake_account.clone()));
@@ -647,19 +674,44 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
 
         if slot == BOUNDARY_1 {
             // The generic feature-activation write (agave bank.rs:5592-5603):
-            // the pending gate account must now carry the boundary slot. Run B
-            // restarts immediately after this slot seals, so the post-restart
-            // hash equality against run A also proves the write is durable.
-            let gate = overlay_store
-                .get(&pending_feature_id())
+            // every pending gate account must now carry the boundary slot. Run
+            // B restarts immediately after this slot seals, so the
+            // post-restart hash equality against run A also proves the writes
+            // are durable.
+            for gate_id in pending_gate_ids() {
+                let gate = overlay_store
+                    .get(&gate_id)
+                    .unwrap()
+                    .expect("pending feature gate account present at the boundary");
+                let feature = solana_feature_gate_interface::state::from_account(&gate.account)
+                    .expect("gate account must remain parseable after activation");
+                assert_eq!(
+                    feature.activated_at,
+                    Some(BOUNDARY_1),
+                    "boundary must stamp {gate_id} with the boundary slot"
+                );
+            }
+            // Builtin enable (bank.rs:5996-6036): the bogus executable
+            // native-loader account, data = name, inherited-lamports
+            // fallback 1.
+            let zk = overlay_store
+                .get(&solana_sdk_ids::zk_token_proof_program::id())
                 .unwrap()
-                .expect("pending feature gate account present at the boundary");
-            let feature = solana_feature_gate_interface::state::from_account(&gate.account)
-                .expect("gate account must remain parseable after activation");
+                .expect("zk-token builtin account written at the boundary");
+            assert_eq!(zk.account.owner(), &solana_sdk_ids::native_loader::id());
+            assert!(zk.account.executable());
+            assert_eq!(zk.account.data(), b"zk_token_proof_program");
+            assert_eq!(zk.account.lamports(), 1);
+            // Rent gate (bank.rs:5645-5650): the rent sysvar rewrites with the
+            // SIMD-0437 value.
+            let rent_sysvar = overlay_store
+                .get(&sysvar::rent::id())
+                .unwrap()
+                .expect("rent sysvar present");
+            let rent: Rent = bincode::deserialize(rent_sysvar.account.data()).unwrap();
             assert_eq!(
-                feature.activated_at,
-                Some(BOUNDARY_1),
-                "boundary must stamp activated_at with the boundary slot"
+                rent.lamports_per_byte, 696,
+                "boundary must rewrite the rent sysvar with the activated value"
             );
             // Rewards must be ACTIVE with nonzero total and nothing yet
             // distributed — the exact state the post-boundary restart resumes.

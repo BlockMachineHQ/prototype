@@ -1158,7 +1158,20 @@ fn init_replay(
             // checkpoint's `running_state` blob — mandatory under schema v8; a
             // checkpoint lacking it is refused, never reseeded from the manifest.
             running_state,
-            inflation: manifest_inflation(manifest_seed),
+            // The running inflation curve: from the checkpoint section when
+            // present (a crossed pico/full-inflation boundary moves it off the
+            // manifest value, bank.rs:5652-5661). A legacy checkpoint without
+            // the section is EXACT on the manifest value — every binary that
+            // wrote such checkpoints refused inflation-transition boundaries.
+            inflation: match store.checkpoint_section(bm_replay::INFLATION_CHECKPOINT_SECTION) {
+                Some(blob) => bincode::deserialize(&blob).map_err(|error| {
+                    format!(
+                        "corrupt {} checkpoint section: {error}",
+                        bm_replay::INFLATION_CHECKPOINT_SECTION
+                    )
+                })?,
+                None => manifest_inflation(manifest_seed),
+            },
             slots_per_year: manifest_seed.timing.slots_per_year,
         }))
     } else if manifest_seed.bank_slot == bank_slot {
