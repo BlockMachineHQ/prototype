@@ -95,9 +95,9 @@ The whole agave 4.1.2 stack builds from the `BlockMachineHQ/agave` fork
 (`bm-4.1.2-shred-exports`) via `[patch.crates-io]` — mechanism + runbook in
 "Verify before changing" and `docs/design/agave-4.1-migration.md`. Replay is
 bit-faithful **within** an epoch. `wip` carries a guarded multi-epoch candidate,
-but no boundary bank hash has yet matched live. Missing preflight state and
-unsupported pending feature/VAT/custom-commission/Alpenglow transitions halt
-before block take; integrity/publication and unsupported reward failures are
+but no boundary bank hash has yet matched live. Missing preflight state and the
+documented Alpenglow transition halt before block take; integrity/publication
+and unsupported reward failures are
 fatal (PROGRESS.md Known-broken P0-6, `docs/design/epoch-boundary-replay.md`).
 
 ## Build & run
@@ -406,10 +406,8 @@ lib/
     src/alt.rs           StoreAddressLoader — resolves v0 ALT accounts; a missing ALT yields LookupTableAccountNotFound.
     src/bankhash.rs      Bank-hash byte-identical to agave 4.1.1: the bank hash IS the accounts lattice hash
                          (no Merkle delta). One 2 KiB accumulator seeded from the manifest's accounts_lt_hash.
-    src/fees.rs          Per-slot fee distribution + incinerator, byte-exact to 4.1.1 (leader credit + 50% burn).
-                         NOTE: only the pre-SIMD-0232 path is ported — an already-active custom_commission_collector
-                         refuses at construction; a pending boundary transition halts before block take
-                         (docs/design/agave-4.1-migration.md).
+    src/fees.rs          Per-slot fee distribution + incinerator: legacy leader credit + 50% burn and the SIMD-0232
+                         custom collector path (`deposit_to_collector` + exact owner/reserved/rent validation).
     src/features.rs      active_feature_set — reconstructs the real FeatureSet at the replay slot (not all_enabled).
     src/timestamp.rs     Stake-weighted timestamp estimate, ported verbatim from agave; feeds Clock.unix_timestamp.
     src/rewards.rs       E2 partitioned epoch rewards: points/redeem/commission split (incl. E2b delayed commission),
@@ -508,8 +506,8 @@ epoch boundary is **guarded but unproven**: the feed preflights the selected
 produced child and crosses only when durable stake/cache/artifact state and all
 supported Tower-era inputs are present. It writes `StakeHistory`, rotates all
 stake consumers, generates N+2+, and reconstructs active rewards after restart.
-Missing preflight state and unsupported pending feature/VAT/custom-commission/
-Alpenglow transitions clean-halt before the block is taken; publication,
+Missing preflight state and the documented Alpenglow transition clean-halt
+before the block is taken; publication,
 integrity, and unsupported reward failures are fatal. No candidate boundary hash
 has yet matched live; see `docs/design/epoch-boundary-replay.md` and PROGRESS.md
 P0-6.

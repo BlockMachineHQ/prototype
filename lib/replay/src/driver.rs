@@ -62,6 +62,7 @@ use solana_transaction::sanitized::SanitizedTransaction;
 use solana_transaction_context::transaction::TransactionContext;
 use solana_transaction_error::TransactionError;
 use solana_vote::vote_account::VoteAccount;
+use solana_vote_program::vote_state::VoteStateV4;
 
 use crate::alt::StoreAddressLoader;
 use crate::bankhash::{self, AccountsLtHash};
@@ -70,7 +71,7 @@ use crate::features;
 use crate::fees::{self, FeeCollector};
 use crate::overlay::{OverlayError, OverlayStore};
 use crate::rewards::{self, DelegatedVoteState, PointValue, StakeRewardItem};
-use crate::stakes::ReplayStakesCache;
+use crate::stakes::{ReplayStakesCache, ReplayVoteAccounts};
 use crate::sysvars::{MAX_RECENT_BLOCKHASHES, SlotSysvars, parse_recent_blockhashes};
 
 pub struct SingleForkGraph;
@@ -99,6 +100,8 @@ impl ForkGraph for SingleForkGraph {
 
 pub const LAMPORTS_PER_SIGNATURE: u64 = 5000;
 pub const EPOCH_SOURCE_CHECKPOINT_SECTION: &str = "epoch_artifacts_v1";
+const MAX_ALPENGLOW_VOTE_ACCOUNTS: usize = 2_000;
+const VAT_TO_BURN_PER_EPOCH: u64 = 1_600_000_000;
 
 /// `Bank::get_account_with_fixed_root` adapter for the core-BPF migration
 /// checks: a store I/O error is a process fault (fail loud), never a "missing
@@ -466,6 +469,15 @@ struct EpochContext {
     /// per checkpoint (`INFLATION_CHECKPOINT_SECTION`) so a resume restores the
     /// running value exactly.
     inflation: solana_inflation::Inflation,
+    /// The post-activation VAT-selected vote accounts used for this boundary's
+    /// reward calculation. `None` only for the initial snapshot context; every
+    /// context installed by `advance_epoch` carries the exact frozen snapshot.
+    boundary_vote_accounts: Option<Arc<ReplayVoteAccounts>>,
+    /// The same selected snapshot when `update_epoch_stakes` inserted a new
+    /// leader-schedule epoch. Agave burns VAT only inside that insertion branch,
+    /// so this marker prevents a duplicate burn if an unusual schedule already
+    /// had the target context.
+    vat_burn_vote_accounts: Option<Arc<ReplayVoteAccounts>>,
     /// SIMD-0232 block-revenue collectors for this epoch, keyed by the
     /// leader's VOTE address — from the frozen epoch-stakes vote accounts
     /// that built THIS epoch's leader schedule (agave
@@ -684,24 +696,16 @@ impl ReplayDriver {
         // snapshot taken inside an epoch where one is already active would slip
         // past them and only surface as an oracle mismatch (fatal + store
         // poisoning) on the first divergent slot. Refuse at construction
-        // instead: bm has no port of Alpenglow execution or VAT
-        // filtering/burn, so no slot of such an epoch can replay
+        // instead: bm has no port of Alpenglow execution, so no slot of such an
+        // epoch can replay
         // bit-faithfully. (The SIMD-0232 fee-collector switch IS ported —
         // `block_revenue_collector` resolves lazily once the epoch source is
         // wired, covering an already-active mid-epoch start too.)
-        for (gate, name) in [
-            (agave_feature_set::alpenglow::id(), "alpenglow"),
-            (
-                agave_feature_set::validator_admission_ticket::id(),
-                "validator_admission_ticket",
-            ),
-        ] {
-            assert!(
-                !feature_set.is_active(&gate),
-                "{name} is active in the snapshot epoch — bm cannot replay it bit-faithfully; \
-                 refusing at startup instead of diverging (unported feature path)"
-            );
-        }
+        assert!(
+            !feature_set.is_active(&agave_feature_set::alpenglow::id()),
+            "alpenglow is active in the snapshot epoch — bm cannot replay it bit-faithfully; \
+             refusing at startup instead of diverging (unported feature path)"
+        );
         let new_warmup_cooldown_rate_epoch =
             feature_set.new_warmup_cooldown_rate_epoch(&epoch_schedule);
         if let Some(cache) = &stakes_cache {
@@ -856,6 +860,8 @@ impl ReplayDriver {
             svm_stakes,
             rent,
             inflation,
+            boundary_vote_accounts: None,
+            vat_burn_vote_accounts: None,
             block_revenue_collectors: std::sync::OnceLock::new(),
             new_warmup_cooldown_rate_epoch,
         };
@@ -1176,10 +1182,8 @@ impl ReplayDriver {
     /// invariant `prepare_slot`'s `new_from` swap relies on.
     ///
     /// Boundary preflight remains fail-closed for the UNPORTED transition
-    /// classes: a pending feature with side effects beyond the generic
-    /// `activated_at` write (`features::unported_boundary_transition`),
-    /// Alpenglow, VAT, custom commission collectors, missing durable stake
-    /// state, or unavailable frozen contexts refuse before account mutation.
+    /// classes: Alpenglow, missing durable stake state, or unavailable frozen
+    /// contexts refuse before account mutation.
     /// Generic-write-only pending features no longer refuse: `prepare_slot`
     /// applies their gate-account writes at the boundary block. No
     /// epoch-boundary bank hash has yet been live-validated on this candidate.
@@ -1244,28 +1248,41 @@ impl ReplayDriver {
             );
             return Ok(false);
         }
-        if feature_set.is_active(&agave_feature_set::validator_admission_ticket::id()) {
-            tracing::warn!(
-                new_epoch,
-                boundary_slot,
-                "validator-admission-ticket filtering is unsupported"
-            );
-            return Ok(false);
-        }
         let new_warmup_cooldown_rate_epoch =
             feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
+        // Feature activation precedes reward and epoch-stakes calculation
+        // (agave process_new_epoch, bank.rs:1749-1774), so VAT's balance floor
+        // sees this boundary's post-activation rent.
+        let rent = features::rent_after_activations(&self.epoch_ctx().rent, &pending_features)
+            .unwrap_or_else(|| self.epoch_ctx().rent.clone());
         let cache = self
             .stakes_cache
             .as_ref()
             .expect("stakes_cache_ready requires a cache");
         let (stake_history, vote_accounts, delegated_stakes) =
             cache.calculate_activated_stake(new_epoch, new_warmup_cooldown_rate_epoch);
-        if self
+        let boundary_vote_accounts =
+            if feature_set.is_active(&agave_feature_set::validator_admission_ticket::id()) {
+                let minimum_vote_account_balance = rent.minimum_balance(VoteStateV4::size_of())
+                    + if feature_set.is_active(&agave_feature_set::alpenglow::id()) {
+                        VAT_TO_BURN_PER_EPOCH
+                    } else {
+                        0
+                    };
+                crate::stakes::clone_and_filter_vote_accounts_for_vat(
+                    &vote_accounts,
+                    MAX_ALPENGLOW_VOTE_ACCOUNTS,
+                    minimum_vote_account_balance,
+                )
+            } else {
+                vote_accounts.clone()
+            };
+        let publish_epoch = self
             .epoch_stake_catalog
             .get(leader_schedule_epoch)
-            .is_none()
-        {
-            let frozen_vote_accounts = vote_accounts
+            .is_none();
+        if publish_epoch {
+            let frozen_vote_accounts = boundary_vote_accounts
                 .iter()
                 .map(|(&pubkey, (stake, vote_account))| {
                     (pubkey, (*stake, vote_account.account().clone()))
@@ -1336,10 +1353,9 @@ impl ReplayDriver {
         // so the reward calculation and the rent sysvar write (which land in
         // that block) observe the post-activation state, exactly agave's
         // activation-first ordering (process_new_epoch bank.rs:1749-1786).
-        let rent = features::rent_after_activations(&self.epoch_ctx().rent, &pending_features)
-            .unwrap_or_else(|| self.epoch_ctx().rent.clone());
         let inflation = features::inflation_after_activations(&pending_features, &feature_set)
             .unwrap_or(self.epoch_ctx().inflation);
+        let boundary_vote_accounts = Arc::new(boundary_vote_accounts);
         let ctx = EpochContext {
             epoch: new_epoch,
             feature_set: Arc::new(feature_set),
@@ -1349,6 +1365,8 @@ impl ReplayDriver {
             svm_stakes,
             rent,
             inflation,
+            boundary_vote_accounts: Some(boundary_vote_accounts.clone()),
+            vat_burn_vote_accounts: publish_epoch.then_some(boundary_vote_accounts),
             block_revenue_collectors: std::sync::OnceLock::new(),
             new_warmup_cooldown_rate_epoch,
         };
@@ -1500,7 +1518,17 @@ impl ReplayDriver {
         // block, before any transaction can observe the gate accounts.
         if epoch > parent_epoch {
             self.apply_new_feature_activations(slot)?;
-            self.begin_partitioned_rewards(parent_epoch, slot)?;
+            let ec = self.epoch_ctx();
+            if let Some(vote_accounts) = &ec.vat_burn_vote_accounts {
+                self.maybe_burn_vat_from_staked_accounts(slot, vote_accounts)?;
+            }
+            self.begin_partitioned_rewards(
+                parent_epoch,
+                slot,
+                ec.boundary_vote_accounts.as_deref().expect(
+                    "advance_epoch must install boundary vote accounts before prepare_slot",
+                ),
+            )?;
         }
         self.distribute_partitioned_epoch_rewards(slot)?;
 
@@ -2128,6 +2156,62 @@ impl ReplayDriver {
             .saturating_sub(inflation_start_slot)
     }
 
+    /// Agave `maybe_burn_vat_from_staked_accounts` (bank.rs:2436-2487).
+    /// This is called only for the selected snapshot that was newly published
+    /// as `EpochStakes`; the dual feature gate remains intact even though bm's
+    /// documented Alpenglow refusal currently makes the transfer unreachable.
+    fn maybe_burn_vat_from_staked_accounts(
+        &self,
+        slot: Slot,
+        vote_accounts: &ReplayVoteAccounts,
+    ) -> Result<(), OverlayError> {
+        let feature_set = &self.epoch_ctx().feature_set;
+        if !feature_set.is_active(&agave_feature_set::alpenglow::id())
+            || !feature_set.is_active(&agave_feature_set::validator_admission_ticket::id())
+        {
+            return Ok(());
+        }
+
+        debug_assert!(vote_accounts.len() <= MAX_ALPENGLOW_VOTE_ACCOUNTS);
+        let mut accounts_to_store = Vec::with_capacity(vote_accounts.len() + 1);
+        let mut total_vat = 0u64;
+        for vote_pubkey in vote_accounts.keys() {
+            let mut account = self
+                .store
+                .get(vote_pubkey)?
+                .unwrap_or_else(|| panic!("VAT-selected vote account {vote_pubkey} is missing"))
+                .account;
+            total_vat += VAT_TO_BURN_PER_EPOCH;
+            account.set_lamports(
+                account
+                    .lamports()
+                    .checked_sub(VAT_TO_BURN_PER_EPOCH)
+                    .expect("vote accounts must be filtered to contain enough balance for the VAT"),
+            );
+            accounts_to_store.push((*vote_pubkey, account));
+        }
+
+        let incinerator_id = incinerator::id();
+        let mut incinerator_account = self
+            .store
+            .get(&incinerator_id)?
+            .map(|entry| entry.account)
+            .unwrap_or_default();
+        incinerator_account.set_lamports(
+            incinerator_account
+                .lamports()
+                .checked_add(total_vat)
+                .unwrap(),
+        );
+        accounts_to_store.push((incinerator_id, incinerator_account));
+        self.apply_writes(slot, accounts_to_store, None)?;
+        tracing::info!(
+            total_vat,
+            "transferred validator admission tickets to incinerator"
+        );
+        Ok(())
+    }
+
     /// Build the `EpochRewards` sysvar account bytes — mirrors agave's
     /// `create_account` (bincode-serialize into a zero-filled buffer, sysvar
     /// owner, lamports = `max(rent_min(len), inherited)`).
@@ -2154,6 +2238,7 @@ impl ReplayDriver {
         &self,
         rewarded_epoch: u64,
         boundary_slot: Slot,
+        distribution_vote_accounts: &ReplayVoteAccounts,
     ) -> Result<(), OverlayError> {
         use crate::rewards::{
             self, ActiveRewards, DelegatedVoteState, PointValue, RewardStatus, StakeRewardItem,
@@ -2163,16 +2248,15 @@ impl ReplayDriver {
         let ec = self.epoch_ctx();
         let feature_set = ec.feature_set.clone();
 
-        // Agave calculates rewards from the live StakesCache after computing and
-        // activating the new epoch bundle, not from an owner scan of AccountsDb.
-        // That distinction preserves its owner-transition stale-entry semantics.
+        // Agave calculates rewards from the activated cache's vote-account
+        // snapshot, filtered through SIMD-0357 when VAT is active. The full live
+        // stake cache remains unfiltered (bank.rs:1695-1710,1768-1769).
         let cache = self
             .ready_stakes_cache()
             .expect("epoch rewards require a restored replay stake cache");
-        let vote_accounts: HashMap<Pubkey, VoteAccount> = cache
-            .vote_accounts()
-            .into_iter()
-            .map(|(pubkey, (_stake, vote_account))| (pubkey, vote_account))
+        let vote_accounts: HashMap<Pubkey, VoteAccount> = distribution_vote_accounts
+            .iter()
+            .map(|(pubkey, (_stake, vote_account))| (*pubkey, vote_account.clone()))
             .collect();
         // agave `filter_stake_delegations` (calculation.rs:393-411), applied
         // ONCE (calculation.rs:192) before `calculate_rewards_for_partitioning`
@@ -4182,8 +4266,9 @@ mod tests {
         let boundary_slot = driver
             .epoch_schedule
             .get_first_slot_in_epoch(rewarded_epoch + 1);
+        let distribution_vote_accounts = cache.vote_accounts();
         driver
-            .begin_partitioned_rewards(rewarded_epoch, boundary_slot)
+            .begin_partitioned_rewards(rewarded_epoch, boundary_slot, &distribution_vote_accounts)
             .unwrap();
 
         let guard = driver.reward_status.lock().unwrap();

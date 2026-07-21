@@ -56,6 +56,63 @@ pub type ReplayVoteAccounts = HashMap<Pubkey, (u64, VoteAccount)>;
 pub type ReplayDelegatedStakes = HashMap<Pubkey, u64>;
 pub type ReplayStakesActivation = (StakeHistory, ReplayVoteAccounts, ReplayDelegatedStakes);
 
+/// SIMD-0357 vote-account selection, ported from agave
+/// `VoteAccounts::clone_and_filter_for_vat` (vote/src/vote_account.rs:184-256).
+/// The returned snapshot feeds rewards and frozen `EpochStakes`; the live
+/// replay stake cache remains unfiltered.
+pub fn clone_and_filter_vote_accounts_for_vat(
+    vote_accounts: &ReplayVoteAccounts,
+    max_vote_accounts: usize,
+    minimum_vote_account_balance: u64,
+) -> ReplayVoteAccounts {
+    assert!(max_vote_accounts > 0, "max_vote_accounts must be > 0");
+    let capacity = max_vote_accounts.min(vote_accounts.len());
+    let mut entries_to_sort: Vec<(&Pubkey, &VoteAccount, u64)> = Vec::with_capacity(capacity);
+    for (pubkey, (stake, vote_account)) in vote_accounts {
+        let has_bls = vote_account
+            .vote_state_view()
+            .bls_pubkey_compressed()
+            .is_some();
+        let has_stake = *stake != 0;
+        let has_balance = vote_account.lamports() >= minimum_vote_account_balance;
+
+        if !has_bls || !has_stake || !has_balance {
+            continue;
+        }
+        entries_to_sort.push((pubkey, vote_account, *stake));
+    }
+
+    let valid_len = entries_to_sort.len();
+    if entries_to_sort.len() > max_vote_accounts {
+        let (_, cutoff_entry, _) =
+            entries_to_sort.select_nth_unstable_by(max_vote_accounts, |a, b| b.2.cmp(&a.2));
+        let floor_stake = cutoff_entry.2;
+
+        // SIMD-0357 drops every account tied with the first truncated stake;
+        // pubkey tie-breaking would be grindable and therefore unfair.
+        entries_to_sort.retain(|(_, _, stake)| *stake > floor_stake);
+    }
+
+    let top_entries = entries_to_sort
+        .into_iter()
+        .map(|(pubkey, vote_account, stake)| (*pubkey, (stake, vote_account.clone())))
+        .collect::<ReplayVoteAccounts>();
+    if top_entries.is_empty() {
+        if cfg!(test) {
+            tracing::info!("No valid vote accounts found");
+        } else {
+            tracing::error!("No valid vote accounts found");
+        }
+    }
+    tracing::info!(
+        vote_accounts = vote_accounts.len(),
+        valid_vote_accounts = valid_len,
+        retained_vote_accounts = top_entries.len(),
+        "filtered epoch vote accounts for validator admission tickets",
+    );
+    top_entries
+}
+
 #[derive(Clone, Debug)]
 struct CachedStakeAccount {
     account: AccountSharedData,
@@ -748,7 +805,10 @@ mod tests {
         stake_history::StakeHistoryEntry,
         state::{Meta, Stake},
     };
-    use solana_vote_program::vote_state::{VoteInit, VoteStateV3};
+    use solana_vote_program::vote_state::{
+        BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE, BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteInit,
+        VoteInitV2, VoteStateV3, VoteStateV4,
+    };
 
     fn vote_account(vote_pubkey: Pubkey, lamports: u64) -> AccountSharedData {
         let vote_state = VoteStateV3::new(
@@ -767,6 +827,75 @@ mod tests {
             AccountSharedData::new(lamports, VoteStateV3::size_of(), &solana_vote_program::id());
         account.set_data_from_slice(&data);
         account
+    }
+
+    fn vat_vote_account(lamports: u64, has_bls: bool) -> VoteAccount {
+        let vote_pubkey = Pubkey::new_unique();
+        let node_pubkey = Pubkey::new_unique();
+        let mut state = VoteStateV4::new(
+            &VoteInitV2 {
+                node_pubkey,
+                authorized_voter: Pubkey::new_unique(),
+                authorized_voter_bls_pubkey: [7; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+                authorized_voter_bls_proof_of_possession: [0;
+                    BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
+                authorized_withdrawer: Pubkey::new_unique(),
+                inflation_rewards_commission_bps: 700,
+                block_revenue_commission_bps: 10_000,
+            },
+            &vote_pubkey,
+            &node_pubkey,
+            &Clock::default(),
+        );
+        if !has_bls {
+            state.bls_pubkey_compressed = None;
+        }
+        let versioned = VoteStateVersions::new_v4(state);
+        let mut data = vec![0; VoteStateV4::size_of()];
+        VoteStateV4::serialize(&versioned, &mut data).unwrap();
+        let mut account =
+            AccountSharedData::new(lamports, VoteStateV4::size_of(), &solana_vote_program::id());
+        account.set_data_from_slice(&data);
+        VoteAccount::try_from(account).unwrap()
+    }
+
+    #[test]
+    fn vat_filter_matches_agave_border_tie_and_admission_rules() {
+        let minimum_balance = 100;
+        let entries = [
+            (6_000, 100, true),
+            (2_500, 100, true),
+            (1_500, 100, true),
+            (1_500, 100, true),
+            (1_000, 99, true),
+            (900, 100, false),
+            (0, 100, true),
+        ];
+        let vote_accounts = entries
+            .into_iter()
+            .map(|(stake, lamports, has_bls)| {
+                (
+                    Pubkey::new_unique(),
+                    (stake, vat_vote_account(lamports, has_bls)),
+                )
+            })
+            .collect::<ReplayVoteAccounts>();
+
+        let filtered = clone_and_filter_vote_accounts_for_vat(&vote_accounts, 3, minimum_balance);
+        let mut stakes = filtered
+            .values()
+            .map(|(stake, _)| *stake)
+            .collect::<Vec<_>>();
+        stakes.sort_unstable();
+        assert_eq!(stakes, vec![2_500, 6_000]);
+    }
+
+    #[test]
+    fn vat_filter_can_drop_an_all_tied_set() {
+        let vote_accounts = (0..3)
+            .map(|_| (Pubkey::new_unique(), (42, vat_vote_account(100, true))))
+            .collect::<ReplayVoteAccounts>();
+        assert!(clone_and_filter_vote_accounts_for_vat(&vote_accounts, 2, 100).is_empty());
     }
 
     fn stake_account(delegation: Delegation, lamports: u64) -> AccountSharedData {

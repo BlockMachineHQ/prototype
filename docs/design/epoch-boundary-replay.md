@@ -105,7 +105,7 @@
 
 ## `wip-epoch` — full feature-gate support plan (2026-07-22)
 
-> **STATUS (2026-07-22): Phases 1 AND 2 LANDED on `wip-epoch`.** Phase 1: the
+> **STATUS (2026-07-22): Phases 1–5 LANDED on `wip-epoch`.** Phase 1: the
 > generic `activated_at` write is applied by `prepare_slot` at the boundary
 > block (activation-first, agave `process_new_epoch` ordering), and
 > `advance_epoch`'s blanket pending-feature refusal is replaced by the
@@ -149,7 +149,17 @@
 > address; the CCC preflight gate + construction assert are removed). The
 > boundary fixture seeds a pending `custom_commission_collector` and crosses
 > both the manifest and generated epochs through the 0232 deposit path.
-> Phases 5–8 and the 9a/9b host session (runbook below) remain open.
+> Phase 5: the SIMD-0357 VAT filter is ported verbatim at the activated-cache
+> snapshot seam: BLS-present + nonzero stake + post-activation-rent balance,
+> top 2000 by stake with all border ties dropped. The same pre-burn selection
+> feeds rewards, generated epoch artifacts, leader schedules, epoch total
+> stake, and fork-choice weights while the live stake cache remains full. The
+> 1.6-SOL transfer to the incinerator retains agave's `alpenglow && vat`
+> conditional and only runs when a new leader-schedule epoch is inserted. The
+> VAT refusal + construction assert are removed; focused tie/admission tests
+> and live-V4/BLS integrated fixture accounts cover activation and both
+> generated epochs across restart. Phases 6–8 and the 9a/9b host session
+> (runbook below) remain open.
 
 Branch `wip-epoch` (worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`,
 branched from `wip` at this plan change-set — code milestone `72d5fec`, docs
@@ -265,7 +275,7 @@ comment + counter, as a documented exception to the hard-error rule
   ride free via SVM + the real `FeatureSet`. Removes preflight gate +
   construction assert; extends `lib/replay/src/fees.rs`.
 
-### Phase 5 — VAT (`validator_admission_ticket`, SIMD-0357)
+### Phase 5 — VAT (`validator_admission_ticket`, SIMD-0357) (LANDED 2026-07-22 — see STATUS)
 
 - **Filter** (`get_top_epoch_stakes` bank.rs:6082-6104,
   `clone_and_filter_for_vat` vote_account.rs:197-256; gated on VAT **alone**):
@@ -293,10 +303,11 @@ Steady-state mainnet: constant value, no write.
 ### Phase 7 — gate consolidation
 
 Collapse the preflight to: structural gates (unchanged) + **one** documented
-Alpenglow refusal (pending or already-active). Delete the pending-feature,
-VAT, and custom-commission gates, the VAT/CCC construction asserts, and the
-`stake_minimum_delegation` assert. Update the `halt_at_epoch_boundary`
-message and the metrics/doc language accordingly.
+Alpenglow refusal (pending or already-active). Phases 1–5 already deleted the
+pending-feature/VAT/custom-commission gates, VAT/CCC construction asserts, and
+the `stake_minimum_delegation` assert; consolidate the remaining duplicate
+Alpenglow checks and update the `halt_at_epoch_boundary` message plus metrics/doc
+language accordingly.
 
 ### Phase 8 — deterministic fixtures
 
@@ -528,11 +539,11 @@ Collateral findings for the future epoch line:
 recomputed from the replay-maintained accounts — so fidelity of the stakes recompute
 (warmup/cooldown, effective vs activating stake) is load-bearing.
 
-**`get_top_epoch_stakes` filtering (agave `bank.rs:6167`):** on current mainnet this
-is a plain `stakes().clone()` — the top-N / VAT filter is gated on `alpenglow` +
-`validator_admission_ticket`, both inactive in beta.7. So E4 recomputes from the
-*full* stake/vote set today; if alpenglow ever activates, the min-balance filter
-(`clone_and_filter_for_vat`) must be applied or the shuffle diverges.
+**`get_top_epoch_stakes` filtering (agave 4.1.2 `bank.rs:6082-6104`):** the
+top-N filter is gated on `validator_admission_ticket` **alone**. Alpenglow only
+adds the 1.6-SOL ticket amount to the minimum balance and gates the actual burn.
+Phase 5 applies `clone_and_filter_for_vat` to the activated snapshot used for
+rewards and generated epoch stakes while leaving the live stake cache full.
 
 **Warmup/cooldown rate (E4):** `Delegation::stake(epoch, stake_history,
 new_rate_activation_epoch)` (agave `stakes.rs:367-380`) takes a

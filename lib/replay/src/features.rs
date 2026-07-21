@@ -170,8 +170,8 @@ pub fn inflation_after_activations(
 /// Classify a PENDING feature whose epoch-boundary transition carries side
 /// effects beyond the generic `activated_at` gate-account write — the exact
 /// side-effect classes of agave `Bank::compute_and_apply_new_feature_activations`
-/// (runtime/src/bank.rs:5586-5763 @ v4.1.2) plus the two bm-specific classes
-/// whose ACTIVE state bm cannot yet replay (reward filtering, Alpenglow).
+/// (runtime/src/bank.rs:5586-5763 @ v4.1.2) plus bm's documented Alpenglow
+/// exception.
 ///
 /// Returns `Some(class)` if the transition is NOT yet ported — the boundary
 /// preflight refuses it (clean fail-closed halt) instead of writing a partial
@@ -212,11 +212,9 @@ pub fn unported_boundary_transition(feature_id: &Pubkey) -> Option<&'static str>
     // fee_distribution.rs:116-257 — `fees::deposit_to_collector` + the
     // driver's `block_revenue_collector` resolution from the leader-schedule
     // epoch stakes).
-    // VAT (Phase 5): epoch-stake filtering + conditional burn
-    // (bank.rs:6082-6104, 2441-2487).
-    if *feature_id == fs::validator_admission_ticket::id() {
-        return Some("VAT stake filter + burn (bank.rs:6082-6104, 2441-2487; Phase 5)");
-    }
+    // Phase 5 is ported: VAT filtering of reward + frozen epoch-stakes
+    // snapshots and the alpenglow-conditional burn (bank.rs:6082-6104,
+    // 2441-2487). The full live stake cache remains unfiltered.
     // Alpenglow: the sole DOCUMENTED PERMANENT exception (consensus +
     // block-format replacement; supporting its activation without alpenglow
     // block replay would only move the halt one slot).
@@ -248,16 +246,8 @@ mod tests {
     }
 
     #[test]
-    fn side_effect_classes_are_refused() {
-        for id in [
-            agave_feature_set::validator_admission_ticket::id(),
-            agave_feature_set::alpenglow::id(),
-        ] {
-            assert!(
-                unported_boundary_transition(&id).is_some(),
-                "{id} must refuse until its transition class is ported"
-            );
-        }
+    fn alpenglow_is_the_only_refused_feature_class() {
+        assert!(unported_boundary_transition(&agave_feature_set::alpenglow::id()).is_some());
     }
 
     /// The Phase-2/3 side-effect classes are ported: their pending activations
@@ -279,6 +269,7 @@ mod tests {
             agave_feature_set::upgrade_bpf_stake_program_to_v5::id(),
             agave_feature_set::stake_minimum_delegation_for_rewards::id(),
             agave_feature_set::custom_commission_collector::id(),
+            agave_feature_set::validator_admission_ticket::id(),
         ] {
             assert_eq!(
                 unported_boundary_transition(&id),

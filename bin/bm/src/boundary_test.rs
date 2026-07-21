@@ -32,7 +32,8 @@
 //! `discard_unexpected_data_complete_shreds` (the exact gate that live-fired
 //! the 2026-07-20 boundary halt), the `zk_token_sdk_enabled` builtin enable,
 //! the `set_lamports_per_byte_to_696` rent gate, and `pico_inflation` — and
-//! the first boundary must stamp each `activated_at = Some(BOUNDARY_1)`
+//! `custom_commission_collector`, and `validator_admission_ticket` — and the
+//! first boundary must stamp each `activated_at = Some(BOUNDARY_1)`
 //! (agave bank.rs:5592-5603), write the zk-token native-loader account,
 //! rewrite the rent sysvar, and swap the running inflation. Run B restarts
 //! right at that boundary, so write durability AND the inflation
@@ -42,9 +43,8 @@
 //! Deliberately OUT of scope (covered elsewhere or open P0s): unclean/SIGKILL
 //! restart (promotion gate #2's fault matrix), live boundary validation
 //! (phase D — this test gates the attempt, it does not close P0-6), the
-//! still-unported transition classes (core-BPF migration / reward-filter /
-//! SIMD-0232 / VAT — refuse by design until wip-epoch Phases 3-5 land their
-//! fixtures), and status-cache behavior across the resume seam (P0-3).
+//! permanent Alpenglow exception, and status-cache behavior across the resume
+//! seam (P0-3).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -69,7 +69,10 @@ use solana_signer::Signer;
 use solana_stake_interface::stake_history::StakeHistory;
 use solana_stake_interface::state::{Delegation, Meta, Stake, StakeStateV2};
 use solana_transaction::Transaction;
-use solana_vote_program::vote_state::{TowerSync, VoteInit, VoteStateV3, VoteStateVersions};
+use solana_vote_program::vote_state::{
+    BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE, BLS_PUBLIC_KEY_COMPRESSED_SIZE, TowerSync, VoteInit,
+    VoteInitV2, VoteStateV3, VoteStateV4, VoteStateVersions,
+};
 
 use crate::epoch_source::attach_epoch_source;
 use crate::{ReplayInit, init_replay};
@@ -92,6 +95,7 @@ struct Validator {
     voter: Keypair,
     stake_pubkey: Pubkey,
     delegated: u64,
+    frozen_vote_account: AccountSharedData,
     vote_account: AccountSharedData,
     stake_account: AccountSharedData,
     delegation: Delegation,
@@ -133,13 +137,42 @@ fn make_validator(delegated: u64, commission: u8) -> Validator {
     // has nonzero earned credits: entries are (epoch, credits, prev_credits)
     // and every stake below observes 40 — epoch 1 earns 100-40=60.
     vote_state.epoch_credits = vec![(0, 40, 0), (1, 100, 40)];
-    let versioned = VoteStateVersions::new_v3(vote_state);
+    let frozen_versioned = VoteStateVersions::new_v3(vote_state);
     let mut vote_data = vec![0u8; VoteStateV3::size_of()];
-    VoteStateV3::serialize(&versioned, &mut vote_data).unwrap();
+    VoteStateV3::serialize(&frozen_versioned, &mut vote_data).unwrap();
     let rent = Rent::default();
-    let vote_account = account(
+    let frozen_vote_account = account(
         rent.minimum_balance(vote_data.len()) + SOL,
         vote_data,
+        solana_sdk_ids::vote::id(),
+        false,
+    );
+
+    // The manifest epoch-stakes snapshots stay V3 to retain Phase 4's
+    // pre-v4 collector fallback coverage. The live cache/account starts V4
+    // with a BLS key so Phase 5's newly activated VAT filter admits it when
+    // generating epoch 3.
+    let mut live_vote_state = VoteStateV4::new(
+        &VoteInitV2 {
+            node_pubkey: node.pubkey(),
+            authorized_voter: voter.pubkey(),
+            authorized_voter_bls_pubkey: [7; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+            authorized_voter_bls_proof_of_possession: [0; BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
+            authorized_withdrawer: node.pubkey(),
+            inflation_rewards_commission_bps: u16::from(commission) * 100,
+            block_revenue_commission_bps: 10_000,
+        },
+        &vote.pubkey(),
+        &node.pubkey(),
+        &Clock::default(),
+    );
+    live_vote_state.epoch_credits = vec![(0, 40, 0), (1, 100, 40)];
+    let live_versioned = VoteStateVersions::new_v4(live_vote_state);
+    let mut live_vote_data = vec![0u8; VoteStateV4::size_of()];
+    VoteStateV4::serialize(&live_versioned, &mut live_vote_data).unwrap();
+    let vote_account = account(
+        rent.minimum_balance(live_vote_data.len()) + SOL,
+        live_vote_data,
         solana_sdk_ids::vote::id(),
         false,
     );
@@ -168,6 +201,7 @@ fn make_validator(delegated: u64, commission: u8) -> Validator {
         voter,
         stake_pubkey: Pubkey::new_unique(),
         delegated,
+        frozen_vote_account,
         vote_account,
         stake_account,
         delegation,
@@ -213,7 +247,7 @@ fn build_manifest(validators: &[Validator]) -> ManifestSeed {
     );
     let rows: Vec<(Pubkey, u64, AccountSharedData)> = validators
         .iter()
-        .map(|v| (v.vote.pubkey(), v.delegated, v.vote_account.clone()))
+        .map(|v| (v.vote.pubkey(), v.delegated, v.frozen_vote_account.clone()))
         .collect();
     let voters: HashMap<Pubkey, Pubkey> = validators
         .iter()
@@ -341,8 +375,11 @@ fn pending_feature_id() -> Pubkey {
 ///   leader-schedule epoch stakes, fee_distribution.rs:121-199; the fixture's
 ///   VoteStateV3 accounts have no collector → the leader-identity fallback +
 ///   `check_collector_account` path, across both the manifest epoch 2 and the
-///   GENERATED epoch 3).
-fn pending_gate_ids() -> [Pubkey; 6] {
+///   GENERATED epoch 3),
+/// - `validator_admission_ticket` (SIMD-0357 → BLS/balance/nonzero admission
+///   filter for reward + epoch-stakes snapshots; live V4 accounts are admitted
+///   while the full live stake cache remains unfiltered).
+fn pending_gate_ids() -> [Pubkey; 7] {
     [
         pending_feature_id(),
         agave_feature_set::zk_token_sdk_enabled::id(),
@@ -350,6 +387,7 @@ fn pending_gate_ids() -> [Pubkey; 6] {
         agave_feature_set::pico_inflation::id(),
         agave_feature_set::upgrade_bpf_stake_program_to_v5::id(),
         agave_feature_set::custom_commission_collector::id(),
+        agave_feature_set::validator_admission_ticket::id(),
     ]
 }
 
@@ -735,9 +773,23 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
             // The boundary generates + publishes leader-schedule epoch
             // epoch(slot)+1 from replayed (not manifest) stakes.
             let generated = epoch_schedule().get_epoch(slot) + 1;
+            let generated_context = epoch_stake_catalog
+                .get(generated)
+                .unwrap_or_else(|| panic!("boundary must publish generated epoch {generated}"));
+            assert_eq!(generated_context.stakes().len(), fixture.validators.len());
+            for validator in &fixture.validators {
+                assert!(
+                    generated_context
+                        .stakes()
+                        .contains_key(&validator.vote.pubkey()),
+                    "VAT must retain BLS-present validator {}",
+                    validator.vote.pubkey()
+                );
+            }
             assert!(
-                epoch_stake_catalog.get(generated).is_some(),
-                "boundary must publish generated epoch {generated} to the catalog"
+                generated_context.total_stake().get()
+                    >= fixture.validators.iter().map(|v| v.delegated).sum::<u64>(),
+                "VAT-retained stake may grow through distributed rewards but cannot shrink"
             );
         }
         let parent = driver.current_slot();
