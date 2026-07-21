@@ -105,13 +105,13 @@
 
 ## `wip-epoch` — full feature-gate support plan (2026-07-22)
 
-> **STATUS (2026-07-22): Phases 1–6 LANDED on `wip-epoch`.** Phase 1: the
+> **STATUS (2026-07-22): Phases 1–7 LANDED on `wip-epoch`.** Phase 1: the
 > generic `activated_at` write is applied by `prepare_slot` at the boundary
 > block (activation-first, agave `process_new_epoch` ordering), and
-> `advance_epoch`'s blanket pending-feature refusal is replaced by the
-> per-class `features::unported_boundary_transition` gate; guard tests pin
-> every 4.1.2 builtin-transition feature + feature-gated precompile to the
-> classified set, and the reserved-keys refresh (bank.rs:5605-5610) is covered
+> `advance_epoch`'s blanket pending-feature refusal was replaced by exact
+> transition ports (the temporary per-class classifier was retired in Phase
+> 7); the rebase guard pins 4.1.2's lack of feature-gated precompiles, and the
+> reserved-keys refresh (bank.rs:5605-5610) is covered
 > structurally by the boundary `derive_sanitize`. Phase 2: the rent gates
 > (SIMD-0194 + 5× SIMD-0437 — `features::rent_after_activations` + the
 > boundary `update_rent` sysvar write), the builtin enables (the generic
@@ -164,7 +164,12 @@
 > appends the fork-count hash stage exactly when `(parent_slot, slot]` crosses
 > registrations. The future-fork manifest refusal is removed. A double-
 > registered slot-70 fixture proves the sysvar transition + restart identity;
-> focused tests pin count restoration and one-time hash mixing. Phases 7–8 and the 9a/9b host session
+> focused tests pin count restoration and one-time hash mixing. Phase 7 removes
+> the obsolete per-transition classifier: the post-activation `FeatureSet`
+> includes pending gates, so one Alpenglow check now covers pending and
+> already-active forms; all Tower-era transitions proceed. Structural
+> preflight failures remain clean, publication/integrity failures remain fatal,
+> and the precompile rebase guard remains. Phase 8 and the 9a/9b host session
 > (runbook below) remain open.
 
 Branch `wip-epoch` (worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`,
@@ -306,7 +311,7 @@ lib.rs:47 — mixed exactly at the fork slot's first bank). Persist the
 manifest's `HardForks`; replace the `manifest.rs:177-193` refusal.
 Steady-state mainnet: constant value, no write.
 
-### Phase 7 — gate consolidation
+### Phase 7 — gate consolidation (LANDED 2026-07-22 — see STATUS)
 
 Collapse the preflight to: structural gates (unchanged) + **one** documented
 Alpenglow refusal (pending or already-active). Phases 1–5 already deleted the

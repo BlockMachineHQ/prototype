@@ -21,7 +21,7 @@ solely in the **Promotion gates (wip → main)** matrix below.
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The locally verified dependency upgrade is integrated by fast-forward.** The entire Agave stack and compatible direct dependencies compile without bm source adaptation; 249 locked tests, all-target check, clippy `-D warnings`, duplicate-tree audit, and both allocator release builds pass locally. The guarded multi-epoch candidate remains live-boundary-unmatched; the 2026-07-19/20 cold soak is the first 4.1.2 host evidence (clean boundary halt, no crossing). |
-| `wip-epoch` | Phases 1–6 landed 2026-07-22 (branched from `wip @ 72d5fec`, docs base `141ae43`) | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Full epoch feature-gate support line — Phases 1–6 LANDED (all feature transition classes through VAT plus hard-fork/LastRestartSlot parity); 9a/9b host session + Phases 7–8 open.** Worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`. Alpenglow is the only feature refusal; future manifest forks now cross with exact registration-count hashing and write-on-change LastRestartSlot. 265 locked workspace tests (the seven-gate boundary fixture also crosses a double-registered future fork and restarts after it), clippy `-D warnings`, both release builds pass. Plan + 9a/9b runbook: `docs/design/epoch-boundary-replay.md`; Backlog #32 (9a/9b remain, time-critical) and #33 (Phases 7–8). |
+| `wip-epoch` | Phases 1–7 landed 2026-07-22 (branched from `wip @ 72d5fec`, docs base `141ae43`) | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Full epoch feature-gate support line — Phases 1–7 LANDED; Phase 8 fixture/docs sweep + attended validation remain.** Worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`. All Tower-era feature transitions proceed; one post-activation Alpenglow check covers pending + active forms, while structural preflight remains clean-fail and integrity/publication remains fatal. Future manifest forks cross with exact registration-count hashing + LastRestartSlot. 262 locked workspace tests, clippy `-D warnings`, both release builds pass. Plan + runbook: `docs/design/epoch-boundary-replay.md`; Backlog #32 (9a/9b, time-critical) and #33 (Phase 8). |
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `archive/core-hardening` | `e6cfb84` | 4.1.1 | **Archived unmerged hardening reference.** Preserves the H0 design/status commit, H1a's six malformed-state regression tests, and the explicitly unvalidated H1b follow-on. No dedicated worktree; none of this work is included in `wip`. |
 | `archive/spec-replayer-attempt-1` | `f30f71d` | — | **Archived attempt 1.** Preserves the full stacked prototype: confirmed-stream milestone `c2934cd` plus 19 processed-replay/StakesCache experiment commits. Reference only; do not merge wholesale; salvage list in audit §6. |
@@ -29,17 +29,16 @@ solely in the **Promotion gates (wip → main)** matrix below.
 
 ## NOW
 
-**`wip-epoch` Phases 1–6 are LANDED (2026-07-22); the next step is the
+**`wip-epoch` Phases 1–7 are LANDED (2026-07-22); the next step is the
 ATTENDED 9a/9b host session — the repair-retention clock is at day 2 of
 ~1–3.** Phase 1: the generic `activated_at` feature-gate write (agave
 bank.rs:5592-5603) is applied by `prepare_slot` at the boundary block,
 activation-first per `process_new_epoch` (bank.rs:1749-1751), staged into the
 boundary slot's lattice fold; `advance_epoch`'s blanket pending-feature
-refusal is replaced by the per-class
-`features::unported_boundary_transition` gate (generic-write-only activations
+refusal was replaced by exact per-class ports (generic-write-only activations
 — incl. `discard_unexpected_data_complete_shreds`, the exact gate that halted
-2026-07-20 — now cross); guard tests pin every 4.1.2 builtin-transition
-feature and feature-gated precompile to the classified set; the reserved-keys
+2026-07-20 — now cross); a guard test pins 4.1.2's lack of feature-gated
+precompiles; the reserved-keys
 refresh is covered structurally by the boundary `derive_sanitize`. Phase 2:
 rent gates (SIMD-0194 + 5× SIMD-0437, `rent_after_activations` + the boundary
 `update_rent` sysvar write with capitalization delta), builtin enables (the
@@ -69,14 +68,17 @@ VAT refusal + construction assert are removed; Alpenglow is the only remaining
 feature refusal. Phase 6 preserves manifest hard-fork slots + registration
 counts through pristine/resume seeds, writes LastRestartSlot only when its
 greatest reached fork changes, and mixes the crossed registration count after
-the lattice hash exactly as agave. The future-fork refusal is deleted. The
+the lattice hash exactly as agave. The future-fork refusal is deleted. Phase 7:
+the obsolete transition-class vector + duplicate Alpenglow checks are replaced
+by one post-activation Alpenglow refusal covering pending and active forms;
+structural clean-fail and publication/integrity fatal semantics remain. The
 integrated boundary test seeds one pending gate per
 ported class — including a stake-v5
 upgrade through the real deploy path (agave's own `noop_aligned.so` test
 ELF) — and proves stamps, the builtin account, the rent-sysvar rewrite, the
 ProgramData rewrite + buffer deletion, and the inflation-section restore
 byte-identical across two restarts, including a double-registered slot-70 hard
-fork and a post-fork restart. Workspace: 265 locked tests, clippy
+fork and a post-fork restart. Workspace: 262 locked tests, clippy
 `-D warnings`, changed-file rustfmt, both release builds. **Next (operator-attended, runbook in
 `docs/design/epoch-boundary-replay.md` §"9a/9b operator runbook"):** 9a back up
 the preserved un-poisoned `434159999` store (`/home/sol/.blockmachine/
@@ -86,7 +88,7 @@ repair of the `434160000` window + descendant-harvest gate release + oracle
 reconciliation (no tip catch-up; the attempt doubles as the repair-retention
 probe; fallback 9c: fresh cold soak to 1005→1006 at `434592000`). Success at
 9b is the first live boundary-hash match ever (the P0-6 N→N+1 half). Backlog
-#32 (9a/9b remain) and #33 (Phases 7–8) track the work.
+#32 (9a/9b remain) and #33 (Phase 8) track the work.
 
 **The Agave 4.1.2 dependency baseline is integrated into `wip` without changing
 bm source.** The live bm checkout is
@@ -569,7 +571,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 - [ ] 13. Preserve/restore/maintain/checkpoint the snapshot status cache
 - [ ] 14. `AlreadyProcessed`, same-batch dup-hash, lock limits, v1 gate
 - [ ] 15. `limit_to_load_programs=false` (**landed + host-exercised on `wip`**) and real epoch-stake callbacks (**landed deterministically with the epoch candidate**); port block cost limits (F2, unblocked) and real account-modification slots
-- [ ] 16. Fail-loud guards for every known-unported active-feature path (SIMD-0232, Alpenglow, hard forks)
+- [x] 16. Fail-loud guards for every known-unported active-feature path — all Tower-era paths are ported; Alpenglow is refused at construction and boundary preflight
 
 **Phase 5 — snapshot trust (P0-5)**
 - [ ] 17. Verify hashes/inventory/lattice/capitalization before publishing `bank_slot`; quorum pair selection; sanitization; atomic generation-dir promotion
@@ -651,9 +653,9 @@ run report) and run the §10 gates.
   bank.rs:5592-5603, applied by `prepare_slot` activation-first per
   process_new_epoch bank.rs:1749-1751, staged into the boundary slot's
   lattice fold; reserved-keys refresh covered by the boundary
-  `derive_sanitize`), the per-class `unported_boundary_transition` preflight
-  gate (side-effect classes + Alpenglow still refuse; builtin/precompile
-  guard tests pin the classification against rebases), and the
+  `derive_sanitize`), the temporary per-class preflight (superseded by Phase
+  7's single Alpenglow check after every Tower-era class landed), and the
+  builtin/precompile rebase guard, plus the
   `boundary_test.rs` pending-feature fixture (crossed + stamped +
   restart-deterministic; 252 locked workspace tests). **Remaining (attended
   host session, runbook in the design doc):** **9a** back up the preserved
@@ -687,9 +689,10 @@ run report) and run the §10 gates.
   restart coverage passes. **Phase 6 LANDED 2026-07-22**: manifest HardForks
   persist into pristine/resume replay; LastRestartSlot updates on change;
   registration counts mix once into the fork bank hash; the future-fork
-  refusal is removed and fixture-covered across restart. **Remaining:**
-  preflight consolidation to structural gates + the single
-  documented Alpenglow refusal, and the full deterministic fixture set; then
+  refusal is removed and fixture-covered across restart. **Phase 7 LANDED
+  2026-07-22**: preflight is structural gates + one post-activation Alpenglow
+  check; obsolete classifier/duplicate checks removed; clean/fatal semantics
+  and precompile rebase guard retained. **Remaining:** the full deterministic fixture set; then
   9d (re-cross the preserved-store fixture as a real-state regression anchor)
   + 9e reporting
 
@@ -716,7 +719,7 @@ until those close. The matrix below is retained as the true bar:
 - [ ] 5. Repair-only recovery after ingress loss on the exact candidate (the historical ~103k-slot repair-only result predates it)
 - [x] 6. Clean Ctrl+C resume + literal SIGKILL recovery passed: 3.17–3.71s store reopen, bounded suffix replay, pending oracle state intact ([smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
 - [x] 7. Spill/promotion path exercised in `phase2-soak`: 1,725 promotions, 72 MB overflow, `prefetch_faults=0` at the 2026-07-13 18:26 UTC sample ([smoke report addendum](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
-- [ ] 8. Epoch-boundary hygiene: supported boundaries reconcile exactly; unsupported pending feature/VAT/custom-commission/Alpenglow transitions halt before block take with an explicit reason and no poisoned checkpoint — the **unsupported-halt half is live-demonstrated** 2026-07-20 (pending-feature refusal at 434160000: explicit reason, clean pre-block-take halt, `BM_RC=0`, un-poisoned resumable checkpoint → [boundary-halt report](docs/reports/2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md)); the supported-reconcile half remains open, so the box stays unchecked
+- [ ] 8. Epoch-boundary hygiene: supported boundaries reconcile exactly; missing structural state or Alpenglow halts before block take with an explicit reason and no poisoned checkpoint — the **clean-halt mechanism is live-demonstrated** 2026-07-20 (the then-unported pending feature at 434160000: explicit reason, clean pre-block-take halt, `BM_RC=0`, un-poisoned resumable checkpoint → [boundary-halt report](docs/reports/2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md)); that feature now crosses, and the supported-reconcile half remains open, so the box stays unchecked
 - [ ] 9. Reporting: exact commit/hardware/ingress/slot-range + executed / oracle-reconciled / unreconciled-dropped counters (not just `mismatched=0`) — format exercised by the 2026-07-15 cold-soak report (exact accounting `62,697 = 62,680 + 16 + 1`) → [cold-soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md)
 - [ ] 10. Docs updated in the same change-set (this file + fidelity matrix)
 
@@ -777,11 +780,11 @@ Detailed plans and validation targets live in the linked docs.
   Bounded harvest+DAG workers, prune-safe vote re-harvest, and completed-slot
   immutability remain independently of prep →
   [final report](docs/reports/2026-07-14-jemalloc-prep16-final.md).
-- **Epoch candidate integrated in `wip`:** guarded Tower-era crossing,
+- **Epoch candidate integrated in `wip`; expanded on `wip-epoch`:** guarded Tower-era crossing,
   `StakeHistory`, shared stake consumers, restartable stake/reward state, and
   N+2+ generation have deterministic coverage but no live exact boundary match.
-  Exact pending-feature and builtin/core-BPF transitions remain unported and
-  fail closed; Alpenglow remains explicitly unsupported →
+  `wip-epoch` ports every Tower-era pending-feature/builtin/core-BPF/reward/
+  VAT/hard-fork transition; Alpenglow remains explicitly unsupported →
   `docs/design/epoch-boundary-replay.md` +
   [core-before-epoch plan](docs/reports/2026-07-13-core-before-epoch-plan.md).
 - **Future Yellowstone serving line** (cut fresh after core/replayer gates):
@@ -791,8 +794,6 @@ Detailed plans and validation targets live in the linked docs.
   not a release watermark). Attempt 1 is preserved at
   `archive/spec-replayer-attempt-1` → `docs/design/bm-stream-egress.md` (surface
   superseded; mechanisms inherited).
-- **SIMD-0232 `custom_commission_collector`** — port only if a soak shows it
-  active (fail-loud guard until then) → `docs/design/agave-4.1-migration.md`.
 - **Upstream a `Bank`-free FEC `recover` to anza** → retire the agave fork.
 - **Shred-derived tip metric** (today: gossip-vote stake-weighted proxy).
 

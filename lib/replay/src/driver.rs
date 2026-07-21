@@ -1201,9 +1201,8 @@ impl ReplayDriver {
     /// scope limit). Called BETWEEN slots (no execute in flight), the same
     /// invariant `prepare_slot`'s `new_from` swap relies on.
     ///
-    /// Boundary preflight remains fail-closed for the UNPORTED transition
-    /// classes: Alpenglow, missing durable stake state, or unavailable frozen
-    /// contexts refuse before account mutation.
+    /// Boundary preflight remains fail-closed for Alpenglow, missing durable
+    /// stake state, or unavailable frozen contexts before account mutation.
     /// Generic-write-only pending features no longer refuse: `prepare_slot`
     /// applies their gate-account writes at the boundary block. No
     /// epoch-boundary bank hash has yet been live-validated on this candidate.
@@ -1233,22 +1232,16 @@ impl ReplayDriver {
         };
         let (feature_set, pending_features) =
             features::active_feature_set_with_pending(&self.store, boundary_slot, true);
-        // The generic `activated_at` gate-account write is ported (applied by
-        // `prepare_slot` at the boundary block — agave bank.rs:5592-5603, first
-        // boundary action per process_new_epoch bank.rs:1749-1751). A pending
-        // feature whose transition carries UNPORTED side effects beyond that
-        // write still refuses the boundary (fail-closed scope limit).
-        let unported: Vec<(Pubkey, &'static str)> = pending_features
-            .iter()
-            .filter_map(|id| features::unported_boundary_transition(id).map(|class| (*id, class)))
-            .collect();
-        if !unported.is_empty() {
+        // `active_feature_set_with_pending` includes gates activating at this
+        // boundary, so one check covers both pending and already-active
+        // Alpenglow. It is the sole feature scope limit; every Tower-era
+        // transition class is ported.
+        if feature_set.is_active(&agave_feature_set::alpenglow::id()) {
             tracing::warn!(
                 new_epoch,
                 boundary_slot,
-                ?unported,
-                "epoch boundary has pending feature activations whose side-effect \
-                 transitions are not yet ported",
+                pending = pending_features.contains(&agave_feature_set::alpenglow::id()),
+                "Alpenglow consensus + block-format transition is unsupported",
             );
             return Ok(false);
         }
@@ -1259,14 +1252,6 @@ impl ReplayDriver {
                 ?pending_features,
                 "epoch boundary will activate pending features (generic gate-account write)",
             );
-        }
-        if feature_set.is_active(&agave_feature_set::alpenglow::id()) {
-            tracing::warn!(
-                new_epoch,
-                boundary_slot,
-                "Alpenglow boundary is unsupported"
-            );
-            return Ok(false);
         }
         let new_warmup_cooldown_rate_epoch =
             feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
@@ -1603,13 +1588,12 @@ impl ReplayDriver {
         }
         let mut writes: Vec<(Pubkey, AccountSharedData)> = Vec::with_capacity(pending.len());
         for feature_id in &pending {
-            // `advance_epoch` refused any pending feature whose transition has
-            // unported side effects; reaching here with one is a broken
-            // preflight invariant, never a state to press past.
-            assert!(
-                features::unported_boundary_transition(feature_id).is_none(),
-                "pending feature {feature_id} with an unported side-effect transition \
-                 reached the boundary block's prepare — advance_epoch must refuse it"
+            // `advance_epoch` refuses the sole feature scope limit before any
+            // account mutation; reaching prepare with it is an invariant bug.
+            assert_ne!(
+                *feature_id,
+                agave_feature_set::alpenglow::id(),
+                "pending Alpenglow activation reached boundary prepare"
             );
             // agave bank.rs:5593-5602 verbatim: a missing or unparseable gate
             // account is skipped (tolerant), and the write lands only if the

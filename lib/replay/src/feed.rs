@@ -1406,16 +1406,18 @@ fn next_action(
     }
 }
 
-/// Clean halt when boundary preflight refuses an unsupported transition. Fires
-/// before the boundary slot is taken or prepared and sets `exit` (not `fatal`),
-/// so main persists the last valid slot and exits zero.
+/// Clean halt when boundary preflight lacks required structural state or sees
+/// the documented Alpenglow exception. Fires before the boundary slot is taken
+/// or prepared and sets `exit` (not `fatal`), so main persists the last valid
+/// slot and exits zero.
 fn halt_at_epoch_boundary(driver: &ReplayDriver, slot: Slot, new_epoch: u64, exit: &AtomicBool) {
     tracing::warn!(
         current_slot = driver.current_slot(),
         boundary_slot = slot,
         new_epoch,
-        "replay reached an EPOCH BOUNDARY whose preflight is unsupported. Halting CLEANLY at \
-         the last valid slot before taking the boundary block; not a divergence.",
+        "replay reached an EPOCH BOUNDARY whose required structural state is unavailable or \
+         whose Alpenglow transition is unsupported. Halting CLEANLY at the last valid slot \
+         before taking the boundary block; not a divergence.",
     );
     exit.store(true, Ordering::Relaxed);
 }
