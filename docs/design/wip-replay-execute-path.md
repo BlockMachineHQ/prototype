@@ -334,9 +334,9 @@ bit-faithful within the snapshot epoch.
 **Epoch-boundary multi-epoch fidelity** (audit gap #4) was outside this execute
 path line. The later guarded candidate now integrated in `wip` adds
 `StakeHistory`, shared rotating stake consumers, generated N+2+ contexts, and
-restart restoration. It has deterministic restart coverage but no live exact
-boundary match; P0-6 and the detailed status remain in
-`epoch-boundary-replay.md` and `PROGRESS.md`.
+restart restoration. Its `wip-epoch` successor exact-matched 1004→1005 live and
+clean-reopened post-boundary; the N+1→N+2 live half of P0-6 and detailed status
+remain in `epoch-boundary-replay.md` and `PROGRESS.md`.
 
 **Reached live + clean-halt stopgap landed (2026-07-06).** The S1+S2 soak ran the
 full length of the snapshot epoch (997) and stalled at the first slot of epoch 998 —

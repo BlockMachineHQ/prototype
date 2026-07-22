@@ -1,5 +1,15 @@
 # Epoch-boundary replay: crossing epochs with a bit-faithful bank hash
 
+> **VALIDATION UPDATE (2026-07-22) — first live exact boundary match.** Phase 1
+> and the complete `wip-epoch @ a6d0682` candidate independently repair-crossed
+> mainnet 1004→1005 at `434160000` and exact-matched the cluster hash. The
+> complete candidate then clean-reopened post-boundary, reconstructed active
+> rewards + pending oracle state, and continued exact matches through
+> `434160084`. Phases 9a/9b/9d/9e are complete →
+> [terminal report](../reports/2026-07-22-wip-epoch-live-boundary-match.md).
+> P0-6 remains open for the live 1005→1006 generated/restored-stakes crossing
+> at `434592000`.
+>
 > **PLAN UPDATE (2026-07-22) — the `wip-epoch` full gate-removal line is
 > planned; see "`wip-epoch` — full feature-gate support plan" below.** Goal:
 > remove every epoch-boundary *feature* exit gate (pending-feature, SIMD-0232
@@ -175,7 +185,8 @@
 > collector (fee deposit burns), VAT/live-V4 admission, and the double-
 > registered hard fork. It also removed the final active-reward restore gate by
 > sharing the exact minimum-delegation filter with fresh calculation. All code
-> phases are complete; attended 9a/9b/9d evidence + 9e reporting remain.
+> phases and 9a/9b/9d/9e are complete; the remaining acceptance target is the
+> live N+1→N+2 generated/restored-stakes boundary (Backlog #34).
 
 Branch `wip-epoch` (worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`,
 branched from `wip` at this plan change-set — code milestone `72d5fec`, docs
@@ -338,6 +349,12 @@ rustfmt, default-jemalloc + system-allocator release builds.
 
 ### Phase 9 — staged validation
 
+**Completed 2026-07-22 for 9a/9b/9d/9e.** Both Phase 1 and the final candidate
+exact-matched `434160000`; the final candidate also clean-reopened and continued
+matching. See the
+[terminal report](../reports/2026-07-22-wip-epoch-live-boundary-match.md).
+The 9c second half is now Backlog #34: live 1005→1006 at `434592000`.
+
 - **9a. Preserve the fixture FIRST (before any attempt).** Copy the
   un-poisoned `<ledger>/extracted/db` at `434159999` on the `ssh snapshot`
   host to a pristine backup. Load-bearing: a reconciled mismatch is fatal +
@@ -377,7 +394,7 @@ rustfmt, default-jemalloc + system-allocator release builds.
   pending — the special-case classes are provable only by deterministic
   byte-exact fixtures until mainnet schedules them.
 
-### 9a/9b operator runbook (attended host session — prepared 2026-07-22, not executed)
+### 9a/9b operator runbook (executed 2026-07-22)
 
 Host `ssh snapshot` (fish shell — wrap bash syntax in `bash -lc`; every
 long-lived process in a named tmux session; no bash redirects inside tmux
@@ -426,11 +443,11 @@ command strings — see CLAUDE.md). The preserved pre-boundary store is
 
 ### Sequencing + definition of done
 
-Phase 1 → 9a/9b **jump the queue** ahead of Phases 2–8 (repair-retention
-clock). Then 2 → 3 (long pole) → 4 → 5 → 6 → 7 → 8 → 9d/9e. Done =
-all feature-gate exit paths removed except the documented Alpenglow
-exception; live N→N+1 exact boundary-hash match + an N+1→N+2/restart match
-(P0-6 acceptance); deterministic fixtures green for every ported class.
+Phase 1 → 9a/9b **jumped the queue** ahead of Phases 2–8 (repair-retention
+clock), followed by 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9d/9e. Those stages now pass.
+Full P0-6 done remains: all feature-gate exits removed except Alpenglow; live
+N→N+1 exact match (passed) + N+1→N+2/restart exact match (Backlog #34);
+deterministic fixtures green for every ported class (passed).
 
 ## Historical failure mode (why it wedged live)
 
@@ -819,9 +836,9 @@ Jito-proxy crash on repair-only. **The crossing then halted at the E2 guard** �
 `delay_commission_updates` active at 999 (see E2b) — with `mismatched=0` (no
 divergence). So E1 is live-validated. A later 1000→1001 run got past the E2b guard and
 computed the first boundary hash; that run halted on the missing `StakeHistory` sysvar
-write described above. The guarded successor is now integrated in `wip`; its next
-validation target is an exact live N→N+1 match followed by an N+1→N+2/restart
-match. Report:
+write described above. The guarded successor integrated in `wip` was expanded on
+`wip-epoch`; its 1004→1005 exact live N→N+1 match now passes, followed by a clean
+post-boundary resume. The next target is the N+1→N+2 live match. Historical report:
 `docs/reports/2026-07-08-epoch-boundary-live-soak.md` plus the 2026-07-13 core plan.
 
 **Deterministic coverage (item 28, expanded by `wip-epoch` Phases 1–8):** the integrated
@@ -837,9 +854,9 @@ pending transition gates (generic/builtin/rent/inflation/core-BPF/SIMD-0232/
 VAT/stake-minimum), V4+BLS admission + border-tie unit coverage, a sub-1-SOL
 reward exclusion through the ACTIVE-reward restart, invalid-collector burn,
 and a double-registered future hard fork (`LastRestartSlot` + hash stage). This closes the deterministic
-gap before a live boundary attempt; it does NOT substitute for one — no
-boundary bank hash has matched live (P0-6), and unclean-restart fault
-injection stays with promotion gate #2.
+gap before a live boundary attempt; it does NOT substitute for one. The
+1004→1005 live match now passes, but 1005→1006 remains under P0-6; unclean-
+restart fault injection stays with promotion gate #2.
 
 ## Fidelity discipline
 

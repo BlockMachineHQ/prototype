@@ -428,7 +428,8 @@ execution-verified.
 ### Remaining follow-ups
 
 Cross-epoch stake/leader refresh is implemented through the shared epoch catalog
-and generated schedules but remains live-exact-match-unvalidated under P0-6.
+and generated schedules; 1004→1005 exact-matched live on `wip-epoch`, while the
+1005→1006 generated/restored-stakes boundary remains unvalidated under P0-6.
 Duplicate-slot/equivocation representation (bare-`Slot` keying, with the
 two-parents guard as a backstop) and heaviest-fork repair *prioritization* remain
 open; only the safe skip-exclusion + confirmed-tip probe anchoring has landed.

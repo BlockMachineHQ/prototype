@@ -73,13 +73,14 @@ supervision of every remaining stage is still open under P0-9.
 | 2026-07-13 | Checksummed COW generations, pending-oracle persistence, clean restart, and literal-`SIGKILL` recovery were validated on the host | [COW/oracle fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md) |
 | 2026-07-14 | Bootstrap became zero-RPC, verified gossip votes joined the gate, and the selected replay path measured 4.230 slots/s | [zero-RPC soak](docs/reports/2026-07-14-core-norpc-integration-soak.md), [throughput report](docs/reports/2026-07-14-replay-seal-hd8-ab.md) |
 | 2026-07-15 | A wiped-disk bootstrap held the tip for ~7 h; the epoch candidate produced byte-identical BM straight-through versus BM clean-restart bank hashes across two synthetic 32-slot boundaries (`N -> N+1 -> restart -> N+2`) — deterministic restart coverage, not an Agave golden test or live boundary match | [cold soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md), [epoch milestone](docs/reports/changelog.md#2026-07-15) |
+| 2026-07-22 | `wip-epoch` produced bm's first live exact epoch-boundary hash match at mainnet 1004→1005, repeated it on the full Tower-era feature candidate, then clean-reopened post-boundary and continued exact matching | [live boundary report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md) |
 
 ### Next milestones
 
 Current ordering, ownership, and check state live in
 [`PROGRESS.md`](PROGRESS.md#backlog-living). The next outcomes are:
 
-- Live-validate `N -> N+1` and `N+1 -> N+2` epoch boundaries, including restart.
+- Live-validate the remaining `N+1 -> N+2` generated/restored-stakes boundary; `N -> N+1` plus clean post-boundary restart now pass.
 - Admit only verified or successfully executed votes into fork choice and carry
   block identity through window, completion, fork choice, and repair.
 - Restore the snapshot transaction status cache and Agave admission checks.
