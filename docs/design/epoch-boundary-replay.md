@@ -7,8 +7,11 @@
 > rewards + pending oracle state, and continued exact matches through
 > `434160084`. Phases 9a/9b/9d/9e are complete →
 > [terminal report](../reports/2026-07-22-wip-epoch-live-boundary-match.md).
-> P0-6 remains open for the live 1005→1006 generated/restored-stakes crossing
-> at `434592000`.
+> A direct continuation from the generated epoch-1006 state later proved
+> repair-rate non-viable and was clean-stopped. The active fresh-cold fallback
+> must exact-match manifest-seeded 1005→1006 at `434592000`, clean-restart, then
+> exact-match generated/restored-state 1006→1007 at `435024000`; P0-6 remains
+> open until that latter crossing.
 >
 > **PLAN UPDATE (2026-07-22) — the `wip-epoch` full gate-removal line is
 > planned; see "`wip-epoch` — full feature-gate support plan" below.** Goal:
@@ -186,7 +189,8 @@
 > registered hard fork. It also removed the final active-reward restore gate by
 > sharing the exact minimum-delegation filter with fresh calculation. All code
 > phases and 9a/9b/9d/9e are complete; the remaining acceptance target is the
-> live N+1→N+2 generated/restored-stakes boundary (Backlog #34).
+> active cold fallback's live generated/restored-stakes boundary at `435024000`
+> (Backlog #34).
 
 Branch `wip-epoch` (worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`,
 branched from `wip` at this plan change-set — code milestone `72d5fec`, docs
@@ -353,7 +357,12 @@ rustfmt, default-jemalloc + system-allocator release builds.
 exact-matched `434160000`; the final candidate also clean-reopened and continued
 matching. See the
 [terminal report](../reports/2026-07-22-wip-epoch-live-boundary-match.md).
-The 9c second half is now Backlog #34: live 1005→1006 at `434592000`.
+The 9c second half is now Backlog #34. A direct continuation toward 1005→1006
+was attempted on 2026-07-22 from the generated epoch-1006 state, but replay
+advanced about 0.48 slots/s while the tip advanced about 2.37 slots/s. It
+clean-stopped after 143 exact matches. The active cold fallback therefore uses
+1005→1006 at `434592000` as a manifest-seeded intermediate crossing, then
+targets the generated/restored-state 1006→1007 boundary at `435024000`.
 
 - **9a. Preserve the fixture FIRST (before any attempt).** Copy the
   un-poisoned `<ledger>/extracted/db` at `434159999` on the `ssh snapshot`
@@ -377,12 +386,12 @@ The 9c second half is now Backlog #34: live 1005→1006 at `434592000`.
   whether 9b or the 9c fallback is the live path. Success = the first live
   boundary-hash match ever (the P0-6 N→N+1 half). Repeatable from fresh
   fixture copies.
-- **9c. Fallback + second half.** If no repair peer still serves the window
-  (the retention clock runs daily), fall back to a fresh cold soak to the
-  next natural boundary (1005→1006 at `434592000`). Either way the
-  N+1→N+2/restart evidence (the second P0-6 half) comes from a subsequent
-  run: preferably resume-across-restart on the crossed store, else the next
-  natural boundary.
+- **9c. Fallback + second half.** If repair cannot close the window faster than
+  the advancing tip, fall back to a fresh cold soak. A snapshot taken in epoch
+  1005 carries epoch-1006 stakes in its manifest, so 1005→1006 at `434592000`
+  is a required fidelity checkpoint but cannot itself prove bm-generated N+2
+  restoration. Keep the same store through that crossing, clean-restart, and
+  use 1006→1007 at `435024000` for the generated/restored-state evidence.
 - **9d. Regression anchor.** After Phases 2–6 land, re-run the crossing on a
   fixture copy to prove the expanded `advance_epoch` still reproduces the
   identical `434160000` hash — a real-state anchor `boundary_test.rs`
@@ -398,9 +407,12 @@ The 9c second half is now Backlog #34: live 1005→1006 at `434592000`.
 
 Host `ssh snapshot` (fish shell — wrap bash syntax in `bash -lc`; every
 long-lived process in a named tmux session; no bash redirects inside tmux
-command strings — see CLAUDE.md). The preserved pre-boundary store is
+command strings — see CLAUDE.md). At execution time, the preserved pre-boundary store was
 `/home/sol/.blockmachine/wip-509a5b1` (`bank_slot=434159999`, un-poisoned,
 [2026-07-20 report](../reports/2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md)).
+The fixture chain was retired under operator authorization on 2026-07-22 after
+the direct continuation proved repair-rate non-viable; these commands are
+historical, not paths that still exist.
 
 1. **9a — backup FIRST (non-destructive).** Check runway, then copy the whole
    ledger dir (the 2026-07-08 fixture learning rules out `state.bin`-only
@@ -433,10 +445,10 @@ command strings — see CLAUDE.md). The preserved pre-boundary store is
    across the epoch boundary`, `bm_bankhash_matched_total` covering
    `434160000`, `bm_repair_*` effectiveness, `bm_fatal` unset. **No repair
    peer serving the window** (repair stalls with zero window progress) = the
-   retention clock expired → fall back to 9c (fresh cold soak to 1005→1006 at
-   `434592000`). Stop cleanly after boundary reconciliation; closing the lag
-   is a non-goal. A reconciled mismatch poisons ONLY the copy — delete it,
-   keep the fixture, fix, retry.
+   retention clock expired → fall back to 9c (fresh cold soak through
+   manifest-seeded 1005→1006, then generated-state 1006→1007). Stop cleanly
+   after boundary reconciliation; closing the lag is a non-goal. A reconciled
+   mismatch poisons ONLY the copy — delete it, keep the fixture, fix, retry.
 4. **9e reporting** in the same change-set as the outcome: terminal dated
    report (commit, binary SHA-256, hardware, ingress, slot range, exact
    executed/reconciled/unreconciled counters), PROGRESS.md + changelog.
@@ -446,7 +458,8 @@ command strings — see CLAUDE.md). The preserved pre-boundary store is
 Phase 1 → 9a/9b **jumped the queue** ahead of Phases 2–8 (repair-retention
 clock), followed by 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9d/9e. Those stages now pass.
 Full P0-6 done remains: all feature-gate exits removed except Alpenglow; live
-N→N+1 exact match (passed) + N+1→N+2/restart exact match (Backlog #34);
+N→N+1 exact match (passed) + generated/restored N+1→N+2/restart exact match at
+the cold fallback's `435024000` boundary (Backlog #34);
 deterministic fixtures green for every ported class (passed).
 
 ## Historical failure mode (why it wedged live)

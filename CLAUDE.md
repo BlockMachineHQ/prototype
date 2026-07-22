@@ -95,8 +95,9 @@ The whole agave 4.1.2 stack builds from the `BlockMachineHQ/agave` fork
 (`bm-4.1.2-shred-exports`) via `[patch.crates-io]` — mechanism + runbook in
 "Verify before changing" and `docs/design/agave-4.1-migration.md`. Replay is
 bit-faithful **within** an epoch. `wip-epoch @ a6d0682` exact-matched the live
-1004→1005 boundary and clean-reopened across it; the 1005→1006 generated-stakes
-boundary remains unvalidated. Missing preflight state and the documented
+1004→1005 boundary and clean-reopened across it; after a repair-rate-nonviable
+direct continuation, the active cold fallback targets generated/restored
+1006→1007. Missing preflight state and the documented
 Alpenglow transition halt before block take; integrity/publication and
 reward-reconstruction failures are fatal (PROGRESS.md Known-broken P0-6,
 `docs/design/epoch-boundary-replay.md`).
@@ -512,8 +513,9 @@ stake consumers, generates N+2+, and reconstructs active rewards after restart.
 Missing preflight state and the documented Alpenglow transition clean-halt
 before the block is taken; publication,
 integrity, and reward-reconstruction failures are fatal. The live 1004→1005
-hash exact-matched on `wip-epoch`; P0-6 remains open for the generated/restored-
-stakes 1005→1006 boundary. See `docs/design/epoch-boundary-replay.md` and
+hash exact-matched on `wip-epoch`; P0-6 remains open for the active cold
+fallback's generated/restored-stakes 1006→1007 boundary. See
+`docs/design/epoch-boundary-replay.md` and
 PROGRESS.md P0-6.
 
 The four agave-parity fixes that got the first slots bit-identical (each a real
@@ -595,7 +597,8 @@ Prose docs live under `docs/`:
     (the landed 4.1.1 migration + fork runbook),
    `epoch-boundary-replay.md` (the E0–E4 epoch line; the guarded candidate now
    implements `StakeHistory`, shared stake consumers, N+2+ generation, and
-   restart restoration; 1004→1005 exact-matched live while 1005→1006 remains;
+   restart restoration; 1004→1005 exact-matched live while the cold fallback's
+   generated/restored 1006→1007 remains;
    carries the
    2026-07-22 `wip-epoch` full feature-gate-support plan — remove every
    feature exit gate except the documented Alpenglow exception),
