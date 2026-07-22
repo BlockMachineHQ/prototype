@@ -31,9 +31,14 @@
 //! transition class — the generic-write-only
 //! `discard_unexpected_data_complete_shreds` (the exact gate that live-fired
 //! the 2026-07-20 boundary halt), the `zk_token_sdk_enabled` builtin enable,
-//! the `set_lamports_per_byte_to_696` rent gate, and `pico_inflation` — and
-//! `custom_commission_collector`, and `validator_admission_ticket` — and the
-//! first boundary must stamp each `activated_at = Some(BOUNDARY_1)`
+//! the `set_lamports_per_byte_to_696` rent gate, `pico_inflation`, stake-v5
+//! real-deploy migration, `custom_commission_collector`,
+//! `validator_admission_ticket`, and
+//! `stake_minimum_delegation_for_rewards`. The fixture also carries a 0.5-SOL
+//! delegation (excluded from fresh + restored rewards), a non-system V4 block
+//! collector (slot-97 fee deposit burns), and a double-registered future hard
+//! fork at slot 70 (LastRestartSlot + hash mix, then restart at 80). The first
+//! boundary must stamp each gate `activated_at = Some(BOUNDARY_1)`
 //! (agave bank.rs:5592-5603), write the zk-token native-loader account,
 //! rewrite the rent sysvar, and swap the running inflation. Run B restarts
 //! right at that boundary, so write durability AND the inflation
@@ -120,6 +125,14 @@ fn account(lamports: u64, data: Vec<u8>, owner: Pubkey, executable: bool) -> Acc
     })
 }
 
+fn invalid_block_revenue_collector() -> Pubkey {
+    Pubkey::new_from_array([99; 32])
+}
+
+fn transfer_sink() -> Pubkey {
+    Pubkey::new_from_array([98; 32])
+}
+
 fn make_validator(delegated: u64, commission: u8) -> Validator {
     let node = Keypair::new();
     let vote = Keypair::new();
@@ -164,7 +177,7 @@ fn make_validator(delegated: u64, commission: u8) -> Validator {
             block_revenue_commission_bps: 10_000,
         },
         &vote.pubkey(),
-        &node.pubkey(),
+        &invalid_block_revenue_collector(),
         &Clock::default(),
     );
     live_vote_state.epoch_credits = vec![(0, 40, 0), (1, 100, 40)];
@@ -386,8 +399,10 @@ fn pending_feature_id() -> Pubkey {
 ///   GENERATED epoch 3),
 /// - `validator_admission_ticket` (SIMD-0357 → BLS/balance/nonzero admission
 ///   filter for reward + epoch-stakes snapshots; live V4 accounts are admitted
-///   while the full live stake cache remains unfiltered).
-fn pending_gate_ids() -> [Pubkey; 7] {
+///   while the full live stake cache remains unfiltered),
+/// - `stake_minimum_delegation_for_rewards` (the 0.5-SOL fixture delegation is
+///   excluded from both reward points and distribution).
+fn pending_gate_ids() -> [Pubkey; 8] {
     [
         pending_feature_id(),
         agave_feature_set::zk_token_sdk_enabled::id(),
@@ -396,6 +411,7 @@ fn pending_gate_ids() -> [Pubkey; 7] {
         agave_feature_set::upgrade_bpf_stake_program_to_v5::id(),
         agave_feature_set::custom_commission_collector::id(),
         agave_feature_set::validator_admission_ticket::id(),
+        agave_feature_set::stake_minimum_delegation_for_rewards::id(),
     ]
 }
 
@@ -501,6 +517,14 @@ fn base_accounts(
             ),
         ),
         (payer.pubkey(), account(10 * SOL, Vec::new(), system, false)),
+        // Every generated-epoch V4 vote state names this non-system account as
+        // its block-revenue collector. A slot-97 fee deposit must therefore be
+        // burned (fee_distribution.rs:231-257), leaving this account unchanged.
+        (
+            invalid_block_revenue_collector(),
+            account(SOL, Vec::new(), solana_sdk_ids::vote::id(), false),
+        ),
+        (transfer_sink(), account(SOL, Vec::new(), system, false)),
     ];
     // Real FEATURE_NAMES gate accounts, pending (`activated_at: None`) at the
     // snapshot — the boundary must stamp each and apply its class transition.
@@ -681,12 +705,14 @@ fn build_entries(fixture_validators: &[Validator], payer: &Keypair) -> BTreeMap<
             prev = entry.hash;
             slot_entries.push(entry);
         }
-        if slot == 45 || slot == 70 {
-            let ix = solana_system_interface::instruction::transfer(
-                &payer.pubkey(),
-                &fixture_validators[0].node.pubkey(),
-                1_000,
-            );
+        if slot == 45 || slot == 70 || slot == LAST_SLOT {
+            let recipient = if slot == LAST_SLOT {
+                transfer_sink()
+            } else {
+                fixture_validators[0].node.pubkey()
+            };
+            let ix =
+                solana_system_interface::instruction::transfer(&payer.pubkey(), &recipient, 1_000);
             let tx = Transaction::new_signed_with_payer(
                 &[ix],
                 Some(&payer.pubkey()),
@@ -713,6 +739,7 @@ fn build_fixture() -> Fixture {
         make_validator(6_000 * SOL, 10),
         make_validator(2_500 * SOL, 0),
         make_validator(1_500 * SOL, 100),
+        make_validator(SOL / 2, 5),
     ];
     let payer = Keypair::new();
     let mut manifest = build_manifest(&validators);
@@ -785,6 +812,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
     let harness = bm_replay::ReplayHarness::new(2);
     let mut hashes = Vec::new();
     let mut boundary_distributed: Option<u64> = None;
+    let mut pre_invalid_collector_leader_lamports: Option<u64> = None;
     for slot in (bank_slot + 1)..=upto {
         if driver.epoch_beyond_support(slot).is_some() {
             // Mirrors the feed's boundary branch: Ok(false) is the fail-closed
@@ -956,6 +984,19 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
                     rewards.total_rewards,
                 );
             }
+            let below_minimum = fixture
+                .validators
+                .last()
+                .expect("0.5-SOL validator fixture");
+            let stake_account = overlay_store
+                .get(&below_minimum.stake_pubkey)
+                .unwrap()
+                .expect("below-minimum stake account present");
+            assert_eq!(
+                stake_account.account, below_minimum.stake_account,
+                "stake_minimum_delegation_for_rewards must exclude the 0.5-SOL delegation \
+                 from both points and reward distribution"
+            );
         }
         if (HARD_FORK_SLOT - 1..=HARD_FORK_SLOT + 1).contains(&slot) {
             let account = overlay_store
@@ -984,6 +1025,48 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
                 bincode::deserialize(history_account.account.data()).unwrap();
             assert!(history.get(1).is_some(), "boundary 1 must fold epoch 1");
             assert!(history.get(2).is_some(), "boundary 2 must fold epoch 2");
+            pre_invalid_collector_leader_lamports = Some(
+                fixture
+                    .validators
+                    .iter()
+                    .map(|validator| {
+                        overlay_store
+                            .get(&validator.node.pubkey())
+                            .unwrap()
+                            .expect("leader identity present")
+                            .account
+                            .lamports()
+                    })
+                    .sum(),
+            );
+        }
+        if slot == LAST_SLOT {
+            let collector = overlay_store
+                .get(&invalid_block_revenue_collector())
+                .unwrap()
+                .expect("invalid custom collector fixture present");
+            assert_eq!(
+                collector.account.lamports(),
+                SOL,
+                "SIMD-0232 fee deposit to a non-system collector must be burned"
+            );
+            let leader_lamports: u64 = fixture
+                .validators
+                .iter()
+                .map(|validator| {
+                    overlay_store
+                        .get(&validator.node.pubkey())
+                        .unwrap()
+                        .expect("leader identity present")
+                        .account
+                        .lamports()
+                })
+                .sum();
+            assert_eq!(
+                Some(leader_lamports),
+                pre_invalid_collector_leader_lamports,
+                "invalid V4 collector must burn the deposit, not fall back to leader identity"
+            );
         }
     }
 

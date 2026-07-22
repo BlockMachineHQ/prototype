@@ -57,13 +57,15 @@ bm onto **4.1.1** so replay tracks the protocol agave actually ships.
 streamer, runtime-transaction, program-runtime, lattice-hash, leader-schedule,
 vote, …) → 4.1.1, plus every code adaptation the API deltas force.
 
-**Out of scope (deliberately deferred):**
+**Out of scope for the historical migration change-set (since superseded on
+`wip-epoch`):**
 - The historical `wip-replay-epoch` line (epoch-boundary rewards/feature-activation;
   since rebased through `wip-replay-epoch-41`, merged, and deleted). This
   migration branched off `wip`, **not** `wip-replay-epoch`, to keep the crate bump
   isolated — the migration's whole risk surface is bank-hash divergence, and mixing
   it with in-flight epoch work would give a divergence two possible causes.
-- The **SIMD-0232 `custom_commission_collector`** fee-collector path (see §7).
+- The **SIMD-0232 `custom_commission_collector`** fee-collector path was
+  deliberately deferred here; it is now ported by `wip-epoch` Phase 4 (see §7).
 
 ---
 
@@ -261,15 +263,16 @@ assembly, and `calculate_delta_lt_hash` are **unchanged** at 4.1 — so bm's
 - **Bank hash stays byte-exact within-epoch.** `hash_internal_state`, the accounts
   lattice `lt_hash`, `calculate_delta_lt_hash`, and the 50% fee-burn split are all
   unchanged between beta.7 and 4.1.1. The oracle cross-check is intact.
-- **Open risk — SIMD-0232 `custom_commission_collector`.** 4.1's freeze-time fee
+- **RESOLVED on `wip-epoch` Phase 4 — SIMD-0232
+  `custom_commission_collector`.** 4.1's freeze-time fee
   distribution gates on this feature: when **inactive** it deposits to `leader.id`
   (exactly bm's current `fees.rs`); when **active** the target becomes the leader
   vote account's `block_revenue_collector()` (prev-epoch vote state) with new
-  `ReservedCollector` / rent-exemption guards. bm does **not** port the active path.
-  This is **fail-loud**: if the feature is active in a replayed epoch, the vote
-  oracle reconciles a bank-hash mismatch and the feed halts (never a silent
-  divergence). Porting it is **soak-gated** — do it only if a soak shows the feature
-  active in the target epoch.
+  `ReservedCollector` / rent-exemption guards. `wip-epoch` ports that active
+  path verbatim, including leader-schedule epoch vote-account lookup, V3
+  identity fallback, collector validation, and deposit burn on failure. The
+  integrated boundary fixture covers manifest + generated epochs and an invalid
+  generated-epoch collector.
 
 ---
 
@@ -284,7 +287,9 @@ assembly, and `calculate_delta_lt_hash` are **unchanged** at 4.1 — so bm's
 - [x] **4.1.2 local candidate** — fork `31086c97`; 249 locked tests, all-target
   check, clippy `-D warnings`, duplicate-tree audit, and both allocator release
   builds pass. No host soak or live bank-hash evidence.
-- [ ] SIMD-0232 collector path — still open (halts loud via the oracle if it activates).
+- [x] SIMD-0232 collector path — landed on `wip-epoch` Phase 4; deterministic
+  manifest/generated-epoch + invalid-collector coverage passes (live boundary
+  exact-match evidence remains part of the epoch line's gate).
 - [ ] (optional) Upstream a `Bank`-free `recover` to anza → retire the fork.
 
 ### Advancing the fork onto a later 4.1.x

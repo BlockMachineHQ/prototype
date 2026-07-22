@@ -105,7 +105,7 @@
 
 ## `wip-epoch` — full feature-gate support plan (2026-07-22)
 
-> **STATUS (2026-07-22): Phases 1–7 LANDED on `wip-epoch`.** Phase 1: the
+> **STATUS (2026-07-22): Phases 1–8 LANDED on `wip-epoch`.** Phase 1: the
 > generic `activated_at` write is applied by `prepare_slot` at the boundary
 > block (activation-first, agave `process_new_epoch` ordering), and
 > `advance_epoch`'s blanket pending-feature refusal was replaced by exact
@@ -169,8 +169,13 @@
 > includes pending gates, so one Alpenglow check now covers pending and
 > already-active forms; all Tower-era transitions proceed. Structural
 > preflight failures remain clean, publication/integrity failures remain fatal,
-> and the precompile rebase guard remains. Phase 8 and the 9a/9b host session
-> (runbook below) remain open.
+> and the precompile rebase guard remains. Phase 8 expands the integrated
+> production fixture to eight pending gates, a sub-1-SOL delegation (excluded
+> by both fresh and restart-reconstructed reward plans), a non-system V4 custom
+> collector (fee deposit burns), VAT/live-V4 admission, and the double-
+> registered hard fork. It also removed the final active-reward restore gate by
+> sharing the exact minimum-delegation filter with fresh calculation. All code
+> phases are complete; attended 9a/9b/9d evidence + 9e reporting remain.
 
 Branch `wip-epoch` (worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`,
 branched from `wip` at this plan change-set — code milestone `72d5fec`, docs
@@ -320,7 +325,7 @@ the `stake_minimum_delegation` assert; consolidate the remaining duplicate
 Alpenglow checks and update the `halt_at_epoch_boundary` message plus metrics/doc
 language accordingly.
 
-### Phase 8 — deterministic fixtures
+### Phase 8 — deterministic fixtures (LANDED 2026-07-22 — see STATUS)
 
 Extend `bin/bm/src/boundary_test.rs` + unit tests: pending-feature
 generic-write fixture (straight-through vs restart byte-identical),
@@ -444,8 +449,8 @@ the boundary two independent things break:
    apply epoch-boundary account writes, chiefly **partitioned epoch rewards** and
    **feature activation**, so the first new-epoch slot's accounts-delta lattice
    would diverge. Rewards depend on **running capitalization** and are distributed
-   by **block height** (see below); the current candidate maintains both, while
-   unsupported feature transitions remain guarded.
+   by **block height** (see below); the current candidate maintains both and
+   ports every Tower-era feature transition, with Alpenglow the sole exception.
 
 `mismatched=0` at the wedge — it's a scope limit, not a divergence. The clean-halt
 stopgap (`epoch_beyond_support`) is the seam this line extends: "halt at the boundary"
@@ -640,9 +645,10 @@ construction, so during the pre-execution `begin` hook bm's counter held the par
 height — bm wrote `distribution_starting_block_height` one too low into the *hashed*
 `EpochRewards` sysvar. Fixed by using `block_height() + 1` as the canonical current-bank
 height in both `begin` and `distribute` (agave `calculation.rs:118`,
-`distribution.rs:55`; `REWARD_CALCULATION_NUM_BLOCKS == 1`, `mod.rs:28`). Also added a
-fail-loud guard: `stake_minimum_delegation_for_rewards` remains unsupported;
-`delay_commission_updates` is implemented by E2b below.
+`distribution.rs:55`; `REWARD_CALCULATION_NUM_BLOCKS == 1`, `mod.rs:28`).
+`delay_commission_updates` is implemented by E2b below. The later `wip-epoch`
+Phase 4 ported `stake_minimum_delegation_for_rewards`; Phase 8 also applies the
+same filter while reconstructing an active reward plan after restart.
 
 > **LIVE RESULT (2026-07-08):** the guard **fired** at the first slot of epoch 999
 > (`431,568,000`, `driver.rs:932`) — **`delay_commission_updates` is active at 999**, so
@@ -769,10 +775,10 @@ Findings against agave 4.1.2 (`Bank::compute_and_apply_new_feature_activations`,
 
 - The **generic write** (bank.rs:5592-5603) — load the gate account,
   `feature.activated_at = Some(boundary_slot)`, `store_account` — applies to
-  *every* activating feature and is hashed into the boundary block. bm's
-  `advance_epoch` performs **no** feature-gate account write today (the
-  driver.rs "Phase 3" comment is aspirational; the preflight bails first), so
-  even a behaviorally irrelevant feature blocks a bit-exact crossing.
+  *every* activating feature and is hashed into the boundary block. This was
+  the 2026-07-20 blocker; `wip-epoch` Phase 1 now applies the write before all
+  other boundary actions, so behaviorally irrelevant gates no longer block
+  crossing.
 - `discard_unexpected_data_complete_shreds` is referenced **only** in the agave
   shred layer (`ledger/src/shred/filter.rs`, `ledger/src/blockstore.rs`) and
   appears in **none** of the special-migration paths (rent gates, inflation,
@@ -818,7 +824,7 @@ validation target is an exact live N→N+1 match followed by an N+1→N+2/restar
 match. Report:
 `docs/reports/2026-07-08-epoch-boundary-live-soak.md` plus the 2026-07-13 core plan.
 
-**Deterministic coverage (item 28, landed `3bc4625`):** the integrated
+**Deterministic coverage (item 28, expanded by `wip-epoch` Phases 1–8):** the integrated
 N→N+1→restart→N+2 boundary test (`bin/bm/src/boundary_test.rs`) now covers the
 full offline boundary lifecycle — 32-slot epochs over a fabricated real base +
 v2 stake-capture sidecar, both legs through the production `init_replay` /
@@ -826,7 +832,11 @@ v2 stake-capture sidecar, both legs through the production `init_replay` /
 between a straight-through run and one restarted post-boundary (partitioned
 rewards ACTIVE, exercising `restore_partitioned_rewards_if_active`) and again
 mid-epoch; the second crossing consumes GENERATED, artifact-restored stakes
-(the 1000→1001 `StakeHistory` regression class). This closes the deterministic
+(the 1000→1001 `StakeHistory` regression class). The final matrix adds eight
+pending transition gates (generic/builtin/rent/inflation/core-BPF/SIMD-0232/
+VAT/stake-minimum), V4+BLS admission + border-tie unit coverage, a sub-1-SOL
+reward exclusion through the ACTIVE-reward restart, invalid-collector burn,
+and a double-registered future hard fork (`LastRestartSlot` + hash stage). This closes the deterministic
 gap before a live boundary attempt; it does NOT substitute for one — no
 boundary bank hash has matched live (P0-6), and unclean-restart fault
 injection stays with promotion gate #2.
@@ -836,8 +846,9 @@ injection stays with promotion gate #2.
 Per CLAUDE.md. Every epoch-boundary mechanism is a verbatim agave port with
 `file:line` citations; the vote oracle stays the arbiter (a reconciled mismatch is
 fatal); no approximate reward math or stakes shuffle. The clean-halt applies
-only to unsupported or missing boundary preflight inputs before block
-take; publication/integrity/reward failures and reconciled mismatches remain fatal.
+only to missing structural boundary state or the documented Alpenglow exception
+before block take; publication/integrity/reward failures and reconciled
+mismatches remain fatal.
 
 ## Open risks
 

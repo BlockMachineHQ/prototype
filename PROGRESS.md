@@ -21,7 +21,7 @@ solely in the **Promotion gates (wip → main)** matrix below.
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The locally verified dependency upgrade is integrated by fast-forward.** The entire Agave stack and compatible direct dependencies compile without bm source adaptation; 249 locked tests, all-target check, clippy `-D warnings`, duplicate-tree audit, and both allocator release builds pass locally. The guarded multi-epoch candidate remains live-boundary-unmatched; the 2026-07-19/20 cold soak is the first 4.1.2 host evidence (clean boundary halt, no crossing). |
-| `wip-epoch` | Phases 1–7 landed 2026-07-22 (branched from `wip @ 72d5fec`, docs base `141ae43`) | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Full epoch feature-gate support line — Phases 1–7 LANDED; Phase 8 fixture/docs sweep + attended validation remain.** Worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`. All Tower-era feature transitions proceed; one post-activation Alpenglow check covers pending + active forms, while structural preflight remains clean-fail and integrity/publication remains fatal. Future manifest forks cross with exact registration-count hashing + LastRestartSlot. 262 locked workspace tests, clippy `-D warnings`, both release builds pass. Plan + runbook: `docs/design/epoch-boundary-replay.md`; Backlog #32 (9a/9b, time-critical) and #33 (Phase 8). |
+| `wip-epoch` | Phases 1–8 landed 2026-07-22 (branched from `wip @ 72d5fec`, docs base `141ae43`) | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Full epoch feature-gate-support code line COMPLETE; attended 9a/9b/9d evidence + 9e report remain.** Worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`. Every Tower-era feature transition proceeds; Alpenglow is the sole feature exception; structural preflight stays clean-fail and integrity/publication stays fatal. The final eight-gate deterministic fixture covers active-reward restart filtering, valid + invalid SIMD-0232 paths, VAT, and a double-registered future hard fork. 262 locked workspace tests, clippy `-D warnings`, both release builds pass. Plan + runbook: `docs/design/epoch-boundary-replay.md`; Backlog #32 (9a/9b, time-critical) and #33 (9d/9e). |
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `archive/core-hardening` | `e6cfb84` | 4.1.1 | **Archived unmerged hardening reference.** Preserves the H0 design/status commit, H1a's six malformed-state regression tests, and the explicitly unvalidated H1b follow-on. No dedicated worktree; none of this work is included in `wip`. |
 | `archive/spec-replayer-attempt-1` | `f30f71d` | — | **Archived attempt 1.** Preserves the full stacked prototype: confirmed-stream milestone `c2934cd` plus 19 processed-replay/StakesCache experiment commits. Reference only; do not merge wholesale; salvage list in audit §6. |
@@ -29,7 +29,7 @@ solely in the **Promotion gates (wip → main)** matrix below.
 
 ## NOW
 
-**`wip-epoch` Phases 1–7 are LANDED (2026-07-22); the next step is the
+**`wip-epoch` Phases 1–8 are LANDED (2026-07-22); the next step is the
 ATTENDED 9a/9b host session — the repair-retention clock is at day 2 of
 ~1–3.** Phase 1: the generic `activated_at` feature-gate write (agave
 bank.rs:5592-5603) is applied by `prepare_slot` at the boundary block,
@@ -71,9 +71,12 @@ greatest reached fork changes, and mixes the crossed registration count after
 the lattice hash exactly as agave. The future-fork refusal is deleted. Phase 7:
 the obsolete transition-class vector + duplicate Alpenglow checks are replaced
 by one post-activation Alpenglow refusal covering pending and active forms;
-structural clean-fail and publication/integrity fatal semantics remain. The
-integrated boundary test seeds one pending gate per
-ported class — including a stake-v5
+structural clean-fail and publication/integrity fatal semantics remain. Phase
+8 closes the fixture matrix and the final latent restore gate: fresh and
+active-reward-reconstructed plans share the 1-SOL minimum-delegation filter;
+the 0.5-SOL fixture stake remains byte-identical, a generated-epoch non-system
+collector burns its fee deposit, and all eight pending gates stamp durably.
+The integrated boundary test seeds one pending gate per ported class — including a stake-v5
 upgrade through the real deploy path (agave's own `noop_aligned.so` test
 ELF) — and proves stamps, the builtin account, the rent-sysvar rewrite, the
 ProgramData rewrite + buffer deletion, and the inflation-section restore
@@ -88,7 +91,7 @@ repair of the `434160000` window + descendant-harvest gate release + oracle
 reconciliation (no tip catch-up; the attempt doubles as the repair-retention
 probe; fallback 9c: fresh cold soak to 1005→1006 at `434592000`). Success at
 9b is the first live boundary-hash match ever (the P0-6 N→N+1 half). Backlog
-#32 (9a/9b remain) and #33 (Phase 8) track the work.
+#32 (9a/9b remain) and #33 (9d/9e remain) track the work.
 
 **The Agave 4.1.2 dependency baseline is integrated into `wip` without changing
 bm source.** The live bm checkout is
@@ -277,7 +280,8 @@ the same slot checkpoint; active partitioned rewards rebuild from the durable
 `EpochRewards` sysvar after restart. Tip, verified votes, fork choice, oracle,
 SVM callbacks, and shred sigverify all consume the shared epoch catalog.
 
-**Boundary crossing is fail-closed, not generally enabled.** The feed attempts a
+**The integrated `wip` baseline is fail-closed; `wip-epoch` supersedes its
+feature limits as recorded in NOW.** The feed attempts a
 boundary only for its selected produced child. Missing preflight state/context
 and unsupported pending feature/VAT/custom-commission/Alpenglow transitions
 clean-halt before block take. Already-active Alpenglow, VAT, or custom-commission
@@ -692,9 +696,12 @@ run report) and run the §10 gates.
   refusal is removed and fixture-covered across restart. **Phase 7 LANDED
   2026-07-22**: preflight is structural gates + one post-activation Alpenglow
   check; obsolete classifier/duplicate checks removed; clean/fatal semantics
-  and precompile rebase guard retained. **Remaining:** the full deterministic fixture set; then
-  9d (re-cross the preserved-store fixture as a real-state regression anchor)
-  + 9e reporting
+  and precompile rebase guard retained. **Phase 8 LANDED 2026-07-22**: the
+  eight-gate fixture covers every planned transition class, active-reward
+  restart applies the minimum-delegation filter, invalid SIMD-0232 deposits
+  burn, VAT/tie behavior and hard-fork mixing are pinned. **Code phases 2–8
+  are complete. Remaining:** 9d (re-cross the preserved-store fixture as a
+  real-state regression anchor) + 9e reporting
 
 ## Promotion gates (wip → main)
 
@@ -734,7 +741,7 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | P0-3 | No status cache (discarded at unpack); `AlreadyProcessed`/lock/v1/cost checks missing |
 | P0-4 | **IMPLEMENTED + host-smoked:** transactional slot commit + schema-v8 checksummed COW generations + dirty/poison contract + lifecycle/open-store locks; clean + literal-SIGKILL smoke passed, but the exhaustive persistence-step/Nth-write fault matrix remains |
 | P0-5 | Snapshot download + manifest trusted, not verified |
-| P0-6 | **IMPLEMENTED IN `wip`, NOT LIVE-VALIDATED:** the guarded candidate writes `StakeHistory`, rotates one shared epoch catalog across all stake consumers, supplies E+1 SVM callbacks, generates/persists N+2+, and restores active rewards/cache state. Unsupported preflight transitions clean-halt before block take; integrity/publication and unsupported reward failures remain fatal. **2026-07-20 live evidence:** the guard fired correctly at the real 1004→1005 boundary (pending `discard_unexpected_data_complete_shreds` → clean halt, RC=0, resumable checkpoint at 434159999) after a `mismatched=0` epoch-1004 tail replay — and surfaced the concrete gap that bm has NOT ported the generic `activated_at` feature-gate account write (agave bank.rs:5592-5603) hashed into every boundary block ([report](docs/reports/2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md)). No boundary hash has yet matched on this candidate; P0-6 remains open pending fresh N→N+1 and N+1→N+2/restart evidence. The `wip-epoch` line (Backlog #32–33, plan in `docs/design/epoch-boundary-replay.md`) owns closing it. |
+| P0-6 | **FULL TOWER-ERA CODE CANDIDATE ON `wip-epoch`, NOT LIVE-VALIDATED:** it writes `StakeHistory`, rotates one shared epoch catalog across all stake consumers, supplies E+1 SVM callbacks, generates/persists N+2+, restores active rewards/cache state, ports every feature transition class through VAT/SIMD-0232/core-BPF, and handles LastRestartSlot + hard-fork hash mixing. Missing structural state or Alpenglow clean-halts before block take; integrity/publication/reward failures remain fatal. **2026-07-20 historical live evidence:** the old guard clean-halted at 1004→1005 on pending `discard_unexpected_data_complete_shreds` with RC=0 and a resumable `434159999` checkpoint after a `mismatched=0` reconciled tail; that generic activation write is now ported, but no boundary hash has yet matched on this candidate ([report](docs/reports/2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md)). P0-6 remains open pending 9a/9b/9d N→N+1 plus N+1→N+2/restart evidence and 9e reporting. |
 | P0-7 | Completion-hint trimming can wedge a slot (lossy one-shot hints) |
 | P0-8 | **FIXED 2026-07-13** (Backlog #1): `open` deletes only its marked `window/` child; root/`$HOME`/unmarked dirs refused |
 | P0-9 | **PARTIALLY CONTAINED:** decode owns the only completion sender (unexpected disconnect = fatal nonzero), and since `36cfeed` main supervises the feed thread — any feed death without an orderly halt is `bm_fatal{reason="feed_dead"}` + nonzero (was: zombie until the watchdog's false-clean rc=0). Vote-listener/tip/repair/harvest worker panics themselves remain unsupervised (a listener panic that poisons the fork-choice mutex now surfaces as a loud feed death) |

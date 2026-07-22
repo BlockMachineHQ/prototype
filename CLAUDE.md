@@ -97,7 +97,7 @@ The whole agave 4.1.2 stack builds from the `BlockMachineHQ/agave` fork
 bit-faithful **within** an epoch. `wip` carries a guarded multi-epoch candidate,
 but no boundary bank hash has yet matched live. Missing preflight state and the
 documented Alpenglow transition halt before block take; integrity/publication
-and unsupported reward failures are
+and reward-reconstruction failures are
 fatal (PROGRESS.md Known-broken P0-6, `docs/design/epoch-boundary-replay.md`).
 
 ## Build & run
@@ -488,7 +488,7 @@ Replay executes each slot against synthesized per-slot sysvars (Clock / SlotHash
 estimate; the processor's effective-slot advances per-slot via `new_from`. The
 **incremental lattice bank-hash** mixes each slot's modified accounts + fee
 distribution + incinerator burn into a 2 KiB accumulator seeded from the manifest's
-frozen `accounts_lt_hash`, byte-identical to agave 4.1.1. The `oracle`
+frozen `accounts_lt_hash`, including agave 4.1.2's hard-fork count mix. The `oracle`
 cross-checks computed hashes for free against the hashes carried in replayed votes
 and **halts on the first reconciled mismatch** (see Fidelity discipline).
 
@@ -503,14 +503,14 @@ supplement but still counts raw, execution-unverified descendant votes (P0-2); t
 status cache is absent — no `AlreadyProcessed`/lock/v1/cost checks (P0-3);
 `limit_to_load_programs=false` is landed and host-exercised on `wip`;
 block cost limits remain unported (F2 — unblocked in 4.1.1, non-hash). On
-`wip`, SVM callbacks use the real leader-schedule epoch stakes and the
+`wip-epoch`, SVM callbacks use the real leader-schedule epoch stakes and the
 epoch boundary is **guarded but unproven**: the feed preflights the selected
 produced child and crosses only when durable stake/cache/artifact state and all
 supported Tower-era inputs are present. It writes `StakeHistory`, rotates all
 stake consumers, generates N+2+, and reconstructs active rewards after restart.
 Missing preflight state and the documented Alpenglow transition clean-halt
 before the block is taken; publication,
-integrity, and unsupported reward failures are fatal. No candidate boundary hash
+integrity, and reward-reconstruction failures are fatal. No candidate boundary hash
 has yet matched live; see `docs/design/epoch-boundary-replay.md` and PROGRESS.md
 P0-6.
 

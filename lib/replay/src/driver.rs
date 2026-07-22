@@ -711,8 +711,8 @@ impl ReplayDriver {
         // Real features active at the snapshot epoch — `all_enabled` would
         // activate not-yet-live features and diverge execution from the cluster.
         let feature_set = features::active_feature_set(&store, slot);
-        // The advance_epoch guards refuse these transitions AT a boundary, but a
-        // snapshot taken inside an epoch where one is already active would slip
+        // `advance_epoch` refuses Alpenglow AT a boundary, but a snapshot taken
+        // inside an epoch where it is already active would slip
         // past them and only surface as an oracle mismatch (fatal + store
         // poisoning) on the first divergent slot. Refuse at construction
         // instead: bm has no port of Alpenglow execution, so no slot of such an
@@ -723,7 +723,7 @@ impl ReplayDriver {
         assert!(
             !feature_set.is_active(&agave_feature_set::alpenglow::id()),
             "alpenglow is active in the snapshot epoch — bm cannot replay it bit-faithfully; \
-             refusing at startup instead of diverging (unported feature path)"
+             refusing at startup instead of diverging (documented Alpenglow exception)"
         );
         let new_warmup_cooldown_rate_epoch =
             feature_set.new_warmup_cooldown_rate_epoch(&epoch_schedule);
@@ -1017,13 +1017,7 @@ impl ReplayDriver {
             "active EpochRewards requires frozen epoch vote-account snapshots".to_string()
         })?;
         let feature_set = self.epoch_ctx().feature_set.clone();
-        if feature_set.is_active(&agave_feature_set::stake_minimum_delegation_for_rewards::id()) {
-            return Err(
-                "active EpochRewards uses stake_minimum_delegation_for_rewards, which is not \
-                 ported"
-                    .into(),
-            );
-        }
+        let min_stake_delegation = minimum_reward_delegation(&feature_set);
 
         let current_epoch = cache.epoch();
         let rewarded_epoch = current_epoch.saturating_sub(1);
@@ -1103,6 +1097,9 @@ impl ReplayDriver {
             let StakeStateV2::Stake(_meta, stake, _flags) = &state else {
                 continue;
             };
+            if min_stake_delegation.is_some_and(|minimum| stake.delegation.stake < minimum) {
+                continue;
+            }
             let vote_pubkey = stake.delegation.voter_pubkey;
             let Some(vote_account) = distribution_vote_accounts.get(&vote_pubkey) else {
                 continue;
@@ -2315,21 +2312,7 @@ impl ReplayDriver {
         // `get_minimum_delegation` (stake_utils.rs:20-27) is 1 SOL when
         // stake-v5 is active, else 1 lamport — the `.max` makes the effective
         // minimum exactly 1 SOL either way.
-        let min_stake_delegation = if feature_set
-            .is_active(&agave_feature_set::stake_minimum_delegation_for_rewards::id())
-        {
-            const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
-            let v5_min = if feature_set
-                .is_active(&agave_feature_set::upgrade_bpf_stake_program_to_v5::id())
-            {
-                LAMPORTS_PER_SOL
-            } else {
-                1
-            };
-            Some(v5_min.max(LAMPORTS_PER_SOL))
-        } else {
-            None
-        };
+        let min_stake_delegation = minimum_reward_delegation(&feature_set);
         let stake_accounts: Vec<(Pubkey, StakeStateV2)> = cache
             .stake_accounts()
             .into_iter()
@@ -3661,6 +3644,23 @@ impl ReplayDriver {
 
 fn elapsed_ns(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+/// Agave `filter_stake_delegations` minimum (calculation.rs:393-411,
+/// stake_utils.rs:20-27), shared by fresh boundary calculation and active-
+/// reward reconstruction after restart.
+fn minimum_reward_delegation(feature_set: &FeatureSet) -> Option<u64> {
+    if !feature_set.is_active(&agave_feature_set::stake_minimum_delegation_for_rewards::id()) {
+        return None;
+    }
+    const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
+    let v5_min = if feature_set.is_active(&agave_feature_set::upgrade_bpf_stake_program_to_v5::id())
+    {
+        LAMPORTS_PER_SOL
+    } else {
+        1
+    };
+    Some(v5_min.max(LAMPORTS_PER_SOL))
 }
 
 /// Verbatim `solana-account 4.3.1` `shared_serialize_data` (lib.rs:361-369),
