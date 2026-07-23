@@ -429,7 +429,7 @@ execution-verified.
 
 Cross-epoch stake/leader refresh is implemented through the shared epoch catalog
 and generated schedules; 1004→1005 exact-matched live on `wip-epoch`, while the
-active cold fallback's generated/restored-stakes 1006→1007 boundary remains
+active fresh cold fallback's generated/restored-stakes 1007→1008 boundary remains
 unvalidated under P0-6.
 Duplicate-slot/equivocation representation (bare-`Slot` keying, with the
 two-parents guard as a backstop) and heaviest-fork repair *prioritization* remain

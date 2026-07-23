@@ -8,6 +8,12 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-07-23
+
+- **Clean-stopped the recovered baseline and launched a new empty-root pre-bootstrap cold control** — exact `a6d0682` checkpointed `434734882` with `rc=0`, `245996 = 245929 matched + 66 aged-out + 1 pending`, and `mismatched=0`; under operator authorization its 564-GB root was retired, then the same binary started untimed in tmux `epoch34-fresh`, selected fresh pair `434740191+434798627`, delivered the epoch-1006 manifest, started Jito spool, and reached 2.0% of the 117.34-GB full stream; generated/restored acceptance therefore moves to 1007→1008 at `435456000` → [active status](../../PROGRESS.md), Backlog #34
+
+- **Adaptive cold r3 exact-matched manifest-seeded 1005→1006, then failed its terminal soak by OOM** — uncommitted candidate based on `742031a` with code-diff SHA-256 `bb05bac459b9cd043332c95c6f34203e2d8ed2a550842a7b6be13be6b62d8c87` completed wiped full+incremental bootstrap, replayed through `434592000`, and reached last synchronized pre-OOM accounting `242630 = 242563 matched + 66 explicitly unreconciled + 1 pending`, `mismatched=0`; Linux killed it after 31h52m at 27.90 GiB anonymous RSS plus 1.12 GiB page tables, with two prefetch faults, while baseline `a6d0682` subsequently recovered its durable generation and clean-checkpointed → [terminal report](2026-07-23-adaptive-bootstrap-r3-boundary-match-oom.md), Backlog #34/#35/#36
+
 ## 2026-07-22
 
 - **Launched the timer-free `wip-epoch @ a6d0682` cold fallback for P0-6** — a direct fresh-clone continuation from clean `434160091` exact-matched 143 more slots (`239805 = 239758 matched + 46 aged-out + 1 pending`, `mismatched=0`) but replayed about 0.48 slots/s while the tip advanced about 2.37 slots/s, so it clean-stopped at `434160234` (`BM_RC=0`, no dirty/poison marker); under operator authorization the shared fixture tree was retired for disk runway, and exact binary `b6f8df6a…17dfb7` started a no-runtime-watchdog/no-timeout fresh-download run in tmux `epoch34-cold`, selecting consensus snapshot `434339439+434415374`; 1005→1006 is now the manifest-seeded checkpoint and generated/restored acceptance moves to 1006→1007 at `435024000` → [plan + live status](../design/epoch-boundary-replay.md), Backlog #34
