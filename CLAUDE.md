@@ -49,19 +49,25 @@ release watermark. Do not mix serving into core replay work).
    matrix. This file is the stable how-it-works / how-to-operate reference and
    deliberately carries **no** current status, soak results, throughput
    numbers, or per-branch state.
-2. **Facts live once; cross-link, never copy.** Status → `PROGRESS.md`.
+2. **Read the [code design rulebook](docs/development/code-design.md) before
+   changing code.** It is the normative owner of service lifecycle, links,
+   fidelity, failure, durability, resource, dependency, test, and documentation
+   rules, including safety and trust boundaries. New and substantially changed
+   code follows it; current migration debt remains in `PROGRESS.md`.
+3. **Facts live once; cross-link, never copy.** Status → `PROGRESS.md`. Stable
+   code-design policy → `docs/development/code-design.md`.
    Mechanisms/operations → this file. Evidence → `docs/reports/` (immutable;
    corrections are prepend-only banners). History →
    `docs/reports/changelog.md`. Gaps + rationale → the
    [2026-07-13 audit](docs/reports/2026-07-13-full-implementation-audit.md)
    (the authoritative gap register every fidelity/durability claim in this
    repo is qualified against). Feature plans → `docs/design/`.
-3. **Update in the same commit.** Any land / soak / decision updates
+4. **Update in the same commit.** Any land / soak / decision updates
    PROGRESS.md (NOW, backlog checkboxes, branch table, last-updated) and
    prepends a one-line changelog entry, in the same change-set.
-4. **Ephemeral todos don't survive the session.** Anything that must outlive
+5. **Ephemeral todos don't survive the session.** Anything that must outlive
    the session is written into PROGRESS.md NOW/Backlog before it ends.
-5. **Qualified fidelity language.** "`mismatched=0`" always means *among
+6. **Qualified fidelity language.** "`mismatched=0`" always means *among
    oracle-reconciled slots on that build* (P0-1); cite commit, hardware,
    ingress, and slot range.
 
@@ -543,40 +549,28 @@ descendant harvest remains. There is no full commitment ladder yet.
 
 ## Fidelity discipline (non-negotiable)
 
-bm aims to be a **bit-faithful** agave replayer. On any protocol-touching code the
-bar is *exact reproduction* — never "close enough":
+The normative requirements are [`FID-1` through `FID-9` and the failure rules in
+the code design rulebook](docs/development/code-design.md#protocol-fidelity).
+In short, the rulebook requires protocol-touching code to reproduce pinned agave
+constants, ordering, layout, side effects, and failure semantics exactly; feed
+only real protocol values; and fail loud rather than guessing or skipping. The
+reference's deliberate warn-and-continue cases are reproduced just as exactly as
+its aborts.
 
-- **Hard-error on divergence — never tolerate, never skip.** When replayed state
-  disagrees with the protocol-correct result (a bank-hash mismatch, a slot that
-  won't replay, a missing ALT), **halt** exactly as agave aborts —
-  `Bank::freeze_and_verify_bank_hash` / `ValidatorError::BankHashMismatch`
-  (`runtime/src/bank.rs`, `core/src/validator.rs`) refuse to proceed; they do not
-  log-and-continue. The feed is fatal on the first reconciled bank-hash mismatch,
-  on any slot that fails to replay, and on an SVM panic (`feed.rs`'s `catch_unwind`
-  converts the unwind into a fatal halt, never a skip).
-- **No temp / placeholder / stand-in values.** Every value fed to the SVM is the
-  real protocol value (real active `FeatureSet`, real frozen stakes, real
-  synthesized sysvars). A missing real value is a hard error, not a guess.
-- **No default values unless the default IS the protocol-correct value.** Avoid
-  `Default::default()`, `..Default::default()`, `unwrap_or_default()`, and zero-init
-  on protocol data. If the real value isn't available, fail loud. The rare
-  legitimate default must be exactly what agave uses, with a comment saying so.
-- **Protocol logic is a verbatim port of agave — always.** Any stage reproducing
-  agave (prefilter, sigverify, FEC, bank hash, fees, timestamp, sysvars, scheduler)
-  matches agave's constants, order of operations, and byte layout, cross-referenced
-  to agave `file:line`. Don't reinvent, approximate, or "improve" it. Read the
-  agave pipeline maps + source first. This discipline extends to **performance**:
-  the path to higher throughput is to port the mechanisms agave actually ships
-  (see `docs/design/agave-parity-throughput.md`), never to invent ones it lacks.
-- **No extra shenanigans.** If agave does X, bm does X.
-- **Assert invariants — let them fail loud.** Encode protocol invariants as
-  `assert!` / `assert_eq!`, as agave does. An invariant that must hold is an assert
-  that hard-fails, not a silent assumption or a tolerant fallback.
+Current replay behavior is fatal on a reconciled bank-hash mismatch, a slot that
+cannot replay, a missing required value such as an ALT, and an SVM panic. The
+subsystem mechanisms and current known gaps remain described above and in
+`PROGRESS.md`; this section remains as a stable discovery target for existing
+links.
 
 ## Documentation map
 
 Prose docs live under `docs/`:
 
+- **`docs/development/`** — normative engineering policy:
+  [`code-design.md`](docs/development/code-design.md) owns service lifecycle,
+  links, fidelity, failure, durability, resource, observability, dependency,
+  safety/trust, testing, exception, and documentation rules.
 - **`docs/architecture/`** — `replay-index.md` (SUPERSEDED — described a retired
   durable-index design; the current window is `lib/shred/src/window.rs`, see
   `docs/design/frontier-anchored-shred-ring.md`).
@@ -637,6 +631,11 @@ disk — 2026-07-09 audit; restore them or rely on the source + `docs/reference/
 
 ## "Verify before changing" rules
 
+Normative dependency, boundary, and code-shape policy lives in
+[`DEP-1` through `DEP-6`](docs/development/code-design.md#dependencies-and-boundaries)
+and [`DOC-4` through `DOC-7`](docs/development/code-design.md#documentation-and-code-shape).
+The project-specific constraints below explain the current dependency mechanism:
+
 - Don't add `litesvm` — it pulls a full 3.1.14 stack that reintroduces the dual
   stack the workspace consolidated to `=4.1.2`. `lib/replay` drives
   `solana-svm` directly; extend that.
@@ -659,8 +658,3 @@ disk — 2026-07-09 audit; restore them or rely on the source + `docs/reference/
 - Don't add serving, protobuf codegen, or an async runtime back to the core
   workspace; build the future Yellowstone product surface on its own feature
   branch.
-- Don't write doc comments that paraphrase the code — comment WHY only when
-  non-obvious (workarounds, invariants, surprising behavior).
-- Don't add error handling for cases that can't happen — validate at boundaries
-  (CLI, network), trust internal code.
-- Don't introduce abstractions for hypothetical future requirements.

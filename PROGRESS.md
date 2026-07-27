@@ -1,8 +1,10 @@
 # bm — status
 
 **The single owner of current state.** A fresh session starts here (read NOW
-first). Facts live once: *status* here, *mechanisms/how-to-operate* in
-[`CLAUDE.md`](CLAUDE.md), *evidence* in `docs/reports/`, *gaps + rationale* in the
+first). Facts live once: *status* here, *stable code-design policy* in the
+[`code design rulebook`](docs/development/code-design.md),
+*mechanisms/how-to-operate* in [`CLAUDE.md`](CLAUDE.md), *evidence* in
+`docs/reports/`, *gaps + rationale* in the
 [2026-07-13 audit](docs/reports/2026-07-13-full-implementation-audit.md), *history*
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
@@ -58,6 +60,14 @@ authorized. P0-6 remains open because the OOM prevented the required attended
 clean restart and generated/restored 1007→1008 at `435456000`. Documentation
 lands on `wip`; implementation, instrumentation, tests, and soak validation land
 on `wip-oom`.
+
+**Stable engineering policy is now centralized in the normative
+[`code design rulebook`](docs/development/code-design.md) (2026-07-27;
+documentation only).** It defines caller-owned service lifecycle, explicit link
+contracts, fidelity/failure semantics, durability, resource bounds,
+observability, dependencies, safety/trust, tests, exceptions, and documentation
+ownership. It changes no runtime behavior or capability disposition: existing
+lifecycle migration remains Backlog #19/P0-9, and no promotion gate is advanced.
 
 **The former `wip-epoch` Phases 1–8 and attended validation 9a/9b/9d/9e are
 COMPLETE and integrated into `wip` (2026-07-22): bm has live exact
@@ -616,7 +626,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 
 **Phase 6 — liveness (P0-7, P0-9, §3.4)**
 - [ ] 18. Authoritative complete-slot readiness from the window (replace lossy one-shot hints)
-- [ ] 19. Stage supervision: worker panic/early-exit → process-fatal; SIGINT/SIGTERM from process start. The automatic runtime watchdog is removed; any future bounded-run timer requires explicit operator authorization. The decode completion sender is now single-owner and an unexpected disconnect is process-fatal, but the other stages remain unsupervised (P0-9)
+- [ ] 19. Stage supervision: migrate required services to the [caller-owned lifecycle and supervision rules](docs/development/code-design.md#service-architecture); worker panic/early-exit → process-fatal; SIGINT/SIGTERM from process start. The automatic runtime watchdog is removed; any future bounded-run timer requires explicit operator authorization. The decode completion sender is now single-owner and an unexpected disconnect is process-fatal, but the other stages remain unsupervised (P0-9)
 - [ ] 20. Repair discovery cursor; account all ring/FEC/channel memory; retryable spill/promote/take; handoff root reconciliation. Prune-safe vote re-harvest (`57a62d0`) + completed-slot immutability are landed on `wip`
 
 **Phase 7 — gates + hygiene (§3.7)**

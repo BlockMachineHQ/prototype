@@ -10,6 +10,7 @@ compact live-status page.
 
 ## 2026-07-27
 
+- **Centralized stable engineering policy in a normative code-design rulebook** — caller-owned service lifecycle, explicit channel/link contracts, fidelity and failure semantics, durability, resource bounds, observability, dependencies, safety/trust, tests, exceptions, and documentation ownership now have stable rule IDs; duplicate detailed top-level policy is replaced by direct links and concise summaries, with no runtime, capability, checkbox, or promotion-gate disposition change → [rulebook](../development/code-design.md), [current status](../../PROGRESS.md)
 - **Retired `wip-epoch` after full integration into `wip`; designated `wip-oom` for the memory fix** — code milestone `a6d0682` and its full Tower-era feature support now live on the integration baseline, while the former branch/ref and worktree are gone; `wip` carries the terminal evidence/status docs only, and checkpoint/tombstone implementation plus tests and soak validation belong on `wip-oom` → [current status](../../PROGRESS.md), Backlog #34/#36
 
 ## 2026-07-25
