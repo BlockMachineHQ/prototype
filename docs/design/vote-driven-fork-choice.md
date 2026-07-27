@@ -428,9 +428,9 @@ execution-verified.
 ### Remaining follow-ups
 
 Cross-epoch stake/leader refresh is implemented through the shared epoch catalog
-and generated schedules; 1004→1005 exact-matched live on `wip-epoch`, while the
-active fresh cold fallback's generated/restored-stakes 1007→1008 boundary remains
-unvalidated under P0-6.
+and generated schedules; code now integrated in `wip` exact-matched live
+1004→1005 and manifest-seeded 1006→1007, while a post-`wip-oom` clean restart
+and generated/restored-stakes 1007→1008 boundary remain unvalidated under P0-6.
 Duplicate-slot/equivocation representation (bare-`Slot` keying, with the
 two-parents guard as a backstop) and heaviest-fork repair *prioritization* remain
 open; only the safe skip-exclusion + confirmed-tip probe anchoring has landed.

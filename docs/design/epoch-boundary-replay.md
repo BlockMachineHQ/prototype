@@ -1,5 +1,17 @@
 # Epoch-boundary replay: crossing epochs with a bit-faithful bank hash
 
+> **VALIDATION UPDATE (2026-07-27) — integrated baseline crossed 1006→1007,
+> then OOMed before restart.** The former `wip-epoch` code through `a6d0682` is
+> integrated in `wip`; that branch/ref and worktree are retired. Exact baseline
+> `a6d0682` completed the fresh epoch-1006 bootstrap and oracle-reconciled the
+> manifest-seeded 1006→1007 boundary at `435024000` with `mismatched=0`, but
+> Linux OOM-killed it before the required attended clean restart and
+> generated/restored 1007→1008 at `435456000`. Both OOM runs ended at exactly
+> `durable + 512 generation interval + 64 flush queue + 1`; fixes and memory
+> telemetry land on `wip-oom` before another acceptance attempt →
+> [terminal report](../reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md)
+> and [current status](../../PROGRESS.md).
+>
 > **VALIDATION UPDATE (2026-07-23) — fresh control reset.** Adaptive r3
 > exact-matched manifest-seeded 1005→1006 but OOM-killed before generated-state
 > 1006→1007. After its baseline recovery clean-checkpointed, the operator
@@ -124,9 +136,10 @@
 > (`RewardStatus` always resets to `Inactive`), and legacy checkpoints without
 > `running_state` silently fall back to snapshot capitalization/block-height.
 
-## `wip-epoch` — full feature-gate support plan (2026-07-22)
+## Historical `wip-epoch` full feature-gate support plan (2026-07-22)
 
-> **STATUS (2026-07-22): Phases 1–8 LANDED on `wip-epoch`.** Phase 1: the
+> **STATUS (2026-07-27): Phases 1–8 are integrated in `wip`; the former branch
+> and worktree are retired.** Phase 1: the
 > generic `activated_at` write is applied by `prepare_slot` at the boundary
 > block (activation-first, agave `process_new_epoch` ordering), and
 > `advance_epoch`'s blanket pending-feature refusal was replaced by exact
@@ -196,16 +209,17 @@
 > collector (fee deposit burns), VAT/live-V4 admission, and the double-
 > registered hard fork. It also removed the final active-reward restore gate by
 > sharing the exact minimum-delegation filter with fresh calculation. All code
-> phases and 9a/9b/9d/9e are complete; the remaining acceptance target is the
-> active fresh fallback's live generated/restored-stakes boundary at `435456000`
-> (Backlog #34).
+> phases and 9a/9b/9d/9e are complete. The fresh baseline subsequently
+> exact-reconciled manifest-seeded 1006→1007 but OOMed before restart; after
+> `wip-oom` memory stabilization, the remaining acceptance target is live
+> generated/restored 1007→1008 at `435456000` (Backlog #34/#36).
 
-Branch `wip-epoch` (worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`,
-branched from `wip` at this plan change-set — code milestone `72d5fec`, docs
-base `141ae43`). Objective: **mark the epoch 1:1 agave match
+Historical branch `wip-epoch` was created from code milestone `72d5fec` / docs
+base `141ae43`, completed at `a6d0682`, merged into `wip`, then retired with its
+worktree. Its remaining objective is still to **mark the epoch 1:1 agave match
 complete** — every feature-gate exit path removed except the documented
 Alpenglow exception, proven by a live exact generated/restored N+1→N+2
-boundary-hash match after restart. All agave citations are against the sole local checkout
+boundary-hash match after restart on an exact post-`wip-oom` candidate. All agave citations are against the sole local checkout
 `/Users/aniket/Projects/Solana/agave` @ fork `bm-4.1.2-shred-exports`
 (`31086c97`, upstream v4.1.2).
 
@@ -370,9 +384,10 @@ was attempted on 2026-07-22 from the generated epoch-1006 state, but replay
 advanced about 0.48 slots/s while the tip advanced about 2.37 slots/s. It
 clean-stopped after 143 exact matches. Adaptive r3 later exact-matched
 manifest-seeded 1005→1006 but OOM-killed before generated-state 1006→1007. The
-operator-authorized fresh epoch-1006 control therefore uses 1006→1007 at
-`435024000` as its manifest-seeded crossing and targets generated/restored-state
-1007→1008 at `435456000` after a clean restart.
+operator-authorized fresh exact baseline then exact-reconciled manifest-seeded
+1006→1007 at `435024000` but repeated the OOM before its clean restart. After
+`wip-oom` memory stabilization, an exact candidate must clean-restart and target
+generated/restored-state 1007→1008 at `435456000`.
 
 - **9a. Preserve the fixture FIRST (before any attempt).** Copy the
   un-poisoned `<ledger>/extracted/db` at `434159999` on the `ssh snapshot`
@@ -862,11 +877,12 @@ Jito-proxy crash on repair-only. **The crossing then halted at the E2 guard** �
 `delay_commission_updates` active at 999 (see E2b) — with `mismatched=0` (no
 divergence). So E1 is live-validated. A later 1000→1001 run got past the E2b guard and
 computed the first boundary hash; that run halted on the missing `StakeHistory` sysvar
-write described above. The guarded successor integrated in `wip` was expanded on
-`wip-epoch`; its 1004→1005 exact live N→N+1 match now passes, followed by a clean
-post-boundary resume. Adaptive r3 also exact-matched manifest-seeded 1005→1006
-before its later OOM. The next target is the generated/restored N+1→N+2 live
-match. Historical report:
+write described above. The guarded successor, expanded on the former
+`wip-epoch` line and now integrated in `wip`, exact-matched live 1004→1005 and
+clean-reopened. Adaptive r3 exact-matched manifest-seeded 1005→1006 before its
+later OOM; exact baseline `a6d0682` then exact-reconciled manifest-seeded
+1006→1007 before repeating the checkpoint-pressure OOM. After `wip-oom`, the
+next target is the generated/restored N+1→N+2 live match. Historical report:
 `docs/reports/2026-07-08-epoch-boundary-live-soak.md` plus the 2026-07-13 core plan.
 
 **Deterministic coverage (item 28, expanded by `wip-epoch` Phases 1–8):** the integrated

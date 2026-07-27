@@ -7,7 +7,7 @@ first). Facts live once: *status* here, *mechanisms/how-to-operate* in
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
-**Last updated:** 2026-07-23.
+**Last updated:** 2026-07-27.
 
 **`wip-core` is retired (2026-07-19).** It was a full ancestor of
 `wip-spec-replay` (which carries its 4.1.1 docs head), so deleting it lost no
@@ -20,8 +20,7 @@ solely in the **Promotion gates (wip → main)** matrix below.
 | Branch | Code milestone | Agave | Role / state |
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
-| `wip` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The locally verified dependency upgrade is integrated by fast-forward.** The entire Agave stack and compatible direct dependencies compile without bm source adaptation; 249 locked tests, all-target check, clippy `-D warnings`, duplicate-tree audit, and both allocator release builds pass locally. The guarded multi-epoch candidate remains live-boundary-unmatched; the 2026-07-19/20 cold soak is the first 4.1.2 host evidence (clean boundary halt, no crossing). |
-| `wip-epoch` | Phases 1–8 `a6d0682`; 9a/9b/9d/9e complete 2026-07-22 (branched from `wip @ 72d5fec`) | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Full Tower-era feature-gate code line + first live exact boundary match.** The complete candidate exact-matched 1004→1005 and clean-reopened across it. Exact pre-bootstrap binary `a6d0682` is now running a fresh epoch-1006 cold control; its manifest-seeded checkpoint is 1006→1007 at `435024000`, and generated/restored P0-6 acceptance moves to 1007→1008 at `435456000` → [terminal first-boundary report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md), Backlog #34. |
+| `wip` | `a6d0682` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The full former `wip-epoch` Tower-era line is integrated; that branch/ref and worktree are retired.** Exact `a6d0682` matched 1004→1005, clean-reopened, then a fresh baseline exact-reconciled manifest-seeded 1006→1007. The latter run OOMed before its attended clean restart or generated/restored 1007→1008 target; checkpoint pressure and base-absent delta tombstones are now attributed for `wip-oom` implementation → [terminal OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md), Backlog #34/#36. |
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `archive/core-hardening` | `e6cfb84` | 4.1.1 | **Archived unmerged hardening reference.** Preserves the H0 design/status commit, H1a's six malformed-state regression tests, and the explicitly unvalidated H1b follow-on. No dedicated worktree; none of this work is included in `wip`. |
 | `archive/spec-replayer-attempt-1` | `f30f71d` | — | **Archived attempt 1.** Preserves the full stacked prototype: confirmed-stream milestone `c2934cd` plus 19 processed-replay/StakesCache experiment commits. Reference only; do not merge wholesale; salvage list in audit §6. |
@@ -29,35 +28,40 @@ solely in the **Promotion gates (wip → main)** matrix below.
 
 ## NOW
 
-**Backlog #34 fresh pre-bootstrap control is ACTIVE on `ssh snapshot`
-(2026-07-23).** Exact binary `/home/sol/bins/bm-wip-epoch-a6d0682`
-(`b6f8df6a…17dfb7`) clean-stopped the prior post-OOM control at `22:12:06 UTC`:
-final checkpoint `434734882`, `rc=0`, no dirty/poison marker, and terminal
-accounting `245996 computed = 245929 matched + 66 explicitly unreconciled + 1
-pending`, `mismatched=0`. Under operator authorization for a fresh download, its
-564,090,332,845-byte root was retired for disk runway.
+**Backlog #34's exact baseline cold control OOM-terminated on `ssh snapshot`
+(2026-07-25); no bm process is running.** Exact binary
+`/home/sol/bins/bm-wip-epoch-a6d0682`
+(`b6f8df6a…17dfb7`) completed the wiped snapshot bootstrap, replayed from landed
+bank slot `434804327`, and oracle-reconciled manifest-seeded 1006→1007 at
+`435024000` with `mismatched=0`. It then ran about 15h46m beyond the boundary
+before Linux killed it after 42h02m total at 28.00 GiB anonymous RSS plus 0.95
+GiB page tables. Last synchronized accounting was exact:
+`352401 computed = 352286 matched + 110 explicitly unreconciled + 5 pending`,
+`mismatched=0`; fourteen later `slot replayed` lines are excluded.
 
-The same pre-bootstrap binary started from a distinct empty root at
-`22:13:12 UTC` in tmux `epoch34-fresh`, root
-`/home/sol/.blockmachine/epoch34-fresh-a6d0682`, log
-`/home/sol/logs/bm/epoch34-fresh-a6d0682.log`. There is no runtime watchdog,
-timeout, self-kill, or auto-restart. Baseline discovery selected the 21-peer
-consensus pair `434740191+434798627` and began a 117,341,201,126-byte full stream
-from `64.130.47.151:8899` (170,916 KB/s probe). The manifest immediately started
-Jito spooling from snapshot slot `434798627`, epoch 1006, with frozen epochs
-`[1006, 1007]`. At `22:15:27 UTC` the full stream was 2.0% complete at a
-35.17-MB/s running average; 21.4M account rows had been extracted, the new root
-used 9.2 GB, and 928 GB remained free. This is startup evidence only; the
-snapshot and manifest remain trusted, not cryptographically verified (P0-5).
+The failure repeated the adaptive run's exact checkpoint geometry: last replayed
+slot `435157162` was `577 = 512-slot generation threshold + 64-request flush
+queue + 1` beyond durable `435156585`, and the dashboard showed
+`flush_backlog=64`. The 903,063,205-byte durable state carries 20,193,083 delta
+index entries, including 12,222,296 tombstones; a uniform sample projects about
+9.49M tombstones whose keys are absent from the immutable base. The checkpoint
+path likely holds about 3.5 GiB in the flattened index plus two serialization
+buffers before it opens `state.bin.tmp`. Zone-H payload was a lag-coupled 2.00
+GiB with exact slot accounting; ingest channels were shallow and loss-free.
+This attributes checkpoint pressure as the immediate trigger and base-absent
+tombstones as confirmed monotone retention, not every byte of process RSS →
+[terminal report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md).
 
-Because the fresh epoch-1006 manifest supplies epoch-1007 stakes, 1006→1007 at
-`435024000` is now the required manifest-seeded checkpoint, not generated-state
-acceptance. Keep the resulting store through an attended clean restart and
-exact-match generated/restored 1007→1008 at `435456000`, which will consume the
-epoch-1008 state bm generates and persists at the first crossing.
+The root `/home/sol/.blockmachine/epoch34-fresh-a6d0682` remains dirty but not
+poisoned at durable `435156585`; no automatic recovery, cleanup, or restart is
+authorized. P0-6 remains open because the OOM prevented the required attended
+clean restart and generated/restored 1007→1008 at `435456000`. Documentation
+lands on `wip`; implementation, instrumentation, tests, and soak validation land
+on `wip-oom`.
 
-**`wip-epoch` Phases 1–8 and attended validation 9a/9b/9d/9e are COMPLETE
-(2026-07-22): bm has its first live exact epoch-boundary match.** Phase 1: the
+**The former `wip-epoch` Phases 1–8 and attended validation 9a/9b/9d/9e are
+COMPLETE and integrated into `wip` (2026-07-22): bm has live exact
+epoch-boundary matches.** Phase 1: the
 generic `activated_at` feature-gate write (agave
 bank.rs:5592-5603) is applied by `prepare_slot` at the boundary block,
 activation-first per `process_new_epoch` (bank.rs:1749-1751), staged into the
@@ -116,10 +120,11 @@ and `a6d0682` (complete candidate) repair-crossed 1004→1005 and logged an exac
 clean-reopened its crossed `434160052` store, restored active rewards + pending
 oracle state, and matched through `434160084` before a clean `434160091`
 checkpoint → [terminal report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md).
-**Next:** Backlog #34's fresh epoch-1006 fallback: exact-match manifest-seeded
-1006→1007 at `435024000`, perform an attended clean restart, then exact-match
-generated/restored-state 1007→1008 at `435456000`.
-P0-6 remains open until the latter matches.
+The later fresh baseline exact-reconciled manifest-seeded 1006→1007 at
+`435024000` but OOMed before an attended clean restart. **Next:** land and
+validate the memory-envelope fixes on `wip-oom`, then clean-restart an exact
+candidate before generated/restored-state 1007→1008 at `435456000`. P0-6
+remains open until the latter matches.
 
 **The Agave 4.1.2 dependency baseline is integrated into `wip` without changing
 bm source.** The live bm checkout is
@@ -157,7 +162,8 @@ at `434159999` with `BM_RC=0` and an un-poisoned resumable checkpoint →
 [terminal report](docs/reports/2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md).
 The concrete blocker it surfaced: bm had not ported the generic
 `activated_at` feature-gate account write (agave bank.rs:5592-5603) that is
-hashed into every boundary block. That write landed on `wip-epoch`, and the
+hashed into every boundary block. That write landed on the former `wip-epoch`
+line (now integrated into `wip`), and the
 2026-07-22 attended reruns exact-matched the same boundary on both Phase 1 and
 the complete candidate. The historical `wip` run itself remains a clean-halt
 artifact; current evidence is in the
@@ -204,8 +210,9 @@ at driver construction instead of poisoning the store via a later mismatch;
 build pass. Open non-blockers are filed below (Phase 9 items 30–31). Item 28 has
 since LANDED at `3bc4625` (see below; workspace now 249 tests).
 
-**Review fixes for the epoch candidate are integrated in `wip` (on
-top of `8aa7459`); the candidate remains live-exact-match-unvalidated.** A code review
+**Pre-live review fixes for the epoch candidate are integrated in `wip` (on
+top of `8aa7459`).** At that milestone the candidate was live-unvalidated; the
+later exact evidence is recorded in NOW. A code review
 against Agave 4.1.1 found and fixed, before any live boundary attempt: (C1)
 partitioned reward distribution now serializes the new stake state IN PLACE
 (agave `set_state` parity, distribution.rs:219-225) instead of shrinking
@@ -297,8 +304,8 @@ test) landed at `3bc4625`, so phase D is no longer gated on it. A terminal
 dated report remains required with commit/hardware/ingress/slot ranges plus
 executed/reconciled/unreconciled counters (promotion-gate 9 discipline).
 
-**Guarded multi-epoch candidate `8aa7459` is integrated in `wip`; the expanded
-`wip-epoch` successor has now exact-matched one live boundary.** The candidate restores Agave's
+**The complete Tower-era multi-epoch candidate through `a6d0682` is integrated
+in `wip` and has exact-matched live manifest-seeded boundaries.** The candidate restores Agave's
 live stakes cache from the manifest plus extraction-time `stake-capture.bin`,
 tracks only sparse owner-transition exceptions in each checkpoint, writes the
 boundary `StakeHistory`, uses distinct bank-E and SVM-E+1 frozen contexts, and
@@ -308,18 +315,17 @@ the same slot checkpoint; active partitioned rewards rebuild from the durable
 `EpochRewards` sysvar after restart. Tip, verified votes, fork choice, oracle,
 SVM callbacks, and shred sigverify all consume the shared epoch catalog.
 
-**The integrated `wip` baseline is fail-closed; `wip-epoch` supersedes its
-feature limits as recorded in NOW.** The feed attempts a
+**The integrated `wip` baseline is fail-closed with the former `wip-epoch`
+feature support now included.** The feed attempts a
 boundary only for its selected produced child. Missing preflight state/context
-and unsupported pending feature/VAT/custom-commission/Alpenglow transitions
-clean-halt before block take. Already-active Alpenglow, VAT, or custom-commission
-refuse at construction; publication/integrity failures, a missing E+1 context after
-publication, and unsupported reward inputs are fatal. Current verified tests are `bm` 24,
-`bm-replay` 102, `bm-snapshot` 22, `bm-shred` 62, `bm-store` 37, and
-`bm-metrics` 2 (249 workspace tests total), but these are deterministic tests
-only. The fresh live N→N+1 exact-hash run now passes on `wip-epoch`; the
-subsequent N+1→N+2 generated/restored-stakes run remains the acceptance gate.
-Do not describe P0-6 as fixed before that second boundary evidence.
+or post-activation Alpenglow clean-halts before block take; already-active
+Alpenglow refuses at construction. Publication/integrity failures, a missing
+E+1 context after publication, and unsupported reward inputs are fatal. The
+latest recorded deterministic workspace gate is 262 locked tests plus clippy
+`-D warnings` and both release builds. Fresh live N→N+1 exact-hash runs pass
+through manifest-seeded 1006→1007;
+the subsequent N+1→N+2 generated/restored-stakes run remains the acceptance
+gate. Do not describe P0-6 as fixed before that second boundary evidence.
 
 **`main` was fast-forwarded to `wip`/`wip-core` (code `d0717ec`, 4.1.1) on
 2026-07-15 under an explicit operator override — NOT by satisfying the
@@ -621,9 +627,9 @@ later invalidates earlier soak evidence. Checked items roll into the
 persistence architecture, snapshot-trust design, validation runbook, 1000→1001
 run report) and run the §10 gates.
 
-**Phase 9 — epoch integration follow-ups (items 23–29 and 28b landed; items
-30–31 remain non-blocking integration follow-ups; items 32–33 are the active
-`wip-epoch` full feature-gate-support line — #32 is time-critical)**
+**Phase 9 — epoch integration follow-ups (items 23–29, 28b, and the former
+`wip-epoch` items 32–33 landed and are integrated in `wip`; items 30–31 remain
+non-blocking integration follow-ups; items 34–36 are active)**
 - [x] 23. M1: invalid manifest vote accounts now warn+drop at the single
   manifest-parse boundary (agave `deserialize_accounts_hash_map` parity,
   vote_account.rs:504-549) for both live and frozen maps; a FROZEN drop that
@@ -727,33 +733,44 @@ run report) and run the §10 gates.
   same live boundary, clean-reopened across it, restored active rewards +
   pending oracle state, and continued exact matching →
   [report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md)
-- [ ] 34. **Close P0-6's second live half on the active cold fallback.** The
-  direct run from the clean post-1004→1005 generation exact-matched 143 more
-  slots but was repair-rate non-viable (about 0.48 replay vs 2.37 tip slots/s)
-  and clean-stopped. Adaptive r3 later exact-matched manifest-seeded 1005→1006
-  but OOM-killed before 1006→1007; its baseline recovery then clean-stopped and
-  was retired under operator authorization for a new fresh control. The active
-  epoch-1006 cold run must exact-match manifest-seeded 1006→1007 at `435024000`,
-  then clean-restart and ride through generated/restored-state 1007→1008 at
-  `435456000`.
+- [ ] 34. **Close P0-6's generated/restored live half after memory
+  stabilization.** The exact baseline fresh control oracle-reconciled
+  manifest-seeded 1006→1007 at `435024000` with `mismatched=0` but OOMed before
+  its attended clean restart. No bm process is running; its root remains dirty
+  but not poisoned at durable `435156585`, and this status authorizes no
+  restart. After `wip-oom` passes the memory gates, clean-restart an exact
+  candidate and ride through generated/restored-state 1007→1008 at `435456000`.
   Require that boundary + descendants to exact-match using bm-generated N+2
   stake, leader, reward, and artifact state. Report exact counters under gate-9
-  discipline; deterministic N→N+1→restart→N+2 coverage does not replace this
-  live evidence.
+  discipline; deterministic N→N+1→restart→N+2 coverage and manifest-seeded
+  boundary matches do not replace this live evidence →
+  [terminal control report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md).
 - [ ] 35. **Decide the stashed adaptive snapshot-bootstrap candidate.** Its
   implementation, tests, design, and associated status edits are preserved in
   `stash@{0}` (`wip: adaptive snapshot bootstrap`) and are not active in the
   baseline control. The corrected artifact completed a wiped full+incremental
   bootstrap and exact-matched its manifest-seeded boundary, but it later failed
-  the terminal soak by OOM and two prefetch faults. Do not land it without a
-  current code review and clean validation evidence →
-  [terminal report](docs/reports/2026-07-23-adaptive-bootstrap-r3-boundary-match-oom.md).
-- [ ] 36. **Establish a stable 32-GiB memory envelope.** The prior cold run was
-  kernel OOM-killed at 27.90 GiB anonymous RSS plus 1.12 GiB page tables on the
-  no-swap host. Attribute read-cache, overlay/delta, checkpoint, shred-ring,
-  channel, allocator, and page-table growth, then demonstrate sustained replay
-  under lag and checkpoint pressure. No watchdog or automatic restart without
-  explicit operator authorization.
+  the terminal soak by OOM and two prefetch faults. Exact baseline `a6d0682`
+  subsequently reproduced the OOM at the same `durable + 577` checkpoint
+  position, so adaptive bootstrap is not established as the cause. Do not land
+  it without a current code review and clean validation evidence →
+  [adaptive report](docs/reports/2026-07-23-adaptive-bootstrap-r3-boundary-match-oom.md),
+  [baseline report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md).
+- [ ] 36. **Establish a stable 32-GiB memory envelope on `wip-oom`.** Two runs
+  were kernel OOM-killed near the same total charge: adaptive r3 at 27.90 GiB
+  anonymous RSS + 1.12 GiB PTEs, then exact baseline `a6d0682` at 28.00 GiB +
+  0.95 GiB. Both ended exactly `577 = 512 checkpoint interval + 64 flush queue
+  + 1` slot IDs beyond their last durable generation; the baseline dashboard
+  independently showed `flush_backlog=64`. Its 903-MB state carries 20.19M
+  delta-index entries, including 12.22M tombstones; sampled evidence projects
+  about 9.49M base-absent tombstones. Implement on `wip-oom`: checkpoint-stage
+  and all-memory telemetry, exact snapshot preallocation, direct-to-temp
+  envelope serialization, crash-safe base-absent tombstone removal, and
+  conservative cache/queue sizing. Then prove repeated >=903-MB-equivalent
+  generations, >=2,400-slot lag recovery, an epoch crossing, clean restart,
+  and >=48 h with a stable final-12-h memory slope. No watchdog or automatic
+  restart without explicit operator authorization →
+  [attribution + acceptance](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md).
 
 ## Promotion gates (wip → main)
 
@@ -766,10 +783,10 @@ fault-injection matrix, and CI).
 
 **`wip` was fast-forwarded into `main` on 2026-07-15 under an explicit
 operator override, with this matrix NOT satisfied.** Gates #3 and #4 have
-partial evidence, #6 and #7 pass, and gate #9's reporting format now passes on
-the unmerged `wip-epoch` exact-boundary candidate; #1–#5 and #8–#10 remain open
-for an exact candidate. `main` is therefore no longer a fully-gated baseline
-until those close. The matrix below is retained as the true bar:
+partial evidence; #6, #7, and #9 pass; and the former `wip-epoch` exact-boundary
+code is now integrated in `wip`. Gates #1–#5, #8, and #10 remain open. `main` is
+therefore no longer a fully-gated baseline until those close. The matrix below
+is retained as the true bar:
 
 - [ ] 1. Deterministic suite green (every audit §8 highest-value test, in CI)
 - [ ] 2. Fault-injection matrix green (SIGKILL at every persistence step; Nth-write failures; stage panics → nonzero exit)
@@ -778,8 +795,8 @@ until those close. The matrix below is retained as the true bar:
 - [ ] 5. Repair-only recovery after ingress loss on the exact candidate (the historical ~103k-slot repair-only result predates it)
 - [x] 6. Clean Ctrl+C resume + literal SIGKILL recovery passed: 3.17–3.71s store reopen, bounded suffix replay, pending oracle state intact ([smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
 - [x] 7. Spill/promotion path exercised in `phase2-soak`: 1,725 promotions, 72 MB overflow, `prefetch_faults=0` at the 2026-07-13 18:26 UTC sample ([smoke report addendum](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
-- [ ] 8. Epoch-boundary hygiene: supported boundaries reconcile exactly; missing structural state or Alpenglow halts before block take with an explicit reason and no poisoned checkpoint — the clean-halt half was live-demonstrated 2026-07-20, and `wip-epoch` exact-matched 1004→1005 plus clean post-boundary resume on 2026-07-22 ([live-match report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md)); the box stays unchecked pending the fresh fallback's generated/restored-state 1007→1008 match
-- [ ] 9. Reporting: exact commit/hardware/ingress/slot-range + executed / oracle-reconciled / unreconciled-dropped counters (not just `mismatched=0`) — format now exercised by the unmerged `wip-epoch` exact candidate (`239,618 = 239,571 + 46 + 1`); stays unchecked for current `wip` → [live-boundary report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md)
+- [ ] 8. Epoch-boundary hygiene: supported boundaries reconcile exactly; missing structural state or Alpenglow halts before block take with an explicit reason and no poisoned checkpoint — the clean-halt half was live-demonstrated 2026-07-20; integrated `wip` code exact-matched 1004→1005 with a clean post-boundary resume on 2026-07-22, then manifest-seeded 1006→1007 on 2026-07-25 ([live-match report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md), [fresh-control report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md)); the box stays unchecked pending a clean restart and generated/restored-state 1007→1008 match
+- [x] 9. Reporting: exact commit/binary/hardware/ingress/slot range + executed / oracle-reconciled / unreconciled-dropped counters (not just `mismatched=0`) is exercised on integrated `wip` code by the baseline cold-control report (`352401 = 352286 + 110 + 5`, with 14 post-sample replay lines explicitly excluded) → [terminal report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md)
 - [ ] 10. Docs updated in the same change-set (this file + fidelity matrix)
 
 ## Known-broken (P0 register)
@@ -793,7 +810,7 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | P0-3 | No status cache (discarded at unpack); `AlreadyProcessed`/lock/v1/cost checks missing |
 | P0-4 | **IMPLEMENTED + host-smoked:** transactional slot commit + schema-v8 checksummed COW generations + dirty/poison contract + lifecycle/open-store locks; clean + literal-SIGKILL smoke passed, but the exhaustive persistence-step/Nth-write fault matrix remains |
 | P0-5 | Snapshot download + manifest trusted, not verified |
-| P0-6 | **FULL TOWER-ERA CODE CANDIDATE, N→N+1 LIVE-VALIDATED; GENERATED-STATE BOUNDARY OPEN:** `wip-epoch @ a6d0682` writes `StakeHistory`, rotates one shared epoch catalog, supplies E+1 SVM callbacks, generates/persists N+2+, restores active rewards/cache state, ports every Tower-era transition class through VAT/SIMD-0232/core-BPF, and handles LastRestartSlot + hard-fork mixing. On 2026-07-22 both Phase 1 and `a6d0682` repair-crossed 1004→1005 and exact-matched `434160000`; `a6d0682` clean-reopened post-boundary and matched onward ([report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md)). The active fresh epoch-1006 fallback must cross manifest-seeded 1006→1007 at `435024000`, restart, then exact-match generated/restored 1007→1008 at `435456000`. Missing structural state or Alpenglow still clean-halts before block take; integrity/publication/reward failures remain fatal. |
+| P0-6 | **FULL TOWER-ERA CODE INTEGRATED IN `wip`; MANIFEST-SEEDED N→N+1 LIVE-VALIDATED; GENERATED/RESTORED BOUNDARY OPEN:** code milestone `a6d0682` writes `StakeHistory`, rotates one shared epoch catalog, supplies E+1 SVM callbacks, generates/persists N+2+, restores active rewards/cache state, ports every Tower-era transition class through VAT/SIMD-0232/core-BPF, and handles LastRestartSlot + hard-fork mixing. It exact-matched 1004→1005 and clean-reopened; the fresh baseline later exact-reconciled manifest-seeded 1006→1007 at `435024000` but OOMed before its attended clean restart ([first report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md), [latest report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md)). After `wip-oom` memory stabilization, an exact candidate must clean-restart and exact-match generated/restored 1007→1008 at `435456000`. Missing structural state or Alpenglow still clean-halts before block take; integrity/publication/reward failures remain fatal. |
 | P0-7 | Completion-hint trimming can wedge a slot (lossy one-shot hints) |
 | P0-8 | **FIXED 2026-07-13** (Backlog #1): `open` deletes only its marked `window/` child; root/`$HOME`/unmarked dirs refused |
 | P0-9 | **PARTIALLY CONTAINED:** decode owns the only completion sender (unexpected disconnect = fatal nonzero), and since `36cfeed` main supervises the feed thread — any feed death without an orderly halt is `bm_fatal{reason="feed_dead"}` + nonzero (was: zombie until the watchdog's false-clean rc=0). Vote-listener/tip/repair/harvest worker panics themselves remain unsupervised (a listener panic that poisons the fork-choice mutex now surfaces as a loud feed death) |
@@ -801,7 +818,7 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 
 P1s: `limit_to_load_programs=false` is landed + host-exercised on `wip`;
 F2 block cost limits remain unported (unblocked, non-hash), and real epoch-stake
-SVM callbacks are integrated in `wip` and N→N+1 live-validated on `wip-epoch`;
+SVM callbacks are integrated and N→N+1 live-validated on `wip`;
 the generated-state N+1→N+2 boundary remains. All tracked in the Backlog above.
 
 ## Landed capabilities
@@ -824,7 +841,7 @@ linked reports. Every `mismatched=0` claim = among oracle-reconciled slots (P0-1
 | Replay-seal T0/T1 + bounded harvest/DAG workers + T4 config parity | [corrected A-B-A](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md), [worker split](docs/reports/2026-07-14-replay-seal-hd8-ab.md) | `replay-seal-throughput.md` |
 | D1 parent capture at load (`6e3a901`; unit-tested, NOT separately host-soaked) | — | `wip-replay-execute-path.md` |
 | Resumable replay (~9 s clean baseline) + schema-v8 periodic COW/oracle crash recovery (3.17–4.22s store reopen smoke) | [2026-06-29 baseline](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md), [2026-07-13 fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md) | `resumable-replay-checkpoint.md` |
-| Guarded multi-epoch candidate: `StakeHistory`, shared stake consumers, N+2+ generation, restart restoration; consecutive manifest-seeded live N→N+1 exact matches, generated/restored match still open | [2026-07-22 live match](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md), [2026-07-23 r3](docs/reports/2026-07-23-adaptive-bootstrap-r3-boundary-match-oom.md), item 28 (`3bc4625`) | `epoch-boundary-replay.md` |
+| Guarded multi-epoch replay integrated in `wip`: `StakeHistory`, shared stake consumers, N+2+ generation, restart restoration; consecutive manifest-seeded live N→N+1 exact matches, generated/restored match still open | [2026-07-22 live match](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md), [2026-07-23 r3](docs/reports/2026-07-23-adaptive-bootstrap-r3-boundary-match-oom.md), [2026-07-25 baseline](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md), item 28 (`3bc4625`) | `epoch-boundary-replay.md` |
 | agave 4.1.1 migration (~20.5 h / 178 k-slot soak) | [2026-07-09](docs/reports/2026-07-09-agave-4.1-jito-soak.md) | `agave-4.1-migration.md` |
 | Jito ingress + metrics endpoint (the snapshot-free `fork-probe` was later retired with `lib/rpc`) | [2026-06-27](docs/reports/2026-06-27-jito-ingress-catchup.md) | — |
 
@@ -839,11 +856,12 @@ Detailed plans and validation targets live in the linked docs.
   Bounded harvest+DAG workers, prune-safe vote re-harvest, and completed-slot
   immutability remain independently of prep →
   [final report](docs/reports/2026-07-14-jemalloc-prep16-final.md).
-- **Epoch candidate integrated in `wip`; expanded and first-boundary validated on `wip-epoch`:**
+- **Tower-era epoch support integrated and live N→N+1 validated in `wip`:**
   guarded Tower-era crossing, `StakeHistory`, shared stake consumers,
   restartable stake/reward state, and N+2+ generation have deterministic
-  coverage; 1004→1005 exact-matched live and clean-reopened. The active fresh
-  epoch-1006 fallback must ride through manifest-seeded 1006→1007 and then
+  coverage; 1004→1005 exact-matched live and clean-reopened, and the fresh
+  baseline exact-reconciled manifest-seeded 1006→1007 before its OOM. After
+  `wip-oom` memory stabilization, an exact candidate must clean-restart and
   exact-match generated/restored-state 1007→1008; Alpenglow remains explicitly
   unsupported →
   `docs/design/epoch-boundary-replay.md` +

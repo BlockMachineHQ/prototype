@@ -8,6 +8,14 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-07-27
+
+- **Retired `wip-epoch` after full integration into `wip`; designated `wip-oom` for the memory fix** — code milestone `a6d0682` and its full Tower-era feature support now live on the integration baseline, while the former branch/ref and worktree are gone; `wip` carries the terminal evidence/status docs only, and checkpoint/tombstone implementation plus tests and soak validation belong on `wip-oom` → [current status](../../PROGRESS.md), Backlog #34/#36
+
+## 2026-07-25
+
+- **Exact baseline `a6d0682` matched manifest-seeded 1006→1007, then repeated the prior OOM at the identical checkpoint/queue position** — the 42h02m wiped control reached `352401 = 352286 matched + 110 explicitly unreconciled + 5 pending`, `mismatched=0`, before Linux killed it at 28.00 GiB anonymous RSS + 0.95 GiB PTEs; both OOMs ended at `durable + 512 + 64 + 1`, the latest dashboard showed `flush_backlog=64`, and its 903-MB state exposed 20.19M delta keys including a projected ~9.49M base-absent tombstones; P0-6 and the 32-GiB envelope remain open → [terminal report](2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md), Backlog #34/#35/#36
+
 ## 2026-07-23
 
 - **Clean-stopped the recovered baseline and launched a new empty-root pre-bootstrap cold control** — exact `a6d0682` checkpointed `434734882` with `rc=0`, `245996 = 245929 matched + 66 aged-out + 1 pending`, and `mismatched=0`; under operator authorization its 564-GB root was retired, then the same binary started untimed in tmux `epoch34-fresh`, selected fresh pair `434740191+434798627`, delivered the epoch-1006 manifest, started Jito spool, and reached 2.0% of the 117.34-GB full stream; generated/restored acceptance therefore moves to 1007→1008 at `435456000` → [active status](../../PROGRESS.md), Backlog #34

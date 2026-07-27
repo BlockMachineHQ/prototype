@@ -1,5 +1,17 @@
 # Resumable replay checkpoint
 
+> **2026-07-27 memory-envelope qualification:** the schema-v8 crash contract
+> remains correct, but its current publication implementation is not memory
+> bounded on the 32-GiB host. Both observed OOMs ended exactly at
+> `durable + 512-slot threshold + 64-request queue + 1`; the latest dashboard
+> showed the queue full. For its 903-MB state, `persist_state` flattens a
+> 20.19M-entry index and holds two full serialization buffers before opening
+> `state.bin.tmp`, an estimated ~3.5-GiB transient. `wip-oom` must preserve the
+> existing checksum/fsync/rename/pin-release ordering while preallocating the
+> snapshot, serializing directly to the temporary file, removing semantically
+> unnecessary base-absent tombstones, and exposing checkpoint-stage bytes →
+> [terminal report](../reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md).
+>
 > **2026-07-13 Phase-2 update:** the mmap-store durability qualification below is
 > superseded. Store schema v8 now publishes periodic COW generations (default
 > threshold: 512 slot IDs): superseded delta Locs and drained segments stay pinned until
@@ -63,7 +75,8 @@
 - Schema v7 is intentionally incompatible: there is no in-place migration. Rebuild
   the mutable store/re-extract rather than reinterpret an unenveloped state file.
 
-Host evidence: [2026-07-13 Phase-2 fault smoke](../reports/2026-07-13-phase2-cow-oracle-smoke.md).
+Host evidence: [2026-07-13 Phase-2 fault smoke](../reports/2026-07-13-phase2-cow-oracle-smoke.md)
+and [2026-07-25 checkpoint-pressure OOM](../reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md).
 The clean and literal-SIGKILL paths passed; the exhaustive fsync-step/Nth-write,
 ENOSPC, and induced-mismatch matrix remains a promotion gate.
 

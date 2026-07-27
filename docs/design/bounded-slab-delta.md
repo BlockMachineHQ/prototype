@@ -1,5 +1,17 @@
 # Bounded slab delta — the storage soak fix
 
+> **2026-07-27 memory-envelope qualification:** "bounded" still does not bound
+> delta-index cardinality. Exact baseline `a6d0682` OOMed with 20.19M indexed
+> keys, including 12.22M tombstones; a uniform sample projects about 9.49M
+> tombstones whose keys are absent from the immutable base and therefore need
+> not remain indexed. Generation persistence also flattens the complete sharded
+> index and holds two full serialization buffers before opening `state.bin.tmp`,
+> producing an estimated ~3.5-GiB transient for the 903-MB generation. Both OOM
+> runs ended at `durable + 512 + 64 + 1`. Crash-safe tombstone removal,
+> preallocation, direct-to-temp serialization, and all-memory telemetry are
+> `wip-oom` work →
+> [terminal report](../reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md).
+>
 > **2026-07-13 Phase-2 update:** qualification (2) below is superseded. The
 > allocator remains a workload reuse plateau, but durability is now periodic COW:
 > every Loc referenced by the last checksummed state generation is held out of

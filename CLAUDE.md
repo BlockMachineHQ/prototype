@@ -78,11 +78,12 @@ per-branch commits + state live in the **PROGRESS.md branch table**.
   repair-only recovery, clean resume, the fault-injection matrix, and CI) is
   tracked by the **wip→main promotion gates in PROGRESS.md**; there is no longer
   a separate `wip-core` stabilization branch (retired 2026-07-19 — it was a full
-  ancestor of `wip-spec-replay`, which carries its docs head). The epoch boundary
-  is a known unsupported edge and must be explicit/safe, not silently treated as
-  success.
+  ancestor of `wip-spec-replay`, which carries its docs head). Tower-era epoch
+  boundaries are implemented and manifest-seeded N→N+1 is live-proven; the
+  generated/restored N+1→N+2 acceptance and 32-GiB memory envelope remain open
+  and must fail closed, not be silently treated as success.
 - **`wip-<feature>`** — **implementation + design-in-progress** for one feature
-  line (for example a future `wip-yellowstone` serving line). The unmerged
+  line (designated next: `wip-oom`; future example: `wip-yellowstone`). The unmerged
   safe-core hardening work is preserved at `archive/core-hardening` without a
   dedicated worktree. Retired examples: `wip-core-epoch`, `wip-storage`,
   `wip-wire`, `wip-replay-optimize`. Carries the design doc under `docs/design/`
@@ -94,10 +95,11 @@ per-branch commits + state live in the **PROGRESS.md branch table**.
 The whole agave 4.1.2 stack builds from the `BlockMachineHQ/agave` fork
 (`bm-4.1.2-shred-exports`) via `[patch.crates-io]` — mechanism + runbook in
 "Verify before changing" and `docs/design/agave-4.1-migration.md`. Replay is
-bit-faithful **within** an epoch. `wip-epoch @ a6d0682` exact-matched the live
-1004→1005 boundary and clean-reopened across it; the active fresh epoch-1006
-cold fallback targets generated/restored 1007→1008 after its manifest-seeded
-1006→1007 checkpoint. Missing preflight state and the documented
+bit-faithful **within** an epoch. The former `wip-epoch @ a6d0682` code is
+integrated in `wip`: it exact-matched live 1004→1005 and clean-reopened, then a
+fresh baseline exact-reconciled manifest-seeded 1006→1007 before OOMing.
+Memory-envelope fixes land on `wip-oom`; generated/restored 1007→1008 remains
+the P0-6 acceptance target. Missing preflight state and the documented
 Alpenglow transition halt before block take; integrity/publication and
 reward-reconstruction failures are fatal (PROGRESS.md Known-broken P0-6,
 `docs/design/epoch-boundary-replay.md`).
@@ -505,16 +507,17 @@ supplement but still counts raw, execution-unverified descendant votes (P0-2); t
 status cache is absent — no `AlreadyProcessed`/lock/v1/cost checks (P0-3);
 `limit_to_load_programs=false` is landed and host-exercised on `wip`;
 block cost limits remain unported (F2 — unblocked in 4.1.1, non-hash). On
-`wip-epoch`, SVM callbacks use the real leader-schedule epoch stakes and the
-epoch boundary is **guarded and N→N+1 live-proven**: the feed preflights the
+integrated `wip`, SVM callbacks use the real leader-schedule epoch stakes and
+the epoch boundary is **guarded and N→N+1 live-proven**: the feed preflights the
 selected produced child and crosses only when durable stake/cache/artifact state
 and all supported Tower-era inputs are present. It writes `StakeHistory`, rotates all
 stake consumers, generates N+2+, and reconstructs active rewards after restart.
 Missing preflight state and the documented Alpenglow transition clean-halt
 before the block is taken; publication,
-integrity, and reward-reconstruction failures are fatal. The live 1004→1005
-hash exact-matched on `wip-epoch`; P0-6 remains open for the active fresh
-fallback's generated/restored-stakes 1007→1008 boundary. See
+integrity, and reward-reconstruction failures are fatal. Live 1004→1005 and
+manifest-seeded 1006→1007 exact-matched on code now integrated in `wip`; P0-6
+remains open for an exact post-`wip-oom` clean restart and
+generated/restored-stakes 1007→1008 boundary. See
 `docs/design/epoch-boundary-replay.md` and
 PROGRESS.md P0-6.
 
@@ -595,13 +598,13 @@ Prose docs live under `docs/`:
     current retained dataflow/harvest/DAG runtime; tx-DAG and prep measurements
     are historical and their runtime paths are retired), `agave-4.1-migration.md`
     (the landed 4.1.1 migration + fork runbook),
-   `epoch-boundary-replay.md` (the E0–E4 epoch line; the guarded candidate now
-   implements `StakeHistory`, shared stake consumers, N+2+ generation, and
-   restart restoration; 1004→1005 exact-matched live while the fresh cold
-   fallback's generated/restored 1007→1008 remains;
-   carries the
-   2026-07-22 `wip-epoch` full feature-gate-support plan — remove every
-   feature exit gate except the documented Alpenglow exception),
+    `epoch-boundary-replay.md` (the E0–E4 epoch line; the guarded code integrated
+    in `wip` now implements `StakeHistory`, shared stake consumers, N+2+
+    generation, and restart restoration; 1004→1005 and manifest-seeded
+    1006→1007 exact-matched live while post-`wip-oom` generated/restored
+    1007→1008 remains; carries the historical 2026-07-22 `wip-epoch` full
+    feature-gate-support plan — remove every feature exit gate except the
+    documented Alpenglow exception),
    `bm-stream-egress.md` (the
     confirmed-state gRPC egress — its `bm.stream.v1` surface is SUPERSEDED by a future
     `wip-yellowstone` line's Yellowstone-surface design, which inherits the
