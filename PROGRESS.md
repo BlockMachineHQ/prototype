@@ -9,7 +9,7 @@ first). Facts live once: *status* here, *stable code-design policy* in the
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
-**Last updated:** 2026-07-27.
+**Last updated:** 2026-07-31.
 
 **`wip-core` is retired (2026-07-19).** It was a full ancestor of
 `wip-spec-replay` (which carries its 4.1.1 docs head), so deleting it lost no
@@ -639,7 +639,7 @@ run report) and run the §10 gates.
 
 **Phase 9 — epoch integration follow-ups (items 23–29, 28b, and the former
 `wip-epoch` items 32–33 landed and are integrated in `wip`; items 30–31 remain
-non-blocking integration follow-ups; items 34–36 are active)**
+non-blocking integration follow-ups; items 34–37 are active)**
 - [x] 23. M1: invalid manifest vote accounts now warn+drop at the single
   manifest-parse boundary (agave `deserialize_accounts_hash_map` parity,
   vote_account.rs:504-549) for both live and frozen maps; a FROZEN drop that
@@ -781,6 +781,22 @@ non-blocking integration follow-ups; items 34–36 are active)**
   and >=48 h with a stable final-12-h memory slope. No watchdog or automatic
   restart without explicit operator authorization →
   [attribution + acceptance](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md).
+- [ ] 37. **Componentize replay behind replay-owned ports.** Make `bm-replay` a
+  generic selected-block kernel with ports-only and kernel compile surfaces;
+  implement its logical account-state contract in `bm-store`, extract the
+  synchronous transaction engine into `bm-svm`, move shared epoch stake/cache/
+  leader/artifact ownership into dependency-leaf `bm-epoch`, and extract the
+  bank-hash validation frontier into `bm-oracle`. Replace concrete shred imports
+  with a one-block/byte-bounded `ReplayBlock` + `ReplayApplied` channel pair; keep
+  only logical state and transaction execution behind static replay-owned traits;
+  keep epoch/oracle/kernel orchestration as concrete synchronous calls and epoch
+  data as immutable snapshots. Independently scheduled selection/acknowledgement
+  and coalescing byte-bounded generation publication use hosted channels; keep
+  boundary ordering, 52% selection, persistence, pools, threads, and supervision
+  in their owning components and `bin/bm`.
+  Focused store/shred/SVM/epoch/oracle builds must exclude unrelated bm
+  implementations. Migrate through golden comparisons and delete all temporary
+  adapters before cutover -> [plan](docs/design/componentized-replay.md).
 
 ## Promotion gates (wip → main)
 

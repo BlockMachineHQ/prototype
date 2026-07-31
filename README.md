@@ -229,6 +229,8 @@ phases.
   [`bm-accounts-store.md`](docs/design/bm-accounts-store.md) +
   [`bounded-slab-delta.md`](docs/design/bounded-slab-delta.md) (the mmap base +
   bounded slab/free-list delta that replaced the rocksdb store),
+  [`componentized-replay.md`](docs/design/componentized-replay.md) (the proposed
+  replay/store/SVM/shred/epoch/oracle component migration),
   [`multicore-replay.md`](docs/design/multicore-replay.md),
   [`resumable-replay-checkpoint.md`](docs/design/resumable-replay-checkpoint.md),
   and [`agave-parity-throughput.md`](docs/design/agave-parity-throughput.md) (the

@@ -592,6 +592,9 @@ Prose docs live under `docs/`:
     current retained dataflow/harvest/DAG runtime; tx-DAG and prep measurements
     are historical and their runtime paths are retired), `agave-4.1-migration.md`
     (the landed 4.1.1 migration + fork runbook),
+    `componentized-replay.md` (the proposed clean-cut migration to a generic
+    replay kernel plus focused `bm-svm`, dependency-leaf `bm-epoch`, independent
+    `bm-oracle`, replay-owned state ports, and main-owned composition),
     `epoch-boundary-replay.md` (the E0–E4 epoch line; the guarded code integrated
     in `wip` now implements `StakeHistory`, shared stake consumers, N+2+
     generation, and restart restoration; 1004→1005 and manifest-seeded
