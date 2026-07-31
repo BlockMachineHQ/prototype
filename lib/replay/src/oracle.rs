@@ -30,12 +30,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use bm_shred::{
-    EpochStakeCatalog,
-    vote_tally::{SlotConfirm, threshold_stake},
-};
+use bm_epoch::{EpochStakeCatalog, threshold_stake};
 #[cfg(test)]
-use bm_shred::{EpochStakeContext, EpochStakeRecord};
+use bm_epoch::{EpochStakeContext, EpochStakeRecord};
+use bm_shred::vote_tally::SlotConfirm;
 use serde::{Deserialize, Serialize};
 use solana_clock::{Epoch, Slot};
 #[cfg(test)]

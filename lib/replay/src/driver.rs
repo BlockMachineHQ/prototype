@@ -9,7 +9,7 @@ use agave_feature_set::{
     relax_intrabatch_account_locks,
 };
 use agave_reserved_account_keys::ReservedAccountKeys;
-use bm_shred::{EpochStakeCatalog, EpochStakeContext};
+use bm_epoch::{EpochStakeCatalog, EpochStakeContext};
 use rayon::prelude::*;
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount, accounts_equal};
 use solana_builtins::BUILTINS;
@@ -3910,11 +3910,16 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use bm_store::{AccountWrite, AccountsStore};
+    use solana_keypair::keypair_from_seed;
+    use solana_message::Message;
     use solana_rent::Rent;
+    use solana_signer::Signer;
     use solana_stake_interface::{
         stake_flags::StakeFlags,
         state::{Delegation, Meta, Stake},
     };
+    use solana_system_interface::instruction as system_instruction;
+    use solana_transaction::Transaction;
 
     use crate::stakes::ReplayStakesSeed;
 
@@ -3948,7 +3953,7 @@ mod tests {
                 .publish(
                     EpochStakeContext::new(
                         epoch,
-                        vec![bm_shred::EpochStakeRecord {
+                        vec![bm_epoch::EpochStakeRecord {
                             vote_pubkey: self.vote_pubkey,
                             stake: 1,
                             authorized_voter: Pubkey::new_unique(),
@@ -4017,6 +4022,17 @@ mod tests {
         crate::overlay::OverlayFlushWorker,
         std::path::PathBuf,
     ) {
+        test_driver_with_accounts(&[])
+    }
+
+    fn test_driver_with_accounts(
+        extra_accounts: &[(Pubkey, AccountSharedData)],
+    ) -> (
+        ReplayDriver,
+        Arc<ReplayStakesCache>,
+        crate::overlay::OverlayFlushWorker,
+        std::path::PathBuf,
+    ) {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
 
         let nanos = SystemTime::now()
@@ -4033,38 +4049,41 @@ mod tests {
         let rent_data = bincode::serialize(&rent).unwrap();
         let stake_history_data = bincode::serialize(&StakeHistory::default()).unwrap();
         let recent_blockhashes_data = vec![0u8; MAX_RECENT_BLOCKHASHES * 40 + 8];
-        base.commit_slot(
-            1,
-            &[
-                AccountWrite {
-                    pubkey: sysvar::rent::id(),
-                    lamports: rent.minimum_balance(rent_data.len()).max(1),
-                    rent_epoch: 0,
-                    owner: sysvar::id(),
-                    executable: false,
-                    data: &rent_data,
-                },
-                AccountWrite {
-                    pubkey: sysvar::stake_history::id(),
-                    lamports: rent.minimum_balance(StakeHistory::size_of()).max(1),
-                    rent_epoch: 0,
-                    owner: sysvar::id(),
-                    executable: false,
-                    data: &stake_history_data,
-                },
-                AccountWrite {
-                    pubkey: sysvar::recent_blockhashes::id(),
-                    lamports: rent.minimum_balance(recent_blockhashes_data.len()).max(1),
-                    rent_epoch: 0,
-                    owner: sysvar::id(),
-                    executable: false,
-                    data: &recent_blockhashes_data,
-                },
-            ],
-            &[],
-            None,
-        )
-        .unwrap();
+        let mut writes = vec![
+            AccountWrite {
+                pubkey: sysvar::rent::id(),
+                lamports: rent.minimum_balance(rent_data.len()).max(1),
+                rent_epoch: 0,
+                owner: sysvar::id(),
+                executable: false,
+                data: &rent_data,
+            },
+            AccountWrite {
+                pubkey: sysvar::stake_history::id(),
+                lamports: rent.minimum_balance(StakeHistory::size_of()).max(1),
+                rent_epoch: 0,
+                owner: sysvar::id(),
+                executable: false,
+                data: &stake_history_data,
+            },
+            AccountWrite {
+                pubkey: sysvar::recent_blockhashes::id(),
+                lamports: rent.minimum_balance(recent_blockhashes_data.len()).max(1),
+                rent_epoch: 0,
+                owner: sysvar::id(),
+                executable: false,
+                data: &recent_blockhashes_data,
+            },
+        ];
+        writes.extend(extra_accounts.iter().map(|(pubkey, account)| AccountWrite {
+            pubkey: *pubkey,
+            lamports: account.lamports(),
+            rent_epoch: account.rent_epoch(),
+            owner: *account.owner(),
+            executable: account.executable(),
+            data: account.data(),
+        }));
+        base.commit_slot(1, &writes, &[], None).unwrap();
         let (overlay, worker) = OverlayStore::spawn(base, 16, 0, 512);
 
         let epoch_schedule = EpochSchedule::default();
@@ -4078,7 +4097,7 @@ mod tests {
         let epoch_stake_catalog = EpochStakeCatalog::new(epoch_schedule.clone());
         let context = EpochStakeContext::new(
             clock.epoch,
-            vec![bm_shred::EpochStakeRecord {
+            vec![bm_epoch::EpochStakeRecord {
                 vote_pubkey,
                 stake: 1,
                 authorized_voter: Pubkey::new_unique(),
@@ -4089,7 +4108,7 @@ mod tests {
         if clock.leader_schedule_epoch != clock.epoch {
             let context = EpochStakeContext::new(
                 clock.leader_schedule_epoch,
-                vec![bm_shred::EpochStakeRecord {
+                vec![bm_epoch::EpochStakeRecord {
                     vote_pubkey: Pubkey::new_unique(),
                     stake: 1,
                     authorized_voter: Pubkey::new_unique(),
@@ -4162,6 +4181,125 @@ mod tests {
     }
 
     #[test]
+    fn execute_entry_characterizes_mixed_svm_outcomes() {
+        const PAYER_LAMPORTS: u64 = 2_000_000;
+        const CREATED_LAMPORTS: u64 = 1_000_000;
+        const CREATED_SPACE: u64 = 8;
+
+        let missing_payer = keypair_from_seed(&[1; 32]).unwrap();
+        let create_payer = keypair_from_seed(&[2; 32]).unwrap();
+        let created = keypair_from_seed(&[3; 32]).unwrap();
+        let malformed_payer = keypair_from_seed(&[4; 32]).unwrap();
+        let malformed_recipient = Pubkey::new_from_array([5; 32]);
+        let created_owner = Pubkey::new_from_array([6; 32]);
+        let missing_program = Pubkey::new_from_array([7; 32]);
+
+        let payer_account =
+            AccountSharedData::new(PAYER_LAMPORTS, 0, &solana_sdk_ids::system_program::id());
+        let mut system_program = AccountSharedData::new(1, 0, &solana_sdk_ids::native_loader::id());
+        system_program.set_executable(true);
+        let seeded = vec![
+            (missing_payer.pubkey(), payer_account.clone()),
+            (create_payer.pubkey(), payer_account.clone()),
+            (malformed_payer.pubkey(), payer_account.clone()),
+            (solana_sdk_ids::system_program::id(), system_program.clone()),
+        ];
+        let (driver, cache, worker, dir) = test_driver_with_accounts(&seeded);
+        let env = driver.slot_exec_env();
+
+        let missing_program_tx = Transaction::new(
+            &[&missing_payer],
+            Message::new(
+                &[solana_instruction::Instruction::new_with_bytes(
+                    missing_program,
+                    &[],
+                    vec![],
+                )],
+                Some(&missing_payer.pubkey()),
+            ),
+            env.exec_blockhash,
+        );
+        let create_tx = Transaction::new(
+            &[&create_payer, &created],
+            Message::new(
+                &[system_instruction::create_account(
+                    &create_payer.pubkey(),
+                    &created.pubkey(),
+                    CREATED_LAMPORTS,
+                    CREATED_SPACE,
+                    &created_owner,
+                )],
+                Some(&create_payer.pubkey()),
+            ),
+            env.exec_blockhash,
+        );
+        let mut malformed_instruction =
+            system_instruction::transfer(&malformed_payer.pubkey(), &malformed_recipient, 1);
+        malformed_instruction.data = vec![0xff];
+        let malformed_tx = Transaction::new(
+            &[&malformed_payer],
+            Message::new(&[malformed_instruction], Some(&malformed_payer.pubkey())),
+            env.exec_blockhash,
+        );
+        let txs = [missing_program_tx, create_tx, malformed_tx].map(|tx| {
+            SanitizedTransaction::try_from_legacy_transaction(tx, &HashSet::new()).unwrap()
+        });
+
+        let exec = driver.execute_entry(&env, 2, &txs).unwrap();
+
+        let mut expected_create_payer = payer_account.clone();
+        expected_create_payer
+            .set_lamports(PAYER_LAMPORTS - 2 * LAMPORTS_PER_SIGNATURE - CREATED_LAMPORTS);
+        expected_create_payer.set_rent_epoch(u64::MAX);
+        let mut expected_created =
+            AccountSharedData::new(CREATED_LAMPORTS, CREATED_SPACE as usize, &created_owner);
+        expected_created.set_rent_epoch(u64::MAX);
+        let mut expected_missing_payer = payer_account.clone();
+        expected_missing_payer.set_lamports(PAYER_LAMPORTS - LAMPORTS_PER_SIGNATURE);
+        let mut expected_malformed_payer = payer_account.clone();
+        expected_malformed_payer.set_lamports(PAYER_LAMPORTS - LAMPORTS_PER_SIGNATURE);
+
+        let mut writes = exec.writes.clone();
+        writes.sort_unstable_by_key(|(pubkey, _)| *pubkey);
+        let mut expected_writes = vec![
+            (missing_payer.pubkey(), expected_missing_payer),
+            (create_payer.pubkey(), expected_create_payer.clone()),
+            (created.pubkey(), expected_created.clone()),
+            (malformed_payer.pubkey(), expected_malformed_payer),
+        ];
+        expected_writes.sort_unstable_by_key(|(pubkey, _)| *pubkey);
+        assert_eq!(writes, expected_writes);
+
+        assert_eq!(
+            exec.initial_states,
+            HashMap::from([
+                (missing_payer.pubkey(), Some(payer_account.clone())),
+                (create_payer.pubkey(), Some(payer_account.clone())),
+                (created.pubkey(), None),
+                (malformed_payer.pubkey(), Some(payer_account)),
+                (malformed_recipient, None),
+            ])
+        );
+        assert_eq!(exec.successful_tx_indices, vec![1]);
+        assert_eq!(
+            exec.stake_cache_updates,
+            vec![
+                (create_payer.pubkey(), expected_create_payer),
+                (created.pubkey(), expected_created),
+                (solana_sdk_ids::system_program::id(), system_program),
+            ]
+        );
+        assert_eq!(exec.signature_count, 4);
+        assert_eq!(exec.fee.transaction_fee(), 20_000);
+        assert_eq!(exec.fee.prioritization_fee(), 0);
+
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn epoch_advance_activates_cache_and_publishes_svm_context() {
         let (mut driver, cache, worker, dir) = stake_cache_test_driver();
         let old_epoch = cache.epoch();
@@ -4177,7 +4315,7 @@ mod tests {
                 .publish(
                     EpochStakeContext::new(
                         new_epoch,
-                        vec![bm_shred::EpochStakeRecord {
+                        vec![bm_epoch::EpochStakeRecord {
                             vote_pubkey,
                             stake: 1,
                             authorized_voter: Pubkey::new_unique(),

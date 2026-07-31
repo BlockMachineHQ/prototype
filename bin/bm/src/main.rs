@@ -732,7 +732,7 @@ struct Spool {
     /// feed's forward window opens wide immediately — no re-warm, no discard.
     tip_proxy: JoinHandle<()>,
     tip_slot: Arc<AtomicU64>,
-    epoch_stake_catalog: bm_shred::EpochStakeCatalog,
+    epoch_stake_catalog: bm_epoch::EpochStakeCatalog,
     snapshot_slot: Slot,
 }
 
@@ -944,7 +944,7 @@ struct ReplayInit {
     runtime_epoch_vote_stakes: epoch_source::EpochVoteStakes,
     restored_epoch_artifacts: std::collections::BTreeMap<Epoch, epoch_source::EpochArtifact>,
     slot_pubkeys: bm_shred::SlotPubkeys,
-    epoch_stake_catalog: bm_shred::EpochStakeCatalog,
+    epoch_stake_catalog: bm_epoch::EpochStakeCatalog,
     total_effective_stake: u64,
 }
 
@@ -961,7 +961,7 @@ fn init_replay(
     bank_slot: Slot,
     read_cache_bytes: usize,
     checkpoint_interval_slots: u64,
-    spool_catalog: Option<&bm_shred::EpochStakeCatalog>,
+    spool_catalog: Option<&bm_epoch::EpochStakeCatalog>,
 ) -> Result<ReplayInit, Box<dyn std::error::Error + Send + Sync>> {
     // ---- Phase 2: leader schedule, direct from the in-process store.
     //
@@ -1555,8 +1555,8 @@ fn epoch_stake_catalog(
     epoch_vote_stakes: &HashMap<Epoch, Vec<(Pubkey, u64, AccountSharedData)>>,
     epoch_authorized_voters: &HashMap<Epoch, HashMap<Pubkey, Pubkey>>,
     epoch_schedule: &EpochSchedule,
-) -> Result<bm_shred::EpochStakeCatalog, String> {
-    let catalog = bm_shred::EpochStakeCatalog::new(epoch_schedule.clone());
+) -> Result<bm_epoch::EpochStakeCatalog, String> {
+    let catalog = bm_epoch::EpochStakeCatalog::new(epoch_schedule.clone());
     let mut epochs: Vec<_> = epoch_vote_stakes.keys().copied().collect();
     epochs.sort_unstable();
     for epoch in epochs {
@@ -1573,14 +1573,14 @@ fn epoch_stake_catalog(
                          epoch {epoch}"
                     )
                 })?;
-                Ok(bm_shred::EpochStakeRecord {
+                Ok(bm_epoch::EpochStakeRecord {
                     vote_pubkey: *vote_pubkey,
                     stake: *stake,
                     authorized_voter,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let context = bm_shred::EpochStakeContext::new(epoch, records)
+        let context = bm_epoch::EpochStakeContext::new(epoch, records)
             .map_err(|error| format!("invalid manifest epoch stakes for epoch {epoch}: {error}"))?;
         catalog
             .publish(context)

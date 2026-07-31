@@ -1,0 +1,16 @@
+[package]
+name = "bm-epoch"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+solana-clock = { workspace = true }
+solana-epoch-schedule = { workspace = true }
+solana-hash = { workspace = true }
+solana-pubkey = { workspace = true, features = ["serde"] }
+solana-sha256-hasher = { workspace = true, features = ["sha2"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+bincode = { workspace = true }

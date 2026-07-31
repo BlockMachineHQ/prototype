@@ -6,7 +6,7 @@ use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ::metrics::gauge;
-use bm_shred::EpochStakeCatalog;
+use bm_epoch::EpochStakeCatalog;
 use solana_clock::Slot;
 use solana_gossip::cluster_info::ClusterInfo;
 use solana_gossip::crds::Cursor;
@@ -226,7 +226,7 @@ pub(crate) fn sleep_interruptible(duration: Duration, exit: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bm_shred::{EpochStakeContext, EpochStakeRecord};
+    use bm_epoch::{EpochStakeContext, EpochStakeRecord};
     use solana_clock::Epoch;
     use solana_epoch_schedule::EpochSchedule;
 

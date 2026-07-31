@@ -1,3 +1,9 @@
+//! Validated epoch stake state shared by replay-facing components.
+//!
+//! This crate is a protocol-domain leaf: it owns immutable stake contexts and
+//! the one pinned duplicate-threshold calculation, but no service, channel, or
+//! dependency on another BlockMachine crate.
+
 use std::{
     collections::{BTreeMap, HashMap},
     num::NonZeroU64,
@@ -13,6 +19,23 @@ use solana_sha256_hasher::Hasher;
 use thiserror::Error;
 
 const FINGERPRINT_DOMAIN: &[u8] = b"bm-epoch-stake-context-v1";
+
+/// agave `consensus::SWITCH_FORK_THRESHOLD`.
+const SWITCH_FORK_THRESHOLD: f64 = 0.38;
+/// agave `replay_stage::DUPLICATE_LIVENESS_THRESHOLD`.
+const DUPLICATE_LIVENESS_THRESHOLD: f64 = 0.1;
+/// agave `replay_stage::DUPLICATE_THRESHOLD` (= 0.52), defined from the two
+/// constants above exactly as agave does (`core/src/replay_stage.rs:115`). A
+/// `const_assert!(DUPLICATE_THRESHOLD > 0.5)` in agave guarantees at most one
+/// version of a slot can ever cross it.
+pub const DUPLICATE_THRESHOLD: f64 = 1.0 - SWITCH_FORK_THRESHOLD - DUPLICATE_LIVENESS_THRESHOLD;
+
+/// `(total_active_stake * DUPLICATE_THRESHOLD) as u64`, the precomputed cutoff.
+/// A tally crosses the cutoff only when its distinct-voter stake is strictly
+/// greater than this value.
+pub fn threshold_stake(total_stake: u64) -> u64 {
+    (total_stake as f64 * DUPLICATE_THRESHOLD) as u64
+}
 
 /// Frozen stake and authorized-voter identity for one vote account in an epoch.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -212,6 +235,12 @@ mod tests {
 
     fn context(epoch: Epoch, stake: u64) -> EpochStakeContext {
         EpochStakeContext::new(epoch, vec![record(1, stake, 11)]).unwrap()
+    }
+
+    #[test]
+    fn duplicate_threshold_matches_agave_cutoff() {
+        assert_eq!(threshold_stake(100), 52);
+        assert_eq!(threshold_stake(101), 52);
     }
 
     #[test]

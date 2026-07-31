@@ -334,6 +334,9 @@ lib/
                          schema-v8 state envelope (checksum covers serialized state, not segment contents); periodic
                          COW generations (default threshold 512 slot IDs) make unclean restart safe and bounded.
     src/encode.rs        Lean bm delta record (56-byte header + data, NO legacy AccountHash / write_version).
+  epoch/               Dependency-leaf epoch domain (componentization Phase 1-A): validated immutable
+                       EpochStakeRecord/Context values, the COW epoch catalog + deterministic fingerprint,
+                       and the single pinned duplicate-threshold cutoff. No other bm crate, ledger, or SVM.
   shred/               TVU substrate + repair + resident shred ring. bm_shred::spawn(...) → (ShredStage, Receiver<SlotComplete>).
     src/socket.rs        bind_tvu: multi-bind UDP (SO_REUSEPORT, one socket per receiver thread).
     src/receiver.rs      solana_streamer receiver bridge: 1 ms coalesce → bounded EvictingSender (drop-oldest).
@@ -367,12 +370,16 @@ lib/
                          descendant's). A prior exact-slot (slot,hash) 52% tally WEDGED mainnet (newest votes
                          spread across adjacent slots) — see docs/design/vote-driven-fork-choice.md. Shared
                          Arc<Mutex<>> between the feed and repair (here to avoid a dep cycle).
-    src/vote_tally.rs    threshold_stake (52% DUPLICATE_THRESHOLD) + SlotConfirm (agave VoteStakeTracker), shared
-                         by fork_choice's gate AND bm_replay::oracle. Cutoff defined once here. NOTE: the two
+    src/vote_tally.rs    SlotConfirm (agave VoteStakeTracker), shared by fork_choice's gate AND
+                         bm_replay::oracle; the 52% threshold_stake cutoff is defined once in bm-epoch. NOTE: the two
                          consumers feed it differently-verified votes — fork choice gets a verified gossip
                          supplement but still counts raw, execution-unverified descendant-block harvest votes
                          (audit P0-2); the oracle counts only successfully executed replay votes.
   replay/              SVM replay over the snapshot store. Drives solana-svm directly (no litesvm). See "Replay fidelity".
+    src/ports.rs         Replay-owned lightweight synchronous contracts (`bm-replay[ports]`): exact logical
+                         state/account-reader and transaction-executor capabilities; no block/ack DTO before P0-10.
+    src/kernel.rs        Crate-private Phase-2 compatibility shell: the sole selected-block execution call used by
+                         live feed + ReplayHarness. Current concrete mutation semantics remain until Phase 4.
     src/overlay.rs       OverlayStore — hot in-memory write buffer over the mmap base+delta + a bmReplayFlush worker.
                          get() reads hot-then-W2-cache-then-base; stage_commit queues a slot (zero-lamport write =
                          delete) and invalidates the read cache for each written pubkey.

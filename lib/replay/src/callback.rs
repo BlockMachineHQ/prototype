@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use agave_feature_set::FeatureSet;
-use bm_shred::EpochStakeContext;
+use bm_epoch::EpochStakeContext;
 use solana_account::AccountSharedData;
 use solana_clock::Slot;
 use solana_precompile_error::PrecompileError;
@@ -175,7 +175,7 @@ mod tests {
         Arc::new(
             EpochStakeContext::new(
                 epoch,
-                vec![bm_shred::EpochStakeRecord {
+                vec![bm_epoch::EpochStakeRecord {
                     vote_pubkey,
                     stake,
                     authorized_voter: Pubkey::new_unique(),

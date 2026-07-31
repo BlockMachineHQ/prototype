@@ -5,6 +5,7 @@ package.version = "0.1.0"
 package.edition = "2024"
 
 [workspace.dependencies]
+bm-epoch = { path = "lib/epoch" }
 bm-gossip = { path = "lib/gossip" }
 bm-metrics = { path = "lib/metrics" }
 bm-shred = { path = "lib/shred" }

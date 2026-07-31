@@ -54,8 +54,9 @@ use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
 
 use ::metrics::counter;
+use bm_epoch::EpochStakeCatalog;
+use bm_shred::ForkChoice;
 use bm_shred::fork_choice::HARVEST_WINDOW;
-use bm_shred::{EpochStakeCatalog, ForkChoice};
 use solana_clock::Slot;
 use solana_gossip::cluster_info::ClusterInfo;
 use solana_gossip::crds::Cursor;
@@ -254,7 +255,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    use bm_shred::{EpochStakeContext, EpochStakeRecord};
+    use bm_epoch::{EpochStakeContext, EpochStakeRecord};
     use solana_clock::Epoch;
     use solana_epoch_schedule::EpochSchedule;
     use solana_hash::Hash;

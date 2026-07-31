@@ -54,7 +54,7 @@ pub(crate) struct ManifestEpochSource {
     artifact_refs: Mutex<BTreeMap<Epoch, [u8; 32]>>,
     artifact_dir: PathBuf,
     epoch_schedule: EpochSchedule,
-    epoch_stake_catalog: bm_shred::EpochStakeCatalog,
+    epoch_stake_catalog: bm_epoch::EpochStakeCatalog,
     /// The live shred-sigverify leader schedule handle (hot-swappable).
     slot_pubkeys: bm_shred::SharedSlotPubkeys,
 }
@@ -70,7 +70,7 @@ pub(crate) fn attach_epoch_source(
     restored_epoch_artifacts: &BTreeMap<Epoch, EpochArtifact>,
     extract_dir: &Path,
     epoch_schedule: EpochSchedule,
-    epoch_stake_catalog: bm_shred::EpochStakeCatalog,
+    epoch_stake_catalog: bm_epoch::EpochStakeCatalog,
     slot_pubkeys: bm_shred::SharedSlotPubkeys,
 ) -> Result<(), String> {
     driver.set_epoch_source(Arc::new(ManifestEpochSource {
@@ -213,14 +213,14 @@ impl bm_replay::EpochSource for ManifestEpochSource {
                              has no authorized voter"
                         )
                     })?;
-                Ok(bm_shred::EpochStakeRecord {
+                Ok(bm_epoch::EpochStakeRecord {
                     vote_pubkey: *vote_pubkey,
                     stake: *stake,
                     authorized_voter,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let context = bm_shred::EpochStakeContext::new(epoch, records)
+        let context = bm_epoch::EpochStakeContext::new(epoch, records)
             .map_err(|error| format!("build generated epoch {epoch} stake context: {error}"))?;
         if context.total_stake().get() != stats.total_effective_stake {
             return Err(format!(

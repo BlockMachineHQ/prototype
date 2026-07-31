@@ -17,6 +17,7 @@ default = ["jemalloc"]
 jemalloc = ["dep:jemallocator"]
 
 [dependencies]
+bm-epoch = { workspace = true }
 bm-gossip = { workspace = true }
 bm-metrics = { workspace = true }
 bm-replay = { workspace = true }

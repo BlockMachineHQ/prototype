@@ -48,14 +48,10 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use bm_epoch::{EpochStakeCatalog, EpochStakeContext, EpochStakeRecord, threshold_stake};
 use solana_clock::Slot;
 use solana_epoch_schedule::EpochSchedule;
 use solana_pubkey::Pubkey;
-
-use crate::{
-    epoch::{EpochStakeCatalog, EpochStakeContext, EpochStakeRecord},
-    vote_tally::threshold_stake,
-};
 
 /// How many slots above the replay frontier (the fork-choice root) votes are
 /// harvested/accepted each pass. A vote for slot S lands in its descendants

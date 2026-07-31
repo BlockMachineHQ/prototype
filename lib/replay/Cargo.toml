@@ -3,79 +3,156 @@ name = "bm-replay"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["kernel"]
+ports = [
+    "dep:bm-epoch",
+    "dep:solana-account",
+    "dep:solana-clock",
+    "dep:solana-hash",
+    "dep:solana-pubkey",
+    "dep:solana-rent",
+]
+kernel = [
+    "ports",
+    "dep:agave-feature-set",
+    "dep:agave-precompiles",
+    "dep:agave-reserved-account-keys",
+    "dep:bincode",
+    "dep:blake3",
+    "dep:bm-shred",
+    "dep:bm-store",
+    "dep:crossbeam-channel",
+    "dep:metrics",
+    "dep:rand",
+    "dep:rayon",
+    "dep:serde",
+    "dep:solana-address-lookup-table-interface",
+    "dep:solana-bpf-loader-program",
+    "dep:solana-builtins",
+    "dep:solana-compute-budget",
+    "dep:solana-compute-budget-instruction",
+    "dep:solana-compute-budget-program",
+    "dep:solana-entry",
+    "dep:solana-epoch-rewards",
+    "dep:solana-epoch-rewards-hasher",
+    "dep:solana-epoch-schedule",
+    "dep:solana-feature-gate-interface",
+    "dep:solana-fee",
+    "dep:solana-fee-structure",
+    "dep:solana-hard-forks",
+    "dep:solana-inflation",
+    "dep:solana-instruction",
+    "dep:solana-last-restart-slot",
+    "dep:solana-lattice-hash",
+    "dep:solana-leader-schedule",
+    "dep:solana-loader-v3-interface",
+    "dep:solana-message",
+    "dep:solana-nonce",
+    "dep:solana-nonce-account",
+    "dep:solana-precompile-error",
+    "dep:solana-program-runtime",
+    "dep:solana-runtime-transaction",
+    "dep:solana-sdk-ids",
+    "dep:solana-sha256-hasher",
+    "dep:solana-slot-hashes",
+    "dep:solana-slot-history",
+    "dep:solana-stake-interface",
+    "dep:solana-svm",
+    "dep:solana-svm-callback",
+    "dep:solana-svm-feature-set",
+    "dep:solana-svm-transaction",
+    "dep:solana-svm-type-overrides",
+    "dep:solana-syscalls",
+    "dep:solana-system-interface",
+    "dep:solana-system-program",
+    "dep:solana-system-transaction",
+    "dep:solana-sysvar",
+    "dep:solana-transaction",
+    "dep:solana-transaction-context",
+    "dep:solana-transaction-error",
+    "dep:solana-vote",
+    "dep:solana-vote-program",
+    "dep:solana-zk-elgamal-proof-program",
+    "dep:solana-zk-token-proof-program",
+    "dep:thiserror",
+    "dep:tracing",
+]
+
 [dependencies]
-bm-shred = { workspace = true }
-bm-store = { workspace = true }
+bm-epoch = { workspace = true, optional = true }
+bm-shred = { workspace = true, optional = true }
+bm-store = { workspace = true, optional = true }
 
-agave-feature-set = { workspace = true }
-agave-precompiles = { workspace = true }
-agave-reserved-account-keys = { workspace = true }
-solana-syscalls = { workspace = true }
-solana-precompile-error = { workspace = true }
-solana-feature-gate-interface = { workspace = true }
-solana-account = { workspace = true }
-solana-address-lookup-table-interface = { workspace = true }
-solana-bpf-loader-program = { workspace = true }
-solana-builtins = { workspace = true }
-solana-clock = { workspace = true }
-solana-compute-budget = { workspace = true }
-solana-compute-budget-instruction = { workspace = true }
-solana-compute-budget-program = { workspace = true }
-solana-fee = { workspace = true }
-solana-entry = { workspace = true }
-solana-epoch-rewards = { workspace = true }
-solana-epoch-rewards-hasher = { workspace = true }
-solana-epoch-schedule = { workspace = true }
-solana-fee-structure = { workspace = true }
-solana-hash = { workspace = true }
-solana-hard-forks = { workspace = true }
-solana-inflation = { workspace = true }
-solana-instruction = { workspace = true }
+agave-feature-set = { workspace = true, optional = true }
+agave-precompiles = { workspace = true, optional = true }
+agave-reserved-account-keys = { workspace = true, optional = true }
+solana-syscalls = { workspace = true, optional = true }
+solana-precompile-error = { workspace = true, optional = true }
+solana-feature-gate-interface = { workspace = true, optional = true }
+solana-account = { workspace = true, optional = true }
+solana-address-lookup-table-interface = { workspace = true, optional = true }
+solana-bpf-loader-program = { workspace = true, optional = true }
+solana-builtins = { workspace = true, optional = true }
+solana-clock = { workspace = true, optional = true }
+solana-compute-budget = { workspace = true, optional = true }
+solana-compute-budget-instruction = { workspace = true, optional = true }
+solana-compute-budget-program = { workspace = true, optional = true }
+solana-fee = { workspace = true, optional = true }
+solana-entry = { workspace = true, optional = true }
+solana-epoch-rewards = { workspace = true, optional = true }
+solana-epoch-rewards-hasher = { workspace = true, optional = true }
+solana-epoch-schedule = { workspace = true, optional = true }
+solana-fee-structure = { workspace = true, optional = true }
+solana-hash = { workspace = true, optional = true }
+solana-hard-forks = { workspace = true, optional = true }
+solana-inflation = { workspace = true, optional = true }
+solana-instruction = { workspace = true, optional = true }
 # Core-BPF migration (wip-epoch Phase 3): loader-v3 account state synthesis.
-solana-loader-v3-interface = { workspace = true }
+solana-loader-v3-interface = { workspace = true, optional = true }
 # SlotLeader (identity + vote address) for the SIMD-0232 fee-collector path.
-solana-leader-schedule = { workspace = true }
-solana-lattice-hash = { workspace = true }
-solana-last-restart-slot = { workspace = true }
-solana-message = { workspace = true }
-solana-nonce = { workspace = true }
-solana-nonce-account = { workspace = true }
-solana-program-runtime = { workspace = true }
-solana-pubkey = { workspace = true }
-solana-rent = { workspace = true }
-solana-runtime-transaction = { workspace = true }
-solana-sdk-ids = { workspace = true }
-solana-slot-hashes = { workspace = true }
-solana-slot-history = { workspace = true }
-solana-stake-interface = { workspace = true }
-solana-svm = { workspace = true }
-solana-svm-callback = { workspace = true }
-solana-svm-feature-set = { workspace = true }
-solana-svm-transaction = { workspace = true }
-solana-svm-type-overrides = { workspace = true }
-solana-sysvar = { workspace = true }
-solana-system-interface = { workspace = true }
-solana-system-program = { workspace = true }
-solana-system-transaction = { workspace = true }
-solana-transaction = { workspace = true }
-solana-transaction-context = { workspace = true }
-solana-transaction-error = { workspace = true }
-solana-vote = { workspace = true }
-solana-vote-program = { workspace = true }
-solana-zk-elgamal-proof-program = { workspace = true }
-solana-zk-token-proof-program = { workspace = true }
+solana-leader-schedule = { workspace = true, optional = true }
+solana-lattice-hash = { workspace = true, optional = true }
+solana-last-restart-slot = { workspace = true, optional = true }
+solana-message = { workspace = true, optional = true }
+solana-nonce = { workspace = true, optional = true }
+solana-nonce-account = { workspace = true, optional = true }
+solana-program-runtime = { workspace = true, optional = true }
+solana-pubkey = { workspace = true, optional = true }
+solana-rent = { workspace = true, optional = true }
+solana-runtime-transaction = { workspace = true, optional = true }
+solana-sdk-ids = { workspace = true, optional = true }
+solana-slot-hashes = { workspace = true, optional = true }
+solana-slot-history = { workspace = true, optional = true }
+solana-stake-interface = { workspace = true, optional = true }
+solana-svm = { workspace = true, optional = true }
+solana-svm-callback = { workspace = true, optional = true }
+solana-svm-feature-set = { workspace = true, optional = true }
+solana-svm-transaction = { workspace = true, optional = true }
+solana-svm-type-overrides = { workspace = true, optional = true }
+solana-sysvar = { workspace = true, optional = true }
+solana-system-interface = { workspace = true, optional = true }
+solana-system-program = { workspace = true, optional = true }
+solana-system-transaction = { workspace = true, optional = true }
+solana-transaction = { workspace = true, optional = true }
+solana-transaction-context = { workspace = true, optional = true }
+solana-transaction-error = { workspace = true, optional = true }
+solana-vote = { workspace = true, optional = true }
+solana-vote-program = { workspace = true, optional = true }
+solana-zk-elgamal-proof-program = { workspace = true, optional = true }
+solana-zk-token-proof-program = { workspace = true, optional = true }
 
-solana-sha256-hasher = { workspace = true }
+solana-sha256-hasher = { workspace = true, optional = true }
 
-bincode = { workspace = true }
-blake3 = { workspace = true }
-serde = { workspace = true }
-crossbeam-channel = { workspace = true }
-metrics = { workspace = true }
-rand = { workspace = true }
-rayon = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
+bincode = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+crossbeam-channel = { workspace = true, optional = true }
+metrics = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Local Collector for asserting fatal-path metric emission (Backlog #5) via

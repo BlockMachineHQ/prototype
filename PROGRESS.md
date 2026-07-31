@@ -11,6 +11,49 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 **Last updated:** 2026-07-31.
 
+**Componentized replay now has an isolated ports surface and one compatibility
+kernel call seam (2026-07-31; Phases 1-partial/2 compatibility).** A ports-only
+`bm-replay` tree is 69 rendered lines versus the Phase 0 kernel baseline's 3,120
+and excludes concrete store/shred, ledger, SVM/runtime, channels, metrics, and
+Rayon. Typed contracts preserve exact modification slots, complete zero-lamport
+poststates, unique parent-checked block deltas, deferred signature verification,
+ordered successful votes, exact rent/E+1 stakes, and the 151-entry blockhash
+window. The live feed and `ReplayHarness` now exclusively call a crate-private
+`ReplayKernel::execute_block`; current incremental mutation, oracle, seal, and
+root ordering are unchanged. The fixed digest passes widths 1, 2, and the
+auto-sized production width; post-split/shell deterministic soak cycles pass;
+final gates are 5 ports, 123 replay, and 271 workspace tests plus all-target
+check and clippy `-D warnings`. Block/ack DTOs remain withheld for P0-10, and no
+Phase 4 atomic-apply claim is made ->
+[evidence](docs/reports/2026-07-31-componentized-replay-ports-kernel-shell.md),
+[plan](docs/design/componentized-replay.md).
+
+**Componentized replay Phase 1-A is implemented under an explicit operator
+ordering override (2026-07-31; local deterministic evidence only).** After a
+200-execution Phase 0 test soak passed, immutable epoch stake records, validated
+contexts, the COW catalog, deterministic fingerprints, and the one 52% cutoff
+helper moved verbatim from `bm-shred` into new dependency-leaf `bm-epoch`.
+Focused `bm-epoch` tests pass 11/11; its normal tree contains no other bm crate,
+`solana-ledger`, or `solana-svm`; the final gate passes 266 workspace tests,
+all-target check, and workspace clippy `-D warnings`. This does not satisfy
+Backlog #36, authorize the remote dirty store, or advance any promotion gate ->
+[evidence](docs/reports/2026-07-31-componentized-replay-phase1-epoch-leaf.md),
+[plan](docs/design/componentized-replay.md).
+
+**Componentized replay Phase 0 now has its first deterministic golden seam
+(2026-07-31; characterization only).** The literal current `replay_slot` path is
+captured at execution widths 1 and 2 with a fixed canonical-semantic digest over
+the bank hash, decoded unsealed replay checkpoint state, successful-vote output,
+and final account state; a real mixed SVM entry separately pins normalized
+success, executed-rollback, and fees-only-rollback effects, writable prestates,
+successful indices, loaded-account inputs, and fee/signature totals. The
+isolated clean replay check was 141.80 s;
+the final local gates pass 265 workspace tests, all-target check, and workspace
+clippy `-D warnings`. This changes no production path and does not authorize
+structural work ahead of Backlog #36 without an explicit ordering override ->
+[evidence](docs/reports/2026-07-31-componentized-replay-phase0-characterization.md),
+[plan](docs/design/componentized-replay.md).
+
 **The proposed componentized replay architecture now has an explicit evolution
 envelope (2026-07-31; documentation only).** One `ReplayKernel` remains a
 single-lineage state machine: `execute_block` stages the complete child in
@@ -670,7 +713,7 @@ non-blocking integration follow-ups; items 34–37 are active)**
   vote-stake map, and checkpoint artifact refs to agave's
   `MAX_LEADER_SCHEDULE_STAKES = 5` window (bank.rs:243, 2399-2407); the resume
   loader skips-and-deletes refs below the bound so pruning cannot wedge an
-  unclean restart (`bin/bm/src/epoch_source.rs`, `lib/shred/src/epoch.rs`).
+  unclean restart (`bin/bm/src/epoch_source.rs`, `lib/epoch/src/lib.rs`).
   Startup/restored raw-map normalization is tracked separately in item 31
 - [x] 27. M5: the SVM stake context is now keyed by agave's unconditional
   `epoch + 1` read (bank.rs:5277-5284) at construction and at every boundary;
@@ -809,7 +852,23 @@ non-blocking integration follow-ups; items 34–37 are active)**
   in their owning components and `bin/bm`.
   Focused store/shred/SVM/epoch/oracle builds must exclude unrelated bm
   implementations. Migrate through golden comparisons and delete all temporary
-  adapters before cutover -> [plan](docs/design/componentized-replay.md).
+  adapters before cutover. **Phase 0 characterization foundation added
+  2026-07-31:** fixed canonical-semantic selected-block digest at execution
+  widths 1 and 2 plus direct mixed SVM normalized-effect coverage; broader
+  terminal, adverse completion-order, nonempty-vote, oracle, and seal fixtures
+  remain. **Phase 1-A implemented 2026-07-31 under an explicit operator ordering
+  override:** new dependency-leaf `bm-epoch` owns immutable stake records,
+  contexts/catalog/fingerprints, and the shared duplicate cutoff; 11 focused and
+  266 workspace tests pass, and its focused tree excludes every bm crate,
+  `solana-ledger`, and `solana-svm`. **Ports/Phase 2 compatibility added the same
+  day:** ports-only replay excludes all concrete implementations and the live
+  feed plus harness share one private kernel operation; block/ack DTOs remain
+  blocked on P0-10 and current mutation is not yet transactional. Backlog #36
+  remains open ->
+  [plan](docs/design/componentized-replay.md),
+  [Phase 0 evidence](docs/reports/2026-07-31-componentized-replay-phase0-characterization.md),
+  [Phase 1-A evidence](docs/reports/2026-07-31-componentized-replay-phase1-epoch-leaf.md),
+  [ports/kernel evidence](docs/reports/2026-07-31-componentized-replay-ports-kernel-shell.md).
 
 ## Promotion gates (wip → main)
 

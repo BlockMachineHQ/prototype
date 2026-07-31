@@ -1075,6 +1075,7 @@ dependencies = [
  "agave-feature-set",
  "bincode",
  "blake3",
+ "bm-epoch",
  "bm-gossip",
  "bm-metrics",
  "bm-replay",
@@ -1123,6 +1124,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bm-epoch"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "serde",
+ "solana-clock",
+ "solana-epoch-schedule",
+ "solana-hash",
+ "solana-pubkey 4.2.0",
+ "solana-sha256-hasher",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "bm-gossip"
 version = "0.1.0"
 dependencies = [
@@ -1151,6 +1166,7 @@ dependencies = [
  "agave-reserved-account-keys",
  "bincode",
  "blake3",
+ "bm-epoch",
  "bm-metrics",
  "bm-shred",
  "bm-store",
@@ -1223,6 +1239,7 @@ name = "bm-shred"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "bm-epoch",
  "crossbeam-channel",
  "lazy-lru",
  "metrics",
@@ -1239,7 +1256,6 @@ dependencies = [
  "solana-net-utils",
  "solana-packet",
  "solana-pubkey 4.2.0",
- "solana-sha256-hasher",
  "solana-signature",
  "solana-signer",
  "solana-streamer",
