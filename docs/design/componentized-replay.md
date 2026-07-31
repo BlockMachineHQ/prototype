@@ -91,8 +91,10 @@ policy, and cross-component ordering.
 The v0.1 production path is one **committed lineage**, where "committed" means
 accepted by bm's local selection and logical-application protocol. It is not a
 Solana commitment claim. A `ReplayKernel` instance owns exactly one lineage. It
-may privately execute the next child, but its parent checkpoint and
-`ReplayState` frontier advance only when that child is explicitly applied.
+uses private working state while executing the next child, but this is an
+internal transactional mechanism: the public v0.1 operation returns only after
+the child has been logically applied. Its parent checkpoint and `ReplayState`
+frontier advance together or neither advances.
 
 The selected `ReplayBlock -> AppliedBlock -> ReplayApplied` path defined below
 is the committed lane. A future fork-aware speculative path must use a distinct
@@ -217,7 +219,7 @@ The component-level decisions are:
 | shred selection -> coordinator | Bounded channel | Capacity-one, byte-bounded, reliable `ReplayBlock` transfer |
 | coordinator -> shred selection | Bounded channel | Capacity-one, reliable `ReplayApplied` acknowledgement |
 | coordinator -> store publisher | Bounded channel | Item-and-byte-bounded checkpoint/generation candidates with typed service failure |
-| coordinator -> replay kernel | Concrete direct call | `preflight_block`, private execution, then explicit logical apply on the composed single-lineage kernel |
+| coordinator -> replay kernel | Concrete direct call | `preflight_block`, then one `execute_block` transaction returning `AppliedBlock` |
 | replay/coordinator -> epoch | Concrete direct call + immutable snapshots | Synchronous transition calculation/publication; epoch-scoped reader views |
 | coordinator -> oracle | Concrete direct call | Reconcile in executed-block order before checkpoint acceptance and acknowledgement |
 | epoch -> SVM/shred/oracle | Immutable snapshots | Frozen execution stakes, leaders, and vote weights atomically installed between blocks |
@@ -239,9 +241,9 @@ where code crosses a crate boundary.
 
 ## Replay boundary
 
-The kernel privately evaluates one caller-selected complete child against one
-exact parent lineage, then advances that lineage only through explicit logical
-application:
+The kernel evaluates one caller-selected complete child against one exact parent
+lineage using private internal working state, then returns only after logical
+application succeeds:
 
 ```text
 ReplayBlock
@@ -253,25 +255,28 @@ ReplayBlock
   -> ordered effect commitment
   -> slot finalization
   -> lattice and bank hash
-  -> ExecutedBlock
+  -> private complete child transition
   -> logical account-state application through ReplayState
   -> install child lineage state
   -> AppliedBlock
 ```
 
-Preflight and execution leave the kernel's parent checkpoint and the external
-`ReplayState` frontier unchanged. `ExecutedBlock` owns the complete private
-child transition. `apply_executed_block` first asks `ReplayState` to publish the
-all-or-nothing account delta; after that succeeds, installing the already-built
-in-kernel child state is infallible. A failed state apply is fatal to that kernel
-instance and does not advance either side of the boundary.
+Before logical application, all account writes, sysvars, status-cache changes,
+bank-hash state, epoch state, and runtime lineage remain in kernel-local working
+state; unrelated `ReplayState` readers continue to see the parent. Once the
+complete child transition and net account delta are built, `execute_block`
+asks `ReplayState` to publish the delta all-or-nothing. After that succeeds,
+installing the already-built in-kernel child state is mechanically infallible:
+an ownership move/state flip with no allocation, serialization, callback,
+validation, or other fallible work.
 
-After successful private execution the kernel is in a pending-child state. It
-cannot preflight or execute a sibling until that child is applied; execution
-failure, abandonment, or apply failure makes that kernel instance unusable.
-Future sibling speculation therefore starts independent sessions from the same
-parent before any of them execute, then promotes the selected whole session
-rather than transplanting effects between mutable runtimes.
+Execution or state-apply failure is fatal to that kernel instance and advances
+neither parent frontier. There is no public pending-child handle,
+`ExecutedBlock`, or separate apply operation in v0.1. Those APIs would add stale,
+wrong-kernel, duplicate-apply, and abandonment states without a current caller.
+Future sibling speculation instead starts independent sessions from the same
+parent and may introduce a separate candidate-result contract when that concrete
+feature is designed.
 
 ### Input
 
@@ -305,24 +310,6 @@ semantics, and bank state. The name deliberately does not contain `confirmed`,
 ### Output
 
 ```rust,ignore
-pub struct ExecutedBlock {
-    pub id: BlockId,
-    pub slot: Slot,
-    pub parent_slot: Slot,
-    pub bank_hash: Hash,
-    pub checkpoint: ReplayCheckpoint,
-    pub successful_votes: Vec<ExecutedVote>,
-    pub stats: ExecutionStats,
-    pub notices: Vec<ReplayNotice>,
-    // Private child-lineage state and the owned ReplayStateUpdate are omitted.
-}
-```
-
-`ExecutedBlock` means verification, execution, and freeze succeeded into private
-child state. It does not mean logically applied, fork-gated, oracle-reconciled,
-persisted, or durable, and it is not sent across the selected-block channel.
-
-```rust,ignore
 pub struct AppliedBlock {
     pub id: BlockId,
     pub slot: Slot,
@@ -335,10 +322,11 @@ pub struct AppliedBlock {
 }
 ```
 
-`AppliedBlock` means the private execution result and its complete net account
-delta now form the kernel's logically visible committed lineage. It still does
-not mean oracle-reconciled, accepted for generation publication, durable, or a
-Solana commitment level.
+`AppliedBlock` means verification, execution, freeze, and all-or-nothing logical
+application succeeded, so the complete net account delta and child kernel state
+now form the logically visible committed lineage. It still does not mean
+oracle-reconciled, accepted for generation publication, durable, or a Solana
+commitment level.
 
 ## Replay state port
 
@@ -568,7 +556,7 @@ where
 {
     state: Arc<S>,
     executor: E,
-    // Exact parent lineage; private child state is not installed until apply.
+    // Exact parent lineage; per-call child working state remains internal.
 }
 ```
 
@@ -587,8 +575,7 @@ independently scheduled components, so their active boundary is a channel.
 bm-shred receive/FEC/window/repair/52%-selection
   -> bounded ReplayBlock channel
   -> bin/bm coordinator
-  -> ReplayKernel::preflight_block / execute_preflighted_block
-  -> ReplayKernel::apply_executed_block
+  -> ReplayKernel::preflight_block / execute_block
   -> bounded ReplayApplied channel
   -> bm-shred root/prune
 ```
@@ -942,8 +929,7 @@ loop {
         }
         BlockPreflight::CleanHalt(reason) => return Ok(reason.into()),
     };
-    let executed = kernel.execute_preflighted_block(prepared, replay_resources)?;
-    let applied = kernel.apply_executed_block(executed)?;
+    let applied = kernel.execute_block(prepared, replay_resources)?;
     let reconciliation = oracle.observe(
         applied.slot,
         applied.bank_hash,
@@ -969,8 +955,9 @@ loop {
 
 The acknowledgement point is after all of these synchronous steps succeed:
 
-1. private replay execution/freeze and explicit logical
-   `ReplayState::apply_block`, producing `AppliedBlock`;
+1. internal replay execution/freeze and all-or-nothing logical
+   `ReplayState::apply_block`, completed by `execute_block` before it returns
+   `AppliedBlock`;
 2. epoch reference and replay checkpoint composition;
 3. `bm-oracle` observation with no mismatch;
 4. store publication-controller acceptance of the complete checkpoint candidate.
@@ -1042,8 +1029,6 @@ versioned ReplayBlock tape
   + MemoryReplayState
   + DeterministicExecutor
   -> ReplayKernel
-  -> ExecutedBlock
-  -> apply
   -> exact AppliedBlock bank hashes/checkpoints
 ```
 
@@ -1129,11 +1114,15 @@ Acceptance: ports compile independently and no production behavior changes.
 ### Phase 2: extract the synchronous replay kernel
 
 - Move the selected-block execution body out of `feed.rs` into
-  `ReplayKernel`'s private execute plus explicit apply operations.
+  a `ReplayKernel::execute_block` compatibility shell.
 - Keep the existing concrete store and SVM path behind temporary in-crate
   adapters.
 - Make production feed and `ReplayHarness` delegate to the same kernel.
 - Pass caller-owned verification and execution pools.
+
+This phase establishes one production API but preserves the current mutation
+mechanism behind its adapter. It does not claim that child working state is yet
+isolated from `OverlayStore`; that semantic cutover belongs to Phase 4.
 
 Acceptance: golden outputs and failure behavior are unchanged at pool widths 1,
 2, and production width.
@@ -1156,10 +1145,17 @@ Acceptance: old and new entry effects, block state, and bank hashes match; focus
 - Route executor reads through overlay-then-parent `AccountReader`.
 - Produce one net block delta.
 - Preserve commit-before-scheduler-release and first/last-write behavior.
+- Keep every child-lineage mutation in private kernel working state until the
+  complete transition is built, then call the temporary concrete state adapter's
+  all-or-nothing logical apply before returning `AppliedBlock`.
+- Make post-apply child installation infallible and make every execution/apply
+  failure terminal for the kernel instance.
 - Add `MemoryReplayState` for tests and benchmarks.
 
 Acceptance: account read/write transcripts and bank hashes match the current
-path under adverse execution completion orders.
+path under adverse execution completion orders; external state remains at the
+parent during working-state execution, and kernel/state frontiers advance
+together or neither advances.
 
 ### Phase 5: swap the store dependency edge
 
@@ -1299,8 +1295,8 @@ cargo tree -d
 - Status-cache duplicate behavior.
 - Blockhash and nonce windows.
 - Straight-through versus restarted bank hashes.
-- Private execution does not advance kernel or `ReplayState` frontiers; apply
-  advances both or neither.
+- Internal child working state does not advance kernel or `ReplayState`
+  frontiers; `execute_block` returns only after both advance or neither does.
 - Epoch transition and active reward restart.
 - Generated epoch artifact identity.
 - Boundary preflight publishes required epoch state before window take/account
@@ -1342,7 +1338,7 @@ pool widths, and correctness digest for every benchmark. Compare:
 | Ports feature pulls heavy kernel dependencies | Make kernel-only dependencies optional; assert with `cargo tree` |
 | Executor trait becomes a mirror of Agave internals | Expose only current call-site capabilities and one associated prepared type |
 | Current-slot move changes visibility | Golden read/write transcripts and adverse completion-order tests |
-| Private execution accidentally advances the parent or accepts a sibling | Explicit ready/pending/applied kernel states; a pending child is the only legal next apply |
+| Internal execution accidentally exposes a partial child | Kernel-local working state; one `execute_block` transaction returns only after all-or-nothing apply and infallible child install |
 | Program cache is recreated per block | Long-lived `SvmExecutor`; preserve processor/cache lineage |
 | Feature configuration skews across callbacks/runtime | Build one immutable `EpochExecutionConfig` per epoch |
 | Account error becomes absence | Typed/latching error path; discard all effects and halt |
@@ -1369,8 +1365,8 @@ pool widths, and correctness digest for every benchmark. Compare:
   produce?
 - `bm-store`: what parent account state exists, and how is a complete next state
   represented and recovered?
-- `bm-replay`: what exact private child transition results from executing the
-  offered block, and what must be applied to advance one lineage?
+- `bm-replay`: what exact applied child state advances the one committed lineage
+  after internally staging the offered block?
 - `bm-oracle`: does stake-weighted vote evidence exactly reconcile a computed
   bank hash?
 - `bin/bm`: how are components connected, scheduled, supervised, persisted, and

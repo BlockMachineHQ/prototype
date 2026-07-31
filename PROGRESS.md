@@ -13,12 +13,13 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 **The proposed componentized replay architecture now has an explicit evolution
 envelope (2026-07-31; documentation only).** One `ReplayKernel` remains a
-single-lineage state machine: private execution produces `ExecutedBlock`, while
-only explicit all-or-nothing logical application produces `AppliedBlock` and
-advances bm's selected committed lineage. The existing `ReplayBlock` /
+single-lineage state machine: `execute_block` stages the complete child in
+internal working state and returns `AppliedBlock` only after all-or-nothing
+logical application advances both kernel and state frontiers. There is no public
+`ExecutedBlock`/apply protocol in v0.1. The existing `ReplayBlock` /
 `ReplayApplied` links are committed-lane-only; future fork-aware speculation is
 described as bounded ephemeral sessions above the single-version store, not as
-v0.1 support or a new backlog item. The Alpenglow clean halt is now a typed
+v0.1 support or a new backlog item. The Alpenglow clean halt is a typed
 cross-component unsupported protocol transition rather than an epoch-only
 reason. No runtime behavior, capability, checkbox, branch state, or promotion
 gate changes -> [plan](docs/design/componentized-replay.md).
