@@ -10,6 +10,7 @@ compact live-status page.
 
 ## 2026-07-31
 
+- **Clarified the componentized replay evolution boundary** — one kernel instance now explicitly owns one lineage, private execution produces an unapplied `ExecutedBlock`, and only all-or-nothing logical application produces `AppliedBlock`; the selected-block/acknowledgement path is the bm-selected committed lane, future fork-aware speculation remains bounded ephemeral sessions above the single-version store rather than v0.1 support, and Alpenglow is a typed cross-component unsupported protocol transition rather than an epoch-only halt -> [plan](../design/componentized-replay.md), [current status](../../PROGRESS.md)
 - **Planned replay componentization around `bm-svm`, `bm-epoch`, and `bm-oracle`** — `bm-replay` becomes a generic selected-block kernel with only logical state and transaction execution as static hot-path traits; dependency-leaf `bm-epoch`, synchronous `bm-oracle`, and kernel orchestration use concrete calls plus immutable snapshots, while independently scheduled selected-block/acknowledgement and coalescing byte-bounded publication links use caller-hosted channels; selection solely owns fork choice and `bin/bm` keeps publication ordering, composition, resources, supervision, and persistence policy, with golden parity and focused dependency assertions gating cutover -> [plan](../design/componentized-replay.md), Backlog #37
 
 ## 2026-07-27
