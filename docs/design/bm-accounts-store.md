@@ -202,7 +202,7 @@ ever shows up on a long run).
 The store redesign does **not** touch replay fidelity. The bank hash is the accounts
 lattice over account **values**, not storage layout, so storage layout does not
 change `bm_bankhash_mismatched_total`. The vote oracle
-(`lib/replay/src/oracle.rs`) checks bank hashes among oracle-reconciled slots
+(`lib/oracle/src/lib.rs`) checks bank hashes among oracle-reconciled slots
 (P0-1); it does not validate fork-choice vote inputs or close P0-2.
 
 ## Disk budget (measured on the host)

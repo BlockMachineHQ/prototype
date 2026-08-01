@@ -11,6 +11,18 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 **Last updated:** 2026-08-01.
 
+**Componentized replay Phase 8A is locally complete; Phase 8 is not complete
+(2026-08-01).** Dependency-leaf `bm-oracle` now owns typed exact-hash vote tally,
+pending/reconciled state, explicit retention, stats, and canonical checkpoints.
+Retroactive mismatch preserves predecessor retention ordering and prevents
+checkpoint/acknowledgement while retaining typed poison failure context. The
+transitional replay coordinator still invokes the oracle and owns composition;
+main-owned synchronous orchestration is Phase 8B. The local gate passes 341
+workspace tests plus strict lint, and the resolved oracle tree excludes replay,
+store, SVM, and shred implementations ->
+[Phase 8A evidence](docs/reports/2026-08-01-componentized-replay-phase8a-oracle.md),
+[plan](docs/design/componentized-replay.md).
+
 **Componentized replay Phase 7A is locally complete and host-smoked; Phase 7 is
 not complete (2026-08-01).** Dependency-leaf `bm-epoch` now owns live stake/VAT
 state, pure ordered reward effects, leader derivation, and canonical generated
@@ -140,7 +152,7 @@ solely in the **Promotion gates (wip → main)** matrix below.
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `a6d0682` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The full former `wip-epoch` Tower-era line is integrated; that branch/ref and worktree are retired.** Exact `a6d0682` matched 1004→1005, clean-reopened, then a fresh baseline exact-reconciled manifest-seeded 1006→1007. The latter run OOMed before its attended clean restart or generated/restored 1007→1008 target; checkpoint pressure and base-absent delta tombstones are now attributed for `wip-oom` implementation → [terminal OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md), Backlog #34/#36. |
-| `wip-mod` | `0855185` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Phase 7A epoch-domain extraction passes locally and startup/clean-reopen host smoke; Phase 7 is not complete.** Final deterministic Phase 6 remediation passes, but its fresh host run failed loud on disk exhaustion before replay, so P0-10 remains open → [Phase 7A](docs/reports/2026-08-01-componentized-replay-phase7a-epoch-domain.md), [host smoke](docs/reports/2026-08-01-componentized-replay-phase7a-host-smoke.md), Backlog #11/#37. |
+| `wip-mod` | this Phase 8A extraction over `9307539` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Phase 7A is host-smoked and Phase 8A passes locally; neither full cutover is complete.** The next atomic change moves epoch/oracle/checkpoint orchestration to main. Phase 6's fresh host run failed loud before replay on disk exhaustion, so P0-10 remains open → [Phase 8A](docs/reports/2026-08-01-componentized-replay-phase8a-oracle.md), [Phase 7A host](docs/reports/2026-08-01-componentized-replay-phase7a-host-smoke.md), Backlog #11/#37. |
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `archive/core-hardening` | `e6cfb84` | 4.1.1 | **Archived unmerged hardening reference.** Preserves the H0 design/status commit, H1a's six malformed-state regression tests, and the explicitly unvalidated H1b follow-on. No dedicated worktree; none of this work is included in `wip`. |
 | `archive/spec-replayer-attempt-1` | `f30f71d` | — | **Archived attempt 1.** Preserves the full stacked prototype: confirmed-stream milestone `c2934cd` plus 19 processed-replay/StakesCache experiment commits. Reference only; do not merge wholesale; salvage list in audit §6. |

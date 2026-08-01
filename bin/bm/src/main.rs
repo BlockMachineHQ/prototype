@@ -94,7 +94,7 @@ enum CoordinatorError {
     #[error("selection acknowledgement receiver disconnected while coordinator was live")]
     AppliedDisconnected,
     #[error("coordinator processing failed: {0}")]
-    Process(String),
+    Process(#[source] bm_replay::CoordinatorProcessError),
 }
 
 fn send_applied(
@@ -915,7 +915,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         },
     )
     .map_err(|error| {
-        mark_service_fatal(&exit, &fatal, "coordinator_init");
+        let reason = match &error {
+            bm_replay::CoordinatorInitError::OracleCheckpoint(_) => "oracle_checkpoint",
+            bm_replay::CoordinatorInitError::OracleMismatch(_) => "bank_hash_mismatch",
+            bm_replay::CoordinatorInitError::Other(_) => "coordinator_init",
+        };
+        mark_service_fatal(&exit, &fatal, reason);
         format!("initialize replay coordinator: {error}")
     })?;
     let coordinator_exit = exit.clone();
@@ -1774,7 +1779,16 @@ fn classify_coordinator_exit(
                 CoordinatorError::AppliedDisconnected => {
                     "coordinator_selection_ack_link_disconnected"
                 }
-                CoordinatorError::Process(_) => "coordinator_error",
+                CoordinatorError::Process(
+                    bm_replay::CoordinatorProcessError::OracleMismatch { .. }
+                    | bm_replay::CoordinatorProcessError::OracleMismatchAndPoison { .. },
+                ) => "bank_hash_mismatch",
+                CoordinatorError::Process(
+                    bm_replay::CoordinatorProcessError::OracleCheckpoint(_),
+                ) => "oracle_checkpoint",
+                CoordinatorError::Process(bm_replay::CoordinatorProcessError::Other(_)) => {
+                    "coordinator_error"
+                }
             };
             tracing::error!(%error, "replay coordinator required service failed");
             mark_service_fatal(exit, fatal, reason);

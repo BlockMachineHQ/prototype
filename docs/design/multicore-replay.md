@@ -75,7 +75,7 @@ account post-states, fees, and signature counts to executing them sequentially i
 entry order. bm's bank hash is a pure function of those post-states + fees +
 signature count (`lib/replay/src/bankhash.rs`), and the accounts-lattice mix is
 homomorphic/commutative over disjoint accounts, so the computed hash is unchanged.
-The vote oracle (`lib/replay/src/oracle.rs`) gives a free, bit-exact, per-slot
+The vote oracle (`lib/oracle/src/lib.rs`) gives a free, bit-exact, per-slot
 check: any divergence halts within seconds, so each step is self-validating on a
 live mainnet run.
 

@@ -399,7 +399,7 @@ execution-verified.
   `bm_votelistener_{drained,sigverify_failed,parse_failed,unauthorized,unsupported_epoch,applied,out_of_window,heartbeat}_total`.
   The launch-smoke evidence is the
   [2026-07-14 verified gossip-vote report](../reports/2026-07-14-verified-gossip-vote-smoke.md).
-- **`lib/replay/src/oracle.rs`.** `vote_bank_hash_versioned` — ALT-free vote
+- **`lib/oracle/src/lib.rs`.** `vote_bank_hash_versioned` — ALT-free vote
   extraction from a raw `VersionedTransaction` (votes carry the vote account in
   static keys; v0 vote txs are skipped as a documented approximation).
 - **`lib/shred/src/repair.rs` + `bin/bm/src/main.rs`.** Steady-state repair and

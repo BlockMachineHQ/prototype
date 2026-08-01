@@ -365,9 +365,8 @@ lib/
     src/selection.rs     One-writer identity-qualified subtree choice + stop-and-wait ReplayBlock/ReplayApplied.
                          Raw descendant harvest weights exact lineage but remains execution-unverified (P0-2);
                          verified gossip votes are bounded/deferred and repair reads immutable snapshots.
-    src/vote_tally.rs    SlotConfirm (agave VoteStakeTracker), shared by fork_choice's gate AND
-                         bm_replay::oracle; the 52% threshold_stake cutoff is defined once in bm-epoch. NOTE: the two
-                         consumers feed it differently-verified votes — fork choice still counts raw,
+    src/fork_choice.rs   Identity-qualified subtree gate. It and bm-oracle own distinct tallies but share the
+                         52% threshold_stake cutoff defined once in bm-epoch. Fork choice still counts raw,
                          execution-unverified descendant-block harvest votes (audit P0-2); the oracle counts
                          only successfully executed replay votes.
   replay/              SVM replay over the snapshot store. Drives solana-svm directly (no litesvm). See "Replay fidelity".

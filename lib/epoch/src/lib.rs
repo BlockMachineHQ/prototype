@@ -10,7 +10,7 @@ pub mod rewards;
 pub mod stakes;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     num::NonZeroU64,
     sync::{Arc, RwLock},
 };
@@ -40,52 +40,6 @@ pub const DUPLICATE_THRESHOLD: f64 = 1.0 - SWITCH_FORK_THRESHOLD - DUPLICATE_LIV
 /// greater than this value.
 pub fn threshold_stake(total_stake: u64) -> u64 {
     (total_stake as f64 * DUPLICATE_THRESHOLD) as u64
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct HashTally {
-    voted: BTreeSet<Pubkey>,
-    stake: u64,
-}
-
-/// Agave `VoteStakeTracker` reduced to one slot and shared by consumers without
-/// creating a replay/shred dependency edge.
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct SlotConfirm {
-    tallies: BTreeMap<Hash, HashTally>,
-    confirmed: Option<Hash>,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VoteOutcome {
-    pub counted: bool,
-    pub newly_confirmed: bool,
-    pub new_candidate_hash: bool,
-}
-
-impl SlotConfirm {
-    pub fn confirmed(&self) -> Option<Hash> {
-        self.confirmed
-    }
-
-    pub fn add(&mut self, voter: Pubkey, hash: Hash, stake: u64, threshold: u64) -> VoteOutcome {
-        let already_confirmed = self.confirmed.is_some();
-        let new_candidate_hash = !self.tallies.is_empty() && !self.tallies.contains_key(&hash);
-        let tally = self.tallies.entry(hash).or_default();
-        let counted = tally.voted.insert(voter);
-        if counted {
-            tally.stake = tally.stake.saturating_add(stake);
-        }
-        let newly_confirmed = !already_confirmed && counted && tally.stake > threshold;
-        if newly_confirmed {
-            self.confirmed = Some(hash);
-        }
-        VoteOutcome {
-            counted,
-            newly_confirmed,
-            new_candidate_hash,
-        }
-    }
 }
 
 /// Frozen stake and authorized-voter identity for one vote account in an epoch.

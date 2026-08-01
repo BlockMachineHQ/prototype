@@ -1168,6 +1168,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "bm-oracle"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "blake3",
+ "bm-epoch",
+ "serde",
+ "serde_json",
+ "solana-clock",
+ "solana-epoch-schedule",
+ "solana-hash",
+ "solana-pubkey 4.2.0",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "bm-replay"
 version = "0.1.0"
 dependencies = [
@@ -1178,6 +1194,7 @@ dependencies = [
  "blake3",
  "bm-epoch",
  "bm-metrics",
+ "bm-oracle",
  "crossbeam-channel",
  "metrics",
  "rand 0.9.5",

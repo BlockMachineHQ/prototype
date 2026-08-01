@@ -31,8 +31,6 @@ mod fees;
 #[cfg(feature = "kernel")]
 mod locks;
 #[cfg(feature = "kernel")]
-mod oracle;
-#[cfg(feature = "kernel")]
 mod rewards;
 #[cfg(feature = "kernel")]
 mod scheduler;
@@ -50,8 +48,9 @@ pub use driver::{
 };
 #[cfg(feature = "kernel")]
 pub use feed::{
-    BLOCK_ID_CHECKPOINT_SECTION, CoordinatorHooks, CoordinatorOutcome, ReplayCoordinator,
-    ReplayHarness, StoreHealth, decode_block_ref, encode_block_ref,
+    BLOCK_ID_CHECKPOINT_SECTION, CoordinatorHooks, CoordinatorInitError, CoordinatorOutcome,
+    CoordinatorProcessError, ReplayCoordinator, ReplayHarness, StoreHealth, decode_block_ref,
+    encode_block_ref,
 };
 #[cfg(feature = "kernel")]
 pub use stakes::{

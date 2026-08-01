@@ -16,6 +16,7 @@ ports = [
 ]
 kernel = [
     "ports",
+    "dep:bm-oracle",
     "dep:agave-feature-set",
     "dep:agave-reserved-account-keys",
     "dep:bincode",
@@ -60,6 +61,7 @@ kernel = [
 
 [dependencies]
 bm-epoch = { workspace = true, optional = true }
+bm-oracle = { workspace = true, optional = true }
 
 agave-feature-set = { workspace = true, optional = true }
 agave-reserved-account-keys = { workspace = true, optional = true }

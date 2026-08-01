@@ -1,0 +1,18 @@
+[package]
+name = "bm-oracle"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bincode = { workspace = true }
+blake3 = { workspace = true }
+bm-epoch = { workspace = true }
+serde = { workspace = true }
+solana-clock = { workspace = true }
+solana-hash = { workspace = true, features = ["serde"] }
+solana-pubkey = { workspace = true, features = ["serde"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+solana-epoch-schedule = { workspace = true }
