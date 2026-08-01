@@ -11,23 +11,27 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 **Last updated:** 2026-08-01.
 
-**Componentized replay Phases 7 and 8 are deterministically complete; exact-host
-smoke is pending (2026-08-01).** Main now owns provenance-bound public-kernel
-preflight, atomic five-context epoch artifact/catalog/shred publication,
+**Componentized replay Phases 7 and 8 are deterministically complete and their
+bounded exact-host lifecycle smoke passes (2026-08-01).** Main now owns
+provenance-bound public-kernel preflight, atomic five-context epoch
+artifact/catalog/shred publication,
 synchronous oracle reconciliation, complete checkpoint composition/admission,
 and exact acknowledgement ordering. Post-publication failures are fatal; forward
 restore requires every paired section; generated execution state is canonically
 bound and bounded. The public production fixture crosses seven generated
 boundaries and eight clean restarts with exact hashes. The local gate passes 355
 workspace tests, strict check/clippy, release build, rustfmt, dashboard parse, and
-diff checks. Compile-disabled transitional feed/coordinator code remains Phase 10
-cleanup ->
+diff checks. Exact `4b1a3a3` reached phase 9 twice, restored paired epoch/oracle
+state, and clean-checkpointed twice with no fatal, dirty, or poison state; the
+stale fixture completed no child, so live execution/reconciliation remains open.
+Compile-disabled transitional feed/coordinator code remains Phase 10 cleanup ->
 [cutover evidence](docs/reports/2026-08-01-componentized-replay-phase7b8b-cutover.md),
 [plan](docs/design/componentized-replay.md).
 
 **Componentized replay Phase 6 has passed final deterministic remediation, but is
-not closed (2026-08-01; exact-candidate host execution/reopen pending).** Snapshot and checkpoint roots
-now carry a complete Tower `BlockRef`; the coordinator validates parent slot and
+not closed (2026-08-01; exact-candidate live execution/reconciliation pending).**
+Snapshot and checkpoint roots now carry a complete Tower `BlockRef`; the
+coordinator validates parent slot and
 BlockId before kernel entry and persists the committed child identity. Fixed-FEC,
 cluster-version-qualified identity storage spills under RAM pressure, bounds one
 primary plus 11 alternate BlockIds per slot, evicts rejected versions' unshared FEC
@@ -141,7 +145,7 @@ solely in the **Promotion gates (wip → main)** matrix below.
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `a6d0682` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The full former `wip-epoch` Tower-era line is integrated; that branch/ref and worktree are retired.** Exact `a6d0682` matched 1004→1005, clean-reopened, then a fresh baseline exact-reconciled manifest-seeded 1006→1007. The latter run OOMed before its attended clean restart or generated/restored 1007→1008 target; checkpoint pressure and base-absent delta tombstones are now attributed for `wip-oom` implementation → [terminal OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md), Backlog #34/#36. |
-| `wip-mod` | this Phase 7B/8B cutover over `b7bdf04` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Phases 7/8 complete deterministically; exact-host smoke pending.** Main owns epoch/oracle/checkpoint/ack ordering; seven generated boundaries and eight restarts are exact. Phase 10 cleanup, Phase 6/P0-10 live replay, and final cold validation remain open → [cutover](docs/reports/2026-08-01-componentized-replay-phase7b8b-cutover.md), Backlog #11/#37. |
+| `wip-mod` | `4b1a3a3` Phase 7B/8B cutover | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Phases 7/8 complete deterministically; bounded exact-host lifecycle smoke passes.** Main owns epoch/oracle/checkpoint/ack ordering; seven generated boundaries and eight deterministic restarts are exact. The stale host fixture reached phase 9 and clean-reopened but completed no child. Phase 10 cleanup, Phase 6/P0-10 live replay, and final cold validation remain open → [cutover](docs/reports/2026-08-01-componentized-replay-phase7b8b-cutover.md), Backlog #11/#37. |
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `archive/core-hardening` | `e6cfb84` | 4.1.1 | **Archived unmerged hardening reference.** Preserves the H0 design/status commit, H1a's six malformed-state regression tests, and the explicitly unvalidated H1b follow-on. No dedicated worktree; none of this work is included in `wip`. |
 | `archive/spec-replayer-attempt-1` | `f30f71d` | — | **Archived attempt 1.** Preserves the full stacked prototype: confirmed-stream milestone `c2934cd` plus 19 processed-replay/StakesCache experiment commits. Reference only; do not merge wholesale; salvage list in audit §6. |
@@ -149,12 +153,17 @@ solely in the **Promotion gates (wip → main)** matrix below.
 
 ## NOW
 
-**Phase 7A passed its short host startup/reopen smoke; no bm process is running
-(2026-08-01).** Exact `0855185` opened an isolated schema-10 root, restored
-epoch-owned state/leaders, reached phase 5 twice, accepted repair responses with
-zero insert drops/prefetch faults/fatal flags, and clean-checkpointed twice. The
-stale fixture completed no block, so this is wiring/lifecycle evidence only ->
-[host smoke](docs/reports/2026-08-01-componentized-replay-phase7a-host-smoke.md).
+**The Phase 7B/8B cutover passed its bounded exact-binary startup and clean-reopen
+host smoke; no bm process is running (2026-08-01).** Exact `4b1a3a3` binary
+`6aea2ee7…75a6` opened isolated schema-10 bank `435527447`, restored the paired
+epoch/oracle checkpoint, and reached phase 9 twice under Jito ingress plus repair.
+Both SIGINT exits clean-checkpointed rc=0; the second reopen took 3.260 seconds,
+and no fatal flag, bounded-link failure, dirty marker, or poison marker was
+observed. Executed and durable frontiers stayed at the stale bank, with oracle
+state `1 computed = 0 reconciled + 1 pending`, `mismatched=0`; no child completed,
+so execution, reconciliation, boundary publication, catch-up, tip-hold, and
+advanced-restart gates remain open ->
+[cutover + host smoke](docs/reports/2026-08-01-componentized-replay-phase7b8b-cutover.md).
 
 The final Phase 6 cold attempt streamed a fresh snapshot
 until the 341-GB disk runway exhausted at 62.9%; typed decode failure propagated
@@ -953,20 +962,22 @@ non-blocking integration follow-ups; items 34–37 are active)**
   views, and authoritative rescans replace replay's shred coupling; focused
   adverse-path tests initially passed; follow-up review found correctness and
   resource gaps that are now remediated with renewed local gates passing. The exact
-  `ReplayBlock` now carries `solana-entry::Entry`, whose transitive runtime stack
-  reopens the focused ports dependency gate until a lean exact wire-neutral entry
-  DTO replaces it. An isolated exact-binary host smoke passed schema-10 startup,
-  phase-5 composition, clean checkpoint, and clean reopen but executed no child
-  because its snapshot was about 985k slots stale. Phase 6 remains open pending
-  executed/reconciled live slots and duplicate-version evidence. Current mutation
-  is not yet the target transactional kernel, and
+  replay-entry DTO now keeps `solana-entry` and its runtime support out of the
+  focused ports tree. Phases 7/8 then moved epoch/oracle/persistence ordering into
+  main and passed the deterministic cutover plus an exact-binary phase-9 startup
+  and clean-reopen smoke. The isolated stale fixture executed no child because its
+  snapshot was about one million slots behind. Phase 6 remains open pending
+  executed/reconciled live slots and duplicate-version evidence; Phase 10 retains
+  transitional adapter deletion. Current mutation is not yet the target
+  transactional kernel, and
   Backlog #36 remains open ->
   [plan](docs/design/componentized-replay.md),
   [Phase 0 evidence](docs/reports/2026-07-31-componentized-replay-phase0-characterization.md),
   [Phase 1-A evidence](docs/reports/2026-07-31-componentized-replay-phase1-epoch-leaf.md),
   [ports/kernel evidence](docs/reports/2026-07-31-componentized-replay-ports-kernel-shell.md),
   [Phase 6 candidate evidence](docs/reports/2026-08-01-componentized-replay-phase6-block-identity.md),
-  [Phase 6 host smoke](docs/reports/2026-08-01-componentized-replay-phase6-host-smoke.md).
+  [Phase 6 host smoke](docs/reports/2026-08-01-componentized-replay-phase6-host-smoke.md),
+  [Phase 7B/8B cutover](docs/reports/2026-08-01-componentized-replay-phase7b8b-cutover.md).
 
 ## Promotion gates (wip → main)
 
