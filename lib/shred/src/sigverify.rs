@@ -23,7 +23,7 @@ use std::{
 };
 
 use ::metrics::{counter, gauge};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
 use lazy_lru::LruCache;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_clock::Slot;
@@ -37,6 +37,7 @@ use crate::metrics::{
     SIGVERIFY_FORWARD_DROPPED, SIGVERIFY_HEARTBEAT, SIGVERIFY_NO_LEADER, SIGVERIFY_PACKETS,
     SIGVERIFY_SLOT_PUBKEYS,
 };
+use crate::{ShredServiceError, ShredServiceExit};
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const LOG_CADENCE: Duration = Duration::from_secs(5);
@@ -277,7 +278,7 @@ mod tests {
 
 pub struct ShredSigverify {
     pub downstream: Receiver<PacketBatch>,
-    pub thread: JoinHandle<()>,
+    pub thread: JoinHandle<Result<ShredServiceExit, ShredServiceError>>,
 }
 
 pub fn spawn(
@@ -317,7 +318,7 @@ fn run(
         >,
     >,
     exit: Arc<AtomicBool>,
-) {
+) -> Result<ShredServiceExit, ShredServiceError> {
     let mut last_log = Instant::now();
 
     // Hoist metric handles once (registry lookup here, not per packet); per-event
@@ -349,7 +350,12 @@ fn run(
         let mut batch = match inbox.recv_timeout(RECV_TIMEOUT) {
             Ok(b) => b,
             Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) if exit.load(Ordering::Acquire) => {
+                return Ok(ShredServiceExit::Shutdown);
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(ShredServiceError::InputDisconnected);
+            }
         };
 
         // Skip the rayon roundtrip when sigverify can't possibly succeed — the
@@ -364,8 +370,15 @@ fn run(
                     pkt.meta_mut().set_discard(true);
                 }
             }
-            if downstream.try_send(batch).is_err() {
-                m_forward_dropped.increment(1);
+            match downstream.try_send(batch) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => m_forward_dropped.increment(1),
+                Err(TrySendError::Disconnected(_)) if exit.load(Ordering::Acquire) => {
+                    return Ok(ShredServiceExit::Shutdown);
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err(ShredServiceError::OutputDisconnected);
+                }
             }
             continue;
         }
@@ -391,8 +404,16 @@ fn run(
 
         // Best-effort forward — drop on full; sigverify is the expensive step, no
         // point queueing further.
-        if downstream.try_send(batch).is_err() {
-            m_forward_dropped.increment(1);
+        match downstream.try_send(batch) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => m_forward_dropped.increment(1),
+            Err(TrySendError::Disconnected(_)) if exit.load(Ordering::Acquire) => {
+                return Ok(ShredServiceExit::Shutdown);
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(ShredServiceError::OutputDisconnected);
+            }
         }
     }
+    Ok(ShredServiceExit::Shutdown)
 }

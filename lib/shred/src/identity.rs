@@ -13,7 +13,9 @@ use std::{
     path::Path,
 };
 
-use bm_replay::ports::{BlockId, BlockRef, ReplayBlock, ReplayBudgetError, ReplayByteBudget};
+use bm_replay::ports::{
+    BlockId, BlockRef, ReplayBlock, ReplayBudgetError, ReplayByteBudget, ReplayEntry,
+};
 use solana_clock::Slot;
 use solana_entry::entry::{Entry, MaxDataShredsLen};
 use solana_hash::Hash;
@@ -90,6 +92,14 @@ pub enum IdentityError {
     Recovery(String),
     #[error("identity spill I/O failed: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl IdentityError {
+    /// An insert that reaches either condition has no retained copy of the
+    /// arriving shred and therefore no bounded exact-version retry authority.
+    pub(crate) fn requires_fatal_insert_shutdown(&self) -> bool {
+        matches!(self, Self::SpillBudget { .. } | Self::Io(_))
+    }
 }
 
 pub struct IdentityIndex {
@@ -1055,7 +1065,7 @@ fn payload_len(payload: &StoredPayload) -> usize {
 fn decode_entries(
     payloads: Vec<Vec<u8>>,
     completed: impl IntoIterator<Item = u32>,
-) -> Result<Vec<Entry>, IdentityError> {
+) -> Result<Vec<ReplayEntry>, IdentityError> {
     let completed: BTreeSet<u32> = completed.into_iter().collect();
     let mut entries = Vec::new();
     let mut range = Vec::new();
@@ -1067,7 +1077,7 @@ fn decode_entries(
                 .map_err(|error| IdentityError::EntryDecode(error.to_string()))?;
             let decoded = <WincodeVec<Entry, MaxDataShredsLen>>::deserialize(&bytes)
                 .map_err(|error| IdentityError::EntryDecode(error.to_string()))?;
-            entries.extend(decoded);
+            entries.extend(decoded.into_iter().map(replay_entry));
             range.clear();
         }
     }
@@ -1075,6 +1085,14 @@ fn decode_entries(
         Ok(entries)
     } else {
         Err(IdentityError::EntryDecode("unterminated data set".into()))
+    }
+}
+
+pub(crate) fn replay_entry(entry: Entry) -> ReplayEntry {
+    ReplayEntry {
+        num_hashes: entry.num_hashes,
+        hash: entry.hash,
+        transactions: entry.transactions,
     }
 }
 
@@ -1173,6 +1191,8 @@ mod tests {
             id: b_id,
         };
         let budget = lease_budget();
+        let a_entries = a_entries.into_iter().map(replay_entry).collect::<Vec<_>>();
+        let b_entries = b_entries.into_iter().map(replay_entry).collect::<Vec<_>>();
         assert_eq!(index.lease(a, &budget).unwrap().entries.as_ref(), a_entries);
         assert_eq!(index.lease(b, &budget).unwrap().entries.as_ref(), b_entries);
         assert!(complete.iter().all(|version| {
@@ -1205,6 +1225,7 @@ mod tests {
             index.insert(shred.payload(), &rs).unwrap();
         }
 
+        let expected = expected.into_iter().map(replay_entry).collect::<Vec<_>>();
         assert_eq!(index.rescan_complete()[0].block, block);
         assert_eq!(
             index
@@ -1245,6 +1266,7 @@ mod tests {
         }
         let retained = index.retained_bytes();
         let budget = lease_budget();
+        let expected = expected.into_iter().map(replay_entry).collect::<Vec<_>>();
         assert_eq!(
             index.lease(block, &budget).unwrap().entries.as_ref(),
             expected
@@ -1338,6 +1360,35 @@ mod tests {
             .unwrap();
         assert_eq!(index.spilled_bytes(), 0);
         assert_eq!(index.spill.metadata().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn terminal_spill_pressure_has_no_bounded_repair_authority() {
+        let (data, _, _) = make_shreds(101, 100, Hash::new_unique(), entries(1, 1024));
+        assert!(data.len() > 1, "fixture must have a terminal precursor");
+        let terminal = data.last().unwrap();
+        let block_id = BlockId::new(terminal.merkle_root().unwrap());
+        let mut index = identity(1);
+        index.spill_limit = data[..data.len() - 1]
+            .iter()
+            .map(|shred| shred.payload().len() as u64)
+            .sum();
+        let rs = ReedSolomonCache::default();
+        for shred in &data[..data.len() - 1] {
+            index.insert(shred.payload(), &rs).unwrap();
+        }
+
+        let error = index.insert(terminal.payload(), &rs).unwrap_err();
+        assert!(matches!(error, IdentityError::SpillBudget { .. }));
+        assert!(error.requires_fatal_insert_shutdown());
+        assert!(index.rescan_complete().is_empty());
+        assert!(
+            index
+                .repair_targets(DATA_SHREDS_PER_FEC_BLOCK)
+                .iter()
+                .all(|target| target.block_id != block_id),
+            "failed terminal shred must not manufacture repair authority"
+        );
     }
 
     #[test]

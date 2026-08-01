@@ -22,7 +22,6 @@ mod vote_listener;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -98,6 +97,39 @@ enum CoordinatorError {
     Process(String),
 }
 
+fn send_applied(
+    applied: &crossbeam_channel::Sender<bm_replay::ports::ReplayApplied>,
+    mut ack: bm_replay::ports::ReplayApplied,
+    exit: &AtomicBool,
+    depth: &::metrics::Gauge,
+    disconnected_live: &::metrics::Counter,
+    disconnected_shutdown: &::metrics::Counter,
+) -> Result<bool, CoordinatorError> {
+    loop {
+        match applied.send_timeout(ack, Duration::from_millis(100)) {
+            Ok(()) => {
+                depth.set(applied.len() as f64);
+                return Ok(true);
+            }
+            Err(crossbeam_channel::SendTimeoutError::Timeout(pending)) => {
+                depth.set(applied.len() as f64);
+                if exit.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                ack = pending;
+            }
+            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
+                if exit.load(Ordering::Acquire) {
+                    disconnected_shutdown.increment(1);
+                    return Ok(false);
+                }
+                disconnected_live.increment(1);
+                return Err(CoordinatorError::AppliedDisconnected);
+            }
+        }
+    }
+}
+
 fn forward_prefilter_max(tip: Slot, frontier: Slot) -> Slot {
     tip.saturating_add(FORWARD_TIP_MARGIN)
         .max(frontier.saturating_add(FORWARD_TIP_MARGIN))
@@ -112,6 +144,114 @@ const SPOOL_TIP_WAIT: Duration = Duration::from_secs(60);
 /// Cadence of the spool window slider (prefilter root/max tracking the gossip
 /// tip). Matches the retired RPC tip tracker's 1 s poll.
 const SPOOL_WINDOW_SLIDE_INTERVAL: Duration = Duration::from_secs(1);
+const BOOTSTRAP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, thiserror::Error)]
+enum SpoolFailure {
+    #[error("spool shred service {service:?} returned prematurely")]
+    ShredPremature { service: bm_shred::ShredService },
+    #[error("spool shred service {service:?} failed: {source}")]
+    Shred {
+        service: bm_shred::ShredService,
+        #[source]
+        source: bm_shred::ShredServiceError,
+    },
+    #[error("spool shred service {service:?} panicked: {panic}")]
+    ShredPanic {
+        service: bm_shred::ShredService,
+        panic: String,
+    },
+    #[error("spool tip proxy returned prematurely")]
+    TipPremature,
+    #[error("spool tip proxy panicked: {0}")]
+    TipPanic(String),
+    #[error("spool window slider panicked: {0}")]
+    WindowSliderPanic(String),
+}
+
+enum BootstrapEvent {
+    Manifest(bm_snapshot::CapturedManifest),
+    FetchFinished,
+    Shutdown,
+    SpoolFailed(SpoolFailure),
+}
+
+struct BootstrapWorker<T> {
+    handle: Option<JoinHandle<T>>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl<T> BootstrapWorker<T> {
+    fn new(handle: JoinHandle<T>, shutdown: Arc<AtomicBool>) -> Self {
+        Self {
+            handle: Some(handle),
+            shutdown,
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    fn join(mut self) -> std::thread::Result<T> {
+        self.handle.take().expect("bootstrap worker is live").join()
+    }
+
+    fn cancel_and_join(mut self) -> std::thread::Result<T> {
+        request_shutdown(&self.shutdown);
+        self.handle.take().expect("bootstrap worker is live").join()
+    }
+}
+
+impl<T> Drop for BootstrapWorker<T> {
+    fn drop(&mut self) {
+        request_shutdown(&self.shutdown);
+        if let Some(handle) = self.handle.take()
+            && let Err(panic) = handle.join()
+        {
+            tracing::error!(?panic, "bootstrap worker panicked during rollback");
+        }
+    }
+}
+
+fn wait_bootstrap_event<T>(
+    manifest_rx: Option<&Receiver<bm_snapshot::CapturedManifest>>,
+    fetcher: &BootstrapWorker<T>,
+    exit: &AtomicBool,
+    mut supervise_spool: impl FnMut() -> Option<SpoolFailure>,
+) -> BootstrapEvent {
+    loop {
+        if let Some(failure) = supervise_spool() {
+            return BootstrapEvent::SpoolFailed(failure);
+        }
+        if exit.load(Ordering::Acquire) {
+            return BootstrapEvent::Shutdown;
+        }
+        if let Some(manifest_rx) = manifest_rx {
+            match manifest_rx.try_recv() {
+                Ok(manifest) => return BootstrapEvent::Manifest(manifest),
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                // The fetch result owns the root cause. Wait until its typed
+                // handle is joinable rather than replacing it with disconnect.
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {}
+            }
+        }
+        if fetcher.is_finished() {
+            return BootstrapEvent::FetchFinished;
+        }
+        std::thread::sleep(BOOTSTRAP_POLL_INTERVAL);
+    }
+}
+
+fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
+    match panic.downcast::<String>() {
+        Ok(message) => *message,
+        Err(panic) => match panic.downcast::<&'static str>() {
+            Ok(message) => (*message).to_string(),
+            Err(_) => "non-string panic payload".to_string(),
+        },
+    }
+}
 
 // Replaying vote transactions makes `solana_vote_program::vote_state` log a
 // multi-KB WARN per dropped lockout — expected noise for a no-consensus replay,
@@ -134,11 +274,29 @@ fn init_tracing() {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
+fn install_signal_shutdown() -> Result<Arc<AtomicBool>, ctrlc::Error> {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let signal_shutdown = shutdown.clone();
+    // `ctrlc` installs SIGINT and SIGTERM handlers on Unix. This process-global
+    // external dependency only flips the caller-owned token; main retains all
+    // cleanup and join authority.
+    ctrlc::set_handler(move || request_shutdown(&signal_shutdown))?;
+    Ok(shutdown)
+}
+
+fn request_shutdown(shutdown: &AtomicBool) {
+    shutdown.store(true, Ordering::Release);
+}
+
 // Plain sync entry. The substrate is thread-based — gossip, snapshot
 // fetch/unpack, shred receivers, prefilter, sigverify, decode — all OS
 // threads. No tokio anywhere in this binary; `solana-net-utils` sync
 // helpers panic when called from inside a runtime.
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // First fallible process action: every later phase and worker receives this
+    // same caller-owned token, so SIGINT/SIGTERM during bootstrap or replay use
+    // one cancellation path.
+    let exit = install_signal_shutdown()?;
     let _ = dotenvy::dotenv();
     init_tracing();
     tracing::info!(
@@ -225,10 +383,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // extraction replaces db/ after dropping the empty probe.
     let _store_lifecycle_lock = bm_snapshot::lock_store_lifecycle(&extract_dir)?;
 
-    // Shared shutdown flag — created up front so the parallel-bootstrap spool
-    // threads (started during the snapshot download) and the post-store replay
-    // threads observe the same flag.
-    let exit = Arc::new(AtomicBool::new(false));
+    // The signal-owned shutdown token is preserved through bootstrap, spool,
+    // handoff, and steady state. Fatal is separate so operator shutdown remains
+    // a clean exit while required-service failure returns nonzero.
     let fatal = Arc::new(AtomicBool::new(false));
 
     // ---- Phase 1: snapshot acquisition (reuse / unpack / fetch+unpack).
@@ -301,6 +458,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // moment the full's bank manifest is captured mid-stream (it sits
         // before the huge accounts section in the tar).
         let (manifest_tx, manifest_rx) = crossbeam_channel::bounded(1);
+        let fetch_exit = exit.clone();
         let fetcher = std::thread::Builder::new()
             .name("bmSnapFetch".into())
             .spawn({
@@ -312,9 +470,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         snapshot_connect_timeout,
                         snapshot_min_peer_kbps,
                         Some(manifest_tx),
+                        fetch_exit,
                     )
                 }
             })?;
+        let fetcher = BootstrapWorker::new(fetcher, exit.clone());
 
         // Parallel bootstrap: keep gossip ALIVE (TVU reception needs the socket
         // advertised via live ContactInfo) and start spooling live turbine the
@@ -325,9 +485,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // path dodged by shutting gossip down here — an accepted cost: the
         // spool collapses the otherwise-multi-hour repair catch-up to a small
         // seed gap. A closed channel means the fetch failed before capturing a
-        // manifest; fall through and surface the fetch error from the join.
-        let spool = match manifest_rx.recv() {
-            Ok((manifest_slot, manifest_blob)) => {
+        // manifest; the typed wait joins the fetch and surfaces its root cause.
+        let mut spool = match wait_bootstrap_event(Some(&manifest_rx), &fetcher, &exit, || None) {
+            BootstrapEvent::Manifest((manifest_slot, manifest_blob)) => {
                 metrics::set_phase(metrics::Phase::Spool);
                 // Spool runs concurrently with extract → base-index →
                 // store-open; its lane stays active (closed at hand-off) so
@@ -352,12 +512,78 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     fatal.clone(),
                 )?)
             }
-            Err(_) => None,
+            BootstrapEvent::FetchFinished => {
+                let result = fetcher.join().map_err(|panic| {
+                    format!("snapshot fetch thread panicked: {}", panic_message(panic))
+                })?;
+                gossip_table.shutdown();
+                return match result {
+                    Ok(_) => Err("snapshot fetch completed without publishing its manifest".into()),
+                    Err(error) => Err(error.into()),
+                };
+            }
+            BootstrapEvent::Shutdown => {
+                let result = fetcher.cancel_and_join();
+                gossip_table.shutdown();
+                if let Err(panic) = result {
+                    return Err(format!(
+                        "snapshot fetch thread panicked during cancellation: {}",
+                        panic_message(panic)
+                    )
+                    .into());
+                }
+                return Ok(());
+            }
+            BootstrapEvent::SpoolFailed(_) => unreachable!("spool has not started"),
         };
 
-        let store = fetcher
-            .join()
-            .map_err(|_| "snapshot fetch thread panicked")??;
+        let store = match wait_bootstrap_event(None, &fetcher, &exit, || {
+            spool.as_mut().and_then(|spool| spool.supervise(&fatal))
+        }) {
+            BootstrapEvent::FetchFinished => match fetcher.join() {
+                Ok(Ok(store)) => store,
+                Ok(Err(error)) => {
+                    request_shutdown(&exit);
+                    drop(spool);
+                    return Err(error.into());
+                }
+                Err(panic) => {
+                    request_shutdown(&exit);
+                    drop(spool);
+                    return Err(format!(
+                        "snapshot fetch thread panicked: {}",
+                        panic_message(panic)
+                    )
+                    .into());
+                }
+            },
+            BootstrapEvent::Shutdown => {
+                let fetch_result = fetcher.cancel_and_join();
+                let spool_failure = spool.take().and_then(Spool::shutdown);
+                if let Some(failure) = spool_failure {
+                    return Err(failure.into());
+                }
+                if let Err(panic) = fetch_result {
+                    return Err(format!(
+                        "snapshot fetch thread panicked during cancellation: {}",
+                        panic_message(panic)
+                    )
+                    .into());
+                }
+                if fatal.load(Ordering::Acquire) {
+                    return Err("required bootstrap service requested fatal shutdown".into());
+                }
+                return Ok(());
+            }
+            BootstrapEvent::SpoolFailed(failure) => {
+                let _ = fetcher.cancel_and_join();
+                if let Some(spool) = spool.take() {
+                    let _ = spool.shutdown();
+                }
+                return Err(failure.into());
+            }
+            BootstrapEvent::Manifest(_) => unreachable!("manifest receiver retired"),
+        };
         (store, spool)
     };
 
@@ -420,6 +646,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Option<Arc<AtomicU64>>,
     ) = match spool {
         Some(spool) => {
+            let spool = spool.handoff()?;
             metrics::set_phase(metrics::Phase::Handoff);
             // Hand-off closes the long-running concurrent lanes (spool +
             // gossip) and the init-replay lane.
@@ -450,17 +677,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // window wide immediately at hand-off — the proxy has been running
             // since the manifest landed, so no live turbine is discarded.
             let spool_tip = spool.tip_slot.load(Ordering::Relaxed);
-            // Retire the window slider so it stops sliding the prefilter — the
-            // selection service owns the prefilter from here, tracking the tip via the
-            // same adopted proxy (docs/design/continuous-spool-to-tip.md).
-            spool.window_slider_stop.store(true, Ordering::Relaxed);
-            let window_slider_join = spool.window_slider.join();
-            window_slider_join.map_err(|error| {
-                format!("spool window slider panicked during handoff: {error:?}")
-            })?;
 
             let mut runtime = Phase5Runtime::new(exit.clone(), spool.stage);
-            runtime.stage_mut().attach_thread(spool.tip_proxy);
+            runtime.attach_tip(spool.tip_proxy);
             runtime
                 .stage()
                 .slot_pubkeys
@@ -554,7 +773,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 tip_slot.clone(),
                 exit.clone(),
             )?;
-            runtime.stage_mut().attach_thread(handle);
+            runtime.attach_tip(handle);
             tip_slot
         }
     };
@@ -637,7 +856,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let publisher = runtime.publisher_controller();
     let hooks_store = store.clone();
     let checkpoint_slot = store.checkpoint_slot();
-    let oracle_checkpoint = store.checkpoint_section("bank_hash_oracle_v2");
+    // Schema 10 has one canonical oracle section. Its blob carries its own
+    // version; a missing or differently named section is refused by coordinator
+    // initialization rather than silently forgetting pending reconciliation.
+    let oracle_checkpoint = store.checkpoint_section(bm_replay::feed::ORACLE_CHECKPOINT_SECTION);
     let health_store = store.clone();
     let health_publisher = publisher.clone();
     let coordinator = bm_replay::ReplayCoordinator::new(
@@ -697,28 +919,62 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         format!("initialize replay coordinator: {error}")
     })?;
     let coordinator_exit = exit.clone();
+    let selected_depth = ::metrics::gauge!(bm_shred::metrics::SELECTION_SELECTED_DEPTH_ITEMS);
+    let selected_disconnected_live = ::metrics::counter!(
+        bm_shred::metrics::SELECTION_SELECTED_DISCONNECTED,
+        "side" => "consumer",
+        "outcome" => "live"
+    );
+    let selected_disconnected_shutdown = ::metrics::counter!(
+        bm_shred::metrics::SELECTION_SELECTED_DISCONNECTED,
+        "side" => "consumer",
+        "outcome" => "shutdown"
+    );
+    let ack_depth = ::metrics::gauge!(bm_shred::metrics::SELECTION_ACK_DEPTH_ITEMS);
+    let ack_disconnected_live = ::metrics::counter!(
+        bm_shred::metrics::SELECTION_ACK_DISCONNECTED,
+        "side" => "producer",
+        "outcome" => "live"
+    );
+    let ack_disconnected_shutdown = ::metrics::counter!(
+        bm_shred::metrics::SELECTION_ACK_DISCONNECTED,
+        "side" => "producer",
+        "outcome" => "shutdown"
+    );
     let coordinator_thread = std::thread::Builder::new()
         .name("bmReplayCoord".into())
         .spawn(move || {
             let mut coordinator = coordinator;
             while !coordinator_exit.load(Ordering::Acquire) {
                 let block = match selected_rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(block) => block,
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                    Ok(block) => {
+                        selected_depth.set(selected_rx.len() as f64);
+                        block
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        selected_depth.set(selected_rx.len() as f64);
+                        continue;
+                    }
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                         if !coordinator_exit.load(Ordering::Acquire) {
+                            selected_disconnected_live.increment(1);
                             return Err(CoordinatorError::SelectedDisconnected);
                         }
+                        selected_disconnected_shutdown.increment(1);
                         return Ok(CoordinatorExit::Shutdown);
                     }
                 };
                 match coordinator.process(block) {
                     Ok(bm_replay::CoordinatorOutcome::Applied(ack)) => {
-                        if applied_tx.send(ack).is_err() {
-                            if coordinator_exit.load(Ordering::Acquire) {
-                                return Ok(CoordinatorExit::Shutdown);
-                            }
-                            return Err(CoordinatorError::AppliedDisconnected);
+                        if !send_applied(
+                            &applied_tx,
+                            ack,
+                            &coordinator_exit,
+                            &ack_depth,
+                            &ack_disconnected_live,
+                            &ack_disconnected_shutdown,
+                        )? {
+                            return Ok(CoordinatorExit::Shutdown);
                         }
                     }
                     Ok(bm_replay::CoordinatorOutcome::CleanHalt { slot, epoch }) => {
@@ -797,69 +1053,40 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             repair_view.clone(),
             exit.clone(),
         )?;
-        runtime.stage_mut().attach_thread(repair_thread);
+        runtime.attach_repair(repair_thread);
     }
 
-    // ---- Block until ctrl-c or an orderly/fatal replay halt.
-    let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
-    ctrlc::set_handler(move || {
-        let _ = shutdown_tx.send(());
-    })
-    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-        format!("install ctrl-c handler: {e}").into()
-    })?;
-    // Wake on ctrl-c OR a required service flipping `exit` on a fatal divergence — polling
-    // `exit` so a fatal halt routes through THIS graceful shutdown (drain flush
-    // worker + persist) instead of a raw process::exit that would discard the
-    // run's replay progress.
+    // ---- Block until SIGINT/SIGTERM or an orderly/fatal replay halt. Poll all
+    // typed required handles before interpreting the shared token so a service
+    // that requests cancellation cannot be mistaken for operator shutdown.
     let mut flush_failed_during_run = false;
     loop {
-        match shutdown_rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(()) => {
-                tracing::info!("ctrl-c received, shutting down");
-                break;
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(result) = runtime.join_finished_publisher() {
+            ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "overlay").set(1.0);
+            match result {
+                Ok(reason) => tracing::error!(?reason, "store publisher exited prematurely"),
+                Err(error) => tracing::error!(%error, "store publisher failed"),
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(result) = runtime.join_finished_publisher() {
-                    ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "overlay").set(1.0);
-                    match result {
-                        Ok(reason) => {
-                            tracing::error!(?reason, "store publisher exited prematurely")
-                        }
-                        Err(error) => tracing::error!(%error, "store publisher failed"),
-                    }
-                    flush_failed_during_run = true;
-                    break;
-                }
-                if let Err(error) = publisher.check_failure() {
-                    ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "overlay").set(1.0);
-                    tracing::error!(%error, "replay flush worker failed; shutting down");
-                    flush_failed_during_run = true;
-                    break;
-                }
-                if runtime.supervise_required(&fatal) {
-                    break;
-                }
-                if exit.load(Ordering::Relaxed) {
-                    // A required service flipped `exit`. `fatal` distinguishes a divergence
-                    // (exit non-zero below) from a clean scope-limit stop like the
-                    // epoch boundary (persist + exit zero).
-                    if fatal.load(Ordering::Relaxed) {
-                        tracing::warn!(
-                            "fatal replay halt — shutting down to persist last valid slot"
-                        );
-                    } else {
-                        tracing::info!(
-                            "replay halt (clean) — shutting down to persist last valid slot"
-                        );
-                    }
-                    break;
-                }
+            flush_failed_during_run = true;
+            break;
+        }
+        if let Err(error) = publisher.check_failure() {
+            ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "overlay").set(1.0);
+            tracing::error!(%error, "replay flush worker failed; shutting down");
+            flush_failed_during_run = true;
+            break;
+        }
+        if runtime.supervise_required(&fatal) {
+            break;
+        }
+        if exit.load(Ordering::Acquire) {
+            if fatal.load(Ordering::Acquire) {
+                tracing::warn!("fatal replay halt; shutting down to persist last valid slot");
+            } else {
+                tracing::info!("SIGINT/SIGTERM or clean replay halt received; shutting down");
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                tracing::warn!("shutdown channel disconnected, shutting down");
-                break;
-            }
+            break;
         }
     }
 
@@ -879,7 +1106,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if runtime.join_required(&fatal) {
         shutdown_failed = true;
     }
-    runtime.join_stage();
+    if runtime.join_stage(&fatal) {
+        shutdown_failed = true;
+    }
     if let Err(e) = runtime.shutdown_publisher() {
         ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "overlay").set(1.0);
         tracing::error!(%e, "replay flush worker failed");
@@ -919,19 +1148,157 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 /// slider (prefilter tracks the gossip tip), whose dedicated stop flag lets the
 /// hand-off retire it without touching the global exit.
 struct Spool {
-    gossip_table: GossipTable,
-    stage: ShredStage,
-    window: ShredWindow,
-    readiness_rx: Receiver<()>,
-    window_slider: JoinHandle<()>,
+    gossip_table: Option<GossipTable>,
+    stage: Option<ShredStage>,
+    window: Option<ShredWindow>,
+    readiness_rx: Option<Receiver<()>>,
+    window_slider: Option<JoinHandle<()>>,
     window_slider_stop: Arc<AtomicBool>,
     /// The gossip vote-tip proxy + its live tip estimate. Handed to phase 5 at
     /// hand-off (same thread keeps publishing into the same atomic), so the
     /// selection's forward window opens wide immediately — no re-warm, no discard.
-    tip_proxy: JoinHandle<()>,
+    tip_proxy: Option<JoinHandle<Result<tip::TipExit, std::convert::Infallible>>>,
     tip_slot: Arc<AtomicU64>,
     epoch_stake_catalog: bm_epoch::EpochStakeCatalog,
     snapshot_slot: Slot,
+    exit: Arc<AtomicBool>,
+}
+
+/// Typed phase-boundary transfer. The spool retains rollback ownership until
+/// this value is constructed; phase 5 then adopts every process-lifetime
+/// service handle and active port together.
+struct SpoolHandoff {
+    gossip_table: GossipTable,
+    stage: ShredStage,
+    window: ShredWindow,
+    readiness_rx: Receiver<()>,
+    tip_proxy: JoinHandle<Result<tip::TipExit, std::convert::Infallible>>,
+    tip_slot: Arc<AtomicU64>,
+    snapshot_slot: Slot,
+}
+
+impl Spool {
+    fn supervise(&mut self, fatal: &AtomicBool) -> Option<SpoolFailure> {
+        if let Some(result) = self.stage.as_mut().and_then(ShredStage::join_finished) {
+            let failure = spool_shred_failure(result, self.exit.load(Ordering::Acquire));
+            if failure.is_some() {
+                mark_service_fatal(&self.exit, fatal, "bootstrap_shred_service");
+            }
+            return failure;
+        }
+        if self.tip_proxy.as_ref().is_some_and(JoinHandle::is_finished) {
+            let result = self
+                .tip_proxy
+                .take()
+                .expect("finished spool tip proxy has a handle")
+                .join();
+            let failure = spool_tip_failure(result, self.exit.load(Ordering::Acquire));
+            if failure.is_some() {
+                mark_service_fatal(&self.exit, fatal, "bootstrap_tip_proxy");
+            }
+            return failure;
+        }
+        None
+    }
+
+    fn shutdown(mut self) -> Option<SpoolFailure> {
+        request_shutdown(&self.exit);
+        let failure = self.join_services();
+        if let Some(gossip_table) = self.gossip_table.take() {
+            gossip_table.shutdown();
+        }
+        failure
+    }
+
+    fn join_services(&mut self) -> Option<SpoolFailure> {
+        let mut failure = None;
+        if let Some(slider) = self.window_slider.take()
+            && let Err(panic) = retire_spool_slider(&self.window_slider_stop, slider)
+        {
+            failure = Some(SpoolFailure::WindowSliderPanic(panic_message(panic)));
+        }
+        if let Some(stage) = self.stage.take() {
+            for result in stage.join() {
+                failure = failure.or_else(|| spool_shred_failure(result, true));
+            }
+        }
+        if let Some(tip) = self.tip_proxy.take() {
+            let tip_failure = spool_tip_failure(tip.join(), true);
+            if failure.is_none() {
+                failure = tip_failure;
+            }
+        }
+        failure
+    }
+
+    fn handoff(mut self) -> Result<SpoolHandoff, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(slider) = self.window_slider.take() {
+            retire_spool_slider(&self.window_slider_stop, slider).map_err(|error| {
+                format!("spool window slider panicked during handoff: {error:?}")
+            })?;
+        }
+        Ok(SpoolHandoff {
+            gossip_table: self.gossip_table.take().expect("spool owns gossip"),
+            stage: self.stage.take().expect("spool owns shred stage"),
+            window: self.window.take().expect("spool owns shred window"),
+            readiness_rx: self.readiness_rx.take().expect("spool owns readiness port"),
+            tip_proxy: self.tip_proxy.take().expect("spool owns tip proxy"),
+            tip_slot: self.tip_slot.clone(),
+            snapshot_slot: self.snapshot_slot,
+        })
+    }
+}
+
+impl Drop for Spool {
+    fn drop(&mut self) {
+        let has_live_services =
+            self.stage.is_some() || self.tip_proxy.is_some() || self.window_slider.is_some();
+        if !has_live_services {
+            return;
+        }
+
+        self.exit.store(true, Ordering::Release);
+        if let Some(error) = self.join_services() {
+            tracing::error!(%error, "spool service failed during rollback");
+        }
+        if let Some(gossip_table) = self.gossip_table.take() {
+            gossip_table.shutdown();
+        }
+    }
+}
+
+fn spool_shred_failure(
+    (service, result): (bm_shred::ShredService, bm_shred::ShredServiceResult),
+    shutdown_requested: bool,
+) -> Option<SpoolFailure> {
+    match result {
+        Ok(Ok(bm_shred::ShredServiceExit::Shutdown)) if shutdown_requested => None,
+        Ok(Ok(bm_shred::ShredServiceExit::Shutdown)) => {
+            Some(SpoolFailure::ShredPremature { service })
+        }
+        Ok(Err(source)) => Some(SpoolFailure::Shred { service, source }),
+        Err(panic) => Some(SpoolFailure::ShredPanic {
+            service,
+            panic: panic_message(panic),
+        }),
+    }
+}
+
+fn spool_tip_failure(
+    result: std::thread::Result<Result<tip::TipExit, std::convert::Infallible>>,
+    shutdown_requested: bool,
+) -> Option<SpoolFailure> {
+    match result {
+        Ok(Ok(tip::TipExit::Shutdown)) if shutdown_requested => None,
+        Ok(Ok(tip::TipExit::Shutdown)) => Some(SpoolFailure::TipPremature),
+        Ok(Err(never)) => match never {},
+        Err(panic) => Some(SpoolFailure::TipPanic(panic_message(panic))),
+    }
+}
+
+fn retire_spool_slider(stop: &AtomicBool, slider: JoinHandle<()>) -> std::thread::Result<()> {
+    stop.store(true, Ordering::Release);
+    slider.join()
 }
 
 /// Bind TVU + bootstrap the spool entirely from the mid-stream manifest: the
@@ -959,16 +1326,6 @@ fn start_spool(
     exit: Arc<AtomicBool>,
     fatal: Arc<AtomicBool>,
 ) -> Result<Spool, Box<dyn std::error::Error + Send + Sync>> {
-    let window = ShredWindow::open(shreds_dir, window_config, snapshot_slot)?;
-    let (stage, readiness_rx) = bm_shred::spawn(
-        &gossip_table,
-        tvu_ingress,
-        tvu_recv_buffer_bytes,
-        window.clone(),
-        exit.clone(),
-        fatal,
-    )?;
-
     // The manifest's epoch schedule, needed before the store exists. All five
     // fields are carried verbatim in the seed; phase 2 later reloads the same
     // values from the store's EpochSchedule sysvar account (same bank).
@@ -1027,17 +1384,46 @@ fn start_spool(
         ));
     }
 
+    let window = ShredWindow::open(shreds_dir, window_config, snapshot_slot)?;
+    let (stage, readiness_rx) = bm_shred::spawn(
+        &gossip_table,
+        tvu_ingress,
+        tvu_recv_buffer_bytes,
+        window.clone(),
+        exit.clone(),
+        fatal.clone(),
+    )?;
+
     // Gossip vote-tip proxy — the only tip source (no RPC). Weighted by the
     // snapshot epoch's frozen stakes, exactly what phase 5 would seed it with
     // (`driver.epoch_stake_weights()` reads the same manifest stakes). Spawned
     // on the global exit flag: phase 5 adopts it at hand-off.
     let tip_slot = Arc::new(AtomicU64::new(0));
+    let window_slider_stop = Arc::new(AtomicBool::new(false));
+    let mut spool = Spool {
+        gossip_table: Some(gossip_table),
+        stage: Some(stage),
+        window: Some(window),
+        readiness_rx: Some(readiness_rx),
+        window_slider: None,
+        window_slider_stop: window_slider_stop.clone(),
+        tip_proxy: None,
+        tip_slot: tip_slot.clone(),
+        epoch_stake_catalog,
+        snapshot_slot,
+        exit: exit.clone(),
+    };
+    let spool_gossip = spool
+        .gossip_table
+        .as_ref()
+        .expect("spool owns gossip table");
     let tip_proxy = tip::spawn(
-        Arc::clone(&*gossip_table),
-        epoch_stake_catalog.clone(),
+        Arc::clone(&**spool_gossip),
+        spool.epoch_stake_catalog.clone(),
         tip_slot.clone(),
         exit.clone(),
     )?;
+    spool.tip_proxy = Some(tip_proxy);
 
     // Anchor the prefilter at the live tip. CRDS has been accumulating votes
     // since gossip connect, so the proxy's first poll normally lands an
@@ -1045,6 +1431,9 @@ fn start_spool(
     // (spooling blind would drop everything anyway).
     let wait_start = std::time::Instant::now();
     let tip = loop {
+        if let Some(failure) = spool.supervise(&fatal) {
+            return Err(failure.into());
+        }
         let tip = tip_slot.load(Ordering::Relaxed);
         if tip != 0 {
             break tip;
@@ -1069,6 +1458,7 @@ fn start_spool(
     // the download; replay drains it from below post-hand-off — see
     // docs/design/continuous-spool-to-tip.md.)
     let map_len = merged.len();
+    let stage = spool.stage.as_ref().expect("spool owns stage");
     stage.slot_pubkeys.replace(merged);
     stage.filter.set_root(root);
     stage.filter.set_max_slot(max_slot);
@@ -1092,9 +1482,13 @@ fn start_spool(
     // refresh — the installed map already spans the manifest's epochs.
     // Dedicated stop flag so the hand-off can retire it before selection
     // re-anchors the prefilter at S.
-    let window_slider_stop = Arc::new(AtomicBool::new(false));
     let window_slider = {
-        let filter = stage.filter.clone();
+        let filter = spool
+            .stage
+            .as_ref()
+            .expect("spool owns stage")
+            .filter
+            .clone();
         let tip_slot = tip_slot.clone();
         let stop = window_slider_stop.clone();
         std::thread::Builder::new()
@@ -1108,19 +1502,8 @@ fn start_spool(
                 }
             })?
     };
-
-    Ok(Spool {
-        gossip_table,
-        stage,
-        window,
-        readiness_rx,
-        window_slider,
-        window_slider_stop,
-        tip_proxy,
-        tip_slot,
-        epoch_stake_catalog,
-        snapshot_slot,
-    })
+    spool.window_slider = Some(window_slider);
+    Ok(spool)
 }
 
 /// Everything `run` (and the integrated boundary test) needs back from the
@@ -1151,6 +1534,8 @@ struct HostedPublisher {
 struct Phase5Runtime {
     exit: Arc<AtomicBool>,
     stage: Option<ShredStage>,
+    repair: Option<JoinHandle<Result<bm_shred::repair::RepairExit, bm_shred::repair::RepairError>>>,
+    tip: Option<JoinHandle<Result<tip::TipExit, std::convert::Infallible>>>,
     coordinator: Option<JoinHandle<Result<CoordinatorExit, CoordinatorError>>>,
     selection: Option<
         JoinHandle<
@@ -1169,6 +1554,8 @@ impl Phase5Runtime {
         Self {
             exit,
             stage: Some(stage),
+            repair: None,
+            tip: None,
             coordinator: None,
             selection: None,
             vote_listener: None,
@@ -1236,11 +1623,44 @@ impl Phase5Runtime {
         );
     }
 
+    fn attach_repair(
+        &mut self,
+        repair: JoinHandle<Result<bm_shred::repair::RepairExit, bm_shred::repair::RepairError>>,
+    ) {
+        assert!(
+            self.repair.replace(repair).is_none(),
+            "repair attached twice"
+        );
+    }
+
+    fn attach_tip(&mut self, tip: JoinHandle<Result<tip::TipExit, std::convert::Infallible>>) {
+        assert!(self.tip.replace(tip).is_none(), "tip attached twice");
+    }
+
     fn join_finished_publisher(&mut self) -> Option<Result<bm_store::PublisherExit, String>> {
         self.publisher.as_mut()?.join_finished()
     }
 
     fn supervise_required(&mut self, fatal: &AtomicBool) -> bool {
+        if let Some(result) = self.stage_mut().join_finished() {
+            return classify_shred_exit(result, &self.exit, fatal);
+        }
+        if self.repair.as_ref().is_some_and(JoinHandle::is_finished) {
+            let result = self
+                .repair
+                .take()
+                .expect("finished repair has a handle")
+                .join();
+            return classify_repair_exit(result, &self.exit, fatal);
+        }
+        if self.tip.as_ref().is_some_and(JoinHandle::is_finished) {
+            let result = self
+                .tip
+                .take()
+                .expect("finished tip proxy has a handle")
+                .join();
+            return classify_tip_exit(result, &self.exit, fatal);
+        }
         if self
             .coordinator
             .as_ref()
@@ -1278,6 +1698,12 @@ impl Phase5Runtime {
 
     fn join_required(&mut self, fatal: &AtomicBool) -> bool {
         let mut failed = false;
+        if let Some(repair) = self.repair.take() {
+            failed |= classify_repair_exit(repair.join(), &self.exit, fatal);
+        }
+        if let Some(tip) = self.tip.take() {
+            failed |= classify_tip_exit(tip.join(), &self.exit, fatal);
+        }
         if let Some(coordinator) = self.coordinator.take() {
             failed |= classify_coordinator_exit(coordinator.join(), &self.exit, fatal);
         }
@@ -1290,10 +1716,14 @@ impl Phase5Runtime {
         failed
     }
 
-    fn join_stage(&mut self) {
+    fn join_stage(&mut self, fatal: &AtomicBool) -> bool {
+        let mut failed = false;
         if let Some(stage) = self.stage.take() {
-            stage.join();
+            for result in stage.join() {
+                failed |= classify_shred_exit(result, &self.exit, fatal);
+            }
         }
+        failed
     }
 
     fn shutdown_publisher(&mut self) -> Result<bm_store::PublisherExit, String> {
@@ -1311,7 +1741,7 @@ impl Phase5Runtime {
         self.exit.store(true, Ordering::Release);
         let rollback_fatal = AtomicBool::new(false);
         self.join_required(&rollback_fatal);
-        self.join_stage();
+        self.join_stage(&rollback_fatal);
         if let Err(error) = self.shutdown_publisher() {
             tracing::error!(%error, "publisher failed during Phase 5 startup rollback");
         }
@@ -1422,9 +1852,116 @@ fn classify_vote_listener_exit(
     }
 }
 
+fn classify_shred_exit(
+    (service, result): (bm_shred::ShredService, bm_shred::ShredServiceResult),
+    exit: &AtomicBool,
+    fatal: &AtomicBool,
+) -> bool {
+    match result {
+        Ok(Ok(bm_shred::ShredServiceExit::Shutdown)) if exit.load(Ordering::Acquire) => false,
+        Ok(Ok(bm_shred::ShredServiceExit::Shutdown)) => {
+            tracing::error!(?service, "required shred service returned prematurely");
+            mark_service_fatal(
+                exit,
+                fatal,
+                match service {
+                    bm_shred::ShredService::Receiver(_) => "shred_receiver_premature_return",
+                    bm_shred::ShredService::Prefilter => "shred_prefilter_premature_return",
+                    bm_shred::ShredService::Sigverify => "shred_sigverify_premature_return",
+                    bm_shred::ShredService::Decode => "shred_decode_premature_return",
+                },
+            );
+            true
+        }
+        Ok(Err(error)) => {
+            tracing::error!(?service, %error, "required shred service failed");
+            mark_service_fatal(
+                exit,
+                fatal,
+                match service {
+                    bm_shred::ShredService::Receiver(_) => "shred_receiver_error",
+                    bm_shred::ShredService::Prefilter => "shred_prefilter_error",
+                    bm_shred::ShredService::Sigverify => "shred_sigverify_error",
+                    bm_shred::ShredService::Decode => "shred_decode_error",
+                },
+            );
+            true
+        }
+        Err(panic) => {
+            tracing::error!(?service, ?panic, "required shred service panicked");
+            mark_service_fatal(
+                exit,
+                fatal,
+                match service {
+                    bm_shred::ShredService::Receiver(_) => "shred_receiver_panic",
+                    bm_shred::ShredService::Prefilter => "shred_prefilter_panic",
+                    bm_shred::ShredService::Sigverify => "shred_sigverify_panic",
+                    bm_shred::ShredService::Decode => "shred_decode_panic",
+                },
+            );
+            true
+        }
+    }
+}
+
+fn classify_repair_exit(
+    result: std::thread::Result<
+        Result<bm_shred::repair::RepairExit, bm_shred::repair::RepairError>,
+    >,
+    exit: &AtomicBool,
+    fatal: &AtomicBool,
+) -> bool {
+    match result {
+        Ok(Ok(bm_shred::repair::RepairExit::Shutdown)) if exit.load(Ordering::Acquire) => false,
+        Ok(Ok(bm_shred::repair::RepairExit::Shutdown)) => {
+            tracing::error!("repair required service returned prematurely");
+            mark_service_fatal(exit, fatal, "repair_premature_return");
+            true
+        }
+        Ok(Err(error)) => {
+            tracing::error!(%error, "repair required service failed");
+            mark_service_fatal(exit, fatal, "repair_error");
+            true
+        }
+        Err(panic) => {
+            tracing::error!(?panic, "repair required service panicked");
+            mark_service_fatal(exit, fatal, "repair_panic");
+            true
+        }
+    }
+}
+
+fn classify_tip_exit(
+    result: std::thread::Result<Result<tip::TipExit, std::convert::Infallible>>,
+    exit: &AtomicBool,
+    fatal: &AtomicBool,
+) -> bool {
+    match result {
+        Ok(Ok(tip::TipExit::Shutdown)) if exit.load(Ordering::Acquire) => false,
+        Ok(Ok(tip::TipExit::Shutdown)) => {
+            tracing::error!("tip proxy required service returned prematurely");
+            mark_service_fatal(exit, fatal, "tip_proxy_premature_return");
+            true
+        }
+        Ok(Err(never)) => match never {},
+        Err(panic) => {
+            tracing::error!(?panic, "tip proxy required service panicked");
+            mark_service_fatal(exit, fatal, "tip_proxy_panic");
+            true
+        }
+    }
+}
+
 #[cfg(test)]
 mod service_supervision_tests {
     use super::*;
+
+    fn test_block(slot: Slot, byte: u8) -> bm_replay::ports::BlockRef {
+        bm_replay::ports::BlockRef {
+            slot,
+            id: bm_replay::ports::BlockId::new(solana_hash::Hash::new_from_array([byte; 32])),
+        }
+    }
 
     #[test]
     fn premature_selection_return_is_fatal() {
@@ -1464,6 +2001,232 @@ mod service_supervision_tests {
         assert!(classify_coordinator_exit(handle.join(), &exit, &fatal));
         assert!(exit.load(Ordering::Acquire));
         assert!(fatal.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn repair_early_return_and_panic_are_fatal() {
+        for result in [
+            std::thread::spawn(|| Ok(bm_shred::repair::RepairExit::Shutdown)).join(),
+            std::thread::spawn(
+                || -> Result<bm_shred::repair::RepairExit, bm_shred::repair::RepairError> {
+                    panic!("repair test panic")
+                },
+            )
+            .join(),
+        ] {
+            let exit = AtomicBool::new(false);
+            let fatal = AtomicBool::new(false);
+            assert!(classify_repair_exit(result, &exit, &fatal));
+            assert!(exit.load(Ordering::Acquire));
+            assert!(fatal.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn shred_stage_early_return_and_panic_are_fatal() {
+        let early = std::thread::spawn(|| Ok(bm_shred::ShredServiceExit::Shutdown)).join();
+        let panic = std::thread::spawn(
+            || -> Result<bm_shred::ShredServiceExit, bm_shred::ShredServiceError> {
+                panic!("decode test panic")
+            },
+        )
+        .join();
+        for result in [early, panic] {
+            let exit = AtomicBool::new(false);
+            let fatal = AtomicBool::new(false);
+            assert!(classify_shred_exit(
+                (bm_shred::ShredService::Decode, result),
+                &exit,
+                &fatal,
+            ));
+            assert!(exit.load(Ordering::Acquire));
+            assert!(fatal.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn shutdown_token_survives_startup_and_handoff() {
+        let startup = Arc::new(AtomicBool::new(false));
+        let spool = startup.clone();
+        let phase_five = spool.clone();
+        assert!(Arc::ptr_eq(&startup, &phase_five));
+
+        // The process-global handler calls this same signal-independent action
+        // for both SIGINT and SIGTERM; avoid sending process signals from the
+        // parallel unit-test runner.
+        request_shutdown(&startup);
+        assert!(spool.load(Ordering::Acquire));
+        assert!(phase_five.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn spool_handoff_stops_phase_local_worker_before_transfer() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            while !worker_stop.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        });
+        started_rx.recv().unwrap();
+
+        retire_spool_slider(&stop, worker).unwrap();
+        assert!(stop.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn saturated_ack_link_retains_permits_and_is_shutdown_responsive() {
+        let collector = bm_metrics::Collector::default();
+        ::metrics::with_local_recorder(&collector, || {
+            let depth = ::metrics::gauge!(bm_shred::metrics::SELECTION_ACK_DEPTH_ITEMS);
+            let disconnected_live = ::metrics::counter!(
+                bm_shred::metrics::SELECTION_ACK_DISCONNECTED,
+                "side" => "producer",
+                "outcome" => "live"
+            );
+            let disconnected_shutdown = ::metrics::counter!(
+                bm_shred::metrics::SELECTION_ACK_DISCONNECTED,
+                "side" => "producer",
+                "outcome" => "shutdown"
+            );
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let budget = bm_replay::ports::ReplayByteBudget::new(2).unwrap();
+            tx.send(bm_replay::ports::ReplayApplied::new(
+                test_block(101, 1),
+                budget.try_reserve(1).unwrap(),
+            ))
+            .unwrap();
+            let exit = Arc::new(AtomicBool::new(false));
+            let worker_exit = exit.clone();
+            let worker_budget = budget.clone();
+            let worker = std::thread::spawn(move || {
+                send_applied(
+                    &tx,
+                    bm_replay::ports::ReplayApplied::new(
+                        test_block(102, 2),
+                        worker_budget.try_reserve(1).unwrap(),
+                    ),
+                    &worker_exit,
+                    &depth,
+                    &disconnected_live,
+                    &disconnected_shutdown,
+                )
+            });
+            std::thread::sleep(Duration::from_millis(150));
+            assert_eq!(rx.len(), 1);
+            assert_eq!(budget.used(), 2);
+            assert!(!worker.is_finished());
+            exit.store(true, Ordering::Release);
+            assert!(!worker.join().unwrap().unwrap());
+            assert_eq!(budget.used(), 1);
+            drop(rx);
+            assert_eq!(budget.used(), 0);
+        });
+        let rendered = collector.render();
+        assert!(
+            rendered.contains("\nbm_selection_ack_depth_items 1\n"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn ack_disconnect_metrics_distinguish_live_and_shutdown() {
+        let collector = bm_metrics::Collector::default();
+        ::metrics::with_local_recorder(&collector, || {
+            for shutdown in [false, true] {
+                let depth = ::metrics::gauge!(bm_shred::metrics::SELECTION_ACK_DEPTH_ITEMS);
+                let disconnected_live = ::metrics::counter!(
+                    bm_shred::metrics::SELECTION_ACK_DISCONNECTED,
+                    "side" => "producer",
+                    "outcome" => "live"
+                );
+                let disconnected_shutdown = ::metrics::counter!(
+                    bm_shred::metrics::SELECTION_ACK_DISCONNECTED,
+                    "side" => "producer",
+                    "outcome" => "shutdown"
+                );
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                drop(rx);
+                let budget = bm_replay::ports::ReplayByteBudget::new(1).unwrap();
+                let exit = AtomicBool::new(shutdown);
+                let result = send_applied(
+                    &tx,
+                    bm_replay::ports::ReplayApplied::new(
+                        test_block(101, 1),
+                        budget.try_reserve(1).unwrap(),
+                    ),
+                    &exit,
+                    &depth,
+                    &disconnected_live,
+                    &disconnected_shutdown,
+                );
+                assert_eq!(result.is_err(), !shutdown);
+                assert_eq!(budget.used(), 0);
+            }
+        });
+        let rendered = collector.render();
+        assert!(
+            rendered.contains(
+                "bm_selection_ack_disconnected_total{side=\"producer\",outcome=\"live\"} 1"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "bm_selection_ack_disconnected_total{side=\"producer\",outcome=\"shutdown\"} 1"
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn signal_interrupts_manifest_wait_and_fetch_is_joined() {
+        let exit = Arc::new(AtomicBool::new(false));
+        let worker_exit = exit.clone();
+        let worker = BootstrapWorker::new(
+            std::thread::spawn(move || {
+                while !worker_exit.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }),
+            exit.clone(),
+        );
+        let (_manifest_tx, manifest_rx) = crossbeam_channel::bounded(1);
+
+        request_shutdown(&exit);
+        assert!(matches!(
+            wait_bootstrap_event(Some(&manifest_rx), &worker, &exit, || None),
+            BootstrapEvent::Shutdown
+        ));
+        worker.cancel_and_join().unwrap();
+    }
+
+    #[test]
+    fn spool_failure_wins_during_fetch_overlap() {
+        let exit = Arc::new(AtomicBool::new(false));
+        let worker_exit = exit.clone();
+        let worker = BootstrapWorker::new(
+            std::thread::spawn(move || {
+                while !worker_exit.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }),
+            exit.clone(),
+        );
+        let mut first = true;
+
+        assert!(matches!(
+            wait_bootstrap_event(None, &worker, &exit, || {
+                first.then(|| {
+                    first = false;
+                    SpoolFailure::TipPremature
+                })
+            }),
+            BootstrapEvent::SpoolFailed(SpoolFailure::TipPremature)
+        ));
+        worker.cancel_and_join().unwrap();
     }
 }
 

@@ -8,7 +8,7 @@ use std::{
 };
 
 use ::metrics::{counter, gauge};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
 use solana_clock::Slot;
 use solana_ledger::shred::layout;
 use solana_streamer::packet::PacketBatch;
@@ -19,6 +19,7 @@ use crate::metrics::{
     PREFILTER_FORWARD_DROPPED, PREFILTER_HEARTBEAT, PREFILTER_PACKETS, PREFILTER_SLOT_ABOVE_WINDOW,
     RECEIVE_DROPPED, RECV_CHANNEL_DEPTH,
 };
+use crate::{ShredServiceError, ShredServiceExit};
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -105,7 +106,7 @@ impl ShredFilterState {
 
 pub struct ShredPrefilter {
     pub downstream: Receiver<PacketBatch>,
-    pub thread: JoinHandle<()>,
+    pub thread: JoinHandle<Result<ShredServiceExit, ShredServiceError>>,
 }
 
 /// Drain `inbox` (the receiver half of the TVU EvictingSender), run
@@ -138,7 +139,7 @@ fn run(
     downstream: Sender<PacketBatch>,
     state: ShredFilterState,
     exit: Arc<AtomicBool>,
-) {
+) -> Result<ShredServiceExit, ShredServiceError> {
     let mut last_log = Instant::now();
 
     // Hoist metric handles once (the registry lookup happens here, not per
@@ -180,7 +181,12 @@ fn run(
         let mut batch = match inbox.recv_timeout(RECV_TIMEOUT) {
             Ok(b) => b,
             Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) if exit.load(Ordering::Acquire) => {
+                return Ok(ShredServiceExit::Shutdown);
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(ShredServiceError::InputDisconnected);
+            }
         };
 
         let (root, max_slot, shred_version) = state.snapshot();
@@ -236,8 +242,16 @@ fn run(
         // Best-effort forward — drop on full so a slow sigverify can't apply
         // backpressure to the kernel receive buffer. A dropped batch that DID carry
         // in-window shreds is a real bottleneck signal, so count it.
-        if downstream.try_send(batch).is_err() {
-            m_forward_dropped.increment(1);
+        match downstream.try_send(batch) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => m_forward_dropped.increment(1),
+            Err(TrySendError::Disconnected(_)) if exit.load(Ordering::Acquire) => {
+                return Ok(ShredServiceExit::Shutdown);
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(ShredServiceError::OutputDisconnected);
+            }
         }
     }
+    Ok(ShredServiceExit::Shutdown)
 }

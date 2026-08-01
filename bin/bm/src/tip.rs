@@ -39,12 +39,17 @@ struct TipEstimate {
     support_stake_fraction: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TipExit {
+    Shutdown,
+}
+
 pub fn spawn(
     cluster_info: Arc<ClusterInfo>,
     stake_catalog: EpochStakeCatalog,
     tip_out: Arc<AtomicU64>,
     exit: Arc<AtomicBool>,
-) -> io::Result<JoinHandle<()>> {
+) -> io::Result<JoinHandle<Result<TipExit, std::convert::Infallible>>> {
     validate_stake_catalog(&stake_catalog)?;
     Builder::new()
         .name("bmTipGossip".into())
@@ -66,7 +71,7 @@ fn run(
     stake_catalog: EpochStakeCatalog,
     tip_out: Arc<AtomicU64>,
     exit: Arc<AtomicBool>,
-) {
+) -> Result<TipExit, std::convert::Infallible> {
     let mut cursor = Cursor::default();
     let catalog_snapshot = stake_catalog.snapshot();
     let voter_capacity = catalog_snapshot
@@ -145,6 +150,7 @@ fn run(
         last_tick = now;
         sleep_interruptible(POLL_INTERVAL, &exit);
     }
+    Ok(TipExit::Shutdown)
 }
 
 fn estimate_tip(

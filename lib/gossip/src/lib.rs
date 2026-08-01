@@ -23,7 +23,7 @@ const PEER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 // Uses public IP
 pub struct GossipTable {
     cluster_info: Arc<ClusterInfo>,
-    handle: GossipService,
+    handle: Option<GossipService>,
     exit: Arc<AtomicBool>,
 }
 
@@ -132,7 +132,7 @@ impl GossipTable {
 
         Ok(Self {
             cluster_info,
-            handle,
+            handle: Some(handle),
             exit,
         })
     }
@@ -180,10 +180,16 @@ impl GossipTable {
     }
 
     // Shut down the gossip service
-    pub fn shutdown(self) {
+    pub fn shutdown(mut self) {
+        self.stop();
+    }
+
+    fn stop(&mut self) {
         self.exit.store(true, Ordering::Relaxed);
 
-        if let Err(e) = self.handle.join() {
+        if let Some(handle) = self.handle.take()
+            && let Err(e) = handle.join()
+        {
             tracing::warn!(?e, "gossip service join failed");
         }
     }
@@ -202,5 +208,11 @@ impl GossipTable {
                 wc = ci.wallclock(),
             );
         }
+    }
+}
+
+impl Drop for GossipTable {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

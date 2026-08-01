@@ -41,8 +41,6 @@ use solana_epoch_schedule::EpochSchedule;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 
-/// Named schema-v8 store checkpoint section carrying pending oracle state.
-pub const CHECKPOINT_SECTION: &str = "bankhash_oracle_v1";
 const CHECKPOINT_VERSION: u32 = 2;
 const LEGACY_CHECKPOINT_VERSION: u32 = 1;
 /// Late votes remain eligible for exact reconciliation across this many

@@ -1863,7 +1863,7 @@ use crossbeam_channel::{Sender, unbounded};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_clock::Slot;
-use solana_entry::entry::{Entry, EntrySlice};
+use solana_entry::entry::{EntryVerificationData, verify_entries_cpu_in_pool};
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use std::{collections::HashMap, sync::Arc, time::Instant};
@@ -1894,11 +1894,15 @@ use crate::metrics::{
 use crate::oracle::{Oracle, Reconcile};
 use crate::ports::{
     CheckpointSection, EntryLockFootprint, PreparedEntry, ReplayApplied, ReplayBlock,
-    ReplayCheckpoint, ReplayState, ReplayStateError, SlotExecutionConfig,
+    ReplayCheckpoint, ReplayEntry, ReplayState, ReplayStateError, SlotExecutionConfig,
 };
 use crate::scheduler::Scheduler;
 
 pub const BLOCK_ID_CHECKPOINT_SECTION: &str = "tower_block_id_v1";
+/// Canonical schema-10 checkpoint section carrying the versioned oracle blob.
+/// Existing schema-10 writers used this name; restore must not alias or migrate
+/// a differently named section because absence is a fail-closed checkpoint error.
+pub const ORACLE_CHECKPOINT_SECTION: &str = "bankhash_oracle_v1";
 const BLOCK_REF_CHECKPOINT_BYTES: usize = 8 + 32;
 const REPLAY_VERIFY_THREADS: usize = 4;
 const REPLAY_EXEC_RESERVE_THREADS: usize = 2;
@@ -2153,11 +2157,8 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayCoordinator<S, E> {
         checkpoint
             .sections
             .insert(
-                CheckpointSection::new(
-                    crate::oracle::CHECKPOINT_SECTION,
-                    self.oracle.checkpoint_blob(),
-                )
-                .map_err(|error| error.to_string())?,
+                CheckpointSection::new(ORACLE_CHECKPOINT_SECTION, self.oracle.checkpoint_blob())
+                    .map_err(|error| error.to_string())?,
             )
             .map_err(|error| error.to_string())?;
         let checkpoint_started = Instant::now();
@@ -2238,17 +2239,38 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayCoordinator<S, E> {
     }
 
     fn check_reconcile(&self, result: Reconcile) -> Result<(), String> {
-        match result {
-            Reconcile::Match(_) => Ok(()),
-            Reconcile::Mismatch {
-                slot,
-                computed,
-                cluster,
-            } => {
-                let _ = (self.hooks.record_mismatch)(slot, computed, cluster);
-                Err(format!(
-                    "bank hash mismatch for slot {slot}: actual={computed}, expected={cluster}"
-                ))
+        finish_reconcile(
+            result,
+            self.oracle.stats().mismatched,
+            self.hooks.record_mismatch.as_ref(),
+        )
+    }
+}
+
+fn finish_reconcile(
+    result: Reconcile,
+    mismatched: u64,
+    record_mismatch: &(dyn Fn(Slot, Hash, Hash) -> Result<(), String> + Send + Sync),
+) -> Result<(), String> {
+    match result {
+        Reconcile::Match(_) => Ok(()),
+        Reconcile::Mismatch {
+            slot,
+            computed,
+            cluster,
+        } => {
+            // This is the terminal emission: reconciliation returns before
+            // execution accounting, checkpoint admission, or acknowledgement.
+            counter!(BANKHASH_MISMATCHED).absolute(mismatched);
+            let mismatch = format!(
+                "bank hash mismatch for slot {slot}: actual={computed}, expected={cluster}"
+            );
+            match record_mismatch(slot, computed, cluster) {
+                Ok(()) => Err(mismatch),
+                Err(poison_error) => Err(format!(
+                    "{mismatch}; additionally failed to persist store poison refusal: \
+                         {poison_error}"
+                )),
             }
         }
     }
@@ -2342,7 +2364,7 @@ impl ReplayHarness {
         &self,
         slot: Slot,
         parent_slot: Slot,
-        entries: Vec<Entry>,
+        entries: Vec<ReplayEntry>,
         driver: &ReplayDriver<S, E>,
     ) -> Result<(Hash, ReplayCheckpoint), String> {
         let outcome = ReplayKernel::new(driver)
@@ -2362,7 +2384,10 @@ impl ReplayHarness {
     }
 }
 
-pub(crate) fn final_entry_hash(slot: Slot, entries: &[Entry]) -> Result<Hash, ReplayFeedError> {
+pub(crate) fn final_entry_hash(
+    slot: Slot,
+    entries: &[ReplayEntry],
+) -> Result<Hash, ReplayFeedError> {
     entries
         .last()
         .map(|entry| entry.hash)
@@ -2636,13 +2661,13 @@ fn dispatch_runnable<P>(
 /// checks, each fatal on failure (bm previously did only sig-verify, and inline,
 /// so the PoH chain + tick structure were unverified 1:1 gaps):
 ///   1. tick structure (`verify_ticks`),
-///   2. the PoH entry-hash chain (`EntrySlice::verify`, :1822-1846),
+///   2. the PoH entry-hash chain (`verify_entries_cpu_in_pool`, :496-502),
 ///   3. the deferred transaction signatures (:1892-1927).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_block<P: PreparedEntry>(
     slot: Slot,
     parent_slot: Slot,
-    entries: &[Entry],
+    entries: &[ReplayEntry],
     poh_start_hash: &Hash,
     ticks_per_slot: u64,
     hashes_per_tick: Option<u64>,
@@ -2651,9 +2676,14 @@ pub(crate) fn verify_block<P: PreparedEntry>(
 ) -> Result<(), ReplayFeedError> {
     verify_ticks(slot, parent_slot, entries, ticks_per_slot, hashes_per_tick)?;
 
-    // PoH entry-hash chain from the parent slot's blockhash (agave's block start
-    // hash). `EntrySlice::verify` is agave's own routine, reused verbatim.
-    if !entries.verify(poh_start_hash, pool).status() {
+    // Pinned Agave 4.1.2 `EntryVerificationData::from` +
+    // `verify_entries_cpu_in_pool`: transaction count and every signature are
+    // the exact record input after `num_hashes.saturating_sub(1)` PoH hashes.
+    let verification_entries = entries
+        .iter()
+        .map(entry_verification_data)
+        .collect::<Vec<_>>();
+    if !verify_entries_cpu_in_pool(&verification_entries, poh_start_hash, pool).status() {
         return Err(ReplayFeedError::BlockVerify {
             slot,
             reason: "PoH entry-hash chain",
@@ -2675,6 +2705,19 @@ pub(crate) fn verify_block<P: PreparedEntry>(
     Ok(())
 }
 
+fn entry_verification_data(entry: &ReplayEntry) -> EntryVerificationData {
+    EntryVerificationData {
+        num_hashes: entry.num_hashes,
+        hash: entry.hash,
+        num_transactions: entry.transactions.len(),
+        signatures: entry
+            .transactions
+            .iter()
+            .flat_map(|transaction| transaction.signatures.iter().copied())
+            .collect(),
+    }
+}
+
 /// Port of agave `verify_ticks` (ledger/src/blockstore_processor.rs:1090) on the
 /// **cumulative PoH tick-height** model — NOT "exactly `ticks_per_slot` per slot".
 /// PoH is continuous across cluster-SKIPPED slots: a block whose parent is several
@@ -2688,11 +2731,11 @@ pub(crate) fn verify_block<P: PreparedEntry>(
 fn verify_ticks(
     slot: Slot,
     parent_slot: Slot,
-    entries: &[Entry],
+    entries: &[ReplayEntry],
     ticks_per_slot: u64,
     hashes_per_tick: Option<u64>,
 ) -> Result<(), ReplayFeedError> {
-    let tick_count = entries.tick_count();
+    let tick_count = entries.iter().filter(|entry| entry.is_tick()).count() as u64;
     // Parent (frozen) tick height + this block's ticks, vs this slot's max —
     // exactly agave's `next_bank_tick_height` vs `max_bank_tick_height`.
     let slot_start_tick_height = parent_slot.saturating_add(1).saturating_mul(ticks_per_slot);
@@ -2719,14 +2762,33 @@ fn verify_ticks(
             reason: "slot did not end with a tick",
         });
     }
-    let mut tick_hash_count = 0u64;
-    if !entries.verify_tick_hash_count(&mut tick_hash_count, hashes_per_tick.unwrap_or(0)) {
+    if !verify_tick_hash_count(entries, hashes_per_tick.unwrap_or(0)) {
         return Err(ReplayFeedError::BlockVerify {
             slot,
             reason: "invalid tick hash count",
         });
     }
     Ok(())
+}
+
+// Pinned Agave 4.1.2 `EntrySlice::verify_tick_hash_count` (entry/src/entry.rs):
+// hashing-disabled behavior, saturating accumulation, zero-hash tick rejection,
+// reset after each tick, and the trailing partial-count predicate are identical.
+fn verify_tick_hash_count(entries: &[ReplayEntry], hashes_per_tick: u64) -> bool {
+    if hashes_per_tick == 0 {
+        return true;
+    }
+    let mut tick_hash_count = 0u64;
+    for entry in entries {
+        tick_hash_count = tick_hash_count.saturating_add(entry.num_hashes);
+        if entry.is_tick() {
+            if entry.num_hashes == 0 || tick_hash_count != hashes_per_tick {
+                return false;
+            }
+            tick_hash_count = 0;
+        }
+    }
+    tick_hash_count < hashes_per_tick
 }
 
 fn elapsed_ns(start: Instant) -> u64 {
@@ -4301,6 +4363,8 @@ mod retired_feed_metrics_and_tests {
 mod phase6_identity_tests {
     use super::*;
     use crate::ports::{BlockId, BlockRef};
+    use solana_entry::entry::Entry;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn block(slot: Slot, byte: u8) -> BlockRef {
         BlockRef {
@@ -4327,5 +4391,62 @@ mod phase6_identity_tests {
         assert!(validate_selected_parent(block(43, 9), committed, committed).is_ok());
         assert!(validate_selected_parent(block(43, 9), block(41, 7), committed).is_err());
         assert!(validate_selected_parent(block(43, 9), block(42, 8), committed).is_err());
+    }
+
+    #[test]
+    fn replay_entry_verification_projection_matches_pinned_agave() {
+        let transaction = solana_transaction::versioned::VersionedTransaction {
+            signatures: vec![Default::default(), Default::default()],
+            message: Default::default(),
+        };
+        let agave = Entry {
+            num_hashes: 7,
+            hash: Hash::new_unique(),
+            transactions: vec![transaction],
+        };
+        let replay = ReplayEntry {
+            num_hashes: agave.num_hashes,
+            hash: agave.hash,
+            transactions: agave.transactions.clone(),
+        };
+
+        assert_eq!(
+            entry_verification_data(&replay),
+            EntryVerificationData::from(&agave)
+        );
+    }
+
+    #[test]
+    fn mismatch_preserves_protocol_and_poison_failures_and_emits_terminal_metric() {
+        let computed = Hash::new_from_array([2; 32]);
+        let cluster = Hash::new_from_array([1; 32]);
+        let calls = AtomicUsize::new(0);
+        let collector = bm_metrics::Collector::default();
+        let error = ::metrics::with_local_recorder(&collector, || {
+            finish_reconcile(
+                Reconcile::Mismatch {
+                    slot: 42,
+                    computed,
+                    cluster,
+                },
+                1,
+                &|slot, actual, expected| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!((slot, actual, expected), (42, computed, cluster));
+                    Err("injected poison fsync failure".into())
+                },
+            )
+        })
+        .unwrap_err();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(error.contains("bank hash mismatch for slot 42"), "{error}");
+        assert!(error.contains("injected poison fsync failure"), "{error}");
+        assert!(
+            collector
+                .render()
+                .contains("bm_bankhash_mismatched_total 1"),
+            "mismatch metric must be terminal-scrapeable"
+        );
     }
 }

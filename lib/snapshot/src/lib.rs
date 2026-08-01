@@ -204,7 +204,7 @@ pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<A
         "extracting snapshot",
     );
 
-    let store = extract_attempt(extract_dir, |tx| {
+    let store = extract_attempt(extract_dir, None, |tx| {
         let mut bank_slot: Option<Slot> = None;
         let mut manifest: Option<CapturedManifest> = None;
         for archive_path in archive_paths {
@@ -240,12 +240,17 @@ pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<A
 /// wins; peer-retry re-fires and the incremental's manifest are dropped
 /// (frozen epoch stakes are identical across same-epoch snapshots, and the
 /// hook consumer installs both epochs the manifest carries).
+///
+/// `cancelled` is caller-owned. Peer probes stop taking work once it is set,
+/// and active streaming readers abort at their next read boundary (an in-flight
+/// socket read remains bounded by the agent's 30-second read timeout).
 pub fn fetch_and_unpack(
     discovered: SnapshotPair,
     extract_dir: &Path,
     connect_timeout: Duration,
     min_kbps: u64,
     manifest_tx: Option<crossbeam_channel::Sender<CapturedManifest>>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<AccountsStore> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(connect_timeout)
@@ -255,7 +260,17 @@ pub fn fetch_and_unpack(
 
     let full_filename = discovered.full_filename();
 
-    let ranked = fetch::rank_peers(&agent, &discovered.peers, &full_filename, min_kbps, "full");
+    let ranked = fetch::rank_peers(
+        &agent,
+        &discovered.peers,
+        &full_filename,
+        min_kbps,
+        "full",
+        &cancelled,
+    );
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        anyhow::bail!("snapshot bootstrap cancelled");
+    }
     if ranked.is_empty() {
         anyhow::bail!(
             "no peers passed {min_kbps} KB/s probe floor for full snapshot (out of {})",
@@ -270,6 +285,9 @@ pub fn fetch_and_unpack(
 
     let mut last_err: Option<anyhow::Error> = None;
     for (i, (pubkey, addr, kbps)) in ranked.iter().enumerate() {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            anyhow::bail!("snapshot bootstrap cancelled");
+        }
         tracing::info!(
             peer = %pubkey,
             %addr,
@@ -278,10 +296,17 @@ pub fn fetch_and_unpack(
             of = ranked.len(),
             "streaming snapshot from peer",
         );
-        let attempt = extract_attempt(extract_dir, |tx| {
+        let attempt = extract_attempt(extract_dir, Some(&cancelled), |tx| {
             // Full from this ranked peer; both archives feed one scatter
             // consumer, merge dedups max-slot across them.
-            let full = fetch::open_stream(&agent, *addr, &full_filename, min_kbps, "full")?;
+            let full = fetch::open_stream(
+                &agent,
+                *addr,
+                &full_filename,
+                min_kbps,
+                "full",
+                cancelled.clone(),
+            )?;
             let out_full = unpack::unpack_archive(full, tx, manifest_tx.as_ref())?;
             fetch::mark_download_complete("full");
             // Now that the full is in hand, re-resolve the FRESHEST incremental
@@ -294,6 +319,7 @@ pub fn fetch_and_unpack(
                 discovered.full_slot,
                 min_kbps,
                 tx,
+                cancelled.clone(),
             )?;
 
             let bank_slot = out_full.bank_slot.max(out_incr.bank_slot);
@@ -307,6 +333,9 @@ pub fn fetch_and_unpack(
             // end. Bail immediately; a re-run re-discovers a fresh pair.
             Err(e) if e.downcast_ref::<BaseRolled>().is_some() => return Err(e),
             Err(e) => {
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(e).context("snapshot bootstrap cancelled");
+                }
                 tracing::warn!(peer = %pubkey, error = %e, "streaming attempt failed; trying next peer");
                 last_err = Some(e);
             }
@@ -350,7 +379,11 @@ fn stream_latest_incremental(
     full_slot: Slot,
     min_kbps: u64,
     tx: &crossbeam_channel::Sender<(Slot, u64, Vec<u8>)>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<unpack::UnpackOutput> {
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        anyhow::bail!("snapshot bootstrap cancelled");
+    }
     let buckets = discover::resolve_latest_incremental(agent, peers, full_slot);
     if buckets.is_empty() {
         return Err(BaseRolled { full_slot }.into());
@@ -368,7 +401,17 @@ fn stream_latest_incremental(
             full_slot, name.slot, name.hash
         );
         for (pubkey, addr) in bucket_peers {
-            match fetch::open_stream(agent, *addr, &filename, min_kbps, "incremental") {
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                anyhow::bail!("snapshot bootstrap cancelled");
+            }
+            match fetch::open_stream(
+                agent,
+                *addr,
+                &filename,
+                min_kbps,
+                "incremental",
+                cancelled.clone(),
+            ) {
                 Ok(reader) => {
                     tracing::info!(
                         peer = %pubkey,
@@ -399,7 +442,11 @@ fn stream_latest_incremental(
 /// Starts by wiping `<db>` + `rows/` so a retry (or a crash-restart leftover)
 /// always builds on a clean slate; the bank slot is only written at the very
 /// end, so a half-built store is never mistaken for a complete one.
-fn extract_attempt<F>(extract_dir: &Path, feed: F) -> anyhow::Result<AccountsStore>
+fn extract_attempt<F>(
+    extract_dir: &Path,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    feed: F,
+) -> anyhow::Result<AccountsStore>
 where
     F: FnOnce(
         &crossbeam_channel::Sender<(Slot, u64, Vec<u8>)>,
@@ -445,7 +492,7 @@ where
 
     bm_metrics::set_phase(bm_metrics::Phase::BaseIndex);
     bm_metrics::set_stage(bm_metrics::stage::BASE_INDEX, true);
-    let kept = merge::finalize(&rows_dir, &db_dir)?;
+    let kept = merge::finalize(&rows_dir, &db_dir, cancelled)?;
     bm_store::write_base_registry(&db_dir, &registry)?;
     bm_metrics::set_stage(bm_metrics::stage::BASE_INDEX, false);
     ::metrics::gauge!(metrics::BASE_ACCOUNTS_KEPT).set(kept as f64);

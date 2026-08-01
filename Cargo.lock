@@ -1222,6 +1222,7 @@ version = "0.1.0"
 dependencies = [
  "bincode",
  "bm-epoch",
+ "bm-metrics",
  "bm-replay",
  "crossbeam-channel",
  "lazy-lru",

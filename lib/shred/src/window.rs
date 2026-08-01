@@ -7,7 +7,7 @@ use std::{
 };
 
 use bm_replay::ports::ReplayByteBudget;
-use bm_replay::ports::{BlockRef, ReplayBlock};
+use bm_replay::ports::{BlockRef, ReplayBlock, ReplayEntry};
 use solana_clock::Slot;
 use solana_entry::entry::{Entry, MaxDataShredsLen};
 use solana_ledger::shred::{
@@ -17,7 +17,9 @@ use solana_ledger::shred::{
 use thiserror::Error;
 use wincode::{Deserialize as _, containers::Vec as WincodeVec};
 
-use crate::identity::{CompleteBlock, IdentityError, IdentityIndex, IdentityRepairTarget};
+use crate::identity::{
+    CompleteBlock, IdentityError, IdentityIndex, IdentityRepairTarget, replay_entry,
+};
 
 const MIN_IDENTITY_WINDOW_BYTES: usize = 256 * 1024 * 1024;
 
@@ -463,6 +465,10 @@ impl ShredWindow {
                 max_exclusive,
             });
         }
+        // Identity is recorded first because the legacy slot index cannot
+        // distinguish duplicate BlockIds. Any identity failure that retains no
+        // exact retry authority must therefore terminate decode rather than let
+        // this arrival disappear before either index records it.
         self.identity
             .lock()
             .unwrap()
@@ -533,7 +539,7 @@ impl ShredWindow {
         self.prune_below(root.slot)
     }
 
-    pub fn take_slot(&self, slot: Slot) -> Result<Option<(Slot, Vec<Entry>)>> {
+    pub fn take_slot(&self, slot: Slot) -> Result<Option<(Slot, Vec<ReplayEntry>)>> {
         // Extract the completed slot under the lock. Zone H is RAM-resident so the
         // common path moves the payloads straight out with no disk touch; only a
         // not-yet-promoted spilled slot (a rare promotion race) reads disk, and
@@ -589,7 +595,7 @@ impl ShredWindow {
     /// confirmation), at the cost of a second deshred of those slots. The harvest
     /// window sits within Zone H, so this is normally a RAM read. Returns `None`
     /// when the slot is absent or not yet complete.
-    pub fn peek_entries(&self, slot: Slot) -> Result<Option<Vec<Entry>>> {
+    pub fn peek_entries(&self, slot: Slot) -> Result<Option<Vec<ReplayEntry>>> {
         enum Source {
             Ram(Vec<Vec<u8>>),
             Disk(Vec<(u32, ShredLocation)>, PathBuf),
@@ -1390,7 +1396,7 @@ fn decode_slot_entries(
     slot: Slot,
     payloads: Vec<Vec<u8>>,
     completed_data_indexes: &BTreeSet<u32>,
-) -> Result<Vec<Entry>> {
+) -> Result<Vec<ReplayEntry>> {
     let mut entries = Vec::new();
     let mut range = Vec::<Vec<u8>>::new();
 
@@ -1403,7 +1409,7 @@ fn decode_slot_entries(
                 .map_err(|e| WindowError::Shred(e.to_string()))?;
             let decoded = <WincodeVec<Entry, MaxDataShredsLen>>::deserialize(&bytes)
                 .map_err(|e| WindowError::EntryDecode(e.to_string()))?;
-            entries.extend(decoded);
+            entries.extend(decoded.into_iter().map(replay_entry));
             range.clear();
         }
     }
@@ -1445,6 +1451,10 @@ mod tests {
             ram_bytes: 0,
             identity_disk_bytes: u64::MAX,
         }
+    }
+
+    fn replay_entries(entries: &[Entry]) -> Vec<ReplayEntry> {
+        entries.iter().cloned().map(replay_entry).collect()
     }
 
     #[test]
@@ -1525,7 +1535,7 @@ mod tests {
         }
 
         let (_, decoded) = window.take_slot(10).unwrap().unwrap();
-        assert_eq!(decoded, entries);
+        assert_eq!(decoded, replay_entries(&entries));
         assert!(window.take_slot(10).unwrap().is_none());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1548,7 +1558,7 @@ mod tests {
         }
 
         let (_, decoded) = window.take_slot(11).unwrap().unwrap();
-        assert_eq!(decoded, entries);
+        assert_eq!(decoded, replay_entries(&entries));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1563,7 +1573,10 @@ mod tests {
         let last = data.last().unwrap();
         let last_index = last.index();
         let resident_bytes = window.resident_bytes();
-        assert_eq!(window.peek_entries(11).unwrap(), Some(entries.clone()));
+        assert_eq!(
+            window.peek_entries(11).unwrap(),
+            Some(replay_entries(&entries))
+        );
         // Agave checks index presence before the last-index guards.
         assert_eq!(
             window.insert_payload(last.payload()).unwrap(),
@@ -1597,9 +1610,12 @@ mod tests {
 
         assert_eq!(window.resident_bytes(), resident_bytes);
         assert_eq!(window.complete_slots_above_root(), 1);
-        assert_eq!(window.peek_entries(11).unwrap(), Some(entries.clone()));
+        assert_eq!(
+            window.peek_entries(11).unwrap(),
+            Some(replay_entries(&entries))
+        );
         let (_, decoded) = window.take_slot(11).unwrap().unwrap();
-        assert_eq!(decoded, entries);
+        assert_eq!(decoded, replay_entries(&entries));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1796,7 +1812,7 @@ mod tests {
         );
 
         let (_, decoded) = window.take_slot(13).unwrap().unwrap();
-        assert_eq!(decoded, entries);
+        assert_eq!(decoded, replay_entries(&entries));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1834,7 +1850,7 @@ mod tests {
             })
         );
         let (_, decoded) = window.take_slot(31).unwrap().unwrap();
-        assert_eq!(decoded, entries);
+        assert_eq!(decoded, replay_entries(&entries));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1875,7 +1891,7 @@ mod tests {
             })
         );
         let (_, decoded) = window.take_slot(32).unwrap().unwrap();
-        assert_eq!(decoded, entries);
+        assert_eq!(decoded, replay_entries(&entries));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1975,7 +1991,7 @@ mod tests {
         // The Zone H slot decodes with no promotion; the spilled slot still
         // decodes off disk (a promotion race take path).
         let (_, decoded) = window.take_slot(101).unwrap().unwrap();
-        assert_eq!(decoded, near_entries);
+        assert_eq!(decoded, replay_entries(&near_entries));
         assert!(window.take_slot(200).unwrap().is_some());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2009,7 +2025,7 @@ mod tests {
         assert_eq!(window.pending_promotions(), 0);
 
         let (_, decoded) = window.take_slot(105).unwrap().unwrap();
-        assert_eq!(decoded, entries);
+        assert_eq!(decoded, replay_entries(&entries));
         // A resident take never counts a prefetch fault.
         assert_eq!(window.prefetch_faults_total(), 0);
         fs::remove_dir_all(dir).unwrap();
@@ -2031,7 +2047,10 @@ mod tests {
         let last_index = data.last().unwrap().index();
         let disk_bytes = window.disk_bytes();
         assert!(disk_bytes > 0);
-        assert_eq!(window.peek_entries(105).unwrap(), Some(entries.clone()));
+        assert_eq!(
+            window.peek_entries(105).unwrap(),
+            Some(replay_entries(&entries))
+        );
 
         let (_, tail, _) = build_shreds(105, 104, false, last_index + 1);
         assert!(matches!(
@@ -2039,13 +2058,19 @@ mod tests {
             Err(WindowError::DataIndexAtOrAfterLast { slot: 105, .. })
         ));
         assert_eq!(window.disk_bytes(), disk_bytes);
-        assert_eq!(window.peek_entries(105).unwrap(), Some(entries.clone()));
+        assert_eq!(
+            window.peek_entries(105).unwrap(),
+            Some(replay_entries(&entries))
+        );
 
         window.prune_below(104).unwrap();
         window.promote_pending(usize::MAX).unwrap();
-        assert_eq!(window.peek_entries(105).unwrap(), Some(entries.clone()));
+        assert_eq!(
+            window.peek_entries(105).unwrap(),
+            Some(replay_entries(&entries))
+        );
         let (_, decoded) = window.take_slot(105).unwrap().unwrap();
-        assert_eq!(decoded, entries);
+        assert_eq!(decoded, replay_entries(&entries));
         assert_eq!(window.prefetch_faults_total(), 0);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2068,7 +2093,7 @@ mod tests {
         // the slot first must still get it, via the disk fallback + a counted
         // prefetch fault (the design's restoring force).
         let (_, decoded) = window.take_slot(105).unwrap().unwrap();
-        assert_eq!(decoded, entries);
+        assert_eq!(decoded, replay_entries(&entries));
         assert_eq!(window.prefetch_faults_total(), 1);
         // The stale hint expires harmlessly.
         window.promote_pending(usize::MAX).unwrap();

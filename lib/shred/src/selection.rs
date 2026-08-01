@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ::metrics::{counter, gauge};
@@ -25,9 +25,13 @@ use crate::{
     ShredFilterState, ShredWindow,
     identity::IdentityError,
     metrics::{
-        IDENTITY_RESIDENT_BYTES, IDENTITY_SPILLED_BYTES, SELECTION_GOSSIP_DEFERRED,
-        SELECTION_GOSSIP_EVICTED, SELECTION_GOSSIP_EXPIRED, SELECTION_GOSSIP_PENDING,
-        SELECTION_PERMIT_LIMIT_BYTES, SELECTION_PERMIT_PRESSURE, SELECTION_PERMIT_USED_BYTES,
+        IDENTITY_RESIDENT_BYTES, IDENTITY_SPILLED_BYTES, SELECTION_ACK_DEPTH_ITEMS,
+        SELECTION_ACK_DISCONNECTED, SELECTION_GOSSIP_DEFERRED, SELECTION_GOSSIP_EVICTED,
+        SELECTION_GOSSIP_EXPIRED, SELECTION_GOSSIP_PENDING, SELECTION_PERMIT_LIMIT_BYTES,
+        SELECTION_PERMIT_PRESSURE, SELECTION_PERMIT_USED_BYTES, SELECTION_SELECTED_BLOCKED_SEND_NS,
+        SELECTION_SELECTED_DEPTH_ITEMS, SELECTION_SELECTED_DISCONNECTED,
+        SELECTION_SELECTED_HIGH_WATER_ITEMS, SELECTION_SELECTED_OLDEST_AGE_SECONDS,
+        SELECTION_SELECTED_RETAINED_BYTES,
     },
 };
 
@@ -162,6 +166,77 @@ pub struct SelectionService {
     deferred_count: usize,
 }
 
+struct Outstanding {
+    block: BlockRef,
+    retained_bytes: usize,
+    since: Instant,
+}
+
+struct LinkMetrics {
+    selected_depth: ::metrics::Gauge,
+    selected_retained_bytes: ::metrics::Gauge,
+    selected_high_water: ::metrics::Gauge,
+    selected_blocked_send_ns: ::metrics::Counter,
+    selected_oldest_age: ::metrics::Gauge,
+    selected_disconnected_live: ::metrics::Counter,
+    selected_disconnected_shutdown: ::metrics::Counter,
+    ack_depth: ::metrics::Gauge,
+    ack_disconnected_live: ::metrics::Counter,
+    ack_disconnected_shutdown: ::metrics::Counter,
+}
+
+impl LinkMetrics {
+    fn resolve() -> Self {
+        Self {
+            selected_depth: gauge!(SELECTION_SELECTED_DEPTH_ITEMS),
+            selected_retained_bytes: gauge!(SELECTION_SELECTED_RETAINED_BYTES),
+            selected_high_water: gauge!(SELECTION_SELECTED_HIGH_WATER_ITEMS),
+            selected_blocked_send_ns: counter!(SELECTION_SELECTED_BLOCKED_SEND_NS),
+            selected_oldest_age: gauge!(SELECTION_SELECTED_OLDEST_AGE_SECONDS),
+            selected_disconnected_live: counter!(
+                SELECTION_SELECTED_DISCONNECTED,
+                "side" => "producer",
+                "outcome" => "live"
+            ),
+            selected_disconnected_shutdown: counter!(
+                SELECTION_SELECTED_DISCONNECTED,
+                "side" => "producer",
+                "outcome" => "shutdown"
+            ),
+            ack_depth: gauge!(SELECTION_ACK_DEPTH_ITEMS),
+            ack_disconnected_live: counter!(
+                SELECTION_ACK_DISCONNECTED,
+                "side" => "consumer",
+                "outcome" => "live"
+            ),
+            ack_disconnected_shutdown: counter!(
+                SELECTION_ACK_DISCONNECTED,
+                "side" => "consumer",
+                "outcome" => "shutdown"
+            ),
+        }
+    }
+
+    fn sample(&self, ports: &SelectionPorts, outstanding: Option<&Outstanding>) {
+        let selected_depth = ports.selected.len();
+        self.selected_depth.set(selected_depth as f64);
+        if selected_depth != 0 {
+            self.selected_high_water.set(1.0);
+        }
+        self.ack_depth.set(ports.applied.len() as f64);
+        self.selected_retained_bytes.set(
+            outstanding
+                .map(|outstanding| outstanding.retained_bytes)
+                .unwrap_or(0) as f64,
+        );
+        self.selected_oldest_age.set(
+            outstanding
+                .map(|outstanding| outstanding.since.elapsed().as_secs_f64())
+                .unwrap_or(0.0),
+        );
+    }
+}
+
 impl SelectionService {
     pub fn new(
         root: BlockRef,
@@ -194,7 +269,9 @@ impl SelectionService {
         ports: SelectionPorts,
         shutdown: Arc<AtomicBool>,
     ) -> Result<SelectionExit, SelectionError> {
-        let mut outstanding: Option<BlockRef> = None;
+        let link_metrics = LinkMetrics::resolve();
+        let mut outstanding: Option<Outstanding> = None;
+        link_metrics.sample(&ports, outstanding.as_ref());
         self.rescan()?;
         while !shutdown.load(Ordering::Acquire) {
             loop {
@@ -203,8 +280,10 @@ impl SelectionService {
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         if shutdown.load(Ordering::Acquire) {
+                            link_metrics.ack_disconnected_shutdown.increment(1);
                             return Ok(SelectionExit::Shutdown);
                         }
+                        link_metrics.ack_disconnected_live.increment(1);
                         return Err(SelectionError::AckDisconnected);
                     }
                 }
@@ -235,12 +314,21 @@ impl SelectionService {
                     Err(error) => return Err(SelectionError::Window(error.to_string())),
                 };
                 if let Some(block) = block {
-                    if !send_selected(&ports.selected, block, &shutdown)? {
+                    let retained_bytes = block.retained_bytes();
+                    let Some(since) =
+                        send_selected(&ports.selected, block, &shutdown, &link_metrics)?
+                    else {
                         return Ok(SelectionExit::Shutdown);
-                    }
-                    outstanding = Some(child);
+                    };
+                    outstanding = Some(Outstanding {
+                        block: child,
+                        retained_bytes,
+                        since,
+                    });
                 }
             }
+
+            link_metrics.sample(&ports, outstanding.as_ref());
 
             match ports.readiness.recv_timeout(RESCAN_INTERVAL) {
                 Ok(()) | Err(RecvTimeoutError::Timeout) => {}
@@ -251,6 +339,7 @@ impl SelectionService {
                 }
             }
         }
+        link_metrics.sample(&ports, outstanding.as_ref());
         Ok(SelectionExit::Shutdown)
     }
 
@@ -350,9 +439,9 @@ impl SelectionService {
     fn apply_ack(
         &mut self,
         ack: ReplayApplied,
-        outstanding: &mut Option<BlockRef>,
+        outstanding: &mut Option<Outstanding>,
     ) -> Result<(), SelectionError> {
-        let Some(expected) = *outstanding else {
+        let Some(expected) = outstanding.as_ref().map(|outstanding| outstanding.block) else {
             return Err(SelectionError::UnexpectedAck {
                 received: ack.block,
             });
@@ -420,17 +509,59 @@ fn send_selected(
     selected: &Sender<ReplayBlock>,
     mut block: ReplayBlock,
     shutdown: &AtomicBool,
-) -> Result<bool, SelectionError> {
+    metrics: &LinkMetrics,
+) -> Result<Option<Instant>, SelectionError> {
+    let started = Instant::now();
+    metrics
+        .selected_retained_bytes
+        .set(block.retained_bytes() as f64);
+    let mut blocked = false;
     loop {
         match selected.send_timeout(block, RESCAN_INTERVAL) {
-            Ok(()) => return Ok(true),
+            Ok(()) => {
+                if blocked {
+                    metrics
+                        .selected_blocked_send_ns
+                        .increment(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+                }
+                metrics.selected_depth.set(selected.len() as f64);
+                metrics.selected_high_water.set(1.0);
+                return Ok(Some(started));
+            }
             Err(SendTimeoutError::Timeout(pending)) => {
+                blocked = true;
+                metrics.selected_depth.set(selected.len() as f64);
+                if !selected.is_empty() {
+                    metrics.selected_high_water.set(1.0);
+                }
+                metrics
+                    .selected_oldest_age
+                    .set(started.elapsed().as_secs_f64());
                 if shutdown.load(Ordering::Acquire) {
-                    return Ok(false);
+                    metrics
+                        .selected_blocked_send_ns
+                        .increment(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+                    metrics.selected_retained_bytes.set(0.0);
+                    metrics.selected_oldest_age.set(0.0);
+                    return Ok(None);
                 }
                 block = pending;
             }
             Err(SendTimeoutError::Disconnected(_)) => {
+                if blocked {
+                    metrics
+                        .selected_blocked_send_ns
+                        .increment(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+                }
+                if shutdown.load(Ordering::Acquire) {
+                    metrics.selected_disconnected_shutdown.increment(1);
+                    metrics.selected_retained_bytes.set(0.0);
+                    metrics.selected_oldest_age.set(0.0);
+                    return Ok(None);
+                }
+                metrics.selected_disconnected_live.increment(1);
+                metrics.selected_retained_bytes.set(0.0);
+                metrics.selected_oldest_age.set(0.0);
                 return Err(SelectionError::SelectedDisconnected);
             }
         }
@@ -854,7 +985,14 @@ mod tests {
             Err(SelectionError::UnexpectedAck { received }) if received == wrong
         ));
         assert!(matches!(
-            service.apply_ack(ack(wrong), &mut Some(expected)),
+            service.apply_ack(
+                ack(wrong),
+                &mut Some(Outstanding {
+                    block: expected,
+                    retained_bytes: 1,
+                    since: Instant::now(),
+                }),
+            ),
             Err(SelectionError::WrongAck { expected: wanted, received })
                 if wanted == expected && received == wrong
         ));
@@ -1013,28 +1151,110 @@ mod tests {
 
     #[test]
     fn saturated_selected_link_remains_bounded_and_shutdown_responsive() {
-        let (selected_tx, selected_rx) = bounded(1);
-        let root = block(100, 0);
-        let replay_block = move |block| {
-            ReplayBlock::new(
-                block,
-                root,
-                Arc::from([]),
-                ReplayByteBudget::new(1).unwrap().try_reserve(1).unwrap(),
-            )
-        };
-        selected_tx.send(replay_block(block(101, 1))).unwrap();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let worker_shutdown = shutdown.clone();
-        let worker = thread::spawn(move || {
-            send_selected(&selected_tx, replay_block(block(101, 2)), &worker_shutdown)
+        let collector = bm_metrics::Collector::default();
+        ::metrics::with_local_recorder(&collector, || {
+            let metrics = LinkMetrics::resolve();
+            let (selected_tx, selected_rx) = bounded(1);
+            let root = block(100, 0);
+            let budget = ReplayByteBudget::new(2).unwrap();
+            let first_source: Arc<[bm_replay::ports::ReplayEntry]> = Arc::from([]);
+            selected_tx
+                .send(ReplayBlock::new(
+                    block(101, 1),
+                    root,
+                    first_source,
+                    budget.try_reserve(1).unwrap(),
+                ))
+                .unwrap();
+            let blocked_source: Arc<[bm_replay::ports::ReplayEntry]> = Arc::from([]);
+            let source_observer = blocked_source.clone();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let worker_shutdown = shutdown.clone();
+            let worker_budget = budget.clone();
+            let worker = thread::spawn(move || {
+                send_selected(
+                    &selected_tx,
+                    ReplayBlock::new(
+                        block(101, 2),
+                        root,
+                        blocked_source,
+                        worker_budget.try_reserve(1).unwrap(),
+                    ),
+                    &worker_shutdown,
+                    &metrics,
+                )
+            });
+            thread::sleep(Duration::from_millis(150));
+            assert_eq!(selected_rx.len(), 1);
+            assert!(!worker.is_finished());
+            assert_eq!(budget.used(), 2);
+            assert_eq!(Arc::strong_count(&source_observer), 2);
+            shutdown.store(true, Ordering::Release);
+            assert!(worker.join().unwrap().unwrap().is_none());
+            assert_eq!(selected_rx.len(), 1);
+            assert_eq!(budget.used(), 1);
+            assert_eq!(Arc::strong_count(&source_observer), 1);
         });
-        thread::sleep(Duration::from_millis(150));
-        assert_eq!(selected_rx.len(), 1);
-        assert!(!worker.is_finished());
-        shutdown.store(true, Ordering::Release);
-        assert!(!worker.join().unwrap().unwrap());
-        assert_eq!(selected_rx.len(), 1);
+        let rendered = collector.render();
+        assert!(
+            rendered.contains("\nbm_selection_selected_depth_items 1\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("\nbm_selection_selected_high_water_items 1\n"),
+            "{rendered}"
+        );
+        let blocked = rendered
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("bm_selection_selected_blocked_send_ns_total ")
+                    .and_then(|value| value.parse::<u64>().ok())
+            })
+            .unwrap();
+        assert!(blocked > 0, "{rendered}");
+    }
+
+    #[test]
+    fn selected_disconnect_distinguishes_live_and_shutdown_and_releases_ownership() {
+        let collector = bm_metrics::Collector::default();
+        ::metrics::with_local_recorder(&collector, || {
+            for (shutdown, expected_error) in [(false, true), (true, false)] {
+                let metrics = LinkMetrics::resolve();
+                let (tx, rx) = bounded(1);
+                drop(rx);
+                let budget = ReplayByteBudget::new(1).unwrap();
+                let source: Arc<[bm_replay::ports::ReplayEntry]> = Arc::from([]);
+                let observer = source.clone();
+                let exit = AtomicBool::new(shutdown);
+                let result = send_selected(
+                    &tx,
+                    ReplayBlock::new(
+                        block(101, 1),
+                        block(100, 0),
+                        source,
+                        budget.try_reserve(1).unwrap(),
+                    ),
+                    &exit,
+                    &metrics,
+                );
+                assert_eq!(result.is_err(), expected_error);
+                assert_eq!(budget.used(), 0);
+                assert_eq!(Arc::strong_count(&observer), 1);
+            }
+        });
+        let rendered = collector.render();
+        assert!(
+            rendered.contains(
+                "bm_selection_selected_disconnected_total{side=\"producer\",outcome=\"live\"} 1"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "bm_selection_selected_disconnected_total{side=\"producer\",outcome=\"shutdown\"} 1"
+            ),
+            "{rendered}"
+        );
     }
 
     #[test]

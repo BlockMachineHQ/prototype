@@ -35,3 +35,6 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 wincode = { workspace = true }
+
+[dev-dependencies]
+bm-metrics = { workspace = true }

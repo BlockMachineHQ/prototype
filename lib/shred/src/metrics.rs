@@ -50,6 +50,7 @@ pub const DECODE_IGNORED: &str = "bm_decode_ignored_total";
 pub const DECODE_PARSE_ERRORS: &str = "bm_decode_parse_errors_total";
 pub const DECODE_DUPLICATE: &str = "bm_decode_duplicate_total";
 pub const DECODE_COMPLETION_DROPPED: &str = "bm_decode_completion_dropped_total";
+pub const DECODE_COMPLETION_DISCONNECTED: &str = "bm_decode_completion_disconnected_total";
 pub const DECODE_COMPLETION_DEPTH: &str = "bm_decode_completion_depth";
 pub const DECODE_HEARTBEAT: &str = "bm_decode_heartbeat_total";
 
@@ -77,6 +78,15 @@ pub const SELECTION_GOSSIP_PENDING: &str = "bm_selection_gossip_pending";
 pub const SELECTION_PERMIT_PRESSURE: &str = "bm_selection_permit_pressure_total";
 pub const SELECTION_PERMIT_USED_BYTES: &str = "bm_selection_permit_used_bytes";
 pub const SELECTION_PERMIT_LIMIT_BYTES: &str = "bm_selection_permit_limit_bytes";
+pub const SELECTION_SELECTED_DEPTH_ITEMS: &str = "bm_selection_selected_depth_items";
+pub const SELECTION_SELECTED_RETAINED_BYTES: &str = "bm_selection_selected_retained_bytes";
+pub const SELECTION_SELECTED_HIGH_WATER_ITEMS: &str = "bm_selection_selected_high_water_items";
+pub const SELECTION_SELECTED_BLOCKED_SEND_NS: &str = "bm_selection_selected_blocked_send_ns_total";
+pub const SELECTION_SELECTED_OLDEST_AGE_SECONDS: &str =
+    "bm_selection_selected_oldest_outstanding_age_seconds";
+pub const SELECTION_SELECTED_DISCONNECTED: &str = "bm_selection_selected_disconnected_total";
+pub const SELECTION_ACK_DEPTH_ITEMS: &str = "bm_selection_ack_depth_items";
+pub const SELECTION_ACK_DISCONNECTED: &str = "bm_selection_ack_disconnected_total";
 pub const IDENTITY_RESIDENT_BYTES: &str = "bm_identity_resident_bytes";
 pub const IDENTITY_SPILLED_BYTES: &str = "bm_identity_spilled_bytes";
 
@@ -94,6 +104,8 @@ pub const REPAIR_INSERTED: &str = "bm_repair_inserted_total";
 pub const REPAIR_COMPLETED: &str = "bm_repair_completed_total";
 pub const REPAIR_WINDOW_ERRORS: &str = "bm_repair_window_errors_total";
 pub const REPAIR_COMPLETION_DROPPED: &str = "bm_repair_completion_dropped_total";
+pub const REPAIR_COMPLETION_DISCONNECTED: &str = "bm_repair_completion_disconnected_total";
+pub const REPAIR_DECODE_DISCONNECTED: &str = "bm_repair_decode_disconnected_total";
 /// Verified repair shreds dropped at the repair->decode hand-off channel
 /// (bounded; full = shed — the shred is re-requested after the cooldown).
 pub const REPAIR_INSERT_DROPPED: &str = "bm_repair_insert_dropped_total";
@@ -191,11 +203,15 @@ pub fn describe() {
     describe_counter!(DECODE_DUPLICATE, "Duplicate shreds seen by decode");
     describe_counter!(
         DECODE_COMPLETION_DROPPED,
-        "SlotComplete send failed decode->replay (receiver disconnected, shutdown only; channel is unbounded)"
+        "Turbine completion readiness notifications coalesced because the capacity-one wakeup was already pending"
+    );
+    describe_counter!(
+        DECODE_COMPLETION_DISCONNECTED,
+        "Turbine completion readiness sends that found the selection receiver disconnected, by outcome"
     );
     describe_gauge!(
         DECODE_COMPLETION_DEPTH,
-        "Pending SlotComplete in the decode->replay channel"
+        "Pending wakeups in the capacity-one decode->selection readiness channel; ShredWindow rescan is authoritative"
     );
     describe_counter!(DECODE_HEARTBEAT, "Decode loop iterations (liveness)");
 
@@ -264,6 +280,38 @@ pub fn describe() {
         "Configured selected-block byte-permit limit"
     );
     describe_gauge!(
+        SELECTION_SELECTED_DEPTH_ITEMS,
+        "ReplayBlock items queued on the capacity-one selection->coordinator link"
+    );
+    describe_gauge!(
+        SELECTION_SELECTED_RETAINED_BYTES,
+        "Bytes retained by the selected block outstanding until exact acknowledgement"
+    );
+    describe_gauge!(
+        SELECTION_SELECTED_HIGH_WATER_ITEMS,
+        "Maximum observed ReplayBlock item depth on the selection->coordinator link"
+    );
+    describe_counter!(
+        SELECTION_SELECTED_BLOCKED_SEND_NS,
+        "Nanoseconds selection spent blocked sending ReplayBlock items"
+    );
+    describe_gauge!(
+        SELECTION_SELECTED_OLDEST_AGE_SECONDS,
+        "Age in seconds of the outstanding selected block awaiting exact acknowledgement"
+    );
+    describe_counter!(
+        SELECTION_SELECTED_DISCONNECTED,
+        "Selection->coordinator disconnects by observing side and live or shutdown outcome"
+    );
+    describe_gauge!(
+        SELECTION_ACK_DEPTH_ITEMS,
+        "ReplayApplied items queued on the capacity-one coordinator->selection link"
+    );
+    describe_counter!(
+        SELECTION_ACK_DISCONNECTED,
+        "Coordinator->selection disconnects by observing side and live or shutdown outcome"
+    );
+    describe_gauge!(
         IDENTITY_RESIDENT_BYTES,
         "Identity-qualified shred payload bytes retained in RAM"
     );
@@ -311,7 +359,15 @@ pub fn describe() {
     );
     describe_counter!(
         REPAIR_COMPLETION_DROPPED,
-        "SlotComplete send failed for a repair-completed slot (receiver disconnected, shutdown only; channel is unbounded)"
+        "Repair completion readiness notifications coalesced because the capacity-one wakeup was already pending"
+    );
+    describe_counter!(
+        REPAIR_COMPLETION_DISCONNECTED,
+        "Repair completion readiness sends that found the selection receiver disconnected, by outcome"
+    );
+    describe_counter!(
+        REPAIR_DECODE_DISCONNECTED,
+        "Repair->decode disconnects by observing side and live or shutdown outcome"
     );
     describe_counter!(
         REPAIR_INSERT_DROPPED,

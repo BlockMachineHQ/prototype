@@ -53,7 +53,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use bm_replay::ports::AccountReader;
 use bm_snapshot::manifest::{
@@ -62,12 +66,14 @@ use bm_snapshot::manifest::{
     TimingSeed,
 };
 use bm_store::IndexEntry;
+use crossbeam_channel::bounded;
 use solana_account::{Account, AccountSharedData, ReadableAccount};
 use solana_clock::{Clock, Epoch, Slot};
 use solana_entry::entry::Entry;
 use solana_epoch_schedule::EpochSchedule;
 use solana_hash::Hash;
 use solana_keypair::Keypair;
+use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shred, Shredder};
 use solana_pubkey::Pubkey;
 use solana_rent::Rent;
 use solana_sdk_ids::sysvar;
@@ -81,7 +87,7 @@ use solana_vote_program::vote_state::{
 };
 
 use crate::epoch_source::attach_epoch_source;
-use crate::{HostedPublisher, ReplayInit, init_replay};
+use crate::{HostedPublisher, ReplayInit, init_replay, legacy_oracle_stake_weights};
 
 const SLOTS_PER_EPOCH: u64 = 32; // MINIMUM_SLOTS_PER_EPOCH, warmup off.
 const SNAPSHOT_SLOT: Slot = 40; // mid-epoch 1
@@ -847,7 +853,20 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
         }
         let parent = driver.current_slot();
         let (hash, checkpoint) = harness
-            .replay(slot, parent, fixture.entries[&slot].clone(), &driver)
+            .replay(
+                slot,
+                parent,
+                fixture.entries[&slot]
+                    .iter()
+                    .cloned()
+                    .map(|entry| bm_replay::ports::ReplayEntry {
+                        num_hashes: entry.num_hashes,
+                        hash: entry.hash,
+                        transactions: entry.transactions,
+                    })
+                    .collect(),
+                &driver,
+            )
             .unwrap_or_else(|error| panic!("slot {slot} failed to replay: {error}"));
         publisher.observe_checkpoint(slot, checkpoint).unwrap();
         hashes.push((slot, hash));
@@ -1182,6 +1201,385 @@ fn integrated_boundary_replay_restart_is_deterministic() {
             );
         }
     }
+}
+
+fn fixed_fec_shreds(
+    slot: Slot,
+    parent: Slot,
+    parent_id: Hash,
+    entries: &[Entry],
+) -> (Vec<Shred>, bm_replay::ports::BlockRef) {
+    let shredder = Shredder::new(slot, parent, 0, 0).unwrap();
+    let data = shredder
+        .entries_to_merkle_shreds_for_tests(
+            &Keypair::new(),
+            entries,
+            true,
+            parent_id,
+            0,
+            0,
+            &ReedSolomonCache::default(),
+            &mut ProcessShredsStats::default(),
+        )
+        .0;
+    let block = bm_replay::ports::BlockRef {
+        slot,
+        id: bm_replay::ports::BlockId::new(data.last().unwrap().merkle_root().unwrap()),
+    };
+    (data, block)
+}
+
+fn coordinator_hooks(
+    store: Arc<bm_store::AccountsStore>,
+    publisher: Arc<bm_store::PublicationController>,
+) -> bm_replay::CoordinatorHooks {
+    let checkpoint_slot = store.checkpoint_slot();
+    let oracle_checkpoint = store.checkpoint_section(bm_replay::feed::ORACLE_CHECKPOINT_SECTION);
+    let mismatch_store = store.clone();
+    let health_store = store;
+    let health_publisher = publisher.clone();
+    bm_replay::CoordinatorHooks {
+        checkpoint_slot,
+        oracle_checkpoint,
+        accept_checkpoint: Arc::new(move |slot, checkpoint| {
+            publisher
+                .observe_checkpoint(slot, checkpoint)
+                .map_err(|error| error.to_string())
+        }),
+        record_mismatch: Arc::new(move |slot, computed, cluster| {
+            mismatch_store
+                .record_bank_hash_mismatch(slot, computed.to_bytes(), cluster.to_bytes())
+                .map_err(|error| error.to_string())
+        }),
+        health: Arc::new(move || {
+            let delta = health_store.delta_stats();
+            let metrics = health_store.metrics_snapshot();
+            bm_replay::StoreHealth {
+                durable_slot: health_store.durable_slot(),
+                logical_accounts: health_store.dirty_suffix_accounts(),
+                dirty_suffix_bytes: health_store.dirty_suffix_bytes(),
+                publication_backlog: health_publisher.pending(),
+                publication_failed: health_publisher.check_failure().is_err(),
+                delta_segments: delta.segments,
+                delta_alive_bytes: delta.alive_bytes,
+                delta_capacity_bytes: delta.capacity_bytes,
+                delta_occupied_slot_bytes: delta.occupied_slot_bytes,
+                delta_pending_free_bytes: delta.pending_free_bytes,
+                delta_allocations: delta.allocations,
+                delta_reused: delta.reused,
+                delta_read_retries: delta.read_retries,
+                disk_available_bytes: delta.disk_available_bytes,
+                get_hot: metrics.get_hot,
+                get_base: metrics.get_base,
+                cache_hit: metrics.cache_hit,
+                cache_miss: metrics.cache_miss,
+                cache_evicts: metrics.cache_evicts,
+                cache_seed: metrics.cache_seed,
+                slots_committed: metrics.slots_committed,
+                accounts_written: metrics.accounts_written,
+                commit_ns: metrics.commit_ns,
+            }
+        }),
+    }
+}
+
+#[test]
+fn duplicate_identity_restart_uses_real_vote_harvest_after_direct_window_insertion() {
+    let fixture = build_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    build_store_dir(
+        dir.path(),
+        &base_accounts(&fixture.validators, &fixture.payer),
+    );
+
+    let store = Arc::new(bm_store::AccountsStore::open(&dir.path().join("db")).unwrap());
+    let ReplayInit {
+        mut driver,
+        publisher,
+        publication_service,
+        clock,
+        epoch_schedule,
+        runtime_epoch_vote_stakes,
+        restored_epoch_artifacts,
+        slot_pubkeys,
+        epoch_stake_catalog,
+        total_effective_stake,
+    } = init_replay(
+        &store,
+        dir.path(),
+        &fixture.manifest,
+        SNAPSHOT_SLOT,
+        0,
+        512,
+        None,
+    )
+    .unwrap();
+    let legacy_stakes = legacy_oracle_stake_weights(
+        &runtime_epoch_vote_stakes,
+        clock.epoch,
+        total_effective_stake,
+    );
+    let shared_slot_pubkeys = bm_shred::SharedSlotPubkeys::default();
+    shared_slot_pubkeys.install(slot_pubkeys, None).unwrap();
+    attach_epoch_source(
+        &mut driver,
+        runtime_epoch_vote_stakes,
+        &restored_epoch_artifacts,
+        dir.path(),
+        epoch_schedule,
+        epoch_stake_catalog.clone(),
+        shared_slot_pubkeys,
+    )
+    .unwrap();
+
+    let root = bm_replay::ports::BlockRef {
+        slot: SNAPSHOT_SLOT,
+        id: bm_replay::ports::BlockId::new(fixture.manifest.block_id),
+    };
+    let selected_entries = fixture.entries[&(SNAPSHOT_SLOT + 1)].clone();
+    let (selected_shreds, selected_block) = fixed_fec_shreds(
+        SNAPSHOT_SLOT + 1,
+        SNAPSHOT_SLOT,
+        root.id.hash(),
+        &selected_entries,
+    );
+    let sibling_entries = vec![Entry::new(
+        &fixture.manifest.blockhash_queue.last_hash.unwrap(),
+        2,
+        Vec::new(),
+    )];
+    let (sibling_shreds, sibling_block) = fixed_fec_shreds(
+        SNAPSHOT_SLOT + 1,
+        SNAPSHOT_SLOT,
+        root.id.hash(),
+        &sibling_entries,
+    );
+    assert_ne!(selected_block, sibling_block);
+
+    // Selection's production raw-harvest seam needs a descendant to attribute
+    // the vote to an exact same-slot ancestor. This is a real signed Tower vote;
+    // only receive/prefilter/sigverify are narrowed out by direct window insertion.
+    let validator = &fixture.validators[0];
+    let vote = solana_vote::vote_transaction::new_tower_sync_transaction(
+        TowerSync::new_from_slot(selected_block.slot, Hash::new_from_array([41; 32])),
+        Hash::new_from_array([42; 32]),
+        &validator.node,
+        &validator.vote,
+        &validator.voter,
+        None,
+    );
+    let descendant_entries = vec![Entry::new(
+        &selected_entries.last().unwrap().hash,
+        1,
+        vec![vote],
+    )];
+    let (descendant_shreds, _) = fixed_fec_shreds(
+        SNAPSHOT_SLOT + 2,
+        SNAPSHOT_SLOT + 1,
+        selected_block.id.hash(),
+        &descendant_entries,
+    );
+
+    let window = bm_shred::ShredWindow::open(
+        dir.path().join("shreds"),
+        bm_shred::WindowConfig {
+            ram_slots: 128,
+            ram_bytes: 0,
+            identity_disk_bytes: 64 * 1024 * 1024,
+        },
+        SNAPSHOT_SLOT,
+    )
+    .unwrap();
+    for shred in selected_shreds
+        .iter()
+        .chain(&sibling_shreds)
+        .chain(&descendant_shreds)
+    {
+        window.insert_payload(shred.payload()).unwrap();
+    }
+    let complete = window.complete_versions();
+    assert!(
+        complete
+            .iter()
+            .any(|version| version.block == selected_block)
+    );
+    assert!(
+        complete
+            .iter()
+            .any(|version| version.block == sibling_block)
+    );
+
+    let filter = bm_shred::ShredFilterState::new(0);
+    filter.set_root(SNAPSHOT_SLOT);
+    let repair_view = bm_shred::selection::RepairView::with_root(root);
+    let selection = bm_shred::selection::SelectionService::new(
+        root,
+        window.clone(),
+        filter,
+        epoch_stake_catalog,
+        repair_view.clone(),
+        Arc::new(AtomicU64::new(SNAPSHOT_SLOT + 2)),
+        64 * 1024 * 1024,
+    )
+    .unwrap();
+    let (readiness_tx, readiness_rx) = bounded(1);
+    let (_votes_tx, votes_rx) = bounded(1);
+    let (selected_tx, selected_rx) = bounded(1);
+    let (applied_tx, applied_rx) = bounded(1);
+    assert_eq!(selected_rx.capacity(), Some(1));
+    assert_eq!(applied_rx.capacity(), Some(1));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let selection_shutdown = shutdown.clone();
+    let selection_thread = std::thread::spawn(move || {
+        selection
+            .run(
+                bm_shred::selection::SelectionPorts {
+                    readiness: readiness_rx,
+                    verified_votes: votes_rx,
+                    selected: selected_tx,
+                    applied: applied_rx,
+                },
+                selection_shutdown,
+            )
+            .map_err(|error| error.to_string())
+    });
+
+    let mut publisher_host = HostedPublisher::start(publisher, publication_service).unwrap();
+    let publisher = publisher_host.controller();
+    let mut coordinator = bm_replay::ReplayCoordinator::new(
+        driver,
+        root,
+        2,
+        legacy_stakes,
+        coordinator_hooks(store.clone(), publisher),
+    )
+    .unwrap();
+    let released = selected_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(released.block, selected_block);
+    assert_eq!(released.parent, root);
+    assert_eq!(released.entries.len(), selected_entries.len());
+    assert!(selected_rx.try_recv().is_err());
+    let identity_bytes_before_ack = window.identity_retained_bytes();
+    let retained_bytes = released.retained_bytes();
+    let applied = match coordinator.process(released).unwrap() {
+        bm_replay::CoordinatorOutcome::Applied(applied) => applied,
+        bm_replay::CoordinatorOutcome::CleanHalt { slot, epoch } => {
+            panic!("unexpected clean halt at slot {slot}, epoch {epoch}")
+        }
+    };
+    assert_eq!(applied.block, selected_block);
+    assert_eq!(applied.retained_bytes(), retained_bytes);
+    applied_tx.send(applied).unwrap();
+    readiness_tx.try_send(()).ok();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while repair_view.snapshot().root != Some(selected_block) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(repair_view.snapshot().root, Some(selected_block));
+    assert_eq!(window.root(), selected_block.slot);
+    assert!(
+        window
+            .complete_versions()
+            .iter()
+            .all(|version| version.block.slot > selected_block.slot),
+        "the exact acknowledgement must prune both the selected source and its sibling"
+    );
+    assert!(
+        window.identity_retained_bytes() < identity_bytes_before_ack,
+        "acknowledgement must release the selected and sibling source payloads"
+    );
+    assert_eq!(window.identity_spilled_bytes(), 0);
+
+    shutdown.store(true, Ordering::Release);
+    readiness_tx.try_send(()).ok();
+    assert_eq!(
+        selection_thread.join().unwrap().unwrap(),
+        bm_shred::selection::SelectionExit::Shutdown
+    );
+    drop(coordinator);
+    assert_eq!(
+        publisher_host.shutdown().unwrap(),
+        bm_store::PublisherExit::Shutdown
+    );
+    drop(publisher_host);
+    drop(store);
+
+    let reopened = Arc::new(bm_store::AccountsStore::open(&dir.path().join("db")).unwrap());
+    assert_eq!(reopened.bank_slot(), selected_block.slot);
+    assert_eq!(reopened.checkpoint_slot(), Some(selected_block.slot));
+    let restored_block = bm_replay::decode_block_ref(
+        &reopened
+            .checkpoint_section(bm_replay::BLOCK_ID_CHECKPOINT_SECTION)
+            .unwrap(),
+        selected_block.slot,
+    )
+    .unwrap();
+    assert_eq!(restored_block, selected_block);
+    assert_ne!(restored_block, sibling_block);
+    assert!(
+        reopened
+            .checkpoint_section(bm_replay::feed::ORACLE_CHECKPOINT_SECTION)
+            .is_some_and(|blob| !blob.is_empty()),
+        "ReplayCoordinator must persist its real versioned oracle checkpoint"
+    );
+
+    let ReplayInit {
+        mut driver,
+        publisher,
+        publication_service,
+        clock,
+        epoch_schedule,
+        runtime_epoch_vote_stakes,
+        restored_epoch_artifacts,
+        slot_pubkeys,
+        epoch_stake_catalog,
+        total_effective_stake,
+    } = init_replay(
+        &reopened,
+        dir.path(),
+        &fixture.manifest,
+        selected_block.slot,
+        0,
+        512,
+        None,
+    )
+    .unwrap();
+    let legacy_stakes = legacy_oracle_stake_weights(
+        &runtime_epoch_vote_stakes,
+        clock.epoch,
+        total_effective_stake,
+    );
+    let shared_slot_pubkeys = bm_shred::SharedSlotPubkeys::default();
+    shared_slot_pubkeys.install(slot_pubkeys, None).unwrap();
+    attach_epoch_source(
+        &mut driver,
+        runtime_epoch_vote_stakes,
+        &restored_epoch_artifacts,
+        dir.path(),
+        epoch_schedule,
+        epoch_stake_catalog,
+        shared_slot_pubkeys,
+    )
+    .unwrap();
+    let mut publisher_host = HostedPublisher::start(publisher, publication_service).unwrap();
+    let publisher = publisher_host.controller();
+    let restored_coordinator = bm_replay::ReplayCoordinator::new(
+        driver,
+        restored_block,
+        2,
+        legacy_stakes,
+        coordinator_hooks(reopened.clone(), publisher),
+    )
+    .expect("real persisted oracle checkpoint must restore into a coordinator");
+    assert_eq!(restored_coordinator.current_slot(), selected_block.slot);
+    drop(restored_coordinator);
+    assert_eq!(
+        publisher_host.shutdown().unwrap(),
+        bm_store::PublisherExit::Shutdown
+    );
+    drop(publisher_host);
+    drop(reopened);
 }
 
 #[test]

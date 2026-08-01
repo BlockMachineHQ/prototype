@@ -11,14 +11,15 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 **Last updated:** 2026-08-01.
 
-**Componentized replay Phase 6 is a reviewed remediation candidate, not closed
-(2026-08-01; deterministic gates plus an isolated host startup/reopen smoke).** Snapshot and checkpoint roots
+**Componentized replay Phase 6 has passed final deterministic remediation, but is
+not closed (2026-08-01; exact-candidate host execution/reopen pending).** Snapshot and checkpoint roots
 now carry a complete Tower `BlockRef`; the coordinator validates parent slot and
 BlockId before kernel entry and persists the committed child identity. Fixed-FEC,
 cluster-version-qualified identity storage spills under RAM pressure, bounds one
 primary plus 11 alternate BlockIds per slot, evicts rejected versions' unshared FEC
 state, reuses bounded spill extents, and retries failed recovery publication.
-Known versions repair through Agave's BlockId/FEC-root request; selected blocks own
+Known versions repair through Agave's BlockId/FEC-root request; spill exhaustion
+without retained exact-version recovery authority is fatal. Selected blocks own
 a source/decode/deep-copy byte permit through exact acknowledgement or abandonment;
 a block larger than that permit's total budget is a fatal selection error, not
 retryable pressure.
@@ -29,26 +30,33 @@ re-anchors fresher-snapshot spool state before first selection, bounds directed
 repair collection, makes rejected multi-FEC retransmission reclaim its precursors,
 atomically installs replay/SVM child lineage, preserves Agave's epoch processor
 lineage, bounds cache/restore metadata, validates delta locations, and supervises
-selection/coordinator/vote-listener failures with fatal reasons. Raw lineage harvest
-remains execution-unverified, so P0-2 is explicitly open. The renewed local gate
-passes 312 workspace tests, focused ports/shred/binary checks, all-feature/all-target
-clippy `-D warnings`, rustfmt, dashboard JSON parsing, and `git diff --check`.
+selection/coordinator/vote-listener failures with fatal reasons. Process-start
+SIGINT/SIGTERM, cancellable bootstrap work, typed shred/repair/tip supervision,
+and selected/ack/readiness link outcomes now cover the remaining review blockers.
+The exact replay-entry DTO keeps the ports tree free of entry/runtime/SVM support,
+and the duplicate-selection/coordinator/publisher/ack/reopen production seam is
+deterministic. Raw lineage harvest remains execution-unverified, so P0-2 is
+explicitly open. The renewed local gate passes 328 workspace tests, focused
+dependency checks, all-feature/all-target clippy `-D warnings`, rustfmt, and
+`git diff --check`.
 An exact `7845aac` remote binary opened an isolated schema-10 root, reached phase
 5 for a bounded 30-minute Jito/repair run, clean-checkpointed, reopened the base
 in 3.35 seconds, reached phase 5 again, and clean-checkpointed with no dirty or
 poison marker. Its stale snapshot was about 985k slots behind; repair did not
 complete the first child, so this proves startup/reopen/lifecycle behavior only.
-Phase 6 and P0-10 remain open pending executed, reconciled live slots and
-duplicate-version evidence ->
+Phase 6 and P0-10 remain open pending exact-candidate executed/reconciled live
+slots and advanced clean reopen; duplicate behavior is deterministic because a
+natural live duplicate cannot be scheduled ->
+[final remediation](docs/reports/2026-08-01-componentized-replay-phase6-final-remediation.md),
 [candidate evidence](docs/reports/2026-08-01-componentized-replay-phase6-block-identity.md),
 [host smoke](docs/reports/2026-08-01-componentized-replay-phase6-host-smoke.md),
 [plan](docs/design/componentized-replay.md).
 
-**Componentized replay has one compatibility kernel call seam, while focused ports
-dependency isolation is reopened (2026-08-01).** The 2026-07-31 ports-only surface
-excluded concrete bm implementations, but Phase 6's exact selected-block DTO now
-carries Agave `Entry`; `solana-entry` transitively brings Rayon, channels, and
-program-runtime/SVM support into the focused tree. Typed contracts preserve exact modification slots, complete zero-lamport
+**Componentized replay has one compatibility kernel call seam and restored focused
+ports dependency isolation (2026-08-01).** Phase 6 now converts Agave `Entry` into
+an exact replay-owned DTO at the shred boundary; `solana-entry` is kernel-only,
+and the ports tree excludes it plus program-runtime/SVM support. Typed contracts
+preserve exact modification slots, complete zero-lamport
 poststates, unique parent-checked block deltas, deferred signature verification,
 ordered successful votes, exact rent/E+1 stakes, and the 151-entry blockhash
 window. The live feed and `ReplayHarness` now exclusively call a crate-private
@@ -56,8 +64,8 @@ window. The live feed and `ReplayHarness` now exclusively call a crate-private
 root ordering are unchanged. The fixed digest passes widths 1, 2, and the
 auto-sized production width; post-split/shell deterministic soak cycles pass;
 the historical gates were 5 ports, 123 replay, and 271 workspace tests plus
-all-target check and clippy `-D warnings`. The current DTO/dependency correction
-remains part of Backlog #37; no Phase 4 completion claim is made ->
+all-target check and clippy `-D warnings`. The DTO/dependency correction now passes
+as part of the 328-test Phase 6 gate; no Phase 4 completion claim is made ->
 [evidence](docs/reports/2026-07-31-componentized-replay-ports-kernel-shell.md),
 [plan](docs/design/componentized-replay.md).
 
@@ -112,7 +120,7 @@ solely in the **Promotion gates (wip → main)** matrix below.
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `a6d0682` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The full former `wip-epoch` Tower-era line is integrated; that branch/ref and worktree are retired.** Exact `a6d0682` matched 1004→1005, clean-reopened, then a fresh baseline exact-reconciled manifest-seeded 1006→1007. The latter run OOMed before its attended clean restart or generated/restored 1007→1008 target; checkpoint pressure and base-absent delta tombstones are now attributed for `wip-oom` implementation → [terminal OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md), Backlog #34/#36. |
-| `wip-mod` | `7845aac` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Componentized-replay Phase 6 reviewed remediation candidate.** All deterministic gates pass; an isolated Jito/repair host smoke opened and clean-reopened schema 10 without a fatal condition, but the stale fixture did not replay a child. Phase 6/P0-10 and focused ports dependency isolation remain open → [host smoke](docs/reports/2026-08-01-componentized-replay-phase6-host-smoke.md), Backlog #11/#37. |
+| `wip-mod` | this Phase 6 remediation change | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Final deterministic Phase 6 remediation passes.** The ports dependency target and production duplicate/reopen seam are closed locally; the prior isolated host smoke executed no child, so exact-candidate replay/reconciliation/reopen and P0-10 remain open → [final remediation](docs/reports/2026-08-01-componentized-replay-phase6-final-remediation.md), Backlog #11/#37. |
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `archive/core-hardening` | `e6cfb84` | 4.1.1 | **Archived unmerged hardening reference.** Preserves the H0 design/status commit, H1a's six malformed-state regression tests, and the explicitly unvalidated H1b follow-on. No dedicated worktree; none of this work is included in `wip`. |
 | `archive/spec-replayer-attempt-1` | `f30f71d` | — | **Archived attempt 1.** Preserves the full stacked prototype: confirmed-stream milestone `c2934cd` plus 19 processed-replay/StakesCache experiment commits. Reference only; do not merge wholesale; salvage list in audit §6. |
@@ -120,8 +128,9 @@ solely in the **Promotion gates (wip → main)** matrix below.
 
 ## NOW
 
-**The `wip-mod @ 7845aac` componentized-replay candidate passed an isolated
-startup and clean-reopen host smoke; no bm process is running (2026-08-01).** The
+**The final Phase 6 deterministic remediation is ready for an exact-candidate
+host execution/reopen smoke; no bm process is running (2026-08-01).** The prior
+`wip-mod @ 7845aac` candidate passed an isolated startup and clean-reopen smoke. The
 exact binary `93c0249e…609e` opened schema 10 at snapshot bank `435527447`, reached
 phase 5 under Jito ingress, accepted repair responses without bounded-link drops
 or a fatal metric, and clean-checkpointed after approximately 30 minutes. It then
@@ -715,7 +724,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 **Phase 3 — vote + canonical-chain inputs**
 - [ ] 9. Only verified/executed votes into fork choice (P0-2; verified gossip votes are now bounded/deferred and non-authoritative because they lack a Tower BlockId mapping, but raw execution-unverified descendant-block harvest remains the catch-up input)
 - [x] 10. Filter oracle votes by execution success (Agave `find_and_send_votes` parity; retained dataflow path)
-- [ ] 11. Block identity (slot + Tower last-data-shred Merkle root) through snapshot/checkpoint seed, identity-qualified FEC/window completion, exact-version fork choice, version-directed repair, replay lease/byte permit, acknowledgement, and prune (P0-10; remediated candidate passes local gates and isolated startup/clean-reopen smoke, not closed pending executed/reconciled live slots and duplicate-version evidence)
+- [ ] 11. Block identity (slot + Tower last-data-shred Merkle root) through snapshot/checkpoint seed, identity-qualified FEC/window completion, exact-version fork choice, version-directed repair, replay lease/byte permit, acknowledgement, and prune (P0-10; final deterministic production seam and focused dependency gates pass, not closed pending exact-candidate executed/reconciled live slots and advanced clean reopen)
 - [ ] 12. Rename the gate's output (duplicate-confirmed-style latch, not `confirmed`)
 
 **Phase 4 — transaction admission (P0-3)**
@@ -729,7 +738,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 
 **Phase 6 — liveness (P0-7, P0-9, §3.4)**
 - [x] 18. Authoritative complete-block readiness from identity-qualified window rescans; capacity-one notifications are coalescing wakeups only, so notification loss cannot strand a block
-- [ ] 19. Stage supervision: migrate required services to the [caller-owned lifecycle and supervision rules](docs/development/code-design.md#service-architecture); worker panic/early-exit → process-fatal; SIGINT/SIGTERM from process start. The automatic runtime watchdog is removed; any future bounded-run timer requires explicit operator authorization. The decode completion sender is now single-owner and an unexpected disconnect is process-fatal, but the other stages remain unsupervised (P0-9)
+- [ ] 19. Stage supervision: migrate required services to the [caller-owned lifecycle and supervision rules](docs/development/code-design.md#service-architecture); worker panic/early-exit → process-fatal; SIGINT/SIGTERM from process start. The automatic runtime watchdog is removed; any future bounded-run timer requires explicit operator authorization. Required shred/repair/tip/selection/coordinator/vote/publisher exits are now typed and supervised through bootstrap and phase 5, but hidden library spawns, composition-root channel/pool ownership, and full startup rollback remain Phase 9 work (P0-9)
 - [ ] 20. Repair discovery cursor; account all ring/FEC/channel memory; retryable spill/promote/take; handoff root reconciliation. Prune-safe vote re-harvest (`57a62d0`) + completed-slot immutability are landed on `wip`
 
 **Phase 7 — gates + hygiene (§3.7)**
@@ -971,8 +980,8 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | P0-6 | **FULL TOWER-ERA CODE INTEGRATED IN `wip`; MANIFEST-SEEDED N→N+1 LIVE-VALIDATED; GENERATED/RESTORED BOUNDARY OPEN:** code milestone `a6d0682` writes `StakeHistory`, rotates one shared epoch catalog, supplies E+1 SVM callbacks, generates/persists N+2+, restores active rewards/cache state, ports every Tower-era transition class through VAT/SIMD-0232/core-BPF, and handles LastRestartSlot + hard-fork mixing. It exact-matched 1004→1005 and clean-reopened; the fresh baseline later exact-reconciled manifest-seeded 1006→1007 at `435024000` but OOMed before its attended clean restart ([first report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md), [latest report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md)). After `wip-oom` memory stabilization, an exact candidate must clean-restart and exact-match generated/restored 1007→1008 at `435456000`. Missing structural state or Alpenglow still clean-halts before block take; integrity/publication/reward failures remain fatal. |
 | P0-7 | **FIXED 2026-08-01:** completion delivery is a capacity-one coalescing wakeup only; selection authoritatively rescans identity-qualified complete blocks every 100 ms and at startup |
 | P0-8 | **FIXED 2026-07-13** (Backlog #1): `open` deletes only its marked `window/` child; root/`$HOME`/unmarked dirs refused |
-| P0-9 | **PARTIALLY CONTAINED:** decode owns the only completion sender (unexpected disconnect = fatal nonzero), and since `36cfeed` main supervises the feed thread — any feed death without an orderly halt is `bm_fatal{reason="feed_dead"}` + nonzero (was: zombie until the watchdog's false-clean rc=0). Vote-listener/tip/repair/harvest worker panics themselves remain unsupervised (a listener panic that poisons the fork-choice mutex now surfaces as a loud feed death) |
-| P0-10 | **REMEDIATED REVIEW CANDIDATE; NOT CLOSED:** Tower last-data-shred Merkle roots and chained parent IDs flow through snapshot/checkpoint seed, fixed-FEC completion, exact-version fork choice, BlockId/FEC-root directed repair, bounded/reclaimed identity spill, fatal oversized replay permits, acknowledgement, and prune. Follow-up review gaps are implemented and renewed local gates pass, but closure awaits review and live duplicate-version evidence. |
+| P0-9 | **PARTIALLY CONTAINED:** process-start signals and caller cancellation now cover bootstrap; required shred, repair, tip, selection, coordinator, vote-listener, and publisher panic/error/premature-return paths are typed and supervised. Full caller-hostable `run` conversion, main-owned channels/pools, and exhaustive startup/shutdown fault tests remain componentization Phase 9. |
+| P0-10 | **FINAL DETERMINISTIC REMEDIATION PASSES; NOT CLOSED:** Tower last-data-shred Merkle roots and chained parent IDs flow through snapshot/checkpoint seed, fixed-FEC completion, exact-version fork choice, BlockId/FEC-root directed repair, bounded/reclaimed identity spill, fatal no-authority spill exhaustion and oversized replay permits, acknowledgement, prune, and clean reopen. The production duplicate seam and 328-test local gate pass; closure awaits exact-candidate executed/reconciled live slots and advanced clean reopen. |
 
 P1s: `limit_to_load_programs=false` is landed + host-exercised on `wip`;
 F2 block cost limits remain unported (unblocked, non-hash), and real epoch-stake

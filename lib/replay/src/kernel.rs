@@ -4,7 +4,6 @@ use std::{sync::Arc, time::Instant};
 
 use rayon::ThreadPool;
 use solana_clock::Slot;
-use solana_entry::entry::Entry;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 
@@ -12,7 +11,7 @@ use crate::driver::{ReplayDriver, ReplayExecutor, ReserveChildError};
 use crate::feed::{
     DagJob, ReplayFeedError, SlotProfile, execute_slot_dataflow, final_entry_hash, verify_block,
 };
-use crate::ports::{PreparedEntry, ReplayCheckpoint, ReplayState};
+use crate::ports::{PreparedEntry, ReplayCheckpoint, ReplayEntry, ReplayState};
 
 /// Caller-owned execution resources borrowed for one selected block.
 pub(crate) struct ReplayResources<'a> {
@@ -48,7 +47,7 @@ impl<'a, S: ReplayState, E: ReplayExecutor> ReplayKernel<'a, S, E> {
         &self,
         slot: Slot,
         parent_slot: Slot,
-        entries: Vec<Entry>,
+        entries: Vec<ReplayEntry>,
         resources: ReplayResources<'_>,
     ) -> Result<ReplayBlockResult, ReplayFeedError> {
         self.driver.reserve_child().map_err(|error| match error {
@@ -107,7 +106,7 @@ impl<'a, S: ReplayState, E: ReplayExecutor> ReplayKernel<'a, S, E> {
         let poh_start_hash = *slot_config.execution_blockhash();
         let mut svm_ns_by_entry = vec![0u64; entry_locks.len()];
         std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
-            let entries_ref: &[Entry] = &entries;
+            let entries_ref: &[ReplayEntry] = &entries;
             let verification_entries = prepared_entries.clone();
             let verify_handle = scope.spawn(move || {
                 verify_block(

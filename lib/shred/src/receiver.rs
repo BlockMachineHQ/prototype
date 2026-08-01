@@ -26,7 +26,15 @@ const TURBINE_COALESCE: Duration = Duration::from_millis(1);
 pub struct ShredReceiver {
     pub batches: Receiver<PacketBatch>,
     pub stats: Arc<StreamerReceiveStats>,
-    pub threads: Vec<JoinHandle<()>>,
+    pub services: Vec<ShredReceiverService>,
+}
+
+/// Identity wrapper for Agave's externally hosted receiver loop. Agave returns
+/// only `JoinHandle<()>`; `ShredStage` adapts that completion into bm's typed
+/// required-service result without erasing which socket receiver exited.
+pub struct ShredReceiverService {
+    pub index: usize,
+    pub thread: JoinHandle<()>,
 }
 
 pub fn spawn(sockets: &[Arc<UdpSocket>], exit: Arc<AtomicBool>) -> ShredReceiver {
@@ -34,11 +42,11 @@ pub fn spawn(sockets: &[Arc<UdpSocket>], exit: Arc<AtomicBool>) -> ShredReceiver
     let recycler = PacketBatchRecycler::default();
     let stats = Arc::new(StreamerReceiveStats::new("blockmachine_shred_receive"));
 
-    let threads = sockets
+    let services = sockets
         .iter()
         .enumerate()
         .map(|(i, socket)| {
-            receiver(
+            let thread = receiver(
                 format!("solBlockMShredRcv{i:02}"),
                 socket.clone(),
                 exit.clone(),
@@ -48,13 +56,14 @@ pub fn spawn(sockets: &[Arc<UdpSocket>], exit: Arc<AtomicBool>) -> ShredReceiver
                 Some(TURBINE_COALESCE),
                 true,  // use pinned packet memory (matches agave turbine path)
                 false, // not a staked-only service
-            )
+            );
+            ShredReceiverService { index: i, thread }
         })
         .collect();
 
     ShredReceiver {
         batches,
         stats,
-        threads,
+        services,
     }
 }

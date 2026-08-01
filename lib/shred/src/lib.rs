@@ -4,6 +4,7 @@ use std::{
 };
 
 use solana_gossip::cluster_info::ClusterInfo;
+use thiserror::Error;
 
 pub mod decode;
 pub mod fork_choice;
@@ -29,6 +30,43 @@ pub use window::{ShredWindow, SlotComplete, WindowConfig, WindowError};
 /// the leader's identity pubkey — see `solana_ledger::sigverify_shreds`.
 pub use solana_ledger::sigverify_shreds::SlotPubkeys;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShredService {
+    Receiver(usize),
+    Prefilter,
+    Sigverify,
+    Decode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShredServiceExit {
+    Shutdown,
+}
+
+#[derive(Debug, Error)]
+pub enum ShredServiceError {
+    #[error("upstream input disconnected while live")]
+    InputDisconnected,
+    #[error("downstream output disconnected while live")]
+    OutputDisconnected,
+    #[error("repair input disconnected while decode was live")]
+    RepairInputDisconnected,
+    #[error("fatal shred-window insert: {0}")]
+    FatalInsert(String),
+}
+
+pub type ShredServiceResult = std::thread::Result<Result<ShredServiceExit, ShredServiceError>>;
+
+enum ShredServiceThread {
+    External(JoinHandle<()>),
+    Owned(JoinHandle<Result<ShredServiceExit, ShredServiceError>>),
+}
+
+struct ShredServiceHandle {
+    service: ShredService,
+    thread: ShredServiceThread,
+}
+
 pub struct ShredStage {
     pub advertised: std::net::SocketAddr,
     pub filter: ShredFilterState,
@@ -37,7 +75,7 @@ pub struct ShredStage {
     /// window inserter). Held here so the channel stays connected for the
     /// stage's lifetime whether or not repair runs.
     repair_insert_tx: crossbeam_channel::Sender<Vec<u8>>,
-    threads: Vec<JoinHandle<()>>,
+    services: Vec<ShredServiceHandle>,
 }
 
 /// Spawn the shred substrate. Returns the stage handle and the decoded
@@ -73,17 +111,33 @@ pub fn spawn(
     let sv = sigverify::spawn(pre.downstream, slot_pubkeys.clone(), exit.clone());
     let dec = decode::spawn(sv.downstream, window, exit, fatal);
 
-    let mut threads = recv.threads;
-    threads.push(pre.thread);
-    threads.push(sv.thread);
-    threads.push(dec.thread);
+    let mut services: Vec<_> = recv
+        .services
+        .into_iter()
+        .map(|receiver| ShredServiceHandle {
+            service: ShredService::Receiver(receiver.index),
+            thread: ShredServiceThread::External(receiver.thread),
+        })
+        .collect();
+    services.push(ShredServiceHandle {
+        service: ShredService::Prefilter,
+        thread: ShredServiceThread::Owned(pre.thread),
+    });
+    services.push(ShredServiceHandle {
+        service: ShredService::Sigverify,
+        thread: ShredServiceThread::Owned(sv.thread),
+    });
+    services.push(ShredServiceHandle {
+        service: ShredService::Decode,
+        thread: ShredServiceThread::Owned(dec.thread),
+    });
 
     let stage = ShredStage {
         advertised: bound.advertised,
         filter,
         slot_pubkeys,
         repair_insert_tx: dec.repair_insert_tx,
-        threads,
+        services,
     };
     Ok((stage, dec.downstream))
 }
@@ -91,24 +145,45 @@ pub fn spawn(
 impl ShredStage {
     /// Block until every spawned thread exits. Caller is responsible for
     /// flipping the exit flag first.
-    pub fn join(self) {
-        for handle in self.threads {
-            if let Err(e) = handle.join() {
-                tracing::warn!(?e, "shred thread join failed");
-            }
-        }
+    pub fn join(mut self) -> Vec<(ShredService, ShredServiceResult)> {
+        self.services
+            .drain(..)
+            .map(ShredServiceHandle::join)
+            .collect()
     }
 
-    /// Append a thread's join handle to the stage. Used by `main` to fold the
-    /// SVM-feed thread (or the spool collector) into the stage's join set so a
-    /// single `ShredStage::join` cleans everything up.
-    pub fn attach_thread(&mut self, handle: JoinHandle<()>) {
-        self.threads.push(handle);
+    /// Join one service that has exited so the composition root can classify a
+    /// panic, typed error, or premature clean return during phase 5.
+    pub fn join_finished(&mut self) -> Option<(ShredService, ShredServiceResult)> {
+        let index = self
+            .services
+            .iter()
+            .position(ShredServiceHandle::is_finished)?;
+        Some(self.services.remove(index).join())
     }
 
     /// Sender for repair's verified shreds into decode (the single window
     /// inserter) — hand this to `repair::spawn`.
     pub fn repair_insert_sender(&self) -> crossbeam_channel::Sender<Vec<u8>> {
         self.repair_insert_tx.clone()
+    }
+}
+
+impl ShredServiceHandle {
+    fn is_finished(&self) -> bool {
+        match &self.thread {
+            ShredServiceThread::External(thread) => thread.is_finished(),
+            ShredServiceThread::Owned(thread) => thread.is_finished(),
+        }
+    }
+
+    fn join(self) -> (ShredService, ShredServiceResult) {
+        let result = match self.thread {
+            ShredServiceThread::External(thread) => {
+                thread.join().map(|()| Ok(ShredServiceExit::Shutdown))
+            }
+            ShredServiceThread::Owned(thread) => thread.join(),
+        };
+        (self.service, result)
     }
 }

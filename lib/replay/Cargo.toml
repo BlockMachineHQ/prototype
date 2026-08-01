@@ -9,10 +9,10 @@ ports = [
     "dep:bm-epoch",
     "dep:solana-account",
     "dep:solana-clock",
-    "dep:solana-entry",
     "dep:solana-hash",
     "dep:solana-pubkey",
     "dep:solana-rent",
+    "dep:solana-transaction",
 ]
 kernel = [
     "ports",
@@ -27,6 +27,7 @@ kernel = [
     "dep:serde",
     "dep:solana-compute-budget-program",
     "dep:solana-builtins",
+    "dep:solana-entry",
     "dep:solana-epoch-rewards",
     "dep:solana-epoch-rewards-hasher",
     "dep:solana-epoch-schedule",
@@ -73,7 +74,7 @@ solana-epoch-rewards = { workspace = true, optional = true }
 solana-epoch-rewards-hasher = { workspace = true, optional = true }
 solana-epoch-schedule = { workspace = true, optional = true }
 solana-fee-structure = { workspace = true, optional = true }
-solana-hash = { workspace = true, optional = true }
+solana-hash = { workspace = true, optional = true, features = ["copy", "serde"] }
 solana-hard-forks = { workspace = true, optional = true }
 solana-inflation = { workspace = true, optional = true }
 solana-instruction = { workspace = true, optional = true }

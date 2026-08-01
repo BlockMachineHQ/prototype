@@ -26,6 +26,10 @@
 use std::{
     io::{self, Read},
     net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -62,6 +66,7 @@ pub(super) fn rank_peers(
     filename: &str,
     min_kbps: u64,
     kind: &str,
+    cancelled: &Arc<AtomicBool>,
 ) -> Vec<(Pubkey, SocketAddr, u64)> {
     let (job_tx, job_rx) = crossbeam_channel::unbounded::<(Pubkey, SocketAddr, String)>();
     let (res_tx, res_rx) = crossbeam_channel::unbounded::<(Pubkey, SocketAddr, u64)>();
@@ -70,11 +75,15 @@ pub(super) fn rank_peers(
         for i in 0..PROBE_PARALLELISM {
             let job_rx = job_rx.clone();
             let res_tx = res_tx.clone();
+            let cancelled = cancelled.clone();
             thread::Builder::new()
                 .name(format!("bm-snap-thru-{i}"))
                 .spawn_scoped(s, move || {
                     while let Ok((pubkey, addr, url)) = job_rx.recv() {
-                        if let Some(kbps) = probe_one(agent, &url) {
+                        if cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Some(kbps) = probe_one(agent, &url, &cancelled) {
                             tracing::info!(kind, peer = %pubkey, %addr, KBps = kbps, "probe ok");
                             let _ = res_tx.send((pubkey, addr, kbps));
                         } else {
@@ -87,6 +96,9 @@ pub(super) fn rank_peers(
         drop(res_tx);
 
         for (pubkey, addr) in peers {
+            if cancelled.load(Ordering::Acquire) {
+                break;
+            }
             let url = format!("http://{}/{}", addr, filename);
             let _ = job_tx.send((*pubkey, *addr, url));
         }
@@ -120,7 +132,13 @@ pub(super) fn open_stream(
     filename: &str,
     min_kbps: u64,
     kind: &str,
+    cancelled: Arc<AtomicBool>,
 ) -> anyhow::Result<WatchdogReader> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(
+            io::Error::new(io::ErrorKind::Interrupted, "snapshot bootstrap cancelled").into(),
+        );
+    }
     let url = format!("http://{addr}/{filename}");
     let resp = agent.get(&url).call()?;
     if resp.status() != 200 {
@@ -141,6 +159,7 @@ pub(super) fn open_stream(
         last_check: Instant::now(),
         bytes_at_last_check: 0,
         read_total: 0,
+        cancelled,
     })
 }
 
@@ -159,11 +178,24 @@ pub(super) struct WatchdogReader {
     last_check: Instant,
     bytes_at_last_check: u64,
     read_total: u64,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Read for WatchdogReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "snapshot bootstrap cancelled",
+            ));
+        }
         let n = self.inner.read(buf)?;
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "snapshot bootstrap cancelled",
+            ));
+        }
         if n == 0 {
             return Ok(0);
         }
@@ -206,7 +238,7 @@ impl Read for WatchdogReader {
     }
 }
 
-fn probe_one(agent: &ureq::Agent, url: &str) -> Option<u64> {
+fn probe_one(agent: &ureq::Agent, url: &str, cancelled: &AtomicBool) -> Option<u64> {
     let resp = agent.get(url).call().ok()?;
     if resp.status() != 200 {
         return None;
@@ -216,7 +248,10 @@ fn probe_one(agent: &ureq::Agent, url: &str) -> Option<u64> {
     let mut bytes: u64 = 0;
     let mut buf = vec![0u8; READ_BUF];
 
-    while bytes < PROBE_BYTES_CAP && started.elapsed() < PROBE_DURATION {
+    while bytes < PROBE_BYTES_CAP
+        && started.elapsed() < PROBE_DURATION
+        && !cancelled.load(Ordering::Acquire)
+    {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => bytes += n as u64,
@@ -245,5 +280,26 @@ mod tests {
                 .render()
                 .contains("bm_download_pct{kind=\"incremental\"} 100\n")
         );
+    }
+
+    #[test]
+    fn watchdog_reader_observes_caller_cancellation() {
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let mut reader = WatchdogReader {
+            inner: Box::new(std::io::Cursor::new(vec![1, 2, 3])),
+            min_kbps: 0,
+            kind: "test".to_string(),
+            content_len: Some(3),
+            started: Instant::now(),
+            last_log: Instant::now(),
+            last_check: Instant::now(),
+            bytes_at_last_check: 0,
+            read_total: 0,
+            cancelled,
+        };
+
+        let error = reader.read(&mut [0; 3]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(error.to_string(), "snapshot bootstrap cancelled");
     }
 }

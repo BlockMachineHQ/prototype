@@ -21,6 +21,7 @@ use solana_clock::{Epoch, Slot};
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use solana_rent::Rent;
+use solana_transaction::versioned::VersionedTransaction;
 
 /// Tower block identity from the Merkle root of the last data shred.
 ///
@@ -49,8 +50,25 @@ pub struct BlockRef {
 pub struct ReplayBlock {
     pub block: BlockRef,
     pub parent: BlockRef,
-    pub entries: Arc<[solana_entry::entry::Entry]>,
+    pub entries: Arc<[ReplayEntry]>,
     permit: ReplayBlockPermit,
+}
+
+/// Exact decoded ledger entry at the replay boundary.
+///
+/// This owns every protocol field from Agave `entry::Entry` without coupling the
+/// focused ports surface to `solana-entry` and its runtime-heavy dependencies.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplayEntry {
+    pub num_hashes: u64,
+    pub hash: Hash,
+    pub transactions: Vec<VersionedTransaction>,
+}
+
+impl ReplayEntry {
+    pub fn is_tick(&self) -> bool {
+        self.transactions.is_empty()
+    }
 }
 
 pub struct ReplayApplied {
@@ -162,7 +180,7 @@ impl ReplayBlock {
     pub fn new(
         block: BlockRef,
         parent: BlockRef,
-        entries: Arc<[solana_entry::entry::Entry]>,
+        entries: Arc<[ReplayEntry]>,
         permit: ReplayBlockPermit,
     ) -> Self {
         Self {
@@ -177,14 +195,7 @@ impl ReplayBlock {
         self.permit.bytes
     }
 
-    pub fn into_parts(
-        self,
-    ) -> (
-        BlockRef,
-        BlockRef,
-        Arc<[solana_entry::entry::Entry]>,
-        ReplayBlockPermit,
-    ) {
+    pub fn into_parts(self) -> (BlockRef, BlockRef, Arc<[ReplayEntry]>, ReplayBlockPermit) {
         (self.block, self.parent, self.entries, self.permit)
     }
 }

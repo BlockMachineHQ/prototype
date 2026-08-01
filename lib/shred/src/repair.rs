@@ -12,7 +12,7 @@ use std::{
 
 use ::metrics::{counter, gauge};
 use bincode::Options as _;
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Sender, TrySendError};
 use lazy_lru::LruCache;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -32,6 +32,7 @@ use solana_packet::{PACKET_DATA_SIZE, Packet, PacketFlags};
 use solana_pubkey::Pubkey;
 use solana_signature::{SIGNATURE_BYTES, Signature};
 use solana_signer::Signer;
+use thiserror::Error;
 
 use crate::{
     metrics::{
@@ -146,6 +147,17 @@ impl RepairConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepairExit {
+    Shutdown,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RepairError {
+    #[error("repair-to-decode receiver disconnected while live")]
+    DecodeDisconnected,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
     config: RepairConfig,
@@ -156,7 +168,7 @@ pub fn spawn(
     insert_tx: Sender<Vec<u8>>,
     repair_view: RepairView,
     exit: Arc<AtomicBool>,
-) -> std::io::Result<JoinHandle<()>> {
+) -> std::io::Result<JoinHandle<Result<RepairExit, RepairError>>> {
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port);
     let socket = UdpSocket::bind(bind_addr)?;
     socket.set_read_timeout(Some(REPAIR_RECV_TIMEOUT))?;
@@ -316,7 +328,7 @@ fn run(
     repair_view: RepairView,
     cache: RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
     exit: Arc<AtomicBool>,
-) {
+) -> Result<RepairExit, RepairError> {
     let mut in_flight = HashMap::<Nonce, InflightRequest>::new();
     let mut cooldowns = HashMap::<RequestKey, Instant>::new();
     let mut verified = HashMap::<SocketAddr, Instant>::new();
@@ -381,7 +393,7 @@ fn run(
             &cache,
             &insert_tx,
             &mut stats,
-        );
+        )?;
 
         let now = Instant::now();
         if now.duration_since(last_tick) >= REPAIR_TICK {
@@ -472,6 +484,7 @@ fn run(
             last_log = Instant::now();
         }
     }
+    Ok(RepairExit::Shutdown)
 }
 
 /// Cheap, single-threaded handling of one received datagram: answer a ping
@@ -576,9 +589,9 @@ fn verify_and_forward_batch(
     cache: &RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
     insert_tx: &Sender<Vec<u8>>,
     stats: &mut RepairStats,
-) {
+) -> Result<(), RepairError> {
     if pending.is_empty() {
-        return;
+        return Ok(());
     }
     let leaders = slot_pubkeys.snapshot();
     let verdicts: Vec<bool> = pool.install(|| {
@@ -598,13 +611,33 @@ fn verify_and_forward_batch(
         };
         stats.responses += 1;
         // Ownership moves with the message (the payload borrows the packet).
-        match insert_tx.try_send(shred.to_vec()) {
-            Ok(()) => stats.forwarded += 1,
-            // Full or disconnected: shed. Best-effort transport by design —
-            // the window's missing-index tracking re-requests after cooldown.
-            Err(_) => stats.insert_dropped += 1,
+        forward_verified_shred(insert_tx, shred.to_vec(), stats)?;
+    }
+    Ok(())
+}
+
+fn forward_verified_shred(
+    insert_tx: &Sender<Vec<u8>>,
+    shred: Vec<u8>,
+    stats: &mut RepairStats,
+) -> Result<(), RepairError> {
+    match insert_tx.try_send(shred) {
+        Ok(()) => stats.forwarded += 1,
+        // Full is lossy drop-new: the window remains authoritative and
+        // missing-index repair retries after cooldown. Disconnect means the
+        // required decode service is gone and cannot be recovered by retry.
+        Err(TrySendError::Full(_)) => stats.insert_dropped += 1,
+        Err(TrySendError::Disconnected(_)) => {
+            counter!(
+                crate::metrics::REPAIR_DECODE_DISCONNECTED,
+                "side" => "producer",
+                "outcome" => "live"
+            )
+            .increment(1);
+            return Err(RepairError::DecodeDisconnected);
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1074,6 +1107,32 @@ mod tests {
     #[test]
     fn request_redundancy_is_nonzero() {
         assert_eq!(REQUEST_REDUNDANCY.get(), 3);
+    }
+
+    #[test]
+    fn repair_decode_full_drops_for_retry_but_disconnect_is_fatal() {
+        let collector = bm_metrics::Collector::default();
+        ::metrics::with_local_recorder(&collector, || {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            tx.send(vec![1]).unwrap();
+            let mut stats = RepairStats::default();
+            assert_eq!(forward_verified_shred(&tx, vec![2], &mut stats), Ok(()));
+            assert_eq!(stats.insert_dropped, 1);
+
+            drop(rx);
+            assert_eq!(
+                forward_verified_shred(&tx, vec![3], &mut stats),
+                Err(RepairError::DecodeDisconnected)
+            );
+            assert_eq!(stats.insert_dropped, 1);
+        });
+        let rendered = collector.render();
+        assert!(
+            rendered.contains(
+                "bm_repair_decode_disconnected_total{side=\"producer\",outcome=\"live\"} 1"
+            ),
+            "{rendered}"
+        );
     }
 
     #[test]

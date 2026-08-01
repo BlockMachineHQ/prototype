@@ -337,7 +337,7 @@ mod tests {
         drop(tx);
         let (total, registry) = scatter.run(rx).unwrap();
         assert_eq!(total, 8);
-        crate::merge::finalize(&rows_dir, &db_dir).unwrap();
+        crate::merge::finalize(&rows_dir, &db_dir, None).unwrap();
         bm_store::write_base_registry(&db_dir, &registry).unwrap();
 
         let winners = crate::stake_capture::load(&db_dir)

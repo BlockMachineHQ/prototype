@@ -12,6 +12,7 @@
 
 use std::fs::{self, File};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::Context;
@@ -29,7 +30,12 @@ const SORT_PARALLELISM: usize = 8;
 /// Run Phase B: write the per-shard base index files under `<db>/base/` and
 /// return the total surviving account count. Consumes + unlinks the `row.tmp`
 /// scratch files.
-pub(super) fn finalize(rows_dir: &Path, db_dir: &Path) -> anyhow::Result<u64> {
+pub(super) fn finalize(
+    rows_dir: &Path,
+    db_dir: &Path,
+    cancelled: Option<&AtomicBool>,
+) -> anyhow::Result<u64> {
+    ensure_not_cancelled(cancelled)?;
     let pool = ThreadPoolBuilder::new()
         .num_threads(SORT_PARALLELISM)
         .thread_name(|i| format!("bm-snap-merge-{i:02}"))
@@ -42,7 +48,7 @@ pub(super) fn finalize(rows_dir: &Path, db_dir: &Path) -> anyhow::Result<u64> {
     let per_shard: Vec<u64> = pool.install(|| {
         (0..SHARD_COUNT)
             .into_par_iter()
-            .map(|shard| build_shard_index(rows_dir, db_dir, shard))
+            .map(|shard| build_shard_index(rows_dir, db_dir, shard, cancelled))
             .collect::<anyhow::Result<Vec<_>>>()
     })?;
 
@@ -55,7 +61,13 @@ pub(super) fn finalize(rows_dir: &Path, db_dir: &Path) -> anyhow::Result<u64> {
     Ok(total_accounts)
 }
 
-fn build_shard_index(rows_dir: &Path, db_dir: &Path, shard: usize) -> anyhow::Result<u64> {
+fn build_shard_index(
+    rows_dir: &Path,
+    db_dir: &Path,
+    shard: usize,
+    cancelled: Option<&AtomicBool>,
+) -> anyhow::Result<u64> {
+    ensure_not_cancelled(cancelled)?;
     let row_path = av::row_tmp_path(rows_dir, shard);
     let row_file = File::open(&row_path).with_context(|| format!("open {}", row_path.display()))?;
     let row_len = row_file.metadata()?.len();
@@ -81,16 +93,21 @@ fn build_shard_index(rows_dir: &Path, db_dir: &Path, shard: usize) -> anyhow::Re
         bytemuck::cast_slice::<u8, Row>(&mmap[..]).to_vec()
     };
     drop(row_file);
+    ensure_not_cancelled(cancelled)?;
 
     rows.sort_unstable_by(|a, b| {
         a.pubkey.cmp(&b.pubkey).then_with(|| {
             (b.sort_slot, b.sort_av_id, b.offset).cmp(&(a.sort_slot, a.sort_av_id, a.offset))
         })
     });
+    ensure_not_cancelled(cancelled)?;
 
     let mut last_pk: Option<[u8; 32]> = None;
     let mut entries: Vec<IndexEntry> = Vec::with_capacity(rows.len());
-    for row in &rows {
+    for (index, row) in rows.iter().enumerate() {
+        if index.is_multiple_of(16 * 1024) {
+            ensure_not_cancelled(cancelled)?;
+        }
         if last_pk == Some(row.pubkey) {
             continue;
         }
@@ -107,9 +124,34 @@ fn build_shard_index(rows_dir: &Path, db_dir: &Path, shard: usize) -> anyhow::Re
         });
     }
 
+    ensure_not_cancelled(cancelled)?;
     let count = bm_store::write_base_shard_index(db_dir, shard as u8, &entries)
         .with_context(|| format!("write base index for shard {shard}"))?;
 
     fs::remove_file(&row_path).with_context(|| format!("unlink {}", row_path.display()))?;
     Ok(count)
+}
+
+fn ensure_not_cancelled(cancelled: Option<&AtomicBool>) -> anyhow::Result<()> {
+    if cancelled.is_some_and(|cancelled| cancelled.load(Ordering::Acquire)) {
+        anyhow::bail!("snapshot bootstrap cancelled");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_stops_before_merge_work_starts() {
+        let cancelled = AtomicBool::new(true);
+        let error = finalize(
+            Path::new("unused-rows"),
+            Path::new("unused-db"),
+            Some(&cancelled),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "snapshot bootstrap cancelled");
+    }
 }
