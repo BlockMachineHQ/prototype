@@ -91,6 +91,7 @@ solana-leader-schedule = { version = "=4.1.2", features = ["agave-unstable-api"]
 # `VoteAccount::try_from(AccountSharedData)` and `VoteAccountsHashMap` —
 # inputs to `LeaderSchedule::new`. Same gate.
 solana-vote = { version = "=4.1.2", features = ["agave-unstable-api"] }
+solana-vote-interface = { version = "=6.0.3", features = ["bincode"] }
 # SVM-direct replay stack. These are already resolved transitively through
 # solana-ledger/solana-runtime at 4.1.2; declaring them here lets bm-replay
 # use the same crates directly without introducing a second Solana stack.

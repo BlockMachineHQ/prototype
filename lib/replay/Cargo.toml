@@ -29,7 +29,6 @@ kernel = [
     "dep:solana-builtins",
     "dep:solana-entry",
     "dep:solana-epoch-rewards",
-    "dep:solana-epoch-rewards-hasher",
     "dep:solana-epoch-schedule",
     "dep:solana-feature-gate-interface",
     "dep:solana-fee-structure",
@@ -71,7 +70,6 @@ solana-clock = { workspace = true, optional = true }
 solana-compute-budget-program = { workspace = true, optional = true }
 solana-entry = { workspace = true, optional = true }
 solana-epoch-rewards = { workspace = true, optional = true }
-solana-epoch-rewards-hasher = { workspace = true, optional = true }
 solana-epoch-schedule = { workspace = true, optional = true }
 solana-fee-structure = { workspace = true, optional = true }
 solana-hash = { workspace = true, optional = true, features = ["copy", "serde"] }

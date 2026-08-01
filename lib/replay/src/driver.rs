@@ -39,7 +39,7 @@ use crate::ports::{
     CheckpointSection, EntryEffects, EpochExecutionConfig, FeatureActivation, ProgramDeployment,
     ReplayCheckpoint, ReplayState, ReplayStateError, SlotExecutionConfig, TransactionExecutor,
 };
-use crate::rewards::{self, DelegatedVoteState, PointValue, StakeRewardItem};
+use crate::rewards::{self, DelegatedVoteState, PointValue, RewardCalculation};
 use crate::stakes::{ReplayStakesCache, ReplayVoteAccounts};
 use crate::sysvars::{MAX_RECENT_BLOCKHASHES, SlotSysvars, parse_recent_blockhashes};
 
@@ -1047,8 +1047,9 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
         };
         let history = cache.history();
         let new_rate = feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
-        let mut all_stake_rewards = Vec::new();
-        for (stake_pubkey, (_account, state)) in cache.stake_accounts() {
+        let stake_accounts = cache.stake_accounts();
+        let mut calculations = Vec::new();
+        for (stake_pubkey, (_account, state)) in &stake_accounts {
             let StakeStateV2::Stake(_meta, stake, _flags) = &state else {
                 continue;
             };
@@ -1070,24 +1071,24 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
             } else {
                 rewards::commission_bps(vote_state, commission_in_bps)
             };
-            let Some(redeemed) = rewards::redeem_rewards(
-                rewarded_epoch,
-                &state,
-                commission_bps,
-                DelegatedVoteState::from(vote_state),
-                &point_value,
-                &history,
-                new_rate,
-            ) else {
-                continue;
-            };
-            all_stake_rewards.push(StakeRewardItem {
-                stake_pubkey,
-                new_stake: redeemed.stake,
-                stake_reward: redeemed.staker_rewards,
+            calculations.push(RewardCalculation {
+                stake_pubkey: *stake_pubkey,
+                stake_state: state,
+                vote_pubkey,
+                vote_state,
                 commission_bps,
             });
         }
+        let all_stake_rewards = rewards::calculate_reward_effects(
+            rewarded_epoch,
+            &calculations,
+            &point_value,
+            &history,
+            new_rate,
+        )
+        .into_iter()
+        .map(|effect| effect.stake_reward)
+        .collect::<Vec<_>>();
 
         let num_partitions = usize::try_from(epoch_rewards.num_partitions)
             .map_err(|_| "EpochRewards num_partitions does not fit usize".to_string())?;
@@ -2442,9 +2443,7 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
         boundary_slot: Slot,
         distribution_vote_accounts: &ReplayVoteAccounts,
     ) -> Result<(), ReplayStateError> {
-        use crate::rewards::{
-            self, ActiveRewards, DelegatedVoteState, PointValue, RewardStatus, StakeRewardItem,
-        };
+        use crate::rewards::{self, ActiveRewards, PointValue, RewardCalculation, RewardStatus};
         use solana_vote::vote_account::VoteAccount;
 
         let ec = self.epoch_ctx();
@@ -2598,13 +2597,14 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
         // computed from the empty set (= 1). Running the redeem loop here with
         // `PointValue{0,0}` would instead emit force-credit updates for every
         // delegation and a diverging hashed `num_partitions`.
-        let mut all_stake_rewards: Vec<StakeRewardItem> = Vec::new();
+        let mut all_stake_rewards = Vec::new();
         let mut commissions: HashMap<Pubkey, u64> = HashMap::new();
         let redeemable: &[(Pubkey, StakeStateV2)] = if total_points == 0 {
             &[]
         } else {
             &stake_accounts
         };
+        let mut calculations = Vec::new();
         for (pk, state) in redeemable {
             let StakeStateV2::Stake(_m, stake, _f) = state else {
                 continue;
@@ -2628,29 +2628,27 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
             } else {
                 rewards::commission_bps(vsv, commission_in_bps)
             };
-            let dvs = DelegatedVoteState::from(vsv);
-            let Some(redeemed) = rewards::redeem_rewards(
-                rewarded_epoch,
-                state,
-                cbps,
-                dvs,
-                &point_value,
-                &stake_history,
-                new_rate,
-            ) else {
-                continue;
-            };
-            if redeemed.voter_rewards > 0 {
-                *commissions.entry(vote_pubkey).or_insert(0) += redeemed.voter_rewards;
+            calculations.push(RewardCalculation {
+                stake_pubkey: *pk,
+                stake_state: state,
+                vote_pubkey,
+                vote_state: vsv,
+                commission_bps: cbps,
+            });
+        }
+        for effect in rewards::calculate_reward_effects(
+            rewarded_epoch,
+            &calculations,
+            &point_value,
+            &stake_history,
+            new_rate,
+        ) {
+            if effect.voter_reward > 0 {
+                *commissions.entry(effect.vote_pubkey).or_insert(0) += effect.voter_reward;
             }
             // Include EVERY redeemed stake (even a 0-lamport, credits-only update):
             // its Stake state changed, and agave counts it in num_rewards.
-            all_stake_rewards.push(StakeRewardItem {
-                stake_pubkey: *pk,
-                new_stake: redeemed.stake,
-                stake_reward: redeemed.staker_rewards,
-                commission_bps: cbps,
-            });
+            all_stake_rewards.push(effect.stake_reward);
         }
 
         // Pay vote/commission accounts immediately + grow capitalization.

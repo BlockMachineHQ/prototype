@@ -34,11 +34,7 @@ solana-keypair = { workspace = true }
 # Leader schedule construction (Spike #12) from the manifest's frozen epoch
 # stakes; no Bank / LeaderScheduleCache.
 solana-leader-schedule = { workspace = true }
-# Re-exports `sigverify_shreds::SlotPubkeys` and the rest of the shred
-# crypto surface that `bm-shred` consumes.
-solana-ledger = { workspace = true }
 solana-net-utils = { workspace = true }
-solana-nohash-hasher = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-sanitize = { workspace = true }
 solana-sdk-ids = { workspace = true }
@@ -46,12 +42,10 @@ solana-transaction = { workspace = true, features = ["verify"] }
 solana-vote = { workspace = true }
 
 bincode = { workspace = true }
-blake3 = { workspace = true }
 clap = { workspace = true }
 # Decode → feed/collector SlotComplete channel handed across the spool hand-off.
 crossbeam-channel = { workspace = true }
 metrics = { workspace = true }
-serde = { workspace = true }
 ctrlc = { workspace = true }
 dotenvy = { workspace = true }
 thiserror = { workspace = true }
@@ -62,6 +56,7 @@ tracing-subscriber = { workspace = true }
 jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
+solana-ledger = { workspace = true }
 solana-hash = { workspace = true }
 solana-signature = { workspace = true }
 solana-signer = { workspace = true }

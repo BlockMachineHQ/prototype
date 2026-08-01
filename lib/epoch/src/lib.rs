@@ -4,6 +4,11 @@
 //! the one pinned duplicate-threshold calculation, but no service, channel, or
 //! dependency on another BlockMachine crate.
 
+pub mod artifacts;
+pub mod leaders;
+pub mod rewards;
+pub mod stakes;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     num::NonZeroU64,
