@@ -14,13 +14,13 @@ use rayon::ThreadPool;
 use solana_clock::Slot;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
+use solana_transaction::versioned::VersionedTransaction;
 use thiserror::Error;
 
-use crate::driver::{
-    AcknowledgeChildError, EpochAdvance, ReplayDriver, ReplayExecutor, ReserveChildError,
-};
-use crate::feed::{
-    DagJob, ReplayFeedError, SlotProfile, execute_slot_dataflow, final_entry_hash, verify_block,
+use crate::driver::{AcknowledgeChildError, EpochAdvance, ReplayDriver, ReserveChildError};
+use crate::execution::{
+    DagJob, ReplayExecutionError, SlotProfile, execute_slot_dataflow, final_entry_hash,
+    verify_block,
 };
 use crate::locks::critical_path_dag_ns;
 use crate::metrics::{
@@ -33,8 +33,8 @@ use crate::metrics::{
     REPLAY_VOTE_SCAN_NS,
 };
 use crate::ports::{
-    BlockRef, PreparedEntry, ReplayApplied, ReplayBlock, ReplayBlockPermit, ReplayCheckpoint,
-    ReplayEntry, ReplayState,
+    BlockRef, PreparedEntry, ReplayApplied, ReplayBlock, ReplayCheckpoint, ReplayEntry,
+    ReplayState, TransactionExecutor,
 };
 
 /// Caller-owned execution resources. Main constructs both pools and chooses
@@ -51,7 +51,6 @@ pub struct PreparedBlock {
     block: BlockRef,
     parent: BlockRef,
     entries: Arc<[ReplayEntry]>,
-    permit: ReplayBlockPermit,
 }
 
 impl PreparedBlock {
@@ -90,8 +89,6 @@ pub struct AppliedBlock {
     pub checkpoint: ReplayCheckpoint,
     pub successful_votes: Vec<AppliedVote>,
     pub stats: ExecutionStats,
-    permit: Option<ReplayBlockPermit>,
-    _source: Arc<[ReplayEntry]>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,13 +118,12 @@ pub enum KernelError {
     Epoch { slot: Slot, reason: String },
     #[error("replay driver acknowledgement failed: {0}")]
     DriverAcknowledgement(#[from] AcknowledgeChildError),
-    #[error("applied block {block:?} was already acknowledged")]
-    DuplicateAcknowledgement { block: BlockRef },
     #[error(transparent)]
-    Replay(#[from] ReplayFeedError),
+    Replay(#[from] ReplayExecutionError),
 }
 
-pub struct ReplayKernel<S: ReplayState, E: ReplayExecutor> {
+pub struct ReplayKernel<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
+{
     driver: ReplayDriver<S, E>,
     committed: BlockRef,
     identity: KernelIdentity,
@@ -139,7 +135,9 @@ struct KernelIdentity(u64);
 
 static NEXT_KERNEL_ID: AtomicU64 = AtomicU64::new(1);
 
-impl<S: ReplayState, E: ReplayExecutor> ReplayKernel<S, E> {
+impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
+    ReplayKernel<S, E>
+{
     pub fn new(driver: ReplayDriver<S, E>, committed: BlockRef) -> Result<Self, KernelError> {
         let frontier = driver.current_slot();
         if frontier != committed.slot {
@@ -157,7 +155,7 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayKernel<S, E> {
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                     next.checked_add(1)
                 })
-                .map_err(|_| KernelError::Replay(ReplayFeedError::KernelTerminal))?,
+                .map_err(|_| KernelError::Replay(ReplayExecutionError::KernelTerminal))?,
         );
         Ok(Self {
             driver,
@@ -184,14 +182,13 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayKernel<S, E> {
     }
 
     pub fn preflight_block(&self, block: ReplayBlock) -> Result<BlockPreflight, KernelError> {
-        let (block, parent, entries, permit) = block.into_parts();
+        let (block, parent, entries) = block.into_parts();
         let prepared = PreparedBlock {
             kernel: self.identity,
             generation: self.generation,
             block,
             parent,
             entries,
-            permit,
         };
         self.preflight_prepared(prepared)
     }
@@ -236,29 +233,53 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayKernel<S, E> {
     }
 
     fn validate_prepared(&self, prepared: &PreparedBlock) -> Result<(), KernelError> {
-        self.validate_token(prepared.kernel, prepared.generation)
+        self.validate_token(prepared.kernel, prepared.generation)?;
+        self.validate_current_lineage(prepared.block, prepared.parent)
     }
 
     fn validate_applied(&self, applied: &AppliedBlock) -> Result<(), KernelError> {
         self.validate_token(applied.kernel, applied.generation)?;
-        if applied.parent != self.committed {
+        validate_child(self.committed, applied.block, applied.parent)?;
+        if self.driver.current_slot() != applied.block.slot {
             return Err(KernelError::WrongBlockParent {
                 block: applied.block,
                 parent: applied.parent,
                 committed: self.committed,
             });
         }
-        if applied.block.slot <= self.committed.slot {
-            return Err(KernelError::NonForwardChild {
-                slot: applied.block.slot,
-                committed_slot: self.committed.slot,
+        Ok(())
+    }
+
+    fn validate_token(&self, kernel: KernelIdentity, generation: u64) -> Result<(), KernelError> {
+        if kernel != self.identity {
+            return Err(KernelError::WrongKernel {
+                expected: self.identity.0,
+                actual: kernel.0,
+            });
+        }
+        if generation != self.generation {
+            return Err(KernelError::StaleGeneration {
+                expected: self.generation,
+                actual: generation,
             });
         }
         Ok(())
     }
 
-    fn validate_token(&self, kernel: KernelIdentity, generation: u64) -> Result<(), KernelError> {
-        validate_token(self.identity, self.generation, kernel, generation)
+    fn validate_current_lineage(
+        &self,
+        block: BlockRef,
+        parent: BlockRef,
+    ) -> Result<(), KernelError> {
+        let frontier = self.driver.current_slot();
+        if frontier != self.committed.slot {
+            return Err(KernelError::WrongBlockParent {
+                block,
+                parent,
+                committed: self.committed,
+            });
+        }
+        validate_child(self.committed, block, parent)
     }
 
     pub fn execute_block(
@@ -273,15 +294,8 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayKernel<S, E> {
             block,
             parent,
             entries,
-            permit,
         } = prepared;
-        let mut result = execute_driver(
-            &self.driver,
-            block.slot,
-            parent.slot,
-            entries.to_vec(),
-            resources,
-        )?;
+        let mut result = execute_driver(&self.driver, block.slot, parent.slot, entries, resources)?;
         let stats = record_execution(block.slot, &mut result);
         Ok(AppliedBlock {
             kernel,
@@ -300,58 +314,22 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayKernel<S, E> {
                 })
                 .collect(),
             stats,
-            permit: Some(permit),
-            _source: entries,
         })
     }
 
     /// Release rollback/source authority only after main has accepted the full
     /// replay + oracle + epoch + BlockRef checkpoint candidate.
-    pub fn acknowledge(
-        &mut self,
-        applied: &mut AppliedBlock,
-    ) -> Result<ReplayApplied, KernelError> {
-        if applied.permit.is_none() {
-            return Err(KernelError::DuplicateAcknowledgement {
-                block: applied.block,
-            });
-        }
-        self.validate_applied(applied)?;
-        self.driver.acknowledge_applied()?;
-        self.committed = applied.block;
-        self.generation = self
+    pub fn acknowledge(&mut self, applied: AppliedBlock) -> Result<ReplayApplied, KernelError> {
+        self.validate_applied(&applied)?;
+        let next_generation = self
             .generation
             .checked_add(1)
-            .ok_or(KernelError::Replay(ReplayFeedError::KernelTerminal))?;
-        Ok(ReplayApplied::new(
-            applied.block,
-            applied
-                .permit
-                .take()
-                .expect("duplicate acknowledgement checked above"),
-        ))
+            .ok_or(KernelError::Replay(ReplayExecutionError::KernelTerminal))?;
+        self.driver.acknowledge_applied()?;
+        self.committed = applied.block;
+        self.generation = next_generation;
+        Ok(ReplayApplied::new(applied.block))
     }
-}
-
-fn validate_token(
-    expected_kernel: KernelIdentity,
-    expected_generation: u64,
-    actual_kernel: KernelIdentity,
-    actual_generation: u64,
-) -> Result<(), KernelError> {
-    if actual_kernel != expected_kernel {
-        return Err(KernelError::WrongKernel {
-            expected: expected_kernel.0,
-            actual: actual_kernel.0,
-        });
-    }
-    if actual_generation != expected_generation {
-        return Err(KernelError::StaleGeneration {
-            expected: expected_generation,
-            actual: actual_generation,
-        });
-    }
-    Ok(())
 }
 
 fn validate_child(
@@ -424,16 +402,21 @@ pub(crate) struct ReplayBlockResult {
     pub(crate) dag_job: Option<DagJob>,
 }
 
-pub(crate) fn execute_driver<S: ReplayState, E: ReplayExecutor>(
+pub(crate) fn execute_driver<
+    S: ReplayState,
+    E: TransactionExecutor<Transaction = VersionedTransaction>,
+>(
     driver: &ReplayDriver<S, E>,
     slot: Slot,
     parent_slot: Slot,
-    entries: Vec<ReplayEntry>,
+    entries: Arc<[ReplayEntry]>,
     resources: &ReplayResources,
-) -> Result<ReplayBlockResult, ReplayFeedError> {
+) -> Result<ReplayBlockResult, ReplayExecutionError> {
     driver.reserve_child().map_err(|error| match error {
-        ReserveChildError::Executing => ReplayFeedError::ConcurrentExecution,
-        ReserveChildError::Applied | ReserveChildError::Terminal => ReplayFeedError::KernelTerminal,
+        ReserveChildError::Executing => ReplayExecutionError::ConcurrentExecution,
+        ReserveChildError::Applied | ReserveChildError::Terminal => {
+            ReplayExecutionError::KernelTerminal
+        }
     })?;
     let mut terminal = TerminalOnFailure {
         driver,
@@ -441,7 +424,7 @@ pub(crate) fn execute_driver<S: ReplayState, E: ReplayExecutor>(
     };
     let frontier = driver.current_slot();
     if parent_slot != frontier {
-        return Err(ReplayFeedError::WrongParent {
+        return Err(ReplayExecutionError::WrongParent {
             frontier,
             parent_slot,
         });
@@ -461,14 +444,14 @@ pub(crate) fn execute_driver<S: ReplayState, E: ReplayExecutor>(
     let mut votes = Vec::new();
     let mut prepared_entries = Vec::new();
     let mut entry_locks = Vec::new();
-    for entry in &entries {
+    for entry in entries.iter() {
         if entry.transactions.is_empty() {
             continue;
         }
         let sanitize_start = Instant::now();
         let prepared = driver
             .prepare_entry(&slot_config, &entry.transactions)
-            .map_err(ReplayFeedError::Executor)?;
+            .map_err(ReplayExecutionError::Executor)?;
         profile.sanitize_verify_ns = profile
             .sanitize_verify_ns
             .saturating_add(elapsed_ns(sanitize_start));
@@ -483,8 +466,8 @@ pub(crate) fn execute_driver<S: ReplayState, E: ReplayExecutor>(
     let (ticks_per_slot, hashes_per_tick) = driver.tick_params();
     let poh_start_hash = *slot_config.execution_blockhash();
     let mut svm_ns_by_entry = vec![0u64; entry_locks.len()];
-    std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
-        let entries_ref: &[ReplayEntry] = &entries;
+    std::thread::scope(|scope| -> Result<(), ReplayExecutionError> {
+        let entries_ref = entries.as_ref();
         let verification_entries = prepared_entries.clone();
         let verify_handle = scope.spawn(move || {
             verify_block(
@@ -513,7 +496,7 @@ pub(crate) fn execute_driver<S: ReplayState, E: ReplayExecutor>(
 
         verify_handle
             .join()
-            .map_err(|_| ReplayFeedError::BlockVerify {
+            .map_err(|_| ReplayExecutionError::BlockVerify {
                 slot,
                 reason: "verify thread panicked",
             })??;
@@ -542,12 +525,18 @@ pub(crate) fn execute_driver<S: ReplayState, E: ReplayExecutor>(
     })
 }
 
-struct TerminalOnFailure<'a, S: ReplayState, E: ReplayExecutor> {
+struct TerminalOnFailure<
+    'a,
+    S: ReplayState,
+    E: TransactionExecutor<Transaction = VersionedTransaction>,
+> {
     driver: &'a ReplayDriver<S, E>,
     armed: bool,
 }
 
-impl<S: ReplayState, E: ReplayExecutor> Drop for TerminalOnFailure<'_, S, E> {
+impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>> Drop
+    for TerminalOnFailure<'_, S, E>
+{
     fn drop(&mut self) {
         if self.armed {
             self.driver.abort_current_slot();
@@ -564,6 +553,7 @@ fn elapsed_ns(start: Instant) -> u64 {
 mod lineage_tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
 
     use solana_account::{AccountSharedData, ReadableAccount, WritableAccount};
     use solana_clock::Clock;
@@ -578,7 +568,7 @@ mod lineage_tests {
     use solana_transaction::Transaction;
 
     use crate::driver::{BankHashSeed, DriverSeed};
-    use crate::ports::{AccountReader, BlockId, ReplayBlock, ReplayByteBudget, VersionedAccount};
+    use crate::ports::{AccountReader, BlockId, ReplayBlock, VersionedAccount};
 
     type TestKernel = ReplayKernel<crate::MemoryReplayState, crate::test_executor::TestExecutor>;
 
@@ -747,9 +737,7 @@ mod lineage_tests {
                 transactions: entry.transactions,
             })
             .collect::<Vec<_>>();
-        let budget = ReplayByteBudget::new(1 << 20).unwrap();
-        let permit = budget.reserve(4096).unwrap();
-        ReplayBlock::new(block_ref, parent, entries.into(), permit)
+        ReplayBlock::new(block_ref, parent, entries.into(), 4096)
     }
 
     fn ready(kernel: &TestKernel, selected: ReplayBlock) -> PreparedBlock {
@@ -760,34 +748,163 @@ mod lineage_tests {
     }
 
     #[test]
-    fn real_tokens_reject_wrong_kernel_stale_generation_and_duplicate_ack() {
+    fn stale_same_kernel_lineage_fails_after_exact_ack() {
         let (mut first, poh) = test_kernel(1);
-        let (mut second, _) = test_kernel(1);
         let parent = block(1, 1);
         let prepared = ready(
             &first,
             selected(block(2, 2), parent, vec![Entry::new(&poh, 2, vec![])]),
         );
-        let mut applied = first.execute_block(prepared, &resources(1)).unwrap();
-        assert!(matches!(
-            second.acknowledge(&mut applied),
-            Err(KernelError::WrongKernel { .. })
-        ));
-
         let stale = ready(
             &first,
             selected(block(3, 3), parent, vec![Entry::new(&poh, 2, vec![])]),
         );
-        let acknowledgement = first.acknowledge(&mut applied).unwrap();
-        assert!(matches!(
-            first.acknowledge(&mut applied),
-            Err(KernelError::DuplicateAcknowledgement { .. })
-        ));
+        let applied = first.execute_block(prepared, &resources(1)).unwrap();
+        first.acknowledge(applied).unwrap();
         assert!(matches!(
             first.execute_block(stale, &resources(1)),
-            Err(KernelError::StaleGeneration { .. })
+            Err(KernelError::StaleGeneration {
+                expected: 1,
+                actual: 0
+            })
         ));
-        drop(acknowledgement);
+    }
+
+    #[test]
+    fn cross_kernel_prepared_block_is_rejected_without_retiring_receiver() {
+        let (first, poh) = test_kernel(1);
+        let (mut second, _) = test_kernel(1);
+        let parent = block(1, 1);
+        let foreign = ready(
+            &first,
+            selected(block(2, 2), parent, vec![Entry::new(&poh, 2, vec![])]),
+        );
+        let local = ready(
+            &second,
+            selected(block(2, 3), parent, vec![Entry::new(&poh, 2, vec![])]),
+        );
+
+        assert!(matches!(
+            second.execute_block(foreign, &resources(1)),
+            Err(KernelError::WrongKernel { .. })
+        ));
+        let applied = second.execute_block(local, &resources(1)).unwrap();
+        assert_eq!(applied.block, block(2, 3));
+        second.acknowledge(applied).unwrap();
+    }
+
+    #[test]
+    fn cross_kernel_applied_block_is_rejected_without_retiring_receiver() {
+        let (first, poh) = test_kernel(1);
+        let (mut second, _) = test_kernel(1);
+        let parent = block(1, 1);
+        let foreign = first
+            .execute_block(
+                ready(
+                    &first,
+                    selected(block(2, 2), parent, vec![Entry::new(&poh, 2, vec![])]),
+                ),
+                &resources(1),
+            )
+            .unwrap();
+
+        assert!(matches!(
+            second.acknowledge(foreign),
+            Err(KernelError::WrongKernel { .. })
+        ));
+        let local = second
+            .execute_block(
+                ready(
+                    &second,
+                    selected(block(2, 3), parent, vec![Entry::new(&poh, 2, vec![])]),
+                ),
+                &resources(1),
+            )
+            .unwrap();
+        assert_eq!(local.block, block(2, 3));
+        second.acknowledge(local).unwrap();
+    }
+
+    #[test]
+    fn concurrent_child_is_refused_without_advancing_parent() {
+        let (kernel, poh) = test_kernel(1);
+        let prepared = ready(
+            &kernel,
+            selected(block(2, 2), block(1, 1), vec![Entry::new(&poh, 2, vec![])]),
+        );
+        kernel.driver.reserve_child().unwrap();
+
+        assert!(matches!(
+            kernel.execute_block(prepared, &resources(1)),
+            Err(KernelError::Replay(
+                ReplayExecutionError::ConcurrentExecution
+            ))
+        ));
+        assert_eq!(kernel.current_slot(), 1);
+
+        kernel.driver.abort_current_slot();
+        kernel.driver.mark_terminal();
+    }
+
+    #[test]
+    fn unacknowledged_applied_child_refuses_another_child() {
+        let (kernel, poh) = test_kernel(1);
+        let parent = block(1, 1);
+        let first = ready(
+            &kernel,
+            selected(block(2, 2), parent, vec![Entry::new(&poh, 2, vec![])]),
+        );
+        let second = ready(
+            &kernel,
+            selected(block(3, 3), parent, vec![Entry::new(&poh, 2, vec![])]),
+        );
+        let applied = kernel.execute_block(first, &resources(1)).unwrap();
+        drop(applied);
+
+        assert!(matches!(
+            kernel.execute_block(second, &resources(1)),
+            Err(KernelError::WrongBlockParent { .. })
+        ));
+        assert_eq!(kernel.current_slot(), 2, "applied child is not rolled back");
+    }
+
+    #[test]
+    fn verification_failure_preserves_parent_and_makes_kernel_terminal() {
+        let (kernel, poh) = test_kernel(1);
+        let parent_clock = kernel
+            .driver
+            .state
+            .load_account(&sysvar::clock::id())
+            .unwrap()
+            .map(|account| account.account);
+        let mut invalid = Entry::new(&poh, 2, vec![]);
+        invalid.hash = Hash::new_unique();
+        let invalid = ready(&kernel, selected(block(2, 2), block(1, 1), vec![invalid]));
+        let retry = ready(
+            &kernel,
+            selected(block(2, 3), block(1, 1), vec![Entry::new(&poh, 2, vec![])]),
+        );
+
+        assert!(matches!(
+            kernel.execute_block(invalid, &resources(1)),
+            Err(KernelError::Replay(
+                ReplayExecutionError::BlockVerify { .. }
+            ))
+        ));
+        assert_eq!(kernel.current_slot(), 1);
+        assert_eq!(
+            kernel
+                .driver
+                .state
+                .load_account(&sysvar::clock::id())
+                .unwrap()
+                .map(|account| account.account),
+            parent_clock
+        );
+        assert!(matches!(
+            kernel.execute_block(retry, &resources(1)),
+            Err(KernelError::Replay(ReplayExecutionError::KernelTerminal))
+        ));
     }
 
     #[test]
@@ -846,7 +963,7 @@ mod lineage_tests {
             transactions: agave.transactions.clone(),
         };
         assert_eq!(
-            crate::feed::entry_verification_data(&replay),
+            crate::execution::entry_verification_data(&replay),
             EntryVerificationData::from(&agave)
         );
     }
@@ -875,7 +992,7 @@ mod lineage_tests {
                 &kernel,
                 selected(block(2, 2), block(1, 1), vec![transaction_entry, tick]),
             );
-            let mut applied = kernel.execute_block(prepared, &resources(width)).unwrap();
+            let applied = kernel.execute_block(prepared, &resources(width)).unwrap();
             let payer_lamports = kernel
                 .driver
                 .state
@@ -917,8 +1034,9 @@ mod lineage_tests {
             golden.update(&payer_lamports.to_le_bytes());
             golden.update(&recipient_lamports.unwrap_or(u64::MAX).to_le_bytes());
             let bytes = golden.finalize().as_bytes().to_vec();
-            drop(kernel.acknowledge(&mut applied).unwrap());
-            (applied.bank_hash, bytes, payer_lamports, recipient_lamports)
+            let bank_hash = applied.bank_hash;
+            kernel.acknowledge(applied).unwrap();
+            (bank_hash, bytes, payer_lamports, recipient_lamports)
         }
 
         let width_one = capture(1);

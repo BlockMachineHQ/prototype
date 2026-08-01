@@ -6,7 +6,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use bm_replay::ports::ReplayByteBudget;
 use bm_replay::ports::{BlockRef, ReplayBlock, ReplayEntry};
 use solana_clock::Slot;
 use solana_entry::entry::{Entry, MaxDataShredsLen};
@@ -513,9 +512,9 @@ impl ShredWindow {
     pub fn lease_version(
         &self,
         block: BlockRef,
-        budget: &ReplayByteBudget,
+        max_block_bytes: usize,
     ) -> std::result::Result<ReplayBlock, IdentityError> {
-        self.identity.lock().unwrap().lease(block, budget)
+        self.identity.lock().unwrap().lease(block, max_block_bytes)
     }
 
     pub fn identity_retained_bytes(&self) -> usize {

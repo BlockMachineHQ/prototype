@@ -6,7 +6,8 @@
 
 `bm` turns a Solana snapshot and a live turbine or Jito shred stream into
 persistent account state and confirmation-gated SVM replay. It uses an mmap'd
-account store instead of a RocksDB account database, has no tokio hot path, and
+account store instead of a RocksDB account database, owns no Tokio runtime or
+async execution (transitive Agave dependencies may contain Tokio), and
 stops on a reconciled bank-hash mismatch rather than continuing past divergence.
 
 This is a substrate prototype, **not a validator**: no voting, turbine
@@ -58,7 +59,7 @@ The 52% latch is bm's duplicate-confirmed classification, not Solana's
 deferred because they do not identify a Tower BlockId; they do not weight a
 version. Raw votes harvested from not-yet-executed descendant blocks remain the
 catch-up input ([P0-2](PROGRESS.md#known-broken-p0-register)). Decode owns the
-only completion sender and main supervises the replay feed, while complete
+only completion sender and main supervises the replay coordinator, while complete
 supervision of every remaining stage is still open under P0-9.
 
 ## Milestones
@@ -79,17 +80,8 @@ supervision of every remaining stage is still open under P0-9.
 
 ### Next milestones
 
-Current ordering, ownership, and check state live in
-[`PROGRESS.md`](PROGRESS.md#backlog-living). The next outcomes are:
-
-- Land and validate the 32-GiB memory-envelope fixes on `wip-oom`, then
-  live-validate the remaining clean-restart `N+1 -> N+2`
-  generated/restored-stakes boundary.
-- Admit only verified or successfully executed votes into fork choice.
-- Restore the snapshot transaction status cache and Agave admission checks.
-- Cryptographically verify snapshot state before publishing the store.
-- Complete stage supervision, persistence fault injection, and the CI gate.
-- Demonstrate sustained 5 slots/s replay on representative mainnet traffic.
+Current milestone ordering, ownership, and check state live only in the
+[`PROGRESS.md` backlog](PROGRESS.md#backlog-living).
 
 ## Status and branches
 
@@ -177,11 +169,14 @@ The verified listener reports
 `bm_votelistener_{drained,sigverify_failed,parse_failed,unauthorized,unsupported_epoch,applied,out_of_window,heartbeat}_total`;
 the historical `applied` name now means forwarded to bounded deferral, not
 version-weighted. `bm_selection_gossip_{deferred,expired,evicted}_total` and
-`bm_selection_gossip_pending` expose that queue. Permit pressure and identity
-spill are exposed by `bm_selection_permit_*` and `bm_identity_*_bytes`.
+`bm_selection_gossip_pending` expose that queue. The selected-block envelope is
+exposed by `bm_selection_selected_retained_bytes`,
+`bm_selection_max_block_bytes`, and
+`bm_selection_selected_oldest_outstanding_age_seconds`; identity live payload is
+split between `bm_identity_resident_bytes` and `bm_identity_spilled_bytes`.
 `--identity-spill-bytes` hard-bounds the identity spill file; the spilled gauge
 counts live payload bytes after alternate eviction and root pruning.
-Gate diagnostics use the selection permit/identity pressure metrics plus the
+Gate diagnostics use the selected-block envelope/age and identity metrics plus the
 executed and durable frontiers. Fidelity signals include
 `bm_bankhash_{computed,reconciled,matched,mismatched}_total` (mismatches must stay
 zero), unreconciled-retention counters, and `bm_fatal{reason}`. See the
@@ -193,9 +188,12 @@ zero), unreconciled-retention counters, and `bm_fatal{reason}`. See the
 bin/bm/             single substrate binary (five lifecycle phases; concurrent bootstrap lanes)
 lib/gossip/         ClusterInfo + GossipService wrapper
 lib/snapshot/       discover / fetch / unpack a snapshot into the store base
-lib/store/          mmap AccountsStore: snapshot append-vec base + bounded slab/free-list delta
+lib/store/          mmap account state, read cache, and one-executing/one-pending publication
 lib/shred/          TVU substrate + FEC + repair + frontier-anchored resident shred ring
-lib/replay/         solana-svm replay, bank hash, fees, sysvars, vote oracle
+lib/epoch/          leaders, rewards, stakes/cache, epoch catalog, and generated artifacts
+lib/oracle/         synchronous stake-weighted bank-hash reconciliation and checkpoint state
+lib/svm/            synchronous solana-svm transaction executor behind replay-owned ports
+lib/replay/         replay ports, single-lineage kernel, and execution.rs block-transition path
 lib/metrics/        Prometheus recorder + std-only HTTP responder
 ```
 

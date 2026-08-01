@@ -9,6 +9,8 @@ use agave_reserved_account_keys::ReservedAccountKeys;
 use bm_epoch::{
     EpochExecutionData, EpochStakeCatalog, EpochStakeContext, GeneratedEpochData,
     artifacts::EpochArtifact,
+    rewards::{self, DelegatedVoteState, PointValue, RewardCalculation},
+    stakes::{self, ReplayStakesCache, ReplayVoteAccounts},
 };
 use rayon::prelude::*;
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount, accounts_equal};
@@ -43,8 +45,6 @@ use crate::ports::{
     CheckpointSection, EntryEffects, EpochExecutionConfig, FeatureActivation, ProgramDeployment,
     ReplayCheckpoint, ReplayState, ReplayStateError, SlotExecutionConfig, TransactionExecutor,
 };
-use crate::rewards::{self, DelegatedVoteState, PointValue, RewardCalculation};
-use crate::stakes::{ReplayStakesCache, ReplayVoteAccounts};
 use crate::sysvars::{MAX_RECENT_BLOCKHASHES, SlotSysvars, parse_recent_blockhashes};
 
 type BoxedExecutorError = Box<dyn std::error::Error + Send + Sync>;
@@ -428,7 +428,7 @@ struct PendingEpochTransition {
     stakes_cache: Arc<ReplayStakesCache>,
     parent_bankhash: BankHashState,
     parent_sysvars: SlotSysvars,
-    parent_reward_status: crate::rewards::RewardStatus,
+    parent_reward_status: rewards::RewardStatus,
     parent_capitalization: u64,
     parent_block_height: u64,
     parent_recent_blockhashes: VecDeque<Hash>,
@@ -438,7 +438,7 @@ struct PendingEpochTransition {
 struct ChildRollback {
     bankhash: BankHashState,
     sysvars: SlotSysvars,
-    reward_status: crate::rewards::RewardStatus,
+    reward_status: rewards::RewardStatus,
     capitalization: u64,
     block_height: u64,
     recent_blockhashes: VecDeque<Hash>,
@@ -473,12 +473,18 @@ pub struct AcknowledgeChildError {
     state: u8,
 }
 
-struct ReservationGuard<'a, S: ReplayState, E: ReplayExecutor> {
+struct ReservationGuard<
+    'a,
+    S: ReplayState,
+    E: TransactionExecutor<Transaction = VersionedTransaction>,
+> {
     driver: &'a ReplayDriver<S, E>,
     armed: bool,
 }
 
-impl<S: ReplayState, E: ReplayExecutor> Drop for ReservationGuard<'_, S, E> {
+impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>> Drop
+    for ReservationGuard<'_, S, E>
+{
     fn drop(&mut self) {
         if self.armed {
             self.driver.abort_current_slot();
@@ -487,11 +493,8 @@ impl<S: ReplayState, E: ReplayExecutor> Drop for ReservationGuard<'_, S, E> {
     }
 }
 
-pub trait ReplayExecutor: TransactionExecutor<Transaction = VersionedTransaction> {}
-
-impl<T> ReplayExecutor for T where T: TransactionExecutor<Transaction = VersionedTransaction> {}
-
-pub struct ReplayDriver<S: ReplayState, E: ReplayExecutor> {
+pub struct ReplayDriver<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
+{
     pub state: Arc<S>,
     current_slot_state: CurrentSlotState<S>,
     executor: E,
@@ -546,7 +549,7 @@ pub struct ReplayDriver<S: ReplayState, E: ReplayExecutor> {
     /// `Inactive` between epochs, `Active` while a boundary's rewards are being
     /// distributed block-by-block. Only the feed thread touches it (Mutex for
     /// interior mutability under `&self`).
-    reward_status: Mutex<crate::rewards::RewardStatus>,
+    reward_status: Mutex<rewards::RewardStatus>,
     /// Genesis PoH constants for `verify_ticks` (agave `blockstore_processor.rs`
     /// `verify_ticks:1090`). Constant intra-epoch, from the manifest.
     ticks_per_slot: u64,
@@ -580,7 +583,9 @@ pub(crate) struct ApplyWritesProfile {
 /// state (no bank-hash accumulator, no overlay staging), so a group of mutually
 /// non-conflicting entries can be produced concurrently and committed afterwards
 /// — the structural basis for multicore replay.
-impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
+impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
+    ReplayDriver<S, E>
+{
     pub fn new(
         executor: E,
         state: Arc<S>,
@@ -824,7 +829,7 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
             capitalization: AtomicU64::new(capitalization),
             block_height: AtomicU64::new(block_height),
             slots_per_year,
-            reward_status: Mutex::new(crate::rewards::RewardStatus::Inactive),
+            reward_status: Mutex::new(rewards::RewardStatus::Inactive),
             ticks_per_slot,
             hashes_per_tick,
             sysvars: Mutex::new(sysvars),
@@ -957,7 +962,7 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
                     "durable Clock epoch {expected_epoch} differs from manifest stake-cache \
                      epoch {} but checkpoint section {} is absent",
                     cache.epoch(),
-                    crate::stakes::CHECKPOINT_SECTION,
+                    stakes::CHECKPOINT_SECTION,
                 ));
             }
             cache.refresh_delegated_stakes(self.new_warmup_cooldown_rate_epoch());
@@ -995,11 +1000,11 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
             })
             .transpose()?;
         let Some(epoch_rewards) = epoch_rewards else {
-            *self.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
+            *self.reward_status.lock().unwrap() = rewards::RewardStatus::Inactive;
             return Ok(());
         };
         if !epoch_rewards.active {
-            *self.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
+            *self.reward_status.lock().unwrap() = rewards::RewardStatus::Inactive;
             return Ok(());
         }
 
@@ -1152,7 +1157,7 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
         );
         let remaining_rewards = all_stake_rewards.len();
         *self.reward_status.lock().unwrap() =
-            crate::rewards::RewardStatus::Active(crate::rewards::ActiveRewards {
+            rewards::RewardStatus::Active(rewards::ActiveRewards {
                 distribution_starting_block_height: epoch_rewards
                     .distribution_starting_block_height,
                 parent_blockhash: epoch_rewards.parent_blockhash,
@@ -1257,7 +1262,7 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
                     } else {
                         0
                     };
-                crate::stakes::clone_and_filter_vote_accounts_for_vat(
+                stakes::clone_and_filter_vote_accounts_for_vat(
                     &vote_accounts,
                     MAX_ALPENGLOW_VOTE_ACCOUNTS,
                     minimum_vote_account_balance,
@@ -1585,11 +1590,8 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
             checkpoint
                 .sections
                 .insert(
-                    CheckpointSection::new(
-                        crate::stakes::CHECKPOINT_SECTION,
-                        cache.checkpoint_blob(slot),
-                    )
-                    .expect("fixed replay-stakes checkpoint section is valid"),
+                    CheckpointSection::new(stakes::CHECKPOINT_SECTION, cache.checkpoint_blob(slot))
+                        .expect("fixed replay-stakes checkpoint section is valid"),
                 )
                 .expect("replay checkpoint section names and bounds are valid");
         }
@@ -2474,7 +2476,7 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
         boundary_slot: Slot,
         distribution_vote_accounts: &ReplayVoteAccounts,
     ) -> Result<(), ReplayStateError> {
-        use crate::rewards::{self, ActiveRewards, PointValue, RewardCalculation, RewardStatus};
+        use bm_epoch::rewards::{self, ActiveRewards, PointValue, RewardCalculation, RewardStatus};
         use solana_vote::vote_account::VoteAccount;
 
         let ec = self.epoch_ctx();
@@ -2801,7 +2803,7 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
     /// block after the boundary, pay one partition of stake accounts (indexed by
     /// block height), advance the sysvar, and on the last block deactivate it.
     fn distribute_partitioned_epoch_rewards(&self, slot: Slot) -> Result<(), ReplayStateError> {
-        use crate::rewards::{self, RewardStatus};
+        use bm_epoch::rewards::{self, RewardStatus};
 
         let mut guard = self.reward_status.lock().unwrap();
         let RewardStatus::Active(active) = &mut *guard else {
@@ -3827,7 +3829,7 @@ mod tests {
     };
 
     use crate::ports::AccountReader;
-    use crate::stakes::ReplayStakesSeed;
+    use bm_epoch::stakes::ReplayStakesSeed;
 
     const TEST_RESUME_SLOT: Slot = 42;
 
@@ -4333,7 +4335,7 @@ mod tests {
             .unwrap();
 
         let guard = driver.reward_status.lock().unwrap();
-        let crate::rewards::RewardStatus::Active(active) = &*guard else {
+        let rewards::RewardStatus::Active(active) = &*guard else {
             panic!("boundary rewards must activate");
         };
         assert!(

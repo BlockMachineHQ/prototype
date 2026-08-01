@@ -13,9 +13,7 @@ use std::{
     path::Path,
 };
 
-use bm_replay::ports::{
-    BlockId, BlockRef, ReplayBlock, ReplayBudgetError, ReplayByteBudget, ReplayEntry,
-};
+use bm_replay::ports::{BlockId, BlockRef, ReplayBlock, ReplayEntry};
 use solana_clock::Slot;
 use solana_entry::entry::{Entry, MaxDataShredsLen};
 use solana_hash::Hash;
@@ -62,16 +60,8 @@ pub enum IdentityError {
     },
     #[error("unexpected shred version {actual}, expected {expected}")]
     ShredVersion { actual: u16, expected: u16 },
-    #[error("selected block requires {requested} bytes, budget {limit}, used {used}")]
-    LeasePressure {
-        requested: usize,
-        limit: usize,
-        used: usize,
-    },
     #[error("selected block requires {requested} bytes, exceeding budget {limit}")]
     LeaseOversized { requested: usize, limit: usize },
-    #[error("selected-block byte budget has invalid limit {0}")]
-    InvalidLeaseBudget(usize),
     #[error("identity spill requires {requested} bytes with {live} live, disk budget {limit}")]
     SpillBudget {
         requested: u64,
@@ -146,7 +136,7 @@ struct VersionPath<'a> {
     parent_slot: Slot,
     parent_id: BlockId,
     fecs: Vec<&'a FecVersion>,
-    source_bytes: usize,
+    source_bytes: Option<usize>,
 }
 
 impl IdentityIndex {
@@ -359,7 +349,7 @@ impl IdentityIndex {
                 if let Some(path) = version_path(state, last_fec, root) {
                     let parent_slot = path.parent_slot;
                     let parent_id = path.parent_id;
-                    let source_bytes = path.source_bytes;
+                    let source_bytes = path.source_bytes.unwrap_or(usize::MAX);
                     out.push(CompleteBlock {
                         block: BlockRef { slot, id },
                         parent: BlockRef {
@@ -437,9 +427,9 @@ impl IdentityIndex {
     pub fn lease(
         &mut self,
         block: BlockRef,
-        budget: &ReplayByteBudget,
+        max_block_bytes: usize,
     ) -> Result<ReplayBlock, IdentityError> {
-        let (parent, data, completed, source_bytes, data_bytes) = {
+        let (parent, requested) = {
             let state = self
                 .slots
                 .get(&block.slot)
@@ -451,68 +441,55 @@ impl IdentityIndex {
                 .ok_or(IdentityError::Incomplete(block))?;
             let path = version_path(state, last_fec, block.id.hash())
                 .ok_or(IdentityError::Incomplete(block))?;
-            let data: Vec<StoredPayload> = path
+            let data_bytes = path
                 .fecs
                 .iter()
-                .flat_map(|fec| fec.data.values().cloned())
-                .collect();
-            let completed = path
+                .flat_map(|fec| fec.data.values())
+                .try_fold(0usize, |total, payload| {
+                    total.checked_add(payload_len(payload))
+                });
+            let data_count = path
                 .fecs
                 .iter()
-                .flat_map(|fec| fec.completed_data.iter().copied())
-                .collect::<BTreeSet<_>>();
-            let data_bytes = data.iter().map(payload_len).sum::<usize>();
+                .try_fold(0usize, |total, fec| total.checked_add(fec.data.len()));
             (
                 BlockRef {
                     slot: path.parent_slot,
                     id: path.parent_id,
                 },
-                data,
-                completed,
-                path.source_bytes,
-                data_bytes,
+                lease_envelope(path.source_bytes, data_bytes, data_count, max_block_bytes)?,
             )
         };
-        // Reserve source retention, payload deep copies, decoded entries and the
-        // second deep copy made by the current compatibility kernel before any
-        // lease allocation. Sixteen serialized bytes per data byte is the pinned
-        // conservative envelope for Vec/Arc headers and nested transaction containers.
-        let requested = source_bytes
-            .saturating_add(data_bytes)
-            .saturating_add(data_bytes.saturating_mul(DECODED_ENTRY_CHARGE_MULTIPLIER))
-            .saturating_add(data.len().saturating_mul(std::mem::size_of::<Vec<u8>>()));
-        let permit = match budget.reserve(requested) {
-            Ok(permit) => permit,
-            Err(ReplayBudgetError::Oversized { requested, limit }) => {
-                return Err(IdentityError::LeaseOversized { requested, limit });
-            }
-            Err(ReplayBudgetError::Pressure {
-                requested,
-                limit,
-                used,
-            }) => {
-                return Err(IdentityError::LeasePressure {
-                    requested,
-                    limit,
-                    used,
-                });
-            }
-            Err(ReplayBudgetError::Overflow) => {
-                return Err(IdentityError::LeaseOversized {
-                    requested,
-                    limit: budget.limit(),
-                });
-            }
-            Err(ReplayBudgetError::InvalidLimit(limit)) => {
-                return Err(IdentityError::InvalidLeaseBudget(limit));
-            }
+        let (data, completed) = {
+            let state = self
+                .slots
+                .get(&block.slot)
+                .ok_or(IdentityError::Incomplete(block))?;
+            let (&(last_fec, _), _) = state
+                .fecs
+                .range((0, block.id.hash())..=(u32::MAX, block.id.hash()))
+                .find(|((_, root), fec)| *root == block.id.hash() && fec.last_index.is_some())
+                .ok_or(IdentityError::Incomplete(block))?;
+            let path = version_path(state, last_fec, block.id.hash())
+                .ok_or(IdentityError::Incomplete(block))?;
+            let data = path
+                .fecs
+                .iter()
+                .flat_map(|fec| fec.data.values().cloned())
+                .collect::<Vec<_>>();
+            let completed = path
+                .fecs
+                .iter()
+                .flat_map(|fec| fec.completed_data.iter().copied())
+                .collect::<BTreeSet<_>>();
+            (data, completed)
         };
         let payloads = data
             .iter()
             .map(|payload| self.load_payload(payload))
             .collect::<Result<Vec<_>, _>>()?;
         let entries = decode_entries(payloads, completed)?;
-        Ok(ReplayBlock::new(block, parent, entries.into(), permit))
+        Ok(ReplayBlock::new(block, parent, entries.into(), requested))
     }
 
     pub fn prune(&mut self, root: BlockRef) -> Result<(), IdentityError> {
@@ -1006,13 +983,43 @@ fn version_path(state: &SlotIdentity, last_fec: u32, block_root: Hash) -> Option
         .iter()
         .flat_map(|fec| fec.data.values().chain(fec.coding.values()))
         .map(payload_len)
-        .sum();
+        .try_fold(0usize, usize::checked_add);
     Some(VersionPath {
         parent_slot: parent_slot?,
         parent_id,
         fecs: reverse,
         source_bytes,
     })
+}
+
+fn lease_envelope(
+    source_bytes: Option<usize>,
+    data_bytes: Option<usize>,
+    data_count: Option<usize>,
+    limit: usize,
+) -> Result<usize, IdentityError> {
+    // Cover retained source, payload copies, Vec headers, and a conservative
+    // decoded-container expansion envelope before cloning resident payloads or
+    // reading spill extents. The multiplier is not an exact allocator bound.
+    let requested = source_bytes.zip(data_bytes).zip(data_count).and_then(
+        |((source_bytes, data_bytes), data_count)| {
+            data_bytes
+                .checked_mul(DECODED_ENTRY_CHARGE_MULTIPLIER)
+                .and_then(|decoded| source_bytes.checked_add(data_bytes)?.checked_add(decoded))
+                .and_then(|total| {
+                    data_count
+                        .checked_mul(std::mem::size_of::<Vec<u8>>())
+                        .and_then(|headers| total.checked_add(headers))
+                })
+        },
+    );
+    match requested {
+        Some(requested) if requested <= limit => Ok(requested),
+        requested => Err(IdentityError::LeaseOversized {
+            requested: requested.unwrap_or(usize::MAX),
+            limit,
+        }),
+    }
 }
 
 fn fec_path_keys(
@@ -1116,8 +1123,8 @@ mod tests {
         IdentityIndex::open(100, 0, limit, 1024 * 1024 * 1024, path).unwrap()
     }
 
-    fn lease_budget() -> ReplayByteBudget {
-        ReplayByteBudget::new(1024 * 1024 * 1024).unwrap()
+    fn lease_budget() -> usize {
+        1024 * 1024 * 1024
     }
 
     fn make_shreds(
@@ -1193,8 +1200,8 @@ mod tests {
         let budget = lease_budget();
         let a_entries = a_entries.into_iter().map(replay_entry).collect::<Vec<_>>();
         let b_entries = b_entries.into_iter().map(replay_entry).collect::<Vec<_>>();
-        assert_eq!(index.lease(a, &budget).unwrap().entries.as_ref(), a_entries);
-        assert_eq!(index.lease(b, &budget).unwrap().entries.as_ref(), b_entries);
+        assert_eq!(index.lease(a, budget).unwrap().entries.as_ref(), a_entries);
+        assert_eq!(index.lease(b, budget).unwrap().entries.as_ref(), b_entries);
         assert!(complete.iter().all(|version| {
             version.parent
                 == BlockRef {
@@ -1228,11 +1235,7 @@ mod tests {
         let expected = expected.into_iter().map(replay_entry).collect::<Vec<_>>();
         assert_eq!(index.rescan_complete()[0].block, block);
         assert_eq!(
-            index
-                .lease(block, &lease_budget())
-                .unwrap()
-                .entries
-                .as_ref(),
+            index.lease(block, lease_budget()).unwrap().entries.as_ref(),
             expected
         );
     }
@@ -1268,18 +1271,18 @@ mod tests {
         let budget = lease_budget();
         let expected = expected.into_iter().map(replay_entry).collect::<Vec<_>>();
         assert_eq!(
-            index.lease(block, &budget).unwrap().entries.as_ref(),
+            index.lease(block, budget).unwrap().entries.as_ref(),
             expected
         );
         assert_eq!(
-            index.lease(block, &budget).unwrap().entries.as_ref(),
+            index.lease(block, budget).unwrap().entries.as_ref(),
             expected
         );
         assert_eq!(index.retained_bytes(), retained);
 
         index.prune(block).unwrap();
         assert!(matches!(
-            index.lease(block, &budget),
+            index.lease(block, budget),
             Err(IdentityError::Incomplete(_))
         ));
         assert_eq!(index.retained_bytes(), 0);
@@ -1455,7 +1458,7 @@ mod tests {
     }
 
     #[test]
-    fn lease_pressure_is_retryable_and_owns_no_bytes_on_rejection() {
+    fn lease_limit_is_checked_before_payload_load_and_decode() {
         let (data, _, _) = make_shreds(101, 100, Hash::new_unique(), entries(1, 8));
         let block = BlockRef {
             slot: 101,
@@ -1467,23 +1470,58 @@ mod tests {
                 .insert(shred.payload(), &ReedSolomonCache::default())
                 .unwrap();
         }
-        let probe_budget = lease_budget();
-        let requested = index.lease(block, &probe_budget).unwrap().retained_bytes();
-        assert_eq!(probe_budget.used(), 0);
-        let pressured = ReplayByteBudget::new(requested).unwrap();
-        let occupied = pressured.reserve(1).unwrap();
+        let requested = index.lease(block, lease_budget()).unwrap().retained_bytes();
         assert!(matches!(
-            index.lease(block, &pressured),
-            Err(IdentityError::LeasePressure { .. })
+            index.lease(block, requested - 1),
+            Err(IdentityError::LeaseOversized {
+                requested: actual,
+                limit,
+            }) if actual == requested && limit == requested - 1
         ));
-        assert_eq!(pressured.used(), 1);
-        drop(occupied);
-        assert_eq!(pressured.used(), 0);
-        let large = lease_budget();
-        let lease = index.lease(block, &large).unwrap();
-        assert!(large.used() > 0);
-        drop(lease);
-        assert_eq!(large.used(), 0);
+        assert_eq!(
+            index.lease(block, requested).unwrap().retained_bytes(),
+            requested
+        );
+    }
+
+    #[test]
+    fn oversized_spilled_lease_does_not_read_payload_or_decode() {
+        let (data, _, _) = make_shreds(101, 100, Hash::new_unique(), entries(1, 8));
+        let block = BlockRef {
+            slot: 101,
+            id: BlockId::new(data.last().unwrap().merkle_root().unwrap()),
+        };
+        let mut index = identity(1);
+        for shred in data {
+            index
+                .insert(shred.payload(), &ReedSolomonCache::default())
+                .unwrap();
+        }
+        assert!(index.spilled_bytes() > 0);
+        index.spill.set_len(0).unwrap();
+
+        assert!(matches!(
+            index.lease(block, 1),
+            Err(IdentityError::LeaseOversized { limit: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn lease_envelope_overflow_is_oversized() {
+        assert!(matches!(
+            lease_envelope(Some(1), Some(usize::MAX), Some(1), usize::MAX),
+            Err(IdentityError::LeaseOversized {
+                requested: usize::MAX,
+                limit: usize::MAX,
+            })
+        ));
+        assert!(matches!(
+            lease_envelope(Some(1), Some(1), None, usize::MAX),
+            Err(IdentityError::LeaseOversized {
+                requested: usize::MAX,
+                limit: usize::MAX,
+            })
+        ));
     }
 
     #[test]

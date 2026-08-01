@@ -858,7 +858,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
         clock.epoch,
         total_effective_stake,
     );
-    let mut oracle = match store.checkpoint_section(bm_replay::feed::ORACLE_CHECKPOINT_SECTION) {
+    let mut oracle = match store.checkpoint_section(bm_replay::ORACLE_CHECKPOINT_SECTION) {
         Some(blob) => bm_oracle::Oracle::restore(
             &blob,
             bank_slot,
@@ -880,7 +880,6 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
         bank_slot,
         kernel.chain_head().1,
     );
-    let budget = bm_replay::ports::ReplayByteBudget::new(64 * 1024 * 1024).unwrap();
     let mut committed = root;
     let mut hashes = Vec::new();
     let mut boundary_distributed: Option<u64> = None;
@@ -905,12 +904,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
             .collect::<Vec<_>>()
             .into();
         let retained = entries.len().saturating_mul(4096).max(1);
-        let block = bm_replay::ports::ReplayBlock::new(
-            block_ref,
-            committed,
-            entries,
-            budget.reserve(retained).unwrap(),
-        );
+        let block = bm_replay::ports::ReplayBlock::new(block_ref, committed, entries, retained);
         let outcome = crate::orchestrate_selected_block(
             &mut kernel,
             &resources,
@@ -921,16 +915,11 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
             block,
         )
         .unwrap();
-        let crate::OrchestrationOutcome::Applied {
-            acknowledgement,
-            bank_hash,
-        } = outcome
-        else {
+        let crate::OrchestrationOutcome::Applied { bank_hash, .. } = outcome else {
             panic!("supported fixture boundary at slot {slot} clean-halted")
         };
         hashes.push((slot, bank_hash));
         reconcile_fixture_slot(&mut oracle, &fixture.validators, slot, bank_hash);
-        drop(acknowledgement);
         committed = block_ref;
         max_epoch_execution_contexts =
             max_epoch_execution_contexts.max(kernel.epoch_execution_context_count());
@@ -1270,7 +1259,7 @@ fn integrated_boundary_replay_restart_is_deterministic() {
         assert_eq!(store.checkpoint_slot(), Some(LAST_SLOT));
         assert!(
             store
-                .checkpoint_section(bm_replay::STAKES_CHECKPOINT_SECTION)
+                .checkpoint_section(bm_epoch::stakes::CHECKPOINT_SECTION)
                 .is_some(),
             "checkpoint must carry the stake-cache section"
         );
@@ -1511,7 +1500,7 @@ fn duplicate_identity_restart_uses_real_vote_harvest_after_direct_window_inserti
     assert_eq!(released.entries.len(), selected_entries.len());
     assert!(selected_rx.try_recv().is_err());
     let identity_bytes_before_ack = window.identity_retained_bytes();
-    let retained_bytes = released.retained_bytes();
+    assert!(released.retained_bytes() > 0);
     let outcome = crate::orchestrate_selected_block(
         &mut kernel,
         &resources,
@@ -1530,7 +1519,6 @@ fn duplicate_identity_restart_uses_real_vote_harvest_after_direct_window_inserti
         panic!("non-boundary selected block clean-halted")
     };
     assert_eq!(applied.block, selected_block);
-    assert_eq!(applied.retained_bytes(), retained_bytes);
     applied_tx.send(applied).unwrap();
     readiness_tx.try_send(()).ok();
 
@@ -1582,7 +1570,7 @@ fn duplicate_identity_restart_uses_real_vote_harvest_after_direct_window_inserti
     assert_ne!(restored_block, sibling_block);
     assert!(
         reopened
-            .checkpoint_section(bm_replay::feed::ORACLE_CHECKPOINT_SECTION)
+            .checkpoint_section(bm_replay::ORACLE_CHECKPOINT_SECTION)
             .is_some_and(|blob| !blob.is_empty()),
         "main-owned composition must persist its real versioned oracle checkpoint"
     );
@@ -1627,7 +1615,7 @@ fn duplicate_identity_restart_uses_real_vote_harvest_after_direct_window_inserti
     let _publisher = publisher_host.controller();
     let restored_oracle = bm_oracle::Oracle::restore(
         &reopened
-            .checkpoint_section(bm_replay::feed::ORACLE_CHECKPOINT_SECTION)
+            .checkpoint_section(bm_replay::ORACLE_CHECKPOINT_SECTION)
             .unwrap(),
         restored_block.slot,
         epoch_stake_catalog,
@@ -1808,7 +1796,6 @@ fn production_orchestration_classifies_publication_failure_fatal_without_ack() {
         .unwrap();
     let mut publisher_host = HostedPublisher::start(publisher, publication_service).unwrap();
     let publisher = publisher_host.controller();
-    let budget = bm_replay::ports::ReplayByteBudget::new(64 * 1024 * 1024).unwrap();
     let mut parent = root;
     let mut terminal = None;
     for slot in (SNAPSHOT_SLOT + 1)..=BOUNDARY_1 {
@@ -1825,12 +1812,7 @@ fn production_orchestration_classifies_publication_failure_fatal_without_ack() {
                 transactions: entry.transactions,
             })
             .collect::<Vec<_>>();
-        let selected = bm_replay::ports::ReplayBlock::new(
-            block_ref,
-            parent,
-            entries.into(),
-            budget.reserve(4096).unwrap(),
-        );
+        let selected = bm_replay::ports::ReplayBlock::new(block_ref, parent, entries.into(), 4096);
         match crate::orchestrate_selected_block(
             &mut kernel,
             &resources,
@@ -1840,11 +1822,8 @@ fn production_orchestration_classifies_publication_failure_fatal_without_ack() {
             publisher.as_ref(),
             selected,
         ) {
-            Ok(crate::OrchestrationOutcome::Applied {
-                acknowledgement, ..
-            }) => {
+            Ok(crate::OrchestrationOutcome::Applied { .. }) => {
                 assert!(slot < BOUNDARY_1, "boundary unexpectedly acknowledged");
-                drop(acknowledgement);
                 parent = block_ref;
             }
             Ok(crate::OrchestrationOutcome::CleanHalt { .. }) => {
@@ -1865,11 +1844,6 @@ fn production_orchestration_classifies_publication_failure_fatal_without_ack() {
         kernel.current_slot(),
         BOUNDARY_1 - 1,
         "failed boundary must not ack"
-    );
-    assert_eq!(
-        budget.used(),
-        0,
-        "failed selected block must release its permit"
     );
     let exit = AtomicBool::new(false);
     let fatal = AtomicBool::new(false);
@@ -1926,13 +1900,12 @@ fn post_publication_clean_halt_is_typed_fatal() {
             transactions: entry.transactions,
         })
         .collect::<Vec<_>>();
-    let budget = bm_replay::ports::ReplayByteBudget::new(1 << 20).unwrap();
     let outcome = kernel
         .preflight_block(bm_replay::ports::ReplayBlock::new(
             block_ref,
             root,
             entries.into(),
-            budget.reserve(4096).unwrap(),
+            4096,
         ))
         .unwrap();
     assert!(matches!(
@@ -1961,7 +1934,6 @@ fn post_publication_clean_halt_is_typed_fatal() {
         &fatal,
     ));
     assert!(fatal.load(Ordering::Acquire));
-    assert_eq!(budget.used(), 0, "fatal resume must release without ack");
 }
 
 #[test]
@@ -2001,15 +1973,13 @@ fn retroactive_oracle_mismatch_refuses_persistence_and_never_reaches_ack() {
         })
         .unwrap();
     let acknowledgements = std::sync::atomic::AtomicUsize::new(0);
-    let budget = bm_replay::ports::ReplayByteBudget::new(64).unwrap();
-    let permit = budget.reserve(32).unwrap();
     let source: Arc<[bm_replay::ports::ReplayEntry]> = Arc::from([bm_replay::ports::ReplayEntry {
         num_hashes: 1,
         hash: Hash::new_from_array([7; 32]),
         transactions: Vec::new(),
     }]);
     let source_observer = source.clone();
-    let pending_authority = (permit, source);
+    let pending_authority = source;
 
     let collector = bm_metrics::Collector::default();
     let error = ::metrics::with_local_recorder(&collector, || {
@@ -2024,11 +1994,6 @@ fn retroactive_oracle_mismatch_refuses_persistence_and_never_reaches_ack() {
             .render()
             .contains("bm_bankhash_mismatched_total 1"),
         "terminal mismatch must be scrapeable before shutdown"
-    );
-    assert_eq!(
-        budget.used(),
-        0,
-        "fatal mismatch must release the block permit"
     );
     assert_eq!(
         Arc::strong_count(&source_observer),
@@ -2120,8 +2085,8 @@ fn production_init_replay_refuses_each_missing_forward_section() {
     let fixture = build_fixture();
     let required = [
         bm_replay::BLOCK_ID_CHECKPOINT_SECTION,
-        bm_replay::feed::ORACLE_CHECKPOINT_SECTION,
-        bm_replay::STAKES_CHECKPOINT_SECTION,
+        bm_replay::ORACLE_CHECKPOINT_SECTION,
+        bm_epoch::stakes::CHECKPOINT_SECTION,
         bm_replay::INFLATION_CHECKPOINT_SECTION,
         bm_replay::EPOCH_ARTIFACTS_CHECKPOINT_SECTION,
     ];

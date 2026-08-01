@@ -8,6 +8,10 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-08-02
+
+- **Completed the local componentized-replay Phase 9 subtractive gate** — outcome-based policy now precedes residual lifecycle hardening; the unreachable feed/coordinator, forwarding shims, replay byte semaphore, permit-bearing DTOs, and redundant capacity-one pressure paths are deleted while exact BlockRef source retention and kernel provenance remain; 368 workspace tests, strict check/clippy, release build, rustfmt, dashboard parse, and diff checks pass with no host/live claim -> [rulebook](../development/code-design.md), [plan](../design/componentized-replay.md), [current status](../../PROGRESS.md)
+
 ## 2026-08-01
 
 - **Phase 7B/8B passed a bounded exact-binary startup and clean-reopen host smoke without live-replay claims** — exact `4b1a3a3` restored paired epoch/oracle state, reached phase 9 twice, clean-checkpointed rc=0 twice, and reopened in 3.260 seconds with no fatal, link-failure, dirty, or poison state; the stale bank completed no child, so execution, reconciliation, boundary publication, and advanced restart remain open -> [cutover + host smoke](2026-08-01-componentized-replay-phase7b8b-cutover.md), [current status](../../PROGRESS.md)

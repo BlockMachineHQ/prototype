@@ -75,17 +75,11 @@ pub const SELECTION_GOSSIP_DEFERRED: &str = "bm_selection_gossip_deferred_total"
 pub const SELECTION_GOSSIP_EXPIRED: &str = "bm_selection_gossip_expired_total";
 pub const SELECTION_GOSSIP_EVICTED: &str = "bm_selection_gossip_evicted_total";
 pub const SELECTION_GOSSIP_PENDING: &str = "bm_selection_gossip_pending";
-pub const SELECTION_PERMIT_PRESSURE: &str = "bm_selection_permit_pressure_total";
-pub const SELECTION_PERMIT_USED_BYTES: &str = "bm_selection_permit_used_bytes";
-pub const SELECTION_PERMIT_LIMIT_BYTES: &str = "bm_selection_permit_limit_bytes";
-pub const SELECTION_SELECTED_DEPTH_ITEMS: &str = "bm_selection_selected_depth_items";
+pub const SELECTION_MAX_BLOCK_BYTES: &str = "bm_selection_max_block_bytes";
 pub const SELECTION_SELECTED_RETAINED_BYTES: &str = "bm_selection_selected_retained_bytes";
-pub const SELECTION_SELECTED_HIGH_WATER_ITEMS: &str = "bm_selection_selected_high_water_items";
-pub const SELECTION_SELECTED_BLOCKED_SEND_NS: &str = "bm_selection_selected_blocked_send_ns_total";
 pub const SELECTION_SELECTED_OLDEST_AGE_SECONDS: &str =
     "bm_selection_selected_oldest_outstanding_age_seconds";
 pub const SELECTION_SELECTED_DISCONNECTED: &str = "bm_selection_selected_disconnected_total";
-pub const SELECTION_ACK_DEPTH_ITEMS: &str = "bm_selection_ack_depth_items";
 pub const SELECTION_ACK_DISCONNECTED: &str = "bm_selection_ack_disconnected_total";
 pub const IDENTITY_RESIDENT_BYTES: &str = "bm_identity_resident_bytes";
 pub const IDENTITY_SPILLED_BYTES: &str = "bm_identity_spilled_bytes";
@@ -283,33 +277,13 @@ pub fn describe() {
         SELECTION_GOSSIP_PENDING,
         "Verified gossip votes awaiting an exact block-version mapping"
     );
-    describe_counter!(
-        SELECTION_PERMIT_PRESSURE,
-        "Selected or harvested block leases delayed by the byte-permit limit"
-    );
     describe_gauge!(
-        SELECTION_PERMIT_USED_BYTES,
-        "Bytes owned by outstanding replay/harvest permits"
-    );
-    describe_gauge!(
-        SELECTION_PERMIT_LIMIT_BYTES,
-        "Configured selected-block byte-permit limit"
-    );
-    describe_gauge!(
-        SELECTION_SELECTED_DEPTH_ITEMS,
-        "ReplayBlock items queued on the capacity-one selection->coordinator link"
+        SELECTION_MAX_BLOCK_BYTES,
+        "Configured conservative maximum retained bytes for one selected or harvested block"
     );
     describe_gauge!(
         SELECTION_SELECTED_RETAINED_BYTES,
         "Bytes retained by the selected block outstanding until exact acknowledgement"
-    );
-    describe_gauge!(
-        SELECTION_SELECTED_HIGH_WATER_ITEMS,
-        "Maximum observed ReplayBlock item depth on the selection->coordinator link"
-    );
-    describe_counter!(
-        SELECTION_SELECTED_BLOCKED_SEND_NS,
-        "Nanoseconds selection spent blocked sending ReplayBlock items"
     );
     describe_gauge!(
         SELECTION_SELECTED_OLDEST_AGE_SECONDS,
@@ -318,10 +292,6 @@ pub fn describe() {
     describe_counter!(
         SELECTION_SELECTED_DISCONNECTED,
         "Selection->coordinator disconnects by observing side and live or shutdown outcome"
-    );
-    describe_gauge!(
-        SELECTION_ACK_DEPTH_ITEMS,
-        "ReplayApplied items queued on the capacity-one coordinator->selection link"
     );
     describe_counter!(
         SELECTION_ACK_DISCONNECTED,

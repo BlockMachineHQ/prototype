@@ -188,7 +188,7 @@ session) and point a consumer at the loopback:
 `bm` exposes a Prometheus pull endpoint at `--metrics-bind` (env `BM_METRICS_BIND`,
 default `0.0.0.0:9100`, path `/metrics`), served by the `bm-metrics` crate — a
 hand-rolled `metrics`-facade `Recorder` over an atomic registry + a blocking
-std-only HTTP responder (no hyper/tokio). The replay feed aggregates stats and
+std-only HTTP responder (no hyper/tokio). The replay coordinator aggregates stats and
 flushes `counter!`/`gauge!` at its periodic-log cadence; shred-pipeline stages
 increment **pre-registered** handles per event (a plain atomic add — no per-event
 registry lookups). Cumulative counters increment the per-interval delta, so
@@ -228,8 +228,9 @@ must stay 0, `shred_window_recovered_total`,
 `_heaviest_tip`/`_tracked_slots`/`_threshold_stake`/`_heaviest_child_subtree_stake`/
 `_unknown_epoch_votes_total` (votes credited zero stake — slot's epoch not in the
 catalog, agave-parity drop),
-`selection_gossip_pending`, `selection_permit_{used,limit}_bytes`, and
-`identity_{resident,spilled}_bytes`); **replay**
+`selection_gossip_pending`, `selection_selected_retained_bytes`,
+`selection_max_block_bytes`, `selection_selected_oldest_outstanding_age_seconds`,
+and `identity_{resident,spilled}_bytes`); **replay**
 (`replay_executed_frontier`, `_durable_frontier`, `_slots_total`, and
 `_heartbeat_total`; throughput `_svm_load_ns_total` + `_critical_path_dag_ns_total` →
 `load_fraction`/entry-DAG ceiling, `_execute_svm_ns_total / _execute_ns_total` →
@@ -279,13 +280,13 @@ live tip from the gossip vote-tip proxy.
 
 ```
 bin/
-  bm/                  Single substrate binary, thread-based (no tokio). See "Runtime phases".
+  bm/                  Single substrate binary with no bm-owned Tokio runtime or async execution.
+                       Transitive Agave dependencies may contain Tokio. See "Runtime phases".
     src/main.rs          Five lifecycle phases; bootstrap extract/index/open, gossip, tip, and spool lanes overlap.
     src/cli.rs           CliArgs (clap): Gossip/Snapshot/TVU/Spool/Observability. Defaults ~/.blockmachine/{snapshots,ledger}, repair ON.
-    src/leaders.rs       build_from_epoch_stakes: vote-keyed LeaderSchedule from the manifest's frozen stakes.
     src/tip.rs           Gossip-vote tip proxy (no RPC): independently drains CRDS through its own cursor every
                          100 ms, anchors the spool prefilter from manifest capture, and is adopted by phase 5.
-    src/vote_listener.rs Phase-5 async listener with its own CRDS cursor: 100 ms drain, legacy-transaction sanitize,
+    src/vote_listener.rs Independently scheduled blocking phase-5 listener with its own CRDS cursor: 100 ms drain,
                          exact 1-2 required signatures, one vote instruction, full sigverify, frozen-context +
                          authorized-signer + `(root, root+128]` gates → ForkChoice; rejects are counted.
     src/metrics.rs       bm-binary metric names + the coarse bm_phase gauge.
@@ -314,8 +315,8 @@ lib/
                          to main the moment it's captured, so the spool bootstraps while the download runs.
                          NOTE: discards the snapshot status cache, so replay starts without duplicate-tx
                          protection (audit P0-3).
-  store/               Persistent mmap account store: immutable snapshot append-vec base + bounded slab/free-list delta.
-                       NO rocksdb. Public API (open/get/bank_slot/commit_slot/checkpoint) preserved across the swap.
+  store/               Persistent mmap account state/cache/publication owner: immutable snapshot append-vec base +
+                       bounded slab/free-list delta. NO rocksdb.
     src/base.rs          Immutable base: AVs mmap'd at open + 256 sorted .idx shard files (48-byte IndexEntry) +
                          checksummed sparse .jump sidecars (avoid the cold reopen's full index stride-scan); reads
                          bisect a shard then slice the mmap. Lock-free.
@@ -329,11 +330,15 @@ lib/
     src/store.rs         Facade: get = delta→base; commit_slot is reserve/write-all then publish-all; inner store flock
                          plus an outer snapshot-lifecycle lock; dirty/poison marker + checksummed/identity-bound
                          schema-v8 state envelope (checksum covers serialized state, not segment contents); periodic
-                         COW generations (default threshold 512 slot IDs) make unclean restart safe and bounded.
+                          COW generations (default threshold 512 slot IDs) make unclean restart safe and bounded.
+    src/read_cache.rs    Bounded account read cache owned by bm-store.
+    src/publisher.rs     One-executing/one-pending generation publication controller/service; coalesces the pending
+                         candidate and atomically publishes the final synced generation on ordered shutdown.
     src/encode.rs        Lean bm delta record (56-byte header + data, NO legacy AccountHash / write_version).
-  epoch/               Dependency-leaf epoch domain (componentization Phase 1-A): validated immutable
-                       EpochStakeRecord/Context values, the COW epoch catalog + deterministic fingerprint,
-                       and the single pinned duplicate-threshold cutoff. No other bm crate, ledger, or SVM.
+  epoch/               Dependency-leaf epoch domain: leaders, rewards, live stakes/cache, validated immutable
+                       EpochStakeRecord/Context values, artifacts, the COW epoch catalog + deterministic fingerprint,
+                       and the pinned duplicate-threshold cutoff. No other bm crate or direct ledger/solana-svm edge;
+                       its full transitive tree includes solana-svm-transaction.
   shred/               TVU substrate + repair + resident shred ring. bm_shred::spawn(...) → (ShredStage, Receiver<SlotComplete>).
     src/socket.rs        bind_tvu: multi-bind UDP (SO_REUSEPORT, one socket per receiver thread).
     src/receiver.rs      solana_streamer receiver bridge: 1 ms coalesce → bounded EvictingSender (drop-oldest).
@@ -369,19 +374,23 @@ lib/
                          52% threshold_stake cutoff defined once in bm-epoch. Fork choice still counts raw,
                          execution-unverified descendant-block harvest votes (audit P0-2); the oracle counts
                          only successfully executed replay votes.
-  replay/              SVM replay over the snapshot store. Drives solana-svm directly (no litesvm). See "Replay fidelity".
+  oracle/              Synchronous stake-weighted bank-hash reconciliation, retention, and checkpoint codec.
+  svm/                 Synchronous solana-svm transaction executor behind replay-owned ports; no litesvm.
+  replay/              Replay-owned ports plus the provenance-bound single-lineage kernel and exact block transition
+                       ordering. Concrete SVM, account state/cache/publication, epoch, and oracle owners live above.
     src/ports.rs         Replay-owned lightweight synchronous contracts (`bm-replay[ports]`): exact logical
                          state/account-reader and transaction-executor capabilities plus identity-qualified
-                         block/ack DTOs and their owned byte permit.
-    src/kernel.rs        Crate-private Phase-2 compatibility shell: the sole selected-block execution call used by
-                         live feed + ReplayHarness. Current concrete mutation semantics remain until Phase 4.
-    src/overlay.rs       OverlayStore — hot in-memory write buffer over the mmap base+delta + a bmReplayFlush worker.
-                         get() reads hot-then-W2-cache-then-base; stage_commit queues a slot (zero-lamport write =
-                         delete) and invalidates the read cache for each written pubkey.
-    src/read_cache.rs    W2 base read cache — agave ReadOnlyAccountsCache port (sharded map + byte budget +
-                         background sampled-LRU evictor). Keyed by pubkey, invalidated on write, re-seeded on
-                         hot-map eviction (the warm hand-off: durable == base, so no miss on the way back).
-                         Serves Arc-clones, not re-deserializes. --read-cache-bytes (0 disables). 88% hit on mainnet.
+                         block/ack DTOs carrying the checked retained-byte envelope.
+    src/kernel.rs        Public provenance-bound single-lineage ReplayKernel: preflight, resume after main-owned
+                         epoch publication, execute + logical apply, and exact typed acknowledgement. Main owns
+                         synchronous oracle/checkpoint/publisher ordering; wrong/stale lineage and slot failure are fatal.
+    src/execution.rs     Current private block-verification, checkpoint-codec, and dataflow execution path used by the kernel.
+                         Replay prepares/sanitizes the selected slot and executes only through the dataflow
+                         scheduler. S1 (landed): spawns sig-verify + PoH
+                         entry-hash chain (EntrySlice::verify) + verify_ticks (cumulative tick-height, handles
+                         cluster-skipped slots) to OVERLAP execute, joined before freeze — fatal on failure.
+                         After root advance, harvest dedup is retained only for slots still tracked by fork choice;
+                         a disconnected slot pruned with its vote weight is re-harvested after repair relinks it.
     src/driver.rs        ReplayDriver — a solana-svm TransactionBatchProcessor (real active FeatureSet, NOT
                          all_enabled). execute_entry → load_and_execute; commit_group stages to overlay in entry
                          order + records each account's net post-state (the pre-slot parent comes from D1's
@@ -391,17 +400,6 @@ lib/
                          sysvars (incl. write-on-change LastRestartSlot) + advances the processor's (slot,epoch)
                          via new_from (bpf-loader slot assert).
     src/sysvars.rs       SlotSysvars — per-slot Clock/SlotHashes/recent_blockhashes, mirroring agave prepare_for_block_execution.
-    src/kernel.rs        Public provenance-bound single-lineage ReplayKernel: preflight, resume after main-owned
-                         epoch publication, execute + logical apply, and exact typed acknowledgement. Main owns
-                         synchronous oracle/checkpoint/publisher ordering; wrong/stale lineage and slot failure are fatal.
-    src/feed.rs          Block verification and execution helpers used by the kernel; the old coordinator/feed body
-                         is compile-disabled transitional code scheduled for deletion in componentization Phase 10.
-                         Replay prepares/sanitizes the selected slot and executes only through the dataflow
-                          scheduler. S1 (landed): spawns sig-verify + PoH
-                         entry-hash chain (EntrySlice::verify) + verify_ticks (cumulative tick-height, handles
-                         cluster-skipped slots) to OVERLAP execute, joined before freeze — fatal on failure.
-                         After root advance, harvest dedup is retained only for slots still tracked by fork choice;
-                         a disconnected slot pruned with its vote weight is re-harvested after repair relinks it.
     src/scheduler.rs     Scheduler — W4 continuous-dataflow executor, a faithful port of agave unified-scheduler-logic
                           (Fifo path) at entry granularity. It is the only executor. An entry-task runs the instant its last
                           conflicting predecessor commits (no level barriers). (On the wip-replay line, S2 moved commit
@@ -423,12 +421,7 @@ lib/
                          custom collector path (`deposit_to_collector` + exact owner/reserved/rent validation).
     src/features.rs      active_feature_set — reconstructs the real FeatureSet at the replay slot (not all_enabled).
     src/timestamp.rs     Stake-weighted timestamp estimate, ported verbatim from agave; feeds Clock.unix_timestamp.
-    src/rewards.rs       E2 partitioned epoch rewards: points/redeem/commission split (incl. E2b delayed commission),
-                         hash_rewards_into_partitions — verbatim agave reward math, driven by driver.rs advance_epoch.
-    src/oracle.rs        Vote oracle — FREE bank-hash verification from replayed vote txs (no RPC). Stake-weighted
-                         per (slot,hash); reconciles once a hash crosses 52% (mirrors VoteStakeTracker, not
-                         first-vote-wins). Pending state is checkpointed; a mismatch is FATAL + store-poisoning.
-    src/metrics.rs       Replay-pipeline metric names (feed frontier, vote oracle, overlay write path).
+    src/metrics.rs       Replay-pipeline metric names; historical metric names remain where compatibility requires them.
 ```
 
 ## Runtime phases (`bin/bm/src/main.rs`)
@@ -457,22 +450,25 @@ The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
    bootstrap-phase repair — the `[S, tip]` interior is un-repairable during the
    download, see `docs/design/continuous-spool-to-tip.md`). End:
    `Arc<AccountsStore>`.
-2. **Leader schedule.** Deserialize Clock + EpochSchedule; `build_leader_schedule`
+2. **Leader schedule.** Deserialize Clock + EpochSchedule; `bm_epoch::leaders`
    combines manifest-frozen contexts with restored generated epoch artifacts → a
    `SlotPubkeys` map (empty → fail fast). The manifest is MANDATORY and must stay
    alongside the store.
-3. **Replay driver.** `OverlayStore::spawn` + `ReplayDriver::new` + `refresh_sysvar_cache`.
-   Seed is RESUME (persisted checkpoint), PRISTINE (fresh manifest seed), or fail-fast.
+3. **Replay components.** Configure bm-store state/cache and its publication service,
+   construct the synchronous bm-svm executor and replay kernel/driver, restore bm-oracle,
+   and refresh the sysvar cache. Seed is RESUME (persisted checkpoint), PRISTINE
+   (fresh manifest seed), or fail-fast.
 4. **Hand-off / re-connect.** Spool path: retire the spool window slider,
    harvest the spool **seed** for the feed, hand the warm gossip + shred stage +
    window + the RUNNING gossip tip proxy to phase 5.
    Reuse/local-archive path: re-join gossip and `bm_shred::spawn`.
-5. **Replay + steady-state repair.** `set_root(bank_slot)`; the feed then owns the
-   forward prefilter window, tracking the live tip (`max_slot = tip + margin`) so
+5. **Replay + steady-state repair.** `set_root(bank_slot)`; main's replay coordinator
+   drives the selected-block stop-and-wait path while the forward prefilter window
+   tracks the live tip (`max_slot = tip + margin`) so
    turbine keeps spooling across `[frontier, tip]` and replay drains it from below
    (`docs/design/continuous-spool-to-tip.md`). Adopt the spool's tip proxy (or
    start one cold on the reuse path) + the one-writer selection service. A
-   separate asynchronous vote listener starts with its own CRDS cursor and
+   separate independently scheduled blocking vote listener starts with its own CRDS cursor and
    forwards only sanitized, fully signature-verified votes
    whose slot has a frozen catalog context and whose authorized voter signed,
    in `(root, root+128]`; rejected
@@ -481,12 +477,13 @@ The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
    harvest remains the execution-unverified catch-up source (P0-2). If `--repair`,
    a `RepairConfig::steady_state` repair coexists. Block on ctrl-c or a
    replay/fatal halt; there is no automatic runtime watchdog, and none may be
-   added without explicit operator authorization. The flush worker checkpoints
-   every `--checkpoint-interval-slots` slot IDs
-   (default 512). On exit it drains then publishes the final generation. Clean
-   restart resumes the final slot; an unclean restart restores the last COW
-   generation and replays the later suffix (up to 64 queued sealed blocks can sit
-   beyond the threshold; skipped slots widen slot-ID distance). Invalid dirty
+   added without explicit operator authorization. The bm-store publisher keeps at
+   most one generation executing and one coalescing pending candidate. Ordered
+   shutdown runs `join_required` then `join_stage`, then shuts down the publisher,
+   which admits the final candidate, drains/joins publication, and atomically
+   publishes the final synced generation. Clean restart resumes that generation;
+   an unclean restart restores the last published COW generation and replays the
+   bounded dirty suffix. Invalid dirty
    state discards the delta and reopens the immutable base; clean corruption and
    poison fail closed (P0-4).
 

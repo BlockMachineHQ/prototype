@@ -5,7 +5,7 @@ pub mod bankhash;
 #[cfg(feature = "kernel")]
 pub mod driver;
 #[cfg(feature = "kernel")]
-pub mod feed;
+mod execution;
 #[cfg(feature = "kernel")]
 mod kernel;
 #[cfg(feature = "kernel")]
@@ -16,9 +16,6 @@ pub mod ports;
 mod state;
 #[cfg(feature = "ports")]
 pub use state::{MemoryReplayState, MemoryReplayStateError};
-#[cfg(feature = "kernel")]
-pub mod stakes;
-
 // Internal-only helpers — not part of the crate's public API.
 #[cfg(feature = "kernel")]
 mod core_bpf_migration;
@@ -30,8 +27,6 @@ mod features;
 mod fees;
 #[cfg(feature = "kernel")]
 mod locks;
-#[cfg(feature = "kernel")]
-mod rewards;
 #[cfg(feature = "kernel")]
 mod scheduler;
 #[cfg(feature = "kernel")]
@@ -47,14 +42,12 @@ pub use driver::{
     ReplayDriver, ResumeSeed,
 };
 #[cfg(feature = "kernel")]
-pub use feed::{BLOCK_ID_CHECKPOINT_SECTION, decode_block_ref, encode_block_ref};
+pub use execution::{
+    BLOCK_ID_CHECKPOINT_SECTION, ORACLE_CHECKPOINT_SECTION, ReplayExecutionError, decode_block_ref,
+    encode_block_ref,
+};
 #[cfg(feature = "kernel")]
 pub use kernel::{
     AppliedBlock, AppliedVote, BlockPreflight, ExecutionStats, KernelError, PreparedBlock,
     ReplayKernel, ReplayResources,
-};
-#[cfg(feature = "kernel")]
-pub use stakes::{
-    CHECKPOINT_SECTION as STAKES_CHECKPOINT_SECTION, ReplayStakesCache, ReplayStakesError,
-    ReplayStakesSeed,
 };

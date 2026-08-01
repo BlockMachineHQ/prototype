@@ -70,26 +70,28 @@ Services are classified as:
 MUST validate and acquire dependencies but MUST NOT spawn a long-lived thread,
 register a process-global callback, or start an implicit background pool.
 
-**SVC-2: The run loop is caller-hostable.** A bm-owned service MUST expose a
-blocking run method shaped like `run(self, ports, shutdown) -> Result<ExitReason>`.
-The service owns its loop and local state; the caller owns where and how it runs.
+**SVC-2: Service execution is caller-hostable.** A bm-owned service MUST let its
+caller host, cancel, and observe its long-lived work without relying on hidden
+execution. The service owns its loop and local state; the caller owns where and
+how it runs. A blocking `run` method is one suitable shape, not a required API.
 
 **SVC-3: Dependencies and ports are complete.** Construction MUST receive all
-durable dependencies. `run` MUST receive all active coordination ports and the
-shutdown mechanism. A service MUST NOT discover mandatory peers through mutable
-globals or create an undisclosed side channel.
+durable dependencies. The execution entry point MUST receive all active
+coordination ports and the shutdown mechanism. A service MUST NOT discover
+mandatory peers through mutable globals or create an undisclosed side channel.
 
-**SVC-4: The composition root owns execution.** The caller that composes a
-long-lived service MUST choose its channel capacities, OS thread, thread name,
-stack size, pool, CPU placement when relevant, and supervision class. A library
-MUST NOT hide those policy choices behind `new`, `install`, or an internal
-`spawn` convenience API.
+**SVC-4: The composition root owns execution policy.** The caller that composes
+a long-lived service MUST control the execution resources, resource bounds,
+shutdown, and supervision decisions that affect process behavior. This includes
+dedicated long-lived pools; finite scoped work may use local resources when all
+accepted work completes or is joined before return. A library MUST NOT hide
+material process policy behind construction or an undisclosed spawn.
 
-**SVC-5: Preserve typed completion.** Required services MUST be hosted as
-`JoinHandle<Result<ExitReason>>` or an equivalent typed handle. Do not erase
-worker identity and failure into an anonymous `Vec<JoinHandle<()>>`. The
-supervisor must know which service exited, whether it panicked, and whether the
-exit was expected.
+**SVC-5: Preserve attributable completion.** A supervisor MUST be able to
+identify which required service exited, distinguish success, error, panic, and
+intentional shutdown, and preserve the root cause. The hosting mechanism and
+handle type are implementation choices; anonymous completion that erases these
+outcomes is not acceptable.
 
 **SVC-6: Supervise every required service.** The composition root MUST observe
 panic, returned error, and premature clean return while the process is running.
@@ -108,10 +110,11 @@ error path MUST cancel and join them before returning. Aggregate runtime handles
 MUST provide rollback on partial startup; dropping a handle must not silently
 detach required work.
 
-**SVC-9: Shutdown is an ordered protocol.** The composition root MUST document
-and enforce cancellation, producer closure, queue drain, worker join, durable
-publication, and external-service shutdown order. Correctness-sensitive drains
-MUST be driven by ownership or an explicit protocol, not by sleeps.
+**SVC-9: Shutdown preserves required outcomes.** The composition root MUST
+define and enforce the ordering needed to stop new work, complete or abandon
+accepted work under its contract, join required services, and publish durable
+state where applicable. Correctness-sensitive ordering MUST be driven by
+ownership or an explicit protocol, not by sleeps.
 
 **SVC-10: Drop is a safety net, not the control plane.** Required shutdown and
 error reporting MUST be explicit. `Drop` MAY request cancellation and join as a
@@ -125,15 +128,9 @@ exit flag that its supervisor cannot trigger. Blocking waits MUST wake promptly
 on shutdown without busy polling unless measured constraints justify it.
 
 **SVC-12: Ownership transfer is explicit.** If a service crosses a phase
-boundary, the handoff MUST transfer its typed handle, ports, shutdown authority,
-and supervision responsibility together. The old owner MUST join phase-local
-workers before the handoff completes.
-
-**SVC-13: Pools obey the same ownership rules.** Dedicated long-lived Rayon or
-OS-thread pools are execution resources. The composition root SHOULD construct
-and pass them to services. An operation MAY create a scoped pool if every task
-finishes or is joined before the operation returns. Accidental use of a
-process-global pool is not caller ownership.
+boundary, the handoff MUST leave exactly one owner responsible for cancellation,
+supervision, completion, and outstanding work. Phase-local workers MUST be
+completed or joined before their owner relinquishes the phase.
 
 **SVC-14: Watchdogs are not supervision.** A timeout may bound an explicitly
 authorized operation, but it MUST NOT mask worker death or manufacture a clean
@@ -189,22 +186,26 @@ A **link** is any active producer-to-consumer coordination path: a channel,
 queue, ring, callback stream, or shared work list. A shared snapshot or store is
 state, not a link, unless writers use it to signal work.
 
-**LNK-1: Channels are the default active boundary.** Independently scheduled
-services SHOULD communicate through explicit typed channels. This makes
-ownership, capacity, ordering, shutdown, and supervision visible at composition.
+**LNK-1: Active boundaries expose coordination outcomes.** Independently
+scheduled services MUST coordinate through a boundary that makes ownership,
+retained work, ordering, shutdown, and failure behavior reviewable. Typed
+channels are often suitable, but are not required when another mechanism makes
+the same outcomes explicit.
 
 **LNK-2: Every link has a contract.** The code or its nearest design document
-MUST identify producer, consumer, item type, capacity, ordering, delivery class,
-overflow behavior, disconnect behavior, recovery source, and metrics. A numeric
-capacity without a derivation is not a complete contract.
+MUST state the producer and consumer plus the ordering, retention, overload,
+disconnect, shutdown, and recovery behavior that affect correctness or
+operations. Document capacity and observability where they are material to the
+link's risk; omit inapplicable fields rather than inventing mechanisms.
 
-**LNK-3: Bounded is the default.** Production links MUST be bounded in retained
-items and bytes unless they satisfy the structural proof in `LNK-9`. For
-variable-size messages, an item count alone is insufficient: enforce a byte
-budget or prove and monitor a maximum message envelope.
+**LNK-3: Retained work is bounded.** Production links MUST have a finite memory
+and work envelope unless they satisfy the structural proof in `LNK-9`. For
+variable-size messages, an item count is sufficient only when it also establishes
+a credible byte envelope; the implementation need not use a separate byte-permit
+mechanism.
 
-**LNK-4: Choose one delivery class.** Each link MUST declare one of these
-classes:
+**LNK-4: Delivery vocabulary.** These nonnormative labels are useful shorthand;
+a link may use one, combine behaviors, or describe its outcomes directly:
 
 | Class | Full-queue behavior | Suitable use |
 |---|---|---|
@@ -215,10 +216,10 @@ classes:
 | Fallback-inline | Producer performs the work synchronously | Offload is optional and correctness survives worker loss |
 | Fatal-on-overflow | Report failure and begin fatal shutdown | Overflow proves a violated invariant and no recovery exists |
 
-**LNK-5: Loss is never implicit.** Lossy links MUST count the exact loss reason
-and describe how correctness recovers. Full, eviction, disconnect, decode
-failure, and stale data SHOULD be separate signals. `try_send(...).is_err()` that
-conflates full and disconnected is insufficient when the responses differ.
+**LNK-5: Loss is never implicit.** Lossy links MUST make loss visible enough to
+detect contract failure and describe how correctness recovers. Distinguish loss
+reasons when they require different responses; an API result that conflates
+operationally distinct failure paths is insufficient.
 
 **LNK-6: Notifications are not authority.** A lossy or coalescing message MAY
 wake a consumer, but MUST NOT be the sole record that required work exists. The
@@ -242,31 +243,34 @@ runtime duration or input rate. Record that maximum and why producers cannot
 outrun consumers. "Messages are small" and "the consumer is normally faster"
 are not proofs.
 
-**LNK-10: Capacity is an architecture decision.** Capacity MUST be derived from
-burst size, producer/consumer rates, recovery latency, and the process memory
-budget. The composition root owns the chosen value. Protocol constants copied
-from Agave still require a bm memory-envelope check.
+**LNK-10: Capacity follows the resource envelope.** A link's retained-work limit
+MUST be justified against credible bursts, recovery behavior, producer/consumer
+progress, and process resources as applicable. The composition root remains
+accountable for process-level bounds. Protocol constants copied from Agave still
+require a bm memory-envelope check.
 
-**LNK-11: Observe pressure before loss.** Long-lived links MUST expose current
-depth or occupancy, capacity, high-water pressure where useful, and cumulative
-overflow/disconnect outcomes. Reliable links SHOULD expose blocked-send time;
-variable-size links SHOULD expose queued bytes.
+**LNK-11: Link health is observable.** Long-lived links MUST expose enough
+telemetry or diagnostics to detect sustained pressure, loss, disconnect, and
+stalled progress in proportion to operational risk. No fixed metric set is
+required; byte occupancy, blocked time, age, or high-water state are used when
+they materially improve detection or diagnosis.
 
 **LNK-12: Shutdown preserves link semantics.** Shutdown MUST close producers in
 an order that lets reliable consumers drain. A lossy ingress MAY stop accepting
 new work immediately, but already accepted correctness-critical work follows its
 normal delivery contract unless the crash contract says otherwise.
 
-Use this template when introducing or changing a link:
+This optional template can help when introducing or materially changing a link;
+include only fields relevant to its contract:
 
-| Field | Required answer |
+| Field | Possible answer |
 |---|---|
 | Producer | Service and thread/pool |
 | Consumer | Service and thread/pool |
 | Item | Type plus maximum or budgeted bytes |
 | Capacity | Items and bytes, with derivation |
 | Ordering | FIFO, per-key, monotone, or unordered |
-| Delivery | One `LNK-4` class |
+| Delivery | `LNK-4` shorthand or direct outcome description |
 | Overflow | Block, drop, evict, coalesce, fallback, or fatal |
 | Disconnect | Meaning of sender and receiver loss |
 | Recovery | Authoritative rescan/retry source, or none |
@@ -304,9 +308,11 @@ Hot concurrent components such as `ShredWindow` are allowed when their design
 documents the authoritative state, writer rules, lock boundaries, memory/disk
 envelope, and recovery behavior.
 
-**STA-7: Every retained collection is bounded.** Maps, dedup sets, caches, fork
-state, pending work, and histories MUST have a pruning key, retention rule, and
-observable size. Progress-dependent pruning must account for a stalled frontier.
+**STA-7: Runtime-growing collections are bounded.** Collections whose contents
+can grow with external input or runtime duration MUST have a finite envelope and
+a retention or rejection rule. Progress-dependent pruning must account for a
+stalled frontier. Fixed, input-independent collections do not need ceremonial
+pruning policy or size metrics.
 
 ## Protocol fidelity
 
@@ -398,10 +404,10 @@ process internally, record it as an external-service exception.
 
 ## Durability and recovery
 
-**DUR-1: Name every frontier.** Designs involving replay or persistence MUST
-identify executed, fork-gated, oracle-reconciled, and durable frontiers and the
-allowed ordering between them. Metrics, logs, APIs, and claims MUST use the same
-names.
+**DUR-1: Name applicable frontiers.** Designs involving replay or persistence
+MUST identify each frontier they create or consume, the allowed ordering between
+those frontiers, and any important gaps. Metrics, logs, APIs, and claims MUST use
+the same names. A component need not define frontiers outside its responsibility.
 
 **DUR-2: Publish atomically.** A durable slot or generation MUST become visible
 only after all state it references is complete and validated. Build temporary
@@ -426,37 +432,46 @@ durability, shutdown MUST first stop producers at a valid boundary, then close
 senders, drain and join writers, publish the final generation, and only then
 report clean success.
 
-**DUR-7: Persistence failures follow the crash contract.** ENOSPC, short writes,
-sync/rename failure, worker panic, clean authoritative-state corruption, and
-identity mismatch MUST propagate to a nonzero exit. A checksum-invalid or
-incomplete **unclean derived generation** MAY be discarded only when `DUR-3`
-explicitly defines a safe rebuild from an intact immutable base; that rebuild is
-reported visibly and is not called a resume. Otherwise preserve the last
-known-valid generation or mark/poison state and exit nonzero.
+**DUR-7: Persistence failures preserve authority.** Failure handling MUST account
+for whether the affected bytes are authoritative state, a published reference,
+or rebuildable derived state. ENOSPC, short writes, sync/rename failure, worker
+panic, clean authoritative-state corruption, and identity mismatch MUST
+propagate to a nonzero exit. A checksum-invalid or incomplete **unclean derived
+generation** MAY be discarded only when `DUR-3` defines a safe rebuild from an
+intact authority; that rebuild is visible and is not called a resume. Otherwise
+preserve the last known-valid generation or mark/poison state and exit nonzero.
 
-**DUR-8: Recovery behavior is tested, not inferred.** Fault injection MUST cover
-Nth-write failures, kill points around every publication step, queued-work drain,
-corrupt/truncated metadata, stale generations, and clean/unclean reopen.
+**DUR-8: Recovery behavior is tested, not inferred.** Tests MUST distinguish the
+crash states and failure boundaries that can produce different recovery outcomes,
+with depth proportional to authority and data-loss risk. Authoritative mutable
+stores require strong coverage of publication interruption, write/sync failure,
+corruption or truncation, identity/generation mismatch, queued-work disposition,
+and clean versus unclean reopen. Rebuildable derived data may use a narrower
+matrix when its rebuild authority and refusal behavior are proven.
 
 ## Resource and performance design
 
-**RES-1: Every resource has an envelope.** Account for channel payloads, queue
-metadata, thread stacks, pools, caches, FEC state, shared maps, COW generations,
-mmap/page-table cost, and disk spill. State both steady-state and worst credible
-burst usage.
+**RES-1: Material resources have an envelope.** Account for resources that can
+grow with runtime/input or materially affect the process budget, including
+retained payloads, caches/state, execution resources, mmap/page-table cost, and
+disk spill as applicable. State steady-state and credible burst usage at the
+precision needed to show the process envelope holds.
 
-**RES-2: Count and bytes are separate bounds.** A queue of 64 full-slot write
-sets and a queue of 64 fixed-size tuples have different risk. Variable-size
-queues, snapshots, and batches SHOULD enforce and expose byte budgets in
-addition to item counts.
+**RES-2: Bounds match payload risk.** An item count does not establish a memory
+bound when retained items vary materially in size. Variable-size queues,
+snapshots, and batches MUST have a credible byte envelope and SHOULD enforce it
+directly when input can otherwise exceed the process budget; fixed-size or
+otherwise tightly bounded items need no duplicate byte accounting.
 
 **RES-3: Backlogs cannot depend on eventual progress.** If pruning requires a
 frontier to advance, define the stalled-frontier bound or fail/degrade before the
 process exceeds its memory/disk envelope.
 
-**PERF-1: Measure before redesigning.** A performance change MUST name the
-profiled bottleneck, metric, workload, hardware, baseline commit, and acceptance
-criterion. Optimize measured wall time or resource pressure, not assumed cost.
+**PERF-1: Measure before material redesign.** A performance change that
+materially redesigns execution, storage, or resource behavior MUST name the
+observed bottleneck, representative workload, baseline, and acceptance criterion,
+with hardware and metrics recorded when they affect the conclusion. Small local
+improvements need evidence proportionate to regression risk.
 
 **PERF-2: Keep the hot path bounded.** Avoid full-state scans, global sorts,
 blocking disk access, per-event registry lookup, allocation churn, and long
@@ -483,13 +498,12 @@ peak is not a sustained result; absence of observed pressure is not a hard bound
 answer whether services are alive, links are pressured, correctness frontiers
 advance, recovery is operating, and resource envelopes hold.
 
-**OBS-2: Required services expose lifecycle.** Emit service start, intentional
-stop reason, degradation, fatal reason, and completion/panic observation. A
-heartbeat MAY diagnose hangs but does not replace typed supervision.
-
-**OBS-3: Links expose outcomes.** Follow `LNK-11`: depth/bytes, capacity pressure,
-blocking, drops/evictions, disconnects, fallback activation, and stale age where
-relevant. Distinguish expected shutdown disconnects from live failures.
+**OBS-2: Required services expose lifecycle.** Required-service observability
+MUST make unexpected exit and the final lifecycle outcome diagnosable, including
+degradation or fatal failure where those outcomes exist. Emit start, stop,
+heartbeat, or panic-specific signals only where they add operational value. A
+heartbeat MAY diagnose hangs but does not replace typed supervision. Link
+observability follows `LNK-11`.
 
 **OBS-4: Fatal signals survive shutdown.** Set fatal metrics at detection time
 and flush terminal counters before process exit when safe. Do not rely on a
@@ -552,10 +566,10 @@ checked, or explicitly trusted. State exactly where trust is established and do
 not describe trusted-but-unverified input as verified. Current gaps remain owned
 by `PROGRESS.md`, including P0-5 snapshot trust.
 
-**SAF-4: Validate before allocation or publication.** Bound lengths, counts,
-decompression expansion, recursion, retries, path scope, and total bytes before
-untrusted input can allocate memory, consume disk, create unbounded work, or
-publish state. Signatures, identities, checksums, and structural invariants are
+**SAF-4: Incremental parsing stays bounded.** Incrementally parsed untrusted input
+MUST validate applicable lengths, counts, expansion, nesting, path scope, and
+cumulative work before each allocation, disk growth, or publication can exceed
+its envelope. Signatures, identities, checksums, and structural invariants are
 checked before their data crosses the corresponding trust boundary.
 
 **SAF-5: Secrets have narrow scope.** Identity keys and other sensitive material
@@ -574,13 +588,15 @@ contract as durable replay state.
 known invariants and failure paths before expensive host validation. A soak does
 not replace a deterministic regression test.
 
-**TST-2: Service tests exercise lifecycle.** Required-service tests cover startup
-failure, panic, returned error, premature clean return, shutdown wakeup, drain,
-join, partial-start rollback, and ownership transfer where applicable.
+**TST-2: Service tests exercise lifecycle risk.** Required-service tests MUST
+prove unexpected exit is supervised and shutdown preserves accepted-work and
+durability contracts. Add startup rollback, panic, wakeup, drain, join, or
+handoff cases where those mechanisms create distinct outcomes or material risk.
 
-**TST-3: Link tests exercise the contract.** Cover capacity, ordering, overflow,
-disconnect from both sides, recovery/rescan, shutdown drain, and metrics. Lossy
-notification tests MUST prove the authoritative source still makes progress.
+**TST-3: Link tests exercise material contract outcomes.** Test ordering,
+overload, disconnect, recovery, shutdown, and observability cases in proportion
+to the link's correctness and resource risk. Lossy notification tests MUST prove
+the authoritative source still makes progress.
 
 **TST-4: Protocol tests compare exact output.** Use pinned Agave fixtures,
 verbatim expected bytes, bank hashes, account states, or a deterministic
@@ -589,10 +605,11 @@ straight-through/restart comparison. Assert failure semantics as well as success
 **TST-5: Persistence tests inject faults.** Follow `DUR-8`; include process-level
 exit status when a failure is required to be fatal.
 
-**TST-6: Concurrency tests force adverse schedules.** Exercise saturation,
-stalled consumers, worker death, poisoned locks where relevant, slow storage,
-and shutdown races. A test that only covers the empty/fast queue does not prove a
-link design.
+**TST-6: Concurrency tests target credible adverse schedules.** Exercise the
+saturation, stalls, worker death, lock failure, slow dependency, and shutdown
+races that can violate the component's actual invariants. Coverage depth follows
+consequence and likelihood; a fast-path-only test does not prove a risky
+concurrent boundary.
 
 **TST-7: Evidence language stays scoped.** Record exact code, binary, hardware,
 configuration, ingress, duration, and slot range. Report computed, reconciled,
@@ -606,10 +623,12 @@ proofs, exceptions, rollout, and historical decisions; they link to rule IDs
 instead of restating general policy. README and session-entry documents MAY keep
 a concise public/discovery summary when they identify this rulebook as normative.
 
-**DOC-2: Update truth in the same change.** A land, soak, decision, or changed
-contract updates its single owner and prepends the required one-line
-`docs/reports/changelog.md` entry in the same change-set. Current-state changes
-also update `PROGRESS.md`.
+**DOC-2: Update changed truth in the same change.** A change that alters actual
+status, an owned contract, an accepted decision, or recorded evidence updates its
+single owner and prepends the required one-line `docs/reports/changelog.md` entry
+in the same change-set. Changes that alter current status also update
+`PROGRESS.md`; routine edits that change none of these truths do not manufacture
+status churn.
 
 **DOC-3: Evidence is immutable.** Dated reports under `docs/reports/` are not
 rewritten. Corrections use prepend-only banners. The changelog is the mutable
@@ -628,26 +647,30 @@ without evidence they are possible.
 notifications from authority, latest values from contiguous frontiers, clean
 halts from fatal failures, and protocol commitment from bm-local classifications.
 
-**DOC-7: Designs include operations.** A design that adds a service, link,
-resource, or durable format MUST include shutdown, failure, observability,
-capacity, migration, and validation sections. Happy-path data flow alone is
-incomplete.
+**DOC-7: Designs cover applicable operational concerns.** A design that adds or
+materially changes a service, link, resource envelope, or durable format MUST
+address the shutdown, failure, observability, capacity, migration, and validation
+concerns that affect its operation. Concerns that do not apply may be omitted;
+happy-path data flow alone is insufficient when operational risks remain.
 
 ## Exceptions
 
-**EXC-1: Exceptions are narrow and reviewable.** A MUST-level exception records:
+**EXC-1: Exceptions are narrow and reviewable.** A MUST-level exception records
+the rule, scope, concrete reason, safety argument, and owner. The remaining
+fields are required only when the exception implicates that concern; temporary
+exceptions also record a removal condition:
 
-| Field | Required content |
+| Field | Content when applicable |
 |---|---|
 | Rule | Exact rule ID being waived |
 | Scope | Files, services, links, and lifetime |
 | Reason | Concrete constraint, not convenience |
 | Safety | Why correctness and fidelity still hold |
-| Bound | Memory, time, retries, and retained state |
-| Failure | Overflow, disconnect, panic, and shutdown behavior |
-| Evidence | Tests, metrics, and validation |
-| Owner | Design document and `PROGRESS.md` item if temporary |
-| Removal | Trigger or condition for deleting the exception |
+| Bound | Memory, time, retries, and retained state affected by the waiver |
+| Failure | Relevant overflow, disconnect, panic, and shutdown behavior |
+| Evidence | Tests, metrics, or validation proportionate to risk |
+| Owner | Design document, plus `PROGRESS.md` item if temporary |
+| Removal | Trigger or condition for deleting a temporary exception |
 
 **EXC-2: Approved shapes are not blanket exemptions.** The following patterns
 may satisfy the rules when their local contracts are documented:
@@ -679,7 +702,7 @@ Every material change should answer these before approval:
 - **Fidelity:** For protocol work, what pinned Agave source governs it? For bm-defined policy, what local specification and semantic distinction govern it?
 - **Ownership:** Who constructs, runs, supervises, stops, and joins each service?
 - **Lifecycle:** Are startup rollback, phase handoff, shutdown order, and exit reasons explicit?
-- **Links:** Does every link have the complete `LNK-2` contract and one delivery class?
+- **Links:** Does every link have the applicable `LNK-2` contract and describe its delivery outcomes, using or combining `LNK-4` labels where useful?
 - **Authority:** Can any lossy notification strand required work, or can the consumer rescan?
 - **Bounds:** What are the item, byte, thread, memory, disk, and stalled-progress envelopes?
 - **Failure:** Which outcomes retry, degrade, clean-halt, or terminate nonzero?

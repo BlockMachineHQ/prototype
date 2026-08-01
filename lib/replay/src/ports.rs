@@ -8,11 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt::{Display, Formatter},
-    num::NonZeroUsize,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
 };
 
 use bm_epoch::EpochStakeContext;
@@ -51,7 +47,7 @@ pub struct ReplayBlock {
     pub block: BlockRef,
     pub parent: BlockRef,
     pub entries: Arc<[ReplayEntry]>,
-    permit: ReplayBlockPermit,
+    retained_bytes: usize,
 }
 
 /// Exact decoded ledger entry at the replay boundary.
@@ -73,107 +69,6 @@ impl ReplayEntry {
 
 pub struct ReplayApplied {
     pub block: BlockRef,
-    permit: ReplayBlockPermit,
-}
-
-#[derive(Clone)]
-pub struct ReplayByteBudget(Arc<ReplayByteBudgetInner>);
-
-struct ReplayByteBudgetInner {
-    limit: usize,
-    used: AtomicUsize,
-}
-
-pub struct ReplayBlockPermit {
-    budget: Arc<ReplayByteBudgetInner>,
-    bytes: usize,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReplayBudgetError {
-    InvalidLimit(usize),
-    Oversized {
-        requested: usize,
-        limit: usize,
-    },
-    Pressure {
-        requested: usize,
-        limit: usize,
-        used: usize,
-    },
-    Overflow,
-}
-
-impl ReplayByteBudget {
-    pub fn new(limit: usize) -> Result<Self, ReplayBudgetError> {
-        let limit = NonZeroUsize::new(limit)
-            .filter(|limit| limit.get() != usize::MAX)
-            .ok_or(ReplayBudgetError::InvalidLimit(limit))?;
-        Ok(Self(Arc::new(ReplayByteBudgetInner {
-            limit: limit.get(),
-            used: AtomicUsize::new(0),
-        })))
-    }
-
-    pub fn try_reserve(&self, bytes: usize) -> Option<ReplayBlockPermit> {
-        self.reserve(bytes).ok()
-    }
-
-    pub fn reserve(&self, bytes: usize) -> Result<ReplayBlockPermit, ReplayBudgetError> {
-        if bytes > self.0.limit {
-            return Err(ReplayBudgetError::Oversized {
-                requested: bytes,
-                limit: self.0.limit,
-            });
-        }
-        let mut used = self.0.used.load(Ordering::Acquire);
-        loop {
-            let next = used.checked_add(bytes).ok_or(ReplayBudgetError::Overflow)?;
-            if next > self.0.limit {
-                return Err(ReplayBudgetError::Pressure {
-                    requested: bytes,
-                    limit: self.0.limit,
-                    used,
-                });
-            }
-            match self
-                .0
-                .used
-                .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    return Ok(ReplayBlockPermit {
-                        budget: self.0.clone(),
-                        bytes,
-                    });
-                }
-                Err(observed) => used = observed,
-            }
-        }
-    }
-
-    pub fn used(&self) -> usize {
-        self.0.used.load(Ordering::Acquire)
-    }
-
-    pub fn limit(&self) -> usize {
-        self.0.limit
-    }
-}
-
-impl Drop for ReplayBlockPermit {
-    fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
-    }
-}
-
-impl std::fmt::Debug for ReplayBlockPermit {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ReplayBlockPermit")
-            .field("bytes", &self.bytes)
-            .finish_non_exhaustive()
-    }
 }
 
 impl ReplayBlock {
@@ -181,32 +76,28 @@ impl ReplayBlock {
         block: BlockRef,
         parent: BlockRef,
         entries: Arc<[ReplayEntry]>,
-        permit: ReplayBlockPermit,
+        retained_bytes: usize,
     ) -> Self {
         Self {
             block,
             parent,
             entries,
-            permit,
+            retained_bytes,
         }
     }
 
     pub fn retained_bytes(&self) -> usize {
-        self.permit.bytes
+        self.retained_bytes
     }
 
-    pub fn into_parts(self) -> (BlockRef, BlockRef, Arc<[ReplayEntry]>, ReplayBlockPermit) {
-        (self.block, self.parent, self.entries, self.permit)
+    pub fn into_parts(self) -> (BlockRef, BlockRef, Arc<[ReplayEntry]>) {
+        (self.block, self.parent, self.entries)
     }
 }
 
 impl ReplayApplied {
-    pub fn new(block: BlockRef, permit: ReplayBlockPermit) -> Self {
-        Self { block, permit }
-    }
-
-    pub fn retained_bytes(&self) -> usize {
-        self.permit.bytes
+    pub const fn new(block: BlockRef) -> Self {
+        Self { block }
     }
 }
 
@@ -1013,9 +904,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replay_byte_permit_survives_block_to_exact_ack_transfer() {
-        let budget = ReplayByteBudget::new(100).unwrap();
-        let permit = budget.try_reserve(100).unwrap();
+    fn replay_block_retains_exact_identity_and_byte_envelope() {
         let block = BlockRef {
             slot: 2,
             id: BlockId::new(Hash::new_unique()),
@@ -1024,68 +913,13 @@ mod tests {
             slot: 1,
             id: BlockId::new(Hash::new_unique()),
         };
-        let selected = ReplayBlock::new(block, parent, Arc::from([]), permit);
-        assert_eq!(budget.used(), 100);
-        let (_, _, _, permit) = selected.into_parts();
-        let applied = ReplayApplied::new(block, permit);
-        assert_eq!(budget.used(), 100);
+        let selected = ReplayBlock::new(block, parent, Arc::from([]), 100);
+        assert_eq!(selected.retained_bytes(), 100);
+        let (selected_block, selected_parent, entries) = selected.into_parts();
+        assert_eq!((selected_block, selected_parent), (block, parent));
+        assert!(entries.is_empty());
+        let applied = ReplayApplied::new(block);
         assert_eq!(applied.block, block);
-        drop(applied);
-        assert_eq!(budget.used(), 0);
-    }
-
-    #[test]
-    fn abandoned_replay_block_releases_its_byte_permit() {
-        let budget = ReplayByteBudget::new(64).unwrap();
-        let selected = ReplayBlock::new(
-            BlockRef {
-                slot: 2,
-                id: BlockId::new(Hash::new_unique()),
-            },
-            BlockRef {
-                slot: 1,
-                id: BlockId::new(Hash::new_unique()),
-            },
-            Arc::from([]),
-            budget.try_reserve(64).unwrap(),
-        );
-        assert_eq!(budget.used(), 64);
-        drop(selected);
-        assert_eq!(budget.used(), 0);
-    }
-
-    #[test]
-    fn replay_byte_budget_distinguishes_oversize_from_pressure() {
-        let budget = ReplayByteBudget::new(64).unwrap();
-        assert!(matches!(
-            budget.reserve(65),
-            Err(ReplayBudgetError::Oversized {
-                requested: 65,
-                limit: 64,
-            })
-        ));
-        let permit = budget.reserve(48).unwrap();
-        assert!(matches!(
-            budget.reserve(32),
-            Err(ReplayBudgetError::Pressure {
-                requested: 32,
-                limit: 64,
-                used: 48,
-            })
-        ));
-        drop(permit);
-    }
-
-    #[test]
-    fn replay_byte_budget_rejects_unbounded_limits() {
-        assert!(matches!(
-            ReplayByteBudget::new(0),
-            Err(ReplayBudgetError::InvalidLimit(0))
-        ));
-        assert!(matches!(
-            ReplayByteBudget::new(usize::MAX),
-            Err(ReplayBudgetError::InvalidLimit(usize::MAX))
-        ));
     }
     use bm_epoch::EpochStakeRecord;
 

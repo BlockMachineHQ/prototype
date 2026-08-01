@@ -12,8 +12,8 @@ use std::{
 
 use ::metrics::{counter, gauge};
 use bm_epoch::{EpochStakeCatalog, threshold_stake};
-use bm_replay::ports::{BlockRef, ReplayApplied, ReplayBlock, ReplayByteBudget};
-use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, TryRecvError};
+use bm_replay::ports::{BlockRef, ReplayApplied, ReplayBlock};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use solana_clock::Slot;
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
@@ -30,13 +30,10 @@ use crate::{
         IDENTITY_RESIDENT_BYTES, IDENTITY_SPILLED_BYTES, REPLAY_BUFFERED_SLOTS,
         REPLAY_FIRST_GAP_ABOVE_FRONTIER, REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING,
         REPLAY_HARVEST_VOTES_NS, REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HOUSEKEEPING_NS,
-        REPLAY_PARENT_STALL, REPLAY_TAKE_SLOT_NS, SELECTION_ACK_DEPTH_ITEMS,
-        SELECTION_ACK_DISCONNECTED, SELECTION_GOSSIP_DEFERRED, SELECTION_GOSSIP_EVICTED,
-        SELECTION_GOSSIP_EXPIRED, SELECTION_GOSSIP_PENDING, SELECTION_PERMIT_LIMIT_BYTES,
-        SELECTION_PERMIT_PRESSURE, SELECTION_PERMIT_USED_BYTES, SELECTION_SELECTED_BLOCKED_SEND_NS,
-        SELECTION_SELECTED_DEPTH_ITEMS, SELECTION_SELECTED_DISCONNECTED,
-        SELECTION_SELECTED_HIGH_WATER_ITEMS, SELECTION_SELECTED_OLDEST_AGE_SECONDS,
-        SELECTION_SELECTED_RETAINED_BYTES,
+        REPLAY_PARENT_STALL, REPLAY_TAKE_SLOT_NS, SELECTION_ACK_DISCONNECTED,
+        SELECTION_GOSSIP_DEFERRED, SELECTION_GOSSIP_EVICTED, SELECTION_GOSSIP_EXPIRED,
+        SELECTION_GOSSIP_PENDING, SELECTION_MAX_BLOCK_BYTES, SELECTION_SELECTED_DISCONNECTED,
+        SELECTION_SELECTED_OLDEST_AGE_SECONDS, SELECTION_SELECTED_RETAINED_BYTES,
     },
 };
 
@@ -105,9 +102,9 @@ pub struct SelectionPorts {
     pub readiness: Receiver<()>,
     /// Reliable/backpressured normalized batches.
     pub verified_votes: Receiver<VerifiedVoteBatch>,
-    /// Capacity one, reliable/backpressured.
+    /// Capacity one; full is a fatal stop-and-wait invariant violation.
     pub selected: Sender<ReplayBlock>,
-    /// Capacity one, reliable/backpressured.
+    /// Capacity one; full is a fatal stop-and-wait invariant violation.
     pub applied: Receiver<ReplayApplied>,
 }
 
@@ -130,6 +127,8 @@ pub enum SelectionError {
     InvalidRetainedBudget(usize),
     #[error("selected-block receiver disconnected while live")]
     SelectedDisconnected,
+    #[error("selected-block capacity-one link was full without an outstanding block")]
+    SelectedFull,
     #[error("acknowledgement sender disconnected while live")]
     AckDisconnected,
     #[error("verified-vote producer disconnected while live")]
@@ -165,7 +164,7 @@ pub struct SelectionService {
     fork_choice: BlockForkChoice,
     repair_view: RepairView,
     tip: Arc<AtomicU64>,
-    retained_budget: ReplayByteBudget,
+    max_block_bytes: usize,
     known_complete: HashSet<BlockRef>,
     harvested: HashSet<BlockRef>,
     deferred: BTreeMap<Slot, VecDeque<NormalizedVote>>,
@@ -180,14 +179,10 @@ struct Outstanding {
 }
 
 struct LinkMetrics {
-    selected_depth: ::metrics::Gauge,
     selected_retained_bytes: ::metrics::Gauge,
-    selected_high_water: ::metrics::Gauge,
-    selected_blocked_send_ns: ::metrics::Counter,
     selected_oldest_age: ::metrics::Gauge,
     selected_disconnected_live: ::metrics::Counter,
     selected_disconnected_shutdown: ::metrics::Counter,
-    ack_depth: ::metrics::Gauge,
     ack_disconnected_live: ::metrics::Counter,
     ack_disconnected_shutdown: ::metrics::Counter,
 }
@@ -279,10 +274,7 @@ impl ForkChoiceMetrics {
 impl LinkMetrics {
     fn resolve() -> Self {
         Self {
-            selected_depth: gauge!(SELECTION_SELECTED_DEPTH_ITEMS),
             selected_retained_bytes: gauge!(SELECTION_SELECTED_RETAINED_BYTES),
-            selected_high_water: gauge!(SELECTION_SELECTED_HIGH_WATER_ITEMS),
-            selected_blocked_send_ns: counter!(SELECTION_SELECTED_BLOCKED_SEND_NS),
             selected_oldest_age: gauge!(SELECTION_SELECTED_OLDEST_AGE_SECONDS),
             selected_disconnected_live: counter!(
                 SELECTION_SELECTED_DISCONNECTED,
@@ -294,7 +286,6 @@ impl LinkMetrics {
                 "side" => "producer",
                 "outcome" => "shutdown"
             ),
-            ack_depth: gauge!(SELECTION_ACK_DEPTH_ITEMS),
             ack_disconnected_live: counter!(
                 SELECTION_ACK_DISCONNECTED,
                 "side" => "consumer",
@@ -308,13 +299,7 @@ impl LinkMetrics {
         }
     }
 
-    fn sample(&self, ports: &SelectionPorts, outstanding: Option<&Outstanding>) {
-        let selected_depth = ports.selected.len();
-        self.selected_depth.set(selected_depth as f64);
-        if selected_depth != 0 {
-            self.selected_high_water.set(1.0);
-        }
-        self.ack_depth.set(ports.applied.len() as f64);
+    fn sample(&self, outstanding: Option<&Outstanding>) {
         self.selected_retained_bytes.set(
             outstanding
                 .map(|outstanding| outstanding.retained_bytes)
@@ -338,8 +323,9 @@ impl SelectionService {
         tip: Arc<AtomicU64>,
         retained_budget: usize,
     ) -> Result<Self, SelectionError> {
-        let retained_budget = ReplayByteBudget::new(retained_budget)
-            .map_err(|_| SelectionError::InvalidRetainedBudget(retained_budget))?;
+        if retained_budget == 0 {
+            return Err(SelectionError::InvalidRetainedBudget(retained_budget));
+        }
         Ok(Self {
             root,
             window,
@@ -347,7 +333,7 @@ impl SelectionService {
             fork_choice: BlockForkChoice::new(root, stakes),
             repair_view,
             tip,
-            retained_budget,
+            max_block_bytes: retained_budget,
             known_complete: HashSet::new(),
             harvested: HashSet::new(),
             deferred: BTreeMap::new(),
@@ -364,8 +350,8 @@ impl SelectionService {
         let link_metrics = LinkMetrics::resolve();
         let fork_choice_metrics = ForkChoiceMetrics::resolve();
         let mut outstanding: Option<Outstanding> = None;
-        link_metrics.sample(&ports, outstanding.as_ref());
-        self.rescan_with_metrics(Some(&fork_choice_metrics))?;
+        link_metrics.sample(outstanding.as_ref());
+        self.rescan_with_metrics(Some(&fork_choice_metrics), self.max_block_bytes)?;
         while !shutdown.load(Ordering::Acquire) {
             loop {
                 match ports.applied.try_recv() {
@@ -386,19 +372,19 @@ impl SelectionService {
                 Err(TryRecvError::Disconnected) => return Err(SelectionError::VoteDisconnected),
                 Err(TryRecvError::Empty) => {}
             }
-            self.rescan_with_metrics(Some(&fork_choice_metrics))?;
+            let harvest_bytes = self.max_block_bytes.saturating_sub(
+                outstanding
+                    .as_ref()
+                    .map(|outstanding| outstanding.retained_bytes)
+                    .unwrap_or(0),
+            );
+            self.rescan_with_metrics(Some(&fork_choice_metrics), harvest_bytes)?;
             if outstanding.is_none()
                 && let Some(child) = self.fork_choice.duplicate_confirmed_child(self.root)
                 && self.known_complete.contains(&child)
             {
-                let leased = self.lease_selected(child, &fork_choice_metrics);
-                let block = match leased {
-                    Ok(block) => Some(block),
-                    Err(IdentityError::LeasePressure { .. }) => {
-                        counter!(SELECTION_PERMIT_PRESSURE).increment(1);
-                        self.publish_pressure_metrics();
-                        None
-                    }
+                let block = match self.lease_selected(child, &fork_choice_metrics) {
+                    Ok(block) => block,
                     Err(IdentityError::LeaseOversized { requested, limit }) => {
                         return Err(SelectionError::RetainedBudget {
                             requested,
@@ -407,22 +393,19 @@ impl SelectionService {
                     }
                     Err(error) => return Err(SelectionError::Window(error.to_string())),
                 };
-                if let Some(block) = block {
-                    let retained_bytes = block.retained_bytes();
-                    let Some(since) =
-                        send_selected(&ports.selected, block, &shutdown, &link_metrics)?
-                    else {
-                        return Ok(SelectionExit::Shutdown);
-                    };
-                    outstanding = Some(Outstanding {
-                        block: child,
-                        retained_bytes,
-                        since,
-                    });
-                }
+                let retained_bytes = block.retained_bytes();
+                let Some(since) = send_selected(&ports.selected, block, &shutdown, &link_metrics)?
+                else {
+                    return Ok(SelectionExit::Shutdown);
+                };
+                outstanding = Some(Outstanding {
+                    block: child,
+                    retained_bytes,
+                    since,
+                });
             }
 
-            link_metrics.sample(&ports, outstanding.as_ref());
+            link_metrics.sample(outstanding.as_ref());
 
             match ports.readiness.recv_timeout(RESCAN_INTERVAL) {
                 Ok(()) | Err(RecvTimeoutError::Timeout) => {}
@@ -433,18 +416,19 @@ impl SelectionService {
                 }
             }
         }
-        link_metrics.sample(&ports, outstanding.as_ref());
+        link_metrics.sample(outstanding.as_ref());
         Ok(SelectionExit::Shutdown)
     }
 
     #[cfg(test)]
     fn rescan(&mut self) -> Result<(), SelectionError> {
-        self.rescan_with_metrics(None)
+        self.rescan_with_metrics(None, self.max_block_bytes)
     }
 
     fn rescan_with_metrics(
         &mut self,
         metrics: Option<&ForkChoiceMetrics>,
+        harvest_bytes: usize,
     ) -> Result<(), SelectionError> {
         self.filter.set_max_slot(
             self.tip
@@ -457,21 +441,24 @@ impl SelectionService {
             self.fork_choice.insert(version.block, version.parent)?;
             self.known_complete.insert(version.block);
         }
-        let candidates = sorted_harvest_candidates(
-            &self.known_complete,
-            &self.harvested,
-            &self.fork_choice,
-            self.root.slot,
-        );
+        let candidates = if harvest_bytes != 0 {
+            sorted_harvest_candidates(
+                &self.known_complete,
+                &self.harvested,
+                &self.fork_choice,
+                self.root.slot,
+            )
+        } else {
+            Vec::new()
+        };
         let harvest_started = (!candidates.is_empty()).then(Instant::now);
         for containing in candidates {
-            let block = match self.window.lease_version(containing, &self.retained_budget) {
+            let block = match self.window.lease_version(containing, harvest_bytes) {
                 Ok(block) => block,
-                Err(IdentityError::LeasePressure { .. }) => {
-                    counter!(SELECTION_PERMIT_PRESSURE).increment(1);
-                    continue;
-                }
                 Err(IdentityError::LeaseOversized { requested, limit }) => {
+                    if harvest_bytes < self.max_block_bytes {
+                        continue;
+                    }
                     return Err(SelectionError::RetainedBudget {
                         requested,
                         budget: limit,
@@ -499,7 +486,7 @@ impl SelectionService {
         }
         self.expire_deferred();
         self.publish_repair();
-        self.publish_pressure_metrics();
+        self.publish_resource_metrics();
         if let Some(metrics) = metrics {
             metrics.publish(self);
         }
@@ -536,7 +523,7 @@ impl SelectionService {
         metrics: &ForkChoiceMetrics,
     ) -> Result<ReplayBlock, IdentityError> {
         let started = Instant::now();
-        let leased = self.window.lease_version(child, &self.retained_budget);
+        let leased = self.window.lease_version(child, self.max_block_bytes);
         metrics
             .take_slot_ns
             .increment(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
@@ -578,14 +565,14 @@ impl SelectionService {
                 received: ack.block,
             });
         }
-        self.root = expected;
-        self.root_advanced_at = Instant::now();
         self.window
             .acknowledge_version(expected)
             .map_err(|error| SelectionError::Window(error.to_string()))?;
         self.window
             .prune_below(expected.slot)
             .map_err(|error| SelectionError::Window(error.to_string()))?;
+        self.root = expected;
+        self.root_advanced_at = Instant::now();
         self.filter.set_root(expected.slot);
         self.fork_choice.set_root(expected);
         self.known_complete
@@ -609,9 +596,8 @@ impl SelectionService {
         });
     }
 
-    fn publish_pressure_metrics(&self) {
-        gauge!(SELECTION_PERMIT_USED_BYTES).set(self.retained_budget.used() as f64);
-        gauge!(SELECTION_PERMIT_LIMIT_BYTES).set(self.retained_budget.limit() as f64);
+    fn publish_resource_metrics(&self) {
+        gauge!(SELECTION_MAX_BLOCK_BYTES).set(self.max_block_bytes as f64);
         gauge!(IDENTITY_RESIDENT_BYTES).set(self.window.identity_retained_bytes() as f64);
         gauge!(IDENTITY_SPILLED_BYTES).set(self.window.identity_spilled_bytes() as f64);
     }
@@ -639,7 +625,7 @@ fn sorted_harvest_candidates(
 
 fn send_selected(
     selected: &Sender<ReplayBlock>,
-    mut block: ReplayBlock,
+    block: ReplayBlock,
     shutdown: &AtomicBool,
     metrics: &LinkMetrics,
 ) -> Result<Option<Instant>, SelectionError> {
@@ -647,54 +633,18 @@ fn send_selected(
     metrics
         .selected_retained_bytes
         .set(block.retained_bytes() as f64);
-    let mut blocked = false;
-    loop {
-        match selected.send_timeout(block, RESCAN_INTERVAL) {
-            Ok(()) => {
-                if blocked {
-                    metrics
-                        .selected_blocked_send_ns
-                        .increment(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
-                }
-                metrics.selected_depth.set(selected.len() as f64);
-                metrics.selected_high_water.set(1.0);
-                return Ok(Some(started));
-            }
-            Err(SendTimeoutError::Timeout(pending)) => {
-                blocked = true;
-                metrics.selected_depth.set(selected.len() as f64);
-                if !selected.is_empty() {
-                    metrics.selected_high_water.set(1.0);
-                }
-                metrics
-                    .selected_oldest_age
-                    .set(started.elapsed().as_secs_f64());
-                if shutdown.load(Ordering::Acquire) {
-                    metrics
-                        .selected_blocked_send_ns
-                        .increment(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
-                    metrics.selected_retained_bytes.set(0.0);
-                    metrics.selected_oldest_age.set(0.0);
-                    return Ok(None);
-                }
-                block = pending;
-            }
-            Err(SendTimeoutError::Disconnected(_)) => {
-                if blocked {
-                    metrics
-                        .selected_blocked_send_ns
-                        .increment(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
-                }
-                if shutdown.load(Ordering::Acquire) {
-                    metrics.selected_disconnected_shutdown.increment(1);
-                    metrics.selected_retained_bytes.set(0.0);
-                    metrics.selected_oldest_age.set(0.0);
-                    return Ok(None);
-                }
+    match selected.try_send(block) {
+        Ok(()) => Ok(Some(started)),
+        Err(TrySendError::Full(_)) => Err(SelectionError::SelectedFull),
+        Err(TrySendError::Disconnected(_)) => {
+            metrics.selected_retained_bytes.set(0.0);
+            metrics.selected_oldest_age.set(0.0);
+            if shutdown.load(Ordering::Acquire) {
+                metrics.selected_disconnected_shutdown.increment(1);
+                Ok(None)
+            } else {
                 metrics.selected_disconnected_live.increment(1);
-                metrics.selected_retained_bytes.set(0.0);
-                metrics.selected_oldest_age.set(0.0);
-                return Err(SelectionError::SelectedDisconnected);
+                Err(SelectionError::SelectedDisconnected)
             }
         }
     }
@@ -1010,10 +960,7 @@ mod tests {
     }
 
     fn ack(block: BlockRef) -> ReplayApplied {
-        ReplayApplied::new(
-            block,
-            ReplayByteBudget::new(1).unwrap().try_reserve(1).unwrap(),
-        )
+        ReplayApplied::new(block)
     }
 
     fn choice() -> BlockForkChoice {
@@ -1142,8 +1089,8 @@ mod tests {
                 .is_err()
         );
 
-        let (_, _, _, permit) = first.into_parts();
-        applied_tx.send(ReplayApplied::new(child, permit)).unwrap();
+        drop(first);
+        applied_tx.send(ReplayApplied::new(child)).unwrap();
         ready_tx.try_send(()).ok();
         let second = selected_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(second.block, grandchild);
@@ -1289,6 +1236,84 @@ mod tests {
     }
 
     #[test]
+    fn zero_harvest_envelope_still_rescans_metadata() {
+        let mut service = empty_service();
+        let candidate = block(101, 1);
+        service.fork_choice.insert(candidate, service.root).unwrap();
+        service.known_complete.insert(candidate);
+
+        service.rescan_with_metrics(None, 0).unwrap();
+
+        assert!(service.known_complete.contains(&candidate));
+        assert!(!service.harvested.contains(&candidate));
+    }
+
+    #[test]
+    fn outstanding_block_leaves_bounded_harvest_capacity() {
+        let dir = temp_dir();
+        let root = block(100, 0);
+        let window = ShredWindow::open(
+            &dir,
+            WindowConfig {
+                ram_slots: 1024,
+                ram_bytes: 0,
+                identity_disk_bytes: u64::MAX,
+            },
+            root.slot,
+        )
+        .unwrap();
+        let small_shreds = make_shreds_with_entry_count(101, 100, root.id.hash(), 1);
+        let small = BlockRef {
+            slot: 101,
+            id: BlockId::new(small_shreds.last().unwrap().merkle_root().unwrap()),
+        };
+        let large_shreds = make_shreds_with_entry_count(102, 101, small.id.hash(), 1024);
+        let large = BlockRef {
+            slot: 102,
+            id: BlockId::new(large_shreds.last().unwrap().merkle_root().unwrap()),
+        };
+        for shred in small_shreds.iter().chain(&large_shreds) {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        let small_bytes = window
+            .lease_version(small, usize::MAX)
+            .unwrap()
+            .retained_bytes();
+        let large_bytes = window
+            .lease_version(large, usize::MAX)
+            .unwrap()
+            .retained_bytes();
+        assert!(large_bytes > small_bytes);
+        let mut service = SelectionService::new(
+            root,
+            window,
+            ShredFilterState::new(0),
+            choice().stakes,
+            RepairView::with_root(root),
+            Arc::new(AtomicU64::new(large.slot)),
+            large_bytes,
+        )
+        .unwrap();
+        let outstanding = Outstanding {
+            block: block(999, 9),
+            retained_bytes: large_bytes - small_bytes,
+            since: Instant::now(),
+        };
+        let available = service
+            .max_block_bytes
+            .saturating_sub(outstanding.retained_bytes);
+
+        service.rescan_with_metrics(None, available).unwrap();
+        assert!(service.harvested.contains(&small));
+        assert!(!service.harvested.contains(&large));
+
+        let full_envelope = service.max_block_bytes;
+        service.rescan_with_metrics(None, full_envelope).unwrap();
+        assert!(service.harvested.contains(&large));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn selection_owner_publishes_fork_choice_and_harvest_metrics() {
         let collector = bm_metrics::Collector::default();
         let dir = temp_dir();
@@ -1325,7 +1350,10 @@ mod tests {
         ::metrics::with_local_recorder(&collector, || {
             crate::metrics::describe();
             let metrics = ForkChoiceMetrics::resolve();
-            service.rescan_with_metrics(Some(&metrics)).unwrap();
+            let harvest_bytes = service.max_block_bytes;
+            service
+                .rescan_with_metrics(Some(&metrics), harvest_bytes)
+                .unwrap();
             for byte in 0..6 {
                 service
                     .fork_choice
@@ -1340,7 +1368,7 @@ mod tests {
 
             let leased = service.lease_selected(child, &metrics).unwrap();
             let retained_bytes = leased.retained_bytes();
-            let (_, _, source, permit) = leased.into_parts();
+            let (_, _, source) = leased.into_parts();
             drop(source);
             let mut outstanding = Some(Outstanding {
                 block: child,
@@ -1348,11 +1376,7 @@ mod tests {
                 since: Instant::now(),
             });
             service
-                .apply_ack(
-                    ReplayApplied::new(child, permit),
-                    &mut outstanding,
-                    Some(&metrics),
-                )
+                .apply_ack(ReplayApplied::new(child), &mut outstanding, Some(&metrics))
                 .unwrap();
         });
 
@@ -1454,68 +1478,22 @@ mod tests {
     }
 
     #[test]
-    fn saturated_selected_link_remains_bounded_and_shutdown_responsive() {
-        let collector = bm_metrics::Collector::default();
-        ::metrics::with_local_recorder(&collector, || {
-            let metrics = LinkMetrics::resolve();
-            let (selected_tx, selected_rx) = bounded(1);
-            let root = block(100, 0);
-            let budget = ReplayByteBudget::new(2).unwrap();
-            let first_source: Arc<[bm_replay::ports::ReplayEntry]> = Arc::from([]);
-            selected_tx
-                .send(ReplayBlock::new(
-                    block(101, 1),
-                    root,
-                    first_source,
-                    budget.try_reserve(1).unwrap(),
-                ))
-                .unwrap();
-            let blocked_source: Arc<[bm_replay::ports::ReplayEntry]> = Arc::from([]);
-            let source_observer = blocked_source.clone();
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let worker_shutdown = shutdown.clone();
-            let worker_budget = budget.clone();
-            let worker = thread::spawn(move || {
-                send_selected(
-                    &selected_tx,
-                    ReplayBlock::new(
-                        block(101, 2),
-                        root,
-                        blocked_source,
-                        worker_budget.try_reserve(1).unwrap(),
-                    ),
-                    &worker_shutdown,
-                    &metrics,
-                )
-            });
-            thread::sleep(Duration::from_millis(150));
-            assert_eq!(selected_rx.len(), 1);
-            assert!(!worker.is_finished());
-            assert_eq!(budget.used(), 2);
-            assert_eq!(Arc::strong_count(&source_observer), 2);
-            shutdown.store(true, Ordering::Release);
-            assert!(worker.join().unwrap().unwrap().is_none());
-            assert_eq!(selected_rx.len(), 1);
-            assert_eq!(budget.used(), 1);
-            assert_eq!(Arc::strong_count(&source_observer), 1);
-        });
-        let rendered = collector.render();
-        assert!(
-            rendered.contains("\nbm_selection_selected_depth_items 1\n"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("\nbm_selection_selected_high_water_items 1\n"),
-            "{rendered}"
-        );
-        let blocked = rendered
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("bm_selection_selected_blocked_send_ns_total ")
-                    .and_then(|value| value.parse::<u64>().ok())
-            })
+    fn saturated_selected_link_is_a_fatal_invariant_violation() {
+        let metrics = LinkMetrics::resolve();
+        let (selected_tx, _selected_rx) = bounded(1);
+        let root = block(100, 0);
+        selected_tx
+            .send(ReplayBlock::new(block(101, 1), root, Arc::from([]), 1))
             .unwrap();
-        assert!(blocked > 0, "{rendered}");
+        assert!(matches!(
+            send_selected(
+                &selected_tx,
+                ReplayBlock::new(block(101, 2), root, Arc::from([]), 1),
+                &AtomicBool::new(false),
+                &metrics,
+            ),
+            Err(SelectionError::SelectedFull)
+        ));
     }
 
     #[test]
@@ -1526,23 +1504,16 @@ mod tests {
                 let metrics = LinkMetrics::resolve();
                 let (tx, rx) = bounded(1);
                 drop(rx);
-                let budget = ReplayByteBudget::new(1).unwrap();
                 let source: Arc<[bm_replay::ports::ReplayEntry]> = Arc::from([]);
                 let observer = source.clone();
                 let exit = AtomicBool::new(shutdown);
                 let result = send_selected(
                     &tx,
-                    ReplayBlock::new(
-                        block(101, 1),
-                        block(100, 0),
-                        source,
-                        budget.try_reserve(1).unwrap(),
-                    ),
+                    ReplayBlock::new(block(101, 1), block(100, 0), source, 1),
                     &exit,
                     &metrics,
                 );
                 assert_eq!(result.is_err(), expected_error);
-                assert_eq!(budget.used(), 0);
                 assert_eq!(Arc::strong_count(&observer), 1);
             }
         });
@@ -1562,7 +1533,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_block_permit_is_a_terminal_service_error() {
+    fn oversized_block_is_a_terminal_service_error() {
         let dir = temp_dir();
         let root = block(100, 0);
         let window = ShredWindow::open(
@@ -1609,8 +1580,23 @@ mod tests {
     }
 
     fn make_shreds(slot: Slot, parent: Slot, parent_id: Hash) -> Vec<Shred> {
+        make_shreds_with_entry_count(slot, parent, parent_id, 1)
+    }
+
+    fn make_shreds_with_entry_count(
+        slot: Slot,
+        parent: Slot,
+        parent_id: Hash,
+        entry_count: usize,
+    ) -> Vec<Shred> {
         let shredder = Shredder::new(slot, parent, 0, 0).unwrap();
-        let entries = vec![Entry::new(&Hash::new_unique(), slot, Vec::new())];
+        let entries = (0..entry_count)
+            .scan(Hash::new_unique(), |hash, index| {
+                let entry = Entry::new(hash, slot.saturating_add(index as u64), Vec::new());
+                *hash = entry.hash;
+                Some(entry)
+            })
+            .collect::<Vec<_>>();
         shredder
             .entries_to_merkle_shreds_for_tests(
                 &Keypair::new(),

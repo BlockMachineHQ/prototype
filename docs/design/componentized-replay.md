@@ -1,12 +1,16 @@
 # Componentized replay architecture
 
-Status: proposed migration plan. This document does not describe the current
-implementation. Current status is tracked in `PROGRESS.md`.
+Status: target architecture and migration plan. Current completion and remaining
+work are tracked in [`PROGRESS.md`](../../PROGRESS.md).
 
 Normative engineering policy remains in
 [`docs/development/code-design.md`](../development/code-design.md). This plan
 applies its service, link, fidelity, dependency, resource, and test rules to the
 replay boundary; it does not replace them.
+
+The type and function sketches below illustrate the current target composition;
+the semantic ownership, ordering, exact `BlockRef`, and component graph are the
+contract, not a frozen public API shape.
 
 ## Decision
 
@@ -48,9 +52,9 @@ initially owns the default gate and sends caller-selected complete blocks over a
 bounded channel. Replay neither receives nor validates a Solana-style
 confirmation claim.
 
-`bin/bm` remains the only process composition root. It chooses channels,
-capacities, byte budgets, threads, pools, shutdown, supervision, persistence
-policy, and cross-component ordering.
+`bin/bm` remains the only process composition root. It owns cross-component
+coordination, process resource policy, shutdown, supervision, persistence policy,
+and exact ordering.
 
 ## Goals
 
@@ -63,9 +67,10 @@ policy, and cross-component ordering.
    machine whose parent advances only through explicit logical application.
 4. Let store, SVM, and shred implementors control their internal data structures,
    concurrency, and resource policy behind narrow replay-owned contracts.
-5. Keep active service boundaries explicit and channel-based where independently
-   scheduled components coordinate.
-6. Keep constructors spawn-free and make main own all long-lived execution.
+5. Keep independently scheduled coordination explicit, bounded, and observable;
+   channels remain the selected production mechanism where they fit.
+6. Keep long-lived execution caller-hostable and make main own process lifecycle
+   policy.
 7. Preserve distinct fork-gated, executed, oracle-reconciled, state-applied, and
    durable frontiers.
 8. Give shared epoch state and bank-hash reconciliation independent owners
@@ -176,10 +181,12 @@ bm-replay = {
 ```
 
 Replay ports may use the lightweight immutable epoch types owned by `bm-epoch`.
-That dependency must not pull `solana-ledger`, `solana-svm`, any concrete bm
-implementation, or a service/runtime stack. In particular, `bm-epoch` defines
-its own slot-to-leader map shape instead of depending on `solana-ledger` merely
-for its `SlotPubkeys` alias.
+The ports surface excludes concrete bm implementations, direct `solana-svm` and
+`solana-program-runtime` dependencies, and any bm-owned async runtime or async
+execution. Its full transitive tree does include `bm-epoch`'s
+`solana-svm-transaction` edge; this is not a categorical absence of all SVM
+support crates. In particular, `bm-epoch` defines its own slot-to-leader map
+shape instead of depending on `solana-ledger` merely for its `SlotPubkeys` alias.
 
 The binary enables the kernel:
 
@@ -188,9 +195,12 @@ bm-replay = { workspace = true, features = ["kernel"] }
 ```
 
 All dependencies used only by kernel modules must be optional and activated by
-`kernel`. A ports-only build must not pull `solana-svm`, `bm-svm`, `bm-store`, or
-`bm-shred` into its dependency tree. `bm-epoch` remains available to ports as a
-small protocol-domain dependency.
+`kernel`. A ports-only build must not directly depend on `solana-svm` or
+`solana-program-runtime`, pull concrete `bm-svm`, `bm-store`, or `bm-shred`
+implementations into its dependency tree, or introduce a bm-owned async runtime.
+`bm-epoch` remains available to ports as a small protocol-domain dependency,
+including its transitive `solana-svm-transaction` edge. No new dependency is
+needed for this boundary.
 
 Cargo feature unification means a full binary build enables the kernel for the
 one workspace instance of `bm-replay`. That is expected. The isolation guarantee
@@ -216,9 +226,9 @@ The component-level decisions are:
 | replay -> store logical state | Static `ReplayState` trait | Hot account reads, coherent scans, and synchronous all-or-nothing logical block apply |
 | replay -> SVM | Static `TransactionExecutor` trait | Prepare/execute on replay-owned pools; effects return synchronously for ordered commit |
 | SVM -> replay account view | Static `AccountReader` capability trait | Overlay-before-parent reads; no direct SVM-to-store edge |
-| shred selection -> coordinator | Bounded channel | Capacity-one, byte-bounded, reliable `ReplayBlock` transfer |
+| shred selection -> coordinator | Bounded channel | Capacity-one reliable `ReplayBlock` transfer within the process memory envelope |
 | coordinator -> shred selection | Bounded channel | Capacity-one, reliable `ReplayApplied` acknowledgement |
-| coordinator -> store publisher | Bounded channel | Item-and-byte-bounded checkpoint/generation candidates with typed service failure |
+| coordinator -> store publisher | Bounded channel | Bounded checkpoint/generation candidates with typed service failure |
 | coordinator -> replay kernel | Concrete direct call | `preflight_block`, then one `execute_block` transaction returning `AppliedBlock` |
 | replay/coordinator -> epoch | Concrete direct call + immutable snapshots | Synchronous transition calculation/publication; epoch-scoped reader views |
 | coordinator -> oracle | Concrete direct call | Reconcile in executed-block order before checkpoint acceptance and acknowledgement |
@@ -281,11 +291,15 @@ feature is designed.
 ### Input
 
 ```rust,ignore
-pub struct ReplayBlock {
-    pub id: BlockId,
+pub struct BlockRef {
     pub slot: Slot,
-    pub parent_slot: Slot,
-    pub entries: Arc<[Entry]>,
+    pub id: BlockId,
+}
+
+pub struct ReplayBlock {
+    pub block: BlockRef,
+    pub parent: BlockRef,
+    pub entries: Arc<[ReplayEntry]>,
 }
 ```
 
@@ -295,12 +309,11 @@ pub struct ReplayBlock {
 - shred reconstruction claims it is complete;
 - it is offered as the next linear child.
 
-`BlockId` is not a synonym for `Slot`. It is the block-version identity carried
-through shred reconstruction, selection, acknowledgement, repair, and pruning.
-Its exact derivation lands with P0-10's slot-plus-block-id work; until then a
-temporary transfer token may support migration tests, but production cutover
-cannot acknowledge or prune solely by slot when duplicate versions are
-possible.
+`BlockId` is not a synonym for `Slot`. The exact `BlockRef { slot, id }` is the
+block-version identity carried through snapshot/checkpoint state, shred
+reconstruction, selection, acknowledgement, repair, and pruning. Production may
+not acknowledge or prune solely by slot when duplicate versions are possible;
+P0-10 remains open for live evidence, not for a temporary slot-only identity.
 
 The entries remain untrusted protocol input. Replay still verifies parent
 continuity, PoH, ticks, transaction signatures, sanitization, transaction
@@ -311,9 +324,8 @@ semantics, and bank state. The name deliberately does not contain `confirmed`,
 
 ```rust,ignore
 pub struct AppliedBlock {
-    pub id: BlockId,
-    pub slot: Slot,
-    pub parent_slot: Slot,
+    pub block: BlockRef,
+    pub parent: BlockRef,
     pub bank_hash: Hash,
     pub checkpoint: ReplayCheckpoint,
     pub successful_votes: Vec<ExecutedVote>,
@@ -584,33 +596,36 @@ This is exclusively the bm-selected committed lane. Future unselected candidate
 delivery, speculative completion, and loser disposal use separate contracts;
 none can produce `ReplayApplied` or authorize root advance/pruning.
 
-### Selected-block link contract
+### Selected-block link outcomes
 
 | Field | Contract |
 |---|---|
 | Producer | `bm-shred` selection service |
 | Consumer | `bin/bm` replay coordinator |
 | Item | `ReplayBlock` |
-| Capacity | One item plus an explicit queued-byte semaphore |
+| Capacity | One item; the checked per-block retained envelope covers every outstanding transfer |
 | Ordering | FIFO selected-chain order |
-| Delivery | Reliable/backpressured |
-| Overflow | Producer blocks; no selected-block drop |
+| Delivery | Reliable stop-and-wait: selection sends no child while one exact acknowledgement is outstanding |
+| Overflow | `Full` is a fatal invariant violation; selected-block delivery never blocks or drops |
 | Sender disconnect | Fatal while live; normal only during ordered shutdown |
 | Receiver disconnect | Fatal replay-component loss |
-| Authority | `bm-shred` retains the source block until acknowledgement |
-| Metrics | Items, bytes, high-water, blocked time, oldest age, disconnects |
+| Authority | `bm-shred` retains the authoritative source block until exact acknowledgement |
+| Observability | Enough to detect retained-memory pressure, stalls, and live disconnects |
 
-The byte semaphore accounts for all memory retained because the transfer is
+The resource account covers all memory retained because the transfer is
 outstanding: decoded entries, the authoritative source block, and any duplicate
-representation that cannot be released before `ReplayApplied`. Budgeting only
-the shallow `ReplayBlock`/`Arc` size is invalid.
+representation that cannot be released before `ReplayApplied`. Selection checks
+each selected or harvested block against the configured per-block envelope and,
+while a selected block is outstanding, gives harvesting the plain remaining
+budget (`max_block_bytes - selected_retained_bytes`). Budgeting only the shallow
+`ReplayBlock`/`Arc` size is invalid. The retained authoritative source, not a
+channel item or notification, remains the recovery and acknowledgement authority.
 
 ### Applied acknowledgement
 
 ```rust,ignore
 pub struct ReplayApplied {
-    pub id: BlockId,
-    pub slot: Slot,
+    pub block: BlockRef,
 }
 ```
 
@@ -620,8 +635,8 @@ pub struct ReplayApplied {
 | Consumer | `bm-shred` selection service |
 | Capacity | One item |
 | Ordering | Monotone slot order |
-| Delivery | Reliable/backpressured |
-| Overflow | Producer blocks |
+| Delivery | Reliable stop-and-wait for the one outstanding selected block |
+| Overflow | `Full` is a fatal invariant violation; acknowledgement never blocks or drops |
 | Effect | Source may advance root and prune only after receipt |
 | Disconnect | Fatal while live; normal only during ordered shutdown |
 
@@ -805,7 +820,7 @@ ordered representation before encoding; direct serialization of randomized
 Generation cadence, candidate coalescing, durability, fsync, recovery, and
 poison state remain entirely in `bm-store` and its main-owned service host.
 
-### Publication link contract
+### Publication link outcomes
 
 `ReplayState::apply_block` is not implemented by this link. Logical state and its
 frontier become visible synchronously through the trait. After oracle validation,
@@ -819,18 +834,18 @@ candidate or returns an error.
 | Producer | Main-owned store publication controller on the replay coordinator thread |
 | Consumer | Main-hosted `bm-store` publication service |
 | Item | Store-owned immutable generation candidate: logical-state reference, slot/frontier, and bounded opaque component sections |
-| Capacity | At most one candidate executing plus one pending; both reserve their full retained-state and serialization byte budget before admission |
+| Capacity | At most one candidate executing plus one pending; admission keeps retained state and serialization inside the store/process envelope |
 | Ordering | Monotone slot order; a newer candidate contains a complete superseding state |
 | Delivery | Coalescing/latest-value for the pending candidate |
-| Overflow | Replace only the older pending candidate after the newer complete candidate and byte reservation exist; admission waits for byte reservation before the channel sees the candidate |
+| Overflow | Replace only the older pending candidate after the newer complete candidate is safely retainable |
 | Sender disconnect | Normal only after ordered producer shutdown and final candidate submission |
 | Receiver disconnect | Fatal required-service loss; reject further checkpoint acceptance |
 | Recovery | Last atomically published generation plus bounded suffix replay from authoritative blocks/network inputs |
-| Metrics | Pending items/bytes, retained candidate bytes, serialization scratch, coalesces, blocked time, oldest age, publication latency, failures, durable frontier |
+| Observability | Enough to detect backlog/resource pressure, publication failure, and durable-frontier stalls |
 
-Coalescing never crosses a poison or publication-refusal transition. The service
-must not retain 64 variable-sized slot write sets as the current flush path does;
-the observed OOM geometry makes that count-only design explicitly unacceptable.
+Coalescing never crosses a poison or publication-refusal transition. The retired
+flush path retained 64 variable-sized slot write sets; the observed OOM geometry
+makes that count-only design explicitly unacceptable.
 Shutdown stops replay production, submits the final complete candidate, closes
 the producer, drains and joins the publisher, atomically publishes the final
 generation, and only then reports clean success.
@@ -861,13 +876,11 @@ The replay kernel, SVM executor, epoch calculator/repository, and oracle are
 synchronous components, not services. They spawn no long-lived work.
 
 Long-lived store, shred, repair, selection, persistence, metrics, and coordinator
-activities follow the handbook service shape:
+activities remain caller-hostable and follow the rulebook's lifecycle outcomes.
+A blocking `run` method is the expected simplification where it fits, not a
+required universal API signature.
 
-```rust,ignore
-fn run(self, ports: Ports, shutdown: Shutdown) -> Result<ExitReason, Error>
-```
-
-Main owns:
+Main owns the material process-level decisions, including:
 
 - all channel construction and capacities;
 - item and byte budgets;
@@ -931,7 +944,7 @@ loop {
     };
     let applied = kernel.execute_block(prepared, replay_resources)?;
     let reconciliation = oracle.observe(
-        applied.slot,
+        applied.block.slot,
         applied.bank_hash,
         applied
             .successful_votes
@@ -940,16 +953,14 @@ loop {
     )?;
 
     store_publisher.observe_checkpoint(
-        applied.slot,
+        applied.block.slot,
         &applied.checkpoint,
         reconciliation.checkpoint(),
         checkpoint_parts.epoch_refs(),
     )?;
 
-    replay_applied.send(ReplayApplied {
-        id: applied.id,
-        slot: applied.slot,
-    })?;
+    let acknowledgement = kernel.acknowledge(applied)?;
+    replay_applied.send(acknowledgement)?;
 }
 ```
 
@@ -1120,7 +1131,7 @@ Acceptance: ports compile independently and no production behavior changes.
 - Make production feed and `ReplayHarness` delegate to the same kernel.
 - Pass caller-owned verification and execution pools.
 
-This phase establishes one production API but preserves the current mutation
+This phase establishes one production API but preserves the then-current mutation
 mechanism behind its adapter. It does not claim that child working state is yet
 isolated from `OverlayStore`; that semantic cutover belongs to Phase 4.
 
@@ -1173,8 +1184,8 @@ Perform this as one coherent change:
 8. Preserve exact account modification slots in base and delta reads so
    `VersionedAccount.modified_slot` is real rather than the global bank slot.
 9. Replace the count-only flush queue with the one-executing/one-pending,
-   coalescing, fully byte-reserved publication link; preserve a hard dirty-suffix
-   bound and typed publisher failure.
+   coalescing publication link; keep its complete retained-memory envelope, hard
+   dirty-suffix bound, and typed publisher failure explicit.
 
 Acceptance: no Cargo cycle, focused store builds exclude SVM and replay kernel,
 and memory/production state implementations produce identical replay outputs.
@@ -1226,17 +1237,7 @@ no replay, SVM, store, shred, ledger, or snapshot implementation.
 Acceptance: a retroactive mismatch still refuses or poisons persistence exactly
 as advertised; restart retains every required component checkpoint.
 
-### Phase 9: conform service lifecycle
-
-- Replace hidden `spawn_*` ownership with caller-hostable `run` methods.
-- Move channel capacities, threads, pools, shutdown, and typed supervision to
-  main.
-- Define startup rollback and ordered shutdown for every required service.
-
-Acceptance: required-service panic, error, premature return, saturation, and
-shutdown are deterministically tested.
-
-### Phase 10: delete transitional surfaces
+### Phase 9: simplify and delete transitional surfaces
 
 Delete:
 
@@ -1253,6 +1254,19 @@ Delete:
 - compatibility code not required by the clean cutover.
 
 Acceptance: one production path remains and package dependency assertions pass.
+
+### Phase 10: harden residual service lifecycle
+
+After simplification exposes the remaining real service boundaries:
+
+- make hidden long-lived execution caller-hostable;
+- move material process resource, shutdown, and supervision decisions to main;
+- close residual startup rollback and ordered-shutdown gaps for required
+  services.
+
+Acceptance: required-service panic, error, and premature return remain fatal;
+tests cover the residual startup, accepted-work, and shutdown risks of the
+simplified production path.
 
 ## Validation
 
@@ -1277,11 +1291,13 @@ cargo tree -d
   `bm-svm`, or `bm-shred`.
 - `bm-shred` contains replay ports but not store or SVM implementation.
 - `bm-svm` contains replay ports but not replay kernel, store, or shred.
-- `bm-epoch` contains no bm crate, `solana-ledger`, or `solana-svm`.
+- `bm-epoch` contains no other bm crate, `solana-ledger`, or direct
+  `solana-svm`; its full transitive tree includes `solana-svm-transaction`.
 - `bm-oracle` contains `bm-epoch` but not replay kernel, store, SVM, or shred.
 - `bm-replay` contains no concrete implementation crate.
-- A focused `bm-store` or `bm-shred` check does not compile `solana-svm` through
-  replay.
+- A focused `bm-store` or `bm-shred` check does not compile the concrete
+  `solana-svm` or program-runtime implementation through replay ports, and the
+  ports surface adds no bm-owned async runtime.
 
 ### Protocol correctness
 
@@ -1306,16 +1322,17 @@ cargo tree -d
 
 ### Component lifecycle and links
 
-- Selected-block item and byte saturation.
-- Verified-vote input saturation and live/shutdown disconnect behavior.
-- Blocked-send timing and high-water metrics.
-- Live versus shutdown disconnect behavior.
-- Source retention until `ReplayApplied`.
+- Selected-block and verified-vote pressure, including retained-memory bounds.
+- Live versus shutdown disconnect behavior where outcomes differ.
+- Source retention until `ReplayApplied` and exact `BlockRef` acknowledgement.
 - Completion notification loss with authoritative rescan.
 - Required-service panic and premature return.
-- Publication candidate coalescing, byte-budget exhaustion, publisher death, and
-  dirty-suffix backpressure.
-- Shutdown wake, drain, join, and final publication ordering.
+- Publication coalescing, resource exhaustion, publisher death, and dirty-suffix
+  backpressure.
+- Accepted-work and final-publication shutdown ordering.
+
+Instrument and test additional pressure details only where they are needed to
+detect or distinguish these outcomes.
 
 ### Performance evidence
 
@@ -1343,7 +1360,7 @@ pool widths, and correctness digest for every benchmark. Compare:
 | Feature configuration skews across callbacks/runtime | Build one immutable `EpochExecutionConfig` per epoch |
 | Account error becomes absence | Typed/latching error path; discard all effects and halt |
 | Status-cache omission is hidden by refactor | Treat status-cache parity as an explicit kernel acceptance gate |
-| Shred channel retains unbounded blocks | Capacity one plus byte semaphore; source retains authority |
+| Shred channel retains unbounded blocks | Capacity one plus a complete retained-memory envelope; source retains authority |
 | Acknowledgement prunes too early | Ack only after successful logical apply and synchronous fatal validation |
 | Epoch artifact side effects race execution | Two-step preflight; no window take or account mutation before explicit main-owned publication completes |
 | Shared epoch crate becomes a second replay kernel | Limit it to epoch stake/reward calculation, immutable contexts, leaders, and artifact durability; replay retains block ordering and account application |
@@ -1352,7 +1369,7 @@ pool widths, and correctness digest for every benchmark. Compare:
 | Crate boundaries become request services | Restrict component traits to state and execution; keep epoch, oracle, and kernel orchestration synchronous |
 | Shared fork-choice mutex remains an event bus | Give selection one writer, feed verified votes through a bounded port, and publish immutable repair views |
 | Future speculation expands the committed store into fork MVCC | Keep `ReplayState` single-lineage; use bounded ephemeral overlays and independent kernel/runtime sessions |
-| Publication queue repeats the observed OOM | One executing plus one coalescing pending candidate, both fully byte-reserved before admission |
+| Publication queue repeats the observed OOM | One executing plus one coalescing pending candidate, admitted only within the complete memory envelope |
 | Generic monomorphization moves codegen to binary | Measure package and downstream incremental builds; retain only two kernel generics |
 | Refactor creates temporary cycles | Swap each Cargo edge atomically after generic adaptation |
 
@@ -1372,5 +1389,5 @@ pool widths, and correctness digest for every benchmark. Compare:
 - `bin/bm`: how are components connected, scheduled, supervised, persisted, and
   observed?
 
-This is the target architecture. Temporary adapters and comparison seams exist
-only during migration and are deleted before cutover.
+This is the target architecture. Current completion, remaining adapters, and
+cutover status are owned by [`PROGRESS.md`](../../PROGRESS.md).

@@ -374,8 +374,8 @@
   },
   {
    "type": "stat",
-   "title": "Ingest headroom (vs live edge)",
-   "description": "live_tip - executed_frontier: distance from sealed replay state to the bleeding-edge live shred tip. This normally floors above 0 because the 52% duplicate-confirmation latch trails unconfirmed shreds; sustained growth means replay or ingest is falling behind.",
+   "title": "Live edge & executed frontier",
+   "description": "Independent latest-value gauges. They are intentionally not subtracted because ingest and replay publish asynchronously.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -399,14 +399,6 @@
        {
         "color": "green",
         "value": null
-       },
-       {
-        "color": "yellow",
-        "value": 100
-       },
-       {
-        "color": "red",
-        "value": 1000
        }
       ]
      },
@@ -435,9 +427,19 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "clamp_min(max(bm_ingest_live_tip_slot{instance=\"$instance\"}) - max(bm_replay_executed_frontier{instance=\"$instance\"}), 0)",
-     "legendFormat": "behind",
+     "expr": "max(bm_ingest_live_tip_slot{instance=\"$instance\"})",
+     "legendFormat": "live edge",
      "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "editorMode": "code",
+     "expr": "max(bm_replay_executed_frontier{instance=\"$instance\"})",
+     "legendFormat": "executed frontier",
+     "refId": "B"
     }
    ]
   },
@@ -652,8 +654,8 @@
   },
   {
    "type": "stat",
-    "title": "Selection permit use",
-    "description": "Percent of the selected-block transfer byte budget currently retained through replay and exact acknowledgement.",
+    "title": "Selected envelope use",
+    "description": "Outstanding selected-block retained bytes as a percentage of the configured conservative maximum for one selected or harvested block.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -713,8 +715,8 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-      "expr": "100 * max(bm_selection_permit_used_bytes{instance=\"$instance\"}) / clamp_min(max(bm_selection_permit_limit_bytes{instance=\"$instance\"}), 1)",
-      "legendFormat": "used",
+      "expr": "100 * max(bm_selection_selected_retained_bytes{instance=\"$instance\"}) / clamp_min(max(bm_selection_max_block_bytes{instance=\"$instance\"}), 1)",
+      "legendFormat": "selected envelope use",
      "refId": "A"
     }
    ]
@@ -787,7 +789,7 @@
   {
    "type": "timeseries",
     "title": "Slot markers - live edge and trust frontiers",
-    "description": "Absolute slot markers without assuming strict ordering: live shred edge, gossip-vote tip, executed/sealed state, latest exact bank-hash match, synced durable generation, and repair reach. Latest exact match is not contiguous coverage; pending and age-outs are shown below. Retired producerless fork-choice and first-gap series were removed.",
+    "description": "Absolute slot markers without assuming strict ordering: live shred edge, gossip-vote tip, executed/sealed state, latest exact bank-hash match, synced durable generation, and repair reach. Latest exact match is not contiguous coverage; pending and age-outs are shown below. Fork-choice and first-gap series were removed from this panel.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -1042,7 +1044,7 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "max(bm_repair_last_target_last_slot{instance=\"$instance\"}) > 0",
+     "expr": "max(bm_repair_last_target_last_slot{instance=\"$instance\"})",
      "legendFormat": "repair reach",
      "refId": "I"
     }
@@ -1254,7 +1256,7 @@
   {
    "type": "timeseries",
     "title": "Catch-up & selection pressure",
-    "description": "Vote-tip lag, authoritative complete/incomplete window state, deferred verified votes, and selected-block byte-permit pressure. The old replay buffer/gap series had no producer on the identity-qualified selection path and were replaced.",
+    "description": "Vote-tip lag, authoritative complete/incomplete window state, deferred verified votes, and outstanding selected-block use of the checked per-block envelope. The old replay buffer/gap series were removed from this panel.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -1294,7 +1296,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "gate progress"
+       "options": "selected envelope use"
       },
       "properties": [
        {
@@ -1307,7 +1309,7 @@
        },
        {
         "id": "custom.axisLabel",
-        "value": "gate progress"
+        "value": "selected envelope use"
        }
       ]
      },
@@ -1380,8 +1382,8 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-      "expr": "max(bm_selection_permit_used_bytes{instance=\"$instance\"}) / (max(bm_selection_permit_limit_bytes{instance=\"$instance\"}) > 0)",
-      "legendFormat": "gate progress",
+      "expr": "max(bm_selection_selected_retained_bytes{instance=\"$instance\"}) / clamp_min(max(bm_selection_max_block_bytes{instance=\"$instance\"}), 1)",
+      "legendFormat": "selected envelope use",
      "refId": "F"
     },
     {
@@ -3075,8 +3077,8 @@
     },
     {
      "type": "timeseries",
-      "title": "Catch-up distances and selection-ready work",
-      "description": "Slot distances and authoritative complete block versions available to identity-qualified selection. This replaces the retired replay buffered-slots series.",
+      "title": "Catch-up gauges and selection-ready work",
+      "description": "Independent live-edge and executed-frontier gauges, the producer-defined vote-tip lag, and authoritative complete block versions available to identity-qualified selection. The independent gauges are not subtracted because their producers flush asynchronously.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -3135,8 +3137,8 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "clamp_min(max(bm_ingest_live_tip_slot{instance=\"$instance\"}) - max(bm_replay_executed_frontier{instance=\"$instance\"}), 0)",
-       "legendFormat": "live-edge distance",
+        "expr": "max(bm_ingest_live_tip_slot{instance=\"$instance\"})",
+        "legendFormat": "live edge",
        "refId": "A"
       },
       {
@@ -3158,6 +3160,16 @@
         "expr": "max(bm_shred_window_complete_slots{instance=\"$instance\"})",
         "legendFormat": "selection-ready versions",
        "refId": "C"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "max(bm_replay_executed_frontier{instance=\"$instance\"})",
+       "legendFormat": "executed frontier",
+       "refId": "D"
       }
      ]
     },
@@ -5217,8 +5229,8 @@
    "panels": [
     {
      "type": "timeseries",
-     "title": "Selection - deferred votes & permit pressure",
-     "description": "Identity-qualified selection's bounded deferred gossip-vote count, oldest-vote eviction rate, and selected/harvested block byte-permit pressure. Deferred gossip votes do not weight a BlockId.",
+     "title": "Selection - deferred votes & outstanding age",
+     "description": "Identity-qualified selection's bounded deferred gossip-vote count, verified-vote send pressure, and age of the selected block awaiting exact acknowledgement. Deferred gossip votes do not weight a BlockId.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -5297,8 +5309,8 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-        "expr": "sum(rate(bm_selection_permit_pressure_total{instance=\"$instance\"}[$__rate_interval]))",
-        "legendFormat": "permit_pressure/s",
+        "expr": "max(bm_selection_selected_oldest_outstanding_age_seconds{instance=\"$instance\"})",
+        "legendFormat": "selected_outstanding_age_s",
        "refId": "C"
       }
      ]
@@ -5306,7 +5318,7 @@
     {
      "type": "timeseries",
      "title": "Selection & identity retained-byte envelopes",
-     "description": "Outstanding replay/harvest byte permits versus their hard limit, plus identity-qualified payload bytes retained in RAM and spill. Permit pressure delays leasing; a block larger than the total permit limit is fatal.",
+     "description": "Outstanding selected-block retained bytes versus the configured conservative maximum for one selected or harvested block, plus identity-qualified live payload retained in RAM and spill. A block larger than the configured maximum is fatal.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -5433,8 +5445,8 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-        "expr": "max(bm_selection_permit_used_bytes{instance=\"$instance\"})",
-        "legendFormat": "permit_used",
+        "expr": "max(bm_selection_selected_retained_bytes{instance=\"$instance\"})",
+        "legendFormat": "selected_retained",
        "refId": "A"
       },
       {
@@ -5443,8 +5455,8 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-        "expr": "max(bm_selection_permit_limit_bytes{instance=\"$instance\"})",
-        "legendFormat": "permit_limit",
+        "expr": "max(bm_selection_max_block_bytes{instance=\"$instance\"})",
+        "legendFormat": "max_block",
        "refId": "B"
       },
       {
@@ -6749,7 +6761,7 @@
     {
      "type": "timeseries",
       "title": "Selection queues & pressure",
-      "description": "Current deferred verified-vote observations, selected-block byte-permit pressure events, and bounded deferred-vote evictions. These replace retired replay buffer/parent-stall/harvest-gap series.",
+      "description": "Current deferred verified-vote observations, age of the selected block awaiting exact acknowledgement, and bounded deferred-vote evictions. These replace retired replay buffer/parent-stall/harvest-gap series.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -6843,8 +6855,8 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-        "expr": "sum(rate(bm_selection_permit_pressure_total{instance=\"$instance\"}[$__rate_interval]))",
-        "legendFormat": "permit_pressure/s",
+        "expr": "max(bm_selection_selected_oldest_outstanding_age_seconds{instance=\"$instance\"})",
+        "legendFormat": "selected_outstanding_age_s",
        "refId": "B"
       },
       {
@@ -6861,8 +6873,8 @@
     },
     {
      "type": "timeseries",
-     "title": "Overlay queues & cardinality",
-     "description": "Pending slot commits in the flush queue, accounts in the hot write buffer, and live mmap delta segment count. Byte capacity and fragmentation live in Storage on a correctly typed byte axis.",
+      "title": "Store publication & delta cardinality",
+      "description": "Pending publication candidates (at most one coalescing pending behind one executing), accounts in the bounded dirty suffix, and live mmap delta segment count. Byte capacity and fragmentation live in Storage on a correctly typed byte axis.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -6922,7 +6934,7 @@
        },
        "editorMode": "code",
        "expr": "max(bm_overlay_flush_backlog{instance=\"$instance\"})",
-       "legendFormat": "flush_backlog",
+       "legendFormat": "publisher_pending",
        "refId": "A"
       },
       {
@@ -6932,7 +6944,7 @@
        },
        "editorMode": "code",
        "expr": "max(bm_overlay_hot_accounts{instance=\"$instance\"})",
-       "legendFormat": "hot_accounts",
+       "legendFormat": "dirty_suffix_accounts",
        "refId": "B"
       },
       {
@@ -7404,7 +7416,7 @@
        },
        "editorMode": "code",
        "expr": "sum(rate(bm_overlay_flush_commit_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_overlay_slots_committed_total{instance=\"$instance\"}[$__rate_interval])) > 0) / 1000",
-       "legendFormat": "flush_commit",
+        "legendFormat": "logical_apply",
        "refId": "A"
       },
       {
@@ -7421,8 +7433,8 @@
     },
     {
      "type": "stat",
-     "title": "Flush worker (must stay OK)",
-     "description": "Periodic bm_overlay_flush_error sample: 1 means the overlay flush worker failed. The hero and Fidelity bm_fatal panels are authoritative for late, idle, shutdown, and store-persistence fatal paths.",
+     "title": "Store publisher (must stay OK)",
+     "description": "Periodic bm_overlay_flush_error compatibility metric: 1 means the store publisher failed. The hero and Fidelity bm_fatal panels are authoritative for late, idle, shutdown, and store-persistence fatal paths.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -7495,15 +7507,15 @@
        },
        "editorMode": "code",
        "expr": "max(bm_overlay_flush_error{instance=\"$instance\"})",
-       "legendFormat": "flush_error",
+        "legendFormat": "publisher_error",
        "refId": "A"
       }
      ]
     },
     {
      "type": "timeseries",
-     "title": "Delta flush rate - slots & accounts /s",
-     "description": "OverlayStore flush into the mutable bounded delta. slots_committed/s should track replay slots/s; accounts_written/s is delta write volume. This is not COW durability: the durable frontier advances only when a synced generation is published.",
+     "title": "Logical apply rate - slots & accounts /s",
+     "description": "bm-store logical block application into the mutable bounded delta. slots_committed/s should track replay slots/s; accounts_written/s is delta write volume. This is not COW durability: the durable frontier advances only when a synced generation is published.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"

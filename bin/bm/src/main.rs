@@ -15,7 +15,6 @@ static GLOBAL: Jemalloc = Jemalloc;
 mod boundary_test;
 mod cli;
 mod epoch_source;
-mod leaders;
 mod metrics;
 mod tip;
 mod vote_listener;
@@ -96,6 +95,8 @@ enum CoordinatorError {
     SelectedDisconnected,
     #[error("selection acknowledgement receiver disconnected while coordinator was live")]
     AppliedDisconnected,
+    #[error("selection acknowledgement capacity-one link was unexpectedly full")]
+    AppliedFull,
     #[error("coordinator processing failed: {0}")]
     Process(String),
     #[error("{0}")]
@@ -125,32 +126,21 @@ enum PostPublicationOutcome {
 
 fn send_applied(
     applied: &crossbeam_channel::Sender<bm_replay::ports::ReplayApplied>,
-    mut ack: bm_replay::ports::ReplayApplied,
+    ack: bm_replay::ports::ReplayApplied,
     exit: &AtomicBool,
-    depth: &::metrics::Gauge,
     disconnected_live: &::metrics::Counter,
     disconnected_shutdown: &::metrics::Counter,
 ) -> Result<bool, CoordinatorError> {
-    loop {
-        match applied.send_timeout(ack, Duration::from_millis(100)) {
-            Ok(()) => {
-                depth.set(applied.len() as f64);
-                return Ok(true);
-            }
-            Err(crossbeam_channel::SendTimeoutError::Timeout(pending)) => {
-                depth.set(applied.len() as f64);
-                if exit.load(Ordering::Acquire) {
-                    return Ok(false);
-                }
-                ack = pending;
-            }
-            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
-                if exit.load(Ordering::Acquire) {
-                    disconnected_shutdown.increment(1);
-                    return Ok(false);
-                }
+    match applied.try_send(ack) {
+        Ok(()) => Ok(true),
+        Err(crossbeam_channel::TrySendError::Full(_)) => Err(CoordinatorError::AppliedFull),
+        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+            if exit.load(Ordering::Acquire) {
+                disconnected_shutdown.increment(1);
+                Ok(false)
+            } else {
                 disconnected_live.increment(1);
-                return Err(CoordinatorError::AppliedDisconnected);
+                Err(CoordinatorError::AppliedDisconnected)
             }
         }
     }
@@ -875,7 +865,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Schema 10 has one canonical oracle section. Its blob carries its own
     // version; a missing or differently named section is refused by coordinator
     // initialization rather than silently forgetting pending reconciliation.
-    let oracle_checkpoint = store.checkpoint_section(bm_replay::feed::ORACLE_CHECKPOINT_SECTION);
+    let oracle_checkpoint = store.checkpoint_section(bm_replay::ORACLE_CHECKPOINT_SECTION);
     let mut oracle = match (checkpoint_slot, oracle_checkpoint.as_deref()) {
         (Some(_), Some(blob)) => bm_oracle::Oracle::restore(
             blob,
@@ -914,7 +904,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     emit_replay_pool_width(execution_width);
     let coordinator_exit = exit.clone();
-    let selected_depth = ::metrics::gauge!(bm_shred::metrics::SELECTION_SELECTED_DEPTH_ITEMS);
     let selected_disconnected_live = ::metrics::counter!(
         bm_shred::metrics::SELECTION_SELECTED_DISCONNECTED,
         "side" => "consumer",
@@ -925,7 +914,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "side" => "consumer",
         "outcome" => "shutdown"
     );
-    let ack_depth = ::metrics::gauge!(bm_shred::metrics::SELECTION_ACK_DEPTH_ITEMS);
     let ack_disconnected_live = ::metrics::counter!(
         bm_shred::metrics::SELECTION_ACK_DISCONNECTED,
         "side" => "producer",
@@ -966,14 +954,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         last_metrics = Instant::now();
                     }
                     let block = match selected_rx.recv_timeout(Duration::from_millis(100)) {
-                        Ok(block) => {
-                            selected_depth.set(selected_rx.len() as f64);
-                            block
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                            selected_depth.set(selected_rx.len() as f64);
-                            continue;
-                        }
+                        Ok(block) => block,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
                         Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                             if !coordinator_exit.load(Ordering::Acquire) {
                                 selected_disconnected_live.increment(1);
@@ -1011,7 +993,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             &applied_tx,
                             ack,
                             &coordinator_exit,
-                            &ack_depth,
                             &ack_disconnected_live,
                             &ack_disconnected_shutdown,
                         )? {
@@ -1135,15 +1116,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     exit.store(true, Ordering::Relaxed);
-    // Order matters for resume determinism. The replay coordinator owns the
-    // driver and thus the last `Arc<OverlayStore>` (main dropped its clone
-    // above). The coordinator only exits on a fully-sealed slot boundary, so when
-    // it returns the driver drops, dropping the flush-channel sender; the flush
-    // worker then drains every queued (already-sealed) slot — including the
-    // latest — into the in-RAM delta before its `recv` reports disconnect. Only
-    // after the worker has drained do we `persist_on_shutdown` to publish the
-    // final synced, checksummed state envelope, so a clean restart resumes from
-    // the latest slot.
+    // Order matters for resume determinism: join required services first, then
+    // join shred and attached producers so no checkpoint producer remains. Only
+    // then shut down the one-executing/one-pending publisher, which admits the
+    // final candidate, drains and joins publication, and atomically publishes
+    // the final synced generation before clean success is reported.
     let mut shutdown_failed = flush_failed_during_run;
     // Required services stop before the shred producers and publisher. Any
     // typed error or panic discovered only during shutdown is still fatal.
@@ -1417,10 +1394,10 @@ fn start_spool(
         let vote_stakes = &manifest_seed.epoch_vote_stakes[&epoch];
         let slots_per_epoch = epoch_schedule.get_slots_in_epoch(epoch);
         let (schedule, _stats) =
-            leaders::build_from_epoch_stakes(epoch, slots_per_epoch, vote_stakes)?;
+            bm_epoch::leaders::build_from_epoch_stakes(epoch, slots_per_epoch, vote_stakes)?;
         let start = epoch_schedule.get_first_slot_in_epoch(epoch);
         let end = start.saturating_add(slots_per_epoch);
-        merged.extend(leaders::slot_pubkeys_for_range(
+        merged.extend(bm_epoch::leaders::slot_pubkeys_for_range(
             &schedule,
             &epoch_schedule,
             epoch,
@@ -1823,7 +1800,9 @@ fn orchestrate_selected_block<S, E>(
 ) -> Result<OrchestrationOutcome, CoordinatorError>
 where
     S: bm_replay::ports::ReplayState,
-    E: bm_replay::driver::ReplayExecutor,
+    E: bm_replay::ports::TransactionExecutor<
+            Transaction = solana_transaction::versioned::VersionedTransaction,
+        >,
 {
     let prepared = match kernel
         .preflight_block(block)
@@ -1882,7 +1861,7 @@ where
     )?;
     insert_checkpoint_section(
         &mut applied.checkpoint,
-        bm_replay::feed::ORACLE_CHECKPOINT_SECTION,
+        bm_replay::ORACLE_CHECKPOINT_SECTION,
         oracle
             .checkpoint_blob()
             .map_err(|error| CoordinatorError::Process(error.to_string()))?,
@@ -1905,7 +1884,7 @@ where
 
     let bank_hash = applied.bank_hash;
     let acknowledgement = kernel
-        .acknowledge(&mut applied)
+        .acknowledge(applied)
         .map_err(|error| CoordinatorError::Process(error.to_string()))?;
     Ok(OrchestrationOutcome::Applied {
         acknowledgement,
@@ -2019,7 +1998,9 @@ fn emit_replay_runtime_metrics<S, E>(
     publisher: &bm_store::PublicationController,
 ) where
     S: bm_replay::ports::ReplayState,
-    E: bm_replay::driver::ReplayExecutor,
+    E: bm_replay::ports::TransactionExecutor<
+            Transaction = solana_transaction::versioned::VersionedTransaction,
+        >,
 {
     emit_oracle_metrics(oracle);
     ::metrics::counter!(bm_replay::metrics::REPLAY_VOTE_TIMESTAMP_NS)
@@ -2178,6 +2159,7 @@ fn classify_coordinator_exit(
                 CoordinatorError::AppliedDisconnected => {
                     "coordinator_selection_ack_link_disconnected"
                 }
+                CoordinatorError::AppliedFull => "coordinator_selection_ack_link_full",
                 CoordinatorError::OracleMismatch(_)
                 | CoordinatorError::OracleMismatchAndPoison { .. } => "bank_hash_mismatch",
                 CoordinatorError::EpochPublication(_)
@@ -2486,10 +2468,8 @@ mod service_supervision_tests {
     }
 
     #[test]
-    fn saturated_ack_link_retains_permits_and_is_shutdown_responsive() {
-        let collector = bm_metrics::Collector::default();
-        ::metrics::with_local_recorder(&collector, || {
-            let depth = ::metrics::gauge!(bm_shred::metrics::SELECTION_ACK_DEPTH_ITEMS);
+    fn saturated_ack_link_is_a_fatal_invariant_violation() {
+        ::metrics::with_local_recorder(&bm_metrics::Collector::default(), || {
             let disconnected_live = ::metrics::counter!(
                 bm_shred::metrics::SELECTION_ACK_DISCONNECTED,
                 "side" => "producer",
@@ -2500,44 +2480,20 @@ mod service_supervision_tests {
                 "side" => "producer",
                 "outcome" => "shutdown"
             );
-            let (tx, rx) = crossbeam_channel::bounded(1);
-            let budget = bm_replay::ports::ReplayByteBudget::new(2).unwrap();
-            tx.send(bm_replay::ports::ReplayApplied::new(
-                test_block(101, 1),
-                budget.try_reserve(1).unwrap(),
-            ))
-            .unwrap();
-            let exit = Arc::new(AtomicBool::new(false));
-            let worker_exit = exit.clone();
-            let worker_budget = budget.clone();
-            let worker = std::thread::spawn(move || {
+            let (tx, _rx) = crossbeam_channel::bounded(1);
+            tx.send(bm_replay::ports::ReplayApplied::new(test_block(101, 1)))
+                .unwrap();
+            assert!(matches!(
                 send_applied(
                     &tx,
-                    bm_replay::ports::ReplayApplied::new(
-                        test_block(102, 2),
-                        worker_budget.try_reserve(1).unwrap(),
-                    ),
-                    &worker_exit,
-                    &depth,
+                    bm_replay::ports::ReplayApplied::new(test_block(102, 2)),
+                    &AtomicBool::new(false),
                     &disconnected_live,
                     &disconnected_shutdown,
-                )
-            });
-            std::thread::sleep(Duration::from_millis(150));
-            assert_eq!(rx.len(), 1);
-            assert_eq!(budget.used(), 2);
-            assert!(!worker.is_finished());
-            exit.store(true, Ordering::Release);
-            assert!(!worker.join().unwrap().unwrap());
-            assert_eq!(budget.used(), 1);
-            drop(rx);
-            assert_eq!(budget.used(), 0);
+                ),
+                Err(CoordinatorError::AppliedFull)
+            ));
         });
-        let rendered = collector.render();
-        assert!(
-            rendered.contains("\nbm_selection_ack_depth_items 1\n"),
-            "{rendered}"
-        );
     }
 
     #[test]
@@ -2545,7 +2501,6 @@ mod service_supervision_tests {
         let collector = bm_metrics::Collector::default();
         ::metrics::with_local_recorder(&collector, || {
             for shutdown in [false, true] {
-                let depth = ::metrics::gauge!(bm_shred::metrics::SELECTION_ACK_DEPTH_ITEMS);
                 let disconnected_live = ::metrics::counter!(
                     bm_shred::metrics::SELECTION_ACK_DISCONNECTED,
                     "side" => "producer",
@@ -2558,21 +2513,15 @@ mod service_supervision_tests {
                 );
                 let (tx, rx) = crossbeam_channel::bounded(1);
                 drop(rx);
-                let budget = bm_replay::ports::ReplayByteBudget::new(1).unwrap();
                 let exit = AtomicBool::new(shutdown);
                 let result = send_applied(
                     &tx,
-                    bm_replay::ports::ReplayApplied::new(
-                        test_block(101, 1),
-                        budget.try_reserve(1).unwrap(),
-                    ),
+                    bm_replay::ports::ReplayApplied::new(test_block(101, 1)),
                     &exit,
-                    &depth,
                     &disconnected_live,
                     &disconnected_shutdown,
                 );
                 assert_eq!(result.is_err(), !shutdown);
-                assert_eq!(budget.used(), 0);
             }
         });
         let rendered = collector.render();
@@ -2734,8 +2683,8 @@ fn init_replay(
     if store.checkpoint_slot().is_some() {
         for section in [
             bm_replay::BLOCK_ID_CHECKPOINT_SECTION,
-            bm_replay::feed::ORACLE_CHECKPOINT_SECTION,
-            bm_replay::STAKES_CHECKPOINT_SECTION,
+            bm_replay::ORACLE_CHECKPOINT_SECTION,
+            bm_epoch::stakes::CHECKPOINT_SECTION,
             bm_replay::INFLATION_CHECKPOINT_SECTION,
             bm_replay::EPOCH_ARTIFACTS_CHECKPOINT_SECTION,
         ] {
@@ -2822,7 +2771,7 @@ fn init_replay(
     let epoch_end = epoch_schedule
         .get_first_slot_in_epoch(clock.epoch)
         .saturating_add(stats.slots_per_epoch);
-    let mut slot_pubkeys = leaders::slot_pubkeys_for_range(
+    let mut slot_pubkeys = bm_epoch::leaders::slot_pubkeys_for_range(
         &schedule,
         &epoch_schedule,
         clock.epoch,
@@ -2831,7 +2780,7 @@ fn init_replay(
     );
     // Full (identity + vote address) per-slot leaders for the replay fee path
     // (SIMD-0232 needs the leader's vote address); same schedules, same range.
-    let mut slot_leaders = leaders::slot_leaders_for_range(
+    let mut slot_leaders = bm_epoch::leaders::slot_leaders_for_range(
         &schedule,
         &epoch_schedule,
         clock.epoch,
@@ -2846,21 +2795,21 @@ fn init_replay(
     future_epochs.sort_unstable();
     for epoch in future_epochs {
         let slots_per_epoch = epoch_schedule.get_slots_in_epoch(epoch);
-        let (schedule, _) = leaders::build_from_epoch_stakes(
+        let (schedule, _) = bm_epoch::leaders::build_from_epoch_stakes(
             epoch,
             slots_per_epoch,
             &runtime_epoch_vote_stakes[&epoch],
         )?;
         let start = epoch_schedule.get_first_slot_in_epoch(epoch);
         let end = start.saturating_add(slots_per_epoch);
-        slot_pubkeys.extend(leaders::slot_pubkeys_for_range(
+        slot_pubkeys.extend(bm_epoch::leaders::slot_pubkeys_for_range(
             &schedule,
             &epoch_schedule,
             epoch,
             start,
             end,
         ));
-        slot_leaders.extend(leaders::slot_leaders_for_range(
+        slot_leaders.extend(bm_epoch::leaders::slot_leaders_for_range(
             &schedule,
             &epoch_schedule,
             epoch,
@@ -3025,11 +2974,11 @@ fn init_replay(
     };
 
     let stakes_cache = build_replay_stakes_cache(store, manifest_seed, extract_dir)?;
-    let stakes_checkpoint = store.checkpoint_section(bm_replay::STAKES_CHECKPOINT_SECTION);
+    let stakes_checkpoint = store.checkpoint_section(bm_epoch::stakes::CHECKPOINT_SECTION);
     if stakes_cache.is_none() && stakes_checkpoint.is_some() {
         return Err(format!(
             "checkpoint contains {} but the required stake-capture sidecar is absent",
-            bm_replay::STAKES_CHECKPOINT_SECTION,
+            bm_epoch::stakes::CHECKPOINT_SECTION,
         )
         .into());
     }
@@ -3045,7 +2994,7 @@ fn init_replay(
             "store carries a stake-capture sidecar and a resume checkpoint at slot {bank_slot}, \
              but the checkpoint lacks the required {} section — refusing the resume (re-extract \
              to recover)",
-            bm_replay::STAKES_CHECKPOINT_SECTION,
+            bm_epoch::stakes::CHECKPOINT_SECTION,
         )
         .into());
     }
@@ -3274,7 +3223,7 @@ fn build_replay_stakes_cache(
     store: &AccountsStore,
     manifest: &ManifestSeed,
     extract_dir: &std::path::Path,
-) -> Result<Option<Arc<bm_replay::ReplayStakesCache>>, String> {
+) -> Result<Option<Arc<bm_epoch::stakes::ReplayStakesCache>>, String> {
     let Some(captured) = bm_snapshot::load_stake_capture(extract_dir)
         .map_err(|error| format!("load extraction stake capture: {error:#}"))?
     else {
@@ -3286,7 +3235,7 @@ fn build_replay_stakes_cache(
         return Ok(None);
     };
 
-    let seed = bm_replay::ReplayStakesSeed {
+    let seed = bm_epoch::stakes::ReplayStakesSeed {
         vote_accounts: manifest.live_stakes.vote_accounts.clone(),
         stake_delegations: manifest.live_stakes.stake_delegations.clone(),
         unused: manifest.live_stakes.unused,
@@ -3295,7 +3244,7 @@ fn build_replay_stakes_cache(
     };
     let load_error = Mutex::new(None::<String>);
     let capture_fallbacks = AtomicU64::new(0);
-    let cache = bm_replay::ReplayStakesCache::from_seed(seed, |pubkey| {
+    let cache = bm_epoch::stakes::ReplayStakesCache::from_seed(seed, |pubkey| {
         if let Some(account) = captured.get(pubkey) {
             let expected = (account.av_index, account.offset);
             if store.base_location(pubkey) == Some(expected) {
@@ -3392,8 +3341,10 @@ fn build_leader_schedule(
     epoch_vote_stakes: &HashMap<Epoch, Vec<(Pubkey, u64, AccountSharedData)>>,
     clock: &Clock,
     epoch_schedule: &EpochSchedule,
-) -> Result<(LeaderSchedule, leaders::LeaderScheduleStats), Box<dyn std::error::Error + Send + Sync>>
-{
+) -> Result<
+    (LeaderSchedule, bm_epoch::leaders::LeaderScheduleStats),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     let slots_per_epoch = epoch_schedule.get_slots_in_epoch(clock.epoch);
 
     let Some(vote_stakes) = epoch_vote_stakes.get(&clock.epoch) else {
@@ -3411,7 +3362,7 @@ fn build_leader_schedule(
         vote_accounts = vote_stakes.len(),
         "leader schedule from snapshot epoch-stakes",
     );
-    Ok(leaders::build_from_epoch_stakes(
+    Ok(bm_epoch::leaders::build_from_epoch_stakes(
         clock.epoch,
         slots_per_epoch,
         vote_stakes,

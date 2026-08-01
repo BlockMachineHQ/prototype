@@ -22,7 +22,6 @@ kernel = [
     "dep:blake3",
     "dep:crossbeam-channel",
     "dep:metrics",
-    "dep:rand",
     "dep:rayon",
     "dep:serde",
     "dep:solana-compute-budget-program",
@@ -106,18 +105,13 @@ blake3 = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true, optional = true }
 metrics = { workspace = true, optional = true }
-rand = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 agave-precompiles = { workspace = true }
-# Local Collector for asserting fatal-path metric emission (Backlog #5) via
-# `metrics::with_local_recorder` — no global recorder, tests stay independent.
-bm-metrics = { workspace = true }
 solana-keypair = { workspace = true }
 solana-hash = { workspace = true, features = ["atomic"] }
 solana-signer = { workspace = true }
 solana-transaction = { workspace = true, features = ["verify"] }
-solana-transaction-error = { workspace = true }
