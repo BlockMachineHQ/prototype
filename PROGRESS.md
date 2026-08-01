@@ -11,8 +11,8 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 **Last updated:** 2026-08-01.
 
-**Componentized replay Phase 7A is locally complete; Phase 7 is not
-complete (2026-08-01).** Dependency-leaf `bm-epoch` now owns live stake/VAT
+**Componentized replay Phase 7A is locally complete and host-smoked; Phase 7 is
+not complete (2026-08-01).** Dependency-leaf `bm-epoch` now owns live stake/VAT
 state, pure ordered reward effects, leader derivation, and canonical generated
 artifact durability. Predecessor checkpoint/artifact bytes, nonzero reward order,
 artifact publication fault boundaries, and the integrated boundary/restart
@@ -21,6 +21,7 @@ fixture pass. Production still uses transitional forwarding adapters and
 gate passes 340 workspace tests plus strict lint, and the focused epoch tree has
 no bm, ledger, or SVM dependency ->
 [Phase 7A evidence](docs/reports/2026-08-01-componentized-replay-phase7a-epoch-domain.md),
+[host smoke](docs/reports/2026-08-01-componentized-replay-phase7a-host-smoke.md),
 [plan](docs/design/componentized-replay.md).
 
 **Componentized replay Phase 6 has passed final deterministic remediation, but is
@@ -139,7 +140,7 @@ solely in the **Promotion gates (wip → main)** matrix below.
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `a6d0682` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The full former `wip-epoch` Tower-era line is integrated; that branch/ref and worktree are retired.** Exact `a6d0682` matched 1004→1005, clean-reopened, then a fresh baseline exact-reconciled manifest-seeded 1006→1007. The latter run OOMed before its attended clean restart or generated/restored 1007→1008 target; checkpoint pressure and base-absent delta tombstones are now attributed for `wip-oom` implementation → [terminal OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md), Backlog #34/#36. |
-| `wip-mod` | this Phase 7A extraction change over `89e78e4` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Phase 7A epoch-domain extraction passes locally; Phase 7 is not complete.** Final deterministic Phase 6 remediation passes, but its fresh host run failed loud on disk exhaustion before replay, so P0-10 remains open → [Phase 7A](docs/reports/2026-08-01-componentized-replay-phase7a-epoch-domain.md), [Phase 6 ENOSPC](docs/reports/2026-08-01-componentized-replay-phase6-cold-enospc.md), Backlog #11/#37. |
+| `wip-mod` | `0855185` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Phase 7A epoch-domain extraction passes locally and startup/clean-reopen host smoke; Phase 7 is not complete.** Final deterministic Phase 6 remediation passes, but its fresh host run failed loud on disk exhaustion before replay, so P0-10 remains open → [Phase 7A](docs/reports/2026-08-01-componentized-replay-phase7a-epoch-domain.md), [host smoke](docs/reports/2026-08-01-componentized-replay-phase7a-host-smoke.md), Backlog #11/#37. |
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `archive/core-hardening` | `e6cfb84` | 4.1.1 | **Archived unmerged hardening reference.** Preserves the H0 design/status commit, H1a's six malformed-state regression tests, and the explicitly unvalidated H1b follow-on. No dedicated worktree; none of this work is included in `wip`. |
 | `archive/spec-replayer-attempt-1` | `f30f71d` | — | **Archived attempt 1.** Preserves the full stacked prototype: confirmed-stream milestone `c2934cd` plus 19 processed-replay/StakesCache experiment commits. Reference only; do not merge wholesale; salvage list in audit §6. |
@@ -147,8 +148,14 @@ solely in the **Promotion gates (wip → main)** matrix below.
 
 ## NOW
 
-**Phase 7A is locally ready for a short host startup/reopen smoke; no bm process
-is running (2026-08-01).** The final Phase 6 cold attempt streamed a fresh snapshot
+**Phase 7A passed its short host startup/reopen smoke; no bm process is running
+(2026-08-01).** Exact `0855185` opened an isolated schema-10 root, restored
+epoch-owned state/leaders, reached phase 5 twice, accepted repair responses with
+zero insert drops/prefetch faults/fatal flags, and clean-checkpointed twice. The
+stale fixture completed no block, so this is wiring/lifecycle evidence only ->
+[host smoke](docs/reports/2026-08-01-componentized-replay-phase7a-host-smoke.md).
+
+The final Phase 6 cold attempt streamed a fresh snapshot
 until the 341-GB disk runway exhausted at 62.9%; typed decode failure propagated
 nonzero before store publication, and its session roots were removed. The prior
 `wip-mod @ 7845aac` candidate passed an isolated startup and clean-reopen smoke. The
