@@ -12,7 +12,7 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 **Last updated:** 2026-08-01.
 
 **Componentized replay Phase 6 is a reviewed remediation candidate, not closed
-(2026-08-01; local deterministic evidence only).** Snapshot and checkpoint roots
+(2026-08-01; deterministic gates plus an isolated host startup/reopen smoke).** Snapshot and checkpoint roots
 now carry a complete Tower `BlockRef`; the coordinator validates parent slot and
 BlockId before kernel entry and persists the committed child identity. Fixed-FEC,
 cluster-version-qualified identity storage spills under RAM pressure, bounds one
@@ -33,8 +33,15 @@ selection/coordinator/vote-listener failures with fatal reasons. Raw lineage har
 remains execution-unverified, so P0-2 is explicitly open. The renewed local gate
 passes 312 workspace tests, focused ports/shred/binary checks, all-feature/all-target
 clippy `-D warnings`, rustfmt, dashboard JSON parsing, and `git diff --check`.
-Phase 6 and P0-10 remain open pending live duplicate-version evidence ->
-[evidence](docs/reports/2026-08-01-componentized-replay-phase6-block-identity.md),
+An exact `7845aac` remote binary opened an isolated schema-10 root, reached phase
+5 for a bounded 30-minute Jito/repair run, clean-checkpointed, reopened the base
+in 3.35 seconds, reached phase 5 again, and clean-checkpointed with no dirty or
+poison marker. Its stale snapshot was about 985k slots behind; repair did not
+complete the first child, so this proves startup/reopen/lifecycle behavior only.
+Phase 6 and P0-10 remain open pending executed, reconciled live slots and
+duplicate-version evidence ->
+[candidate evidence](docs/reports/2026-08-01-componentized-replay-phase6-block-identity.md),
+[host smoke](docs/reports/2026-08-01-componentized-replay-phase6-host-smoke.md),
 [plan](docs/design/componentized-replay.md).
 
 **Componentized replay has one compatibility kernel call seam, while focused ports
@@ -105,12 +112,25 @@ solely in the **Promotion gates (wip → main)** matrix below.
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `a6d0682` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The full former `wip-epoch` Tower-era line is integrated; that branch/ref and worktree are retired.** Exact `a6d0682` matched 1004→1005, clean-reopened, then a fresh baseline exact-reconciled manifest-seeded 1006→1007. The latter run OOMed before its attended clean restart or generated/restored 1007→1008 target; checkpoint pressure and base-absent delta tombstones are now attributed for `wip-oom` implementation → [terminal OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md), Backlog #34/#36. |
+| `wip-mod` | `7845aac` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Componentized-replay Phase 6 reviewed remediation candidate.** All deterministic gates pass; an isolated Jito/repair host smoke opened and clean-reopened schema 10 without a fatal condition, but the stale fixture did not replay a child. Phase 6/P0-10 and focused ports dependency isolation remain open → [host smoke](docs/reports/2026-08-01-componentized-replay-phase6-host-smoke.md), Backlog #11/#37. |
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `archive/core-hardening` | `e6cfb84` | 4.1.1 | **Archived unmerged hardening reference.** Preserves the H0 design/status commit, H1a's six malformed-state regression tests, and the explicitly unvalidated H1b follow-on. No dedicated worktree; none of this work is included in `wip`. |
 | `archive/spec-replayer-attempt-1` | `f30f71d` | — | **Archived attempt 1.** Preserves the full stacked prototype: confirmed-stream milestone `c2934cd` plus 19 processed-replay/StakesCache experiment commits. Reference only; do not merge wholesale; salvage list in audit §6. |
 | `archive/wip-wire` (tag) | `52b23b8` | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
+
+**The `wip-mod @ 7845aac` componentized-replay candidate passed an isolated
+startup and clean-reopen host smoke; no bm process is running (2026-08-01).** The
+exact binary `93c0249e…609e` opened schema 10 at snapshot bank `435527447`, reached
+phase 5 under Jito ingress, accepted repair responses without bounded-link drops
+or a fatal metric, and clean-checkpointed after approximately 30 minutes. It then
+reopened 510,576 append-vecs in 3.35 seconds, reached phase 5 again, and completed
+a second clean SIGINT checkpoint. The isolated root has a 105-byte `state.bin`
+and no dirty or poison marker. The live edge was about 985k slots ahead and repair
+did not complete the first child, so no slot executed and no duplicate-version,
+oracle, bank-hash, catch-up, tip-hold, or advanced-resume gate moved ->
+[host smoke](docs/reports/2026-08-01-componentized-replay-phase6-host-smoke.md).
 
 **Backlog #34's exact baseline cold control OOM-terminated on `ssh snapshot`
 (2026-07-25); no bm process is running.** Exact binary
@@ -695,7 +715,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 **Phase 3 — vote + canonical-chain inputs**
 - [ ] 9. Only verified/executed votes into fork choice (P0-2; verified gossip votes are now bounded/deferred and non-authoritative because they lack a Tower BlockId mapping, but raw execution-unverified descendant-block harvest remains the catch-up input)
 - [x] 10. Filter oracle votes by execution success (Agave `find_and_send_votes` parity; retained dataflow path)
-- [ ] 11. Block identity (slot + Tower last-data-shred Merkle root) through snapshot/checkpoint seed, identity-qualified FEC/window completion, exact-version fork choice, version-directed repair, replay lease/byte permit, acknowledgement, and prune (P0-10; remediated candidate passes local gates, not closed pending full review and live duplicate-version evidence)
+- [ ] 11. Block identity (slot + Tower last-data-shred Merkle root) through snapshot/checkpoint seed, identity-qualified FEC/window completion, exact-version fork choice, version-directed repair, replay lease/byte permit, acknowledgement, and prune (P0-10; remediated candidate passes local gates and isolated startup/clean-reopen smoke, not closed pending executed/reconciled live slots and duplicate-version evidence)
 - [ ] 12. Rename the gate's output (duplicate-confirmed-style latch, not `confirmed`)
 
 **Phase 4 — transaction admission (P0-3)**
@@ -897,14 +917,18 @@ non-blocking integration follow-ups; items 34–37 are active)**
   resource gaps that are now remediated with renewed local gates passing. The exact
   `ReplayBlock` now carries `solana-entry::Entry`, whose transitive runtime stack
   reopens the focused ports dependency gate until a lean exact wire-neutral entry
-  DTO replaces it. Phase 6 remains open pending live duplicate-version evidence. Current mutation
+  DTO replaces it. An isolated exact-binary host smoke passed schema-10 startup,
+  phase-5 composition, clean checkpoint, and clean reopen but executed no child
+  because its snapshot was about 985k slots stale. Phase 6 remains open pending
+  executed/reconciled live slots and duplicate-version evidence. Current mutation
   is not yet the target transactional kernel, and
   Backlog #36 remains open ->
   [plan](docs/design/componentized-replay.md),
   [Phase 0 evidence](docs/reports/2026-07-31-componentized-replay-phase0-characterization.md),
   [Phase 1-A evidence](docs/reports/2026-07-31-componentized-replay-phase1-epoch-leaf.md),
   [ports/kernel evidence](docs/reports/2026-07-31-componentized-replay-ports-kernel-shell.md),
-  [Phase 6 evidence](docs/reports/2026-08-01-componentized-replay-phase6-block-identity.md).
+  [Phase 6 candidate evidence](docs/reports/2026-08-01-componentized-replay-phase6-block-identity.md),
+  [Phase 6 host smoke](docs/reports/2026-08-01-componentized-replay-phase6-host-smoke.md).
 
 ## Promotion gates (wip → main)
 
