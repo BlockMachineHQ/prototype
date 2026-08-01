@@ -391,11 +391,12 @@ lib/
                          sysvars (incl. write-on-change LastRestartSlot) + advances the processor's (slot,epoch)
                          via new_from (bpf-loader slot assert).
     src/sysvars.rs       SlotSysvars — per-slot Clock/SlotHashes/recent_blockhashes, mirroring agave prepare_for_block_execution.
-    src/feed.rs          ReplayCoordinator — validates the selected block's parent slot + BlockId against its
-                          committed BlockRef, executes through the compatibility kernel, reconciles the oracle,
-                          composes the BlockRef checkpoint, accepts publication, then returns the permit-bearing
-                          exact acknowledgement. A slot failure or identity mismatch is fatal.
-                          Replay prepares/sanitizes the selected slot and executes only through the dataflow
+    src/kernel.rs        Public provenance-bound single-lineage ReplayKernel: preflight, resume after main-owned
+                         epoch publication, execute + logical apply, and exact typed acknowledgement. Main owns
+                         synchronous oracle/checkpoint/publisher ordering; wrong/stale lineage and slot failure are fatal.
+    src/feed.rs          Block verification and execution helpers used by the kernel; the old coordinator/feed body
+                         is compile-disabled transitional code scheduled for deletion in componentization Phase 10.
+                         Replay prepares/sanitizes the selected slot and executes only through the dataflow
                           scheduler. S1 (landed): spawns sig-verify + PoH
                          entry-hash chain (EntrySlice::verify) + verify_ticks (cumulative tick-height, handles
                          cluster-skipped slots) to OVERLAP execute, joined before freeze — fatal on failure.

@@ -15,6 +15,7 @@ jemalloc = ["dep:jemallocator"]
 bm-epoch = { workspace = true }
 bm-gossip = { workspace = true }
 bm-metrics = { workspace = true }
+bm-oracle = { workspace = true }
 bm-replay = { workspace = true, features = ["kernel"] }
 bm-svm = { workspace = true }
 bm-shred = { workspace = true }
@@ -46,6 +47,7 @@ clap = { workspace = true }
 # Decode → feed/collector SlotComplete channel handed across the spool hand-off.
 crossbeam-channel = { workspace = true }
 metrics = { workspace = true }
+rayon = { workspace = true }
 ctrlc = { workspace = true }
 dotenvy = { workspace = true }
 thiserror = { workspace = true }

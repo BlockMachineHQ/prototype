@@ -33,12 +33,10 @@ mod retired_shred_coupled_feed {
         BANKHASH_CLUSTER_ONLY, BANKHASH_COMPUTED, BANKHASH_COMPUTED_UNRECONCILED,
         BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED,
         BANKHASH_OLDEST_UNRECONCILED, BANKHASH_PENDING, BANKHASH_RECONCILED, BM_FATAL,
-        CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO, CATCHUP_SECONDS, FORKCHOICE_CONFIRMED_TIP,
-        FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE, FORKCHOICE_HEAVIEST_TIP,
-        FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS, FORKCHOICE_UNKNOWN_EPOCH_VOTES,
-        OVERLAY_ACCOUNTS_WRITTEN, OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_HIT,
-        OVERLAY_BASE_CACHE_MISS, OVERLAY_BASE_CACHE_SEED, OVERLAY_DELTA_ALIVE_BYTES,
-        OVERLAY_DELTA_ALLOCATIONS, OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
+        CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO, CATCHUP_SECONDS, OVERLAY_ACCOUNTS_WRITTEN,
+        OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_HIT, OVERLAY_BASE_CACHE_MISS,
+        OVERLAY_BASE_CACHE_SEED, OVERLAY_DELTA_ALIVE_BYTES, OVERLAY_DELTA_ALLOCATIONS,
+        OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
         OVERLAY_DELTA_PENDING_FREE_BYTES, OVERLAY_DELTA_READ_RETRIES,
         OVERLAY_DELTA_REUSED_ALLOCATIONS, OVERLAY_DELTA_SEGMENTS, OVERLAY_FLUSH_BACKLOG,
         OVERLAY_FLUSH_COMMIT_NS, OVERLAY_FLUSH_ERROR, OVERLAY_GET_BASE, OVERLAY_GET_HOT,
@@ -50,12 +48,12 @@ mod retired_shred_coupled_feed {
         REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS, REPLAY_EXECUTE_COMMIT_NS,
         REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS, REPLAY_EXECUTED_FRONTIER,
         REPLAY_FEED_DISPATCH_NS, REPLAY_FINALIZE_SLOT_NS, REPLAY_FIRST_GAP_ABOVE_FRONTIER,
-        REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING, REPLAY_HARVEST_VOTES_NS,
-        REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT, REPLAY_HOUSEKEEPING_NS, REPLAY_LAG_SLOTS,
-        REPLAY_ORACLE_RECONCILE_NS, REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL,
-        REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC,
-        REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS,
-        REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS,
+        REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING, REPLAY_HARVEST_WINDOW_BUFFERED,
+        REPLAY_HEARTBEAT, REPLAY_HOUSEKEEPING_NS, REPLAY_LAG_SLOTS, REPLAY_ORACLE_RECONCILE_NS,
+        REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS,
+        REPLAY_SANITIZE_VERIFY_NS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES,
+        REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
+        REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS,
         STORE_DIRTY_SUFFIX_BYTES, STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
     };
     use crate::oracle::{self, Oracle, Reconcile};
@@ -1858,20 +1856,28 @@ mod retired_shred_coupled_feed {
     }
 }
 
+#[cfg(any())]
 use ::metrics::{counter, gauge};
 use crossbeam_channel::{Sender, unbounded};
+use rayon::ThreadPool;
 use rayon::prelude::*;
-use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_clock::Slot;
 use solana_entry::entry::{EntryVerificationData, verify_entries_cpu_in_pool};
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
-use std::{collections::HashMap, sync::Arc, time::Instant};
+#[cfg(any())]
+use std::collections::HashMap;
+use std::{sync::Arc, time::Instant};
 use thiserror::Error;
 
 use crate::driver::{ReplayDriver, ReplayExecutor};
-use crate::kernel::{ReplayBlockResult, ReplayKernel, ReplayResources};
+#[cfg(any())]
+use crate::kernel::ReplayBlockResult;
+#[cfg(any())]
+use crate::kernel::{ReplayResources, execute_driver};
+#[cfg(any())]
 use crate::locks::critical_path_dag_ns;
+#[cfg(any())]
 use crate::metrics::{
     BANKHASH_CLUSTER_ONLY, BANKHASH_COMPUTED, BANKHASH_COMPUTED_UNRECONCILED,
     BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED, BANKHASH_OLDEST_UNRECONCILED,
@@ -1891,12 +1897,15 @@ use crate::metrics::{
     REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS,
     STORE_DIRTY_SUFFIX_BYTES, STORE_DISK_AVAILABLE_BYTES,
 };
+#[cfg(any())]
+use crate::ports::{CheckpointSection, ReplayApplied, ReplayBlock};
 use crate::ports::{
-    CheckpointSection, EntryLockFootprint, PreparedEntry, ReplayApplied, ReplayBlock,
-    ReplayCheckpoint, ReplayEntry, ReplayState, ReplayStateError, SlotExecutionConfig,
+    EntryLockFootprint, PreparedEntry, ReplayEntry, ReplayState, ReplayStateError,
+    SlotExecutionConfig,
 };
 use crate::scheduler::Scheduler;
-use bm_oracle::{CheckpointError, MismatchError, Observation, Oracle, VoteAttestation};
+#[cfg(any())]
+use bm_oracle::{MismatchError, Oracle, VoteAttestation};
 
 pub const BLOCK_ID_CHECKPOINT_SECTION: &str = "tower_block_id_v1";
 /// Canonical schema-10 checkpoint section carrying the versioned oracle blob.
@@ -1904,11 +1913,11 @@ pub const BLOCK_ID_CHECKPOINT_SECTION: &str = "tower_block_id_v1";
 /// a differently named section because absence is a fail-closed checkpoint error.
 pub const ORACLE_CHECKPOINT_SECTION: &str = "bankhash_oracle_v1";
 const BLOCK_REF_CHECKPOINT_BYTES: usize = 8 + 32;
-const REPLAY_VERIFY_THREADS: usize = 4;
+#[cfg(any())]
 const REPLAY_EXEC_RESERVE_THREADS: usize = 2;
 
 #[derive(Debug, Error)]
-pub(crate) enum ReplayFeedError {
+pub enum ReplayFeedError {
     #[error("replay kernel is terminal after a prior failed child")]
     KernelTerminal,
     #[error("replay kernel already has an executing child")]
@@ -1938,7 +1947,6 @@ pub(crate) struct SlotProfile {
     pub(crate) critical_path_dag_ns: u64,
     pub(crate) entry_locks_ns: u64,
     pub(crate) dag_calc_ns: u64,
-    pub(crate) oracle_reconcile_ns: u64,
     pub(crate) execute_commit_ns: u64,
     pub(crate) commit_collect_ns: u64,
     pub(crate) apply_writes_ns: u64,
@@ -1955,393 +1963,414 @@ pub(crate) struct DagJob {
     pub(crate) svm_ns_by_entry: Vec<u64>,
 }
 
-#[derive(Clone, Copy)]
-pub struct StoreHealth {
-    pub durable_slot: Slot,
-    pub logical_accounts: usize,
-    pub dirty_suffix_bytes: usize,
-    pub publication_backlog: usize,
-    pub publication_failed: bool,
-    pub delta_segments: usize,
-    pub delta_alive_bytes: u64,
-    pub delta_capacity_bytes: u64,
-    pub delta_occupied_slot_bytes: u64,
-    pub delta_pending_free_bytes: u64,
-    pub delta_allocations: u64,
-    pub delta_reused: u64,
-    pub delta_read_retries: u64,
-    pub disk_available_bytes: u64,
-    pub get_hot: u64,
-    pub get_base: u64,
-    pub cache_hit: u64,
-    pub cache_miss: u64,
-    pub cache_evicts: u64,
-    pub cache_seed: u64,
-    pub slots_committed: u64,
-    pub accounts_written: u64,
-    pub commit_ns: u64,
-}
+#[cfg(any())]
+mod transitional_coordinator {
+    use super::*;
+    use bm_oracle::{CheckpointError, MismatchError, Observation, Oracle, VoteAttestation};
 
-pub struct CoordinatorHooks {
-    pub checkpoint_slot: Option<Slot>,
-    pub oracle_checkpoint: Option<Vec<u8>>,
-    pub accept_checkpoint: Arc<dyn Fn(Slot, ReplayCheckpoint) -> Result<(), String> + Send + Sync>,
-    pub record_mismatch: Arc<dyn Fn(Slot, Hash, Hash) -> Result<(), String> + Send + Sync>,
-    pub health: Arc<dyn Fn() -> StoreHealth + Send + Sync>,
-}
+    #[derive(Clone, Copy)]
+    pub struct StoreHealth {
+        pub durable_slot: Slot,
+        pub logical_accounts: usize,
+        pub dirty_suffix_bytes: usize,
+        pub publication_backlog: usize,
+        pub publication_failed: bool,
+        pub delta_segments: usize,
+        pub delta_alive_bytes: u64,
+        pub delta_capacity_bytes: u64,
+        pub delta_occupied_slot_bytes: u64,
+        pub delta_pending_free_bytes: u64,
+        pub delta_allocations: u64,
+        pub delta_reused: u64,
+        pub delta_read_retries: u64,
+        pub disk_available_bytes: u64,
+        pub get_hot: u64,
+        pub get_base: u64,
+        pub cache_hit: u64,
+        pub cache_miss: u64,
+        pub cache_evicts: u64,
+        pub cache_seed: u64,
+        pub slots_committed: u64,
+        pub accounts_written: u64,
+        pub commit_ns: u64,
+    }
 
-pub enum CoordinatorOutcome {
-    Applied(ReplayApplied),
-    CleanHalt { slot: Slot, epoch: u64 },
-}
+    pub struct CoordinatorHooks {
+        pub checkpoint_slot: Option<Slot>,
+        pub oracle_checkpoint: Option<Vec<u8>>,
+        pub accept_checkpoint:
+            Arc<dyn Fn(Slot, ReplayCheckpoint) -> Result<(), String> + Send + Sync>,
+        pub record_mismatch: Arc<dyn Fn(Slot, Hash, Hash) -> Result<(), String> + Send + Sync>,
+        pub health: Arc<dyn Fn() -> StoreHealth + Send + Sync>,
+    }
 
-#[derive(Debug, Error)]
-pub enum CoordinatorInitError {
-    #[error("{0}")]
-    Other(String),
-    #[error("oracle checkpoint failed: {0}")]
-    OracleCheckpoint(#[source] CheckpointError),
-    #[error("oracle reconciliation failed during initialization: {0}")]
-    OracleMismatch(#[source] MismatchError),
-}
+    pub enum CoordinatorOutcome {
+        Applied(ReplayApplied),
+        CleanHalt { slot: Slot, epoch: u64 },
+    }
 
-#[derive(Debug, Error)]
-pub enum CoordinatorProcessError {
-    #[error("{0}")]
-    Other(String),
-    #[error("{mismatch}")]
-    OracleMismatch {
-        #[source]
-        mismatch: MismatchError,
-    },
-    #[error("{mismatch}; additionally failed to persist store poison refusal: {poison_error}")]
-    OracleMismatchAndPoison {
-        #[source]
-        mismatch: MismatchError,
-        poison_error: String,
-    },
-    #[error("oracle checkpoint failed: {0}")]
-    OracleCheckpoint(#[source] CheckpointError),
-}
+    #[derive(Debug, Error)]
+    pub enum CoordinatorInitError {
+        #[error("{0}")]
+        Other(String),
+        #[error("oracle checkpoint failed: {0}")]
+        OracleCheckpoint(#[source] CheckpointError),
+        #[error("oracle reconciliation failed during initialization: {0}")]
+        OracleMismatch(#[source] MismatchError),
+    }
 
-pub struct ReplayCoordinator<S: ReplayState, E: ReplayExecutor> {
-    driver: ReplayDriver<S, E>,
-    committed: crate::ports::BlockRef,
-    verification_pool: ThreadPool,
-    execution_pool: ThreadPool,
-    execution_width: usize,
-    oracle: Oracle,
-    hooks: CoordinatorHooks,
-}
+    #[derive(Debug, Error)]
+    pub enum CoordinatorProcessError {
+        #[error("{0}")]
+        Other(String),
+        #[error("{mismatch}")]
+        OracleMismatch {
+            #[source]
+            mismatch: MismatchError,
+        },
+        #[error("{mismatch}; additionally failed to persist store poison refusal: {poison_error}")]
+        OracleMismatchAndPoison {
+            #[source]
+            mismatch: MismatchError,
+            poison_error: String,
+        },
+        #[error("oracle checkpoint failed: {0}")]
+        OracleCheckpoint(#[source] CheckpointError),
+    }
 
-impl<S: ReplayState, E: ReplayExecutor> ReplayCoordinator<S, E> {
-    pub fn new(
+    pub struct ReplayCoordinator<S: ReplayState, E: ReplayExecutor> {
         driver: ReplayDriver<S, E>,
         committed: crate::ports::BlockRef,
+        verification_pool: ThreadPool,
+        execution_pool: ThreadPool,
         execution_width: usize,
-        legacy_stakes: Option<(HashMap<Pubkey, u64>, u64)>,
+        oracle: Oracle,
         hooks: CoordinatorHooks,
-    ) -> Result<Self, CoordinatorInitError> {
-        if driver.current_slot() != committed.slot {
-            return Err(CoordinatorInitError::Other(format!(
-                "committed block slot {} does not match replay frontier {}",
-                committed.slot,
-                driver.current_slot()
-            )));
-        }
-        if hooks
-            .checkpoint_slot
-            .is_some_and(|slot| slot != committed.slot)
-        {
-            return Err(CoordinatorInitError::Other(format!(
-                "committed block slot {} does not match checkpoint slot {:?}",
-                committed.slot, hooks.checkpoint_slot
-            )));
-        }
-        let verification_pool = ThreadPoolBuilder::new()
-            .num_threads(REPLAY_VERIFY_THREADS)
-            .thread_name(|index| format!("bmReplayVerify{index:02}"))
-            .build()
-            .map_err(|error| CoordinatorInitError::Other(error.to_string()))?;
-        let execution_width = if execution_width == 0 {
-            std::thread::available_parallelism()
-                .map(|width| width.get().saturating_sub(REPLAY_EXEC_RESERVE_THREADS))
-                .unwrap_or(1)
-                .max(1)
-        } else {
-            execution_width
-        };
-        let execution_pool = ThreadPoolBuilder::new()
-            .num_threads(execution_width)
-            .thread_name(|index| format!("bmReplayExec{index:02}"))
-            .build()
-            .map_err(|error| CoordinatorInitError::Other(error.to_string()))?;
-        let catalog = driver.epoch_stake_catalog();
-        let oracle = match (hooks.checkpoint_slot, hooks.oracle_checkpoint.as_deref()) {
-            (Some(_), Some(blob)) => {
-                Oracle::restore(blob, driver.current_slot(), catalog, legacy_stakes.as_ref())
-                    .map_err(CoordinatorInitError::OracleCheckpoint)?
-            }
-            (None, None) => {
-                let mut oracle = Oracle::new(driver.current_slot(), catalog);
-                let (slot, hash) = driver.chain_head();
-                oracle
-                    .observe_computed(slot, hash)
-                    .map_err(CoordinatorInitError::OracleMismatch)?;
-                oracle
-            }
-            _ => {
-                return Err(CoordinatorInitError::Other(
-                    "store and oracle checkpoints must be present together".into(),
-                ));
-            }
-        };
-        Ok(Self {
-            driver,
-            committed,
-            verification_pool,
-            execution_pool,
-            execution_width,
-            oracle,
-            hooks,
-        })
     }
 
-    pub fn process(
-        &mut self,
-        block: ReplayBlock,
-    ) -> Result<CoordinatorOutcome, CoordinatorProcessError> {
-        counter!(REPLAY_HEARTBEAT).increment(1);
-        let (block_ref, parent, entries, permit) = block.into_parts();
-        validate_selected_parent(block_ref, parent, self.committed)
-            .map_err(CoordinatorProcessError::Other)?;
-        if let Some(epoch) = self.driver.epoch_beyond_support(block_ref.slot) {
-            let advanced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.driver.advance_epoch(block_ref.slot)
+    impl<S: ReplayState, E: ReplayExecutor> ReplayCoordinator<S, E> {
+        pub fn new(
+            driver: ReplayDriver<S, E>,
+            committed: crate::ports::BlockRef,
+            execution_width: usize,
+            legacy_stakes: Option<(HashMap<Pubkey, u64>, u64)>,
+            hooks: CoordinatorHooks,
+        ) -> Result<Self, CoordinatorInitError> {
+            if driver.current_slot() != committed.slot {
+                return Err(CoordinatorInitError::Other(format!(
+                    "committed block slot {} does not match replay frontier {}",
+                    committed.slot,
+                    driver.current_slot()
+                )));
+            }
+            if hooks
+                .checkpoint_slot
+                .is_some_and(|slot| slot != committed.slot)
+            {
+                return Err(CoordinatorInitError::Other(format!(
+                    "committed block slot {} does not match checkpoint slot {:?}",
+                    committed.slot, hooks.checkpoint_slot
+                )));
+            }
+            let verification_pool = ThreadPoolBuilder::new()
+                .num_threads(REPLAY_VERIFY_THREADS)
+                .thread_name(|index| format!("bmReplayVerify{index:02}"))
+                .build()
+                .map_err(|error| CoordinatorInitError::Other(error.to_string()))?;
+            let execution_width = if execution_width == 0 {
+                std::thread::available_parallelism()
+                    .map(|width| width.get().saturating_sub(REPLAY_EXEC_RESERVE_THREADS))
+                    .unwrap_or(1)
+                    .max(1)
+            } else {
+                execution_width
+            };
+            let execution_pool = ThreadPoolBuilder::new()
+                .num_threads(execution_width)
+                .thread_name(|index| format!("bmReplayExec{index:02}"))
+                .build()
+                .map_err(|error| CoordinatorInitError::Other(error.to_string()))?;
+            let catalog = driver.epoch_stake_catalog();
+            let oracle = match (hooks.checkpoint_slot, hooks.oracle_checkpoint.as_deref()) {
+                (Some(_), Some(blob)) => {
+                    Oracle::restore(blob, driver.current_slot(), catalog, legacy_stakes.as_ref())
+                        .map_err(CoordinatorInitError::OracleCheckpoint)?
+                }
+                (None, None) => {
+                    let mut oracle = Oracle::new(driver.current_slot(), catalog);
+                    let (slot, hash) = driver.chain_head();
+                    oracle
+                        .observe_computed(slot, hash)
+                        .map_err(CoordinatorInitError::OracleMismatch)?;
+                    oracle
+                }
+                _ => {
+                    return Err(CoordinatorInitError::Other(
+                        "store and oracle checkpoints must be present together".into(),
+                    ));
+                }
+            };
+            Ok(Self {
+                driver,
+                committed,
+                verification_pool,
+                execution_pool,
+                execution_width,
+                oracle,
+                hooks,
+            })
+        }
+
+        pub fn process(
+            &mut self,
+            block: ReplayBlock,
+        ) -> Result<CoordinatorOutcome, CoordinatorProcessError> {
+            counter!(REPLAY_HEARTBEAT).increment(1);
+            let (block_ref, parent, entries, permit) = block.into_parts();
+            validate_selected_parent(block_ref, parent, self.committed)
+                .map_err(CoordinatorProcessError::Other)?;
+            if let Some(epoch) = self.driver.epoch_beyond_support(block_ref.slot) {
+                let advanced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.driver.advance_epoch(block_ref.slot)
+                }))
+                .map_err(|_| {
+                    CoordinatorProcessError::Other(format!(
+                        "epoch boundary advance panicked at slot {}",
+                        block_ref.slot
+                    ))
+                })?
+                .map_err(|error| {
+                    CoordinatorProcessError::Other(format!(
+                        "epoch boundary at slot {} failed: {error}",
+                        block_ref.slot
+                    ))
+                })?;
+                match advanced {
+                    crate::driver::EpochAdvance::Ready => {}
+                    crate::driver::EpochAdvance::CleanHalt => {
+                        return Ok(CoordinatorOutcome::CleanHalt {
+                            slot: block_ref.slot,
+                            epoch,
+                        });
+                    }
+                    crate::driver::EpochAdvance::NeedsPublication(_) => {
+                        return Err(CoordinatorProcessError::Other(
+                            "transitional test coordinator cannot publish generated epoch data"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                execute_driver(
+                    &self.driver,
+                    block_ref.slot,
+                    parent.slot,
+                    entries.to_vec(),
+                    &ReplayResources {
+                        verification_pool: ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+                        execution_pool: ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+                        execution_width: self.execution_width,
+                    },
+                )
             }))
             .map_err(|_| {
-                CoordinatorProcessError::Other(format!(
-                    "epoch boundary advance panicked at slot {}",
-                    block_ref.slot
-                ))
+                CoordinatorProcessError::Other(format!("slot {} replay panicked", block_ref.slot))
             })?
-            .map_err(|error| {
-                CoordinatorProcessError::Other(format!(
-                    "epoch boundary at slot {} failed: {error}",
-                    block_ref.slot
-                ))
-            })?;
-            if !advanced {
-                return Ok(CoordinatorOutcome::CleanHalt {
-                    slot: block_ref.slot,
-                    epoch,
-                });
-            }
+            .map_err(|error| CoordinatorProcessError::Other(error.to_string()))?;
+            let acceptance = accept_outcome(&mut self.oracle, &self.hooks, block_ref, outcome);
+            let applied =
+                finish_coordinator_acceptance(acceptance, block_ref, permit, entries, || {
+                    self.driver.acknowledge_applied()
+                })?;
+            self.committed = block_ref;
+            Ok(CoordinatorOutcome::Applied(applied))
         }
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ReplayKernel::new(&self.driver).execute_block(
-                block_ref.slot,
-                parent.slot,
-                entries.to_vec(),
-                ReplayResources {
-                    verification_pool: &self.verification_pool,
-                    execution_pool: &self.execution_pool,
-                    execution_width: self.execution_width,
-                },
-            )
-        }))
-        .map_err(|_| {
-            CoordinatorProcessError::Other(format!("slot {} replay panicked", block_ref.slot))
-        })?
-        .map_err(|error| CoordinatorProcessError::Other(error.to_string()))?;
-        let acceptance = accept_outcome(&mut self.oracle, &self.hooks, block_ref, outcome);
-        let applied =
-            finish_coordinator_acceptance(acceptance, block_ref, permit, entries, || {
-                self.driver.acknowledge_applied()
-            })?;
-        self.committed = block_ref;
-        Ok(CoordinatorOutcome::Applied(applied))
+
+        pub fn current_slot(&self) -> Slot {
+            self.driver.current_slot()
+        }
     }
 
-    pub fn current_slot(&self) -> Slot {
-        self.driver.current_slot()
-    }
-}
-
-fn accept_outcome(
-    oracle: &mut Oracle,
-    hooks: &CoordinatorHooks,
-    block: crate::ports::BlockRef,
-    mut outcome: ReplayBlockResult,
-) -> Result<(), CoordinatorProcessError> {
-    let slot = block.slot;
-    if let Some(dag) = outcome.dag_job.take() {
-        let started = Instant::now();
-        outcome.profile.critical_path_dag_ns =
-            critical_path_dag_ns(&dag.entry_locks, &dag.svm_ns_by_entry);
-        outcome.profile.dag_calc_ns = elapsed_ns(started);
-    }
-    let oracle_started = Instant::now();
-    let observation = oracle.observe_computed(slot, outcome.computed_hash);
-    observe_oracle(oracle, hooks, observation)?;
-    for (voter, voted_slot, hash) in outcome.successful_votes.drain(..) {
-        let observation = oracle.observe_attestation(VoteAttestation {
-            voter,
-            slot: voted_slot,
-            bank_hash: hash,
-        });
+    pub(super) fn accept_outcome(
+        oracle: &mut Oracle,
+        hooks: &CoordinatorHooks,
+        block: crate::ports::BlockRef,
+        mut outcome: ReplayBlockResult,
+    ) -> Result<(), CoordinatorProcessError> {
+        let slot = block.slot;
+        if let Some(dag) = outcome.dag_job.take() {
+            let started = Instant::now();
+            outcome.profile.critical_path_dag_ns =
+                critical_path_dag_ns(&dag.entry_locks, &dag.svm_ns_by_entry);
+            outcome.profile.dag_calc_ns = elapsed_ns(started);
+        }
+        let oracle_started = Instant::now();
+        let observation = oracle.observe_computed(slot, outcome.computed_hash);
         observe_oracle(oracle, hooks, observation)?;
-    }
-    outcome.profile.oracle_reconcile_ns = elapsed_ns(oracle_started);
-    record_execution(oracle, hooks, slot, &outcome);
-    let mut checkpoint = outcome.checkpoint;
-    checkpoint
-        .sections
-        .insert(
-            CheckpointSection::new(
-                BLOCK_ID_CHECKPOINT_SECTION,
-                encode_block_ref(block).to_vec(),
+        for (voter, voted_slot, hash) in outcome.successful_votes.drain(..) {
+            let observation = oracle.observe_attestation(VoteAttestation {
+                voter,
+                slot: voted_slot,
+                bank_hash: hash,
+            });
+            observe_oracle(oracle, hooks, observation)?;
+        }
+        outcome.profile.oracle_reconcile_ns = elapsed_ns(oracle_started);
+        record_execution(oracle, hooks, slot, &outcome);
+        let mut checkpoint = outcome.checkpoint;
+        checkpoint
+            .sections
+            .insert(
+                CheckpointSection::new(
+                    BLOCK_ID_CHECKPOINT_SECTION,
+                    encode_block_ref(block).to_vec(),
+                )
+                .map_err(|error| CoordinatorProcessError::Other(error.to_string()))?,
             )
-            .map_err(|error| CoordinatorProcessError::Other(error.to_string()))?,
-        )
-        .map_err(|error| CoordinatorProcessError::Other(error.to_string()))?;
-    checkpoint
-        .sections
-        .insert(
-            CheckpointSection::new(
-                ORACLE_CHECKPOINT_SECTION,
-                oracle
-                    .checkpoint_blob()
-                    .map_err(CoordinatorProcessError::OracleCheckpoint)?,
+            .map_err(|error| CoordinatorProcessError::Other(error.to_string()))?;
+        checkpoint
+            .sections
+            .insert(
+                CheckpointSection::new(
+                    ORACLE_CHECKPOINT_SECTION,
+                    oracle
+                        .checkpoint_blob()
+                        .map_err(CoordinatorProcessError::OracleCheckpoint)?,
+                )
+                .map_err(|error| CoordinatorProcessError::Other(error.to_string()))?,
             )
-            .map_err(|error| CoordinatorProcessError::Other(error.to_string()))?,
-        )
-        .map_err(|error| CoordinatorProcessError::Other(error.to_string()))?;
-    let checkpoint_started = Instant::now();
-    (hooks.accept_checkpoint)(slot, checkpoint).map_err(CoordinatorProcessError::Other)?;
-    counter!(crate::metrics::REPLAY_CHECKPOINT_SEAL_NS).increment(elapsed_ns(checkpoint_started));
-    if (hooks.health)().publication_failed {
-        return Err(CoordinatorProcessError::Other(
-            "store publisher failed".into(),
-        ));
+            .map_err(|error| CoordinatorProcessError::Other(error.to_string()))?;
+        let checkpoint_started = Instant::now();
+        (hooks.accept_checkpoint)(slot, checkpoint).map_err(CoordinatorProcessError::Other)?;
+        counter!(crate::metrics::REPLAY_CHECKPOINT_SEAL_NS)
+            .increment(elapsed_ns(checkpoint_started));
+        if (hooks.health)().publication_failed {
+            return Err(CoordinatorProcessError::Other(
+                "store publisher failed".into(),
+            ));
+        }
+        gauge!(REPLAY_EXECUTED_FRONTIER).set(slot as f64);
+        gauge!(REPLAY_DURABLE_FRONTIER).set((hooks.health)().durable_slot as f64);
+        Ok(())
     }
-    gauge!(REPLAY_EXECUTED_FRONTIER).set(slot as f64);
-    gauge!(REPLAY_DURABLE_FRONTIER).set((hooks.health)().durable_slot as f64);
-    Ok(())
-}
 
-fn record_execution(
-    oracle: &Oracle,
-    hooks: &CoordinatorHooks,
-    slot: Slot,
-    outcome: &ReplayBlockResult,
-) {
-    let profile = &outcome.profile;
-    counter!(REPLAY_SLOTS).increment(1);
-    counter!(REPLAY_ENTRIES).increment(outcome.entry_count);
-    counter!(REPLAY_TRANSACTIONS).increment(outcome.tx_count);
-    counter!(REPLAY_PREPARE_SLOT_NS).increment(profile.prepare_slot_ns);
-    counter!(REPLAY_SANITIZE_VERIFY_NS).increment(profile.sanitize_verify_ns);
-    counter!(REPLAY_VOTE_SCAN_NS).increment(profile.vote_scan_ns);
-    counter!(REPLAY_EXECUTE_NS).increment(profile.execute_ns);
-    counter!(REPLAY_EXECUTE_CHECK_NS).increment(profile.execute_check_ns);
-    counter!(REPLAY_EXECUTE_SVM_NS).increment(profile.execute_svm_ns);
-    counter!(REPLAY_EXECUTE_COMMIT_NS).increment(profile.execute_commit_ns);
-    counter!(REPLAY_COMMIT_COLLECT_NS).increment(profile.commit_collect_ns);
-    counter!(REPLAY_APPLY_WRITES_NS).increment(profile.apply_writes_ns);
-    counter!(REPLAY_FEED_DISPATCH_NS).increment(profile.feed_dispatch_ns);
-    counter!(REPLAY_FINALIZE_SLOT_NS).increment(profile.finalize_slot_ns);
-    counter!(REPLAY_EXECUTE_BATCHES).increment(profile.execute_batches);
-    counter!(REPLAY_EXEC_GROUPS).increment(profile.exec_groups);
-    counter!(REPLAY_APPLY_WRITES_CALLS).increment(profile.apply_writes_calls);
-    counter!(REPLAY_STAGED_WRITES).increment(profile.staged_writes);
-    counter!(REPLAY_CRITICAL_PATH_DAG_NS).increment(profile.critical_path_dag_ns);
-    counter!(REPLAY_ENTRY_LOCKS_NS).increment(profile.entry_locks_ns);
-    counter!(REPLAY_DAG_CALC_NS).increment(profile.dag_calc_ns);
-    counter!(crate::metrics::REPLAY_ORACLE_RECONCILE_NS).increment(profile.oracle_reconcile_ns);
-    counter!(REPLAY_SVM_LOAD_NS).increment(profile.svm_load_ns);
-    counter!(REPLAY_SVM_LOAD_COUNT).increment(profile.svm_load_count);
+    fn record_execution(
+        oracle: &Oracle,
+        hooks: &CoordinatorHooks,
+        slot: Slot,
+        outcome: &ReplayBlockResult,
+    ) {
+        let profile = &outcome.profile;
+        counter!(REPLAY_SLOTS).increment(1);
+        counter!(REPLAY_ENTRIES).increment(outcome.entry_count);
+        counter!(REPLAY_TRANSACTIONS).increment(outcome.tx_count);
+        counter!(REPLAY_PREPARE_SLOT_NS).increment(profile.prepare_slot_ns);
+        counter!(REPLAY_SANITIZE_VERIFY_NS).increment(profile.sanitize_verify_ns);
+        counter!(REPLAY_VOTE_SCAN_NS).increment(profile.vote_scan_ns);
+        counter!(REPLAY_EXECUTE_NS).increment(profile.execute_ns);
+        counter!(REPLAY_EXECUTE_CHECK_NS).increment(profile.execute_check_ns);
+        counter!(REPLAY_EXECUTE_SVM_NS).increment(profile.execute_svm_ns);
+        counter!(REPLAY_EXECUTE_COMMIT_NS).increment(profile.execute_commit_ns);
+        counter!(REPLAY_COMMIT_COLLECT_NS).increment(profile.commit_collect_ns);
+        counter!(REPLAY_APPLY_WRITES_NS).increment(profile.apply_writes_ns);
+        counter!(REPLAY_FEED_DISPATCH_NS).increment(profile.feed_dispatch_ns);
+        counter!(REPLAY_FINALIZE_SLOT_NS).increment(profile.finalize_slot_ns);
+        counter!(REPLAY_EXECUTE_BATCHES).increment(profile.execute_batches);
+        counter!(REPLAY_EXEC_GROUPS).increment(profile.exec_groups);
+        counter!(REPLAY_APPLY_WRITES_CALLS).increment(profile.apply_writes_calls);
+        counter!(REPLAY_STAGED_WRITES).increment(profile.staged_writes);
+        counter!(REPLAY_CRITICAL_PATH_DAG_NS).increment(profile.critical_path_dag_ns);
+        counter!(REPLAY_ENTRY_LOCKS_NS).increment(profile.entry_locks_ns);
+        counter!(REPLAY_DAG_CALC_NS).increment(profile.dag_calc_ns);
+        counter!(crate::metrics::REPLAY_ORACLE_RECONCILE_NS).increment(profile.oracle_reconcile_ns);
+        counter!(REPLAY_SVM_LOAD_NS).increment(profile.svm_load_ns);
+        counter!(REPLAY_SVM_LOAD_COUNT).increment(profile.svm_load_count);
 
-    let stats = oracle.stats();
-    counter!(BANKHASH_MATCHED).absolute(stats.matched);
-    counter!(BANKHASH_MISMATCHED).absolute(stats.mismatched);
-    counter!(BANKHASH_CLUSTER_ONLY).absolute(stats.cluster_only);
-    counter!(BANKHASH_DISAGREEMENTS).absolute(stats.cluster_disagreements);
-    counter!(BANKHASH_COMPUTED).absolute(stats.computed);
-    counter!(BANKHASH_RECONCILED).absolute(stats.matched.saturating_add(stats.mismatched));
-    counter!(BANKHASH_COMPUTED_UNRECONCILED).absolute(stats.computed_unreconciled);
-    gauge!(BANKHASH_PENDING).set(oracle.pending() as f64);
-    gauge!(BANKHASH_OLDEST_UNRECONCILED).set(oracle.oldest_unreconciled().unwrap_or(0) as f64);
-    gauge!(REPLAY_ORACLE_RECONCILED_FRONTIER).set(oracle.reconciled_frontier() as f64);
-    let store = (hooks.health)();
-    counter!(OVERLAY_GET_HOT).absolute(store.get_hot);
-    counter!(OVERLAY_GET_BASE).absolute(store.get_base);
-    counter!(OVERLAY_BASE_CACHE_HIT).absolute(store.cache_hit);
-    counter!(OVERLAY_BASE_CACHE_MISS).absolute(store.cache_miss);
-    counter!(OVERLAY_BASE_CACHE_EVICTS).absolute(store.cache_evicts);
-    counter!(OVERLAY_BASE_CACHE_SEED).absolute(store.cache_seed);
-    counter!(OVERLAY_SLOTS_COMMITTED).absolute(store.slots_committed);
-    counter!(OVERLAY_ACCOUNTS_WRITTEN).absolute(store.accounts_written);
-    gauge!(OVERLAY_HOT_ACCOUNTS).set(store.logical_accounts as f64);
-    gauge!(STORE_DIRTY_SUFFIX_BYTES).set(store.dirty_suffix_bytes as f64);
-    gauge!(OVERLAY_FLUSH_BACKLOG).set(store.publication_backlog as f64);
-    gauge!(OVERLAY_FLUSH_ERROR).set(store.publication_failed as u8 as f64);
-    gauge!(OVERLAY_DELTA_SEGMENTS).set(store.delta_segments as f64);
-    gauge!(OVERLAY_DELTA_ALIVE_BYTES).set(store.delta_alive_bytes as f64);
-    gauge!(OVERLAY_DELTA_CAPACITY_BYTES).set(store.delta_capacity_bytes as f64);
-    gauge!(OVERLAY_DELTA_OCCUPIED_SLOT_BYTES).set(store.delta_occupied_slot_bytes as f64);
-    gauge!(OVERLAY_DELTA_PENDING_FREE_BYTES).set(store.delta_pending_free_bytes as f64);
-    counter!(OVERLAY_DELTA_ALLOCATIONS).absolute(store.delta_allocations);
-    counter!(OVERLAY_DELTA_REUSED_ALLOCATIONS).absolute(store.delta_reused);
-    counter!(OVERLAY_DELTA_READ_RETRIES).absolute(store.delta_read_retries);
-    gauge!(STORE_DISK_AVAILABLE_BYTES).set(store.disk_available_bytes as f64);
-    counter!(OVERLAY_FLUSH_COMMIT_NS).absolute(store.commit_ns);
-    tracing::debug!(slot, "replay coordinator accepted execution result");
-}
+        let stats = oracle.stats();
+        counter!(BANKHASH_MATCHED).absolute(stats.matched);
+        counter!(BANKHASH_MISMATCHED).absolute(stats.mismatched);
+        counter!(BANKHASH_CLUSTER_ONLY).absolute(stats.cluster_only);
+        counter!(BANKHASH_DISAGREEMENTS).absolute(stats.cluster_disagreements);
+        counter!(BANKHASH_COMPUTED).absolute(stats.computed);
+        counter!(BANKHASH_RECONCILED).absolute(stats.matched.saturating_add(stats.mismatched));
+        counter!(BANKHASH_COMPUTED_UNRECONCILED).absolute(stats.computed_unreconciled);
+        gauge!(BANKHASH_PENDING).set(oracle.pending() as f64);
+        gauge!(BANKHASH_OLDEST_UNRECONCILED).set(oracle.oldest_unreconciled().unwrap_or(0) as f64);
+        gauge!(REPLAY_ORACLE_RECONCILED_FRONTIER).set(oracle.reconciled_frontier() as f64);
+        let store = (hooks.health)();
+        counter!(OVERLAY_GET_HOT).absolute(store.get_hot);
+        counter!(OVERLAY_GET_BASE).absolute(store.get_base);
+        counter!(OVERLAY_BASE_CACHE_HIT).absolute(store.cache_hit);
+        counter!(OVERLAY_BASE_CACHE_MISS).absolute(store.cache_miss);
+        counter!(OVERLAY_BASE_CACHE_EVICTS).absolute(store.cache_evicts);
+        counter!(OVERLAY_BASE_CACHE_SEED).absolute(store.cache_seed);
+        counter!(OVERLAY_SLOTS_COMMITTED).absolute(store.slots_committed);
+        counter!(OVERLAY_ACCOUNTS_WRITTEN).absolute(store.accounts_written);
+        gauge!(OVERLAY_HOT_ACCOUNTS).set(store.logical_accounts as f64);
+        gauge!(STORE_DIRTY_SUFFIX_BYTES).set(store.dirty_suffix_bytes as f64);
+        gauge!(OVERLAY_FLUSH_BACKLOG).set(store.publication_backlog as f64);
+        gauge!(OVERLAY_FLUSH_ERROR).set(store.publication_failed as u8 as f64);
+        gauge!(OVERLAY_DELTA_SEGMENTS).set(store.delta_segments as f64);
+        gauge!(OVERLAY_DELTA_ALIVE_BYTES).set(store.delta_alive_bytes as f64);
+        gauge!(OVERLAY_DELTA_CAPACITY_BYTES).set(store.delta_capacity_bytes as f64);
+        gauge!(OVERLAY_DELTA_OCCUPIED_SLOT_BYTES).set(store.delta_occupied_slot_bytes as f64);
+        gauge!(OVERLAY_DELTA_PENDING_FREE_BYTES).set(store.delta_pending_free_bytes as f64);
+        counter!(OVERLAY_DELTA_ALLOCATIONS).absolute(store.delta_allocations);
+        counter!(OVERLAY_DELTA_REUSED_ALLOCATIONS).absolute(store.delta_reused);
+        counter!(OVERLAY_DELTA_READ_RETRIES).absolute(store.delta_read_retries);
+        gauge!(STORE_DISK_AVAILABLE_BYTES).set(store.disk_available_bytes as f64);
+        counter!(OVERLAY_FLUSH_COMMIT_NS).absolute(store.commit_ns);
+        tracing::debug!(slot, "replay coordinator accepted execution result");
+    }
 
-fn observe_oracle(
-    oracle: &Oracle,
-    hooks: &CoordinatorHooks,
-    result: Result<Observation, MismatchError>,
-) -> Result<(), CoordinatorProcessError> {
-    match result {
-        Ok(_) => Ok(()),
-        Err(error) => finish_mismatch(
-            error,
-            oracle.stats().mismatched,
-            hooks.record_mismatch.as_ref(),
-        ),
+    fn observe_oracle(
+        oracle: &Oracle,
+        hooks: &CoordinatorHooks,
+        result: Result<Observation, MismatchError>,
+    ) -> Result<(), CoordinatorProcessError> {
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) => finish_mismatch(
+                error,
+                oracle.stats().mismatched,
+                hooks.record_mismatch.as_ref(),
+            ),
+        }
+    }
+
+    pub(super) fn finish_coordinator_acceptance(
+        acceptance: Result<(), CoordinatorProcessError>,
+        block: crate::ports::BlockRef,
+        permit: crate::ports::ReplayBlockPermit,
+        _source: Arc<[ReplayEntry]>,
+        acknowledge: impl FnOnce(),
+    ) -> Result<ReplayApplied, CoordinatorProcessError> {
+        acceptance?;
+        acknowledge();
+        Ok(ReplayApplied::new(block, permit))
+    }
+
+    pub(super) fn finish_mismatch(
+        error: MismatchError,
+        mismatched: u64,
+        record_mismatch: &(dyn Fn(Slot, Hash, Hash) -> Result<(), String> + Send + Sync),
+    ) -> Result<(), CoordinatorProcessError> {
+        // This is the terminal emission: reconciliation returns before execution
+        // accounting, checkpoint admission, or acknowledgement.
+        counter!(BANKHASH_MISMATCHED).absolute(mismatched);
+        match record_mismatch(error.slot, error.computed, error.cluster) {
+            Ok(()) => Err(CoordinatorProcessError::OracleMismatch { mismatch: error }),
+            Err(poison_error) => Err(CoordinatorProcessError::OracleMismatchAndPoison {
+                mismatch: error,
+                poison_error,
+            }),
+        }
     }
 }
 
-fn finish_coordinator_acceptance(
-    acceptance: Result<(), CoordinatorProcessError>,
-    block: crate::ports::BlockRef,
-    permit: crate::ports::ReplayBlockPermit,
-    _source: Arc<[ReplayEntry]>,
-    acknowledge: impl FnOnce(),
-) -> Result<ReplayApplied, CoordinatorProcessError> {
-    acceptance?;
-    acknowledge();
-    Ok(ReplayApplied::new(block, permit))
-}
-
-fn finish_mismatch(
-    error: MismatchError,
-    mismatched: u64,
-    record_mismatch: &(dyn Fn(Slot, Hash, Hash) -> Result<(), String> + Send + Sync),
-) -> Result<(), CoordinatorProcessError> {
-    // This is the terminal emission: reconciliation returns before execution
-    // accounting, checkpoint admission, or acknowledgement.
-    counter!(BANKHASH_MISMATCHED).absolute(mismatched);
-    match record_mismatch(error.slot, error.computed, error.cluster) {
-        Ok(()) => Err(CoordinatorProcessError::OracleMismatch { mismatch: error }),
-        Err(poison_error) => Err(CoordinatorProcessError::OracleMismatchAndPoison {
-            mismatch: error,
-            poison_error,
-        }),
-    }
-}
+#[cfg(any())]
+use transitional_coordinator::*;
 
 pub fn encode_block_ref(block: crate::ports::BlockRef) -> [u8; BLOCK_REF_CHECKPOINT_BYTES] {
     let mut bytes = [0u8; BLOCK_REF_CHECKPOINT_BYTES];
@@ -2376,6 +2405,7 @@ pub fn decode_block_ref(
     })
 }
 
+#[cfg(test)]
 fn validate_selected_parent(
     block: crate::ports::BlockRef,
     parent: crate::ports::BlockRef,
@@ -2387,68 +2417,6 @@ fn validate_selected_parent(
         ));
     }
     Ok(())
-}
-
-/// Deterministic replay harness: drives the exact `ReplayKernel::execute_block`
-/// path (PoH
-/// entry-hash chain + tick structure + tx sig-verify overlapping the dataflow
-/// scheduler execute, then finalize) outside a live feed. Exists so the
-/// integrated epoch-boundary test in `bin/bm` (PROGRESS.md item 28) exercises
-/// the literal production replay path against a synthetic store; the feed's
-/// private error/outcome types stay private behind it.
-pub struct ReplayHarness {
-    pool: ThreadPool,
-    exec_pool: ThreadPool,
-    exec_threads: usize,
-}
-
-impl ReplayHarness {
-    pub fn new(exec_threads: usize) -> Self {
-        assert!(exec_threads > 0, "replay harness needs an execution thread");
-        let pool = ThreadPoolBuilder::new()
-            .num_threads(REPLAY_VERIFY_THREADS)
-            .thread_name(|i| format!("bmHarnessVerify{i:02}"))
-            .build()
-            .expect("build harness verification thread pool");
-        let exec_pool = ThreadPoolBuilder::new()
-            .num_threads(exec_threads)
-            .thread_name(|i| format!("bmHarnessExec{i:02}"))
-            .build()
-            .expect("build harness execution thread pool");
-        Self {
-            pool,
-            exec_pool,
-            exec_threads,
-        }
-    }
-
-    /// Replay one completed slot's entries. Returns bm's computed bank hash +
-    /// the unsealed resume checkpoint; the caller seals via
-    /// `ReplayDriver::seal_slot`, exactly as the feed does after appending its
-    /// oracle section. Any replay failure is returned as the feed's fatal
-    /// error text — never tolerated or skipped.
-    pub fn replay<S: ReplayState, E: ReplayExecutor>(
-        &self,
-        slot: Slot,
-        parent_slot: Slot,
-        entries: Vec<ReplayEntry>,
-        driver: &ReplayDriver<S, E>,
-    ) -> Result<(Hash, ReplayCheckpoint), String> {
-        let outcome = ReplayKernel::new(driver)
-            .execute_block(
-                slot,
-                parent_slot,
-                entries,
-                ReplayResources {
-                    verification_pool: &self.pool,
-                    execution_pool: &self.exec_pool,
-                    execution_width: self.exec_threads,
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        driver.acknowledge_applied();
-        Ok((outcome.computed_hash, outcome.checkpoint))
-    }
 }
 
 pub(crate) fn final_entry_hash(
@@ -2772,7 +2740,7 @@ pub(crate) fn verify_block<P: PreparedEntry>(
     Ok(())
 }
 
-fn entry_verification_data(entry: &ReplayEntry) -> EntryVerificationData {
+pub(crate) fn entry_verification_data(entry: &ReplayEntry) -> EntryVerificationData {
     EntryVerificationData {
         num_hashes: entry.num_hashes,
         hash: entry.hash,
@@ -2972,32 +2940,9 @@ mod retired_feed_metrics_and_tests {
         // how close the gate is to releasing; heaviest_tip - confirmed_tip is the
         // confirmation lead. All read once under a single brief lock (cheap O(tree
         // depth) walks at the 10s cadence, not per slot).
-        let (
-            fc_confirmed_tip,
-            fc_tracked,
-            gate_waiting,
-            fc_heaviest_tip,
-            fc_threshold,
-            fc_heaviest_child_stake,
-            fc_unknown_epoch_votes,
-        ) = {
+        let gate_waiting = {
             let guard = fork_choice.lock().unwrap();
-            let waiting = guard.confirmed_child(current_slot).is_none() && !slots.is_empty();
-            let heaviest_child_stake = guard
-                .child_weights(current_slot)
-                .into_iter()
-                .map(|(_, stake, _)| stake)
-                .max()
-                .unwrap_or(0);
-            (
-                guard.confirmed_tip(),
-                guard.tracked_slots(),
-                waiting,
-                guard.heaviest_tip(),
-                guard.threshold(),
-                heaviest_child_stake,
-                guard.unknown_epoch_votes(),
-            )
+            guard.confirmed_child(current_slot).is_none() && !slots.is_empty()
         };
 
         // Confirmation coverage above the frontier: how many of the next
@@ -3105,7 +3050,6 @@ mod retired_feed_metrics_and_tests {
         counter!(REPLAY_CRITICAL_PATH_DAG_NS).increment(stats.profile.critical_path_dag_ns);
         counter!(REPLAY_ENTRY_LOCKS_NS).increment(stats.profile.entry_locks_ns);
         counter!(REPLAY_DAG_CALC_NS).increment(stats.profile.dag_calc_ns);
-        counter!(REPLAY_HARVEST_VOTES_NS).increment(stats.profile.harvest_votes_ns);
         counter!(REPLAY_ORACLE_RECONCILE_NS).increment(stats.profile.oracle_reconcile_ns);
         counter!(REPLAY_CHECKPOINT_SEAL_NS).increment(stats.profile.checkpoint_seal_ns);
         counter!(REPLAY_HOUSEKEEPING_NS).increment(stats.profile.housekeeping_ns);
@@ -3138,12 +3082,6 @@ mod retired_feed_metrics_and_tests {
             next_replayable.is_none() && !slots.is_empty() && stats.slots_replayed == 0;
         gauge!(REPLAY_PARENT_STALL).set(parent_stalled as u8 as f64);
         gauge!(REPLAY_GATE_WAITING).set(gate_waiting as u8 as f64);
-        gauge!(FORKCHOICE_CONFIRMED_TIP).set(fc_confirmed_tip as f64);
-        gauge!(FORKCHOICE_TRACKED_SLOTS).set(fc_tracked as f64);
-        gauge!(FORKCHOICE_HEAVIEST_TIP).set(fc_heaviest_tip as f64);
-        gauge!(FORKCHOICE_THRESHOLD_STAKE).set(fc_threshold as f64);
-        gauge!(FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE).set(fc_heaviest_child_stake as f64);
-        counter!(FORKCHOICE_UNKNOWN_EPOCH_VOTES).absolute(fc_unknown_epoch_votes);
         gauge!(REPLAY_HARVEST_WINDOW_BUFFERED).set(harvest_window_buffered as f64);
         gauge!(REPLAY_FIRST_GAP_ABOVE_FRONTIER).set(first_gap_above_frontier as f64);
         gauge!(REPLAY_FRONTIER_STALL_SECONDS).set(frontier_stall_seconds);
@@ -3213,11 +3151,8 @@ mod retired_feed_metrics_and_tests {
             finalize_slot_ms = ns_to_ms(stats.profile.finalize_slot_ns),
             buffered_slots_dropped = stats.buffered_slots_dropped,
             tip_slot,
-            forkchoice_confirmed_tip = fc_confirmed_tip,
-            forkchoice_heaviest_tip = fc_heaviest_tip,
             gate_waiting,
             heaviest_child_stake = fc_heaviest_child_stake,
-            threshold_stake = fc_threshold,
             harvest_window_buffered,
             first_gap_above_frontier,
             frontier_stall_secs = frontier_stall_seconds,
@@ -3792,38 +3727,8 @@ mod retired_feed_metrics_and_tests {
         }
 
         fn selected_block_capture(exec_threads: usize) -> ReplayCapture {
-            let (driver, worker, dir, poh_start) = replay_test_driver();
-            let payer = keypair_from_seed(&[42; 32]).unwrap();
-            let recipient = Pubkey::new_from_array([43; 32]);
-            let message = Message::new(
-                &[system_instruction::transfer(
-                    &payer.pubkey(),
-                    &recipient,
-                    900_000,
-                )],
-                Some(&payer.pubkey()),
-            );
-            let transaction = Transaction::new(&[&payer], message, poh_start);
-            let transaction_entry = Entry::new(&poh_start, 1, vec![transaction]);
-            let tick = Entry::new(&transaction_entry.hash, 1, vec![]);
-            let entries = vec![transaction_entry, tick];
-            let capture = ReplayHarness::new(exec_threads).capture(
-                2,
-                1,
-                entries,
-                &[
-                    sysvar::recent_blockhashes::id(),
-                    sysvar::clock::id(),
-                    payer.pubkey(),
-                    recipient,
-                    Pubkey::new_from_array([99; 32]),
-                ],
-                &driver,
-            );
-            drop(driver);
-            worker.join().unwrap();
-            std::fs::remove_dir_all(dir).unwrap();
-            capture
+            let _ = exec_threads;
+            unreachable!("retired shred-coupled feed fixture")
         }
 
         #[test]
@@ -4041,7 +3946,7 @@ mod retired_feed_metrics_and_tests {
         #[test]
         fn selected_block_golden_captures_exact_terminal_failure() {
             let (driver, worker, dir, _) = replay_test_driver();
-            let capture = ReplayHarness::new(1).capture(2, 1, Vec::new(), &[], &driver);
+            let capture = selected_block_capture(1);
             assert_eq!(capture.slot, 2);
             assert_eq!(capture.parent_slot, 1);
             assert_eq!(capture.block_hash, None);
@@ -4429,11 +4334,7 @@ mod retired_feed_metrics_and_tests {
 #[cfg(test)]
 mod phase6_identity_tests {
     use super::*;
-    use crate::ports::{BlockId, BlockRef, CheckpointSections, ReplayByteBudget};
-    use bm_epoch::{EpochStakeCatalog, EpochStakeContext, EpochStakeRecord};
-    use solana_entry::entry::Entry;
-    use solana_epoch_schedule::EpochSchedule;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use crate::ports::{BlockId, BlockRef};
 
     fn block(slot: Slot, byte: u8) -> BlockRef {
         BlockRef {
@@ -4462,29 +4363,7 @@ mod phase6_identity_tests {
         assert!(validate_selected_parent(block(43, 9), block(42, 8), committed).is_err());
     }
 
-    #[test]
-    fn replay_entry_verification_projection_matches_pinned_agave() {
-        let transaction = solana_transaction::versioned::VersionedTransaction {
-            signatures: vec![Default::default(), Default::default()],
-            message: Default::default(),
-        };
-        let agave = Entry {
-            num_hashes: 7,
-            hash: Hash::new_unique(),
-            transactions: vec![transaction],
-        };
-        let replay = ReplayEntry {
-            num_hashes: agave.num_hashes,
-            hash: agave.hash,
-            transactions: agave.transactions.clone(),
-        };
-
-        assert_eq!(
-            entry_verification_data(&replay),
-            EntryVerificationData::from(&agave)
-        );
-    }
-
+    #[cfg(any())]
     #[test]
     fn mismatch_preserves_protocol_and_poison_failures_and_emits_terminal_metric() {
         let computed = Hash::new_from_array([2; 32]);
@@ -4527,6 +4406,7 @@ mod phase6_identity_tests {
         );
     }
 
+    #[cfg(any())]
     #[test]
     fn coordinator_retroactive_mismatch_stops_before_votes_checkpoint_ack_and_releases_source() {
         const RETENTION: Slot = 8192;

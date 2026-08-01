@@ -89,6 +89,22 @@ pub const SELECTION_ACK_DEPTH_ITEMS: &str = "bm_selection_ack_depth_items";
 pub const SELECTION_ACK_DISCONNECTED: &str = "bm_selection_ack_disconnected_total";
 pub const IDENTITY_RESIDENT_BYTES: &str = "bm_identity_resident_bytes";
 pub const IDENTITY_SPILLED_BYTES: &str = "bm_identity_spilled_bytes";
+pub const FORKCHOICE_CONFIRMED_TIP: &str = "bm_forkchoice_confirmed_tip";
+pub const FORKCHOICE_TRACKED_SLOTS: &str = "bm_forkchoice_tracked_slots";
+pub const FORKCHOICE_HEAVIEST_TIP: &str = "bm_forkchoice_heaviest_tip";
+pub const FORKCHOICE_THRESHOLD_STAKE: &str = "bm_forkchoice_threshold_stake";
+pub const FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE: &str =
+    "bm_forkchoice_heaviest_child_subtree_stake";
+pub const FORKCHOICE_UNKNOWN_EPOCH_VOTES: &str = "bm_forkchoice_unknown_epoch_votes_total";
+pub const REPLAY_HARVEST_VOTES_NS: &str = "bm_replay_harvest_votes_ns_total";
+pub const REPLAY_BUFFERED_SLOTS: &str = "bm_replay_buffered_slots";
+pub const REPLAY_PARENT_STALL: &str = "bm_replay_parent_stall";
+pub const REPLAY_GATE_WAITING: &str = "bm_replay_gate_waiting";
+pub const REPLAY_HARVEST_WINDOW_BUFFERED: &str = "bm_replay_harvest_window_buffered";
+pub const REPLAY_FIRST_GAP_ABOVE_FRONTIER: &str = "bm_replay_first_gap_above_frontier";
+pub const REPLAY_FRONTIER_STALL_SECONDS: &str = "bm_replay_frontier_stall_seconds";
+pub const REPLAY_TAKE_SLOT_NS: &str = "bm_replay_take_slot_ns_total";
+pub const REPLAY_HOUSEKEEPING_NS: &str = "bm_replay_housekeeping_ns_total";
 
 // ---- repair ----
 pub const REPAIR_REQUESTS: &str = "bm_repair_requests_total";
@@ -318,6 +334,66 @@ pub fn describe() {
     describe_gauge!(
         IDENTITY_SPILLED_BYTES,
         "Live identity-qualified shred payload bytes in bounded overflow storage"
+    );
+    describe_gauge!(
+        FORKCHOICE_CONFIRMED_TIP,
+        "Highest slot the cluster has duplicate-confirmed (52% stake) on the canonical chain from the replay frontier"
+    );
+    describe_gauge!(
+        FORKCHOICE_TRACKED_SLOTS,
+        "Slots tracked in the fork-choice tree (completed blocks above the frontier)"
+    );
+    describe_gauge!(
+        FORKCHOICE_HEAVIEST_TIP,
+        "Highest slot on the heaviest (most-voted) chain from root; heaviest_tip - confirmed_tip is the confirmation lead"
+    );
+    describe_gauge!(
+        FORKCHOICE_THRESHOLD_STAKE,
+        "Confirmation cutoff stake (total_active_stake * 0.52); a child confirms once its subtree stake exceeds this"
+    );
+    describe_gauge!(
+        FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE,
+        "Subtree-voted stake of the frontier's heaviest child; vs threshold_stake shows how close the gate is to releasing"
+    );
+    describe_counter!(
+        FORKCHOICE_UNKNOWN_EPOCH_VOTES,
+        "Votes credited zero stake because the voted slot's epoch has no stake context (agave unknown-epoch parity; raw harvested votes can name arbitrary slots)"
+    );
+    describe_counter!(
+        REPLAY_HARVEST_VOTES_NS,
+        "Nanoseconds harvesting confirming votes from buffered descendant blocks (second deshred + vote parse); worker time with inline fallback when the worker is unavailable"
+    );
+    describe_gauge!(
+        REPLAY_BUFFERED_SLOTS,
+        "Distinct completed slots retained by selection above the replay frontier"
+    );
+    describe_gauge!(
+        REPLAY_PARENT_STALL,
+        "1 when completed blocks are buffered but none has ancestry connected to the replay frontier for a full metrics interval"
+    );
+    describe_gauge!(
+        REPLAY_GATE_WAITING,
+        "1 when completed blocks are buffered but no child of the replay frontier has duplicate-confirmed yet"
+    );
+    describe_gauge!(
+        REPLAY_HARVEST_WINDOW_BUFFERED,
+        "Distinct completed slots buffered in (frontier, frontier+HARVEST_WINDOW] for confirming-vote harvest"
+    );
+    describe_gauge!(
+        REPLAY_FIRST_GAP_ABOVE_FRONTIER,
+        "First slot without a completed block above the frontier within the harvest window; 0 = no gap"
+    );
+    describe_gauge!(
+        REPLAY_FRONTIER_STALL_SECONDS,
+        "Seconds since selection last advanced the acknowledged replay frontier"
+    );
+    describe_counter!(
+        REPLAY_TAKE_SLOT_NS,
+        "Nanoseconds selection spent leasing and decoding duplicate-confirmed blocks for replay"
+    );
+    describe_counter!(
+        REPLAY_HOUSEKEEPING_NS,
+        "Nanoseconds selection spent acknowledging a replayed block, pruning window and fork state, and publishing the new repair root"
     );
     describe_gauge!(
         WINDOW_PENDING_PROMOTIONS,

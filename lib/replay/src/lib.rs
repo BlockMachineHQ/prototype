@@ -43,14 +43,15 @@ mod timestamp;
 
 #[cfg(feature = "kernel")]
 pub use driver::{
-    BankHashSeed, DriverSeed, EPOCH_SOURCE_CHECKPOINT_SECTION, EpochSource, EpochStakes,
-    INFLATION_CHECKPOINT_SECTION, ReplayDriver, ResumeSeed,
+    BankHashSeed, DriverSeed, EPOCH_ARTIFACTS_CHECKPOINT_SECTION, INFLATION_CHECKPOINT_SECTION,
+    ReplayDriver, ResumeSeed,
 };
 #[cfg(feature = "kernel")]
-pub use feed::{
-    BLOCK_ID_CHECKPOINT_SECTION, CoordinatorHooks, CoordinatorInitError, CoordinatorOutcome,
-    CoordinatorProcessError, ReplayCoordinator, ReplayHarness, StoreHealth, decode_block_ref,
-    encode_block_ref,
+pub use feed::{BLOCK_ID_CHECKPOINT_SECTION, decode_block_ref, encode_block_ref};
+#[cfg(feature = "kernel")]
+pub use kernel::{
+    AppliedBlock, AppliedVote, BlockPreflight, ExecutionStats, KernelError, PreparedBlock,
+    ReplayKernel, ReplayResources,
 };
 #[cfg(feature = "kernel")]
 pub use stakes::{

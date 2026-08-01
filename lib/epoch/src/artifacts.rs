@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use bincode::Options;
 use serde::{Deserialize, Serialize};
 use solana_account::AccountSharedData;
 use solana_clock::Epoch;
@@ -75,7 +76,10 @@ pub fn encode_artifact(artifact: &EpochArtifact) -> Result<Vec<u8>, String> {
 }
 
 pub fn decode_artifact(bytes: &[u8], expected_epoch: Epoch) -> Result<EpochArtifact, String> {
-    let artifact: EpochArtifact = bincode::deserialize(bytes)
+    let artifact: EpochArtifact = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+        .deserialize(bytes)
         .map_err(|error| format!("decode epoch {expected_epoch} artifact: {error}"))?;
     validate_artifact(&artifact, expected_epoch)?;
     Ok(artifact)
@@ -92,7 +96,10 @@ pub fn encode_artifact_refs(refs: &EpochArtifactRefs) -> Result<Vec<u8>, String>
 }
 
 pub fn decode_artifact_refs(bytes: &[u8]) -> Result<EpochArtifactRefs, String> {
-    let refs: EpochArtifactRefs = bincode::deserialize(bytes)
+    let refs: EpochArtifactRefs = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+        .deserialize(bytes)
         .map_err(|error| format!("decode epoch artifact checkpoint references: {error}"))?;
     validate_refs(&refs)?;
     Ok(refs)
@@ -359,6 +366,12 @@ mod tests {
         };
         let bytes = bincode::serialize(&malformed).unwrap();
         assert!(decode_artifact_refs(&bytes).is_err());
+
+        let canonical = encode_artifact_refs(&refs).unwrap();
+        assert!(decode_artifact_refs(&canonical[..canonical.len() - 1]).is_err());
+        let mut extra = canonical;
+        extra.push(0);
+        assert!(decode_artifact_refs(&extra).is_err());
     }
 
     #[test]

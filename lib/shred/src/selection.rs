@@ -25,7 +25,12 @@ use crate::{
     ShredFilterState, ShredWindow,
     identity::IdentityError,
     metrics::{
-        IDENTITY_RESIDENT_BYTES, IDENTITY_SPILLED_BYTES, SELECTION_ACK_DEPTH_ITEMS,
+        FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE, FORKCHOICE_HEAVIEST_TIP,
+        FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS, FORKCHOICE_UNKNOWN_EPOCH_VOTES,
+        IDENTITY_RESIDENT_BYTES, IDENTITY_SPILLED_BYTES, REPLAY_BUFFERED_SLOTS,
+        REPLAY_FIRST_GAP_ABOVE_FRONTIER, REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING,
+        REPLAY_HARVEST_VOTES_NS, REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HOUSEKEEPING_NS,
+        REPLAY_PARENT_STALL, REPLAY_TAKE_SLOT_NS, SELECTION_ACK_DEPTH_ITEMS,
         SELECTION_ACK_DISCONNECTED, SELECTION_GOSSIP_DEFERRED, SELECTION_GOSSIP_EVICTED,
         SELECTION_GOSSIP_EXPIRED, SELECTION_GOSSIP_PENDING, SELECTION_PERMIT_LIMIT_BYTES,
         SELECTION_PERMIT_PRESSURE, SELECTION_PERMIT_USED_BYTES, SELECTION_SELECTED_BLOCKED_SEND_NS,
@@ -38,6 +43,7 @@ use crate::{
 pub const HARVEST_WINDOW: Slot = 128;
 pub const MAX_DEFERRED_GOSSIP_VOTES: usize = 16_384;
 const RESCAN_INTERVAL: Duration = Duration::from_millis(100);
+const PARENT_STALL_INTERVAL: Duration = Duration::from_secs(10);
 const FORWARD_TIP_MARGIN: Slot = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,6 +170,7 @@ pub struct SelectionService {
     harvested: HashSet<BlockRef>,
     deferred: BTreeMap<Slot, VecDeque<NormalizedVote>>,
     deferred_count: usize,
+    root_advanced_at: Instant,
 }
 
 struct Outstanding {
@@ -183,6 +190,90 @@ struct LinkMetrics {
     ack_depth: ::metrics::Gauge,
     ack_disconnected_live: ::metrics::Counter,
     ack_disconnected_shutdown: ::metrics::Counter,
+}
+
+struct ForkChoiceMetrics {
+    confirmed_tip: ::metrics::Gauge,
+    tracked_slots: ::metrics::Gauge,
+    heaviest_tip: ::metrics::Gauge,
+    threshold_stake: ::metrics::Gauge,
+    heaviest_child_stake: ::metrics::Gauge,
+    unknown_epoch_votes: ::metrics::Counter,
+    harvest_votes_ns: ::metrics::Counter,
+    buffered_slots: ::metrics::Gauge,
+    parent_stall: ::metrics::Gauge,
+    gate_waiting: ::metrics::Gauge,
+    harvest_window_buffered: ::metrics::Gauge,
+    first_gap: ::metrics::Gauge,
+    frontier_stall_seconds: ::metrics::Gauge,
+    take_slot_ns: ::metrics::Counter,
+    housekeeping_ns: ::metrics::Counter,
+}
+
+impl ForkChoiceMetrics {
+    fn resolve() -> Self {
+        Self {
+            confirmed_tip: gauge!(FORKCHOICE_CONFIRMED_TIP),
+            tracked_slots: gauge!(FORKCHOICE_TRACKED_SLOTS),
+            heaviest_tip: gauge!(FORKCHOICE_HEAVIEST_TIP),
+            threshold_stake: gauge!(FORKCHOICE_THRESHOLD_STAKE),
+            heaviest_child_stake: gauge!(FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE),
+            unknown_epoch_votes: counter!(FORKCHOICE_UNKNOWN_EPOCH_VOTES),
+            harvest_votes_ns: counter!(REPLAY_HARVEST_VOTES_NS),
+            buffered_slots: gauge!(REPLAY_BUFFERED_SLOTS),
+            parent_stall: gauge!(REPLAY_PARENT_STALL),
+            gate_waiting: gauge!(REPLAY_GATE_WAITING),
+            harvest_window_buffered: gauge!(REPLAY_HARVEST_WINDOW_BUFFERED),
+            first_gap: gauge!(REPLAY_FIRST_GAP_ABOVE_FRONTIER),
+            frontier_stall_seconds: gauge!(REPLAY_FRONTIER_STALL_SECONDS),
+            take_slot_ns: counter!(REPLAY_TAKE_SLOT_NS),
+            housekeeping_ns: counter!(REPLAY_HOUSEKEEPING_NS),
+        }
+    }
+
+    fn publish(&self, service: &SelectionService) {
+        let choice = &service.fork_choice;
+        self.confirmed_tip.set(choice.confirmed_tip() as f64);
+        self.tracked_slots.set(choice.tracked_slots() as f64);
+        self.heaviest_tip.set(choice.heaviest_tip() as f64);
+        self.threshold_stake.set(choice.threshold() as f64);
+        self.heaviest_child_stake
+            .set(choice.heaviest_child_stake() as f64);
+        self.unknown_epoch_votes
+            .absolute(choice.unknown_epoch_votes);
+        let complete_slots = service
+            .known_complete
+            .iter()
+            .filter(|block| block.slot > service.root.slot)
+            .map(|block| block.slot)
+            .collect::<BTreeSet<_>>();
+        let has_connected = service
+            .known_complete
+            .iter()
+            .any(|block| choice.is_connected_to_root(*block));
+        let harvest_hi = service.root.slot.saturating_add(HARVEST_WINDOW);
+        let harvest_buffered = complete_slots
+            .range(service.root.slot.saturating_add(1)..=harvest_hi)
+            .count();
+        let first_gap = (service.root.slot.saturating_add(1)..=harvest_hi)
+            .find(|slot| !complete_slots.contains(slot))
+            .unwrap_or(0);
+        self.buffered_slots.set(complete_slots.len() as f64);
+        self.parent_stall.set(
+            (!complete_slots.is_empty()
+                && !has_connected
+                && service.root_advanced_at.elapsed() >= PARENT_STALL_INTERVAL) as u8
+                as f64,
+        );
+        self.gate_waiting.set(
+            (choice.duplicate_confirmed_child(service.root).is_none() && !complete_slots.is_empty())
+                as u8 as f64,
+        );
+        self.harvest_window_buffered.set(harvest_buffered as f64);
+        self.first_gap.set(first_gap as f64);
+        self.frontier_stall_seconds
+            .set(service.root_advanced_at.elapsed().as_secs_f64());
+    }
 }
 
 impl LinkMetrics {
@@ -261,6 +352,7 @@ impl SelectionService {
             harvested: HashSet::new(),
             deferred: BTreeMap::new(),
             deferred_count: 0,
+            root_advanced_at: Instant::now(),
         })
     }
 
@@ -270,13 +362,14 @@ impl SelectionService {
         shutdown: Arc<AtomicBool>,
     ) -> Result<SelectionExit, SelectionError> {
         let link_metrics = LinkMetrics::resolve();
+        let fork_choice_metrics = ForkChoiceMetrics::resolve();
         let mut outstanding: Option<Outstanding> = None;
         link_metrics.sample(&ports, outstanding.as_ref());
-        self.rescan()?;
+        self.rescan_with_metrics(Some(&fork_choice_metrics))?;
         while !shutdown.load(Ordering::Acquire) {
             loop {
                 match ports.applied.try_recv() {
-                    Ok(ack) => self.apply_ack(ack, &mut outstanding)?,
+                    Ok(ack) => self.apply_ack(ack, &mut outstanding, Some(&fork_choice_metrics))?,
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         if shutdown.load(Ordering::Acquire) {
@@ -293,12 +386,13 @@ impl SelectionService {
                 Err(TryRecvError::Disconnected) => return Err(SelectionError::VoteDisconnected),
                 Err(TryRecvError::Empty) => {}
             }
-            self.rescan()?;
+            self.rescan_with_metrics(Some(&fork_choice_metrics))?;
             if outstanding.is_none()
                 && let Some(child) = self.fork_choice.duplicate_confirmed_child(self.root)
                 && self.known_complete.contains(&child)
             {
-                let block = match self.window.lease_version(child, &self.retained_budget) {
+                let leased = self.lease_selected(child, &fork_choice_metrics);
+                let block = match leased {
                     Ok(block) => Some(block),
                     Err(IdentityError::LeasePressure { .. }) => {
                         counter!(SELECTION_PERMIT_PRESSURE).increment(1);
@@ -343,7 +437,15 @@ impl SelectionService {
         Ok(SelectionExit::Shutdown)
     }
 
+    #[cfg(test)]
     fn rescan(&mut self) -> Result<(), SelectionError> {
+        self.rescan_with_metrics(None)
+    }
+
+    fn rescan_with_metrics(
+        &mut self,
+        metrics: Option<&ForkChoiceMetrics>,
+    ) -> Result<(), SelectionError> {
         self.filter.set_max_slot(
             self.tip
                 .load(Ordering::Relaxed)
@@ -361,6 +463,7 @@ impl SelectionService {
             &self.fork_choice,
             self.root.slot,
         );
+        let harvest_started = (!candidates.is_empty()).then(Instant::now);
         for containing in candidates {
             let block = match self.window.lease_version(containing, &self.retained_budget) {
                 Ok(block) => block,
@@ -389,9 +492,17 @@ impl SelectionService {
             }
             self.harvested.insert(containing);
         }
+        if let (Some(started), Some(metrics)) = (harvest_started, metrics) {
+            metrics
+                .harvest_votes_ns
+                .increment(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+        }
         self.expire_deferred();
         self.publish_repair();
         self.publish_pressure_metrics();
+        if let Some(metrics) = metrics {
+            metrics.publish(self);
+        }
         Ok(())
     }
 
@@ -419,6 +530,19 @@ impl SelectionService {
         Ok(())
     }
 
+    fn lease_selected(
+        &self,
+        child: BlockRef,
+        metrics: &ForkChoiceMetrics,
+    ) -> Result<ReplayBlock, IdentityError> {
+        let started = Instant::now();
+        let leased = self.window.lease_version(child, &self.retained_budget);
+        metrics
+            .take_slot_ns
+            .increment(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+        leased
+    }
+
     fn expire_deferred(&mut self) {
         let root = self.root.slot;
         let expired: Vec<Slot> = self
@@ -440,7 +564,9 @@ impl SelectionService {
         &mut self,
         ack: ReplayApplied,
         outstanding: &mut Option<Outstanding>,
+        metrics: Option<&ForkChoiceMetrics>,
     ) -> Result<(), SelectionError> {
+        let started = Instant::now();
         let Some(expected) = outstanding.as_ref().map(|outstanding| outstanding.block) else {
             return Err(SelectionError::UnexpectedAck {
                 received: ack.block,
@@ -453,6 +579,7 @@ impl SelectionService {
             });
         }
         self.root = expected;
+        self.root_advanced_at = Instant::now();
         self.window
             .acknowledge_version(expected)
             .map_err(|error| SelectionError::Window(error.to_string()))?;
@@ -467,6 +594,11 @@ impl SelectionService {
             .retain(|block| self.fork_choice.is_connected_to_root(*block));
         *outstanding = None;
         self.publish_repair();
+        if let Some(metrics) = metrics {
+            metrics
+                .housekeeping_ns
+                .increment(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+        }
         Ok(())
     }
 
@@ -584,6 +716,7 @@ struct BlockForkChoice {
     subtree: HashMap<BlockRef, u64>,
     confirmed: HashSet<BlockRef>,
     stakes: EpochStakeCatalog,
+    unknown_epoch_votes: u64,
 }
 
 impl BlockForkChoice {
@@ -602,6 +735,7 @@ impl BlockForkChoice {
             subtree: HashMap::new(),
             confirmed: HashSet::new(),
             stakes,
+            unknown_epoch_votes: 0,
         }
     }
 
@@ -654,11 +788,13 @@ impl BlockForkChoice {
                 .expect("latest vote stake is present");
             self.aggregate_up(previous.block);
         }
-        let stake = self
-            .stakes
-            .for_slot(block.slot)
-            .and_then(|context| context.stakes().get(&voter).copied())
-            .unwrap_or(0);
+        let stake = match self.stakes.for_slot(block.slot) {
+            Some(context) => context.stakes().get(&voter).copied().unwrap_or(0),
+            None => {
+                self.unknown_epoch_votes = self.unknown_epoch_votes.saturating_add(1);
+                0
+            }
+        };
         self.latest.insert(voter, LatestVote { block, stake });
         *self.stake_at.entry(block).or_default() = self
             .stake_at
@@ -690,6 +826,49 @@ impl BlockForkChoice {
             chain.push(child);
         }
         chain
+    }
+
+    fn confirmed_tip(&self) -> Slot {
+        self.duplicate_confirmed_chain()
+            .last()
+            .expect("confirmed chain contains root")
+            .slot
+    }
+
+    fn tracked_slots(&self) -> usize {
+        self.children.len()
+    }
+
+    fn heaviest_tip(&self) -> Slot {
+        let mut cursor = self.root;
+        while let Some(child) = self.children.get(&cursor).and_then(|children| {
+            children.iter().copied().max_by_key(|block| {
+                (
+                    self.subtree.get(block).copied().unwrap_or(0),
+                    std::cmp::Reverse(*block),
+                )
+            })
+        }) {
+            cursor = child;
+        }
+        cursor.slot
+    }
+
+    fn threshold(&self) -> u64 {
+        self.stakes
+            .for_slot(self.root.slot)
+            .map(|context| threshold_stake(context.total_stake().get()))
+            .unwrap_or(u64::MAX)
+    }
+
+    fn heaviest_child_stake(&self) -> u64 {
+        self.children
+            .get(&self.root)
+            .into_iter()
+            .flatten()
+            .map(|child| self.subtree.get(child).copied().unwrap_or(0))
+            .max()
+            .unwrap_or(0)
     }
 
     fn aggregate_up(&mut self, start: BlockRef) {
@@ -981,7 +1160,7 @@ mod tests {
         let expected = block(101, 1);
         let wrong = block(101, 2);
         assert!(matches!(
-            service.apply_ack(ack(wrong), &mut None),
+            service.apply_ack(ack(wrong), &mut None, None),
             Err(SelectionError::UnexpectedAck { received }) if received == wrong
         ));
         assert!(matches!(
@@ -992,6 +1171,7 @@ mod tests {
                     retained_bytes: 1,
                     since: Instant::now(),
                 }),
+                None,
             ),
             Err(SelectionError::WrongAck { expected: wanted, received })
                 if wanted == expected && received == wrong
@@ -1106,6 +1286,130 @@ mod tests {
             sorted_harvest_candidates(&known, &harvested, &fork_choice, 100),
             vec![descendant]
         );
+    }
+
+    #[test]
+    fn selection_owner_publishes_fork_choice_and_harvest_metrics() {
+        let collector = bm_metrics::Collector::default();
+        let dir = temp_dir();
+        let root = block(100, 0);
+        let window = ShredWindow::open(
+            &dir,
+            WindowConfig {
+                ram_slots: 1024,
+                ram_bytes: 0,
+                identity_disk_bytes: u64::MAX,
+            },
+            root.slot,
+        )
+        .unwrap();
+        let child_shreds = make_shreds(101, 100, root.id.hash());
+        let child = BlockRef {
+            slot: 101,
+            id: BlockId::new(child_shreds.last().unwrap().merkle_root().unwrap()),
+        };
+        for shred in &child_shreds {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        let mut service = SelectionService::new(
+            root,
+            window,
+            ShredFilterState::new(0),
+            choice().stakes,
+            RepairView::with_root(root),
+            Arc::new(AtomicU64::new(child.slot)),
+            1024 * 1024 * 1024,
+        )
+        .unwrap();
+
+        ::metrics::with_local_recorder(&collector, || {
+            crate::metrics::describe();
+            let metrics = ForkChoiceMetrics::resolve();
+            service.rescan_with_metrics(Some(&metrics)).unwrap();
+            for byte in 0..6 {
+                service
+                    .fork_choice
+                    .add_vote(Pubkey::new_from_array([byte; 32]), child);
+            }
+            let unknown = block(500_000, 9);
+            service.fork_choice.insert(unknown, root).unwrap();
+            service
+                .fork_choice
+                .add_vote(Pubkey::new_from_array([9; 32]), unknown);
+            metrics.publish(&service);
+
+            let leased = service.lease_selected(child, &metrics).unwrap();
+            let retained_bytes = leased.retained_bytes();
+            let (_, _, source, permit) = leased.into_parts();
+            drop(source);
+            let mut outstanding = Some(Outstanding {
+                block: child,
+                retained_bytes,
+                since: Instant::now(),
+            });
+            service
+                .apply_ack(
+                    ReplayApplied::new(child, permit),
+                    &mut outstanding,
+                    Some(&metrics),
+                )
+                .unwrap();
+        });
+
+        let rendered = collector.render();
+        for expected in [
+            "# HELP bm_forkchoice_confirmed_tip Highest slot the cluster has duplicate-confirmed",
+            "\nbm_forkchoice_confirmed_tip 101\n",
+            "\nbm_forkchoice_heaviest_tip 101\n",
+            "\nbm_forkchoice_tracked_slots 3\n",
+            "\nbm_forkchoice_threshold_stake 52\n",
+            "\nbm_forkchoice_heaviest_child_subtree_stake 60\n",
+            "\nbm_forkchoice_unknown_epoch_votes_total 1\n",
+            "# HELP bm_replay_harvest_votes_ns_total Nanoseconds harvesting confirming votes",
+            "\nbm_replay_buffered_slots 1\n",
+            "\nbm_replay_parent_stall 0\n",
+            "\nbm_replay_gate_waiting 0\n",
+            "\nbm_replay_harvest_window_buffered 1\n",
+            "\nbm_replay_first_gap_above_frontier 102\n",
+            "# HELP bm_replay_frontier_stall_seconds Seconds since selection last advanced",
+            "# HELP bm_replay_take_slot_ns_total Nanoseconds selection spent leasing and decoding",
+            "# HELP bm_replay_housekeeping_ns_total Nanoseconds selection spent acknowledging",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in {rendered}"
+            );
+        }
+        let harvest_ns = rendered
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("bm_replay_harvest_votes_ns_total ")
+                    .and_then(|value| value.parse::<u64>().ok())
+            })
+            .unwrap();
+        assert!(harvest_ns > 0, "{rendered}");
+        let frontier_stall = rendered
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("bm_replay_frontier_stall_seconds ")
+                    .and_then(|value| value.parse::<f64>().ok())
+            })
+            .unwrap();
+        assert!(frontier_stall >= 0.0, "{rendered}");
+        for metric in [
+            "bm_replay_take_slot_ns_total",
+            "bm_replay_housekeeping_ns_total",
+        ] {
+            let value = rendered
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix(&format!("{metric} "))
+                        .and_then(|value| value.parse::<u64>().ok())
+                })
+                .unwrap();
+            assert!(value > 0, "{metric} must be nonzero in {rendered}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

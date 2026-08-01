@@ -2,7 +2,7 @@
 //! epoch stakes (the exact `(vote, stake, vote_account)` distribution the cluster
 //! used), and translate it into the `SlotPubkeys` map `verify_shreds` consumes.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use solana_account::AccountSharedData;
 use solana_clock::{Epoch, Slot};
@@ -15,7 +15,10 @@ use solana_pubkey::Pubkey;
 use solana_vote::vote_account::{VoteAccount, VoteAccountsHashMap};
 use thiserror::Error;
 
-use crate::EpochStakeRecord;
+use crate::{
+    EpochExecutionData, EpochStakeContext, EpochStakeRecord,
+    artifacts::{EpochArtifact, artifact_identity},
+};
 
 /// Absolute slot to leader identity map consumed by shred signature verification.
 pub type SlotPubkeys = HashMap<Slot, Pubkey, BuildNoHashHasher<Slot>>;
@@ -145,6 +148,82 @@ pub fn authorized_voters_for_epoch(
         .into_iter()
         .map(|record| (record.vote_pubkey, record.authorized_voter))
         .collect())
+}
+
+/// Build the complete immutable execution DTO once so replay, the oracle, and
+/// shred sigverify all consume values derived from the same frozen rows.
+pub fn execution_data(
+    epoch: Epoch,
+    epoch_schedule: &EpochSchedule,
+    vote_stakes: &[(Pubkey, u64, AccountSharedData)],
+) -> Result<EpochExecutionData, String> {
+    let artifact = EpochArtifact::new(epoch, vote_stakes.to_vec());
+    let artifact_identity = artifact_identity(&artifact)?;
+    let slots_per_epoch = epoch_schedule.get_slots_in_epoch(epoch);
+    let (schedule, stats) = build_from_epoch_stakes(epoch, slots_per_epoch, vote_stakes)
+        .map_err(|error| format!("build epoch {epoch} leader schedule: {error}"))?;
+    let records = stake_records_for_epoch(epoch, vote_stakes)?;
+    let stakes = Arc::new(
+        EpochStakeContext::new(epoch, records)
+            .map_err(|error| format!("build epoch {epoch} stake context: {error}"))?,
+    );
+    if stakes.total_stake().get() != stats.total_effective_stake {
+        return Err(format!(
+            "epoch {epoch} context total {} != leader total {}",
+            stakes.total_stake(),
+            stats.total_effective_stake,
+        ));
+    }
+    let start = epoch_schedule.get_first_slot_in_epoch(epoch);
+    let end = start.saturating_add(slots_per_epoch);
+    Ok(EpochExecutionData {
+        epoch,
+        artifact_identity,
+        stakes,
+        vote_accounts: Arc::new(
+            vote_stakes
+                .iter()
+                .map(|(pubkey, _, account)| (*pubkey, account.clone()))
+                .collect(),
+        ),
+        leaders: Arc::new(slot_leaders_for_range(
+            &schedule,
+            epoch_schedule,
+            epoch,
+            start,
+            end,
+        )),
+        shred_leaders: Arc::new(slot_pubkeys_for_range(
+            &schedule,
+            epoch_schedule,
+            epoch,
+            start,
+            end,
+        )),
+    })
+}
+
+/// Re-derive every published execution view from the canonical artifact and
+/// reject a caller-provided DTO that agrees only on stake totals/fingerprint.
+pub fn validate_execution_data(
+    artifact: &EpochArtifact,
+    epoch_schedule: &EpochSchedule,
+    supplied: &EpochExecutionData,
+) -> Result<EpochExecutionData, String> {
+    let canonical = execution_data(artifact.epoch, epoch_schedule, &artifact.vote_stakes)?;
+    if supplied.epoch != canonical.epoch
+        || supplied.artifact_identity != canonical.artifact_identity
+        || supplied.stakes.fingerprint() != canonical.stakes.fingerprint()
+        || supplied.vote_accounts.as_ref() != canonical.vote_accounts.as_ref()
+        || supplied.leaders.as_ref() != canonical.leaders.as_ref()
+        || supplied.shred_leaders.as_ref() != canonical.shred_leaders.as_ref()
+    {
+        return Err(format!(
+            "epoch {} execution data does not match canonical artifact identity and derived maps",
+            artifact.epoch
+        ));
+    }
+    Ok(canonical)
 }
 
 /// Translate a [`LeaderSchedule`] into the [`SlotPubkeys`] map shape that
@@ -282,5 +361,33 @@ mod tests {
                 .values()
                 .all(|leader| { leader.id == node && leader.vote_address == vote })
         );
+    }
+
+    #[test]
+    fn canonical_artifact_validation_rejects_same_stake_map_conflicts() {
+        let epoch = 2;
+        let schedule = EpochSchedule::custom(32, 32, false);
+        let vote = Pubkey::new_unique();
+        let artifact =
+            EpochArtifact::new(epoch, vec![(vote, 42, vote_account(Pubkey::new_unique()))]);
+        let canonical = execution_data(epoch, &schedule, &artifact.vote_stakes).unwrap();
+
+        let mut wrong_vote_accounts = canonical.clone();
+        Arc::make_mut(&mut wrong_vote_accounts.vote_accounts)
+            .insert(vote, vote_account(Pubkey::new_unique()));
+        assert!(validate_execution_data(&artifact, &schedule, &wrong_vote_accounts).is_err());
+
+        let mut wrong_full_leaders = canonical.clone();
+        let slot = *wrong_full_leaders.leaders.keys().next().unwrap();
+        Arc::make_mut(&mut wrong_full_leaders.leaders)
+            .get_mut(&slot)
+            .unwrap()
+            .id = Pubkey::new_unique();
+        assert!(validate_execution_data(&artifact, &schedule, &wrong_full_leaders).is_err());
+
+        let mut wrong_shred_leaders = canonical.clone();
+        Arc::make_mut(&mut wrong_shred_leaders.shred_leaders).insert(slot, Pubkey::new_unique());
+        assert!(validate_execution_data(&artifact, &schedule, &wrong_shred_leaders).is_err());
+        assert!(validate_execution_data(&artifact, &schedule, &canonical).is_ok());
     }
 }

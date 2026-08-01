@@ -13,8 +13,6 @@ use ::metrics::{describe_counter, describe_gauge};
 pub const REPLAY_EXECUTED_FRONTIER: &str = "bm_replay_executed_frontier";
 pub const REPLAY_ORACLE_RECONCILED_FRONTIER: &str = "bm_replay_oracle_reconciled_frontier";
 pub const REPLAY_DURABLE_FRONTIER: &str = "bm_replay_durable_frontier";
-pub const REPLAY_BUFFERED_SLOTS: &str = "bm_replay_buffered_slots";
-pub const REPLAY_PARENT_STALL: &str = "bm_replay_parent_stall";
 pub const REPLAY_LAG_SLOTS: &str = "bm_replay_lag_slots";
 pub const REPLAY_SLOTS_PER_SEC: &str = "bm_replay_slots_per_sec";
 pub const TIP_SLOTS_PER_SEC: &str = "bm_tip_slots_per_sec";
@@ -24,11 +22,7 @@ pub const CATCHUP_SECONDS: &str = "bm_catchup_seconds";
 pub const REPLAY_SLOTS: &str = "bm_replay_slots_total";
 pub const REPLAY_ENTRIES: &str = "bm_replay_entries_total";
 pub const REPLAY_TRANSACTIONS: &str = "bm_replay_transactions_total";
-pub const REPLAY_COMPLETED_SEEN: &str = "bm_replay_completed_seen_total";
-pub const REPLAY_STALE_SETS: &str = "bm_replay_stale_sets_total";
-pub const REPLAY_BUFFERED_DROPPED: &str = "bm_replay_buffered_dropped_total";
 pub const REPLAY_HEARTBEAT: &str = "bm_replay_heartbeat_total";
-pub const REPLAY_TAKE_SLOT_NS: &str = "bm_replay_take_slot_ns_total";
 pub const REPLAY_PREPARE_SLOT_NS: &str = "bm_replay_prepare_slot_ns_total";
 pub const REPLAY_SANITIZE_VERIFY_NS: &str = "bm_replay_sanitize_verify_ns_total";
 pub const REPLAY_VOTE_SCAN_NS: &str = "bm_replay_vote_scan_ns_total";
@@ -58,34 +52,14 @@ pub const REPLAY_SVM_LOAD_COUNT: &str = "bm_replay_svm_load_count_total";
 // account for ~the whole per-slot wall; what remains is genuine idle/gate wait.
 pub const REPLAY_ENTRY_LOCKS_NS: &str = "bm_replay_entry_locks_ns_total";
 pub const REPLAY_DAG_CALC_NS: &str = "bm_replay_dag_calc_ns_total";
-pub const REPLAY_HARVEST_VOTES_NS: &str = "bm_replay_harvest_votes_ns_total";
 pub const REPLAY_ORACLE_RECONCILE_NS: &str = "bm_replay_oracle_reconcile_ns_total";
 pub const REPLAY_CHECKPOINT_SEAL_NS: &str = "bm_replay_checkpoint_seal_ns_total";
-pub const REPLAY_HOUSEKEEPING_NS: &str = "bm_replay_housekeeping_ns_total";
 pub const REPLAY_EXEC_POOL_THREADS: &str = "bm_replay_exec_pool_threads";
 // Fatal-halt flag, labeled by cause (`bm_fatal{reason=...}`). Set to 1 the
 // moment the feed declares a fatal divergence — BEFORE process exit — so the
 // final scrape shows WHY even though the headline counters' periodic emission
 // may never run again (audit Backlog #5).
 pub const BM_FATAL: &str = "bm_fatal";
-
-// ---- vote-driven fork choice (confirmation-gated selection) ----
-pub const FORKCHOICE_CONFIRMED_TIP: &str = "bm_forkchoice_confirmed_tip";
-pub const FORKCHOICE_TRACKED_SLOTS: &str = "bm_forkchoice_tracked_slots";
-pub const REPLAY_GATE_WAITING: &str = "bm_replay_gate_waiting";
-// Gate-progress diagnostics — why the frontier is (or isn't) releasing. Sampled
-// every cadence (not only on the 180s wedge warning).
-pub const FORKCHOICE_HEAVIEST_TIP: &str = "bm_forkchoice_heaviest_tip";
-pub const FORKCHOICE_THRESHOLD_STAKE: &str = "bm_forkchoice_threshold_stake";
-pub const FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE: &str =
-    "bm_forkchoice_heaviest_child_subtree_stake";
-// Votes credited zero stake because their slot's epoch has no catalog context
-// (agave heaviest_subtree_fork_choice.rs:1073-1077 parity; raw harvested votes
-// can name arbitrary slots).
-pub const FORKCHOICE_UNKNOWN_EPOCH_VOTES: &str = "bm_forkchoice_unknown_epoch_votes_total";
-pub const REPLAY_HARVEST_WINDOW_BUFFERED: &str = "bm_replay_harvest_window_buffered";
-pub const REPLAY_FIRST_GAP_ABOVE_FRONTIER: &str = "bm_replay_first_gap_above_frontier";
-pub const REPLAY_FRONTIER_STALL_SECONDS: &str = "bm_replay_frontier_stall_seconds";
 
 // ---- epoch boundary (feature transitions) ----
 /// Core-BPF migration/upgrade failures at an epoch boundary. agave
@@ -155,14 +129,6 @@ pub fn describe() {
         "Highest slot captured by a synced checksummed COW store generation"
     );
     describe_gauge!(
-        REPLAY_BUFFERED_SLOTS,
-        "Slots received but waiting for parent-contiguous replay"
-    );
-    describe_gauge!(
-        REPLAY_PARENT_STALL,
-        "1 if replay made no forward progress over the last interval while buffered slots wait on a missing parent (a real repair-gated wedge, not normal catch-up)"
-    );
-    describe_gauge!(
         REPLAY_LAG_SLOTS,
         "Slots between bm's replay frontier and the gossip-vote tip proxy"
     );
@@ -194,20 +160,7 @@ pub fn describe() {
         "Epoch-boundary core-BPF migration/upgrade failures (agave warns-and-continues; \
          documented log-and-continue exception)"
     );
-    describe_counter!(
-        REPLAY_COMPLETED_SEEN,
-        "SlotComplete signals the feed observed (ingest rate)"
-    );
-    describe_counter!(REPLAY_STALE_SETS, "Completions for already-replayed slots");
-    describe_counter!(
-        REPLAY_BUFFERED_DROPPED,
-        "Buffered reorder hints dropped past the cap (replay permanently behind)"
-    );
     describe_counter!(REPLAY_HEARTBEAT, "Replay feed loop iterations (liveness)");
-    describe_counter!(
-        REPLAY_TAKE_SLOT_NS,
-        "Nanoseconds spent taking and decoding completed slots from the shred window"
-    );
     describe_counter!(
         REPLAY_PREPARE_SLOT_NS,
         "Nanoseconds spent preparing per-slot sysvars and SVM slot state"
@@ -289,10 +242,6 @@ pub fn describe() {
         "Nanoseconds computing the entry-granularity DAG critical path after execute; bmReplayStats worker time with inline fallback on spawn failure, queue saturation, or disconnect"
     );
     describe_counter!(
-        REPLAY_HARVEST_VOTES_NS,
-        "Nanoseconds harvesting confirming votes from buffered descendant blocks (second deshred + vote parse); worker time with inline fallback when the worker is unavailable"
-    );
-    describe_counter!(
         REPLAY_ORACLE_RECONCILE_NS,
         "Nanoseconds recording the computed bank hash + tallying this block's votes in the oracle after each slot (serial on the feed thread)"
     );
@@ -300,54 +249,9 @@ pub fn describe() {
         REPLAY_CHECKPOINT_SEAL_NS,
         "Nanoseconds serializing the pending-oracle checkpoint blob and handing the sealed slot to the flush worker (serial on the feed thread; the durability itself is async)"
     );
-    describe_counter!(
-        REPLAY_HOUSEKEEPING_NS,
-        "Nanoseconds of post-commit housekeeping per slot (set_slot, flush-error check, prefilter root, window prune, fork-choice root, harvested retain)"
-    );
     describe_gauge!(
         REPLAY_EXEC_POOL_THREADS,
         "Configured replay execution width for dataflow handlers and the finalize pool"
-    );
-
-    describe_gauge!(
-        FORKCHOICE_CONFIRMED_TIP,
-        "Highest slot the cluster has duplicate-confirmed (52% stake) on the canonical chain from the replay frontier"
-    );
-    describe_gauge!(
-        FORKCHOICE_TRACKED_SLOTS,
-        "Slots tracked in the fork-choice tree (completed blocks above the frontier)"
-    );
-    describe_gauge!(
-        REPLAY_GATE_WAITING,
-        "1 when replay is holding at the frontier because no child has duplicate-confirmed yet (benign confirmation wait, not a wedge)"
-    );
-    describe_gauge!(
-        FORKCHOICE_HEAVIEST_TIP,
-        "Highest slot on the heaviest (most-voted) chain from root; heaviest_tip - confirmed_tip is the confirmation lead"
-    );
-    describe_gauge!(
-        FORKCHOICE_THRESHOLD_STAKE,
-        "Confirmation cutoff stake (total_active_stake * 0.52); a child confirms once its subtree stake exceeds this"
-    );
-    describe_gauge!(
-        FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE,
-        "Subtree-voted stake of the frontier's heaviest child; vs threshold_stake shows how close the gate is to releasing"
-    );
-    describe_counter!(
-        FORKCHOICE_UNKNOWN_EPOCH_VOTES,
-        "Votes credited zero stake because the voted slot's epoch has no stake context (agave unknown-epoch parity; raw harvested votes can name arbitrary slots)"
-    );
-    describe_gauge!(
-        REPLAY_HARVEST_WINDOW_BUFFERED,
-        "Completed descendant blocks buffered in (frontier, frontier+HARVEST_WINDOW] that carry the votes confirming the frontier's child"
-    );
-    describe_gauge!(
-        REPLAY_FIRST_GAP_ABOVE_FRONTIER,
-        "First missing slot above the frontier within the harvest window (what repair must land to confirm the child); 0 = no gap"
-    );
-    describe_gauge!(
-        REPLAY_FRONTIER_STALL_SECONDS,
-        "Seconds since the replay frontier last advanced (benign during confirmation waits; a wedge near STALL_WEDGE_TIMEOUT=180s)"
     );
 
     describe_gauge!(

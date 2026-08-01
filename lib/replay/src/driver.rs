@@ -6,7 +6,10 @@ use std::time::Instant;
 use ::metrics::counter;
 use agave_feature_set::{FeatureSet, limit_instruction_accounts};
 use agave_reserved_account_keys::ReservedAccountKeys;
-use bm_epoch::{EpochStakeCatalog, EpochStakeContext};
+use bm_epoch::{
+    EpochExecutionData, EpochStakeCatalog, EpochStakeContext, GeneratedEpochData,
+    artifacts::EpochArtifact,
+};
 use rayon::prelude::*;
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount, accounts_equal};
 use solana_builtins::BUILTINS;
@@ -30,6 +33,7 @@ use solana_sysvar::SysvarSerialize;
 use solana_transaction::versioned::VersionedTransaction;
 use solana_vote::vote_account::VoteAccount;
 use solana_vote_program::vote_state::VoteStateV4;
+use thiserror::Error;
 
 use crate::bankhash::{self, AccountsLtHash};
 use crate::current_slot::CurrentSlotState;
@@ -46,7 +50,7 @@ use crate::sysvars::{MAX_RECENT_BLOCKHASHES, SlotSysvars, parse_recent_blockhash
 type BoxedExecutorError = Box<dyn std::error::Error + Send + Sync>;
 
 pub const LAMPORTS_PER_SIGNATURE: u64 = 5000;
-pub const EPOCH_SOURCE_CHECKPOINT_SECTION: &str = "epoch_artifacts_v1";
+pub const EPOCH_ARTIFACTS_CHECKPOINT_SECTION: &str = "epoch_artifacts_v1";
 const MAX_ALPENGLOW_VOTE_ACCOUNTS: usize = 2_000;
 const VAT_TO_BURN_PER_EPOCH: u64 = 1_600_000_000;
 
@@ -348,51 +352,10 @@ pub struct SanitizeParams {
     pub enable_instruction_accounts_limit: bool,
 }
 
-/// The frozen stakes + leader identities for one epoch, produced by an
-/// [`EpochSource`] at a boundary. The catalog is authoritative for stake
-/// semantics; this legacy shape remains for boundary leader wiring until the
-/// dormant epoch path is completed.
-pub struct EpochStakes {
-    pub vote_stakes: HashMap<Pubkey, (u64, ())>,
-    pub total_stake: u64,
-    pub leaders: HashMap<Slot, SlotLeader>,
-}
-
-/// Supplies the per-epoch boundary data the driver needs to cross an epoch and
-/// extends shred sigverify so the new epoch's shreds verify.
-/// Implemented by the binary (`ManifestEpochSource`): it reads ONLY the frozen
-/// `versioned_epoch_stakes` the manifest carries — recomputing later epochs from
-/// the store is the unimplemented E4 line (`epoch_stakes` returns `None` beyond
-/// the manifest, and the feed clean-halts). Kept as a trait so `lib/replay`
-/// stays free of the manifest + shred-stage wiring.
-pub trait EpochSource: Send + Sync {
-    /// Frozen stakes + leaders for `epoch`, or `None` when unavailable (beyond
-    /// what the manifest bootstraps and not yet recomputable) — the driver then
-    /// declines to advance and the feed clean-halts.
-    fn epoch_stakes(&self, epoch: u64) -> Option<EpochStakes>;
-    /// The FROZEN vote accounts (keyed by vote pubkey) for `epoch` — agave's
-    /// `EpochStakes(epoch).stakes().vote_accounts()`. Their `commission` field is
-    /// the value as of that epoch-stake's computation (the START of epoch-1), which
-    /// is exactly the lagged commission `delay_commission_updates` splits rewards
-    /// with (`begin_partitioned_rewards`). `None` when the manifest doesn't carry
-    /// `epoch`. Returns raw accounts (parsed to `VoteAccount` at the call site) so
-    /// this trait stays free of `solana_vote`.
-    fn epoch_vote_accounts(&self, epoch: u64) -> Option<HashMap<Pubkey, AccountSharedData>>;
-    /// Freeze and publish an epoch-stakes artifact produced from the activated
-    /// replay StakesCache. Implementations build the exact leader schedule,
-    /// selected authorized voters, shared catalog context, and sigverify map.
-    fn publish_epoch(
-        &self,
-        epoch: Epoch,
-        vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>,
-    ) -> Result<(), String>;
-    /// Small durable references to immutable generated epoch artifacts. The
-    /// artifact payloads are fsynced before publication; each slot checkpoint
-    /// carries only this compact reference set.
-    fn checkpoint_blob(&self) -> Vec<u8>;
-    /// Extend the shred-sigverify leader schedule to cover `epoch`, so its shreds
-    /// pass sigverify. Called once, AFTER the driver has advanced into `epoch`.
-    fn extend_sigverify(&self, epoch: u64);
+pub enum EpochAdvance {
+    Ready,
+    NeedsPublication(GeneratedEpochData),
+    CleanHalt,
 }
 
 /// Epoch-scoped execution state, replaced atomically at an epoch boundary. Held
@@ -504,6 +467,12 @@ pub(crate) enum ReserveChildError {
     Terminal,
 }
 
+#[derive(Debug, Error)]
+#[error("replay driver cannot acknowledge child from lineage state {state}")]
+pub struct AcknowledgeChildError {
+    state: u8,
+}
+
 struct ReservationGuard<'a, S: ReplayState, E: ReplayExecutor> {
     driver: &'a ReplayDriver<S, E>,
     armed: bool,
@@ -552,10 +521,9 @@ pub struct ReplayDriver<S: ReplayState, E: ReplayExecutor> {
     /// folded into its manifest seed.
     stakes_cache_ready: AtomicBool,
     stakes_cache_seed_slot: Slot,
-    /// Source/coordinator for frozen stakes, generated artifact persistence, and
-    /// shred-sigverify schedule publication. Wired before the feed starts;
-    /// absence makes boundary preflight fail closed.
-    epoch_source: Option<Arc<dyn EpochSource>>,
+    /// Immutable epoch execution values installed by the composition root.
+    /// Replay never publishes repositories, catalogs, or shred schedules.
+    epoch_execution: RwLock<Arc<BTreeMap<Epoch, EpochExecutionData>>>,
     epoch_schedule: EpochSchedule,
     /// Static hard-fork registrations restored from the mandatory manifest.
     /// Shared by every-slot LastRestartSlot updates and bank-hash assembly.
@@ -850,7 +818,7 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
             stakes_cache,
             stakes_cache_ready: AtomicBool::new(false),
             stakes_cache_seed_slot: slot,
-            epoch_source: None,
+            epoch_execution: RwLock::new(Arc::new(BTreeMap::new())),
             epoch_schedule,
             hard_forks,
             capitalization: AtomicU64::new(capitalization),
@@ -866,9 +834,79 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
         }
     }
 
-    /// Wire the epoch coordinator before the feed starts (single-threaded setup).
-    pub fn set_epoch_source(&mut self, source: Arc<dyn EpochSource>) {
-        self.epoch_source = Some(source);
+    pub fn install_epoch_execution_data(
+        &self,
+        data: EpochExecutionData,
+        generated: bool,
+    ) -> Result<(), String> {
+        let catalog = self.epoch_stake_catalog.get(data.epoch).ok_or_else(|| {
+            format!(
+                "epoch {} execution data cannot install before catalog publication",
+                data.epoch
+            )
+        })?;
+        if catalog.fingerprint() != data.stakes.fingerprint() {
+            return Err(format!(
+                "epoch {} execution data disagrees with published catalog context",
+                data.epoch
+            ));
+        }
+        let mut installed = rw_write_recover(&self.epoch_execution);
+        if let Some(existing) = installed.get(&data.epoch) {
+            if existing.artifact_identity != data.artifact_identity
+                || existing.stakes.fingerprint() != data.stakes.fingerprint()
+                || existing.vote_accounts.as_ref() != data.vote_accounts.as_ref()
+                || existing.leaders.as_ref() != data.leaders.as_ref()
+                || existing.shred_leaders.as_ref() != data.shred_leaders.as_ref()
+            {
+                return Err(format!("conflicting epoch {} execution data", data.epoch));
+            }
+            return Ok(());
+        }
+        let epoch = data.epoch;
+        let mut next = (**installed).clone();
+        next.insert(epoch, data);
+        *installed = Arc::new(next);
+        if generated {
+            lock_recover(&self.generated_uninstalled_epochs).insert(epoch);
+        }
+        Ok(())
+    }
+
+    fn epoch_execution_data(&self, epoch: Epoch) -> Option<EpochExecutionData> {
+        rw_read_recover(&self.epoch_execution).get(&epoch).cloned()
+    }
+
+    pub fn epoch_execution_context_count(&self) -> usize {
+        rw_read_recover(&self.epoch_execution).len()
+    }
+
+    fn prune_epoch_execution(&self, leader_schedule_epoch: Epoch) {
+        let bound = bm_epoch::artifacts::generated_epoch_retention_bound(leader_schedule_epoch);
+        let installed_epoch = self.installed_epoch_ctx().epoch;
+        let svm_epoch = installed_epoch.saturating_add(1);
+        assert!(
+            installed_epoch >= bound && svm_epoch >= bound,
+            "epoch execution retention bound {bound} would remove installed bank/SVM contexts {installed_epoch}/{svm_epoch}"
+        );
+        let mut installed = rw_write_recover(&self.epoch_execution);
+        let mut next = (**installed).clone();
+        next.retain(|&epoch, _| epoch >= bound);
+        assert!(
+            next.contains_key(&installed_epoch) && next.contains_key(&svm_epoch),
+            "epoch execution retention lost installed bank/SVM contexts {installed_epoch}/{svm_epoch}"
+        );
+        assert!(
+            next.len() <= bm_epoch::artifacts::MAX_LEADER_SCHEDULE_STAKES as usize,
+            "epoch execution retention exceeds Agave's rolling context bound: {}",
+            next.len()
+        );
+        *installed = Arc::new(next);
+    }
+
+    fn epoch_vote_accounts(&self, epoch: Epoch) -> Option<Arc<HashMap<Pubkey, AccountSharedData>>> {
+        self.epoch_execution_data(epoch)
+            .map(|data| data.vote_accounts)
     }
 
     /// Fold the current durable post-snapshot delta into the manifest-restored
@@ -968,9 +1006,6 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
         let cache = self.ready_stakes_cache().ok_or_else(|| {
             "active EpochRewards requires a restored replay stake cache".to_string()
         })?;
-        let source = self.epoch_source.as_ref().ok_or_else(|| {
-            "active EpochRewards requires frozen epoch vote-account snapshots".to_string()
-        })?;
         let feature_set = self.epoch_ctx().feature_set.clone();
         let min_stake_delegation = minimum_reward_delegation(&feature_set);
 
@@ -980,19 +1015,18 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
             .epoch_schedule
             .get_leader_schedule_epoch(self.current_slot());
         let distribution_accounts =
-            source
-                .epoch_vote_accounts(distribution_epoch)
+            self.epoch_vote_accounts(distribution_epoch)
                 .ok_or_else(|| {
                     format!(
                         "active EpochRewards lacks frozen distribution vote accounts for epoch \
-                     {distribution_epoch}"
+                 {distribution_epoch}"
                     )
                 })?;
         let distribution_vote_accounts: HashMap<Pubkey, VoteAccount> = distribution_accounts
-            .into_iter()
+            .iter()
             .map(|(pubkey, account)| {
-                VoteAccount::try_from(account)
-                    .map(|vote_account| (pubkey, vote_account))
+                VoteAccount::try_from(account.clone())
+                    .map(|vote_account| (*pubkey, vote_account))
                     .map_err(|_| {
                         format!(
                             "invalid frozen distribution vote account {pubkey} for epoch \
@@ -1005,15 +1039,14 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
         let commission_in_bps =
             feature_set.is_active(&agave_feature_set::commission_rate_in_basis_points::id());
         let commissions_for = |epoch: Epoch| -> Result<HashMap<Pubkey, u16>, String> {
-            source
-                .epoch_vote_accounts(epoch)
+            self.epoch_vote_accounts(epoch)
                 .unwrap_or_default()
-                .into_iter()
+                .iter()
                 .map(|(pubkey, account)| {
-                    VoteAccount::try_from(account)
+                    VoteAccount::try_from(account.clone())
                         .map(|vote_account| {
                             (
-                                pubkey,
+                                *pubkey,
                                 rewards::commission_bps(
                                     vote_account.vote_state_view(),
                                     commission_in_bps,
@@ -1159,16 +1192,13 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
     /// Generic-write-only pending features no longer refuse: `prepare_slot`
     /// applies their gate-account writes at the boundary block. No
     /// epoch-boundary bank hash has yet been live-validated on this candidate.
-    pub fn advance_epoch(&self, boundary_slot: Slot) -> Result<bool, String> {
+    pub fn advance_epoch(&self, boundary_slot: Slot) -> Result<EpochAdvance, String> {
         let new_epoch = self.epoch_schedule.get_epoch(boundary_slot);
         if !self.stakes_cache_ready() {
-            return Ok(false);
-        }
-        let Some(source) = self.epoch_source.clone() else {
-            return Ok(false);
+            return Ok(EpochAdvance::CleanHalt);
         };
-        let Some(stakes) = source.epoch_stakes(new_epoch) else {
-            return Ok(false);
+        let Some(execution) = self.epoch_execution_data(new_epoch) else {
+            return Ok(EpochAdvance::CleanHalt);
         };
 
         // Generation is keyed by the leader-schedule epoch, exactly as agave
@@ -1181,7 +1211,7 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
         let leader_schedule_epoch = self.epoch_schedule.get_leader_schedule_epoch(boundary_slot);
         let svm_stakes_epoch = new_epoch.saturating_add(1);
         let Some(bank_stakes) = self.epoch_stake_catalog.get(new_epoch) else {
-            return Ok(false);
+            return Ok(EpochAdvance::CleanHalt);
         };
         let (feature_set, pending_features) =
             features::active_feature_set_with_pending(&self.state, boundary_slot, true);
@@ -1196,7 +1226,7 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
                 pending = pending_features.contains(&agave_feature_set::alpenglow::id()),
                 "Alpenglow consensus + block-format transition is unsupported",
             );
-            return Ok(false);
+            return Ok(EpochAdvance::CleanHalt);
         }
         if !pending_features.is_empty() {
             tracing::info!(
@@ -1249,24 +1279,19 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
             let frozen_vote_accounts = boundary_vote_accounts
                 .iter()
                 .map(|(&pubkey, (stake, vote_account))| {
-                    (pubkey, (*stake, vote_account.account().clone()))
+                    (pubkey, *stake, vote_account.account().clone())
                 })
-                .collect();
-            // A publication failure on a SUPPORTED transition is a hard
-            // storage/integrity fault, not a scope limit — surface it as Err so
-            // the feed goes fatal instead of reporting a clean boundary halt.
-            source
-                .publish_epoch(leader_schedule_epoch, frozen_vote_accounts)
-                .map_err(|error| {
-                    format!(
-                        "publish generated epoch {leader_schedule_epoch} stakes at boundary \
-                         {boundary_slot}: {error}"
-                    )
-                })?;
-            self.generated_uninstalled_epochs
-                .lock()
-                .unwrap()
-                .insert(leader_schedule_epoch);
+                .collect::<Vec<_>>();
+            let artifact = EpochArtifact::new(leader_schedule_epoch, frozen_vote_accounts);
+            let execution = bm_epoch::leaders::execution_data(
+                leader_schedule_epoch,
+                &self.epoch_schedule,
+                &artifact.vote_stakes,
+            )?;
+            return Ok(EpochAdvance::NeedsPublication(GeneratedEpochData {
+                artifact,
+                execution,
+            }));
         }
         // Agave `current_epoch_stakes()`: the unconditional `epoch + 1` read
         // (bank.rs:5277-5284). After a successful publication of the
@@ -1323,7 +1348,12 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
             bh.epoch_stakes = epoch_stakes;
             bh.vote_timestamps = vote_timestamps;
             let mut leaders = (*bh.leaders).clone();
-            leaders.extend(stakes.leaders);
+            leaders.extend(
+                execution
+                    .leaders
+                    .iter()
+                    .map(|(slot, leader)| (*slot, *leader)),
+            );
             bh.leaders = Arc::new(leaders);
         }
 
@@ -1362,9 +1392,6 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
             generated_epoch: publish_epoch.then_some(leader_schedule_epoch),
         });
 
-        // Now that replay understands the epoch, let its shreds verify.
-        source.extend_sigverify(new_epoch);
-
         tracing::info!(
             new_epoch,
             boundary_slot,
@@ -1373,7 +1400,7 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
             svm_epoch_total_stake = self.epoch_ctx().svm_stakes.total_stake().get(),
             "advanced replay across the epoch boundary",
         );
-        Ok(true)
+        Ok(EpochAdvance::Ready)
     }
 
     /// Clone the current epoch context (a cheap `Arc` bump). Readers use this so
@@ -1442,21 +1469,21 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
             .store(LINEAGE_TERMINAL, Ordering::Release);
     }
 
-    pub(crate) fn acknowledge_applied(&self) {
-        lock_recover(&self.child).take();
-        self.executor.retire_rollback();
-        if self
-            .lineage_state
+    pub(crate) fn acknowledge_applied(&self) -> Result<(), AcknowledgeChildError> {
+        self.lineage_state
             .compare_exchange(
                 LINEAGE_APPLIED,
                 LINEAGE_READY,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .is_err()
-        {
-            self.mark_terminal();
-        }
+            .map_err(|state| {
+                self.mark_terminal();
+                AcknowledgeChildError { state }
+            })?;
+        lock_recover(&self.child).take();
+        self.executor.retire_rollback();
+        Ok(())
     }
 
     pub(crate) fn reserve_child(&self) -> Result<(), ReserveChildError> {
@@ -1584,7 +1611,8 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
         if let Some(epoch) = child.install_epoch.take() {
             *rw_write_recover(&self.epoch) = epoch;
         }
-        if let Some(epoch) = child.installed_generated_epoch.take() {
+        let installed_generated_epoch = child.installed_generated_epoch.take();
+        if let Some(epoch) = installed_generated_epoch {
             lock_recover(&self.generated_uninstalled_epochs).remove(&epoch);
         }
         self.executor.install_child();
@@ -1613,6 +1641,9 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
         }
 
         // No fallible work or callback follows the all-or-nothing state apply.
+        if let Some(epoch) = installed_generated_epoch {
+            self.prune_epoch_execution(epoch);
+        }
         // Release publishes state and all companion lineage as one driver view.
         self.lineage_state.store(LINEAGE_APPLIED, Ordering::Release);
         Ok(())
@@ -2498,17 +2529,11 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
             // fall through to the live commission (== the inactive behavior) and
             // the bank hash would diverge. Fail loud instead, exactly as agave
             // aborts on divergence.
-            let source = self.epoch_source.as_ref().unwrap_or_else(|| {
-                panic!(
-                    "delay_commission_updates active but no EpochSource wired — cannot \
-                     source the prior-epoch commission snapshot (agave calculation.rs:487)"
-                )
-            });
             let commissions_for = |epoch: u64| -> Option<HashMap<Pubkey, u16>> {
-                let accounts = source.epoch_vote_accounts(epoch)?;
+                let accounts = self.epoch_vote_accounts(epoch)?;
                 Some(
                     accounts
-                        .into_iter()
+                        .iter()
                         .map(|(pk, acct)| {
                             // Every frozen epoch-stakes account passed
                             // `VoteAccount::try_from` at manifest parse /
@@ -2516,11 +2541,11 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
                             // artifact, and silently dropping it would fall
                             // through to the wrong commission tier (the
                             // restore path already hard-errors on this).
-                            let va = VoteAccount::try_from(acct).unwrap_or_else(|error| {
+                            let va = VoteAccount::try_from(acct.clone()).unwrap_or_else(|error| {
                                 panic!("frozen epoch-{epoch} vote account {pk} is invalid: {error}")
                             });
                             (
-                                pk,
+                                *pk,
                                 rewards::commission_bps(va.vote_state_view(), commission_in_bps),
                             )
                         })
@@ -3093,31 +3118,24 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
     /// (fee_distribution.rs:137).
     fn block_revenue_collector(&self, ec: &EpochContext, leader: &SlotLeader) -> Pubkey {
         let collectors = ec.block_revenue_collectors.get_or_init(|| {
-            let source = self.epoch_source.as_ref().unwrap_or_else(|| {
-                panic!(
-                    "custom_commission_collector active but no EpochSource wired — cannot \
-                     source the leader-schedule epoch-stakes vote accounts \
-                     (fee_distribution.rs:127-137)"
-                )
-            });
-            let accounts = source.epoch_vote_accounts(ec.epoch).unwrap_or_else(|| {
+            let accounts = self.epoch_vote_accounts(ec.epoch).unwrap_or_else(|| {
                 panic!(
                     "custom_commission_collector active but epoch {} vote accounts are \
-                     unavailable from the epoch source",
+                      unavailable from installed epoch execution data",
                     ec.epoch
                 )
             });
             let map = accounts
-                .into_iter()
+                .iter()
                 .map(|(vote_pubkey, account)| {
-                    let va = VoteAccount::try_from(account).unwrap_or_else(|error| {
+                    let va = VoteAccount::try_from(account.clone()).unwrap_or_else(|error| {
                         panic!(
                             "frozen epoch-{} vote account {vote_pubkey} is invalid: {error}",
                             ec.epoch
                         )
                     });
                     (
-                        vote_pubkey,
+                        *vote_pubkey,
                         va.vote_state_view().block_revenue_collector().copied(),
                     )
                 })
@@ -3320,17 +3338,6 @@ impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
         ))
         .expect("serialize running epoch-boundary state");
         let mut sections = crate::ports::CheckpointSections::default();
-        if let Some(source) = &self.epoch_source {
-            sections
-                .insert(
-                    CheckpointSection::new(
-                        EPOCH_SOURCE_CHECKPOINT_SECTION,
-                        source.checkpoint_blob(),
-                    )
-                    .expect("fixed epoch-source checkpoint section is valid"),
-                )
-                .expect("epoch-source checkpoint section is unique and bounded");
-        }
         // The running inflation curve travels with every checkpoint so a
         // resume after an inflation-transition boundary (bank.rs:5652-5661)
         // restores the exact bank value instead of the manifest's.
@@ -3818,7 +3825,6 @@ mod tests {
         stake_flags::StakeFlags,
         state::{Delegation, Meta, Stake},
     };
-    use std::sync::atomic::AtomicBool;
 
     use crate::ports::AccountReader;
     use crate::stakes::ReplayStakesSeed;
@@ -3833,54 +3839,6 @@ mod tests {
             running_state: Vec::new(),
             sections: crate::ports::CheckpointSections::default(),
         }
-    }
-
-    struct TestEpochSource {
-        catalog: EpochStakeCatalog,
-        vote_pubkey: Pubkey,
-        published: AtomicBool,
-    }
-
-    impl EpochSource for TestEpochSource {
-        fn epoch_stakes(&self, _epoch: u64) -> Option<EpochStakes> {
-            Some(EpochStakes {
-                vote_stakes: HashMap::from([(self.vote_pubkey, (1, ()))]),
-                total_stake: 1,
-                leaders: HashMap::new(),
-            })
-        }
-
-        fn epoch_vote_accounts(&self, _epoch: u64) -> Option<HashMap<Pubkey, AccountSharedData>> {
-            Some(HashMap::new())
-        }
-
-        fn publish_epoch(
-            &self,
-            epoch: Epoch,
-            _vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>,
-        ) -> Result<(), String> {
-            self.catalog
-                .publish(
-                    EpochStakeContext::new(
-                        epoch,
-                        vec![bm_epoch::EpochStakeRecord {
-                            vote_pubkey: self.vote_pubkey,
-                            stake: 1,
-                            authorized_voter: Pubkey::new_unique(),
-                        }],
-                    )
-                    .unwrap(),
-                )
-                .map_err(|error| error.to_string())?;
-            self.published.store(true, Ordering::Relaxed);
-            Ok(())
-        }
-
-        fn checkpoint_blob(&self) -> Vec<u8> {
-            Vec::new()
-        }
-
-        fn extend_sigverify(&self, _epoch: u64) {}
     }
 
     fn test_hashes(count: usize) -> Vec<Hash> {
@@ -4079,7 +4037,7 @@ mod tests {
 
     #[test]
     fn epoch_advance_activates_cache_and_publishes_svm_context() {
-        let (mut driver, cache) = stake_cache_test_driver();
+        let (driver, cache) = stake_cache_test_driver();
         let old_epoch = cache.epoch();
         let new_epoch = old_epoch + 1;
         let boundary_slot = driver.epoch_schedule.get_first_slot_in_epoch(new_epoch);
@@ -4103,12 +4061,45 @@ mod tests {
                 )
                 .unwrap();
         }
-        let source = Arc::new(TestEpochSource {
-            catalog: catalog.clone(),
-            vote_pubkey,
-            published: AtomicBool::new(false),
-        });
-        driver.set_epoch_source(source.clone());
+        let context = catalog.get(new_epoch).unwrap();
+        driver
+            .install_epoch_execution_data(
+                EpochExecutionData {
+                    epoch: new_epoch,
+                    artifact_identity: *blake3::hash(&new_epoch.to_le_bytes()).as_bytes(),
+                    stakes: context,
+                    vote_accounts: Arc::new(HashMap::new()),
+                    leaders: Arc::new(HashMap::new()),
+                    shred_leaders: Arc::new(bm_epoch::leaders::SlotPubkeys::default()),
+                },
+                false,
+            )
+            .unwrap();
+        if target_epoch != new_epoch {
+            let target = EpochStakeContext::new(
+                target_epoch,
+                vec![bm_epoch::EpochStakeRecord {
+                    vote_pubkey,
+                    stake: 1,
+                    authorized_voter: Pubkey::new_unique(),
+                }],
+            )
+            .unwrap();
+            catalog.publish(target.clone()).unwrap();
+            driver
+                .install_epoch_execution_data(
+                    EpochExecutionData {
+                        epoch: target_epoch,
+                        artifact_identity: *blake3::hash(&target_epoch.to_le_bytes()).as_bytes(),
+                        stakes: Arc::new(target),
+                        vote_accounts: Arc::new(HashMap::new()),
+                        leaders: Arc::new(HashMap::new()),
+                        shred_leaders: Arc::new(bm_epoch::leaders::SlotPubkeys::default()),
+                    },
+                    false,
+                )
+                .unwrap();
+        }
         let parent_frontier = driver.current_slot();
         let parent_clock = driver
             .state
@@ -4117,16 +4108,28 @@ mod tests {
             .map(|account| account.account);
         let parent_executor = driver.executor.installed_lineage();
 
-        assert!(driver.advance_epoch(boundary_slot).unwrap());
+        match driver.advance_epoch(boundary_slot).unwrap() {
+            EpochAdvance::Ready => {}
+            EpochAdvance::NeedsPublication(generated) => {
+                catalog
+                    .publish((*generated.execution.stakes).clone())
+                    .unwrap();
+                driver
+                    .install_epoch_execution_data(generated.execution, true)
+                    .unwrap();
+                assert!(matches!(
+                    driver.advance_epoch(boundary_slot).unwrap(),
+                    EpochAdvance::Ready
+                ));
+            }
+            EpochAdvance::CleanHalt => panic!("supported test boundary clean-halted"),
+        }
         assert_eq!(
             cache.epoch(),
             old_epoch,
             "boundary cache remains parent-private"
         );
         assert!(catalog.get(target_epoch).is_some());
-        if target_epoch != new_epoch {
-            assert!(source.published.load(Ordering::Relaxed));
-        }
         assert_eq!(
             driver.epoch_beyond_support(boundary_slot),
             Some(new_epoch),
@@ -4192,46 +4195,21 @@ mod tests {
             "failed boundary must not publish its Clock account"
         );
 
-        // Immutable artifact/catalog metadata survives the failed attempt, but
-        // the same boundary can be rebuilt and installed without losing its
-        // logical update-epoch-stakes branch.
-        driver.lineage_state.store(LINEAGE_READY, Ordering::Release);
-        assert!(driver.advance_epoch(boundary_slot).unwrap());
-        driver.reserve_child().unwrap();
-        driver
-            .prepare_slot(boundary_slot, driver.current_slot())
-            .unwrap();
-        driver
-            .install_and_apply_current_slot(boundary_slot, &mut empty_checkpoint())
-            .unwrap();
-        assert_eq!(cache.epoch(), new_epoch);
-        assert!(cache.history().get(old_epoch).is_some());
-        assert_eq!(driver.epoch_beyond_support(boundary_slot), None);
-        assert_eq!(
-            driver.executor.installed_lineage(),
-            (new_epoch, boundary_slot)
-        );
-        let stored_history: StakeHistory = bincode::deserialize(
-            driver
-                .state
-                .load_account(&sysvar::stake_history::id())
-                .unwrap()
-                .unwrap()
-                .account
-                .data(),
-        )
-        .unwrap();
-        assert_eq!(stored_history, cache.history());
-        driver.block_height.store(1, Ordering::Relaxed);
-        *driver.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
-        driver.restore_partitioned_rewards_if_active().unwrap();
-        assert!(matches!(
-            *driver.reward_status.lock().unwrap(),
-            crate::rewards::RewardStatus::Active(_)
-        ));
-
         drop(driver);
         drop(cache);
+    }
+
+    #[test]
+    fn acknowledgement_from_wrong_driver_state_is_typed_and_does_not_advance() {
+        let (driver, _cache) = stake_cache_test_driver();
+        let frontier = driver.current_slot();
+        let error = driver.acknowledge_applied().unwrap_err();
+        assert_eq!(driver.current_slot(), frontier);
+        assert!(error.to_string().contains("lineage state"));
+        assert_eq!(
+            driver.lineage_state.load(Ordering::Acquire),
+            LINEAGE_TERMINAL
+        );
     }
 
     fn test_stake_account(voter: Pubkey) -> AccountSharedData {

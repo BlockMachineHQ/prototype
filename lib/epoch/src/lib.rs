@@ -16,9 +16,11 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use solana_account::AccountSharedData;
 use solana_clock::{Epoch, Slot};
 use solana_epoch_schedule::EpochSchedule;
 use solana_hash::Hash;
+use solana_leader_schedule::SlotLeader;
 use solana_pubkey::Pubkey;
 use solana_sha256_hasher::Hasher;
 use thiserror::Error;
@@ -42,6 +44,37 @@ pub fn threshold_stake(total_stake: u64) -> u64 {
     (total_stake as f64 * DUPLICATE_THRESHOLD) as u64
 }
 
+/// Immutable epoch inputs installed into replay after composition-root
+/// publication. This value contains no repository, catalog, or shred handle.
+#[derive(Clone, Debug)]
+pub struct EpochExecutionData {
+    pub epoch: Epoch,
+    /// Content identity of the canonical `(epoch, full frozen vote-stake rows)`
+    /// artifact from which every field below was derived.
+    pub artifact_identity: artifacts::ArtifactIdentity,
+    pub stakes: Arc<EpochStakeContext>,
+    pub vote_accounts: Arc<HashMap<Pubkey, AccountSharedData>>,
+    pub leaders: Arc<HashMap<Slot, SlotLeader>>,
+    pub shred_leaders: Arc<leaders::SlotPubkeys>,
+}
+
+/// Pure output of boundary calculation before any durable or shared-state
+/// publication. Pinned Agave 4.1.2 builds this leader-schedule epoch in
+/// `Bank::update_epoch_stakes` (`runtime/src/bank.rs:2398-2433`).
+#[derive(Clone, Debug)]
+pub struct GeneratedEpochData {
+    pub artifact: artifacts::EpochArtifact,
+    pub execution: EpochExecutionData,
+}
+
+/// Main-owned publication result. The content identity may be checkpointed only
+/// after the artifact, catalog context, and shred schedule all publish.
+#[derive(Clone, Debug)]
+pub struct PublishedEpochData {
+    pub execution: EpochExecutionData,
+    pub reference: (Epoch, artifacts::ArtifactIdentity),
+}
+
 /// Frozen stake and authorized-voter identity for one vote account in an epoch.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EpochStakeRecord {
@@ -62,6 +95,8 @@ pub enum EpochStakeError {
     ZeroTotalStake(Epoch),
     #[error("epoch {0} is already published with a different fingerprint")]
     ConflictingEpoch(Epoch),
+    #[error("required epoch {0} would be absent from the published catalog snapshot")]
+    RequiredEpochUnavailable(Epoch),
 }
 
 /// Validated, immutable stake inputs for one epoch.
@@ -218,6 +253,56 @@ impl EpochStakeCatalog {
         let mut next = (**contexts).clone();
         next.insert(context.epoch, Arc::new(context));
         *contexts = Arc::new(next);
+        Ok(())
+    }
+
+    /// Publish one leader-schedule epoch and apply Agave's five-context
+    /// retention window in the same COW snapshot swap. Required epochs are
+    /// validated against the prospective snapshot before it becomes visible.
+    pub fn publish_and_prune(
+        &self,
+        context: EpochStakeContext,
+        required_epochs: &[Epoch],
+    ) -> Result<usize, EpochStakeError> {
+        let mut contexts = self
+            .contexts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = contexts.get(&context.epoch)
+            && existing.fingerprint != context.fingerprint
+        {
+            return Err(EpochStakeError::ConflictingEpoch(context.epoch));
+        }
+
+        let published_epoch = context.epoch;
+        let bound = artifacts::generated_epoch_retention_bound(published_epoch);
+        let mut next = (**contexts).clone();
+        next.entry(published_epoch)
+            .or_insert_with(|| Arc::new(context));
+        next.retain(|&epoch, _| epoch >= bound && epoch <= published_epoch);
+        for &epoch in required_epochs {
+            if !next.contains_key(&epoch) {
+                return Err(EpochStakeError::RequiredEpochUnavailable(epoch));
+            }
+        }
+
+        let pruned = contexts
+            .keys()
+            .filter(|epoch| !next.contains_key(epoch))
+            .count();
+        let inserted = !contexts.contains_key(&published_epoch);
+        if inserted || pruned != 0 {
+            *contexts = Arc::new(next);
+        }
+        Ok(pruned)
+    }
+
+    pub fn validate_publication(&self, context: &EpochStakeContext) -> Result<(), EpochStakeError> {
+        if let Some(existing) = self.snapshot().get(&context.epoch)
+            && existing.fingerprint != context.fingerprint
+        {
+            return Err(EpochStakeError::ConflictingEpoch(context.epoch));
+        }
         Ok(())
     }
 }
@@ -385,5 +470,67 @@ mod tests {
         assert_eq!(old.keys().copied().collect::<Vec<_>>(), vec![4]);
         assert_eq!(new.keys().copied().collect::<Vec<_>>(), vec![4, 5]);
         assert_eq!(clone.get(5).unwrap().total_stake().get(), 20);
+    }
+
+    #[test]
+    fn publish_and_prune_swaps_one_already_bounded_snapshot() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let catalog = EpochStakeCatalog::new(EpochSchedule::without_warmup());
+        for epoch in 1..=5 {
+            catalog.publish(context(epoch, 10 * epoch)).unwrap();
+        }
+        let old = catalog.snapshot();
+        let barrier = Arc::new(Barrier::new(2));
+        let publisher = catalog.clone();
+        let publish_barrier = barrier.clone();
+        let worker = thread::spawn(move || {
+            publish_barrier.wait();
+            publisher
+                .publish_and_prune(context(6, 60), &[5, 6])
+                .unwrap()
+        });
+
+        barrier.wait();
+        assert_eq!(worker.join().unwrap(), 1);
+        let published = catalog.snapshot();
+
+        assert_eq!(old.keys().copied().collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(
+            published.keys().copied().collect::<Vec<_>>(),
+            vec![2, 3, 4, 5, 6]
+        );
+        assert_eq!(
+            published.len(),
+            artifacts::MAX_LEADER_SCHEDULE_STAKES as usize
+        );
+    }
+
+    #[test]
+    fn publish_and_prune_validates_conflict_idempotence_and_required_contexts() {
+        let catalog = EpochStakeCatalog::new(EpochSchedule::without_warmup());
+        for epoch in 1..=5 {
+            catalog.publish(context(epoch, 10 * epoch)).unwrap();
+        }
+
+        assert_eq!(
+            catalog.publish_and_prune(context(5, 50), &[1, 5]).unwrap(),
+            0
+        );
+        let unchanged = catalog.snapshot();
+        assert!(Arc::ptr_eq(&unchanged, &catalog.snapshot()));
+
+        assert_eq!(
+            catalog.publish_and_prune(context(5, 51), &[1, 5]),
+            Err(EpochStakeError::ConflictingEpoch(5))
+        );
+        assert!(Arc::ptr_eq(&unchanged, &catalog.snapshot()));
+
+        assert_eq!(
+            catalog.publish_and_prune(context(6, 60), &[1, 6]),
+            Err(EpochStakeError::RequiredEpochUnavailable(1))
+        );
+        assert!(Arc::ptr_eq(&unchanged, &catalog.snapshot()));
     }
 }

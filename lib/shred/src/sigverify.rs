@@ -111,6 +111,22 @@ impl SharedSlotPubkeys {
         })
     }
 
+    pub fn validate_install(&self, schedule: &SlotPubkeys) -> Result<(), SlotPubkeysInstallError> {
+        let installed = self.snapshot();
+        for (&slot, &incoming) in schedule {
+            if let Some(&current) = installed.get(&slot)
+                && current != incoming
+            {
+                return Err(SlotPubkeysInstallError::ConflictingLeader {
+                    slot,
+                    installed: current,
+                    incoming,
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn prune_before(&self, first_slot: Slot) -> usize {
         self.update(|next| {
             next.retain(|slot, _| *slot >= first_slot);
