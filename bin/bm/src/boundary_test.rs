@@ -55,6 +55,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
+use bm_replay::ports::AccountReader;
 use bm_snapshot::manifest::{
     AccountsLtHashSeed, BankHashStatsSeed, BlockhashEntrySeed, BlockhashQueueSeed,
     EpochScheduleSeed, FeeRateGovernorSeed, InflationSeed, LiveStakesSeed, ManifestSeed,
@@ -80,7 +81,7 @@ use solana_vote_program::vote_state::{
 };
 
 use crate::epoch_source::attach_epoch_source;
-use crate::{ReplayInit, init_replay};
+use crate::{HostedPublisher, ReplayInit, init_replay};
 
 const SLOTS_PER_EPOCH: u64 = 32; // MINIMUM_SLOTS_PER_EPOCH, warmup off.
 const SNAPSHOT_SLOT: Slot = 40; // mid-epoch 1
@@ -284,6 +285,7 @@ fn build_manifest(validators: &[Validator]) -> ManifestSeed {
         manifest_slot: SNAPSHOT_SLOT,
         bank_slot: SNAPSHOT_SLOT,
         bank_hash,
+        block_id: Hash::new_unique(),
         parent_hash,
         parent_slot: SNAPSHOT_SLOT - 1,
         hard_forks: vec![(HARD_FORK_SLOT, 2)],
@@ -635,6 +637,7 @@ fn build_store_dir(extract_dir: &Path, accounts: &[(Pubkey, AccountSharedData)])
                 av_index: 0,
                 _pad: 0,
                 offset: *offset,
+                modified_slot: SNAPSHOT_SLOT,
             });
     }
     for (shard, mut entries) in by_shard {
@@ -763,14 +766,14 @@ struct LegReport {
 /// wiring, replay `(resume, upto]` through the real feed path, clean-shutdown
 /// (drain + publish the final durable generation).
 fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
-    let store = Arc::new(bm_snapshot::open_store(extract_dir).unwrap());
+    let store = Arc::new(bm_store::AccountsStore::open(&extract_dir.join("db")).unwrap());
     let bank_slot = store.bank_slot();
     assert_ne!(bank_slot, 0, "fixture store must open populated");
 
     let ReplayInit {
         mut driver,
-        overlay_store,
-        overlay_flush,
+        publisher,
+        publication_service,
         clock: _,
         epoch_schedule: init_epoch_schedule,
         runtime_epoch_vote_stakes,
@@ -788,6 +791,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
         None,
     )
     .unwrap();
+    let overlay_store = store.clone();
     assert_eq!(
         total_effective_stake,
         fixture.validators.iter().map(|v| v.delegated).sum::<u64>()
@@ -845,8 +849,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
         let (hash, checkpoint) = harness
             .replay(slot, parent, fixture.entries[&slot].clone(), &driver)
             .unwrap_or_else(|error| panic!("slot {slot} failed to replay: {error}"));
-        driver.seal_slot(slot, checkpoint).unwrap();
-        driver.set_slot(slot);
+        publisher.observe_checkpoint(slot, checkpoint).unwrap();
         hashes.push((slot, hash));
 
         if slot == BOUNDARY_1 {
@@ -857,7 +860,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
             // are durable.
             for gate_id in pending_gate_ids() {
                 let gate = overlay_store
-                    .get(&gate_id)
+                    .load_account(&gate_id)
                     .unwrap()
                     .expect("pending feature gate account present at the boundary");
                 let feature = solana_feature_gate_interface::state::from_account(&gate.account)
@@ -872,7 +875,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
             // native-loader account, data = name, inherited-lamports
             // fallback 1.
             let zk = overlay_store
-                .get(&solana_sdk_ids::zk_token_proof_program::id())
+                .load_account(&solana_sdk_ids::zk_token_proof_program::id())
                 .unwrap()
                 .expect("zk-token builtin account written at the boundary");
             assert_eq!(zk.account.owner(), &solana_sdk_ids::native_loader::id());
@@ -882,7 +885,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
             // Rent gate (bank.rs:5645-5650): the rent sysvar rewrites with the
             // SIMD-0437 value.
             let rent_sysvar = overlay_store
-                .get(&sysvar::rent::id())
+                .load_account(&sysvar::rent::id())
                 .unwrap()
                 .expect("rent sysvar present");
             let rent: Rent = bincode::deserialize(rent_sysvar.account.data()).unwrap();
@@ -900,7 +903,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
                     &solana_sdk_ids::stake::id(),
                 );
                 let programdata = overlay_store
-                    .get(&program_data_address)
+                    .load_account(&program_data_address)
                     .unwrap()
                     .expect("upgraded stake ProgramData present");
                 let metadata_size = UpgradeableLoaderState::size_of_programdata_metadata();
@@ -925,7 +928,9 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
                 );
                 assert!(
                     overlay_store
-                        .get(&agave_feature_set::upgrade_bpf_stake_program_to_v5::buffer::id())
+                        .load_account(
+                            &agave_feature_set::upgrade_bpf_stake_program_to_v5::buffer::id()
+                        )
                         .unwrap()
                         .is_none(),
                     "the source buffer must be cleared (deleted) by the upgrade"
@@ -934,7 +939,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
             // Rewards must be ACTIVE with nonzero total and nothing yet
             // distributed — the exact state the post-boundary restart resumes.
             let sysvar_account = overlay_store
-                .get(&sysvar::epoch_rewards::id())
+                .load_account(&sysvar::epoch_rewards::id())
                 .unwrap()
                 .expect("boundary slot writes the EpochRewards sysvar");
             let rewards: solana_epoch_rewards::EpochRewards =
@@ -956,7 +961,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
         if slot == BOUNDARY_1 + 1 {
             // The single partition distributes on the first post-boundary block.
             let sysvar_account = overlay_store
-                .get(&sysvar::epoch_rewards::id())
+                .load_account(&sysvar::epoch_rewards::id())
                 .unwrap()
                 .expect("EpochRewards sysvar persists through distribution");
             let rewards: solana_epoch_rewards::EpochRewards =
@@ -989,7 +994,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
                 .last()
                 .expect("0.5-SOL validator fixture");
             let stake_account = overlay_store
-                .get(&below_minimum.stake_pubkey)
+                .load_account(&below_minimum.stake_pubkey)
                 .unwrap()
                 .expect("below-minimum stake account present");
             assert_eq!(
@@ -1000,7 +1005,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
         }
         if (HARD_FORK_SLOT - 1..=HARD_FORK_SLOT + 1).contains(&slot) {
             let account = overlay_store
-                .get(&sysvar::last_restart_slot::id())
+                .load_account(&sysvar::last_restart_slot::id())
                 .unwrap()
                 .expect("LastRestartSlot sysvar present");
             let value: solana_last_restart_slot::LastRestartSlot =
@@ -1018,7 +1023,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
         if slot == BOUNDARY_2 {
             // StakeHistory grew one entry per crossed boundary (epochs 1 and 2).
             let history_account = overlay_store
-                .get(&sysvar::stake_history::id())
+                .load_account(&sysvar::stake_history::id())
                 .unwrap()
                 .expect("StakeHistory sysvar present");
             let history: StakeHistory =
@@ -1031,7 +1036,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
                     .iter()
                     .map(|validator| {
                         overlay_store
-                            .get(&validator.node.pubkey())
+                            .load_account(&validator.node.pubkey())
                             .unwrap()
                             .expect("leader identity present")
                             .account
@@ -1042,7 +1047,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
         }
         if slot == LAST_SLOT {
             let collector = overlay_store
-                .get(&invalid_block_revenue_collector())
+                .load_account(&invalid_block_revenue_collector())
                 .unwrap()
                 .expect("invalid custom collector fixture present");
             assert_eq!(
@@ -1055,7 +1060,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
                 .iter()
                 .map(|validator| {
                     overlay_store
-                        .get(&validator.node.pubkey())
+                        .load_account(&validator.node.pubkey())
                         .unwrap()
                         .expect("leader identity present")
                         .account
@@ -1078,8 +1083,8 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
     drop(harness);
     drop(driver);
     drop(overlay_store);
-    overlay_flush.join().unwrap();
-    store.persist_on_shutdown().unwrap();
+    publisher.close();
+    publication_service.run().unwrap();
     drop(store);
 
     LegReport {
@@ -1149,7 +1154,7 @@ fn integrated_boundary_replay_restart_is_deterministic() {
     // epoch-artifact sections, and content-addressed artifacts for BOTH
     // generated leader-schedule epochs (3 and 4).
     for dir in [dir_a.path(), dir_b.path()] {
-        let store = bm_snapshot::open_store(dir).unwrap();
+        let store = bm_store::AccountsStore::open(&dir.join("db")).unwrap();
         assert_eq!(store.bank_slot(), LAST_SLOT);
         assert_eq!(store.checkpoint_slot(), Some(LAST_SLOT));
         assert!(
@@ -1177,4 +1182,33 @@ fn integrated_boundary_replay_restart_is_deterministic() {
             );
         }
     }
+}
+
+#[test]
+fn hosted_publisher_drop_rolls_back_startup_and_joins_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(bm_store::AccountsStore::open(dir.path()).unwrap());
+    let (controller, service) = store
+        .publication(bm_store::PublicationConfig {
+            checkpoint_interval_slots: 1,
+            max_candidate_bytes: 1 << 20,
+            max_dirty_suffix_bytes: 1 << 20,
+        })
+        .unwrap();
+    let host = HostedPublisher::start(controller, service).unwrap();
+    let controller = host.controller();
+    drop(host);
+    assert!(matches!(
+        controller.observe_checkpoint(
+            0,
+            bm_replay::ports::ReplayCheckpoint {
+                lt_hash: Vec::new(),
+                bank_hashes: Vec::new(),
+                recent_blockhashes: Vec::new(),
+                running_state: Vec::new(),
+                sections: bm_replay::ports::CheckpointSections::default(),
+            }
+        ),
+        Err(bm_store::PublisherError::Stopped)
+    ));
 }

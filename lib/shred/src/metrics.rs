@@ -70,6 +70,15 @@ pub const WINDOW_PROMOTIONS: &str = "bm_shred_promotions_total";
 /// `take_slot` reads that faulted to disk for a not-yet-promoted Zone-H slot
 /// (a promotion race). Nonzero ⇒ `--shred-ram-slots` too small for the lag.
 pub const WINDOW_PREFETCH_FAULTS: &str = "bm_shred_prefetch_faults_total";
+pub const SELECTION_GOSSIP_DEFERRED: &str = "bm_selection_gossip_deferred_total";
+pub const SELECTION_GOSSIP_EXPIRED: &str = "bm_selection_gossip_expired_total";
+pub const SELECTION_GOSSIP_EVICTED: &str = "bm_selection_gossip_evicted_total";
+pub const SELECTION_GOSSIP_PENDING: &str = "bm_selection_gossip_pending";
+pub const SELECTION_PERMIT_PRESSURE: &str = "bm_selection_permit_pressure_total";
+pub const SELECTION_PERMIT_USED_BYTES: &str = "bm_selection_permit_used_bytes";
+pub const SELECTION_PERMIT_LIMIT_BYTES: &str = "bm_selection_permit_limit_bytes";
+pub const IDENTITY_RESIDENT_BYTES: &str = "bm_identity_resident_bytes";
+pub const IDENTITY_SPILLED_BYTES: &str = "bm_identity_spilled_bytes";
 
 // ---- repair ----
 pub const REPAIR_REQUESTS: &str = "bm_repair_requests_total";
@@ -99,6 +108,7 @@ pub const REPAIR_TARGET_SLOTS: &str = "bm_repair_target_slots_total";
 pub const REPAIR_TARGET_UNKNOWN_SLOTS: &str = "bm_repair_target_unknown_slots_total";
 pub const REPAIR_TARGET_MISSING_SHREDS: &str = "bm_repair_target_missing_shreds_total";
 pub const REPAIR_TARGET_HIGHEST_REQUESTS: &str = "bm_repair_target_highest_requests_total";
+pub const REPAIR_DIRECTED_REQUESTS: &str = "bm_repair_directed_requests_total";
 pub const REPAIR_LAST_TARGET_SLOTS: &str = "bm_repair_last_target_slots";
 pub const REPAIR_LAST_TARGET_UNKNOWN_SLOTS: &str = "bm_repair_last_target_unknown_slots";
 pub const REPAIR_LAST_TARGET_MISSING_SHREDS: &str = "bm_repair_last_target_missing_shreds";
@@ -225,6 +235,42 @@ pub fn describe() {
         WINDOW_PREFETCH_FAULTS,
         "take_slot disk faults for a not-yet-promoted Zone-H slot (should stay ~0)"
     );
+    describe_counter!(
+        SELECTION_GOSSIP_DEFERRED,
+        "Verified gossip votes retained but not mapped to a Tower block version"
+    );
+    describe_counter!(
+        SELECTION_GOSSIP_EXPIRED,
+        "Deferred gossip votes expired outside the selection window"
+    );
+    describe_counter!(
+        SELECTION_GOSSIP_EVICTED,
+        "Oldest deferred gossip votes evicted at the bounded queue limit"
+    );
+    describe_gauge!(
+        SELECTION_GOSSIP_PENDING,
+        "Verified gossip votes awaiting an exact block-version mapping"
+    );
+    describe_counter!(
+        SELECTION_PERMIT_PRESSURE,
+        "Selected or harvested block leases delayed by the byte-permit limit"
+    );
+    describe_gauge!(
+        SELECTION_PERMIT_USED_BYTES,
+        "Bytes owned by outstanding replay/harvest permits"
+    );
+    describe_gauge!(
+        SELECTION_PERMIT_LIMIT_BYTES,
+        "Configured selected-block byte-permit limit"
+    );
+    describe_gauge!(
+        IDENTITY_RESIDENT_BYTES,
+        "Identity-qualified shred payload bytes retained in RAM"
+    );
+    describe_gauge!(
+        IDENTITY_SPILLED_BYTES,
+        "Live identity-qualified shred payload bytes in bounded overflow storage"
+    );
     describe_gauge!(
         WINDOW_PENDING_PROMOTIONS,
         "Zone-H crossings queued for the decode thread's disk->RAM promotion (spill-regime backlog)"
@@ -293,6 +339,10 @@ pub fn describe() {
     describe_counter!(
         REPAIR_TARGET_HIGHEST_REQUESTS,
         "HighestWindowIndex repair requests selected from targets"
+    );
+    describe_counter!(
+        REPAIR_DIRECTED_REQUESTS,
+        "Agave WindowIndexForBlockId requests sent with exact block and FEC roots"
     );
     describe_gauge!(
         REPAIR_LAST_TARGET_SLOTS,

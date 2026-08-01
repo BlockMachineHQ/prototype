@@ -8,10 +8,11 @@ use std::{
 };
 
 use ::metrics::{counter, gauge};
-use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select};
 use solana_ledger::shred::layout;
 use solana_streamer::packet::PacketBatch;
 
+use crate::identity::IdentityError;
 use crate::metrics::{
     DECODE_COMPLETED, DECODE_COMPLETION_DEPTH, DECODE_COMPLETION_DROPPED, DECODE_DUPLICATE,
     DECODE_HEARTBEAT, DECODE_IGNORED, DECODE_INSERTED, DECODE_PARSE_ERRORS, REPAIR_COMPLETED,
@@ -20,7 +21,7 @@ use crate::metrics::{
     WINDOW_PREFETCH_FAULTS, WINDOW_PROMOTIONS, WINDOW_RECOVERED, WINDOW_RESIDENT_BYTES,
     WINDOW_RESIDENT_SLOTS, WINDOW_SPAN_SLOTS,
 };
-use crate::window::{InsertResult, ShredWindow, SlotComplete, WindowError};
+use crate::window::{InsertResult, ShredWindow, WindowError};
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const LOG_CADENCE: Duration = Duration::from_secs(5);
@@ -36,7 +37,7 @@ const PROMOTE_PER_ITERATION: usize = 4;
 const REPAIR_INSERT_CHANNEL_SIZE: usize = 64 * 1024;
 
 pub struct ShredDecode {
-    pub downstream: Receiver<SlotComplete>,
+    pub downstream: Receiver<()>,
     /// Producer half of the repair->decode hand-off: repair sigverifies its
     /// responses and forwards the payloads here, making decode the SINGLE
     /// window inserter (repair no longer contends the window mutex per shred).
@@ -48,16 +49,16 @@ pub fn spawn(
     inbox: Receiver<PacketBatch>,
     window: ShredWindow,
     exit: Arc<AtomicBool>,
+    fatal: Arc<AtomicBool>,
 ) -> ShredDecode {
-    // Unbounded: a `SlotComplete` is 16 bytes and losing one is fatal under fork
-    // choice (the feed would never harvest votes for or select that slot), so the
-    // completion stream must never drop. The window itself is disk-capped, so this
-    // queue can't grow the on-disk footprint; only tiny tuples buffer here.
-    let (downstream_tx, downstream) = unbounded::<SlotComplete>();
+    // Coalescing wakeup only. Selection rescans the authoritative identity
+    // window on every wake and every 100 ms timeout, so losing an edge-triggered
+    // notification cannot strand a complete version.
+    let (downstream_tx, downstream) = bounded::<()>(1);
     let (repair_insert_tx, repair_insert_rx) = bounded::<Vec<u8>>(REPAIR_INSERT_CHANNEL_SIZE);
     let thread = Builder::new()
         .name("solBlockMShredDec".into())
-        .spawn(move || run(inbox, repair_insert_rx, window, downstream_tx, exit))
+        .spawn(move || run(inbox, repair_insert_rx, window, downstream_tx, exit, fatal))
         .expect("spawn shred decode");
     ShredDecode {
         downstream,
@@ -70,8 +71,9 @@ fn run(
     inbox: Receiver<PacketBatch>,
     repair_inbox: Receiver<Vec<u8>>,
     window: ShredWindow,
-    downstream: Sender<SlotComplete>,
+    downstream: Sender<()>,
     exit: Arc<AtomicBool>,
+    fatal: Arc<AtomicBool>,
 ) {
     // Resolve every metric handle ONCE here. The expensive part of the `metrics`
     // facade is handle resolution (a registry mutex + hashmap lookup in
@@ -176,14 +178,23 @@ fn run(
                         Ok(InsertResult::Completed(complete)) => {
                             m_inserted.increment(1);
                             m_completed.increment(1);
-                            // Unbounded send: only errors once every receiver has
-                            // dropped (process shutdown). Counted so the metric
-                            // still surfaces a genuinely disconnected feed.
-                            if downstream.send(complete).is_err() {
-                                m_completion_dropped.increment(1);
+                            let _ = complete;
+                            if !notify_readiness(
+                                &downstream,
+                                &exit,
+                                &fatal,
+                                &m_completion_dropped,
+                            ) {
+                                break;
                             }
                         }
                         Err(error) => {
+                            if is_fatal_storage_error(&error) {
+                                tracing::error!(%error, "identity spill failed; shutting down");
+                                fatal.store(true, Ordering::Release);
+                                exit.store(true, Ordering::Release);
+                                break;
+                            }
                             m_parse_errors.increment(1);
                             tracing::debug!(%error, "shred window insert failed");
                         }
@@ -197,14 +208,28 @@ fn run(
                     Ok(InsertResult::Completed(complete)) => {
                         m_repair_inserted.increment(1);
                         m_repair_completed.increment(1);
-                        if downstream.send(complete).is_err() {
-                            m_repair_completion_dropped.increment(1);
+                        let _ = complete;
+                        if !notify_readiness(
+                            &downstream,
+                            &exit,
+                            &fatal,
+                            &m_repair_completion_dropped,
+                        ) {
+                            break;
                         }
                     }
                     Ok(InsertResult::Duplicate | InsertResult::Ignored) => {}
                     Err(WindowError::Io(error)) => {
                         m_repair_window_errors.increment(1);
-                        tracing::warn!(%error, "repair shred disk insert failed");
+                        tracing::error!(%error, "repair shred disk insert failed; shutting down");
+                        fatal.store(true, Ordering::Release);
+                        exit.store(true, Ordering::Release);
+                    }
+                    Err(WindowError::Identity(error @ IdentityError::Io(_))) => {
+                        m_repair_window_errors.increment(1);
+                        tracing::error!(%error, "repair identity spill failed; shutting down");
+                        fatal.store(true, Ordering::Release);
+                        exit.store(true, Ordering::Release);
                     }
                     Err(error) => {
                         m_repair_window_errors.increment(1);
@@ -221,5 +246,73 @@ fn run(
         if let Err(error) = window.promote_pending(PROMOTE_PER_ITERATION) {
             tracing::warn!(%error, "zone-H promotion failed");
         }
+    }
+}
+
+fn notify_readiness(
+    downstream: &Sender<()>,
+    exit: &AtomicBool,
+    fatal: &AtomicBool,
+    coalesced: &::metrics::Counter,
+) -> bool {
+    match downstream.try_send(()) {
+        Ok(()) => true,
+        Err(TrySendError::Full(())) => {
+            coalesced.increment(1);
+            true
+        }
+        Err(TrySendError::Disconnected(())) => {
+            coalesced.increment(1);
+            if !exit.load(Ordering::Acquire) {
+                tracing::error!("selection readiness receiver disconnected while live");
+                fatal.store(true, Ordering::Release);
+                exit.store(true, Ordering::Release);
+            }
+            false
+        }
+    }
+}
+
+fn is_fatal_storage_error(error: &WindowError) -> bool {
+    matches!(
+        error,
+        WindowError::Io(_) | WindowError::Identity(IdentityError::Io(_))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::metrics::counter;
+
+    #[test]
+    fn identity_io_is_fatal_but_configured_spill_pressure_is_retryable() {
+        assert!(is_fatal_storage_error(&WindowError::Identity(
+            IdentityError::Io(std::io::Error::other("ENOSPC")),
+        )));
+        assert!(!is_fatal_storage_error(&WindowError::Identity(
+            IdentityError::SpillBudget {
+                requested: 1,
+                live: 10,
+                limit: 10,
+            },
+        )));
+    }
+
+    #[test]
+    fn readiness_full_coalesces_but_disconnect_is_fatal_while_live() {
+        let (tx, rx) = bounded(1);
+        tx.send(()).unwrap();
+        let exit = AtomicBool::new(false);
+        let fatal = AtomicBool::new(false);
+        let metric = counter!("bm_test_decode_readiness_coalesced");
+        assert!(notify_readiness(&tx, &exit, &fatal, &metric));
+        assert!(!exit.load(Ordering::Acquire));
+        assert!(!fatal.load(Ordering::Acquire));
+
+        drop(rx);
+        assert!(!notify_readiness(&tx, &exit, &fatal, &metric));
+        assert!(exit.load(Ordering::Acquire));
+        assert!(fatal.load(Ordering::Acquire));
     }
 }

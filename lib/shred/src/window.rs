@@ -6,6 +6,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use bm_replay::ports::ReplayByteBudget;
+use bm_replay::ports::{BlockRef, ReplayBlock};
 use solana_clock::Slot;
 use solana_entry::entry::{Entry, MaxDataShredsLen};
 use solana_ledger::shred::{
@@ -14,6 +16,10 @@ use solana_ledger::shred::{
 };
 use thiserror::Error;
 use wincode::{Deserialize as _, containers::Vec as WincodeVec};
+
+use crate::identity::{CompleteBlock, IdentityError, IdentityIndex, IdentityRepairTarget};
+
+const MIN_IDENTITY_WINDOW_BYTES: usize = 256 * 1024 * 1024;
 
 const SEGMENT_TARGET_BYTES: u64 = 256 * 1024 * 1024;
 /// Dedicated deletable child of the operator-supplied shreds dir. `open` only
@@ -48,6 +54,9 @@ pub struct WindowConfig {
     /// overflow), which is the natural back-pressure that sheds far-ahead turbine.
     /// `0` = unlimited (never spill; the whole window stays in RAM).
     pub ram_bytes: u64,
+    /// Hard upper bound for identity-qualified payload spill. Reclaimed extents
+    /// are reused; insertion returns pressure before this file can exceed it.
+    pub identity_disk_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -59,6 +68,7 @@ pub struct ShredWindow {
     /// blockstore also recovers under its insert lock, but agave's *readers*
     /// don't share that lock — bm's do). The cache is internally synchronized.
     rs_cache: Arc<ReedSolomonCache>,
+    identity: Arc<Mutex<IdentityIndex>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +137,8 @@ pub enum WindowError {
     IncompleteSlot { slot: Slot },
     #[error("entry decode failed: {0}")]
     EntryDecode(String),
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
     #[error(
         "refusing shreds dir {}: {reason} (bm recursively deletes the `window/` \
          subdirectory it creates inside this path at startup; point \
@@ -354,11 +366,28 @@ impl ShredWindow {
                 pending_promotions: BTreeSet::new(),
             })),
             rs_cache: Arc::new(ReedSolomonCache::default()),
+            identity: Arc::new(Mutex::new(IdentityIndex::open(
+                root,
+                0,
+                usize::try_from(config.ram_bytes)
+                    .unwrap_or(usize::MAX)
+                    .max(MIN_IDENTITY_WINDOW_BYTES),
+                config.identity_disk_bytes,
+                dir.join("identity.spill"),
+            )?)),
         })
     }
 
     pub fn root(&self) -> Slot {
         self.inner.lock().unwrap().root
+    }
+
+    pub fn set_expected_shred_version(&self, shred_version: u16) -> Result<()> {
+        self.identity
+            .lock()
+            .unwrap()
+            .set_expected_shred_version(shred_version)?;
+        Ok(())
     }
 
     /// On-disk size of the spilled (Zone C prefetch-overflow) shred window.
@@ -419,6 +448,25 @@ impl ShredWindow {
     }
 
     pub fn insert_payload(&self, payload: &[u8]) -> Result<InsertResult> {
+        let slot = layout::get_slot(payload).ok_or(WindowError::InvalidShred("missing slot"))?;
+        let index = layout::get_index(payload).ok_or(WindowError::InvalidShred("missing index"))?;
+        let (kind, max_exclusive) = match layout::get_flags(payload) {
+            Ok(_) => ("data", MAX_DATA_SHREDS_PER_SLOT as u32),
+            Err(ShredError::InvalidShredType) => ("coding", MAX_CODE_SHREDS_PER_SLOT as u32),
+            Err(error) => return Err(WindowError::Shred(error.to_string())),
+        };
+        if index >= max_exclusive {
+            return Err(WindowError::ShredIndexOutOfBounds {
+                slot,
+                kind,
+                index,
+                max_exclusive,
+            });
+        }
+        self.identity
+            .lock()
+            .unwrap()
+            .insert(payload, &self.rs_cache)?;
         // Record under the lock; if the shred makes its erasure set recoverable,
         // take the buffered set out (the set is marked resolved first, so a
         // racing inserter can't take it twice), run the Reed-Solomon decode
@@ -443,6 +491,46 @@ impl ShredWindow {
         let mut inner = self.inner.lock().unwrap();
         inner.record_recovered(slot, fec_set_index, recovered)?;
         inner.finish_insert(slot)
+    }
+
+    /// Authoritative level-triggered complete-version scan. Notifications only
+    /// wake selection; this state remains the source of truth.
+    pub fn complete_versions(&self) -> Vec<CompleteBlock> {
+        self.identity.lock().unwrap().rescan_complete()
+    }
+
+    pub fn identity_repair_targets(&self, max_targets: usize) -> Vec<IdentityRepairTarget> {
+        self.identity.lock().unwrap().repair_targets(max_targets)
+    }
+
+    /// Decode without consuming and retain the exact source version until ack.
+    pub fn lease_version(
+        &self,
+        block: BlockRef,
+        budget: &ReplayByteBudget,
+    ) -> std::result::Result<ReplayBlock, IdentityError> {
+        self.identity.lock().unwrap().lease(block, budget)
+    }
+
+    pub fn identity_retained_bytes(&self) -> usize {
+        self.identity.lock().unwrap().retained_bytes()
+    }
+
+    pub fn identity_spilled_bytes(&self) -> u64 {
+        self.identity.lock().unwrap().spilled_bytes()
+    }
+
+    pub fn acknowledge_version(&self, block: BlockRef) -> Result<()> {
+        self.identity.lock().unwrap().prune(block)?;
+        Ok(())
+    }
+
+    /// Re-anchor a spooled window to the durable bank before selection starts.
+    /// Both the legacy slot index and identity-qualified index discard state at
+    /// or below the new root; later inserts at those slots are ignored.
+    pub fn reanchor_root(&self, root: BlockRef) -> Result<()> {
+        self.identity.lock().unwrap().prune(root)?;
+        self.prune_below(root.slot)
     }
 
     pub fn take_slot(&self, slot: Slot) -> Result<Option<(Slot, Vec<Entry>)>> {
@@ -1355,6 +1443,7 @@ mod tests {
         WindowConfig {
             ram_slots,
             ram_bytes: 0,
+            identity_disk_bytes: u64::MAX,
         }
     }
 
@@ -1861,6 +1950,7 @@ mod tests {
         let config = WindowConfig {
             ram_slots: 4,
             ram_bytes: 4096,
+            identity_disk_bytes: u64::MAX,
         };
         let window = ShredWindow::open(&dir, config, 100).unwrap();
 
@@ -1898,6 +1988,7 @@ mod tests {
         let config = WindowConfig {
             ram_slots: 2,
             ram_bytes: 1,
+            identity_disk_bytes: u64::MAX,
         };
         let window = ShredWindow::open(&dir, config, 100).unwrap();
         let (_, data, entries) = build_shreds(105, 104, true, 0);
@@ -1930,6 +2021,7 @@ mod tests {
         let config = WindowConfig {
             ram_slots: 2,
             ram_bytes: 1,
+            identity_disk_bytes: u64::MAX,
         };
         let window = ShredWindow::open(&dir, config, 100).unwrap();
         let (_, data, entries) = build_shreds(105, 104, true, 0);
@@ -1964,6 +2056,7 @@ mod tests {
         let config = WindowConfig {
             ram_slots: 2,
             ram_bytes: 1,
+            identity_disk_bytes: u64::MAX,
         };
         let window = ShredWindow::open(&dir, config, 100).unwrap();
         let (_, data, entries) = build_shreds(105, 104, true, 0);
@@ -2021,6 +2114,43 @@ mod tests {
             parse_parent_slot(payload, 14).unwrap(),
             data[0].parent().unwrap()
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn spool_reanchor_prunes_both_slot_and_identity_indexes() {
+        use bm_replay::ports::BlockId;
+
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(1024), 100).unwrap();
+        let (_, first, _) = build_shreds(101, 100, true, 0);
+        let first_root = BlockRef {
+            slot: 101,
+            id: BlockId::new(first.last().unwrap().merkle_root().unwrap()),
+        };
+        let (_, second, _) = build_shreds(102, 101, true, 0);
+        for shred in first.iter().chain(&second) {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        assert!(
+            window
+                .complete_versions()
+                .iter()
+                .any(|version| version.block == first_root)
+        );
+
+        window.reanchor_root(first_root).unwrap();
+        assert_eq!(window.root(), 101);
+        assert!(
+            window
+                .complete_versions()
+                .iter()
+                .all(|version| version.block.slot > 101)
+        );
+        assert!(matches!(
+            window.insert_payload(first[0].payload()).unwrap(),
+            InsertResult::Ignored
+        ));
         fs::remove_dir_all(dir).unwrap();
     }
 

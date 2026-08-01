@@ -20,6 +20,8 @@ pub struct ManifestSeed {
     pub manifest_slot: Slot,
     pub bank_slot: Slot,
     pub bank_hash: Hash,
+    /// Tower block ID persisted by Agave in snapshot extra fields.
+    pub block_id: Hash,
     pub parent_hash: Hash,
     pub parent_slot: Slot,
     /// Sorted `(slot, registration_count)` entries from Agave's serialized
@@ -168,11 +170,13 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         lamports_per_signature,
         accounts_lt_hash,
         versioned_epoch_stakes,
+        block_id,
         ..
     } = extra;
 
     let accounts_lt_hash =
         accounts_lt_hash.ok_or_else(|| anyhow!("manifest missing accounts_lt_hash"))?;
+    let block_id = block_id.ok_or_else(|| anyhow!("manifest missing block_id"))?;
     let blockhash_queue: BlockhashQueueSeed = bank.blockhash_queue.into();
     blockhash_queue
         .valid_window(MAX_PROCESSING_AGE)
@@ -247,6 +251,7 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         manifest_slot,
         bank_slot: bank.slot,
         bank_hash: bank.hash,
+        block_id,
         parent_hash: bank.parent_hash,
         parent_slot: bank.parent_slot,
         hard_forks: bank.hard_forks.hard_forks,
@@ -671,6 +676,7 @@ struct SnapshotExtraFields {
     _unused_epoch_accounts_hash: Option<Hash>,
     versioned_epoch_stakes: Vec<(u64, SnapshotVersionedEpochStakes)>,
     accounts_lt_hash: Option<AccountsLtHashSeed>,
+    block_id: Option<Hash>,
 }
 
 #[derive(Deserialize)]

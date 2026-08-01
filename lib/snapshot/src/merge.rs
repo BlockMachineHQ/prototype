@@ -103,6 +103,7 @@ fn build_shard_index(rows_dir: &Path, db_dir: &Path, shard: usize) -> anyhow::Re
             av_index: row.av_index,
             _pad: 0,
             offset: row.offset,
+            modified_slot: row.sort_slot,
         });
     }
 

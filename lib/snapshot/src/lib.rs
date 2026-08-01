@@ -8,7 +8,6 @@ pub mod metrics;
 mod stake_capture;
 mod unpack;
 
-pub use bm_store::{AccountView, AccountsStore};
 pub use manifest::ManifestSeed;
 pub use stake_capture::{CaptureWriter, CapturedStakeAccount};
 
@@ -31,6 +30,8 @@ use solana_pubkey::Pubkey;
 use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+
+use bm_store::AccountsStore;
 use std::thread;
 use std::time::Duration;
 
@@ -530,14 +531,6 @@ pub fn load_manifest_seed(extract_dir: &Path) -> anyhow::Result<ManifestSeed> {
     let slot = Slot::from_le_bytes(bytes[..8].try_into().expect("checked len"));
     manifest::parse_manifest_bytes(slot, &bytes[8..])
         .with_context(|| format!("parse persisted manifest {}", path.display()))
-}
-
-/// Reopen a previously-built store at `extract_dir/db/`. Returns an
-/// empty store (bank_slot == 0) if the directory doesn't exist yet —
-/// callers should treat `bank_slot() == 0` as "needs build".
-pub fn open_store(extract_dir: &Path) -> anyhow::Result<AccountsStore> {
-    let db_dir = extract_dir.join("db");
-    Ok(AccountsStore::open(&db_dir)?)
 }
 
 #[cfg(test)]

@@ -28,7 +28,12 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crossbeam_epoch as epoch;
 use memmap2::{MmapMut, MmapOptions};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    de::Error as _,
+    de::{SeqAccess, Visitor},
+    ser::{SerializeSeq, SerializeStruct},
+};
 use solana_pubkey::Pubkey;
 
 use crate::base::SHARD_COUNT;
@@ -52,6 +57,18 @@ const LAST_POW2_EXP: u32 = 20;
 const SLAB_CLASSES: u16 = FINE_CLASSES + (LAST_POW2_EXP - FIRST_POW2_EXP + 1) as u16;
 /// Sentinel `class` for a dedicated one-record segment.
 const DEDICATED: u16 = u16::MAX;
+
+/// Restore limits are format guards, not tuning knobs. The largest observed
+/// mainnet generation is far below these values; they prevent a checksummed but
+/// forged state file from turning counts into unbounded allocation or work.
+pub(crate) const MAX_DELTA_SEGMENTS: usize = 1_000_000;
+pub(crate) const MAX_DELTA_INDEX_ENTRIES: usize = 100_000_000;
+const MAX_DELTA_SEGMENT_BYTES: u64 = DEFAULT_SEGMENT_CAPACITY as u64;
+const MAX_DELTA_CAPACITY_BYTES: u64 = 16 * 1024 * 1024 * 1024 * 1024;
+/// Restore rejects implausibly sparse geometry before opening files or building
+/// allocator metadata. Free space is range-compressed, but this also bounds all
+/// later per-slot accounting over a checksummed yet untrusted generation.
+const MAX_DELTA_RESTORE_SLOTS: u64 = 100_000_000;
 
 /// The byte width of a slab class's slot. Fixed per class so restore and
 /// free-list rebuild are deterministic without reading record headers.
@@ -186,14 +203,14 @@ impl Segment {
         // derived artifact; rebuild) instead of zero-extending and surfacing as
         // a Malformed record mid-replay, far from the cause.
         let on_disk = file.metadata()?.len();
-        if on_disk < capacity as u64 {
+        if on_disk != capacity as u64 {
             return Err(StoreError::Corrupt(format!(
-                "segment {} shorter than recorded capacity ({on_disk} < {capacity})",
+                "segment {} length differs from recorded capacity ({on_disk} != {capacity})",
                 path.display()
             )));
         }
-        // SAFETY: the store owns the segment files exclusively while open.
-        let mut mmap = unsafe { MmapOptions::new().map_mut(&file)? };
+        // SAFETY: the store owns the exactly sized segment file exclusively.
+        let mut mmap = unsafe { MmapOptions::new().len(capacity).map_mut(&file)? };
         let ptr = mmap.as_mut_ptr();
         Ok(Self {
             mmap,
@@ -239,12 +256,22 @@ struct FreeSlot {
     generation: u32,
 }
 
+/// A half-open run of generation-zero slots reconstructed at restore. Runtime
+/// frees retain their ABA generation in `FreeSlot`; pristine disk gaps do not
+/// need one `FreeSlot` allocation per physical slot.
+struct FreeRange {
+    seg: u32,
+    next: u32,
+    end: u32,
+}
+
 /// Per-class allocation cursor + free-list.
 #[derive(Default)]
 struct ClassState {
     active_seg: Option<u32>,
     bump_next: u32,
     free: Vec<FreeSlot>,
+    restored_free: Vec<FreeRange>,
 }
 
 /// Per-segment bookkeeping the writer consults to unlink a drained segment.
@@ -377,6 +404,16 @@ impl AllocState {
             self.reused += 1;
             return Ok((fs.seg, fs.slot, fs.generation));
         }
+        if let Some(range) = self.classes[class as usize].restored_free.last_mut() {
+            let slot = range.next;
+            range.next += 1;
+            let seg = range.seg;
+            if range.next == range.end {
+                self.classes[class as usize].restored_free.pop();
+            }
+            self.reused += 1;
+            return Ok((seg, slot, 0));
+        }
         // Bump-allocate from the class's active segment, creating one if needed.
         let need_new = match self.classes[class as usize].active_seg {
             Some(id) => {
@@ -499,6 +536,7 @@ impl AllocState {
                     cs.bump_next = 0;
                 }
                 cs.free.retain(|fs| fs.seg != seg);
+                cs.restored_free.retain(|range| range.seg != seg);
             }
         }
         // Drop the mmap Arc from the shared table; a mid-read reader keeps its
@@ -510,15 +548,235 @@ impl AllocState {
 
 /// Serializable delta state persisted in each periodic generation with the slot
 /// checkpoint. Free-lists + bump cursors are not persisted; `restore` rebuilds them.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub(crate) struct DeltaSnapshot {
-    segments: Vec<SegMeta>,
-    index: Vec<([u8; 32], Loc)>,
+    segments: RestoredSegments,
+    index: RestoredIndex,
     next_id: u32,
     extra_len: i64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+struct RestoredSegments(Vec<SegMeta>);
+
+impl<'de> Deserialize<'de> for RestoredSegments {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct SegmentsVisitor;
+
+        impl<'de> Visitor<'de> for SegmentsVisitor {
+            type Value = RestoredSegments;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a bounded, segment-id-ordered sequence")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let declared = sequence
+                    .size_hint()
+                    .ok_or_else(|| A::Error::custom("delta segment count is absent"))?;
+                if declared > MAX_DELTA_SEGMENTS {
+                    return Err(A::Error::custom(format!(
+                        "delta has {declared} segments, limit is {MAX_DELTA_SEGMENTS}"
+                    )));
+                }
+                // Do not reserve from an untrusted count. Each element must be
+                // present in the remaining decoder input before the Vec grows.
+                let mut segments = Vec::new();
+                let mut previous = None;
+                while let Some(segment) = sequence.next_element::<SegMeta>()? {
+                    if segments.len() == declared {
+                        return Err(A::Error::custom("delta segment count exceeds declaration"));
+                    }
+                    if previous.is_some_and(|id| id >= segment.id) {
+                        return Err(A::Error::custom(
+                            "delta segments are duplicate or not in stable id order",
+                        ));
+                    }
+                    previous = Some(segment.id);
+                    segments.push(segment);
+                }
+                if segments.len() != declared {
+                    return Err(A::Error::custom("delta segment count is truncated"));
+                }
+                Ok(RestoredSegments(segments))
+            }
+        }
+
+        deserializer.deserialize_seq(SegmentsVisitor)
+    }
+}
+
+struct RestoredIndex(Vec<HashMap<[u8; 32], Loc>>);
+
+impl Serialize for RestoredIndex {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let len = self.0.iter().try_fold(0usize, |count, shard| {
+            count
+                .checked_add(shard.len())
+                .ok_or_else(|| serde::ser::Error::custom("delta index count overflow"))
+        })?;
+        let mut sequence = serializer.serialize_seq(Some(len))?;
+        for shard in &self.0 {
+            let mut entries = shard
+                .iter()
+                .map(|(key, loc)| (*key, *loc))
+                .collect::<Vec<_>>();
+            entries.sort_unstable_by_key(|(key, _)| *key);
+            for entry in entries {
+                sequence.serialize_element(&entry)?;
+            }
+        }
+        sequence.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for RestoredIndex {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct IndexVisitor;
+
+        impl<'de> Visitor<'de> for IndexVisitor {
+            type Value = RestoredIndex;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a sequence of delta index entries")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let declared = sequence
+                    .size_hint()
+                    .ok_or_else(|| A::Error::custom("delta index count is absent"))?;
+                if declared > MAX_DELTA_INDEX_ENTRIES {
+                    return Err(A::Error::custom(format!(
+                        "delta index has {declared} entries, limit is {MAX_DELTA_INDEX_ENTRIES}"
+                    )));
+                }
+                let mut shards = (0..SHARD_COUNT).map(|_| HashMap::new()).collect::<Vec<_>>();
+                let mut previous = None;
+                let mut count = 0usize;
+                while let Some((pubkey, loc)) = sequence.next_element::<([u8; 32], Loc)>()? {
+                    if count == declared {
+                        return Err(A::Error::custom("delta index count exceeds declaration"));
+                    }
+                    if previous.is_some_and(|key| key >= pubkey) {
+                        return Err(A::Error::custom(
+                            "delta index entries are duplicate or not in canonical pubkey order",
+                        ));
+                    }
+                    shards[pubkey[0] as usize].insert(pubkey, loc);
+                    previous = Some(pubkey);
+                    count += 1;
+                }
+                if count != declared {
+                    return Err(A::Error::custom("delta index count is truncated"));
+                }
+                Ok(RestoredIndex(shards))
+            }
+        }
+
+        deserializer.deserialize_seq(IndexVisitor)
+    }
+}
+
+pub(crate) struct DeltaSnapshotRef<'a> {
+    delta: &'a Delta,
+}
+
+struct IndexRef<'a>(&'a Delta);
+
+impl Serialize for IndexRef<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let len: usize = self
+            .0
+            .index
+            .iter()
+            .try_fold(0usize, |count, shard| {
+                count.checked_add(shard.read().unwrap().len())
+            })
+            .ok_or_else(|| serde::ser::Error::custom("delta index count overflow"))?;
+        if len > MAX_DELTA_INDEX_ENTRIES {
+            return Err(serde::ser::Error::custom(format!(
+                "delta index has {len} entries, limit is {MAX_DELTA_INDEX_ENTRIES}"
+            )));
+        }
+        let mut sequence = serializer.serialize_seq(Some(len))?;
+        for shard in &self.0.index {
+            let shard = shard.read().unwrap();
+            let mut entries = shard
+                .iter()
+                .map(|(key, loc)| (*key, *loc))
+                .collect::<Vec<_>>();
+            entries.sort_unstable_by_key(|(key, _)| *key);
+            for entry in entries {
+                sequence.serialize_element(&entry)?;
+            }
+        }
+        sequence.end()
+    }
+}
+
+impl Serialize for DeltaSnapshotRef<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let mut referenced_segments = HashSet::new();
+        for shard in &self.delta.index {
+            for loc in shard.read().unwrap().values() {
+                if let Loc::Live { seg, .. } = loc {
+                    referenced_segments.insert(*seg);
+                }
+            }
+        }
+        let (segments, next_id) = {
+            let state = self.delta.alloc.lock().unwrap();
+            let mut segments = referenced_segments
+                .iter()
+                .map(|id| {
+                    let info = state.segs.get(id).expect("index segment present");
+                    SegMeta {
+                        id: *id,
+                        capacity: info.capacity,
+                        class: info.class,
+                        slot_size: info.slot_size,
+                    }
+                })
+                .collect::<Vec<_>>();
+            if segments.len() > MAX_DELTA_SEGMENTS {
+                return Err(serde::ser::Error::custom(format!(
+                    "delta has {} segments, limit is {MAX_DELTA_SEGMENTS}",
+                    segments.len()
+                )));
+            }
+            segments.sort_unstable_by_key(|segment| segment.id);
+            (segments, state.next_id)
+        };
+        let mut snapshot = serializer.serialize_struct("DeltaSnapshot", 4)?;
+        snapshot.serialize_field("segments", &segments)?;
+        snapshot.serialize_field("index", &IndexRef(self.delta))?;
+        snapshot.serialize_field("next_id", &next_id)?;
+        snapshot.serialize_field("extra_len", &self.delta.extra_len.load(Ordering::Relaxed))?;
+        snapshot.end()
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct SegMeta {
     id: u32,
     capacity: u64,
@@ -645,6 +903,32 @@ fn reserve_blocks(_file: &std::fs::File, _len: u64) -> Result<()> {
 }
 
 impl Delta {
+    pub(crate) fn snapshot_ref(&self) -> DeltaSnapshotRef<'_> {
+        DeltaSnapshotRef { delta: self }
+    }
+
+    /// Conservative peak heap used while serializing one generation: a full
+    /// referenced-segment set, stable metadata vector, and one shard's sorted
+    /// `(pubkey, Loc)` scratch. Serialization visits shards one at a time.
+    pub(crate) fn snapshot_scratch_bytes(&self) -> Option<usize> {
+        const HASH_SET_ENTRY_OVERHEAD: usize = 32;
+        let mut entries = 0usize;
+        let mut max_shard = 0usize;
+        for shard in &self.index {
+            let len = shard.read().ok()?.len();
+            entries = entries.checked_add(len)?;
+            max_shard = max_shard.max(len);
+        }
+        let segments = self.alloc.lock().ok()?.segs.len();
+        entries
+            .checked_mul(std::mem::size_of::<u32>() + HASH_SET_ENTRY_OVERHEAD)
+            .and_then(|bytes| {
+                bytes.checked_add(segments.checked_mul(std::mem::size_of::<SegMeta>())?)
+            })
+            .and_then(|bytes| {
+                bytes.checked_add(max_shard.checked_mul(std::mem::size_of::<([u8; 32], Loc)>())?)
+            })
+    }
     /// A fresh, empty delta. Clears any orphan segment files first.
     pub(crate) fn create(dir: &Path) -> Result<Self> {
         Self::create_with_capacity(dir, DEFAULT_SEGMENT_CAPACITY)
@@ -668,16 +952,150 @@ impl Delta {
     }
 
     /// Reload a delta from a persisted snapshot, rebuilding free-lists by
-    /// scanning each class-homogeneous segment's slot grid against the index's
-    /// occupied slots and unlinking any fully-dead segment.
+    /// subtracting the sorted occupied slots from each segment's grid and
+    /// unlinking any fully-dead segment. Gaps remain compact ranges rather than
+    /// one retained `FreeSlot` per physical slot.
     pub(crate) fn restore(dir: &Path, snap: DeltaSnapshot) -> Result<Self> {
-        let listed: HashSet<u32> = snap.segments.iter().map(|sm| sm.id).collect();
+        let mut total_capacity = 0u64;
+        let mut total_slots = 0u64;
+        for sm in &snap.segments.0 {
+            if sm.capacity == 0 || sm.capacity > MAX_DELTA_SEGMENT_BYTES {
+                return Err(StoreError::Corrupt(format!(
+                    "delta segment {} capacity {} is outside 1..={MAX_DELTA_SEGMENT_BYTES}",
+                    sm.id, sm.capacity
+                )));
+            }
+            if sm.class != DEDICATED {
+                if sm.class >= SLAB_CLASSES || sm.slot_size != class_slot_size(sm.class) {
+                    return Err(StoreError::Corrupt(format!(
+                        "delta segment {} has invalid class/slot size {}/{}",
+                        sm.id, sm.class, sm.slot_size
+                    )));
+                }
+                if sm.capacity % sm.slot_size as u64 != 0 {
+                    return Err(StoreError::Corrupt(format!(
+                        "delta segment {} capacity is not slot-aligned",
+                        sm.id
+                    )));
+                }
+            } else if sm.slot_size as u64 != sm.capacity {
+                return Err(StoreError::Corrupt(format!(
+                    "dedicated delta segment {} slot size disagrees with capacity",
+                    sm.id
+                )));
+            }
+            let slots = if sm.class == DEDICATED {
+                1
+            } else {
+                sm.capacity / sm.slot_size as u64
+            };
+            total_slots = total_slots
+                .checked_add(slots)
+                .ok_or_else(|| StoreError::Corrupt("delta slot capacity sum overflow".into()))?;
+            if total_slots > MAX_DELTA_RESTORE_SLOTS {
+                return Err(StoreError::Corrupt(format!(
+                    "delta has {total_slots} physical slots, restore limit is {MAX_DELTA_RESTORE_SLOTS}"
+                )));
+            }
+            total_capacity = total_capacity
+                .checked_add(sm.capacity)
+                .ok_or_else(|| StoreError::Corrupt("delta segment capacity sum overflow".into()))?;
+            if total_capacity > MAX_DELTA_CAPACITY_BYTES {
+                return Err(StoreError::Corrupt(format!(
+                    "delta capacity {total_capacity} exceeds {MAX_DELTA_CAPACITY_BYTES}"
+                )));
+            }
+        }
+        if snap
+            .segments
+            .0
+            .last()
+            .is_some_and(|segment| snap.next_id <= segment.id)
+        {
+            return Err(StoreError::Corrupt(
+                "delta next_id does not follow the stable segment range".into(),
+            ));
+        }
+
+        // Validate every logical location against immutable segment geometry
+        // before opening mmaps, cleaning files, or allocating free-space state.
+        // The occupied vectors are bounded by the already-decoded index count
+        // and are reused directly to reconstruct compact free ranges.
+        let mut occupied_slots: HashMap<u32, Vec<u32>> = HashMap::new();
+        for shard in &snap.index.0 {
+            for loc in shard.values() {
+                let Loc::Live {
+                    seg,
+                    slot,
+                    size,
+                    class,
+                    slot_size,
+                    ..
+                } = loc
+                else {
+                    continue;
+                };
+                let segment_index = snap
+                    .segments
+                    .0
+                    .binary_search_by_key(seg, |segment| segment.id)
+                    .map_err(|_| {
+                        StoreError::Corrupt(format!("delta index references missing segment {seg}"))
+                    })?;
+                let sm = &snap.segments.0[segment_index];
+                if *class != sm.class || *slot_size != sm.slot_size {
+                    return Err(StoreError::Corrupt(format!(
+                        "delta location in segment {seg} has class/slot size {class}/{slot_size}, expected {}/{}",
+                        sm.class, sm.slot_size
+                    )));
+                }
+                if *size < encode::HEADER_LEN as u32 || *size > *slot_size {
+                    return Err(StoreError::Corrupt(format!(
+                        "delta location in segment {seg} has invalid record size {size} for slot size {slot_size}"
+                    )));
+                }
+                let slot_capacity = if sm.class == DEDICATED {
+                    1
+                } else {
+                    (sm.capacity / sm.slot_size as u64) as u32
+                };
+                if *slot >= slot_capacity {
+                    return Err(StoreError::Corrupt(format!(
+                        "delta location in segment {seg} has slot {slot}, capacity is {slot_capacity}"
+                    )));
+                }
+                match placement_of(*size as usize) {
+                    Placement::Dedicated
+                        if *class == DEDICATED && *slot == 0 && *size == *slot_size => {}
+                    Placement::Slab {
+                        class: expected_class,
+                        slot_size: expected_size,
+                    } if *class == expected_class && *slot_size == expected_size => {}
+                    _ => {
+                        return Err(StoreError::Corrupt(format!(
+                            "delta location in segment {seg} does not match record placement"
+                        )));
+                    }
+                }
+                occupied_slots.entry(*seg).or_default().push(*slot);
+            }
+        }
+        for (seg, slots) in &mut occupied_slots {
+            slots.sort_unstable();
+            if slots.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(StoreError::Corrupt(format!(
+                    "delta index aliases physical slot in segment {seg}"
+                )));
+            }
+        }
+
+        let listed: HashSet<u32> = snap.segments.0.iter().map(|sm| sm.id).collect();
         clean_unlisted_segments(dir, &listed)?;
         let segments: RwLock<HashMap<u32, Arc<Segment>>> = RwLock::new(HashMap::new());
         let mut state = AllocState::new(dir.to_path_buf(), DEFAULT_SEGMENT_CAPACITY);
         state.next_id = snap.next_id;
 
-        for sm in &snap.segments {
+        for sm in &snap.segments.0 {
             let seg = Segment::open(dir, sm.id, sm.capacity as usize)?;
             segments.write().unwrap().insert(sm.id, Arc::new(seg));
             let slot_capacity = if sm.class == DEDICATED {
@@ -698,31 +1116,33 @@ impl Delta {
             state.capacity_bytes += sm.capacity;
         }
 
-        // Rebuild the index and tally occupied slots per segment.
-        let index = new_index();
-        let mut occupied_slots: HashMap<u32, HashSet<u32>> = HashMap::new();
-        for (pk, loc) in snap.index {
-            if let Loc::Live {
-                seg,
-                slot,
-                size,
-                slot_size,
-                ..
-            } = loc
-            {
-                let info = state.segs.get_mut(&seg).ok_or_else(|| {
-                    StoreError::Corrupt(format!("delta index references missing segment {seg}"))
-                })?;
-                info.occupied += 1;
-                state.occupied_slot_bytes += slot_size as u64;
-                state.alive_bytes += size as u64;
-                occupied_slots.entry(seg).or_default().insert(slot);
+        // Geometry is now trusted for this restore attempt. Tally bytes without
+        // allocating another occupied-slot representation.
+        for shard in &snap.index.0 {
+            for loc in shard.values() {
+                if let Loc::Live {
+                    seg,
+                    size,
+                    slot_size,
+                    ..
+                } = loc
+                {
+                    state.segs.get_mut(seg).expect("validated segment").occupied += 1;
+                    state.occupied_slot_bytes += *slot_size as u64;
+                    state.alive_bytes += *size as u64;
+                }
             }
-            index[pk[0] as usize].write().unwrap().insert(pk, loc);
         }
+        let index = snap
+            .index
+            .0
+            .into_iter()
+            .map(RwLock::new)
+            .collect::<Vec<_>>();
 
-        // Every non-indexed slot of a surviving segment is free; a segment with
-        // no live slots is unlinked outright (reclaims disk on restore).
+        // Every non-indexed run of a surviving segment is free; a segment with
+        // no live slots is unlinked outright (reclaims disk on restore). Work is
+        // O(segments + live locations), independent of sparse slot capacity.
         let seg_ids: Vec<u32> = state.segs.keys().copied().collect();
         for seg in seg_ids {
             let (class, slot_capacity) = {
@@ -737,15 +1157,24 @@ impl Delta {
                 continue; // single occupied slot, no free grid
             }
             let taken = occupied_slots.remove(&seg).unwrap_or_default();
-            let free = &mut state.classes[class as usize].free;
-            for slot in 0..slot_capacity {
-                if !taken.contains(&slot) {
-                    free.push(FreeSlot {
+            let ranges = &mut state.classes[class as usize].restored_free;
+            let mut next = 0u32;
+            for slot in taken {
+                if next < slot {
+                    ranges.push(FreeRange {
                         seg,
-                        slot,
-                        generation: 0,
+                        next,
+                        end: slot,
                     });
                 }
+                next = slot + 1;
+            }
+            if next < slot_capacity {
+                ranges.push(FreeRange {
+                    seg,
+                    next,
+                    end: slot_capacity,
+                });
             }
         }
 
@@ -964,6 +1393,7 @@ impl Delta {
                 owner: Pubkey::new_from_array(rec.owner),
                 executable: rec.executable,
                 data: rec.data.to_vec(),
+                modified_slot: rec.modified_slot,
             };
             // Optimistic re-check: accept only if the entry (incl. generation) is
             // byte-for-byte the one we read; otherwise a concurrent overwrite may
@@ -1004,15 +1434,16 @@ impl Delta {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> DeltaSnapshot {
-        let mut index = Vec::new();
+        let mut index = (0..SHARD_COUNT).map(|_| HashMap::new()).collect::<Vec<_>>();
         let mut referenced_segments = HashSet::new();
         for shard in &self.index {
             for (pk, loc) in shard.read().unwrap().iter() {
                 if let Loc::Live { seg, .. } = loc {
                     referenced_segments.insert(*seg);
                 }
-                index.push((*pk, *loc));
+                index[pk[0] as usize].insert(*pk, *loc);
             }
         }
         // Persist ONLY segments reachable from the new index. The old durable
@@ -1021,7 +1452,7 @@ impl Delta {
         // new generation reference a missing file.
         let (segments, next_id) = {
             let state = self.alloc.lock().unwrap();
-            let segments = referenced_segments
+            let mut segments = referenced_segments
                 .iter()
                 .map(|id| {
                     let info = state.segs.get(id).expect("index segment present");
@@ -1032,15 +1463,31 @@ impl Delta {
                         slot_size: info.slot_size,
                     }
                 })
-                .collect();
-            (segments, state.next_id)
+                .collect::<Vec<_>>();
+            segments.sort_unstable_by_key(|segment| segment.id);
+            (RestoredSegments(segments), state.next_id)
         };
         DeltaSnapshot {
             segments,
-            index,
+            index: RestoredIndex(index),
             next_id,
             extra_len: self.extra_len.load(Ordering::Relaxed),
         }
+    }
+}
+
+#[cfg(test)]
+impl DeltaSnapshot {
+    pub(crate) fn corrupt_first_live_class(&mut self) {
+        for shard in &mut self.index.0 {
+            for loc in shard.values_mut() {
+                if let Loc::Live { class, .. } = loc {
+                    *class = class.wrapping_add(1);
+                    return;
+                }
+            }
+        }
+        panic!("test snapshot has no live delta location");
     }
 }
 
@@ -1055,7 +1502,7 @@ mod tests {
 
     fn record(byte: u8, len: usize) -> Vec<u8> {
         let mut out = Vec::new();
-        encode::write_record(&mut out, 1, 0, &[byte; 32], false, &vec![byte; len]);
+        encode::write_record(&mut out, 9, 1, 0, &[byte; 32], false, &vec![byte; len]);
         out
     }
 
@@ -1064,6 +1511,24 @@ mod tests {
             Lookup::Found(v) => Some(v.data),
             _ => None,
         }
+    }
+
+    #[test]
+    fn segment_open_rejects_trailing_file_bytes() {
+        let dir = tempdir().unwrap();
+        let segment = Segment::create(dir.path(), 7, 4096).unwrap();
+        drop(segment);
+        let path = dir.path().join(Segment::filename(7));
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(8192)
+            .unwrap();
+        assert!(matches!(
+            Segment::open(dir.path(), 7, 4096),
+            Err(StoreError::Corrupt(message)) if message.contains("length differs")
+        ));
     }
 
     #[test]
@@ -1271,5 +1736,134 @@ mod tests {
         d.put(&pk, &record(8, big)).unwrap();
         epoch::pin().flush();
         assert_eq!(found_data(&d, &pk).unwrap()[0], 8);
+    }
+
+    #[test]
+    fn canonical_index_codec_rejects_duplicate_nonmonotone_and_forged_counts() {
+        let loc = Loc::Tomb;
+        let low = [1u8; 32];
+        let high = [2u8; 32];
+        for entries in [vec![(low, loc), (low, loc)], vec![(high, loc), (low, loc)]] {
+            let encoded = bincode::serialize(&entries).unwrap();
+            assert!(bincode::deserialize::<RestoredIndex>(&encoded).is_err());
+        }
+
+        let forged_count = (MAX_DELTA_INDEX_ENTRIES as u64 + 1).to_le_bytes();
+        assert!(bincode::deserialize::<RestoredIndex>(&forged_count).is_err());
+        let forged_segments = (MAX_DELTA_SEGMENTS as u64 + 1).to_le_bytes();
+        assert!(bincode::deserialize::<RestoredSegments>(&forged_segments).is_err());
+    }
+
+    #[test]
+    fn index_codec_orders_each_shard_by_pubkey() {
+        let dir = tempdir().unwrap();
+        let delta = Delta::create_with_capacity(dir.path(), 8 * 1024).unwrap();
+        for byte in [9u8, 3, 7, 1] {
+            let mut key = [0u8; 32];
+            key[0] = 4;
+            key[1] = byte;
+            delta.put(&key, &record(byte, 8)).unwrap();
+        }
+        let encoded = bincode::serialize(&IndexRef(&delta)).unwrap();
+        let entries: Vec<([u8; 32], Loc)> = bincode::deserialize(&encoded).unwrap();
+        assert!(entries.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    }
+
+    fn snapshot_with_locs(segment: SegMeta, entries: Vec<([u8; 32], Loc)>) -> DeltaSnapshot {
+        let mut index = (0..SHARD_COUNT).map(|_| HashMap::new()).collect::<Vec<_>>();
+        for (pubkey, loc) in entries {
+            index[pubkey[0] as usize].insert(pubkey, loc);
+        }
+        DeltaSnapshot {
+            next_id: segment.id + 1,
+            segments: RestoredSegments(vec![segment]),
+            index: RestoredIndex(index),
+            extra_len: 0,
+        }
+    }
+
+    fn live_loc(slot: u32, size: u32, class: u16, slot_size: u32) -> Loc {
+        Loc::Live {
+            seg: 0,
+            slot,
+            size,
+            class,
+            slot_size,
+            generation: 0,
+        }
+    }
+
+    #[test]
+    fn restore_rejects_malformed_locations_and_physical_aliases() {
+        let slab = SegMeta {
+            id: 0,
+            capacity: 1024,
+            class: 1,
+            slot_size: 128,
+        };
+        for loc in [
+            live_loc(0, encode::HEADER_LEN as u32, 0, 64),
+            live_loc(8, encode::HEADER_LEN as u32, 1, 128),
+            live_loc(0, 129, 1, 128),
+            live_loc(0, (encode::HEADER_LEN - 1) as u32, 1, 128),
+            live_loc(0, encode::HEADER_LEN as u32, 1, 64),
+        ] {
+            let dir = tempdir().unwrap();
+            let snapshot = snapshot_with_locs(slab, vec![([1; 32], loc)]);
+            assert!(matches!(
+                Delta::restore(dir.path(), snapshot),
+                Err(StoreError::Corrupt(_))
+            ));
+        }
+
+        let dir = tempdir().unwrap();
+        let loc = live_loc(0, encode::HEADER_LEN as u32 + 1, 1, 128);
+        let snapshot = snapshot_with_locs(slab, vec![([1; 32], loc), ([2; 32], loc)]);
+        assert!(matches!(
+            Delta::restore(dir.path(), snapshot),
+            Err(StoreError::Corrupt(message)) if message.contains("aliases")
+        ));
+
+        let dir = tempdir().unwrap();
+        let dedicated = SegMeta {
+            id: 0,
+            capacity: (1 << 20) + 1,
+            class: DEDICATED,
+            slot_size: (1 << 20) + 1,
+        };
+        let snapshot = snapshot_with_locs(
+            dedicated,
+            vec![([1; 32], live_loc(0, 1 << 20, DEDICATED, (1 << 20) + 1))],
+        );
+        assert!(matches!(
+            Delta::restore(dir.path(), snapshot),
+            Err(StoreError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn restore_rejects_sparse_geometry_before_free_list_work() {
+        let slots_per_segment = MAX_DELTA_SEGMENT_BYTES / 64;
+        let segment_count = MAX_DELTA_RESTORE_SLOTS.div_ceil(slots_per_segment) + 1;
+        let segments = (0..segment_count as u32)
+            .map(|id| SegMeta {
+                id,
+                capacity: MAX_DELTA_SEGMENT_BYTES,
+                class: 0,
+                slot_size: 64,
+            })
+            .collect::<Vec<_>>();
+        let snapshot = DeltaSnapshot {
+            next_id: segment_count as u32,
+            segments: RestoredSegments(segments),
+            index: RestoredIndex((0..SHARD_COUNT).map(|_| HashMap::new()).collect()),
+            extra_len: 0,
+        };
+        let dir = tempdir().unwrap();
+        assert!(matches!(
+            Delta::restore(dir.path(), snapshot),
+            Err(StoreError::Corrupt(message)) if message.contains("physical slots")
+        ));
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
     }
 }

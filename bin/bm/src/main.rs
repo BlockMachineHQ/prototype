@@ -20,7 +20,7 @@ mod metrics;
 mod tip;
 mod vote_listener;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -28,8 +28,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use bm_gossip::GossipTable;
-use bm_shred::{ForkChoice, ShredStage, ShredWindow, SlotComplete, WindowConfig};
-use bm_snapshot::{AccountView, AccountsStore, ManifestSeed};
+use bm_replay::ports::{BlockId, BlockRef};
+use bm_shred::{ShredStage, ShredWindow, WindowConfig};
+use bm_snapshot::ManifestSeed;
+use bm_store::{AccountView, AccountsStore};
 use clap::Parser;
 use crossbeam_channel::Receiver;
 use epoch_source::{attach_epoch_source, authorized_voters_for_epoch, load_epoch_artifacts};
@@ -46,6 +48,60 @@ const CLOCK_ID: Pubkey = pubkey!("SysvarC1ock11111111111111111111111111111111");
 /// `SysvarEpochSchedu1e111111111111111111111111`
 const EPOCH_SCHEDULE_ID: Pubkey = pubkey!("SysvarEpochSchedu1e111111111111111111111111");
 const REPLAY_MAX_HOT_ACCOUNTS: usize = 1_000_000;
+const SELECTED_BLOCK_RETAINED_BYTES: usize = 256 * 1024 * 1024;
+const VERIFIED_VOTE_BATCH_CAPACITY: usize = 4;
+const FORWARD_TIP_MARGIN: Slot = 1024;
+
+#[derive(Clone, Copy, Debug)]
+struct ShredRamBudget {
+    total: u64,
+    window: u64,
+    identity: u64,
+}
+
+impl ShredRamBudget {
+    fn split_evenly(total: u64) -> Self {
+        let window = total / 2;
+        Self {
+            total,
+            window,
+            identity: window,
+        }
+    }
+
+    fn window_config(self, identity_disk_bytes: u64) -> WindowConfig {
+        // WindowConfig currently has one RAM field and applies it independently
+        // to both stores. An even split is therefore the only aggregate budget
+        // main can enforce until the lib API exposes identity_ram_bytes.
+        debug_assert_eq!(self.total, self.window + self.identity);
+        WindowConfig {
+            ram_slots: 0,
+            ram_bytes: self.window,
+            identity_disk_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoordinatorExit {
+    Shutdown,
+    CleanHalt,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum CoordinatorError {
+    #[error("selected-block producer disconnected while coordinator was live")]
+    SelectedDisconnected,
+    #[error("selection acknowledgement receiver disconnected while coordinator was live")]
+    AppliedDisconnected,
+    #[error("coordinator processing failed: {0}")]
+    Process(String),
+}
+
+fn forward_prefilter_max(tip: Slot, frontier: Slot) -> Slot {
+    tip.saturating_add(FORWARD_TIP_MARGIN)
+        .max(frontier.saturating_add(FORWARD_TIP_MARGIN))
+}
 
 /// How long the spool bootstrap waits for the gossip vote-tip proxy's first
 /// estimate before failing loud. Gossip has been alive since discovery, so
@@ -116,6 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         shreds_dir,
         shred_ram_slots,
         shred_ram_bytes,
+        identity_spill_bytes,
         repair,
         repair_port,
         repair_validators,
@@ -140,6 +197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             num_sockets: tvu_num_sockets,
         },
     };
+    let shred_ram_budget = ShredRamBudget::split_evenly(shred_ram_bytes);
 
     // Install the metrics recorder + /metrics server first so every phase is
     // observable from the start. Held in scope for the life of the process; its
@@ -154,6 +212,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Zero every stage lane so the parallel-stage timeline shows all lanes from
     // t0 (spool/gossip overlap extract/base-index/store-open during bootstrap).
     metrics::init_stages();
+    ::metrics::gauge!(metrics::SHRED_RAM_BUDGET_BYTES).set(shred_ram_budget.total as f64);
+    ::metrics::gauge!(metrics::SHRED_WINDOW_RAM_BUDGET_BYTES).set(shred_ram_budget.window as f64);
+    ::metrics::gauge!(metrics::IDENTITY_RAM_BUDGET_BYTES).set(shred_ram_budget.identity as f64);
 
     let extract_dir = ledger_dir.join("extracted");
     let shreds_dir = shreds_dir.unwrap_or_else(|| ledger_dir.join("shreds"));
@@ -168,6 +229,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // threads (started during the snapshot download) and the post-store replay
     // threads observe the same flag.
     let exit = Arc::new(AtomicBool::new(false));
+    let fatal = Arc::new(AtomicBool::new(false));
 
     // ---- Phase 1: snapshot acquisition (reuse / unpack / fetch+unpack).
     //
@@ -183,7 +245,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     metrics::set_phase(metrics::Phase::StoreOpen);
     metrics::set_stage(metrics::stage::STORE_OPEN, true);
     let probe_open = std::time::Instant::now();
-    let probe = bm_snapshot::open_store(&extract_dir)?;
+    let probe = AccountsStore::open(&extract_dir.join("db"))?;
     metrics::set_stage(metrics::stage::STORE_OPEN, false);
     let (store, spool): (AccountsStore, Option<Spool>) = if probe.bank_slot() != 0 {
         ::metrics::gauge!(bm_snapshot::metrics::BASE_MMAP_MS)
@@ -279,7 +341,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     &shreds_dir,
                     WindowConfig {
                         ram_slots: shred_ram_slots,
-                        ram_bytes: shred_ram_bytes,
+                        ..shred_ram_budget.window_config(identity_spill_bytes)
                     },
                     tvu_ingress,
                     tvu_recv_buffer_bytes,
@@ -287,6 +349,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     leader_window_behind,
                     leader_window_ahead,
                     exit.clone(),
+                    fatal.clone(),
                 )?)
             }
             Err(_) => None,
@@ -320,8 +383,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .map_err(|error| format!("load required persisted store manifest: {error:#}"))?;
     let ReplayInit {
         mut driver,
-        overlay_store,
-        overlay_flush,
+        publisher,
+        publication_service,
         clock,
         epoch_schedule,
         runtime_epoch_vote_stakes,
@@ -349,13 +412,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Otherwise (reuse / local archive) nothing overlapped the (absent) download:
     // connect gossip + start TVU cold, with an empty seed and no proxy yet.
     #[allow(clippy::type_complexity)]
-    let (gossip_table, mut stage, shred_window, decoded_rx, seed, spool_tip_proxy): (
+    let (gossip_table, mut runtime, shred_window, readiness_rx, spool_tip_slot): (
         GossipTable,
-        ShredStage,
+        Phase5Runtime,
         ShredWindow,
-        Receiver<SlotComplete>,
-        BTreeMap<Slot, Slot>,
-        Option<(JoinHandle<()>, Arc<AtomicU64>)>,
+        Receiver<()>,
+        Option<Arc<AtomicU64>>,
     ) = match spool {
         Some(spool) => {
             metrics::set_phase(metrics::Phase::Handoff);
@@ -373,7 +435,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // The spool is anchored at the DISCOVERY incremental slot, but the
             // store's bank slot comes from the FRESHER incremental re-resolved
             // after the full extracted — so bank_slot >= spool anchor is the
-            // healthy norm (the feed discards the covered lower seed slots for
+            // healthy norm (selection discards the covered lower seed slots for
             // free). Only warn on a real gap: bank_slot BELOW the spool anchor
             // would leave [bank_slot, anchor) uncovered by the live spool.
             if bank_slot < spool.snapshot_slot {
@@ -389,40 +451,39 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // since the manifest landed, so no live turbine is discarded.
             let spool_tip = spool.tip_slot.load(Ordering::Relaxed);
             // Retire the window slider so it stops sliding the prefilter — the
-            // replay feed owns the prefilter from here, tracking the tip via the
+            // selection service owns the prefilter from here, tracking the tip via the
             // same adopted proxy (docs/design/continuous-spool-to-tip.md).
             spool.window_slider_stop.store(true, Ordering::Relaxed);
-            spool.collector_stop.store(true, Ordering::Relaxed);
             let window_slider_join = spool.window_slider.join();
-            let collector_join = spool.collector.join();
             window_slider_join.map_err(|error| {
                 format!("spool window slider panicked during handoff: {error:?}")
             })?;
-            let seed = collector_join
-                .map_err(|error| format!("spool collector panicked during handoff: {error:?}"))?;
 
-            let stage = spool.stage;
-            stage
+            let mut runtime = Phase5Runtime::new(exit.clone(), spool.stage);
+            runtime.stage_mut().attach_thread(spool.tip_proxy);
+            runtime
+                .stage()
                 .slot_pubkeys
                 .install(slot_pubkeys, None)
                 .map_err(|error| format!("install replay leader schedules at handoff: {error}"))?;
-            stage.filter.set_root(bank_slot);
-            stage
+            runtime.stage().filter.set_root(bank_slot);
+            runtime
+                .stage()
                 .filter
-                .set_max_slot(bm_replay::forward_prefilter_max(spool_tip, bank_slot));
+                .set_max_slot(forward_prefilter_max(spool_tip, bank_slot));
 
             // Hand the collector's seed (every slot the window completed during
-            // the download) to the replay feed.
-            metrics::set_seed_slots(seed.len() as u64);
-            tracing::info!(seeded_slots = seed.len(), "spool seed harvested");
+            // the download) to identity-qualified selection.
+            let seeded_slots = spool.window.complete_versions().len();
+            metrics::set_seed_slots(seeded_slots as u64);
+            tracing::info!(seeded_slots, "authoritative spool versions ready");
 
             (
                 spool.gossip_table,
-                stage,
+                runtime,
                 spool.window,
-                spool.decoded_rx,
-                seed,
-                Some((spool.tip_proxy, spool.tip_slot)),
+                spool.readiness_rx,
+                Some(spool.tip_slot),
             )
         }
         None => {
@@ -436,7 +497,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 &shreds_dir,
                 WindowConfig {
                     ram_slots: shred_ram_slots,
-                    ram_bytes: shred_ram_bytes,
+                    ..shred_ram_budget.window_config(identity_spill_bytes)
                 },
                 bank_slot,
             )?;
@@ -446,35 +507,34 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 tvu_recv_buffer_bytes,
                 shred_window.clone(),
                 exit.clone(),
+                fatal.clone(),
             )?;
-            stage
+            let runtime = Phase5Runtime::new(exit.clone(), stage);
+            runtime
+                .stage()
                 .slot_pubkeys
                 .install(slot_pubkeys, None)
                 .map_err(|error| format!("install replay leader schedules: {error}"))?;
-            stage.filter.set_root(bank_slot);
-            stage
+            runtime.stage().filter.set_root(bank_slot);
+            runtime
+                .stage()
                 .filter
-                .set_max_slot(bm_replay::forward_prefilter_max(0, bank_slot));
-            // No spool on the reuse/local-archive path — the feed's per-iteration
+                .set_max_slot(forward_prefilter_max(0, bank_slot));
+            // No spool on the reuse/local-archive path — selection's periodic
             // tip tracking widens the window once the gossip tip proxy warms.
-            (
-                gossip_table,
-                stage,
-                shred_window,
-                decoded_rx,
-                BTreeMap::new(),
-                None,
-            )
+            (gossip_table, runtime, shred_window, decoded_rx, None)
         }
     };
 
     tracing::info!(
         dir = %shreds_dir.display(),
         shred_ram_slots,
-        shred_ram_bytes,
+        shred_ram_bytes = shred_ram_budget.total,
+        shred_window_ram_bytes = shred_ram_budget.window,
+        identity_ram_bytes = shred_ram_budget.identity,
         repair_enabled,
         repair_validators = repair_validators.len(),
-        advertised = %stage.advertised,
+        advertised = %runtime.stage().advertised,
         sockets = tvu_num_sockets,
         "TVU shred ingest running; ctrl-c to stop",
     );
@@ -482,10 +542,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Gossip vote-tip proxy: the spool path ADOPTS the proxy running since the
     // manifest landed (same CRDS, same frozen stakes as
     // `driver.epoch_stake_weights()`; its atomic already holds a live tip, so
-    // the feed's forward-window tracking starts warm — no live-turbine discard
+    // selection's forward-window tracking starts warm — no live-turbine discard
     // right after hand-off). The reuse/local-archive path starts it here cold.
-    let (tip_proxy, tip_slot) = match spool_tip_proxy {
-        Some((handle, tip_slot)) => (handle, tip_slot),
+    let tip_slot = match spool_tip_slot {
+        Some(tip_slot) => tip_slot,
         None => {
             let tip_slot = Arc::new(AtomicU64::new(0));
             let handle = tip::spawn(
@@ -494,40 +554,61 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 tip_slot.clone(),
                 exit.clone(),
             )?;
-            (handle, tip_slot)
+            runtime.stage_mut().attach_thread(handle);
+            tip_slot
         }
     };
-    stage.attach_thread(tip_proxy);
 
-    // Vote-driven fork choice, shared between the replay feed (which inserts
-    // completed slots, harvests confirming votes, and gates commit on
-    // confirmation) and steady-state repair (which steers requests at the
-    // confirmed chain instead of chasing skipped slots).
-    let fork_choice = Arc::new(Mutex::new(ForkChoice::new_with_catalog(
-        bank_slot,
-        epoch_stake_catalog.clone(),
-    )));
-    tracing::info!("fork choice ready");
-
-    // Agave-parity gossip vote listener: 100 ms CRDS drain, full tx
-    // sigverify, and the epoch-authorized-voter signer check before a vote may
-    // weight fork choice. It starts only in phase 5 (fork choice does not exist
-    // during bootstrap); the separate tip proxy starts earlier on the spool
-    // path and retains its own cursor/heuristic role.
-    stage.attach_thread(vote_listener::spawn(
-        Arc::clone(&*gossip_table),
-        epoch_stake_catalog.clone(),
-        fork_choice.clone(),
-        exit.clone(),
-    ));
-
-    // Set by the feed on a fatal replay divergence: unlike a raw process::exit,
+    // Set by selection/coordinator on a fatal divergence: unlike a raw process::exit,
     // it flips `exit` and returns so main drains workers. A bank-hash mismatch
     // refuses newer persistence; if its slot already reached a durable COW
     // generation, that generation is poisoned and future resume is refused.
-    let fatal = Arc::new(AtomicBool::new(false));
 
-    // Wire the epoch-advance source so the feed crosses epoch boundaries instead
+    let selection_root = match store.checkpoint_slot() {
+        Some(slot) => {
+            let bytes = store
+                .checkpoint_section(bm_replay::BLOCK_ID_CHECKPOINT_SECTION)
+                .ok_or_else(|| format!("checkpoint slot {slot} has no Tower block ID section"))?;
+            bm_replay::decode_block_ref(&bytes, slot)?
+        }
+        None => BlockRef {
+            slot: bank_slot,
+            id: BlockId::new(manifest_seed.block_id),
+        },
+    };
+    if selection_root.slot != bank_slot {
+        return Err(format!(
+            "persisted block-ref slot {} does not match bank slot {bank_slot}",
+            selection_root.slot
+        )
+        .into());
+    }
+    // A network spool starts at the discovery incremental slot, while the
+    // extracted store may adopt a fresher incremental. Reclaim payloads covered
+    // by that durable root before spill pressure can block the first child.
+    shred_window
+        .reanchor_root(selection_root)
+        .map_err(|error| format!("re-anchor shred window at durable root: {error}"))?;
+    let repair_view = bm_shred::selection::RepairView::default();
+    let (verified_votes_tx, verified_votes_rx) =
+        crossbeam_channel::bounded(VERIFIED_VOTE_BATCH_CAPACITY);
+    let (selected_tx, selected_rx) = crossbeam_channel::bounded(1);
+    let (applied_tx, applied_rx) = crossbeam_channel::bounded(1);
+
+    let vote_listener = vote_listener::spawn(
+        Arc::clone(&*gossip_table),
+        epoch_stake_catalog.clone(),
+        repair_view.clone(),
+        verified_votes_tx,
+        exit.clone(),
+    )
+    .map_err(|error| {
+        mark_service_fatal(&exit, &fatal, "verified_vote_producer_spawn");
+        format!("spawn verified-vote producer: {error}")
+    })?;
+    runtime.attach_vote_listener(vote_listener);
+
+    // Wire the epoch-advance source so replay crosses epoch boundaries instead
     // of clean-halting: at a boundary the driver recomputes feature set / stakes /
     // leaders from the manifest's frozen `versioned_epoch_stakes` (N+1) and this
     // source extends the shred-sigverify schedule. Epochs beyond N+1 aren't in the
@@ -547,25 +628,152 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         &extract_dir,
         epoch_schedule.clone(),
         epoch_stake_catalog.clone(),
-        stage.slot_pubkeys.clone(),
+        runtime.stage().slot_pubkeys.clone(),
     )?;
 
-    // Held separately (not `attach_thread`) so the run loop can supervise it:
-    // the feed is the one thread whose silent death would otherwise leave the
-    // whole process alive but inert.
-    let feed_thread = bm_replay::spawn_feed(
-        decoded_rx,
-        shred_window.clone(),
+    // Required services are held as typed handles by Phase5Runtime. The main
+    // loop observes clean premature return, typed error, and panic separately.
+    runtime.start_publisher(publisher, publication_service)?;
+    let publisher = runtime.publisher_controller();
+    let hooks_store = store.clone();
+    let checkpoint_slot = store.checkpoint_slot();
+    let oracle_checkpoint = store.checkpoint_section("bank_hash_oracle_v2");
+    let health_store = store.clone();
+    let health_publisher = publisher.clone();
+    let coordinator = bm_replay::ReplayCoordinator::new(
         driver,
-        stage.filter.clone(),
-        seed,
-        tip_slot,
-        fork_choice.clone(),
-        exit.clone(),
-        fatal.clone(),
+        selection_root,
         replay_exec_threads,
         legacy_stake_weights,
-    );
+        bm_replay::CoordinatorHooks {
+            checkpoint_slot,
+            oracle_checkpoint,
+            accept_checkpoint: {
+                let publisher = publisher.clone();
+                Arc::new(move |slot, checkpoint| {
+                    publisher
+                        .observe_checkpoint(slot, checkpoint)
+                        .map_err(|error| error.to_string())
+                })
+            },
+            record_mismatch: Arc::new(move |slot, computed, cluster| {
+                hooks_store
+                    .record_bank_hash_mismatch(slot, computed.to_bytes(), cluster.to_bytes())
+                    .map_err(|error| error.to_string())
+            }),
+            health: Arc::new(move || {
+                let delta = health_store.delta_stats();
+                let metrics = health_store.metrics_snapshot();
+                bm_replay::StoreHealth {
+                    durable_slot: health_store.durable_slot(),
+                    logical_accounts: health_store.dirty_suffix_accounts(),
+                    dirty_suffix_bytes: health_store.dirty_suffix_bytes(),
+                    publication_backlog: health_publisher.pending(),
+                    publication_failed: health_publisher.check_failure().is_err(),
+                    delta_segments: delta.segments,
+                    delta_alive_bytes: delta.alive_bytes,
+                    delta_capacity_bytes: delta.capacity_bytes,
+                    delta_occupied_slot_bytes: delta.occupied_slot_bytes,
+                    delta_pending_free_bytes: delta.pending_free_bytes,
+                    delta_allocations: delta.allocations,
+                    delta_reused: delta.reused,
+                    delta_read_retries: delta.read_retries,
+                    disk_available_bytes: delta.disk_available_bytes,
+                    get_hot: metrics.get_hot,
+                    get_base: metrics.get_base,
+                    cache_hit: metrics.cache_hit,
+                    cache_miss: metrics.cache_miss,
+                    cache_evicts: metrics.cache_evicts,
+                    cache_seed: metrics.cache_seed,
+                    slots_committed: metrics.slots_committed,
+                    accounts_written: metrics.accounts_written,
+                    commit_ns: metrics.commit_ns,
+                }
+            }),
+        },
+    )
+    .map_err(|error| {
+        mark_service_fatal(&exit, &fatal, "coordinator_init");
+        format!("initialize replay coordinator: {error}")
+    })?;
+    let coordinator_exit = exit.clone();
+    let coordinator_thread = std::thread::Builder::new()
+        .name("bmReplayCoord".into())
+        .spawn(move || {
+            let mut coordinator = coordinator;
+            while !coordinator_exit.load(Ordering::Acquire) {
+                let block = match selected_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(block) => block,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                        if !coordinator_exit.load(Ordering::Acquire) {
+                            return Err(CoordinatorError::SelectedDisconnected);
+                        }
+                        return Ok(CoordinatorExit::Shutdown);
+                    }
+                };
+                match coordinator.process(block) {
+                    Ok(bm_replay::CoordinatorOutcome::Applied(ack)) => {
+                        if applied_tx.send(ack).is_err() {
+                            if coordinator_exit.load(Ordering::Acquire) {
+                                return Ok(CoordinatorExit::Shutdown);
+                            }
+                            return Err(CoordinatorError::AppliedDisconnected);
+                        }
+                    }
+                    Ok(bm_replay::CoordinatorOutcome::CleanHalt { slot, epoch }) => {
+                        tracing::warn!(slot, epoch, "clean replay boundary halt");
+                        coordinator_exit.store(true, Ordering::Release);
+                        return Ok(CoordinatorExit::CleanHalt);
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "replay coordinator failed");
+                        return Err(CoordinatorError::Process(error));
+                    }
+                }
+            }
+            Ok(CoordinatorExit::Shutdown)
+        })
+        .map_err(|error| {
+            mark_service_fatal(&exit, &fatal, "coordinator_spawn");
+            format!("spawn replay coordinator: {error}")
+        })?;
+    runtime.attach_coordinator(coordinator_thread);
+
+    let selection = bm_shred::selection::SelectionService::new(
+        selection_root,
+        shred_window.clone(),
+        runtime.stage().filter.clone(),
+        epoch_stake_catalog.clone(),
+        repair_view.clone(),
+        tip_slot,
+        SELECTED_BLOCK_RETAINED_BYTES,
+    )
+    .map_err(|error| {
+        mark_service_fatal(&exit, &fatal, "selection_init");
+        format!("initialize selection: {error}")
+    })?;
+    let selection_exit = exit.clone();
+    let selection_thread = std::thread::Builder::new()
+        .name("bmShredSelect".into())
+        .spawn(move || {
+            selection
+                .run(
+                    bm_shred::selection::SelectionPorts {
+                        readiness: readiness_rx,
+                        verified_votes: verified_votes_rx,
+                        selected: selected_tx,
+                        applied: applied_rx,
+                    },
+                    selection_exit,
+                )
+                .map_err(Box::new)
+        })
+        .map_err(|error| {
+            mark_service_fatal(&exit, &fatal, "selection_spawn");
+            format!("spawn selection: {error}")
+        })?;
+    runtime.attach_selection(selection_thread);
     metrics::set_phase(metrics::Phase::Replay);
     // Close any still-open bootstrap lanes (covers the reuse/local path, which
     // never hits the hand-off branch) and open the replay lane.
@@ -584,14 +792,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             cluster_info,
             identity.clone(),
             shred_window.clone(),
-            stage.slot_pubkeys.clone(),
-            stage.repair_insert_sender(),
-            fork_choice.clone(),
+            runtime.stage().slot_pubkeys.clone(),
+            runtime.stage().repair_insert_sender(),
+            repair_view.clone(),
             exit.clone(),
         )?;
-        stage.attach_thread(repair_thread);
+        runtime.stage_mut().attach_thread(repair_thread);
     }
-    drop(overlay_store);
 
     // ---- Block until ctrl-c or an orderly/fatal replay halt.
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
@@ -601,7 +808,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
         format!("install ctrl-c handler: {e}").into()
     })?;
-    // Wake on ctrl-c OR the feed flipping `exit` on a fatal divergence — polling
+    // Wake on ctrl-c OR a required service flipping `exit` on a fatal divergence — polling
     // `exit` so a fatal halt routes through THIS graceful shutdown (drain flush
     // worker + persist) instead of a raw process::exit that would discard the
     // run's replay progress.
@@ -613,27 +820,28 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Err(error) = overlay_flush.check_error() {
+                if let Some(result) = runtime.join_finished_publisher() {
+                    ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "overlay").set(1.0);
+                    match result {
+                        Ok(reason) => {
+                            tracing::error!(?reason, "store publisher exited prematurely")
+                        }
+                        Err(error) => tracing::error!(%error, "store publisher failed"),
+                    }
+                    flush_failed_during_run = true;
+                    break;
+                }
+                if let Err(error) = publisher.check_failure() {
                     ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "overlay").set(1.0);
                     tracing::error!(%error, "replay flush worker failed; shutting down");
                     flush_failed_during_run = true;
                     break;
                 }
-                // The feed sets `exit` on EVERY orderly return (fatal halt,
-                // epoch-boundary clean halt, external shutdown), so a finished
-                // feed with `exit` unset means the thread died un-caught — a
-                // panic outside its catch_unwind regions (e.g. a poisoned
-                // fork-choice mutex). Without this check the process would
-                // stay alive but inert, misreporting a dead replay as a live run.
-                if feed_thread.is_finished() && !exit.load(Ordering::Relaxed) {
-                    ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "feed_dead")
-                        .set(1.0);
-                    tracing::error!("replay feed thread died without an orderly halt");
-                    fatal.store(true, Ordering::Relaxed);
+                if runtime.supervise_required(&fatal) {
                     break;
                 }
                 if exit.load(Ordering::Relaxed) {
-                    // The feed flipped `exit`. `fatal` distinguishes a divergence
+                    // A required service flipped `exit`. `fatal` distinguishes a divergence
                     // (exit non-zero below) from a clean scope-limit stop like the
                     // epoch boundary (persist + exit zero).
                     if fatal.load(Ordering::Relaxed) {
@@ -656,9 +864,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     exit.store(true, Ordering::Relaxed);
-    // Order matters for resume determinism. The replay feed thread owns the
+    // Order matters for resume determinism. The replay coordinator owns the
     // driver and thus the last `Arc<OverlayStore>` (main dropped its clone
-    // above). The feed only ever exits on a fully-sealed slot boundary, so when
+    // above). The coordinator only exits on a fully-sealed slot boundary, so when
     // it returns the driver drops, dropping the flush-channel sender; the flush
     // worker then drains every queued (already-sealed) slot — including the
     // latest — into the in-RAM delta before its `recv` reports disconnect. Only
@@ -666,30 +874,23 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // final synced, checksummed state envelope, so a clean restart resumes from
     // the latest slot.
     let mut shutdown_failed = flush_failed_during_run;
-    // The feed owns the driver (and thus the last flush-channel sender), so it
-    // is joined first — see the ordering note above. A panicked feed is a
-    // fatal, un-clean run even when discovered only at shutdown.
-    if feed_thread.join().is_err() {
-        ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "feed_dead").set(1.0);
-        tracing::error!("replay feed thread panicked");
+    // Required services stop before the shred producers and publisher. Any
+    // typed error or panic discovered only during shutdown is still fatal.
+    if runtime.join_required(&fatal) {
         shutdown_failed = true;
     }
-    stage.join();
-    if let Err(e) = overlay_flush.join() {
+    runtime.join_stage();
+    if let Err(e) = runtime.shutdown_publisher() {
         ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "overlay").set(1.0);
         tracing::error!(%e, "replay flush worker failed");
         shutdown_failed = true;
     }
-    match store.persist_on_shutdown() {
-        Ok(()) => tracing::info!(
+    runtime.finish();
+    if !shutdown_failed {
+        tracing::info!(
             bank_slot = store.bank_slot(),
             "store checkpoint persisted (clean exit)"
-        ),
-        Err(e) => {
-            ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "store_persist").set(1.0);
-            tracing::error!(%e, "failed to persist store checkpoint");
-            shutdown_failed = true;
-        }
+        );
     }
     gossip_table.shutdown();
 
@@ -714,22 +915,19 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 /// only). Carries the gossip table (kept alive so the bound TVU socket stays
 /// advertised), the running shred stage + warm disk window, the decode receiver
 /// for the replay hand-off, the gossip vote-tip proxy (spawned here, ADOPTED by
-/// phase 5 — it runs on the global exit flag), and the two spool-phase-only
-/// threads — the window slider (prefilter tracks the gossip tip) and the
-/// completion collector — each with a dedicated stop flag so the hand-off
-/// retires them without touching the global exit.
+/// phase 5 — it runs on the global exit flag), and the spool-phase-only window
+/// slider (prefilter tracks the gossip tip), whose dedicated stop flag lets the
+/// hand-off retire it without touching the global exit.
 struct Spool {
     gossip_table: GossipTable,
     stage: ShredStage,
     window: ShredWindow,
-    decoded_rx: Receiver<SlotComplete>,
+    readiness_rx: Receiver<()>,
     window_slider: JoinHandle<()>,
     window_slider_stop: Arc<AtomicBool>,
-    collector: JoinHandle<BTreeMap<Slot, Slot>>,
-    collector_stop: Arc<AtomicBool>,
     /// The gossip vote-tip proxy + its live tip estimate. Handed to phase 5 at
     /// hand-off (same thread keeps publishing into the same atomic), so the
-    /// feed's forward window opens wide immediately — no re-warm, no discard.
+    /// selection's forward window opens wide immediately — no re-warm, no discard.
     tip_proxy: JoinHandle<()>,
     tip_slot: Arc<AtomicU64>,
     epoch_stake_catalog: bm_epoch::EpochStakeCatalog,
@@ -759,14 +957,16 @@ fn start_spool(
     leader_window_behind: u64,
     leader_window_ahead: u64,
     exit: Arc<AtomicBool>,
+    fatal: Arc<AtomicBool>,
 ) -> Result<Spool, Box<dyn std::error::Error + Send + Sync>> {
     let window = ShredWindow::open(shreds_dir, window_config, snapshot_slot)?;
-    let (stage, decoded_rx) = bm_shred::spawn(
+    let (stage, readiness_rx) = bm_shred::spawn(
         &gossip_table,
         tvu_ingress,
         tvu_recv_buffer_bytes,
         window.clone(),
         exit.clone(),
+        fatal,
     )?;
 
     // The manifest's epoch schedule, needed before the store exists. All five
@@ -888,9 +1088,9 @@ fn start_spool(
     );
 
     // Window slider keeps the prefilter band tracking the tip for the duration
-    // of the download (the feed owns the window after hand-off). Leaders never
+    // of the download (selection owns the window after hand-off). Leaders never
     // refresh — the installed map already spans the manifest's epochs.
-    // Dedicated stop flag so the hand-off can retire it before the replay feed
+    // Dedicated stop flag so the hand-off can retire it before selection
     // re-anchors the prefilter at S.
     let window_slider_stop = Arc::new(AtomicBool::new(false));
     let window_slider = {
@@ -909,23 +1109,13 @@ fn start_spool(
             })?
     };
 
-    // Collector drains decode completions into a (slot → parent) map while there
-    // is no replay driver yet (the completion channel is unbounded; the collector
-    // keeps the spool seed current rather than letting a backlog sit unseen).
-    // Takes a clone of the receiver; the original goes to the replay feed at
-    // hand-off for later completions.
-    let collector_stop = Arc::new(AtomicBool::new(false));
-    let collector = bm_replay::spawn_spool_collector(decoded_rx.clone(), collector_stop.clone());
-
     Ok(Spool {
         gossip_table,
         stage,
         window,
-        decoded_rx,
+        readiness_rx,
         window_slider,
         window_slider_stop,
-        collector,
-        collector_stop,
         tip_proxy,
         tip_slot,
         epoch_stake_catalog,
@@ -936,9 +1126,9 @@ fn start_spool(
 /// Everything `run` (and the integrated boundary test) needs back from the
 /// phase-2/3 initialization seam.
 struct ReplayInit {
-    driver: bm_replay::ReplayDriver,
-    overlay_store: Arc<bm_replay::OverlayStore>,
-    overlay_flush: bm_replay::OverlayFlushWorker,
+    driver: bm_replay::ReplayDriver<AccountsStore, bm_svm::SvmExecutor>,
+    publisher: bm_store::PublicationController,
+    publication_service: bm_store::PublicationService,
     clock: Clock,
     epoch_schedule: EpochSchedule,
     runtime_epoch_vote_stakes: epoch_source::EpochVoteStakes,
@@ -946,6 +1136,412 @@ struct ReplayInit {
     slot_pubkeys: bm_shred::SlotPubkeys,
     epoch_stake_catalog: bm_epoch::EpochStakeCatalog,
     total_effective_stake: u64,
+}
+
+struct HostedPublisher {
+    controller: Arc<bm_store::PublicationController>,
+    thread: Option<JoinHandle<Result<bm_store::PublisherExit, bm_store::PublisherError>>>,
+}
+
+/// Main-owned transactional host for Phase 5. Field handles are installed
+/// immediately after each successful spawn. Rollback and normal shutdown share
+/// the same dependency order: stop producers, join required services, join shred/attached
+/// producers (including repair), then close/join the publisher so clean
+/// persistence cannot race live replay.
+struct Phase5Runtime {
+    exit: Arc<AtomicBool>,
+    stage: Option<ShredStage>,
+    coordinator: Option<JoinHandle<Result<CoordinatorExit, CoordinatorError>>>,
+    selection: Option<
+        JoinHandle<
+            Result<bm_shred::selection::SelectionExit, Box<bm_shred::selection::SelectionError>>,
+        >,
+    >,
+    vote_listener: Option<
+        JoinHandle<Result<vote_listener::VoteListenerExit, vote_listener::VoteListenerError>>,
+    >,
+    publisher: Option<HostedPublisher>,
+    finished: bool,
+}
+
+impl Phase5Runtime {
+    fn new(exit: Arc<AtomicBool>, stage: ShredStage) -> Self {
+        Self {
+            exit,
+            stage: Some(stage),
+            coordinator: None,
+            selection: None,
+            vote_listener: None,
+            publisher: None,
+            finished: false,
+        }
+    }
+
+    fn stage(&self) -> &ShredStage {
+        self.stage.as_ref().expect("Phase 5 shred stage is live")
+    }
+
+    fn stage_mut(&mut self) -> &mut ShredStage {
+        self.stage.as_mut().expect("Phase 5 shred stage is live")
+    }
+
+    fn start_publisher(
+        &mut self,
+        controller: bm_store::PublicationController,
+        service: bm_store::PublicationService,
+    ) -> std::io::Result<()> {
+        let publisher = HostedPublisher::start(controller, service)?;
+        self.publisher = Some(publisher);
+        Ok(())
+    }
+
+    fn publisher_controller(&self) -> Arc<bm_store::PublicationController> {
+        self.publisher
+            .as_ref()
+            .expect("Phase 5 publisher is live")
+            .controller()
+    }
+
+    fn attach_coordinator(
+        &mut self,
+        coordinator: JoinHandle<Result<CoordinatorExit, CoordinatorError>>,
+    ) {
+        assert!(
+            self.coordinator.replace(coordinator).is_none(),
+            "coordinator attached twice"
+        );
+    }
+
+    fn attach_selection(
+        &mut self,
+        selection: JoinHandle<
+            Result<bm_shred::selection::SelectionExit, Box<bm_shred::selection::SelectionError>>,
+        >,
+    ) {
+        assert!(
+            self.selection.replace(selection).is_none(),
+            "selection attached twice"
+        );
+    }
+
+    fn attach_vote_listener(
+        &mut self,
+        vote_listener: JoinHandle<
+            Result<vote_listener::VoteListenerExit, vote_listener::VoteListenerError>,
+        >,
+    ) {
+        assert!(
+            self.vote_listener.replace(vote_listener).is_none(),
+            "vote listener attached twice"
+        );
+    }
+
+    fn join_finished_publisher(&mut self) -> Option<Result<bm_store::PublisherExit, String>> {
+        self.publisher.as_mut()?.join_finished()
+    }
+
+    fn supervise_required(&mut self, fatal: &AtomicBool) -> bool {
+        if self
+            .coordinator
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            let result = self
+                .coordinator
+                .take()
+                .expect("finished coordinator has a handle")
+                .join();
+            return classify_coordinator_exit(result, &self.exit, fatal);
+        }
+        if self.selection.as_ref().is_some_and(JoinHandle::is_finished) {
+            let result = self
+                .selection
+                .take()
+                .expect("finished selection has a handle")
+                .join();
+            return classify_selection_exit(result, &self.exit, fatal);
+        }
+        if self
+            .vote_listener
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            let result = self
+                .vote_listener
+                .take()
+                .expect("finished vote listener has a handle")
+                .join();
+            return classify_vote_listener_exit(result, &self.exit, fatal);
+        }
+        false
+    }
+
+    fn join_required(&mut self, fatal: &AtomicBool) -> bool {
+        let mut failed = false;
+        if let Some(coordinator) = self.coordinator.take() {
+            failed |= classify_coordinator_exit(coordinator.join(), &self.exit, fatal);
+        }
+        if let Some(selection) = self.selection.take() {
+            failed |= classify_selection_exit(selection.join(), &self.exit, fatal);
+        }
+        if let Some(vote_listener) = self.vote_listener.take() {
+            failed |= classify_vote_listener_exit(vote_listener.join(), &self.exit, fatal);
+        }
+        failed
+    }
+
+    fn join_stage(&mut self) {
+        if let Some(stage) = self.stage.take() {
+            stage.join();
+        }
+    }
+
+    fn shutdown_publisher(&mut self) -> Result<bm_store::PublisherExit, String> {
+        match self.publisher.as_mut() {
+            Some(publisher) => publisher.shutdown(),
+            None => Ok(bm_store::PublisherExit::Shutdown),
+        }
+    }
+
+    fn finish(&mut self) {
+        self.finished = true;
+    }
+
+    fn rollback(&mut self) {
+        self.exit.store(true, Ordering::Release);
+        let rollback_fatal = AtomicBool::new(false);
+        self.join_required(&rollback_fatal);
+        self.join_stage();
+        if let Err(error) = self.shutdown_publisher() {
+            tracing::error!(%error, "publisher failed during Phase 5 startup rollback");
+        }
+        self.finished = true;
+    }
+}
+
+fn mark_service_fatal(exit: &AtomicBool, fatal: &AtomicBool, reason: &'static str) {
+    ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => reason).set(1.0);
+    fatal.store(true, Ordering::Release);
+    exit.store(true, Ordering::Release);
+}
+
+fn classify_coordinator_exit(
+    result: std::thread::Result<Result<CoordinatorExit, CoordinatorError>>,
+    exit: &AtomicBool,
+    fatal: &AtomicBool,
+) -> bool {
+    match result {
+        Ok(Ok(CoordinatorExit::CleanHalt)) => false,
+        Ok(Ok(CoordinatorExit::Shutdown)) if exit.load(Ordering::Acquire) => false,
+        Ok(Ok(CoordinatorExit::Shutdown)) => {
+            tracing::error!("replay coordinator returned prematurely");
+            mark_service_fatal(exit, fatal, "coordinator_premature_return");
+            true
+        }
+        Ok(Err(error)) => {
+            let reason = match error {
+                CoordinatorError::SelectedDisconnected => "selection_coordinator_link_disconnected",
+                CoordinatorError::AppliedDisconnected => {
+                    "coordinator_selection_ack_link_disconnected"
+                }
+                CoordinatorError::Process(_) => "coordinator_error",
+            };
+            tracing::error!(%error, "replay coordinator required service failed");
+            mark_service_fatal(exit, fatal, reason);
+            true
+        }
+        Err(panic) => {
+            tracing::error!(?panic, "replay coordinator required service panicked");
+            mark_service_fatal(exit, fatal, "coordinator_panic");
+            true
+        }
+    }
+}
+
+fn classify_selection_exit(
+    result: std::thread::Result<
+        Result<bm_shred::selection::SelectionExit, Box<bm_shred::selection::SelectionError>>,
+    >,
+    exit: &AtomicBool,
+    fatal: &AtomicBool,
+) -> bool {
+    match result {
+        Ok(Ok(bm_shred::selection::SelectionExit::Shutdown)) if exit.load(Ordering::Acquire) => {
+            false
+        }
+        Ok(Ok(bm_shred::selection::SelectionExit::Shutdown)) => {
+            tracing::error!("selection required service returned prematurely");
+            mark_service_fatal(exit, fatal, "selection_premature_return");
+            true
+        }
+        Ok(Err(error)) => {
+            use bm_shred::selection::SelectionError;
+            let reason = match error.as_ref() {
+                SelectionError::SelectedDisconnected => "selection_coordinator_link_disconnected",
+                SelectionError::AckDisconnected => "coordinator_selection_ack_link_disconnected",
+                SelectionError::VoteDisconnected => "verified_vote_selection_link_disconnected",
+                SelectionError::ReadinessDisconnected => "readiness_selection_link_disconnected",
+                _ => "selection_error",
+            };
+            tracing::error!(%error, "selection required service failed");
+            mark_service_fatal(exit, fatal, reason);
+            true
+        }
+        Err(panic) => {
+            tracing::error!(?panic, "selection required service panicked");
+            mark_service_fatal(exit, fatal, "selection_panic");
+            true
+        }
+    }
+}
+
+fn classify_vote_listener_exit(
+    result: std::thread::Result<
+        Result<vote_listener::VoteListenerExit, vote_listener::VoteListenerError>,
+    >,
+    exit: &AtomicBool,
+    fatal: &AtomicBool,
+) -> bool {
+    match result {
+        Ok(Ok(vote_listener::VoteListenerExit::Shutdown)) if exit.load(Ordering::Acquire) => false,
+        Ok(Ok(vote_listener::VoteListenerExit::Shutdown)) => {
+            tracing::error!("verified-vote producer returned prematurely");
+            mark_service_fatal(exit, fatal, "verified_vote_producer_premature_return");
+            true
+        }
+        Ok(Err(error)) => {
+            tracing::error!(%error, "verified-vote producer required service failed");
+            mark_service_fatal(exit, fatal, "verified_vote_selection_link_disconnected");
+            true
+        }
+        Err(panic) => {
+            tracing::error!(?panic, "verified-vote producer required service panicked");
+            mark_service_fatal(exit, fatal, "verified_vote_producer_panic");
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod service_supervision_tests {
+    use super::*;
+
+    #[test]
+    fn premature_selection_return_is_fatal() {
+        let exit = AtomicBool::new(false);
+        let fatal = AtomicBool::new(false);
+        assert!(classify_selection_exit(
+            Ok(Ok(bm_shred::selection::SelectionExit::Shutdown)),
+            &exit,
+            &fatal,
+        ));
+        assert!(exit.load(Ordering::Acquire));
+        assert!(fatal.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn typed_selection_link_error_is_fatal() {
+        let exit = AtomicBool::new(false);
+        let fatal = AtomicBool::new(false);
+        assert!(classify_selection_exit(
+            Ok(Err(Box::new(
+                bm_shred::selection::SelectionError::ReadinessDisconnected,
+            ))),
+            &exit,
+            &fatal,
+        ));
+        assert!(exit.load(Ordering::Acquire));
+        assert!(fatal.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn coordinator_panic_is_fatal() {
+        let handle = std::thread::spawn(|| -> Result<CoordinatorExit, CoordinatorError> {
+            panic!("coordinator test panic")
+        });
+        let exit = AtomicBool::new(false);
+        let fatal = AtomicBool::new(false);
+        assert!(classify_coordinator_exit(handle.join(), &exit, &fatal));
+        assert!(exit.load(Ordering::Acquire));
+        assert!(fatal.load(Ordering::Acquire));
+    }
+}
+
+impl Drop for Phase5Runtime {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.rollback();
+        }
+    }
+}
+
+impl HostedPublisher {
+    fn start(
+        controller: bm_store::PublicationController,
+        service: bm_store::PublicationService,
+    ) -> std::io::Result<Self> {
+        let controller = Arc::new(controller);
+        let thread = match std::thread::Builder::new()
+            .name("bmStorePublish".into())
+            .spawn(move || service.run())
+        {
+            Ok(thread) => thread,
+            Err(error) => {
+                controller.close();
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            controller,
+            thread: Some(thread),
+        })
+    }
+
+    fn controller(&self) -> Arc<bm_store::PublicationController> {
+        self.controller.clone()
+    }
+
+    fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    fn join_finished(&mut self) -> Option<Result<bm_store::PublisherExit, String>> {
+        if !self.is_finished() {
+            return None;
+        }
+        Some(join_publisher(
+            self.thread.take().expect("finished publisher has a handle"),
+        ))
+    }
+
+    fn shutdown(&mut self) -> Result<bm_store::PublisherExit, String> {
+        self.controller.close();
+        match self.thread.take() {
+            Some(thread) => join_publisher(thread),
+            None => Ok(bm_store::PublisherExit::Shutdown),
+        }
+    }
+}
+
+impl Drop for HostedPublisher {
+    fn drop(&mut self) {
+        // A bare host-handle drop cannot prove replay producers have stopped.
+        // Never let this safety net publish a clean generation; Phase5Runtime's
+        // ordered shutdown is the sole clean-persistence control path.
+        self.controller.abort();
+        if let Some(thread) = self.thread.take() {
+            let _ = join_publisher(thread);
+        }
+    }
+}
+
+fn join_publisher(
+    thread: JoinHandle<Result<bm_store::PublisherExit, bm_store::PublisherError>>,
+) -> Result<bm_store::PublisherExit, String> {
+    thread
+        .join()
+        .map_err(|_| "publisher host panicked outside its run boundary".to_string())?
+        .map_err(|error| error.to_string())
 }
 
 /// Phases 2+3 verbatim: leader schedule from the persisted manifest (+ restored
@@ -1268,15 +1864,15 @@ fn init_replay(
         None
     };
 
-    let (overlay_store, overlay_flush) = bm_replay::OverlayStore::spawn(
-        store.clone(),
-        REPLAY_MAX_HOT_ACCOUNTS,
-        read_cache_bytes,
+    store.set_read_cache_bytes(read_cache_bytes);
+    let (publisher, publication_service) = store.publication(bm_store::PublicationConfig {
         checkpoint_interval_slots,
-    );
-    let overlay_store = Arc::new(overlay_store);
+        max_candidate_bytes: 3 * 1024 * 1024 * 1024,
+        max_dirty_suffix_bytes: 512 * 1024 * 1024,
+    })?;
     let driver = bm_replay::ReplayDriver::new(
-        overlay_store.clone(),
+        bm_svm::SvmExecutor::new(),
+        store.clone(),
         clock.clone(),
         epoch_schedule.clone(),
         epoch_stake_catalog.clone(),
@@ -1318,8 +1914,8 @@ fn init_replay(
 
     Ok(ReplayInit {
         driver,
-        overlay_store,
-        overlay_flush,
+        publisher,
+        publication_service,
         clock,
         epoch_schedule,
         runtime_epoch_vote_stakes,

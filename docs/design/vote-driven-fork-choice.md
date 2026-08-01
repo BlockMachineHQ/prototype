@@ -11,6 +11,13 @@ original design + research below is preserved; the "Implementation as landed"
 section at the end records what was actually built and where it deviated from
 this plan.
 
+> **Current 2026-08-01 componentization correction:** selection is now
+> identity-qualified by Tower BlockId. Verified gossip votes remain bounded and
+> deferred because their bank hash does not map to that BlockId; they do not
+> weight the first complete version. Raw, execution-unverified descendant-block
+> harvest remains the catch-up input, so P0-2 is still open. The dated as-built
+> notes below describe the pre-componentization implementation.
+
 > **As-built corrections (updated 2026-07-14; audit baseline:
 > `../reports/2026-07-13-full-implementation-audit.md`):**
 > - The confirmation gate still counts **raw, execution-unverified vote

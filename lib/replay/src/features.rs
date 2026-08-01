@@ -15,12 +15,12 @@ use solana_clock::Slot;
 use solana_feature_gate_interface::state::from_account as feature_from_account;
 use solana_pubkey::Pubkey;
 
-use crate::overlay::OverlayStore;
+use crate::ports::AccountReader;
 
 /// Build the `FeatureSet` whose `active` set is exactly the features whose
 /// gate account reports `activated_at <= slot` (agave starts from the
 /// all-inactive default and activates each that has landed).
-pub fn active_feature_set(store: &OverlayStore, slot: Slot) -> FeatureSet {
+pub fn active_feature_set<S: AccountReader>(store: &S, slot: Slot) -> FeatureSet {
     active_feature_set_with_pending(store, slot, false).0
 }
 
@@ -28,8 +28,8 @@ pub fn active_feature_set(store: &OverlayStore, slot: Slot) -> FeatureSet {
 /// accounts (`activated_at == None`) become active at `slot` when requested and
 /// are returned so the caller can either apply their complete transition or
 /// refuse the boundary before mutating state.
-pub fn active_feature_set_with_pending(
-    store: &OverlayStore,
+pub fn active_feature_set_with_pending<S: AccountReader>(
+    store: &S,
     slot: Slot,
     include_pending: bool,
 ) -> (FeatureSet, Vec<Pubkey>) {
@@ -40,7 +40,7 @@ pub fn active_feature_set_with_pending(
         // drop a landed feature and reconstruct the wrong FeatureSet, diverging
         // execution. A genuinely absent gate account is skipped (not activated).
         let account = store
-            .get(feature_id)
+            .load_account(feature_id)
             .unwrap_or_else(|e| panic!("fatal store error reading feature gate {feature_id}: {e}"));
         let Some(account) = account else {
             continue;

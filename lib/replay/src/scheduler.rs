@@ -50,7 +50,7 @@ use std::collections::{HashMap, VecDeque};
 
 use solana_pubkey::Pubkey;
 
-use crate::locks::EntryLocks;
+use crate::{locks, ports::EntryLockFootprint};
 
 /// How a task requests to use one address — agave `RequestedUsage`
 /// (`lib.rs:662-667`). A pubkey that an entry both reads and writes is a
@@ -203,10 +203,9 @@ impl Scheduler {
     /// **Must be called in slot/entry order** (task id = call order) — that is
     /// what makes the per-address FIFO queues serialize conflicting writers in
     /// slot order, the invariant the lattice pre/post capture relies on.
-    pub fn buffer(&mut self, locks: &EntryLocks) {
+    pub fn buffer(&mut self, footprint: &EntryLockFootprint) {
         let id = self.tasks.len();
-        let contexts: Vec<(Pubkey, Req)> = locks
-            .contexts()
+        let contexts: Vec<(Pubkey, Req)> = locks::contexts(footprint)
             .into_iter()
             .map(|(pubkey, writable)| {
                 (
@@ -318,34 +317,36 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use crate::ports::{AccountAccess, AccountAccessKind};
 
-    use solana_keypair::Keypair;
-    use solana_message::Message;
-    use solana_signer::Signer;
-    use solana_system_interface::instruction as system_instruction;
-    use solana_transaction::Transaction;
-    use solana_transaction::sanitized::SanitizedTransaction;
-
-    // A system-transfer: payer (writable signer) -> `to` (writable); the system
-    // program id is read-only and shared across all transfers.
-    fn transfer(payer: &Keypair, to: &Pubkey) -> SanitizedTransaction {
-        let ix = system_instruction::transfer(&payer.pubkey(), to, 1);
-        let message = Message::new(&[ix], Some(&payer.pubkey()));
-        let tx = Transaction::new(&[payer], message, solana_hash::Hash::default());
-        SanitizedTransaction::try_from_legacy_transaction(tx, &HashSet::new())
-            .expect("sanitize legacy transfer")
+    fn entry(writes: &[Pubkey], reads: &[Pubkey]) -> EntryLockFootprint {
+        EntryLockFootprint::new(
+            writes
+                .iter()
+                .map(|pubkey| AccountAccess {
+                    pubkey: *pubkey,
+                    kind: AccountAccessKind::Writable,
+                })
+                .chain(reads.iter().map(|pubkey| AccountAccess {
+                    pubkey: *pubkey,
+                    kind: AccountAccessKind::Readonly,
+                })),
+        )
     }
 
-    fn entry(txs: &[SanitizedTransaction]) -> EntryLocks {
-        EntryLocks::from_entry(txs, false).expect("entry locks")
-    }
-
-    fn contexts(locks: &EntryLocks) -> Vec<(Pubkey, Req)> {
-        locks
-            .contexts()
+    fn req_contexts(locks: &EntryLockFootprint) -> Vec<(Pubkey, Req)> {
+        locks::contexts(locks)
             .into_iter()
-            .map(|(k, w)| (k, if w { Req::Writable } else { Req::Readonly }))
+            .map(|(key, writable)| {
+                (
+                    key,
+                    if writable {
+                        Req::Writable
+                    } else {
+                        Req::Readonly
+                    },
+                )
+            })
             .collect()
     }
 
@@ -361,8 +362,8 @@ mod tests {
     /// currently-runnable tasks (capped by `max_running`), then finish the
     /// oldest. Asserts the scheduler never runs two conflicting tasks at once and
     /// every task eventually finishes. Returns the order tasks finished in.
-    fn drive(locks: &[EntryLocks], max_running: usize) -> (Vec<usize>, usize) {
-        let ctx: Vec<Vec<(Pubkey, Req)>> = locks.iter().map(contexts).collect();
+    fn drive(locks: &[EntryLockFootprint], max_running: usize) -> (Vec<usize>, usize) {
+        let ctx: Vec<Vec<(Pubkey, Req)>> = locks.iter().map(req_contexts).collect();
         let mut sched = Scheduler::new(max_running);
         for l in locks {
             sched.buffer(l);
@@ -398,8 +399,9 @@ mod tests {
     fn disjoint_tasks_run_concurrently() {
         // Three independent transfers share only the read-only system program, so
         // all three run at once.
-        let locks: Vec<EntryLocks> = (0..3)
-            .map(|_| entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())]))
+        let shared_read = Pubkey::new_unique();
+        let locks: Vec<EntryLockFootprint> = (0..3)
+            .map(|_| entry(&[Pubkey::new_unique()], &[shared_read]))
             .collect();
         let (order, peak) = drive(&locks, 3);
         assert_eq!(peak, 3);
@@ -411,9 +413,9 @@ mod tests {
         // Three transfers from the SAME payer (write/write on the payer) can never
         // be concurrent and must finish in slot (FIFO) order — the invariant the
         // lattice last-write-wins capture depends on.
-        let payer = Keypair::new();
-        let locks: Vec<EntryLocks> = (0..3)
-            .map(|_| entry(&[transfer(&payer, &Pubkey::new_unique())]))
+        let payer = Pubkey::new_unique();
+        let locks: Vec<EntryLockFootprint> = (0..3)
+            .map(|_| entry(&[payer, Pubkey::new_unique()], &[]))
             .collect();
         let (order, peak) = drive(&locks, 8);
         assert_eq!(peak, 1, "write-conflicting tasks ran concurrently");
@@ -424,10 +426,10 @@ mod tests {
     fn independent_task_between_conflict_stays_parallel() {
         // e0 and e2 share a payer (serialize); e1 is independent and can run
         // alongside e0 before e2 is unblocked.
-        let shared = Keypair::new();
-        let e0 = entry(&[transfer(&shared, &Pubkey::new_unique())]);
-        let e1 = entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())]);
-        let e2 = entry(&[transfer(&shared, &Pubkey::new_unique())]);
+        let shared = Pubkey::new_unique();
+        let e0 = entry(&[shared], &[]);
+        let e1 = entry(&[Pubkey::new_unique()], &[]);
+        let e2 = entry(&[shared], &[]);
         let (order, peak) = drive(&[e0, e1, e2], 8);
         assert_eq!(peak, 2, "the independent entry did not run in parallel");
         // e2 (the second writer of `shared`) must land after e0.
@@ -444,8 +446,9 @@ mod tests {
         // Two entries that only READ the same account (here via the read-only
         // system program, plus an explicitly shared read account) run together —
         // the readonly-run path must not serialize readers.
-        let a = entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())]);
-        let b = entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())]);
+        let shared = Pubkey::new_unique();
+        let a = entry(&[], &[shared]);
+        let b = entry(&[], &[shared]);
         let (_, peak) = drive(&[a, b], 8);
         assert_eq!(peak, 2);
     }
@@ -454,8 +457,8 @@ mod tests {
     fn single_handler_serializes_everything_but_completes() {
         // With one handler slot, even disjoint tasks run one at a time, and the
         // run still completes (no deadlock).
-        let locks: Vec<EntryLocks> = (0..5)
-            .map(|_| entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())]))
+        let locks: Vec<EntryLockFootprint> = (0..5)
+            .map(|_| entry(&[Pubkey::new_unique()], &[]))
             .collect();
         let (order, peak) = drive(&locks, 1);
         assert_eq!(peak, 1);

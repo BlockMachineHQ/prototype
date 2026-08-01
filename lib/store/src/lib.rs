@@ -20,11 +20,16 @@ mod base;
 mod delta;
 mod encode;
 mod error;
+mod publisher;
+mod read_cache;
 mod store;
 
 pub use base::IndexEntry;
 pub use error::{Result, StoreError};
+pub use publisher::{
+    PublicationConfig, PublicationController, PublicationService, PublisherError, PublisherExit,
+};
 pub use store::{
-    AccountView, AccountWrite, AccountsStore, Checkpoint, DeltaTierStats, accounts_dir,
+    AccountView, AccountsStore, DeltaTierStats, StoreMetricsSnapshot, accounts_dir,
     write_base_registry, write_base_shard_index, write_bootstrap_meta,
 };

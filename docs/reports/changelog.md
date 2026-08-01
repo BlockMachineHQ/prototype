@@ -8,6 +8,11 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-08-01
+
+- **Closed the deterministic Phase 6 review findings without closing Phase 6** — lineage relink retry, fresher-snapshot spool reclamation, multi-FEC rejection cleanup, bounded directed repair, atomic replay/SVM child installation, Agave epoch processor continuity, bounded cache/delta restore, typed required-service failures, and active-path storage metrics now pass 312 workspace tests plus strict local gates; live evidence, P0-2, P0-10, and the focused ports dependency target remain open -> [candidate evidence](2026-08-01-componentized-replay-phase6-block-identity.md), [current status](../../PROGRESS.md)
+- **Built, reopened, and remediated the componentized-replay Phase 6 review candidate** — the follow-ups fix committed-parent BlockRef validation/persistence, non-authoritative bounded gossip deferral, fixed-FEC/version admission, primary+11 alternate admission with rejected-path eviction, bounded/reclaimed identity spill, owned source/decode byte permits with fatal permanent oversize, deterministic/stale-safe harvest, and Agave BlockId/FEC-root repair; 289 workspace tests and full local lint/check gates pass, while Phase 6/P0-10 remain open pending review/live evidence and P0-2 remains explicitly open -> [candidate evidence](2026-08-01-componentized-replay-phase6-block-identity.md), [plan](../design/componentized-replay.md), [current status](../../PROGRESS.md)
+
 ## 2026-07-31
 
 - **Added replay-owned ports and one production compatibility-kernel seam** — `bm-replay[ports]` now exposes exact logical-state and synchronous executor contracts in a 69-line normal dependency tree with no concrete store/shred, ledger, SVM/runtime, channels, metrics, or Rayon; live feed and `ReplayHarness` share one crate-private `execute_block` operation with unchanged current mutation/oracle/seal semantics, the fixed digest passes widths 1/2/production, 271 workspace tests pass, and block/ack DTOs remain correctly blocked on P0-10 -> [evidence](2026-07-31-componentized-replay-ports-kernel-shell.md), [plan](../design/componentized-replay.md), [current status](../../PROGRESS.md)

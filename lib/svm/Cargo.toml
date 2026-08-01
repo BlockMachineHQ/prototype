@@ -1,0 +1,48 @@
+[package]
+name = "bm-svm"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bm-epoch = { workspace = true }
+bm-replay = { workspace = true, default-features = false, features = ["ports"] }
+
+agave-feature-set = { workspace = true }
+agave-precompiles = { workspace = true }
+agave-reserved-account-keys = { workspace = true, features = ["agave-unstable-api"] }
+bincode = { workspace = true }
+solana-account = { workspace = true }
+solana-address-lookup-table-interface = { workspace = true }
+solana-builtins = { workspace = true }
+solana-clock = { workspace = true }
+solana-compute-budget = { workspace = true }
+solana-compute-budget-instruction = { workspace = true }
+solana-fee = { workspace = true }
+solana-hash = { workspace = true }
+solana-instruction = { workspace = true }
+solana-message = { workspace = true }
+solana-nonce = { workspace = true }
+solana-nonce-account = { workspace = true }
+solana-precompile-error = { workspace = true }
+solana-program-runtime = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-rent = { workspace = true }
+solana-runtime-transaction = { workspace = true }
+solana-sdk-ids = { workspace = true }
+solana-slot-hashes = { workspace = true }
+solana-svm = { workspace = true }
+solana-svm-callback = { workspace = true }
+solana-svm-feature-set = { workspace = true }
+solana-svm-transaction = { workspace = true }
+solana-svm-type-overrides = { workspace = true }
+solana-syscalls = { workspace = true }
+solana-transaction = { workspace = true, features = ["verify"] }
+solana-transaction-context = { workspace = true }
+solana-transaction-error = { workspace = true }
+solana-vote = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+solana-keypair = { workspace = true }
+solana-signer = { workspace = true }
+solana-system-interface = { workspace = true }

@@ -36,6 +36,8 @@ pub(crate) trait AccountReader {
 pub(crate) enum CoreBpfMigrationError {
     #[error("Solana instruction error: {0:?}")]
     InstructionError(#[from] InstructionError),
+    #[error("transaction executor error: {0}")]
+    Executor(String),
     #[error("Bincode serialization error: {0:?}")]
     BincodeError(#[from] bincode::Error),
     #[error("Account not found: {0:?}")]

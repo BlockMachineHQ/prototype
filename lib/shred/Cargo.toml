@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 bm-epoch = { workspace = true }
+bm-replay = { workspace = true, default-features = false, features = ["ports"] }
 
 solana-clock = { workspace = true }
 solana-epoch-schedule = { workspace = true }
@@ -13,12 +14,16 @@ solana-gossip = { workspace = true }
 solana-hash = { workspace = true }
 solana-keypair = { workspace = true }
 solana-ledger = { workspace = true }
+solana-message = { workspace = true }
 solana-net-utils = { workspace = true }
 solana-packet = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-signature = { workspace = true }
+solana-sdk-ids = { workspace = true }
 solana-signer = { workspace = true }
 solana-streamer = { workspace = true }
+solana-transaction = { workspace = true }
+solana-vote = { workspace = true }
 
 bincode = { workspace = true }
 crossbeam-channel = { workspace = true }

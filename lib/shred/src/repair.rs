@@ -1,9 +1,9 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     num::NonZeroUsize,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{Builder, JoinHandle},
@@ -25,7 +25,7 @@ use solana_gossip::{
 };
 use solana_keypair::{Keypair, signable::Signable};
 use solana_ledger::{
-    shred::{Nonce, layout},
+    shred::{Nonce, ShredType, layout},
     sigverify_shreds::{LruCache as SigverifyLru, verify_shred_cpu},
 };
 use solana_packet::{PACKET_DATA_SIZE, Packet, PacketFlags};
@@ -34,11 +34,10 @@ use solana_signature::{SIGNATURE_BYTES, Signature};
 use solana_signer::Signer;
 
 use crate::{
-    fork_choice::ForkChoice,
     metrics::{
-        REPAIR_CANDIDATE_PEERS, REPAIR_HEARTBEAT, REPAIR_IN_FLIGHT, REPAIR_INSERT_DEPTH,
-        REPAIR_INSERT_DROPPED, REPAIR_LAST_TARGET_FIRST_SLOT, REPAIR_LAST_TARGET_LAST_SLOT,
-        REPAIR_LAST_TARGET_MISSING_SHREDS, REPAIR_LAST_TARGET_SLOTS,
+        REPAIR_CANDIDATE_PEERS, REPAIR_DIRECTED_REQUESTS, REPAIR_HEARTBEAT, REPAIR_IN_FLIGHT,
+        REPAIR_INSERT_DEPTH, REPAIR_INSERT_DROPPED, REPAIR_LAST_TARGET_FIRST_SLOT,
+        REPAIR_LAST_TARGET_LAST_SLOT, REPAIR_LAST_TARGET_MISSING_SHREDS, REPAIR_LAST_TARGET_SLOTS,
         REPAIR_LAST_TARGET_UNKNOWN_SLOTS, REPAIR_NO_PEERS, REPAIR_NONCE_MISMATCHES,
         REPAIR_NONCE_MISSES, REPAIR_PINGS, REPAIR_PONGS, REPAIR_REQUEST_ERRORS, REPAIR_REQUESTS,
         REPAIR_REQUESTS_EXPIRED, REPAIR_REQUESTS_PER_TICK_BUDGET, REPAIR_REQUESTS_SENT_PER_TICK,
@@ -46,6 +45,7 @@ use crate::{
         REPAIR_TARGET_MISSING_SHREDS, REPAIR_TARGET_SLOTS, REPAIR_TARGET_UNKNOWN_SLOTS,
         REPAIR_UNVERIFIED_PEERS, REPAIR_VERIFIED_PEERS,
     },
+    selection::RepairView,
     sigverify::SharedSlotPubkeys,
     window::{RepairTarget, ShredWindow},
 };
@@ -154,7 +154,7 @@ pub fn spawn(
     window: ShredWindow,
     slot_pubkeys: SharedSlotPubkeys,
     insert_tx: Sender<Vec<u8>>,
-    fork_choice: Arc<Mutex<ForkChoice>>,
+    repair_view: RepairView,
     exit: Arc<AtomicBool>,
 ) -> std::io::Result<JoinHandle<()>> {
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port);
@@ -176,7 +176,7 @@ pub fn spawn(
                 window,
                 slot_pubkeys,
                 insert_tx,
-                fork_choice,
+                repair_view,
                 cache,
                 exit,
             )
@@ -217,6 +217,24 @@ enum RepairProtocol {
         header: RepairRequestHeader,
         slot: Slot,
     },
+    ParentAndFecSetCount {
+        header: RepairRequestHeader,
+        slot: Slot,
+        block_id: solana_hash::Hash,
+    },
+    FecSetRoot {
+        header: RepairRequestHeader,
+        slot: Slot,
+        block_id: solana_hash::Hash,
+        fec_set_index: u32,
+    },
+    WindowIndexForBlockId {
+        header: RepairRequestHeader,
+        slot: Slot,
+        shred_index: u32,
+        fec_set_merkle_root: solana_hash::Hash,
+        block_id: solana_hash::Hash,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -237,6 +255,10 @@ enum RepairResponse {
 enum RequestKind {
     Window,
     Highest,
+    Directed {
+        fec_set_root: solana_hash::Hash,
+        block_id: solana_hash::Hash,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -279,6 +301,7 @@ struct RepairStats {
     last_requests_sent: u64,
     last_unverified_peers: u64,
     last_candidate_peers: u64,
+    directed_requests: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -290,7 +313,7 @@ fn run(
     window: ShredWindow,
     slot_pubkeys: SharedSlotPubkeys,
     insert_tx: Sender<Vec<u8>>,
-    fork_choice: Arc<Mutex<ForkChoice>>,
+    repair_view: RepairView,
     cache: RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
     exit: Arc<AtomicBool>,
 ) {
@@ -301,6 +324,7 @@ fn run(
     let mut last_tick = Instant::now();
     let mut last_log = Instant::now();
     let mut stats = RepairStats::default();
+    let expected_shred_version = cluster_info.my_shred_version();
     let mut buf = [0u8; PACKET_DATA_SIZE];
     let pool = ThreadPoolBuilder::new()
         .num_threads(REPAIR_SIGVERIFY_THREADS)
@@ -329,6 +353,7 @@ fn run(
                         &mut stats,
                         &buf[..size],
                         from_addr,
+                        expected_shred_version,
                     ) {
                         pending.push(packet);
                     }
@@ -371,7 +396,7 @@ fn run(
                 &cluster_info,
                 &identity,
                 &window,
-                &fork_choice,
+                &repair_view,
                 &mut in_flight,
                 &mut cooldowns,
                 &verified,
@@ -399,6 +424,7 @@ fn run(
             counter!(REPAIR_TARGET_UNKNOWN_SLOTS).increment(stats.target_unknown_slots);
             counter!(REPAIR_TARGET_MISSING_SHREDS).increment(stats.target_missing_shreds);
             counter!(REPAIR_TARGET_HIGHEST_REQUESTS).increment(stats.target_highest_requests);
+            counter!(REPAIR_DIRECTED_REQUESTS).increment(stats.directed_requests);
             gauge!(REPAIR_IN_FLIGHT).set(in_flight.len() as f64);
             gauge!(REPAIR_VERIFIED_PEERS).set(verified.len() as f64);
             gauge!(REPAIR_LAST_TARGET_SLOTS).set(stats.last_target_slots as f64);
@@ -463,6 +489,7 @@ fn prepare_response(
     stats: &mut RepairStats,
     bytes: &[u8],
     from_addr: SocketAddr,
+    expected_shred_version: u16,
 ) -> Option<Packet> {
     if bytes.len() == REPAIR_RESPONSE_SERIALIZED_PING_BYTES
         && let Ok(RepairResponse::Ping(ping)) = bincode::options()
@@ -511,6 +538,10 @@ fn prepare_response(
     let Some((shred, Some(nonce))) = layout::get_shred_and_repair_nonce((&packet).into()) else {
         return None;
     };
+    if !has_expected_shred_version(shred, expected_shred_version) {
+        stats.nonce_mismatches += 1;
+        return None;
+    }
     let shred_slot = layout::get_slot(shred)?;
     let shred_index = layout::get_index(shred).map(u64::from)?;
 
@@ -518,11 +549,18 @@ fn prepare_response(
         stats.nonce_misses += 1;
         return None;
     };
-    if !inflight.matches(shred_slot, shred_index) {
+    if !inflight.matches(shred, shred_slot, shred_index) {
         stats.nonce_mismatches += 1;
         return None;
     }
     Some(packet)
+}
+
+fn has_expected_shred_version(shred: &[u8], expected: u16) -> bool {
+    shred
+        .get(77..79)
+        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+        == Some(expected)
 }
 
 /// Sigverify a drained batch of nonce-matched responses in parallel, then
@@ -576,7 +614,7 @@ fn send_repair_requests(
     cluster_info: &ClusterInfo,
     identity: &Keypair,
     window: &ShredWindow,
-    fork_choice: &Mutex<ForkChoice>,
+    repair_view: &RepairView,
     in_flight: &mut HashMap<Nonce, InflightRequest>,
     cooldowns: &mut HashMap<RequestKey, Instant>,
     verified: &HashMap<SocketAddr, Instant>,
@@ -592,15 +630,28 @@ fn send_repair_requests(
     // (The old heaviest_chain_from_root() walk here was dead weight: its result
     // was ignored by repair_targets, and the walk is O(lag-depth) tree hops under
     // the mutex the feed contends — removed by the 2026-07-09 audit.)
-    let confirmed_chain = fork_choice.lock().unwrap().confirmed_chain_from_root();
+    let confirmed_chain: Vec<Slot> = repair_view
+        .snapshot()
+        .duplicate_confirmed_chain
+        .iter()
+        .map(|block| block.slot)
+        .collect();
     let targets = window.repair_targets(
         config.max_target_slots,
         MAX_MISSING_PER_SLOT,
         config.frontier_probe_slots,
         &confirmed_chain,
     );
+    let directed = window
+        .identity_repair_targets(config.max_target_slots.saturating_mul(MAX_MISSING_PER_SLOT));
     record_repair_targets(&targets, stats);
-    let Some(first) = targets.first() else {
+    let first_slot = targets
+        .first()
+        .map(|target| target.slot)
+        .into_iter()
+        .chain(directed.first().map(|target| target.slot))
+        .min();
+    let Some(first_slot) = first_slot else {
         return;
     };
 
@@ -610,7 +661,7 @@ fn send_repair_requests(
     // slot-dependence is `lowest_slot <= slot`, which is monotonic — so peers
     // returned for the *lowest* target slot also serve every higher target slot,
     // making one query for `first.slot` conservatively correct for the whole tick.
-    let pools = build_peer_pools(cluster_info, &config.validators, first.slot, verified);
+    let pools = build_peer_pools(cluster_info, &config.validators, first_slot, verified);
     if pools.is_empty() {
         stats.no_peers += 1;
         return;
@@ -623,6 +674,37 @@ fn send_repair_requests(
         .clamp(MIN_REQUESTS_PER_TICK, MAX_REQUESTS_PER_TICK);
 
     let mut sent = 0usize;
+    let directed_slots: HashSet<Slot> = directed.iter().map(|target| target.slot).collect();
+
+    // Exact BlockId/FEC-root requests are the only repair requests that cannot
+    // return a sibling version. Pinned Agave serves these as protocol variant 14.
+    for target in &directed {
+        if sent >= requests_per_tick {
+            break;
+        }
+        let key = RequestKey {
+            kind: RequestKind::Directed {
+                fec_set_root: target.fec_set_root,
+                block_id: target.block_id.hash(),
+            },
+            slot: target.slot,
+            index: u64::from(target.index),
+        };
+        let directed_sent = try_send_request(
+            socket,
+            identity,
+            in_flight,
+            cooldowns,
+            &pools,
+            peer_cursor,
+            stats,
+            now,
+            key,
+            REQUEST_REDUNDANCY,
+        );
+        sent += directed_sent;
+        stats.directed_requests = stats.directed_requests.saturating_add(directed_sent as u64);
+    }
 
     // Pass 1 — discovery probes FIRST. A `HighestWindowIndex` probe is one cheap
     // request that reveals a slot's `last_index`, promoting it from "unknown" to
@@ -633,6 +715,9 @@ fn send_repair_requests(
     for target in &targets {
         if sent >= requests_per_tick {
             break;
+        }
+        if directed_slots.contains(&target.slot) {
+            continue;
         }
         if let Some(index) = target.highest_request_index {
             let key = RequestKey {
@@ -660,6 +745,9 @@ fn send_repair_requests(
     // replay frontier and root advances as fast as possible. Each shred goes to
     // REQUEST_REDUNDANCY peers to beat tail-shred latency (we have idle budget).
     'data: for target in &targets {
+        if directed_slots.contains(&target.slot) {
+            continue;
+        }
         for &index in &target.missing {
             if sent >= requests_per_tick {
                 break 'data;
@@ -906,6 +994,16 @@ fn repair_request(
             slot: key.slot,
             shred_index: key.index,
         },
+        RequestKind::Directed {
+            fec_set_root,
+            block_id,
+        } => RepairProtocol::WindowIndexForBlockId {
+            header,
+            slot: key.slot,
+            shred_index: key.index.try_into().expect("directed shred index is u32"),
+            fec_set_merkle_root: fec_set_root,
+            block_id,
+        },
     }
 }
 
@@ -949,16 +1047,26 @@ fn unix_timestamp_ms() -> u64 {
 }
 
 impl InflightRequest {
-    fn matches(&self, slot: Slot, index: u64) -> bool {
+    fn matches(&self, shred: &[u8], slot: Slot, index: u64) -> bool {
         match self.key.kind {
             RequestKind::Window => self.key.slot == slot && self.key.index == index,
             RequestKind::Highest => self.key.slot == slot && index >= self.key.index,
+            RequestKind::Directed { fec_set_root, .. } => {
+                self.key.slot == slot
+                    && self.key.index == index
+                    && matches!(layout::get_shred_type(shred), Ok(ShredType::Data))
+                    && layout::get_merkle_root(shred) == Some(fec_set_root)
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use solana_entry::entry::Entry;
+    use solana_hash::Hash;
+    use solana_keypair::Keypair;
+    use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
     use solana_signature::Signature;
 
     use super::*;
@@ -966,6 +1074,83 @@ mod tests {
     #[test]
     fn request_redundancy_is_nonzero() {
         assert_eq!(REQUEST_REDUNDANCY.get(), 3);
+    }
+
+    #[test]
+    fn directed_request_uses_agave_variant_fourteen_and_exact_roots() {
+        let fec_set_root = Hash::new_unique();
+        let block_id = Hash::new_unique();
+        let keypair = Keypair::new();
+        let request = repair_request(
+            RequestKey {
+                kind: RequestKind::Directed {
+                    fec_set_root,
+                    block_id,
+                },
+                slot: 10,
+                index: 3,
+            },
+            &keypair,
+            Pubkey::new_unique(),
+            7,
+        );
+        let bytes = repair_proto_to_bytes(&request, &keypair).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), 14);
+        assert!(matches!(
+            request,
+            RepairProtocol::WindowIndexForBlockId {
+                slot: 10,
+                shred_index: 3,
+                fec_set_merkle_root: requested_root,
+                block_id: requested_block,
+                ..
+            } if requested_root == fec_set_root && requested_block == block_id
+        ));
+    }
+
+    #[test]
+    fn directed_response_requires_expected_fec_root_and_shred_version() {
+        let shredder = Shredder::new(10, 9, 0, 5).unwrap();
+        let entries = vec![Entry::new(&Hash::new_unique(), 1, Vec::new())];
+        let data = shredder
+            .entries_to_merkle_shreds_for_tests(
+                &Keypair::new(),
+                &entries,
+                true,
+                Hash::new_unique(),
+                0,
+                0,
+                &ReedSolomonCache::default(),
+                &mut ProcessShredsStats::default(),
+            )
+            .0;
+        let shred = &data[0];
+        let request = InflightRequest {
+            key: RequestKey {
+                kind: RequestKind::Directed {
+                    fec_set_root: shred.merkle_root().unwrap(),
+                    block_id: data.last().unwrap().merkle_root().unwrap(),
+                },
+                slot: 10,
+                index: u64::from(shred.index()),
+            },
+            peer: "127.0.0.1:1".parse().unwrap(),
+            expires: Instant::now(),
+        };
+        assert!(has_expected_shred_version(shred.payload(), 5));
+        assert!(!has_expected_shred_version(shred.payload(), 6));
+        assert!(request.matches(shred.payload(), 10, u64::from(shred.index())));
+        let wrong = InflightRequest {
+            key: RequestKey {
+                kind: RequestKind::Directed {
+                    fec_set_root: Hash::new_unique(),
+                    block_id: Hash::new_unique(),
+                },
+                ..request.key
+            },
+            ..request
+        };
+        assert!(!wrong.matches(shred.payload(), 10, u64::from(shred.index())));
     }
 
     #[test]
@@ -1062,9 +1247,9 @@ mod tests {
             peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             expires: Instant::now(),
         };
-        assert!(request.matches(10, 4));
-        assert!(request.matches(10, 9));
-        assert!(!request.matches(10, 3));
-        assert!(!request.matches(11, 9));
+        assert!(request.matches(&[], 10, 4));
+        assert!(request.matches(&[], 10, 9));
+        assert!(!request.matches(&[], 10, 3));
+        assert!(!request.matches(&[], 11, 9));
     }
 }

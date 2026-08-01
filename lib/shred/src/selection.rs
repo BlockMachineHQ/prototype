@@ -1,0 +1,1141 @@
+//! Identity-qualified committed-lane selection.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::JoinHandle,
+    time::Duration,
+};
+
+use ::metrics::{counter, gauge};
+use bm_epoch::{EpochStakeCatalog, threshold_stake};
+use bm_replay::ports::{BlockRef, ReplayApplied, ReplayBlock, ReplayByteBudget};
+use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, TryRecvError};
+use solana_clock::Slot;
+use solana_message::VersionedMessage;
+use solana_pubkey::Pubkey;
+use solana_transaction::{Transaction, versioned::VersionedTransaction};
+use solana_vote::vote_parser;
+use thiserror::Error;
+
+use crate::{
+    ShredFilterState, ShredWindow,
+    identity::IdentityError,
+    metrics::{
+        IDENTITY_RESIDENT_BYTES, IDENTITY_SPILLED_BYTES, SELECTION_GOSSIP_DEFERRED,
+        SELECTION_GOSSIP_EVICTED, SELECTION_GOSSIP_EXPIRED, SELECTION_GOSSIP_PENDING,
+        SELECTION_PERMIT_LIMIT_BYTES, SELECTION_PERMIT_PRESSURE, SELECTION_PERMIT_USED_BYTES,
+    },
+};
+
+pub const HARVEST_WINDOW: Slot = 128;
+pub const MAX_DEFERRED_GOSSIP_VOTES: usize = 16_384;
+const RESCAN_INTERVAL: Duration = Duration::from_millis(100);
+const FORWARD_TIP_MARGIN: Slot = 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NormalizedVote {
+    pub voter: Pubkey,
+    pub slot: Slot,
+}
+
+#[derive(Debug)]
+pub struct VerifiedVoteBatch {
+    votes: Vec<NormalizedVote>,
+}
+
+impl VerifiedVoteBatch {
+    pub const MAX_VOTES: usize = 4096;
+
+    pub fn new(votes: Vec<NormalizedVote>) -> Result<Self, SelectionError> {
+        if votes.len() > Self::MAX_VOTES {
+            return Err(SelectionError::VoteBatchTooLarge(votes.len()));
+        }
+        Ok(Self { votes })
+    }
+
+    pub fn votes(&self) -> &[NormalizedVote] {
+        &self.votes
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RepairSnapshot {
+    pub root: Option<BlockRef>,
+    pub duplicate_confirmed_chain: Arc<[BlockRef]>,
+}
+
+#[derive(Clone, Default)]
+pub struct RepairView(Arc<RwLock<Arc<RepairSnapshot>>>);
+
+impl RepairView {
+    pub fn with_root(root: BlockRef) -> Self {
+        let view = Self::default();
+        view.publish(RepairSnapshot {
+            root: Some(root),
+            duplicate_confirmed_chain: Arc::from([root]),
+        });
+        view
+    }
+
+    pub fn snapshot(&self) -> Arc<RepairSnapshot> {
+        self.0.read().unwrap().clone()
+    }
+
+    fn publish(&self, snapshot: RepairSnapshot) {
+        *self.0.write().unwrap() = Arc::new(snapshot);
+    }
+}
+
+pub struct SelectionPorts {
+    /// Coalescing wakeup only. `ShredWindow::complete_versions` is authoritative.
+    pub readiness: Receiver<()>,
+    /// Reliable/backpressured normalized batches.
+    pub verified_votes: Receiver<VerifiedVoteBatch>,
+    /// Capacity one, reliable/backpressured.
+    pub selected: Sender<ReplayBlock>,
+    /// Capacity one, reliable/backpressured.
+    pub applied: Receiver<ReplayApplied>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum SelectionExit {
+    Shutdown,
+}
+
+/// Typed required-service handle for the composition root. Keep this separate
+/// from `ShredStage` so selection errors and panics remain supervisable.
+pub type SelectionJoinHandle = JoinHandle<Result<SelectionExit, SelectionError>>;
+
+#[derive(Debug, Error)]
+pub enum SelectionError {
+    #[error("verified vote batch has {0} votes, maximum is 4096")]
+    VoteBatchTooLarge(usize),
+    #[error("selection retained block requires {requested} bytes, budget is {budget}")]
+    RetainedBudget { requested: usize, budget: usize },
+    #[error("invalid selected-block retained-byte budget {0}")]
+    InvalidRetainedBudget(usize),
+    #[error("selected-block receiver disconnected while live")]
+    SelectedDisconnected,
+    #[error("acknowledgement sender disconnected while live")]
+    AckDisconnected,
+    #[error("verified-vote producer disconnected while live")]
+    VoteDisconnected,
+    #[error("readiness producer disconnected while live")]
+    ReadinessDisconnected,
+    #[error("received acknowledgement {received:?} with no outstanding block")]
+    UnexpectedAck { received: BlockRef },
+    #[error("wrong acknowledgement: outstanding {expected:?}, received {received:?}")]
+    WrongAck {
+        expected: BlockRef,
+        received: BlockRef,
+    },
+    #[error("window identity failure: {0}")]
+    Window(String),
+    #[error("fork edge for {block:?} conflicts: {first:?} versus {second:?}")]
+    ConflictingEdge {
+        block: BlockRef,
+        first: BlockRef,
+        second: BlockRef,
+    },
+    #[error(
+        "deferred gossip vote capacity {} exhausted",
+        MAX_DEFERRED_GOSSIP_VOTES
+    )]
+    DeferredVoteCapacity,
+}
+
+pub struct SelectionService {
+    root: BlockRef,
+    window: ShredWindow,
+    filter: ShredFilterState,
+    fork_choice: BlockForkChoice,
+    repair_view: RepairView,
+    tip: Arc<AtomicU64>,
+    retained_budget: ReplayByteBudget,
+    known_complete: HashSet<BlockRef>,
+    harvested: HashSet<BlockRef>,
+    deferred: BTreeMap<Slot, VecDeque<NormalizedVote>>,
+    deferred_count: usize,
+}
+
+impl SelectionService {
+    pub fn new(
+        root: BlockRef,
+        window: ShredWindow,
+        filter: ShredFilterState,
+        stakes: EpochStakeCatalog,
+        repair_view: RepairView,
+        tip: Arc<AtomicU64>,
+        retained_budget: usize,
+    ) -> Result<Self, SelectionError> {
+        let retained_budget = ReplayByteBudget::new(retained_budget)
+            .map_err(|_| SelectionError::InvalidRetainedBudget(retained_budget))?;
+        Ok(Self {
+            root,
+            window,
+            filter,
+            fork_choice: BlockForkChoice::new(root, stakes),
+            repair_view,
+            tip,
+            retained_budget,
+            known_complete: HashSet::new(),
+            harvested: HashSet::new(),
+            deferred: BTreeMap::new(),
+            deferred_count: 0,
+        })
+    }
+
+    pub fn run(
+        mut self,
+        ports: SelectionPorts,
+        shutdown: Arc<AtomicBool>,
+    ) -> Result<SelectionExit, SelectionError> {
+        let mut outstanding: Option<BlockRef> = None;
+        self.rescan()?;
+        while !shutdown.load(Ordering::Acquire) {
+            loop {
+                match ports.applied.try_recv() {
+                    Ok(ack) => self.apply_ack(ack, &mut outstanding)?,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        if shutdown.load(Ordering::Acquire) {
+                            return Ok(SelectionExit::Shutdown);
+                        }
+                        return Err(SelectionError::AckDisconnected);
+                    }
+                }
+            }
+            match ports.verified_votes.try_recv() {
+                Ok(batch) => self.apply_verified(batch)?,
+                Err(TryRecvError::Disconnected) => return Err(SelectionError::VoteDisconnected),
+                Err(TryRecvError::Empty) => {}
+            }
+            self.rescan()?;
+            if outstanding.is_none()
+                && let Some(child) = self.fork_choice.duplicate_confirmed_child(self.root)
+                && self.known_complete.contains(&child)
+            {
+                let block = match self.window.lease_version(child, &self.retained_budget) {
+                    Ok(block) => Some(block),
+                    Err(IdentityError::LeasePressure { .. }) => {
+                        counter!(SELECTION_PERMIT_PRESSURE).increment(1);
+                        self.publish_pressure_metrics();
+                        None
+                    }
+                    Err(IdentityError::LeaseOversized { requested, limit }) => {
+                        return Err(SelectionError::RetainedBudget {
+                            requested,
+                            budget: limit,
+                        });
+                    }
+                    Err(error) => return Err(SelectionError::Window(error.to_string())),
+                };
+                if let Some(block) = block {
+                    if !send_selected(&ports.selected, block, &shutdown)? {
+                        return Ok(SelectionExit::Shutdown);
+                    }
+                    outstanding = Some(child);
+                }
+            }
+
+            match ports.readiness.recv_timeout(RESCAN_INTERVAL) {
+                Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    if !shutdown.load(Ordering::Acquire) {
+                        return Err(SelectionError::ReadinessDisconnected);
+                    }
+                }
+            }
+        }
+        Ok(SelectionExit::Shutdown)
+    }
+
+    fn rescan(&mut self) -> Result<(), SelectionError> {
+        self.filter.set_max_slot(
+            self.tip
+                .load(Ordering::Relaxed)
+                .saturating_add(FORWARD_TIP_MARGIN)
+                .max(self.root.slot.saturating_add(FORWARD_TIP_MARGIN)),
+        );
+        let complete = self.window.complete_versions();
+        for version in complete {
+            self.fork_choice.insert(version.block, version.parent)?;
+            self.known_complete.insert(version.block);
+        }
+        let candidates = sorted_harvest_candidates(
+            &self.known_complete,
+            &self.harvested,
+            &self.fork_choice,
+            self.root.slot,
+        );
+        for containing in candidates {
+            let block = match self.window.lease_version(containing, &self.retained_budget) {
+                Ok(block) => block,
+                Err(IdentityError::LeasePressure { .. }) => {
+                    counter!(SELECTION_PERMIT_PRESSURE).increment(1);
+                    continue;
+                }
+                Err(IdentityError::LeaseOversized { requested, limit }) => {
+                    return Err(SelectionError::RetainedBudget {
+                        requested,
+                        budget: limit,
+                    });
+                }
+                Err(error) => return Err(SelectionError::Window(error.to_string())),
+            };
+            for tx in block.entries.iter().flat_map(|entry| &entry.transactions) {
+                // The vote's bank hash is not Tower's last-data-shred Merkle
+                // root. Version attribution comes only from the exact containing
+                // block ancestry; the raw transaction remains execution-
+                // unverified and therefore keeps P0-2 open.
+                if let Some((voter, voted_slot)) = raw_vote(tx)
+                    && let Some(ancestor) = self.fork_choice.ancestor_at(containing, voted_slot)
+                {
+                    self.fork_choice.add_vote(voter, ancestor);
+                }
+            }
+            self.harvested.insert(containing);
+        }
+        self.expire_deferred();
+        self.publish_repair();
+        self.publish_pressure_metrics();
+        Ok(())
+    }
+
+    fn apply_verified(&mut self, batch: VerifiedVoteBatch) -> Result<(), SelectionError> {
+        for vote in batch.votes {
+            // A gossip vote does not carry Tower's last-data-shred Merkle root.
+            // A currently unique completion can gain a duplicate later, so it
+            // is never an irreversible version mapping.
+            if self.deferred_count == MAX_DEFERRED_GOSSIP_VOTES
+                && let Some((&slot, _)) = self.deferred.first_key_value()
+                && let Some(votes) = self.deferred.get_mut(&slot)
+            {
+                votes.pop_front();
+                self.deferred_count -= 1;
+                counter!(SELECTION_GOSSIP_EVICTED).increment(1);
+                if votes.is_empty() {
+                    self.deferred.remove(&slot);
+                }
+            }
+            self.deferred.entry(vote.slot).or_default().push_back(vote);
+            self.deferred_count += 1;
+            counter!(SELECTION_GOSSIP_DEFERRED).increment(1);
+        }
+        gauge!(SELECTION_GOSSIP_PENDING).set(self.deferred_count as f64);
+        Ok(())
+    }
+
+    fn expire_deferred(&mut self) {
+        let root = self.root.slot;
+        let expired: Vec<Slot> = self
+            .deferred
+            .keys()
+            .copied()
+            .filter(|slot| *slot <= root || *slot > root.saturating_add(HARVEST_WINDOW))
+            .collect();
+        for slot in expired {
+            if let Some(votes) = self.deferred.remove(&slot) {
+                counter!(SELECTION_GOSSIP_EXPIRED).increment(votes.len() as u64);
+                self.deferred_count = self.deferred_count.saturating_sub(votes.len());
+            }
+        }
+        gauge!(SELECTION_GOSSIP_PENDING).set(self.deferred_count as f64);
+    }
+
+    fn apply_ack(
+        &mut self,
+        ack: ReplayApplied,
+        outstanding: &mut Option<BlockRef>,
+    ) -> Result<(), SelectionError> {
+        let Some(expected) = *outstanding else {
+            return Err(SelectionError::UnexpectedAck {
+                received: ack.block,
+            });
+        };
+        if ack.block != expected {
+            return Err(SelectionError::WrongAck {
+                expected,
+                received: ack.block,
+            });
+        }
+        self.root = expected;
+        self.window
+            .acknowledge_version(expected)
+            .map_err(|error| SelectionError::Window(error.to_string()))?;
+        self.window
+            .prune_below(expected.slot)
+            .map_err(|error| SelectionError::Window(error.to_string()))?;
+        self.filter.set_root(expected.slot);
+        self.fork_choice.set_root(expected);
+        self.known_complete
+            .retain(|block| block.slot > expected.slot);
+        self.harvested
+            .retain(|block| self.fork_choice.is_connected_to_root(*block));
+        *outstanding = None;
+        self.publish_repair();
+        Ok(())
+    }
+
+    fn publish_repair(&self) {
+        self.repair_view.publish(RepairSnapshot {
+            root: Some(self.root),
+            duplicate_confirmed_chain: self.fork_choice.duplicate_confirmed_chain().into(),
+        });
+    }
+
+    fn publish_pressure_metrics(&self) {
+        gauge!(SELECTION_PERMIT_USED_BYTES).set(self.retained_budget.used() as f64);
+        gauge!(SELECTION_PERMIT_LIMIT_BYTES).set(self.retained_budget.limit() as f64);
+        gauge!(IDENTITY_RESIDENT_BYTES).set(self.window.identity_retained_bytes() as f64);
+        gauge!(IDENTITY_SPILLED_BYTES).set(self.window.identity_spilled_bytes() as f64);
+    }
+}
+
+fn sorted_harvest_candidates(
+    known_complete: &HashSet<BlockRef>,
+    harvested: &HashSet<BlockRef>,
+    fork_choice: &BlockForkChoice,
+    root: Slot,
+) -> Vec<BlockRef> {
+    let mut candidates: Vec<_> = known_complete
+        .iter()
+        .copied()
+        .filter(|block| {
+            block.slot > root
+                && block.slot <= root.saturating_add(HARVEST_WINDOW)
+                && !harvested.contains(block)
+                && fork_choice.is_connected_to_root(*block)
+        })
+        .collect();
+    candidates.sort_unstable();
+    candidates
+}
+
+fn send_selected(
+    selected: &Sender<ReplayBlock>,
+    mut block: ReplayBlock,
+    shutdown: &AtomicBool,
+) -> Result<bool, SelectionError> {
+    loop {
+        match selected.send_timeout(block, RESCAN_INTERVAL) {
+            Ok(()) => return Ok(true),
+            Err(SendTimeoutError::Timeout(pending)) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                block = pending;
+            }
+            Err(SendTimeoutError::Disconnected(_)) => {
+                return Err(SelectionError::SelectedDisconnected);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LatestVote {
+    block: BlockRef,
+    stake: u64,
+}
+
+struct BlockForkChoice {
+    root: BlockRef,
+    parents: HashMap<BlockRef, BlockRef>,
+    children: HashMap<BlockRef, BTreeSet<BlockRef>>,
+    versions: BTreeMap<Slot, BTreeSet<BlockRef>>,
+    latest: HashMap<Pubkey, LatestVote>,
+    stake_at: HashMap<BlockRef, u64>,
+    subtree: HashMap<BlockRef, u64>,
+    confirmed: HashSet<BlockRef>,
+    stakes: EpochStakeCatalog,
+}
+
+impl BlockForkChoice {
+    fn new(root: BlockRef, stakes: EpochStakeCatalog) -> Self {
+        let mut children = HashMap::new();
+        children.insert(root, BTreeSet::new());
+        let mut versions = BTreeMap::new();
+        versions.insert(root.slot, BTreeSet::from([root]));
+        Self {
+            root,
+            parents: HashMap::new(),
+            children,
+            versions,
+            latest: HashMap::new(),
+            stake_at: HashMap::new(),
+            subtree: HashMap::new(),
+            confirmed: HashSet::new(),
+            stakes,
+        }
+    }
+
+    fn insert(&mut self, block: BlockRef, parent: BlockRef) -> Result<(), SelectionError> {
+        if block.slot <= self.root.slot {
+            return Ok(());
+        }
+        if let Some(first) = self.parents.get(&block) {
+            return if *first == parent {
+                Ok(())
+            } else {
+                Err(SelectionError::ConflictingEdge {
+                    block,
+                    first: *first,
+                    second: parent,
+                })
+            };
+        }
+        self.parents.insert(block, parent);
+        self.children.entry(parent).or_default().insert(block);
+        self.children.entry(block).or_default();
+        self.versions.entry(block.slot).or_default().insert(block);
+        self.aggregate_up(block);
+        Ok(())
+    }
+
+    fn ancestor_at(&self, mut block: BlockRef, slot: Slot) -> Option<BlockRef> {
+        loop {
+            if block.slot == slot {
+                return Some(block);
+            }
+            if block.slot < slot || block == self.root {
+                return None;
+            }
+            block = *self.parents.get(&block)?;
+        }
+    }
+
+    fn add_vote(&mut self, voter: Pubkey, block: BlockRef) {
+        if block.slot <= self.root.slot || !self.contains(block) {
+            return;
+        }
+        if let Some(previous) = self.latest.get(&voter).copied() {
+            if previous.block.slot >= block.slot {
+                return;
+            }
+            let old = self.stake_at.entry(previous.block).or_default();
+            *old = old
+                .checked_sub(previous.stake)
+                .expect("latest vote stake is present");
+            self.aggregate_up(previous.block);
+        }
+        let stake = self
+            .stakes
+            .for_slot(block.slot)
+            .and_then(|context| context.stakes().get(&voter).copied())
+            .unwrap_or(0);
+        self.latest.insert(voter, LatestVote { block, stake });
+        *self.stake_at.entry(block).or_default() = self
+            .stake_at
+            .get(&block)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(stake)
+            .expect("fork-choice stake overflow");
+        self.aggregate_up(block);
+    }
+
+    fn duplicate_confirmed_child(&self, parent: BlockRef) -> Option<BlockRef> {
+        self.children
+            .get(&parent)?
+            .iter()
+            .copied()
+            .filter(|block| self.confirmed.contains(block))
+            .max_by_key(|block| {
+                (
+                    self.subtree.get(block).copied().unwrap_or(0),
+                    std::cmp::Reverse(*block),
+                )
+            })
+    }
+
+    fn duplicate_confirmed_chain(&self) -> Vec<BlockRef> {
+        let mut chain = vec![self.root];
+        while let Some(child) = self.duplicate_confirmed_child(*chain.last().unwrap()) {
+            chain.push(child);
+        }
+        chain
+    }
+
+    fn aggregate_up(&mut self, start: BlockRef) {
+        let mut cursor = Some(start);
+        while let Some(block) = cursor {
+            let children = self
+                .children
+                .get(&block)
+                .map(|children| {
+                    children
+                        .iter()
+                        .map(|child| self.subtree.get(child).copied().unwrap_or(0))
+                        .sum::<u64>()
+                })
+                .unwrap_or(0);
+            let weight = self
+                .stake_at
+                .get(&block)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(children);
+            self.subtree.insert(block, weight);
+            if block != self.root
+                && let Some(context) = self.stakes.for_slot(block.slot)
+                && weight > threshold_stake(context.total_stake().get())
+                && let Some(parent) = self.parents.get(&block)
+                && !self.children.get(parent).is_some_and(|siblings| {
+                    siblings
+                        .iter()
+                        .any(|sibling| *sibling != block && self.confirmed.contains(sibling))
+                })
+            {
+                self.confirmed.insert(block);
+            }
+            if block == self.root {
+                break;
+            }
+            cursor = self.parents.get(&block).copied();
+        }
+    }
+
+    fn contains(&self, block: BlockRef) -> bool {
+        block == self.root || self.children.contains_key(&block)
+    }
+
+    fn is_connected_to_root(&self, mut block: BlockRef) -> bool {
+        while block != self.root {
+            if block.slot <= self.root.slot {
+                return false;
+            }
+            let Some(parent) = self.parents.get(&block).copied() else {
+                return false;
+            };
+            if parent.slot >= block.slot {
+                return false;
+            }
+            block = parent;
+        }
+        true
+    }
+
+    fn set_root(&mut self, root: BlockRef) {
+        let mut keep = HashSet::from([root]);
+        let mut stack = vec![root];
+        while let Some(block) = stack.pop() {
+            if let Some(children) = self.children.get(&block) {
+                for child in children {
+                    if keep.insert(*child) {
+                        stack.push(*child);
+                    }
+                }
+            }
+        }
+        self.parents
+            .retain(|block, _| *block != root && keep.contains(block));
+        self.children.retain(|block, _| keep.contains(block));
+        for children in self.children.values_mut() {
+            children.retain(|child| keep.contains(child));
+        }
+        self.versions.retain(|_, versions| {
+            versions.retain(|block| keep.contains(block));
+            !versions.is_empty()
+        });
+        self.latest.retain(|_, vote| keep.contains(&vote.block));
+        self.stake_at.retain(|block, _| keep.contains(block));
+        self.subtree.retain(|block, _| keep.contains(block));
+        self.confirmed.retain(|block| keep.contains(block));
+        self.children.entry(root).or_default();
+        self.root = root;
+    }
+}
+
+fn raw_vote(tx: &VersionedTransaction) -> Option<(Pubkey, Slot)> {
+    let instruction = tx.message.instructions().first()?;
+    let program = tx
+        .message
+        .static_account_keys()
+        .get(usize::from(instruction.program_id_index))?;
+    if !solana_sdk_ids::vote::check_id(program) {
+        return None;
+    }
+    let VersionedMessage::Legacy(message) = &tx.message else {
+        return None;
+    };
+    let transaction = Transaction {
+        signatures: tx.signatures.clone(),
+        message: message.clone(),
+    };
+    let (voter, vote, _, _) = vote_parser::parse_vote_transaction(&transaction)?;
+    Some((voter, vote.last_voted_slot()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        sync::atomic::AtomicBool,
+        thread,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    use super::*;
+    use bm_epoch::{EpochStakeContext, EpochStakeRecord};
+    use bm_replay::ports::BlockId;
+    use crossbeam_channel::bounded;
+    use solana_entry::entry::Entry;
+    use solana_epoch_schedule::EpochSchedule;
+    use solana_hash::Hash;
+    use solana_keypair::Keypair;
+    use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shred, Shredder};
+
+    use crate::WindowConfig;
+
+    fn block(slot: Slot, byte: u8) -> BlockRef {
+        BlockRef {
+            slot,
+            id: BlockId::new(Hash::new_from_array([byte; 32])),
+        }
+    }
+
+    fn ack(block: BlockRef) -> ReplayApplied {
+        ReplayApplied::new(
+            block,
+            ReplayByteBudget::new(1).unwrap().try_reserve(1).unwrap(),
+        )
+    }
+
+    fn choice() -> BlockForkChoice {
+        let catalog = EpochStakeCatalog::new(EpochSchedule::without_warmup());
+        catalog
+            .publish(
+                EpochStakeContext::new(
+                    0,
+                    (0..10)
+                        .map(|byte| EpochStakeRecord {
+                            vote_pubkey: Pubkey::new_from_array([byte; 32]),
+                            authorized_voter: Pubkey::new_from_array([byte; 32]),
+                            stake: 10,
+                        })
+                        .collect(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        BlockForkChoice::new(block(100, 0), catalog)
+    }
+
+    #[test]
+    fn exact_version_subtree_and_ancestor_attribution() {
+        let mut choice = choice();
+        let a = block(101, 1);
+        let b = block(101, 2);
+        let descendant = block(102, 3);
+        choice.insert(a, block(100, 0)).unwrap();
+        choice.insert(b, block(100, 0)).unwrap();
+        choice.insert(descendant, a).unwrap();
+        assert_eq!(choice.ancestor_at(descendant, 101), Some(a));
+        for byte in 0..6 {
+            choice.add_vote(Pubkey::new_from_array([byte; 32]), descendant);
+        }
+        assert_eq!(choice.duplicate_confirmed_child(block(100, 0)), Some(a));
+        assert!(!choice.confirmed.contains(&b));
+    }
+
+    #[test]
+    fn exact_stake_moves_between_block_ids() {
+        let mut choice = choice();
+        let a = block(101, 1);
+        let b = block(102, 2);
+        choice.insert(a, block(100, 0)).unwrap();
+        choice.insert(b, block(100, 0)).unwrap();
+        let voter = Pubkey::new_from_array([0; 32]);
+        choice.add_vote(voter, a);
+        assert_eq!(choice.subtree[&a], 10);
+        choice.add_vote(voter, b);
+        assert_eq!(choice.subtree[&a], 0);
+        assert_eq!(choice.subtree[&b], 10);
+    }
+
+    #[test]
+    fn stop_and_wait_releases_exactly_one_child_per_ack() {
+        let dir = temp_dir();
+        let root = block(100, 0);
+        let window = ShredWindow::open(
+            &dir,
+            WindowConfig {
+                ram_slots: 1024,
+                ram_bytes: 0,
+                identity_disk_bytes: u64::MAX,
+            },
+            root.slot,
+        )
+        .unwrap();
+        let child_shreds = make_shreds(101, 100, root.id.hash());
+        let child = BlockRef {
+            slot: 101,
+            id: BlockId::new(child_shreds.last().unwrap().merkle_root().unwrap()),
+        };
+        let grandchild_shreds = make_shreds(102, 101, child.id.hash());
+        let grandchild = BlockRef {
+            slot: 102,
+            id: BlockId::new(grandchild_shreds.last().unwrap().merkle_root().unwrap()),
+        };
+        for shred in child_shreds.iter().chain(&grandchild_shreds) {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+
+        let filter = ShredFilterState::new(0);
+        filter.set_root(root.slot);
+        let repair = RepairView::with_root(root);
+        let mut selection = SelectionService::new(
+            root,
+            window,
+            filter,
+            choice().stakes,
+            repair,
+            Arc::new(AtomicU64::new(grandchild.slot)),
+            1024 * 1024 * 1024,
+        )
+        .unwrap();
+        selection.rescan().unwrap();
+        for byte in 0..6 {
+            selection
+                .fork_choice
+                .add_vote(Pubkey::new_from_array([byte; 32]), grandchild);
+        }
+        let (ready_tx, ready_rx) = bounded(1);
+        let (_vote_tx, vote_rx) = bounded(1);
+        let (selected_tx, selected_rx) = bounded(1);
+        let (applied_tx, applied_rx) = bounded(1);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let service_shutdown = shutdown.clone();
+        let handle = thread::spawn(move || {
+            selection.run(
+                SelectionPorts {
+                    readiness: ready_rx,
+                    verified_votes: vote_rx,
+                    selected: selected_tx,
+                    applied: applied_rx,
+                },
+                service_shutdown,
+            )
+        });
+
+        ready_tx.try_send(()).ok();
+        let first = selected_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.block, child);
+        assert!(
+            selected_rx
+                .recv_timeout(Duration::from_millis(250))
+                .is_err()
+        );
+
+        let (_, _, _, permit) = first.into_parts();
+        applied_tx.send(ReplayApplied::new(child, permit)).unwrap();
+        ready_tx.try_send(()).ok();
+        let second = selected_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(second.block, grandchild);
+
+        shutdown.store(true, Ordering::Release);
+        ready_tx.try_send(()).ok();
+        assert_eq!(handle.join().unwrap().unwrap(), SelectionExit::Shutdown);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn acknowledgement_errors_are_identity_exact() {
+        let mut service = empty_service();
+        let expected = block(101, 1);
+        let wrong = block(101, 2);
+        assert!(matches!(
+            service.apply_ack(ack(wrong), &mut None),
+            Err(SelectionError::UnexpectedAck { received }) if received == wrong
+        ));
+        assert!(matches!(
+            service.apply_ack(ack(wrong), &mut Some(expected)),
+            Err(SelectionError::WrongAck { expected: wanted, received })
+                if wanted == expected && received == wrong
+        ));
+    }
+
+    #[test]
+    fn repair_snapshots_are_immutable_after_publish() {
+        let view = RepairView::with_root(block(100, 0));
+        let first = view.snapshot();
+        view.publish(RepairSnapshot {
+            root: Some(block(101, 1)),
+            duplicate_confirmed_chain: Arc::from([block(101, 1)]),
+        });
+        assert_eq!(first.root, Some(block(100, 0)));
+        assert_eq!(view.snapshot().root, Some(block(101, 1)));
+    }
+
+    #[test]
+    fn gossip_vote_stays_non_authoritative_even_with_one_complete_version() {
+        let mut service = empty_service();
+        let a = block(101, 1);
+        service.fork_choice.insert(a, service.root).unwrap();
+        let voter = Pubkey::new_from_array([0; 32]);
+        service
+            .apply_verified(
+                VerifiedVoteBatch::new(vec![NormalizedVote { voter, slot: 101 }]).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(service.deferred_count, 1);
+        assert!(!service.fork_choice.latest.contains_key(&voter));
+    }
+
+    #[test]
+    fn deferred_gossip_queue_evicts_oldest_without_weighting_versions() {
+        let mut service = empty_service();
+        for batch in 0..=MAX_DEFERRED_GOSSIP_VOTES / VerifiedVoteBatch::MAX_VOTES {
+            let count = if batch == MAX_DEFERRED_GOSSIP_VOTES / VerifiedVoteBatch::MAX_VOTES {
+                1
+            } else {
+                VerifiedVoteBatch::MAX_VOTES
+            };
+            service
+                .apply_verified(
+                    VerifiedVoteBatch::new(
+                        (0..count)
+                            .map(|index| NormalizedVote {
+                                voter: Pubkey::new_from_array(
+                                    [((batch * VerifiedVoteBatch::MAX_VOTES + index) % 255) as u8;
+                                        32],
+                                ),
+                                slot: 101 + batch as u64,
+                            })
+                            .collect(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        assert_eq!(service.deferred_count, MAX_DEFERRED_GOSSIP_VOTES);
+        assert_eq!(service.deferred.get(&101).unwrap().len(), 4095);
+        assert!(service.fork_choice.latest.is_empty());
+    }
+
+    #[test]
+    fn stale_and_equal_slot_votes_do_not_move_latest_vote() {
+        let mut choice = choice();
+        let first = block(102, 1);
+        let equal = block(102, 2);
+        let stale = block(101, 3);
+        choice.insert(first, block(100, 0)).unwrap();
+        choice.insert(equal, block(100, 0)).unwrap();
+        choice.insert(stale, block(100, 0)).unwrap();
+        let voter = Pubkey::new_from_array([0; 32]);
+        choice.add_vote(voter, first);
+        choice.add_vote(voter, equal);
+        choice.add_vote(voter, stale);
+        assert_eq!(choice.latest[&voter].block, first);
+        assert_eq!(choice.subtree[&first], 10);
+        assert_eq!(choice.subtree[&equal], 0);
+        assert_eq!(choice.subtree[&stale], 0);
+    }
+
+    #[test]
+    fn harvest_candidates_are_blockref_ordered_not_hashset_ordered() {
+        let known = HashSet::from([block(103, 3), block(101, 2), block(101, 1), block(102, 4)]);
+        let harvested = HashSet::from([block(102, 4)]);
+        let mut fork_choice = choice();
+        for candidate in &known {
+            fork_choice.insert(*candidate, block(100, 0)).unwrap();
+        }
+        assert_eq!(
+            sorted_harvest_candidates(&known, &harvested, &fork_choice, 100),
+            vec![block(101, 1), block(101, 2), block(103, 3)]
+        );
+    }
+
+    #[test]
+    fn disconnected_descendant_is_retried_after_ancestry_relinks() {
+        let mut fork_choice = choice();
+        let parent = block(101, 1);
+        let descendant = block(102, 2);
+        fork_choice.insert(descendant, parent).unwrap();
+        let known = HashSet::from([descendant]);
+        let harvested = HashSet::new();
+
+        assert!(sorted_harvest_candidates(&known, &harvested, &fork_choice, 100).is_empty());
+        assert!(!harvested.contains(&descendant));
+
+        fork_choice.insert(parent, block(100, 0)).unwrap();
+        assert_eq!(
+            sorted_harvest_candidates(&known, &harvested, &fork_choice, 100),
+            vec![descendant]
+        );
+    }
+
+    #[test]
+    fn channel_disconnects_fail_loud_while_live() {
+        let selection = empty_service();
+        let (_ready_tx, ready_rx) = bounded(1);
+        let (_vote_tx, vote_rx) = bounded(1);
+        let (selected_tx, _selected_rx) = bounded(1);
+        let (applied_tx, applied_rx) = bounded(1);
+        drop(applied_tx);
+        assert!(matches!(
+            selection.run(
+                SelectionPorts {
+                    readiness: ready_rx,
+                    verified_votes: vote_rx,
+                    selected: selected_tx,
+                    applied: applied_rx,
+                },
+                Arc::new(AtomicBool::new(false)),
+            ),
+            Err(SelectionError::AckDisconnected)
+        ));
+
+        let selection = empty_service();
+        let (ready_tx, ready_rx) = bounded(1);
+        let (_vote_tx, vote_rx) = bounded(1);
+        let (selected_tx, _selected_rx) = bounded(1);
+        let (_applied_tx, applied_rx) = bounded(1);
+        drop(ready_tx);
+        assert!(matches!(
+            selection.run(
+                SelectionPorts {
+                    readiness: ready_rx,
+                    verified_votes: vote_rx,
+                    selected: selected_tx,
+                    applied: applied_rx,
+                },
+                Arc::new(AtomicBool::new(false)),
+            ),
+            Err(SelectionError::ReadinessDisconnected)
+        ));
+    }
+
+    #[test]
+    fn saturated_selected_link_remains_bounded_and_shutdown_responsive() {
+        let (selected_tx, selected_rx) = bounded(1);
+        let root = block(100, 0);
+        let replay_block = move |block| {
+            ReplayBlock::new(
+                block,
+                root,
+                Arc::from([]),
+                ReplayByteBudget::new(1).unwrap().try_reserve(1).unwrap(),
+            )
+        };
+        selected_tx.send(replay_block(block(101, 1))).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = shutdown.clone();
+        let worker = thread::spawn(move || {
+            send_selected(&selected_tx, replay_block(block(101, 2)), &worker_shutdown)
+        });
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(selected_rx.len(), 1);
+        assert!(!worker.is_finished());
+        shutdown.store(true, Ordering::Release);
+        assert!(!worker.join().unwrap().unwrap());
+        assert_eq!(selected_rx.len(), 1);
+    }
+
+    #[test]
+    fn oversized_block_permit_is_a_terminal_service_error() {
+        let dir = temp_dir();
+        let root = block(100, 0);
+        let window = ShredWindow::open(
+            &dir,
+            WindowConfig {
+                ram_slots: 1024,
+                ram_bytes: 0,
+                identity_disk_bytes: u64::MAX,
+            },
+            root.slot,
+        )
+        .unwrap();
+        for shred in make_shreds(101, 100, root.id.hash()) {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        let selection = SelectionService::new(
+            root,
+            window,
+            ShredFilterState::new(0),
+            choice().stakes,
+            RepairView::with_root(root),
+            Arc::new(AtomicU64::new(101)),
+            1,
+        )
+        .unwrap();
+        let (_ready_tx, ready_rx) = bounded(1);
+        let (_vote_tx, vote_rx) = bounded(1);
+        let (selected_tx, _selected_rx) = bounded(1);
+        let (_applied_tx, applied_rx) = bounded(1);
+        assert!(matches!(
+            selection.run(
+                SelectionPorts {
+                    readiness: ready_rx,
+                    verified_votes: vote_rx,
+                    selected: selected_tx,
+                    applied: applied_rx,
+                },
+                Arc::new(AtomicBool::new(false)),
+            ),
+            Err(SelectionError::RetainedBudget { requested, budget: 1 })
+                if requested > 1
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn make_shreds(slot: Slot, parent: Slot, parent_id: Hash) -> Vec<Shred> {
+        let shredder = Shredder::new(slot, parent, 0, 0).unwrap();
+        let entries = vec![Entry::new(&Hash::new_unique(), slot, Vec::new())];
+        shredder
+            .entries_to_merkle_shreds_for_tests(
+                &Keypair::new(),
+                &entries,
+                true,
+                parent_id,
+                0,
+                0,
+                &ReedSolomonCache::default(),
+                &mut ProcessShredsStats::default(),
+            )
+            .0
+    }
+
+    fn empty_service() -> SelectionService {
+        let root = block(100, 0);
+        let dir = temp_dir();
+        let window = ShredWindow::open(
+            &dir,
+            WindowConfig {
+                ram_slots: 1024,
+                ram_bytes: 0,
+                identity_disk_bytes: u64::MAX,
+            },
+            root.slot,
+        )
+        .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        SelectionService::new(
+            root,
+            window,
+            ShredFilterState::new(0),
+            choice().stakes,
+            RepairView::with_root(root),
+            Arc::new(AtomicU64::new(root.slot)),
+            1024 * 1024 * 1024,
+        )
+        .unwrap()
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "bm-selection-test-{}-{nanos}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ))
+    }
+}

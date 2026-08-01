@@ -34,8 +34,8 @@ live-slot window, not a demonstrated sustained 5 slots/s result. `mismatched=0`
 always means among oracle-reconciled slots; coverage is bounded and explicitly
 counted ([P0-1](PROGRESS.md#known-broken-p0-register)). Snapshot contents remain
 trusted rather than cryptographically verified ([P0-5](PROGRESS.md#known-broken-p0-register)),
-and repair does not yet carry block identity or duplicate-version handling
-([P0-10](PROGRESS.md#known-broken-p0-register)).
+while block-version identity has only local deterministic alternate/recovery
+coverage, not a live duplicate-version soak.
 
 ## From wire to state
 
@@ -54,8 +54,9 @@ successfully executed vote transactions. Hashes without oracle coverage age out
 visibly at the retention bound; they are never silently called verified.
 
 The 52% latch is bm's duplicate-confirmed classification, not Solana's
-~2/3-stake `confirmed` commitment. Fully verified gossip votes supplement the
-gate, but raw votes harvested from not-yet-executed descendant blocks remain a
+~2/3-stake `confirmed` commitment. Fully verified gossip votes are bounded and
+deferred because they do not identify a Tower BlockId; they do not weight a
+version. Raw votes harvested from not-yet-executed descendant blocks remain the
 catch-up input ([P0-2](PROGRESS.md#known-broken-p0-register)). Decode owns the
 only completion sender and main supervises the replay feed, while complete
 supervision of every remaining stage is still open under P0-9.
@@ -84,8 +85,7 @@ Current ordering, ownership, and check state live in
 - Land and validate the 32-GiB memory-envelope fixes on `wip-oom`, then
   live-validate the remaining clean-restart `N+1 -> N+2`
   generated/restored-stakes boundary.
-- Admit only verified or successfully executed votes into fork choice and carry
-  block identity through window, completion, fork choice, and repair.
+- Admit only verified or successfully executed votes into fork choice.
 - Restore the snapshot transaction status cache and Agave admission checks.
 - Cryptographically verify snapshot state before publishing the store.
 - Complete stage supervision, persistence fault injection, and the CI gate.
@@ -174,10 +174,15 @@ linked in [Mainnet numbers](#mainnet-numbers), not subtraction of asynchronously
 flushed gauges.
 
 The verified listener reports
-`bm_votelistener_{drained,sigverify_failed,parse_failed,unauthorized,unsupported_epoch,applied,out_of_window,heartbeat}_total`.
-Gate diagnostics include `bm_replay_gate_waiting`,
-`bm_replay_harvest_window_buffered`, and
-`bm_replay_first_gap_above_frontier`. Fidelity signals include
+`bm_votelistener_{drained,sigverify_failed,parse_failed,unauthorized,unsupported_epoch,applied,out_of_window,heartbeat}_total`;
+the historical `applied` name now means forwarded to bounded deferral, not
+version-weighted. `bm_selection_gossip_{deferred,expired,evicted}_total` and
+`bm_selection_gossip_pending` expose that queue. Permit pressure and identity
+spill are exposed by `bm_selection_permit_*` and `bm_identity_*_bytes`.
+`--identity-spill-bytes` hard-bounds the identity spill file; the spilled gauge
+counts live payload bytes after alternate eviction and root pruning.
+Gate diagnostics use the selection permit/identity pressure metrics plus the
+executed and durable frontiers. Fidelity signals include
 `bm_bankhash_{computed,reconciled,matched,mismatched}_total` (mismatches must stay
 zero), unreconciled-retention counters, and `bm_fatal{reason}`. See the
 **Observability** section of [`CLAUDE.md`](CLAUDE.md) for the full catalogue.

@@ -7,10 +7,12 @@ use solana_gossip::cluster_info::ClusterInfo;
 
 pub mod decode;
 pub mod fork_choice;
+pub mod identity;
 pub mod metrics;
 pub mod prefilter;
 pub mod receiver;
 pub mod repair;
+pub mod selection;
 pub mod sigverify;
 pub mod socket;
 pub mod vote_tally;
@@ -39,7 +41,7 @@ pub struct ShredStage {
 }
 
 /// Spawn the shred substrate. Returns the stage handle and the decoded
-/// `SlotComplete` receiver — `main` decides what consumes it (the spool
+/// completion-readiness receiver — `main` decides what consumes it (the spool
 /// collector during the bootstrap download, the SVM-feed stage once the
 /// `ReplayDriver` exists). Splitting it out avoids holding a Receiver inside
 /// ShredStage when we know `crossbeam_channel::Receiver` is mpmc and wouldn't
@@ -50,7 +52,11 @@ pub fn spawn(
     recv_buffer_size: Option<usize>,
     window: ShredWindow,
     exit: Arc<AtomicBool>,
-) -> std::io::Result<(ShredStage, crossbeam_channel::Receiver<SlotComplete>)> {
+    fatal: Arc<AtomicBool>,
+) -> std::io::Result<(ShredStage, crossbeam_channel::Receiver<()>)> {
+    window
+        .set_expected_shred_version(cluster_info.my_shred_version())
+        .map_err(std::io::Error::other)?;
     let bound = socket::bind(cluster_info, ingress, recv_buffer_size)?;
     tracing::info!(
         bound = %bound.advertised,
@@ -65,7 +71,7 @@ pub fn spawn(
 
     let slot_pubkeys = SharedSlotPubkeys::default();
     let sv = sigverify::spawn(pre.downstream, slot_pubkeys.clone(), exit.clone());
-    let dec = decode::spawn(sv.downstream, window, exit);
+    let dec = decode::spawn(sv.downstream, window, exit, fatal);
 
     let mut threads = recv.threads;
     threads.push(pre.thread);

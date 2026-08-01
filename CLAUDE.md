@@ -16,13 +16,13 @@ design/results survive in `docs/design/reception-probe.md`.)
 This is **not a validator**: no voting, no turbine retransmit, no RocksDB
 account or shred blockstore (rocksdb remains only as a transitive
 `solana-ledger` dependency), no snapshot production. It IS a
-**confirmation-gated linear replayer**: vote-driven fork
-choice (a slot-keyed `HeaviestSubtreeForkChoice` minus Tower,
-`lib/shred/src/fork_choice.rs`) commits the child released as canonical by bm's
+**confirmation-gated linear replayer**: identity-qualified subtree fork choice
+commits the child released as canonical by bm's
 52% duplicate-confirmation latch, not Solana's ~2/3 `confirmed` level. This is a
-bm-internal duplicate-confirmed classification: a verified gossip-vote stream
-supplements the gate, but raw, execution-unverified descendant-block votes remain
-a catch-up input, so canonical-chain verification P0-2 is still open. The per-slot
+bm-internal duplicate-confirmed classification: verified gossip votes are bounded
+and deferred because they do not identify a Tower BlockId, while raw,
+execution-unverified descendant-block votes remain the catch-up input. Canonical-
+chain verification P0-2 is still open. The per-slot
 bank hash IS the incremental accounts lattice hash (+ fee distribution + the real
 active `FeatureSet`), cross-checked
 for free by the vote oracle; a reconciled mismatch is a fatal halt — but oracle
@@ -205,12 +205,11 @@ sleep/drain cadence. For each legacy `Transaction` it requires successful
 sanitization, an exact required-signature count of 1 or 2, exactly one instruction
 targeting the vote program, full transaction signature verification, an available
 frozen context for the vote slot's epoch, and that context's authorized voter as
-a signer. Only then can a vote
-inside `(root, root+128]` enter `ForkChoice`; unsupported-epoch and out-of-window
-votes are dropped and counted. Raw descendant-block harvest remains an
-execution-unverified catch-up source, so this listener only partially mitigates
-P0-2. The feed also rechecks the asynchronous gate every 100 ms while its
-completion channel is idle.
+a signer. Only then can a vote inside `(root, root+128]` enter selection's
+bounded deferred queue; it does not weight a version without an exact Tower
+BlockId mapping. Unsupported-epoch and out-of-window votes are dropped and
+counted. Raw descendant-block harvest remains the execution-unverified catch-up
+source, so P0-2 remains open.
 
 Metric families (prefix `bm_`): **bootstrap** (`phase` 0-9 coarse scalar +
 `stage_active{stage}` per-lane flags so concurrent stages — spool/gossip overlap
@@ -229,12 +228,10 @@ must stay 0, `shred_window_recovered_total`,
 `_heaviest_tip`/`_tracked_slots`/`_threshold_stake`/`_heaviest_child_subtree_stake`/
 `_unknown_epoch_votes_total` (votes credited zero stake — slot's epoch not in the
 catalog, agave-parity drop),
-`replay_gate_waiting`,
-`replay_frontier_stall_seconds`); **replay**
-(`replay_executed_frontier`, `_buffered_slots`, `_parent_stall`, `_lag_slots`,
-`_harvest_window_buffered`, `_first_gap_above_frontier`, `_slots_per_sec`,
-`_slots_total`, `_completed_seen_total`, catch-up `catchup_*`
-gauges; throughput `_svm_load_ns_total` + `_critical_path_dag_ns_total` →
+`selection_gossip_pending`, `selection_permit_{used,limit}_bytes`, and
+`identity_{resident,spilled}_bytes`); **replay**
+(`replay_executed_frontier`, `_durable_frontier`, `_slots_total`, and
+`_heartbeat_total`; throughput `_svm_load_ns_total` + `_critical_path_dag_ns_total` →
 `load_fraction`/entry-DAG ceiling, `_execute_svm_ns_total / _execute_ns_total` →
 realized parallelism, `_feed_dispatch_ns_total` → the residual feed-thread-serial
 fraction after handler-side commit, and retained `_prepare_slot_ns_total`,
@@ -365,19 +362,18 @@ lib/
                          sheds + re-requests after cooldown — bm_repair_insert_dropped_total). Single
                          ::steady_state config, coexists with replay. (No bootstrap-phase repair: the [S, tip]
                          interior is un-repairable during the download — docs/design/continuous-spool-to-tip.md.)
-    src/fork_choice.rs   ForkChoice — slot-keyed HeaviestSubtreeForkChoice minus Tower. Commit GATE is a monotone
-                         latch: a child confirms once its stake_voted_subtree crosses 52% (child's OR any
-                         descendant's). A prior exact-slot (slot,hash) 52% tally WEDGED mainnet (newest votes
-                         spread across adjacent slots) — see docs/design/vote-driven-fork-choice.md. Shared
-                         Arc<Mutex<>> between the feed and repair (here to avoid a dep cycle).
+    src/selection.rs     One-writer identity-qualified subtree choice + stop-and-wait ReplayBlock/ReplayApplied.
+                         Raw descendant harvest weights exact lineage but remains execution-unverified (P0-2);
+                         verified gossip votes are bounded/deferred and repair reads immutable snapshots.
     src/vote_tally.rs    SlotConfirm (agave VoteStakeTracker), shared by fork_choice's gate AND
                          bm_replay::oracle; the 52% threshold_stake cutoff is defined once in bm-epoch. NOTE: the two
-                         consumers feed it differently-verified votes — fork choice gets a verified gossip
-                         supplement but still counts raw, execution-unverified descendant-block harvest votes
-                         (audit P0-2); the oracle counts only successfully executed replay votes.
+                         consumers feed it differently-verified votes — fork choice still counts raw,
+                         execution-unverified descendant-block harvest votes (audit P0-2); the oracle counts
+                         only successfully executed replay votes.
   replay/              SVM replay over the snapshot store. Drives solana-svm directly (no litesvm). See "Replay fidelity".
     src/ports.rs         Replay-owned lightweight synchronous contracts (`bm-replay[ports]`): exact logical
-                         state/account-reader and transaction-executor capabilities; no block/ack DTO before P0-10.
+                         state/account-reader and transaction-executor capabilities plus identity-qualified
+                         block/ack DTOs and their owned byte permit.
     src/kernel.rs        Crate-private Phase-2 compatibility shell: the sole selected-block execution call used by
                          live feed + ReplayHarness. Current concrete mutation semantics remain until Phase 4.
     src/overlay.rs       OverlayStore — hot in-memory write buffer over the mmap base+delta + a bmReplayFlush worker.
@@ -396,13 +392,11 @@ lib/
                          sysvars (incl. write-on-change LastRestartSlot) + advances the processor's (slot,epoch)
                          via new_from (bpf-loader slot assert).
     src/sysvars.rs       SlotSysvars — per-slot Clock/SlotHashes/recent_blockhashes, mirroring agave prepare_for_block_execution.
-    src/feed.rs          spawn_feed — consumes SlotComplete, buffers (slot→parent), commits ONLY the fork-choice
-                          child released by the 52% latch. A bounded worker parses raw, execution-unverified
-                          descendant votes (P0-2) and wakes the feed, whose 100 ms idle tick also observes the verified
-                          gossip supplement; a bounded stats worker moves entry-DAG measurement off-wall. Both workers
-                          retain automatic inline fallbacks on spawn failure, saturation, or disconnect. Cross-slot prep
-                          and its selector are retired. A slot failure or unexpected live completion disconnect is FATAL.
-                          replay_slot prepares/sanitizes the selected slot and executes only through the dataflow
+    src/feed.rs          ReplayCoordinator — validates the selected block's parent slot + BlockId against its
+                          committed BlockRef, executes through the compatibility kernel, reconciles the oracle,
+                          composes the BlockRef checkpoint, accepts publication, then returns the permit-bearing
+                          exact acknowledgement. A slot failure or identity mismatch is fatal.
+                          Replay prepares/sanitizes the selected slot and executes only through the dataflow
                           scheduler. S1 (landed): spawns sig-verify + PoH
                          entry-hash chain (EntrySlice::verify) + verify_ticks (cumulative tick-height, handles
                          cluster-skipped slots) to OVERLAP execute, joined before freeze — fatal on failure.
@@ -477,13 +471,13 @@ The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
    forward prefilter window, tracking the live tip (`max_slot = tip + margin`) so
    turbine keeps spooling across `[frontier, tip]` and replay drains it from below
    (`docs/design/continuous-spool-to-tip.md`). Adopt the spool's tip proxy (or
-   start one cold on the reuse path) + shared **fork
-   choice** + `spawn_feed`. A separate asynchronous vote listener starts with its
-   own CRDS cursor and applies only sanitized, fully signature-verified votes
+   start one cold on the reuse path) + the one-writer selection service. A
+   separate asynchronous vote listener starts with its own CRDS cursor and
+   forwards only sanitized, fully signature-verified votes
    whose slot has a frozen catalog context and whose authorized voter signed,
    in `(root, root+128]`; rejected
-   votes are counted. Because it can release the 52% gate between slot
-   completions, an idle feed rechecks the gate every 100 ms. Raw descendant-block
+   votes are counted. Selection bounds and defers them without weighting a block
+   version. Raw descendant-block
    harvest remains the execution-unverified catch-up source (P0-2). If `--repair`,
    a `RepairConfig::steady_state` repair coexists. Block on ctrl-c or a
    replay/fatal halt; there is no automatic runtime watchdog, and none may be
@@ -515,8 +509,8 @@ execute (agave `confirm_slot_entries` parity — the S1 line).
 
 **Known 1:1 gaps** are indexed in PROGRESS.md (Known-broken + Backlog), ranked
 in the audit. Load-bearing for day-to-day replay work: exact oracle coverage is
-explicitly bounded at 8192 slots (P0-1); fork choice has a verified gossip-vote
-supplement but still counts raw, execution-unverified descendant votes (P0-2); the
+explicitly bounded at 8192 slots (P0-1); fork choice still counts raw,
+execution-unverified descendant votes while verified gossip votes remain deferred (P0-2); the
 status cache is absent — no `AlreadyProcessed`/lock/v1/cost checks (P0-3);
 `limit_to_load_programs=false` is landed and host-exercised on `wip`;
 block cost limits remain unported (F2 — unblocked in 4.1.1, non-hash). On
@@ -550,9 +544,10 @@ divergence the oracle caught) — institutional knowledge, do not regress:
 
 Replay follows **vote-driven confirmation-gated fork choice**: it commits a child
 of the frontier only once bm's vote inputs cross the 52% `DUPLICATE_THRESHOLD`
-latch. This is bm's duplicate-confirmed selection, not Solana `confirmed`; the
-verified gossip supplement does not close P0-2 while raw, execution-unverified
-descendant harvest remains. There is no full commitment ladder yet.
+latch. This is bm's duplicate-confirmed selection, not Solana `confirmed`;
+verified gossip is non-authoritative for BlockId selection, and raw,
+execution-unverified descendant harvest keeps P0-2 open. There is no full
+commitment ladder yet.
 
 ## Fidelity discipline (non-negotiable)
 

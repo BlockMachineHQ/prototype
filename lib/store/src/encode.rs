@@ -5,29 +5,32 @@
 //!
 //! ```text
 //! off  size  field
-//! 0    8     lamports: u64 LE
-//! 8    8     rent_epoch: u64 LE
-//! 16   32    owner: [u8; 32]
-//! 48   1     executable: u8
-//! 49   3     _pad: [u8; 3]      (align next u32)
-//! 52   4     data_len: u32 LE
-//! 56   ..    data: [u8; data_len]
+//! 0    8     modified_slot: u64 LE
+//! 8    8     lamports: u64 LE
+//! 16   8     rent_epoch: u64 LE
+//! 24   32    owner: [u8; 32]
+//! 56   1     executable: u8
+//! 57   3     _pad: [u8; 3]
+//! 60   4     data_len: u32 LE
+//! 64   ..    data: [u8; data_len]
 //! ```
 //!
 //! No per-record hash (no bank-hash verification, by design).
 
-pub const HEADER_LEN: usize = 56;
+pub const HEADER_LEN: usize = 64;
 
-const OFF_LAMPORTS: usize = 0;
-const OFF_RENT_EPOCH: usize = 8;
-const OFF_OWNER: usize = 16;
-const OFF_EXECUTABLE: usize = 48;
-const OFF_DATA_LEN: usize = 52;
-const OFF_DATA: usize = 56;
+const OFF_MODIFIED_SLOT: usize = 0;
+const OFF_LAMPORTS: usize = 8;
+const OFF_RENT_EPOCH: usize = 16;
+const OFF_OWNER: usize = 24;
+const OFF_EXECUTABLE: usize = 56;
+const OFF_DATA_LEN: usize = 60;
+const OFF_DATA: usize = 64;
 
 /// Borrowed view over a freshly-decoded record. `data` aliases into the
 /// caller's buffer; copy out via `.to_vec()` when ownership is needed.
 pub struct RecordView<'a> {
+    pub modified_slot: u64,
     pub lamports: u64,
     pub rent_epoch: u64,
     pub owner: [u8; 32],
@@ -40,6 +43,7 @@ pub struct RecordView<'a> {
 /// without reallocating; `commit_slot` relies on the clearing).
 pub fn write_record(
     out: &mut Vec<u8>,
+    modified_slot: u64,
     lamports: u64,
     rent_epoch: u64,
     owner: &[u8; 32],
@@ -54,6 +58,7 @@ pub fn write_record(
     out.clear();
     out.reserve(HEADER_LEN + data.len());
 
+    out.extend_from_slice(&modified_slot.to_le_bytes());
     out.extend_from_slice(&lamports.to_le_bytes());
     out.extend_from_slice(&rent_epoch.to_le_bytes());
     out.extend_from_slice(owner);
@@ -68,8 +73,13 @@ pub fn write_record(
 /// (`AccountsStore::get`) wraps into `StoreError::Malformed`.
 pub fn read_record(bytes: &[u8]) -> Result<RecordView<'_>, &'static str> {
     if bytes.len() < HEADER_LEN {
-        return Err("record shorter than 56-byte header");
+        return Err("record shorter than 64-byte header");
     }
+    let modified_slot = u64::from_le_bytes(
+        bytes[OFF_MODIFIED_SLOT..OFF_MODIFIED_SLOT + 8]
+            .try_into()
+            .expect("len-checked above"),
+    );
     let lamports = u64::from_le_bytes(
         bytes[OFF_LAMPORTS..OFF_LAMPORTS + 8]
             .try_into()
@@ -95,6 +105,7 @@ pub fn read_record(bytes: &[u8]) -> Result<RecordView<'_>, &'static str> {
     let data = &bytes[OFF_DATA..OFF_DATA + data_len];
 
     Ok(RecordView {
+        modified_slot,
         lamports,
         rent_epoch,
         owner,
@@ -109,8 +120,9 @@ mod tests {
 
     fn roundtrip(lamports: u64, rent_epoch: u64, owner: [u8; 32], executable: bool, data: &[u8]) {
         let mut buf = Vec::new();
-        write_record(&mut buf, lamports, rent_epoch, &owner, executable, data);
+        write_record(&mut buf, 17, lamports, rent_epoch, &owner, executable, data);
         let view = read_record(&buf).unwrap();
+        assert_eq!(view.modified_slot, 17);
         assert_eq!(view.lamports, lamports);
         assert_eq!(view.rent_epoch, rent_epoch);
         assert_eq!(view.owner, owner);
@@ -136,13 +148,13 @@ mod tests {
 
     #[test]
     fn truncated_header_errors() {
-        assert!(read_record(&[0u8; 55]).is_err());
+        assert!(read_record(&[0u8; 63]).is_err());
     }
 
     #[test]
     fn data_len_mismatch_errors() {
         let mut buf = Vec::new();
-        write_record(&mut buf, 1, 0, &[0; 32], false, b"abc");
+        write_record(&mut buf, 2, 1, 0, &[0; 32], false, b"abc");
         buf.truncate(buf.len() - 1);
         assert!(read_record(&buf).is_err());
     }

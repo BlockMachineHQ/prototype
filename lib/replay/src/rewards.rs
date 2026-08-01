@@ -401,6 +401,7 @@ pub fn reward_distribution_num_blocks(num_rewards: usize, slots_per_epoch: u64) 
 
 /// One stake account's computed reward, staged at the boundary and paid at its
 /// partition's distribution block (agave `PartitionedStakeReward`, mod.rs:30-41).
+#[derive(Clone)]
 pub struct StakeRewardItem {
     pub stake_pubkey: Pubkey,
     /// Post-reward `Stake` to store (delegation.stake + credits_observed advanced).
@@ -417,11 +418,13 @@ pub struct StakeRewardItem {
 /// The reward-distribution state carried across the blocks of a new epoch —
 /// agave `EpochRewardStatus` (`Inactive` between epochs; `Active` while a
 /// boundary's partitioned rewards are being paid out block-by-block).
+#[derive(Clone)]
 pub enum RewardStatus {
     Inactive,
     Active(ActiveRewards),
 }
 
+#[derive(Clone)]
 pub struct ActiveRewards {
     /// Block height at which distribution begins (calc block height + 1).
     pub distribution_starting_block_height: u64,

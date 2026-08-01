@@ -13,7 +13,9 @@ the forward prefilter window open to the live tip each iteration, `feed.rs::forw
 > unrepairable in the window.
 > The as-built tip proxy owns an independent CRDS cursor and samples at 100 ms.
 > A separate phase-5 verified vote listener owns its own cursor at the same 100 ms
-> cadence, and the idle feed selection gate rechecks every 100 ms. The listener
+> cadence; its verified votes are bounded/deferred and do not weight a version
+> without an exact Tower BlockId mapping. Selection authoritatively rescans every
+> 100 ms. The listener
 > is not active during bootstrap, so the no-bootstrap-repair decision below
 > remains valid. Fork choice still counts raw, execution-unverified descendant
 > block votes as its catch-up source (P0-2); references to a "canonical" chain in

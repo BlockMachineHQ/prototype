@@ -1,6 +1,6 @@
 //! Transitional synchronous replay-kernel compatibility shell.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use rayon::ThreadPool;
 use solana_clock::Slot;
@@ -8,12 +8,11 @@ use solana_entry::entry::Entry;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 
-use crate::driver::ReplayDriver;
+use crate::driver::{ReplayDriver, ReplayExecutor, ReserveChildError};
 use crate::feed::{
-    DagJob, ReplayFeedError, SlotProfile, execute_slot_dataflow, final_entry_hash, sanitize_entry,
-    verify_block,
+    DagJob, ReplayFeedError, SlotProfile, execute_slot_dataflow, final_entry_hash, verify_block,
 };
-use crate::locks::EntryLocks;
+use crate::ports::{PreparedEntry, ReplayCheckpoint, ReplayState};
 
 /// Caller-owned execution resources borrowed for one selected block.
 pub(crate) struct ReplayResources<'a> {
@@ -23,14 +22,14 @@ pub(crate) struct ReplayResources<'a> {
 }
 
 /// Compatibility kernel over the current concrete replay driver.
-pub(crate) struct ReplayKernel<'a> {
-    driver: &'a ReplayDriver,
+pub(crate) struct ReplayKernel<'a, S: ReplayState, E: ReplayExecutor> {
+    driver: &'a ReplayDriver<S, E>,
 }
 
 /// Transitional selected-block result consumed by the current feed and harness.
 pub(crate) struct ReplayBlockResult {
     pub(crate) computed_hash: Hash,
-    pub(crate) checkpoint: bm_store::Checkpoint,
+    pub(crate) checkpoint: ReplayCheckpoint,
     pub(crate) successful_votes: Vec<(Pubkey, Slot, Hash)>,
     pub(crate) entry_count: u64,
     pub(crate) tx_count: u64,
@@ -38,8 +37,8 @@ pub(crate) struct ReplayBlockResult {
     pub(crate) dag_job: Option<DagJob>,
 }
 
-impl<'a> ReplayKernel<'a> {
-    pub(crate) fn new(driver: &'a ReplayDriver) -> Self {
+impl<'a, S: ReplayState, E: ReplayExecutor> ReplayKernel<'a, S, E> {
+    pub(crate) fn new(driver: &'a ReplayDriver<S, E>) -> Self {
         Self { driver }
     }
 
@@ -52,6 +51,23 @@ impl<'a> ReplayKernel<'a> {
         entries: Vec<Entry>,
         resources: ReplayResources<'_>,
     ) -> Result<ReplayBlockResult, ReplayFeedError> {
+        self.driver.reserve_child().map_err(|error| match error {
+            ReserveChildError::Executing => ReplayFeedError::ConcurrentExecution,
+            ReserveChildError::Applied | ReserveChildError::Terminal => {
+                ReplayFeedError::KernelTerminal
+            }
+        })?;
+        let mut terminal = TerminalOnFailure {
+            driver: self.driver,
+            armed: true,
+        };
+        let frontier = self.driver.current_slot();
+        if parent_slot != frontier {
+            return Err(ReplayFeedError::WrongParent {
+                frontier,
+                parent_slot,
+            });
+        }
         let block_hash = final_entry_hash(slot, &entries)?;
         let mut profile = SlotProfile::default();
         let entry_count = entries.len() as u64;
@@ -61,49 +77,38 @@ impl<'a> ReplayKernel<'a> {
             .sum::<u64>();
 
         let prepare_start = Instant::now();
-        self.driver.prepare_slot(slot, parent_slot)?;
+        let slot_config = self.driver.prepare_slot(slot, parent_slot)?;
         profile.prepare_slot_ns = elapsed_ns(prepare_start);
 
-        let address_loader = self.driver.address_loader(slot);
-        let sanitize = self.driver.sanitize_params();
-        let exec_env = self.driver.slot_exec_env();
-        let relax_intrabatch_locks = self.driver.relax_intrabatch_locks();
-
         let mut votes = Vec::new();
-        let mut entry_txs = Vec::new();
+        let mut prepared_entries = Vec::new();
         let mut entry_locks = Vec::new();
-        let mut unverified = Vec::new();
         for entry in &entries {
             if entry.transactions.is_empty() {
                 continue;
             }
             let sanitize_start = Instant::now();
-            let (txs, sigs) = sanitize_entry(
-                entry,
-                &address_loader,
-                &sanitize,
-                resources.verification_pool,
-            )?;
+            let prepared = self
+                .driver
+                .prepare_entry(&slot_config, &entry.transactions)
+                .map_err(ReplayFeedError::Executor)?;
             profile.sanitize_verify_ns = profile
                 .sanitize_verify_ns
                 .saturating_add(elapsed_ns(sanitize_start));
-            unverified.push(sigs);
-            entry_txs.push(txs);
-        }
-
-        for txs in &entry_txs {
             let locks_start = Instant::now();
-            entry_locks.push(EntryLocks::from_entry(txs, relax_intrabatch_locks)?);
+            entry_locks.push(prepared.lock_footprint().clone());
             profile.entry_locks_ns = profile
                 .entry_locks_ns
                 .saturating_add(elapsed_ns(locks_start));
+            prepared_entries.push(Arc::new(prepared));
         }
 
         let (ticks_per_slot, hashes_per_tick) = self.driver.tick_params();
-        let poh_start_hash = exec_env.poh_start_hash();
+        let poh_start_hash = *slot_config.execution_blockhash();
         let mut svm_ns_by_entry = vec![0u64; entry_locks.len()];
         std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
             let entries_ref: &[Entry] = &entries;
+            let verification_entries = prepared_entries.clone();
             let verify_handle = scope.spawn(move || {
                 verify_block(
                     slot,
@@ -112,7 +117,7 @@ impl<'a> ReplayKernel<'a> {
                     &poh_start_hash,
                     ticks_per_slot,
                     hashes_per_tick,
-                    &unverified,
+                    &verification_entries,
                     resources.verification_pool,
                 )
             });
@@ -120,9 +125,9 @@ impl<'a> ReplayKernel<'a> {
             execute_slot_dataflow(
                 slot,
                 self.driver,
-                &exec_env,
+                &slot_config,
                 resources.execution_width,
-                entry_txs,
+                prepared_entries,
                 &entry_locks,
                 &mut svm_ns_by_entry,
                 &mut profile,
@@ -143,10 +148,16 @@ impl<'a> ReplayKernel<'a> {
         };
 
         let finalize_start = Instant::now();
-        let (computed_hash, checkpoint) =
+        let (computed_hash, mut checkpoint) =
             self.driver
                 .finalize_slot(slot, parent_slot, block_hash, resources.execution_pool)?;
         profile.finalize_slot_ns = elapsed_ns(finalize_start);
+
+        // Install the complete child lineage first while rollback authority is
+        // still armed. Logical publication is then the only fallible operation.
+        self.driver
+            .install_and_apply_current_slot(slot, &mut checkpoint)?;
+        terminal.armed = false;
 
         Ok(ReplayBlockResult {
             entry_count,
@@ -157,6 +168,20 @@ impl<'a> ReplayKernel<'a> {
             successful_votes: votes,
             dag_job: Some(dag_job),
         })
+    }
+}
+
+struct TerminalOnFailure<'a, S: ReplayState, E: ReplayExecutor> {
+    driver: &'a ReplayDriver<S, E>,
+    armed: bool,
+}
+
+impl<S: ReplayState, E: ReplayExecutor> Drop for TerminalOnFailure<'_, S, E> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.driver.abort_current_slot();
+            self.driver.mark_terminal();
+        }
     }
 }
 

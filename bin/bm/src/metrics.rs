@@ -33,12 +33,26 @@ pub const VOTELISTENER_PARSE_FAILED: &str = "bm_votelistener_parse_failed_total"
 pub const VOTELISTENER_UNAUTHORIZED: &str = "bm_votelistener_unauthorized_total";
 /// Votes for an epoch other than fork choice's frozen stake epoch.
 pub const VOTELISTENER_UNSUPPORTED_EPOCH: &str = "bm_votelistener_unsupported_epoch_total";
-/// Verified, authorized, in-window votes fed to fork choice.
+/// Legacy metric name: verified votes forwarded to selection's deferred queue.
 pub const VOTELISTENER_APPLIED: &str = "bm_votelistener_applied_total";
 /// Verified votes dropped outside `(root, root + HARVEST_WINDOW]`.
 pub const VOTELISTENER_OUT_OF_WINDOW: &str = "bm_votelistener_out_of_window_total";
 /// Verified gossip vote listener loop heartbeat (100 ms nominal cadence).
 pub const VOTELISTENER_HEARTBEAT: &str = "bm_votelistener_heartbeat_total";
+/// Time the reliable verified-vote producer spent inside bounded sends.
+pub const VOTELISTENER_FORWARD_BLOCKED_NS: &str = "bm_votelistener_forward_blocked_ns_total";
+/// Send timeouts caused by a saturated verified-vote link.
+pub const VOTELISTENER_FORWARD_SATURATED: &str = "bm_votelistener_forward_saturated_total";
+/// Live producer failures caused by selection dropping its receiver.
+pub const VOTELISTENER_FORWARD_DISCONNECTED: &str = "bm_votelistener_forward_disconnected_total";
+/// Current verified-vote batches queued for selection.
+pub const VOTELISTENER_FORWARD_DEPTH: &str = "bm_votelistener_forward_depth";
+/// Configured verified-vote link capacity in batches.
+pub const VOTELISTENER_FORWARD_CAPACITY: &str = "bm_votelistener_forward_capacity";
+/// Aggregate CLI RAM envelope shared by legacy and identity shred storage.
+pub const SHRED_RAM_BUDGET_BYTES: &str = "bm_shred_ram_budget_bytes";
+pub const SHRED_WINDOW_RAM_BUDGET_BYTES: &str = "bm_shred_window_ram_budget_bytes";
+pub const IDENTITY_RAM_BUDGET_BYTES: &str = "bm_identity_ram_budget_bytes";
 
 pub fn set_bank_slot(slot: u64) {
     gauge!(BANK_SLOT).set(slot as f64);
@@ -99,7 +113,7 @@ pub fn describe() {
     );
     describe_counter!(
         VOTELISTENER_APPLIED,
-        "Verified authorized in-window gossip votes fed to fork choice"
+        "Legacy name: verified authorized in-window gossip votes forwarded to selection; these do not weight a block version"
     );
     describe_counter!(
         VOTELISTENER_OUT_OF_WINDOW,
@@ -108,5 +122,37 @@ pub fn describe() {
     describe_counter!(
         VOTELISTENER_HEARTBEAT,
         "Verified gossip vote listener loop heartbeat (100 ms nominal cadence)"
+    );
+    describe_counter!(
+        VOTELISTENER_FORWARD_BLOCKED_NS,
+        "Nanoseconds the verified-vote producer spent in reliable bounded sends"
+    );
+    describe_counter!(
+        VOTELISTENER_FORWARD_SATURATED,
+        "Verified-vote sends that timed out because the selection link was saturated"
+    );
+    describe_counter!(
+        VOTELISTENER_FORWARD_DISCONNECTED,
+        "Verified-vote producer failures because selection disconnected while live"
+    );
+    describe_gauge!(
+        VOTELISTENER_FORWARD_DEPTH,
+        "Verified-vote batches currently queued for selection"
+    );
+    describe_gauge!(
+        VOTELISTENER_FORWARD_CAPACITY,
+        "Configured verified-vote link capacity in batches"
+    );
+    describe_gauge!(
+        SHRED_RAM_BUDGET_BYTES,
+        "Aggregate resident shred RAM budget configured by --shred-ram-bytes"
+    );
+    describe_gauge!(
+        SHRED_WINDOW_RAM_BUDGET_BYTES,
+        "Resident RAM budget assigned to the legacy shred window"
+    );
+    describe_gauge!(
+        IDENTITY_RAM_BUDGET_BYTES,
+        "Resident RAM budget assigned to the identity-qualified shred index"
     );
 }

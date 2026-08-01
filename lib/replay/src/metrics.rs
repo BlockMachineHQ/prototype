@@ -107,6 +107,7 @@ pub const BANKHASH_OLDEST_UNRECONCILED: &str = "bm_bankhash_oldest_unreconciled_
 
 // ---- overlay (write buffer + flush worker) ----
 pub const OVERLAY_HOT_ACCOUNTS: &str = "bm_overlay_hot_accounts";
+pub const STORE_DIRTY_SUFFIX_BYTES: &str = "bm_store_dirty_suffix_bytes";
 pub const OVERLAY_FLUSH_BACKLOG: &str = "bm_overlay_flush_backlog";
 pub const OVERLAY_FLUSH_ERROR: &str = "bm_overlay_flush_error";
 pub const OVERLAY_SLOTS_COMMITTED: &str = "bm_overlay_slots_committed_total";
@@ -393,6 +394,10 @@ pub fn describe() {
     describe_gauge!(
         OVERLAY_HOT_ACCOUNTS,
         "Accounts in the overlay hot write buffer"
+    );
+    describe_gauge!(
+        STORE_DIRTY_SUFFIX_BYTES,
+        "Resident bytes retained by the unpublished logical account suffix, including HashMap allocation"
     );
     describe_gauge!(
         OVERLAY_FLUSH_BACKLOG,

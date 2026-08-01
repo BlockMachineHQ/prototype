@@ -9,13 +9,12 @@ use solana_pubkey::Pubkey;
 
 // Frontier-anchored resident shred ring (docs/design/frontier-anchored-shred-ring.md).
 // Zone H `(root, root+K]` is held RAM-resident so `take_slot` at the replay
-// frontier never faults to disk; K = `--shred-ram-slots`. When resident payloads
-// exceed `--shred-ram-bytes`, the farthest-from-frontier lead spills to disk as
-// prefetch overflow (Zone C). 8192 slots ≈ 6.5 GB is a deep working set; the RAM
-// budget bounds total residency (Zone H + un-spilled headroom) so the window can
-// never grow into the page-cache-eviction death-spiral the disk-backed window hit.
+// frontier never faults to disk; K = `--shred-ram-slots`. The aggregate RAM
+// budget is split equally between the legacy slot window and identity index.
 const DEFAULT_SHRED_RAM_SLOTS: u64 = 8192;
 const DEFAULT_SHRED_RAM_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+const DEFAULT_IDENTITY_SPILL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MIN_SHRED_RAM_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Where TVU shreds are sourced from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -221,16 +220,28 @@ pub struct CliArgs {
     )]
     pub shred_ram_slots: u64,
 
-    /// Total resident RAM budget in bytes for shred payloads; the far-ahead lead
-    /// beyond Zone H spills to disk (prefetch overflow) once exceeded (0 = never
-    /// spill / whole window in RAM).
+    /// Aggregate resident RAM budget for shred payloads. Half is assigned to the
+    /// legacy slot window and half to the identity-qualified index. Must be at
+    /// least 512 MiB; 0/unlimited is rejected because it defeats the process
+    /// memory envelope.
     #[arg(
         long = "shred-ram-bytes",
         env = "SHRED_RAM_BYTES",
         help_heading = "TVU",
         default_value_t = DEFAULT_SHRED_RAM_BYTES,
+        value_parser = parse_shred_ram_bytes,
     )]
     pub shred_ram_bytes: u64,
+
+    /// Hard disk budget for identity-qualified shred payload spill. Freed extents
+    /// are reused; exhausting this bound backpressures identity admission.
+    #[arg(
+        long = "identity-spill-bytes",
+        env = "IDENTITY_SPILL_BYTES",
+        help_heading = "TVU",
+        default_value_t = DEFAULT_IDENTITY_SPILL_BYTES,
+    )]
+    pub identity_spill_bytes: u64,
 
     /// Disable best-effort UDP repair (repair is on by default).
     #[arg(
@@ -348,6 +359,22 @@ pub fn parse_secs(s: &str) -> Result<Duration, std::num::ParseIntError> {
     s.parse::<u64>().map(Duration::from_secs)
 }
 
+fn parse_shred_ram_bytes(s: &str) -> Result<u64, String> {
+    let bytes = s
+        .parse::<u64>()
+        .map_err(|error| format!("invalid shred RAM budget {s:?}: {error}"))?;
+    if bytes < MIN_SHRED_RAM_BYTES {
+        return Err(format!(
+            "shred RAM budget must be at least {MIN_SHRED_RAM_BYTES} bytes (512 MiB); \
+             zero/unlimited is unsafe"
+        ));
+    }
+    if bytes % 2 != 0 {
+        return Err("shred RAM budget must be even so its two bounded stores split exactly".into());
+    }
+    Ok(bytes)
+}
+
 pub fn parse_port_range(s: &str) -> Result<PortRange, String> {
     let (lo, hi) = s
         .split_once('-')
@@ -383,4 +410,19 @@ pub fn expand_tilde(s: &str) -> PathBuf {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shred_ram_budget_rejects_unbounded_and_undersized_values() {
+        assert!(parse_shred_ram_bytes("0").is_err());
+        assert!(parse_shred_ram_bytes(&(MIN_SHRED_RAM_BYTES - 1).to_string()).is_err());
+        assert_eq!(
+            parse_shred_ram_bytes(&MIN_SHRED_RAM_BYTES.to_string()).unwrap(),
+            MIN_SHRED_RAM_BYTES
+        );
+    }
 }

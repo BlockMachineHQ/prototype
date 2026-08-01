@@ -1,104 +1,49 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
 use ::metrics::counter;
-use agave_feature_set::{
-    FeatureSet, limit_instruction_accounts, raise_cpi_nesting_limit_to_8,
-    relax_intrabatch_account_locks,
-};
+use agave_feature_set::{FeatureSet, limit_instruction_accounts};
 use agave_reserved_account_keys::ReservedAccountKeys;
 use bm_epoch::{EpochStakeCatalog, EpochStakeContext};
 use rayon::prelude::*;
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount, accounts_equal};
 use solana_builtins::BUILTINS;
 use solana_clock::{Clock, Epoch, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
-use solana_compute_budget::compute_budget::ComputeBudget;
-use solana_compute_budget_instruction::compute_budget_instruction_details::ComputeBudgetInstructionDetails;
 use solana_epoch_rewards::EpochRewards;
 use solana_epoch_schedule::EpochSchedule;
-use solana_fee::{FeeFeatures, calculate_fee_details};
 use solana_fee_structure::FeeDetails;
 use solana_hard_forks::HardForks;
 use solana_hash::Hash;
-use solana_instruction::error::InstructionError;
 use solana_last_restart_slot::LastRestartSlot;
 use solana_lattice_hash::lt_hash::LtHash;
 use solana_leader_schedule::SlotLeader;
 use solana_loader_v3_interface::state::UpgradeableLoaderState;
-use solana_nonce::state::DurableNonce;
-use solana_nonce_account::verify_nonce_account;
-use solana_program_runtime::deploy::deploy_program;
-use solana_program_runtime::invoke_context::{EnvironmentConfig, InvokeContext};
-use solana_program_runtime::loaded_programs::{
-    BlockRelation, ForkGraph, ProgramCacheForTxBatch, ProgramRuntimeEnvironment,
-    ProgramRuntimeEnvironments,
-};
-use solana_program_runtime::program_cache_entry::{
-    DELAY_VISIBILITY_SLOT_OFFSET, ProgramCacheEntry,
-};
-use solana_program_runtime::program_metrics::LoadProgramMetrics;
-use solana_program_runtime::sysvar_cache::SysvarCache;
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::{incinerator, sysvar};
 use solana_slot_hashes::SlotHashes;
 use solana_slot_history::SlotHistory;
 use solana_stake_interface::stake_history::StakeHistory;
 use solana_stake_interface::state::StakeStateV2;
-use solana_svm::{
-    account_loader::{CheckedTransactionDetails, TransactionCheckResult},
-    transaction_processing_result::ProcessedTransaction,
-    transaction_processor::{
-        ExecutionRecordingConfig, TransactionBatchProcessor, TransactionProcessingConfig,
-        TransactionProcessingEnvironment,
-    },
-};
-use solana_svm_callback::InvokeContextCallback;
-use solana_svm_feature_set::SVMFeatureSet;
-use solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage};
-use solana_svm_type_overrides::sync::{Arc as SvmArc, RwLock as SvmRwLock};
-use solana_syscalls::create_program_runtime_environment;
 use solana_sysvar::SysvarSerialize;
-use solana_transaction::sanitized::SanitizedTransaction;
-use solana_transaction_context::transaction::TransactionContext;
-use solana_transaction_error::TransactionError;
+use solana_transaction::versioned::VersionedTransaction;
 use solana_vote::vote_account::VoteAccount;
 use solana_vote_program::vote_state::VoteStateV4;
 
-use crate::alt::StoreAddressLoader;
 use crate::bankhash::{self, AccountsLtHash};
-use crate::callback::StoreCallback;
+use crate::current_slot::CurrentSlotState;
 use crate::features;
 use crate::fees::{self, FeeCollector};
-use crate::overlay::{OverlayError, OverlayStore};
+use crate::ports::{
+    CheckpointSection, EntryEffects, EpochExecutionConfig, FeatureActivation, ProgramDeployment,
+    ReplayCheckpoint, ReplayState, ReplayStateError, SlotExecutionConfig, TransactionExecutor,
+};
 use crate::rewards::{self, DelegatedVoteState, PointValue, StakeRewardItem};
 use crate::stakes::{ReplayStakesCache, ReplayVoteAccounts};
 use crate::sysvars::{MAX_RECENT_BLOCKHASHES, SlotSysvars, parse_recent_blockhashes};
 
-pub struct SingleForkGraph;
-
-impl ForkGraph for SingleForkGraph {
-    /// Replay follows a single linear parent-contiguous chain (no forks), so any
-    /// earlier slot is an ancestor of any later slot. The program cache's
-    /// `extract` gates entry visibility on this: an entry whose `deployment_slot`
-    /// is not `Equal`/`Ancestor` of the current batch slot is treated as
-    /// out-of-branch and never resolved. Returning `Unknown` here was harmless
-    /// while the processor slot was frozen at the snapshot slot (post-snapshot
-    /// programs were never loaded), but once `prepare_slot` advances the slot via
-    /// `new_from`, a program deployed/closed after the snapshot has
-    /// `deployment_slot > latest_root_slot`, so `Unknown` makes `extract` loop
-    /// forever in `replenish_program_cache` (observed: a program closed at
-    /// 427307213 spun `assign_program` indefinitely). Reporting true linear
-    /// ancestry resolves it.
-    fn relationship(&self, a: Slot, b: Slot) -> BlockRelation {
-        match a.cmp(&b) {
-            std::cmp::Ordering::Equal => BlockRelation::Equal,
-            std::cmp::Ordering::Less => BlockRelation::Ancestor,
-            std::cmp::Ordering::Greater => BlockRelation::Descendant,
-        }
-    }
-}
+type BoxedExecutorError = Box<dyn std::error::Error + Send + Sync>;
 
 pub const LAMPORTS_PER_SIGNATURE: u64 = 5000;
 pub const EPOCH_SOURCE_CHECKPOINT_SECTION: &str = "epoch_artifacts_v1";
@@ -108,9 +53,9 @@ const VAT_TO_BURN_PER_EPOCH: u64 = 1_600_000_000;
 /// `Bank::get_account_with_fixed_root` adapter for the core-BPF migration
 /// checks: a store I/O error is a process fault (fail loud), never a "missing
 /// account" that a warn-and-continue migration could paper over.
-struct MigrationStoreReader<'a>(&'a Arc<OverlayStore>);
+struct MigrationStoreReader<'a, S: ReplayState>(&'a CurrentSlotState<S>);
 
-impl crate::core_bpf_migration::AccountReader for MigrationStoreReader<'_> {
+impl<S: ReplayState> crate::core_bpf_migration::AccountReader for MigrationStoreReader<'_, S> {
     fn read(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
         self.0
             .get(pubkey)
@@ -289,6 +234,14 @@ pub fn validate_resume_checkpoint_blobs(
     Ok(())
 }
 
+fn serialize_bank_hashes(bank_hashes: &HashMap<Slot, Hash>) -> Vec<u8> {
+    let canonical: BTreeMap<_, _> = bank_hashes
+        .iter()
+        .map(|(slot, hash)| (*slot, *hash))
+        .collect();
+    bincode::serialize(&canonical).expect("serialize bank-hash chain")
+}
+
 /// How the driver seeds its bank-hash machinery at construction. A manifest is
 /// mandatory — bm is a confirmed-commitment replayer, so there is always a frozen
 /// lattice/stake seed to chain from. The manifest variant is boxed because
@@ -347,6 +300,7 @@ impl DriverSeed {
 }
 
 /// Per-epoch + running state for bit-identical bank-hash tracking.
+#[derive(Clone)]
 struct BankHashState {
     /// Cumulative accounts lattice hash, mixed incrementally each slot.
     accumulator: AccountsLtHash,
@@ -456,7 +410,6 @@ struct EpochContext {
     /// callback. `Arc` so the per-slot `StoreCallback` shares it without cloning.
     feature_set: Arc<FeatureSet>,
     /// SVM-side view of the same features, for the execution environment.
-    svm_feature_set: SVMFeatureSet,
     /// Sanitize params (reserved keys + instruction-limit flags) from the real
     /// feature set; `Arc` so a slot can borrow it without cloning the key set.
     sanitize: Arc<SanitizeParams>,
@@ -507,21 +460,87 @@ struct EpochContext {
     new_warmup_cooldown_rate_epoch: Option<Epoch>,
 }
 
-pub struct ReplayDriver {
-    pub store: Arc<OverlayStore>,
-    /// Behind an `RwLock` so a group of entries can execute concurrently under a
-    /// shared read lock (the global program cache is itself an internal
-    /// `RwLock`, exactly as agave shares it across `par_iter`). The write lock is
-    /// taken only by `prepare_slot`'s `new_from` swap — the processor's internal
-    /// (slot, epoch) is private and only advanceable by replacing the whole
-    /// processor (keeping the program cache via `Arc`). That swap runs before any
-    /// of the slot's entries execute, so it never overlaps a group execute.
-    pub processor: RwLock<TransactionBatchProcessor<SingleForkGraph>>,
-    pub fork_graph: SvmArc<SvmRwLock<SingleForkGraph>>,
+struct PendingEpochTransition {
+    context: Arc<EpochContext>,
+    stakes_cache: Arc<ReplayStakesCache>,
+    parent_bankhash: BankHashState,
+    parent_sysvars: SlotSysvars,
+    parent_reward_status: crate::rewards::RewardStatus,
+    parent_capitalization: u64,
+    parent_block_height: u64,
+    parent_recent_blockhashes: VecDeque<Hash>,
+    generated_epoch: Option<Epoch>,
+}
+
+struct ChildRollback {
+    bankhash: BankHashState,
+    sysvars: SlotSysvars,
+    reward_status: crate::rewards::RewardStatus,
+    capitalization: u64,
+    block_height: u64,
+    recent_blockhashes: VecDeque<Hash>,
+    epoch: Arc<EpochContext>,
+    stakes_cache: Option<ReplayStakesCache>,
+    generated_uninstalled_epochs: HashSet<Epoch>,
+}
+
+struct ChildTransaction {
+    rollback: ChildRollback,
+    stakes_cache: Option<Arc<ReplayStakesCache>>,
+    install_stakes_cache: Option<ReplayStakesCache>,
+    install_epoch: Option<Arc<EpochContext>>,
+    installed_generated_epoch: Option<Epoch>,
+}
+
+const LINEAGE_READY: u8 = 0;
+const LINEAGE_EXECUTING: u8 = 1;
+const LINEAGE_APPLIED: u8 = 2;
+const LINEAGE_TERMINAL: u8 = 3;
+
+#[derive(Debug)]
+pub(crate) enum ReserveChildError {
+    Executing,
+    Applied,
+    Terminal,
+}
+
+struct ReservationGuard<'a, S: ReplayState, E: ReplayExecutor> {
+    driver: &'a ReplayDriver<S, E>,
+    armed: bool,
+}
+
+impl<S: ReplayState, E: ReplayExecutor> Drop for ReservationGuard<'_, S, E> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.driver.abort_current_slot();
+            self.driver.mark_terminal();
+        }
+    }
+}
+
+pub trait ReplayExecutor: TransactionExecutor<Transaction = VersionedTransaction> {}
+
+impl<T> ReplayExecutor for T where T: TransactionExecutor<Transaction = VersionedTransaction> {}
+
+pub struct ReplayDriver<S: ReplayState, E: ReplayExecutor> {
+    pub state: Arc<S>,
+    current_slot_state: CurrentSlotState<S>,
+    executor: E,
+    lineage_state: AtomicU8,
+    /// Serializes publication and every externally visible lineage-frontier read.
+    /// Child construction and execution remain outside this short barrier.
+    publication: RwLock<()>,
+    child: Mutex<Option<ChildTransaction>>,
+    #[cfg(test)]
+    fail_after_install: AtomicBool,
+    #[cfg(test)]
+    post_install_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Epoch-scoped state (features, bank/SVM stake contexts, rent, epoch number),
     /// swapped atomically at an epoch boundary. Readers go through `epoch_ctx()`;
     /// intra-epoch it never changes.
     epoch: RwLock<Arc<EpochContext>>,
+    pending_epoch: Mutex<Option<PendingEpochTransition>>,
+    generated_uninstalled_epochs: Mutex<HashSet<Epoch>>,
     /// Shared frozen stake catalog. Construction and every dormant boundary
     /// advance require both the bank epoch and leader-schedule epoch contexts.
     epoch_stake_catalog: EpochStakeCatalog,
@@ -564,7 +583,6 @@ pub struct ReplayDriver {
     /// `verify_ticks:1090`). Constant intra-epoch, from the manifest.
     ticks_per_slot: u64,
     hashes_per_tick: Option<u64>,
-    slot: AtomicU64,
     /// Running per-slot sysvars (Clock, SlotHashes, SlotHistory). Behind a Mutex
     /// only for interior mutability under `&self`; the feed is single-threaded.
     sysvars: Mutex<SlotSysvars>,
@@ -594,68 +612,10 @@ pub(crate) struct ApplyWritesProfile {
 /// state (no bank-hash accumulator, no overlay staging), so a group of mutually
 /// non-conflicting entries can be produced concurrently and committed afterwards
 /// — the structural basis for multicore replay.
-pub(crate) struct EntryExec {
-    /// Net writable-account post-states (success) / rollback accounts (failure),
-    /// deduped per pubkey in entry order (last writable tx wins, matching the
-    /// previous `commit_results` collection).
-    writes: Vec<(Pubkey, solana_account::AccountSharedData)>,
-    /// D1: the pre-slot ("parent") value of every writable account this entry
-    /// loaded, captured first-seen-wins by `StoreCallback::inspect_account`
-    /// during loading (`None` == did not exist). A superset of `writes` (every
-    /// writable loaded account, incl. failed-tx rollback accounts), so the
-    /// commit's lattice pre-slot capture reads it directly instead of issuing a
-    /// separate parent `store.get`.
-    initial_states: HashMap<Pubkey, Option<solana_account::AccountSharedData>>,
-    /// Sum of transaction signatures over PROCESSED txs (folded into the bank
-    /// hash's signature count).
-    signature_count: u64,
-    /// Summed fee details over PROCESSED txs (leader credit + burn at freeze).
-    fee: FeeDetails,
-    /// Transaction indices whose SVM result was `Executed` AND successful.
-    /// The feed uses exactly these to forward vote transactions to the bank-hash
-    /// oracle (Agave `bank_utils::find_and_send_votes`: failed/fees-only votes
-    /// never count toward cluster truth).
-    pub(crate) successful_tx_indices: Vec<usize>,
-    /// Agave `Bank::update_stakes_cache` input in transaction/account order:
-    /// every message account loaded by a successful executed transaction.
-    /// Failed executions and fees-only results contribute no entries.
-    stake_cache_updates: Vec<(Pubkey, AccountSharedData)>,
-    pub(crate) check_ns: u64,
-    pub(crate) svm_ns: u64,
-    /// Phase 0: nanoseconds of `svm_ns` spent in the store load path (the SVM
-    /// callback's `OverlayStore::get`), and the number of such loads. Lets the
-    /// feed derive the load fraction of execute time (W2 read-cache sizing).
-    pub(crate) load_ns: u64,
-    pub(crate) load_count: u64,
-    pub(crate) collect_ns: u64,
-}
-
-/// Per-slot execution constants, computed once and shared (by reference) across
-/// a group's parallel `execute_entry` calls. Hoisting these out of the per-entry
-/// path removes a `recent_blockhashes` mutex lock + 151-entry `HashSet` clone
-/// from every entry on every core — pure contention/work the slot doesn't vary.
-pub(crate) struct SlotExecEnv {
-    /// The PARENT slot's blockhash (agave's `bank.last_blockhash()` during slot
-    /// execution); held constant for the whole slot.
-    exec_blockhash: Hash,
-    /// The blockhash-queue validity window, used to classify a tx as
-    /// normal-vs-durable-nonce.
-    recent_set: HashSet<Hash>,
-    /// `DurableNonce::from_blockhash(exec_blockhash)`, the nonce-advance seed.
-    next_durable_nonce: DurableNonce,
-}
-
-impl SlotExecEnv {
-    /// The parent slot's blockhash — the PoH chain `start_hash` for verifying
-    /// this slot's entries (agave's block start hash = parent's last blockhash).
-    pub(crate) fn poh_start_hash(&self) -> Hash {
-        self.exec_blockhash
-    }
-}
-
-impl ReplayDriver {
+impl<S: ReplayState, E: ReplayExecutor> ReplayDriver<S, E> {
     pub fn new(
-        store: Arc<OverlayStore>,
+        executor: E,
+        state: Arc<S>,
         clock: Clock,
         epoch_schedule: EpochSchedule,
         epoch_stake_catalog: EpochStakeCatalog,
@@ -710,7 +670,7 @@ impl ReplayDriver {
 
         // Real features active at the snapshot epoch — `all_enabled` would
         // activate not-yet-live features and diverge execution from the cluster.
-        let feature_set = features::active_feature_set(&store, slot);
+        let feature_set = features::active_feature_set(&state, slot);
         // `advance_epoch` refuses Alpenglow AT a boundary, but a snapshot taken
         // inside an epoch where it is already active would slip
         // past them and only surface as an oracle mismatch (fatal + store
@@ -734,28 +694,9 @@ impl ReplayDriver {
             // stake calculated with the same rate.
             cache.refresh_delegated_stakes(new_warmup_cooldown_rate_epoch);
         }
-        let svm_feature_set = feature_set.runtime_features();
-
         // Sanitize params from the real feature set (agave bank.rs:5060-5099):
         // empty reserved keys / hardcoded `true` flags would diverge sanitize.
         let sanitize = derive_sanitize(&feature_set);
-        // Shared with the epoch-boundary swap so both stay byte-identical.
-        let (program_runtime_environment, compute_budget) = build_runtime(&svm_feature_set);
-
-        let fork_graph = SvmArc::new(SvmRwLock::new(SingleForkGraph));
-        let mut processor =
-            TransactionBatchProcessor::<SingleForkGraph>::new_uninitialized(slot, epoch);
-        processor
-            .global_program_cache
-            .write()
-            .unwrap()
-            .set_fork_graph(SvmArc::downgrade(&fork_graph));
-        processor.program_runtime_environment = program_runtime_environment;
-        processor.set_execution_cost(compute_budget.to_cost());
-
-        // Builtin program gates live in the full agave FeatureSet; SVMFeatureSet
-        // only carries runtime execution flags.
-        register_builtins(&processor, &feature_set);
 
         let ns_per_slot = seed.ns_per_slot();
         let ticks_per_slot = seed.ticks_per_slot();
@@ -769,7 +710,8 @@ impl ReplayDriver {
         // canonical value fails loud on a non-default-rent cluster instead of
         // silently diverging. Rent gates the leader fee-deposit rent check
         // (`fees::deposit_to_leader`), so a wrong value would corrupt the hash.
-        let rent = read_sysvar_required::<solana_rent::Rent>(&store, &sysvar::rent::id(), "rent");
+        let rent =
+            read_sysvar_required::<solana_rent::Rent, S>(&state, &sysvar::rent::id(), "rent");
         // Seed the check-stage recency window. agave validates a tx's recent
         // blockhash against the bank's `blockhash_queue` with `age <=
         // MAX_PROCESSING_AGE` (blockhash_queue.rs:108) — the newest
@@ -782,7 +724,7 @@ impl ReplayDriver {
         // itself is still read for SlotSysvars (it rewrites it each slot), but is
         // never a fallback source for the driver's validity window.
         let recent_blockhashes_account =
-            read_sysvar_account(&store, &sysvar::recent_blockhashes::id());
+            read_sysvar_account(&state, &sysvar::recent_blockhashes::id());
         let recent_blockhashes = match &seed {
             DriverSeed::Manifest(s) => {
                 assert_eq!(
@@ -806,11 +748,11 @@ impl ReplayDriver {
         };
         let sysvars = SlotSysvars::new(
             clock,
-            read_sysvar_account(&store, &sysvar::clock::id()),
-            read_sysvar::<SlotHashes>(&store, &sysvar::slot_hashes::id()),
-            read_sysvar_account(&store, &sysvar::slot_hashes::id()),
-            read_sysvar::<SlotHistory>(&store, &sysvar::slot_history::id()),
-            read_sysvar_account(&store, &sysvar::slot_history::id()),
+            read_sysvar_account(&state, &sysvar::clock::id()),
+            read_sysvar::<SlotHashes, S>(&state, &sysvar::slot_hashes::id()),
+            read_sysvar_account(&state, &sysvar::slot_hashes::id()),
+            read_sysvar::<SlotHistory, S>(&state, &sysvar::slot_history::id()),
+            read_sysvar_account(&state, &sysvar::slot_history::id()),
             recent_blockhashes_account,
             epoch_schedule.clone(),
             ns_per_slot,
@@ -823,7 +765,7 @@ impl ReplayDriver {
                 self_check(&accumulator, &seed, &hard_forks);
                 let mut bank_hashes = HashMap::new();
                 bank_hashes.insert(seed.snapshot_slot, seed.bank_hash);
-                let vote_timestamps = seed_vote_timestamps(&store, &bank_epoch_stakes);
+                let vote_timestamps = seed_vote_timestamps(&state, &bank_epoch_stakes);
                 BankHashState {
                     accumulator,
                     bank_hashes,
@@ -854,7 +796,7 @@ impl ReplayDriver {
                     bank_hashes.contains_key(&resume.resume_slot),
                     "resumed chain must contain the checkpoint slot's hash"
                 );
-                let vote_timestamps = seed_vote_timestamps(&store, &bank_epoch_stakes);
+                let vote_timestamps = seed_vote_timestamps(&state, &bank_epoch_stakes);
                 BankHashState {
                     accumulator,
                     bank_hashes,
@@ -873,7 +815,6 @@ impl ReplayDriver {
         let epoch_ctx = EpochContext {
             epoch,
             feature_set: Arc::new(feature_set),
-            svm_feature_set,
             sanitize: Arc::new(sanitize),
             bank_stakes,
             svm_stakes,
@@ -885,11 +826,26 @@ impl ReplayDriver {
             new_warmup_cooldown_rate_epoch,
         };
 
+        executor
+            .configure_epoch(&epoch_execution_config(&epoch_ctx))
+            .unwrap_or_else(|error| {
+                panic!("configure transaction executor epoch {epoch}: {error}")
+            });
+
         Self {
-            store,
-            processor: RwLock::new(processor),
-            fork_graph,
+            current_slot_state: CurrentSlotState::new(state.clone()),
+            state,
+            executor,
+            lineage_state: AtomicU8::new(LINEAGE_READY),
+            publication: RwLock::new(()),
+            child: Mutex::new(None),
+            #[cfg(test)]
+            fail_after_install: AtomicBool::new(false),
+            #[cfg(test)]
+            post_install_hook: Mutex::new(None),
             epoch: RwLock::new(Arc::new(epoch_ctx)),
+            pending_epoch: Mutex::new(None),
+            generated_uninstalled_epochs: Mutex::new(HashSet::new()),
             epoch_stake_catalog,
             stakes_cache,
             stakes_cache_ready: AtomicBool::new(false),
@@ -903,7 +859,6 @@ impl ReplayDriver {
             reward_status: Mutex::new(crate::rewards::RewardStatus::Inactive),
             ticks_per_slot,
             hashes_per_tick,
-            slot: AtomicU64::new(slot),
             sysvars: Mutex::new(sysvars),
             bankhash: Mutex::new(bankhash),
             vote_timestamp_ns: AtomicU64::new(0),
@@ -950,7 +905,7 @@ impl ReplayDriver {
         let expected_epoch = self.epoch_ctx().epoch;
         if let Some(blob) = checkpoint_blob {
             let durable_stake_history =
-                read_sysvar::<StakeHistory>(&self.store, &sysvar::stake_history::id());
+                read_sysvar::<StakeHistory, S>(&self.state, &sysvar::stake_history::id());
             cache.restore_checkpoint(
                 blob,
                 self.current_slot(),
@@ -993,8 +948,8 @@ impl ReplayDriver {
     pub fn restore_partitioned_rewards_if_active(&self) -> Result<(), String> {
         let epoch_rewards_id = sysvar::epoch_rewards::id();
         let epoch_rewards = self
-            .store
-            .get(&epoch_rewards_id)
+            .state
+            .load_account(&epoch_rewards_id)
             .map_err(|error| format!("read EpochRewards sysvar: {error}"))?
             .map(|account| {
                 bincode::deserialize::<EpochRewards>(account.account.data())
@@ -1228,7 +1183,7 @@ impl ReplayDriver {
             return Ok(false);
         };
         let (feature_set, pending_features) =
-            features::active_feature_set_with_pending(&self.store, boundary_slot, true);
+            features::active_feature_set_with_pending(&self.state, boundary_slot, true);
         // `active_feature_set_with_pending` includes gates activating at this
         // boundary, so one check covers both pending and already-active
         // Alpenglow. It is the sole feature scope limit; every Tower-era
@@ -1279,11 +1234,17 @@ impl ReplayDriver {
             } else {
                 vote_accounts.clone()
             };
-        let publish_epoch = self
+        let catalog_missing = self
             .epoch_stake_catalog
             .get(leader_schedule_epoch)
             .is_none();
-        if publish_epoch {
+        let publish_epoch = catalog_missing
+            || self
+                .generated_uninstalled_epochs
+                .lock()
+                .unwrap()
+                .contains(&leader_schedule_epoch);
+        if catalog_missing {
             let frozen_vote_accounts = boundary_vote_accounts
                 .iter()
                 .map(|(&pubkey, (stake, vote_account))| {
@@ -1301,6 +1262,10 @@ impl ReplayDriver {
                          {boundary_slot}: {error}"
                     )
                 })?;
+            self.generated_uninstalled_epochs
+                .lock()
+                .unwrap()
+                .insert(leader_schedule_epoch);
         }
         // Agave `current_epoch_stakes()`: the unconditional `epoch + 1` read
         // (bank.rs:5277-5284). After a successful publication of the
@@ -1314,23 +1279,36 @@ impl ReplayDriver {
                  epoch {leader_schedule_epoch}"
             ));
         };
-        cache.activate_epoch(new_epoch, stake_history, vote_accounts, delegated_stakes);
-        let svm_feature_set = feature_set.runtime_features();
+        let child_stakes_cache = Arc::new(cache.fork());
+        child_stakes_cache.activate_epoch(
+            new_epoch,
+            stake_history,
+            vote_accounts,
+            delegated_stakes,
+        );
         let sanitize = derive_sanitize(&feature_set);
 
-        // Rebuild the processor's runtime environment + builtins for the new
-        // feature set (a feature activating at the boundary can change syscall
-        // registration / builtin gating). The write lock is safe here: the feed
-        // calls this between slots, with no group executing.
-        let (environment, compute_budget) = build_runtime(&svm_feature_set);
-        {
-            let mut proc = self.processor.write().unwrap();
-            proc.program_runtime_environment = environment;
-            proc.set_execution_cost(compute_budget.to_cost());
-            register_builtins(&proc, &feature_set);
-        }
+        self.executor
+            .begin_epoch_transition(
+                &EpochExecutionConfig::new(
+                    new_epoch,
+                    svm_stakes.clone(),
+                    feature_activations(&feature_set),
+                    rent.clone(),
+                )
+                .expect("validated replay epoch execution config"),
+            )
+            .map_err(|error| format!("configure executor epoch {new_epoch}: {error}"))?;
 
-        // Update replay-side BANK epoch stakes, reseed the WS1 vote-timestamp map
+        let parent_bankhash = lock_recover(&self.bankhash).clone();
+        let parent_sysvars = self.sysvars.lock().unwrap().clone();
+        let parent_reward_status = self.reward_status.lock().unwrap().clone();
+        let parent_capitalization = self.capitalization();
+        let parent_block_height = self.block_height();
+        let parent_recent_blockhashes = self.recent_blockhashes.lock().unwrap().clone();
+
+        // Update the child BANK epoch inputs used while evaluating the boundary.
+        // The complete parent snapshot above is restored if logical apply fails.
         // for that vote set, and extend the fee-recipient leader map. The SVM
         // context remains deliberately distinct below.
         {
@@ -1339,7 +1317,7 @@ impl ReplayDriver {
                 .iter()
                 .map(|(vote_pubkey, stake)| (*vote_pubkey, (*stake, ())))
                 .collect();
-            let vote_timestamps = seed_vote_timestamps(&self.store, &epoch_stakes);
+            let vote_timestamps = seed_vote_timestamps(&self.state, &epoch_stakes);
             let mut bh = lock_recover(&self.bankhash);
             bh.epoch_stakes = epoch_stakes;
             bh.vote_timestamps = vote_timestamps;
@@ -1361,7 +1339,6 @@ impl ReplayDriver {
         let ctx = EpochContext {
             epoch: new_epoch,
             feature_set: Arc::new(feature_set),
-            svm_feature_set,
             sanitize: Arc::new(sanitize),
             bank_stakes,
             svm_stakes,
@@ -1372,7 +1349,17 @@ impl ReplayDriver {
             block_revenue_collectors: std::sync::OnceLock::new(),
             new_warmup_cooldown_rate_epoch,
         };
-        *self.epoch.write().unwrap() = Arc::new(ctx);
+        *self.pending_epoch.lock().unwrap() = Some(PendingEpochTransition {
+            context: Arc::new(ctx),
+            stakes_cache: child_stakes_cache,
+            parent_bankhash,
+            parent_sysvars,
+            parent_reward_status,
+            parent_capitalization,
+            parent_block_height,
+            parent_recent_blockhashes,
+            generated_epoch: publish_epoch.then_some(leader_schedule_epoch),
+        });
 
         // Now that replay understands the epoch, let its shreds verify.
         source.extend_sigverify(new_epoch);
@@ -1392,7 +1379,14 @@ impl ReplayDriver {
     /// concurrent handler-thread executes never contend on the epoch lock; the
     /// boundary swap takes the write lock between slots.
     fn epoch_ctx(&self) -> Arc<EpochContext> {
-        self.epoch.read().unwrap().clone()
+        if let Some(pending) = self.pending_epoch.lock().unwrap().as_ref() {
+            return pending.context.clone();
+        }
+        rw_read_recover(&self.epoch).clone()
+    }
+
+    fn installed_epoch_ctx(&self) -> Arc<EpochContext> {
+        rw_read_recover(&self.epoch).clone()
     }
 
     fn new_warmup_cooldown_rate_epoch(&self) -> Option<Epoch> {
@@ -1432,25 +1426,242 @@ impl ReplayDriver {
     /// epoch. The feed then runs boundary preflight and either advances exactly
     /// once for the selected produced child or clean-halts before taking it.
     pub fn epoch_beyond_support(&self, slot: Slot) -> Option<u64> {
+        let _publication = rw_read_recover(&self.publication);
         let epoch = self.epoch_schedule.get_epoch(slot);
-        (epoch > self.epoch_ctx().epoch).then_some(epoch)
-    }
-
-    /// Build an ALT loader for `slot` (== agave's `ancestors.max_slot()`),
-    /// snapshotting the current SlotHashes sysvar (synthesized by `prepare_slot`)
-    /// so the table activation/cooldown checks see the right slot state. Built
-    /// once per slot; the `Arc<SlotHashes>` makes per-tx clones cheap.
-    pub fn address_loader(&self, slot: Slot) -> StoreAddressLoader {
-        let slot_hashes = Arc::new(self.sysvars.lock().unwrap().slot_hashes_snapshot());
-        StoreAddressLoader::new(self.store.clone(), slot, slot_hashes)
+        (epoch > self.installed_epoch_ctx().epoch).then_some(epoch)
     }
 
     pub fn current_slot(&self) -> Slot {
-        self.slot.load(Ordering::Relaxed)
+        let _publication = rw_read_recover(&self.publication);
+        self.state.frontier()
     }
 
-    pub fn set_slot(&self, slot: Slot) {
-        self.slot.store(slot, Ordering::Relaxed);
+    pub(crate) fn mark_terminal(&self) {
+        self.lineage_state
+            .store(LINEAGE_TERMINAL, Ordering::Release);
+    }
+
+    pub(crate) fn acknowledge_applied(&self) {
+        lock_recover(&self.child).take();
+        self.executor.retire_rollback();
+        if self
+            .lineage_state
+            .compare_exchange(
+                LINEAGE_APPLIED,
+                LINEAGE_READY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            self.mark_terminal();
+        }
+    }
+
+    pub(crate) fn reserve_child(&self) -> Result<(), ReserveChildError> {
+        match self.lineage_state.compare_exchange(
+            LINEAGE_READY,
+            LINEAGE_EXECUTING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {}
+            Err(LINEAGE_EXECUTING) => return Err(ReserveChildError::Executing),
+            Err(LINEAGE_APPLIED) => return Err(ReserveChildError::Applied),
+            Err(_) => return Err(ReserveChildError::Terminal),
+        }
+
+        let mut reservation = ReservationGuard {
+            driver: self,
+            armed: true,
+        };
+        self.executor.retire_rollback();
+
+        let pending = lock_recover(&self.pending_epoch);
+        let (bankhash, sysvars, reward_status, capitalization, block_height, recent_blockhashes) =
+            if let Some(pending) = pending.as_ref() {
+                (
+                    pending.parent_bankhash.clone(),
+                    pending.parent_sysvars.clone(),
+                    pending.parent_reward_status.clone(),
+                    pending.parent_capitalization,
+                    pending.parent_block_height,
+                    pending.parent_recent_blockhashes.clone(),
+                )
+            } else {
+                (
+                    lock_recover(&self.bankhash).clone(),
+                    lock_recover(&self.sysvars).clone(),
+                    lock_recover(&self.reward_status).clone(),
+                    self.capitalization(),
+                    self.block_height(),
+                    lock_recover(&self.recent_blockhashes).clone(),
+                )
+            };
+        let stakes_cache = self
+            .stakes_cache
+            .as_ref()
+            .filter(|_| self.stakes_cache_ready.load(Ordering::Acquire))
+            .map(|cache| cache.fork());
+        let child_stakes = pending
+            .as_ref()
+            .map(|pending| pending.stakes_cache.clone())
+            .or_else(|| stakes_cache.as_ref().map(|cache| Arc::new(cache.fork())));
+        drop(pending);
+        *lock_recover(&self.child) = Some(ChildTransaction {
+            rollback: ChildRollback {
+                bankhash,
+                sysvars,
+                reward_status,
+                capitalization,
+                block_height,
+                recent_blockhashes,
+                epoch: self.installed_epoch_ctx(),
+                stakes_cache,
+                generated_uninstalled_epochs: self
+                    .generated_uninstalled_epochs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            },
+            stakes_cache: child_stakes,
+            install_stakes_cache: None,
+            install_epoch: None,
+            installed_generated_epoch: None,
+        });
+        reservation.armed = false;
+        Ok(())
+    }
+
+    pub(crate) fn install_and_apply_current_slot(
+        &self,
+        slot: Slot,
+        checkpoint: &mut ReplayCheckpoint,
+    ) -> Result<(), ReplayStateError> {
+        let _publication = rw_write_recover(&self.publication);
+        let update = self.current_slot_state.update();
+        let stake_updates = self.current_slot_state.take_stake_updates();
+        let mut child_guard = lock_recover(&self.child);
+        let child = child_guard
+            .as_mut()
+            .expect("executing lineage must own a child transaction");
+        if let Some(cache) = &child.stakes_cache {
+            for (pubkey, account) in stake_updates {
+                cache.check_and_store(
+                    &pubkey,
+                    &account,
+                    self.epoch_ctx().new_warmup_cooldown_rate_epoch,
+                );
+            }
+            child.install_stakes_cache = Some(cache.fork());
+            checkpoint
+                .sections
+                .insert(
+                    CheckpointSection::new(
+                        crate::stakes::CHECKPOINT_SECTION,
+                        cache.checkpoint_blob(slot),
+                    )
+                    .expect("fixed replay-stakes checkpoint section is valid"),
+                )
+                .expect("replay checkpoint section names and bounds are valid");
+        }
+        if let Some(pending) = lock_recover(&self.pending_epoch).take() {
+            child.install_epoch = Some(pending.context);
+            child.installed_generated_epoch = pending.generated_epoch;
+        }
+
+        // Install rollback-capable companion lineage before the logical state.
+        // ReplayState::apply_block is the final fallible operation, so a failure
+        // can restore every companion while the parent state remains untouched.
+        // The publication barrier prevents readers from observing the temporary
+        // installed-child/state-parent combination.
+        if let (Some(cache), Some(install)) =
+            (&self.stakes_cache, child.install_stakes_cache.take())
+        {
+            cache.install(install);
+        }
+        if let Some(epoch) = child.install_epoch.take() {
+            *rw_write_recover(&self.epoch) = epoch;
+        }
+        if let Some(epoch) = child.installed_generated_epoch.take() {
+            lock_recover(&self.generated_uninstalled_epochs).remove(&epoch);
+        }
+        self.executor.install_child();
+
+        #[cfg(test)]
+        {
+            if let Some(hook) = lock_recover(&self.post_install_hook).take() {
+                hook();
+            }
+        }
+        #[cfg(test)]
+        let injected_failure = self.fail_after_install.swap(false, Ordering::AcqRel);
+        #[cfg(not(test))]
+        let injected_failure = false;
+        let result = if injected_failure {
+            Err(ReplayStateError::Invariant(
+                "injected post-install publication failure".to_string(),
+            ))
+        } else {
+            self.state.apply_block(&update)
+        };
+        if let Err(error) = result {
+            drop(child_guard);
+            self.rollback_current_slot();
+            return Err(error);
+        }
+
+        // No fallible work or callback follows the all-or-nothing state apply.
+        // Release publishes state and all companion lineage as one driver view.
+        self.lineage_state.store(LINEAGE_APPLIED, Ordering::Release);
+        Ok(())
+    }
+
+    fn rollback_current_slot(&self) {
+        if let Some(child) = lock_recover(&self.child).take() {
+            *lock_recover(&self.bankhash) = child.rollback.bankhash;
+            *lock_recover(&self.sysvars) = child.rollback.sysvars;
+            *lock_recover(&self.reward_status) = child.rollback.reward_status;
+            self.capitalization
+                .store(child.rollback.capitalization, Ordering::Relaxed);
+            self.block_height
+                .store(child.rollback.block_height, Ordering::Relaxed);
+            *lock_recover(&self.recent_blockhashes) = child.rollback.recent_blockhashes;
+            *rw_write_recover(&self.epoch) = child.rollback.epoch;
+            if let (Some(cache), Some(parent)) = (&self.stakes_cache, child.rollback.stakes_cache) {
+                cache.install(parent);
+            }
+            *lock_recover(&self.generated_uninstalled_epochs) =
+                child.rollback.generated_uninstalled_epochs;
+            self.executor.rollback_child();
+        } else if let Some(pending) = lock_recover(&self.pending_epoch).take() {
+            *lock_recover(&self.bankhash) = pending.parent_bankhash;
+            *lock_recover(&self.sysvars) = pending.parent_sysvars;
+            *lock_recover(&self.reward_status) = pending.parent_reward_status;
+            self.capitalization
+                .store(pending.parent_capitalization, Ordering::Relaxed);
+            self.block_height
+                .store(pending.parent_block_height, Ordering::Relaxed);
+            *lock_recover(&self.recent_blockhashes) = pending.parent_recent_blockhashes;
+            self.executor.rollback_child();
+        }
+        lock_recover(&self.pending_epoch).take();
+        self.current_slot_state.abort();
+    }
+
+    pub(crate) fn abort_current_slot(&self) {
+        let _publication = rw_write_recover(&self.publication);
+        self.rollback_current_slot();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_post_install_failure(&self) {
+        self.fail_after_install.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_post_install_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *lock_recover(&self.post_install_hook) = Some(Box::new(hook));
     }
 
     /// The bank hash at the chain head (highest chained slot), so the feed seeds
@@ -1472,7 +1683,7 @@ impl ReplayDriver {
     /// DUPLICATE_THRESHOLD check. This deliberately does not use Agave's
     /// leader-schedule-epoch `current_epoch_stakes()` SVM context.
     pub fn epoch_stake_weights(&self) -> (HashMap<Pubkey, u64>, u64) {
-        let ec = self.epoch_ctx();
+        let ec = self.installed_epoch_ctx();
         (
             ec.bank_stakes.stakes().as_ref().clone(),
             ec.bank_stakes.total_stake().get(),
@@ -1487,18 +1698,22 @@ impl ReplayDriver {
     /// advance the SVM processor to this slot, and refresh the sysvar cache —
     /// BEFORE the slot's transactions execute (mirrors agave's
     /// `prepare_for_block_execution` / sysvar updates in `new_from_parent`).
-    pub fn prepare_slot(&self, slot: Slot, parent_slot: Slot) -> Result<(), OverlayError> {
+    pub fn prepare_slot(
+        &self,
+        slot: Slot,
+        parent_slot: Slot,
+    ) -> Result<SlotExecutionConfig, ReplayStateError> {
+        self.current_slot_state.begin(parent_slot, slot);
         self.begin_slot();
         let epoch = self.epoch_schedule.get_epoch(slot);
         let parent_epoch = self.epoch_schedule.get_epoch(parent_slot);
 
         // Agave constructs the child processor at (slot, epoch) before any
         // boundary transition or bank-construction account write.
-        {
-            let mut guard = self.processor.write().unwrap();
-            let advanced = guard.new_from(slot, epoch);
-            *guard = advanced;
-        }
+        let slot_config = self.slot_execution_config(slot, parent_slot, epoch);
+        self.executor
+            .begin_slot_transition(&slot_config)
+            .unwrap_or_else(|error| panic!("configure transaction executor slot {slot}: {error}"));
 
         // Epoch-boundary partitioned rewards (agave `process_new_epoch`'s
         // `begin_partitioned_rewards` + `distribute_partitioned_epoch_rewards`, run
@@ -1547,7 +1762,7 @@ impl ReplayDriver {
         self.apply_writes(slot, vec![clock], None)?;
         self.update_last_restart_slot(slot)?;
         self.refresh_sysvar_cache();
-        Ok(())
+        Ok(slot_config)
     }
 
     fn begin_slot(&self) {
@@ -1575,11 +1790,11 @@ impl ReplayDriver {
     /// (bank.rs:5605-5610) is covered structurally: `advance_epoch` rebuilt
     /// sanitize state via `derive_sanitize(post-activation feature_set)`,
     /// whose `ReservedAccountKeys::update_active_set` is the same call.
-    fn apply_new_feature_activations(&self, slot: Slot) -> Result<(), OverlayError> {
+    fn apply_new_feature_activations(&self, slot: Slot) -> Result<(), ReplayStateError> {
         // Recompute the pending set from the store (identical to the
         // `advance_epoch` preflight's — nothing writes between the preflight
         // and the boundary block's prepare).
-        let (_, pending) = features::active_feature_set_with_pending(&self.store, slot, true);
+        let (_, pending) = features::active_feature_set_with_pending(&self.state, slot, true);
         if pending.is_empty() {
             return Ok(());
         }
@@ -1595,7 +1810,7 @@ impl ReplayDriver {
             // agave bank.rs:5593-5602 verbatim: a missing or unparseable gate
             // account is skipped (tolerant), and the write lands only if the
             // serialized Feature fits the existing account data.
-            if let Some(overlay) = self.store.get(feature_id)? {
+            if let Some(overlay) = self.current_slot_state.get(feature_id)? {
                 let mut account = overlay.account;
                 if let Some(mut feature) =
                     solana_feature_gate_interface::state::from_account(&account)
@@ -1624,7 +1839,7 @@ impl ReplayDriver {
             let ec = self.epoch_ctx();
             let id = sysvar::rent::id();
             let template = self
-                .store
+                .current_slot_state
                 .get(&id)?
                 .unwrap_or_else(|| panic!("required Rent sysvar {id} is absent"))
                 .account;
@@ -1676,7 +1891,10 @@ impl ReplayDriver {
             if let Some(feature_id) = builtin.enable_feature_id
                 && pending.contains(&feature_id)
             {
-                let existing = self.store.get(&builtin.program_id)?.map(|o| o.account);
+                let existing = self
+                    .current_slot_state
+                    .get(&builtin.program_id)?
+                    .map(|o| o.account);
                 let genuine = existing
                     .as_ref()
                     .is_some_and(|a| solana_sdk_ids::native_loader::check_id(a.owner()));
@@ -1804,7 +2022,7 @@ impl ReplayDriver {
             slot,
             "core-BPF builtin migration"
         );
-        let reader = MigrationStoreReader(&self.store);
+        let reader = MigrationStoreReader(&self.current_slot_state);
         let target = mig::TargetBuiltin::new_checked(
             &reader,
             builtin_program_id,
@@ -1864,13 +2082,11 @@ impl ReplayDriver {
         });
         // Remove the built-in from the processor's builtin registry
         // (mod.rs:305-310).
-        self.processor
-            .read()
-            .unwrap()
-            .builtin_program_ids
-            .write()
-            .unwrap()
-            .remove(&target.program_address);
+        self.executor
+            .remove_builtin_program(&target.program_address)
+            .map_err(|error| {
+                crate::core_bpf_migration::CoreBpfMigrationError::Executor(error.to_string())
+            })?;
         Ok(())
     }
 
@@ -1885,7 +2101,7 @@ impl ReplayDriver {
     ) -> Result<(), crate::core_bpf_migration::CoreBpfMigrationError> {
         use crate::core_bpf_migration as mig;
         tracing::info!(name = datapoint_name, slot, "core-BPF program upgrade");
-        let reader = MigrationStoreReader(&self.store);
+        let reader = MigrationStoreReader(&self.current_slot_state);
         let target = mig::TargetCoreBpf::new_checked(&reader, core_bpf_program_address)?;
         let source = mig::SourceBuffer::new_checked(&reader, source_buffer_address)?;
         let ec = self.epoch_ctx();
@@ -1935,7 +2151,7 @@ impl ReplayDriver {
     ) -> Result<(), crate::core_bpf_migration::CoreBpfMigrationError> {
         use crate::core_bpf_migration as mig;
         tracing::info!(slot, "loader-v2 → loader-v3 program replacement");
-        let reader = MigrationStoreReader(&self.store);
+        let reader = MigrationStoreReader(&self.current_slot_state);
         let target =
             mig::TargetBpfV2::new_checked(&reader, loader_v2_bpf_program_address, allow_prefunded)?;
         let source = mig::SourceBuffer::new_checked(&reader, source_buffer_address)?;
@@ -2015,101 +2231,35 @@ impl ReplayDriver {
         slot: Slot,
         program_id: &Pubkey,
         programdata: &[u8],
-    ) -> Result<(), InstructionError> {
+    ) -> Result<(), crate::core_bpf_migration::CoreBpfMigrationError> {
         let data_len = programdata.len();
         let programdata_metadata_size = UpgradeableLoaderState::size_of_programdata_metadata();
         let elf = &programdata[programdata_metadata_size..];
-        // Set up the batch cache as if processing a new transaction batch
-        // (mod.rs:140-145).
-        let mut program_cache_for_tx_batch = ProgramCacheForTxBatch::new(slot);
-        let proc = self.processor.read().unwrap();
-        // agave: `program_runtime_environment_for_epoch(epoch)` — with no
-        // staged upcoming-epoch environment it falls back to the CURRENT
-        // environment (transaction_processor.rs:379-385), which bm rebuilt for
-        // the post-activation epoch in `advance_epoch`.
-        let program_runtime_environment =
-            ProgramRuntimeEnvironment::clone(&proc.program_runtime_environment);
-        {
-            // agave: `self.compute_budget().unwrap_or(new_with_defaults(false))`
-            // (mod.rs:151-155) — the runtime-config override is None on a
-            // validator; the fallback hardcodes `simd_0268_active = false`.
-            let compute_budget = ComputeBudget::new_with_defaults(false);
-            let mut sysvar_cache = SysvarCache::default();
-            sysvar_cache.fill_missing_entries(|pubkey, set_sysvar| match self.store.get(pubkey) {
-                Ok(Some(overlay)) => set_sysvar(overlay.account.data()),
-                Ok(None) => {}
-                Err(error) => panic!(
-                    "fatal store error reading sysvar {pubkey} for migration deploy: {error}"
-                ),
-            });
-            let ec = self.epoch_ctx();
-            let mut dummy_transaction_context = TransactionContext::new(
-                vec![],
-                ec.rent.clone(),
-                compute_budget.max_instruction_stack_depth,
-                compute_budget.max_instruction_trace_length,
-                1,
-            );
-            struct MockCallback {}
-            impl InvokeContextCallback for MockCallback {}
-            let program_runtime_environments = ProgramRuntimeEnvironments::new(
-                ProgramRuntimeEnvironment::clone(&program_runtime_environment),
-                ProgramRuntimeEnvironment::clone(&program_runtime_environment),
-            );
-            let mut dummy_invoke_context = InvokeContext::new(
-                &mut dummy_transaction_context,
-                &mut program_cache_for_tx_batch,
-                EnvironmentConfig::new(
-                    Hash::default(),
-                    0,
-                    false,
-                    &MockCallback {},
-                    // agave recomputes `self.feature_set.runtime_features()`
-                    // (mod.rs:173); `ec.svm_feature_set` is that exact value.
-                    &ec.svm_feature_set,
-                    &program_runtime_environments,
-                    &sysvar_cache,
-                ),
-                None,
-                compute_budget.to_budget(),
-                compute_budget.to_cost(),
-            );
-            let mut load_program_metrics = LoadProgramMetrics::default();
-            deploy_program(
-                dummy_invoke_context.get_log_collector(),
-                &mut load_program_metrics,
-                dummy_invoke_context.program_cache_for_tx_batch,
-                ProgramRuntimeEnvironment::clone(&program_runtime_environment),
-                // explicitly continue to allow v0/v1/v2 for core migrations
-                // (mod.rs:201).
-                false,
-                program_id,
-                &solana_sdk_ids::bpf_loader_upgradeable::id(),
-                // Cache-entry size = program account + program data account
-                // (mod.rs:204-206).
-                UpgradeableLoaderState::size_of_program().saturating_add(data_len),
-                elf,
-                slot,
-            )?;
-            load_program_metrics.submit_datapoint(&mut dummy_invoke_context.timings);
-        }
-        // Propagate the modified entries into the active cache (mod.rs:213-223).
-        proc.global_program_cache.write().unwrap().merge(
-            &proc.program_runtime_environment,
-            slot,
-            &program_cache_for_tx_batch.drain_modified_entries(),
-        );
-        Ok(())
+        self.executor
+            .deploy_program(
+                ProgramDeployment {
+                    slot,
+                    program_id: *program_id,
+                    loader: solana_sdk_ids::bpf_loader_upgradeable::id(),
+                    account_size: UpgradeableLoaderState::size_of_program()
+                        .saturating_add(data_len),
+                    elf,
+                },
+                &self.current_slot_state,
+            )
+            .map_err(|error| {
+                crate::core_bpf_migration::CoreBpfMigrationError::Executor(error.to_string())
+            })
     }
 
-    fn write_stake_history(&self, slot: Slot) -> Result<(), OverlayError> {
+    fn write_stake_history(&self, slot: Slot) -> Result<(), ReplayStateError> {
         let cache = self
             .ready_stakes_cache()
             .expect("epoch boundary requires a restored replay stake cache");
         let history = cache.history();
         let id = sysvar::stake_history::id();
         let template = self
-            .store
+            .current_slot_state
             .get(&id)?
             .unwrap_or_else(|| panic!("required StakeHistory sysvar {id} is absent"))
             .account;
@@ -2137,9 +2287,9 @@ impl ReplayDriver {
     /// Agave `Bank::update_last_restart_slot` (bank.rs:2314-2347): run for
     /// every bank and write only when the greatest registered fork at or below
     /// this slot differs from the stored sysvar value.
-    fn update_last_restart_slot(&self, slot: Slot) -> Result<(), OverlayError> {
+    fn update_last_restart_slot(&self, slot: Slot) -> Result<(), ReplayStateError> {
         let id = sysvar::last_restart_slot::id();
-        let current_account = self.store.get(&id)?.map(|entry| entry.account);
+        let current_account = self.current_slot_state.get(&id)?.map(|entry| entry.account);
         let current_last_restart_slot = current_account
             .as_ref()
             .and_then(|account| bincode::deserialize::<LastRestartSlot>(account.data()).ok())
@@ -2210,7 +2360,7 @@ impl ReplayDriver {
         &self,
         slot: Slot,
         vote_accounts: &ReplayVoteAccounts,
-    ) -> Result<(), OverlayError> {
+    ) -> Result<(), ReplayStateError> {
         let feature_set = &self.epoch_ctx().feature_set;
         if !feature_set.is_active(&agave_feature_set::alpenglow::id())
             || !feature_set.is_active(&agave_feature_set::validator_admission_ticket::id())
@@ -2223,7 +2373,7 @@ impl ReplayDriver {
         let mut total_vat = 0u64;
         for vote_pubkey in vote_accounts.keys() {
             let mut account = self
-                .store
+                .current_slot_state
                 .get(vote_pubkey)?
                 .unwrap_or_else(|| panic!("VAT-selected vote account {vote_pubkey} is missing"))
                 .account;
@@ -2239,7 +2389,7 @@ impl ReplayDriver {
 
         let incinerator_id = incinerator::id();
         let mut incinerator_account = self
-            .store
+            .current_slot_state
             .get(&incinerator_id)?
             .map(|entry| entry.account)
             .unwrap_or_default();
@@ -2262,7 +2412,13 @@ impl ReplayDriver {
     /// `create_account` (bincode-serialize into a zero-filled buffer, sysvar
     /// owner, lamports = `max(rent_min(len), inherited)`).
     fn build_epoch_rewards_account(&self, epoch_rewards: &EpochRewards) -> AccountSharedData {
-        let template = read_sysvar_account(&self.store, &sysvar::epoch_rewards::id());
+        let id = sysvar::epoch_rewards::id();
+        let template = self
+            .current_slot_state
+            .get(&id)
+            .unwrap_or_else(|error| panic!("read EpochRewards sysvar {id}: {error}"))
+            .map(|account| account.account)
+            .unwrap_or_default();
         crate::sysvars::sysvar_account(
             &template,
             epoch_rewards,
@@ -2285,7 +2441,7 @@ impl ReplayDriver {
         rewarded_epoch: u64,
         boundary_slot: Slot,
         distribution_vote_accounts: &ReplayVoteAccounts,
-    ) -> Result<(), OverlayError> {
+    ) -> Result<(), ReplayStateError> {
         use crate::rewards::{
             self, ActiveRewards, DelegatedVoteState, PointValue, RewardStatus, StakeRewardItem,
         };
@@ -2504,7 +2660,11 @@ impl ReplayDriver {
             // Agave deliberately reloads the CURRENT commission destination
             // after epoch-stake generation (and possible VAT writes) instead of
             // storing the earlier reward-calculation snapshot.
-            let Some(mut acct) = self.store.get(vote_pubkey)?.map(|entry| entry.account) else {
+            let Some(mut acct) = self
+                .current_slot_state
+                .get(vote_pubkey)?
+                .map(|entry| entry.account)
+            else {
                 continue;
             };
             if acct.checked_add_lamports(*commission).is_err() {
@@ -2577,7 +2737,7 @@ impl ReplayDriver {
         };
         let epoch_rewards_id = sysvar::epoch_rewards::id();
         let old_epoch_rewards_lamports = self
-            .store
+            .current_slot_state
             .get(&epoch_rewards_id)?
             .map(|account| account.account.lamports())
             .unwrap_or(0);
@@ -2617,7 +2777,7 @@ impl ReplayDriver {
     /// agave `distribute_partitioned_epoch_rewards` (`distribution.rs:45`): each
     /// block after the boundary, pay one partition of stake accounts (indexed by
     /// block height), advance the sysvar, and on the last block deactivate it.
-    fn distribute_partitioned_epoch_rewards(&self, slot: Slot) -> Result<(), OverlayError> {
+    fn distribute_partitioned_epoch_rewards(&self, slot: Slot) -> Result<(), ReplayStateError> {
         use crate::rewards::{self, RewardStatus};
 
         let mut guard = self.reward_status.lock().unwrap();
@@ -2800,40 +2960,23 @@ impl ReplayDriver {
     }
 
     pub fn refresh_sysvar_cache(&self) {
-        let ec = self.epoch_ctx();
-        let cb = StoreCallback::new(
-            self.store.clone(),
-            ec.feature_set.clone(),
-            ec.svm_stakes.clone(),
-        );
-        let processor = self.processor.read().unwrap();
-        processor.reset_sysvar_cache();
-        processor.fill_missing_sysvar_cache_entries(&cb);
+        self.executor
+            .refresh_sysvar_cache(&self.current_slot_state)
+            .unwrap_or_else(|error| panic!("refresh transaction executor sysvars: {error}"));
     }
 
-    /// Whether SIMD-83 (`relax_intrabatch_account_locks`) is active at this
-    /// replay slot. When active, two transactions in the SAME entry may
-    /// read/write or write/write the same account (agave
-    /// `accounts.rs::lock_accounts` skips the intra-batch `AccountInUse` check),
-    /// and the SVM sequences them in order via its in-batch `AccountLoader`
-    /// cache. The feed's intra-entry conflict guard must therefore not reject
-    /// such entries when this is on.
-    pub(crate) fn relax_intrabatch_locks(&self) -> bool {
-        self.epoch_ctx()
-            .feature_set
-            .is_active(&relax_intrabatch_account_locks::id())
-    }
-
-    /// Snapshot the slot's execution constants once, to share across a group's
-    /// parallel `execute_entry` calls. The blockhash window only changes at slot
-    /// freeze, so this is stable for the whole slot's execution.
-    pub(crate) fn slot_exec_env(&self) -> SlotExecEnv {
+    fn slot_execution_config(
+        &self,
+        slot: Slot,
+        parent_slot: Slot,
+        epoch: Epoch,
+    ) -> SlotExecutionConfig {
         // The execution blockhash is the PARENT slot's blockhash, held constant
         // for the whole slot — exactly agave's `bank.last_blockhash()` during
         // slot execution (the slot's own blockhash is registered only at the
         // boundary tick, after all batches). It seeds durable-nonce derivation
         // (`DurableNonce::from_blockhash`), so it must NOT be the per-entry hash.
-        let (exec_blockhash, recent_set) = {
+        let (exec_blockhash, recent_blockhashes) = {
             let window = self.recent_blockhashes.lock().unwrap();
             // F3: fail loud on an empty window rather than seeding a zero
             // blockhash. The window is always seeded (manifest 151-entry queue,
@@ -2843,186 +2986,45 @@ impl ReplayDriver {
             let head = *window.front().expect(
                 "blockhash-validity window is empty — cannot derive the execution blockhash",
             );
-            let set: HashSet<Hash> = window.iter().copied().collect();
-            (head, set)
+            (head, window.iter().copied().collect::<Vec<_>>())
         };
-        let next_durable_nonce = DurableNonce::from_blockhash(&exec_blockhash);
-        SlotExecEnv {
+        let effective_deployment_epoch = self.epoch_schedule.get_epoch(slot.saturating_add(1));
+        SlotExecutionConfig::new(
+            slot,
+            parent_slot,
+            epoch,
+            effective_deployment_epoch,
             exec_blockhash,
-            recent_set,
-            next_durable_nonce,
-        }
+            recent_blockhashes,
+            LAMPORTS_PER_SIGNATURE,
+        )
+        .expect("replay slot execution config must satisfy driver invariants")
     }
 
-    /// Execute one entry's transactions and collect the result, WITHOUT touching
-    /// the bank-hash accumulator or staging to the overlay. `&self`-only and
-    /// free of driver-shared mutation, so a group of mutually non-conflicting
-    /// entries can be executed concurrently (the SVM call takes a processor read
-    /// lock; account reads come from the overlay's pre-group state, which is safe
-    /// because the group's writable sets are disjoint).
+    pub(crate) fn prepare_entry(
+        &self,
+        slot: &SlotExecutionConfig,
+        transactions: &[VersionedTransaction],
+    ) -> Result<E::PreparedEntry, BoxedExecutorError> {
+        self.executor
+            .prepare_entry(
+                crate::ports::PrepareEntry { slot, transactions },
+                &self.current_slot_state,
+            )
+            .map_err(|error| Box::new(error) as BoxedExecutorError)
+    }
+
     pub(crate) fn execute_entry(
         &self,
-        env: &SlotExecEnv,
-        slot: Slot,
-        txs: &[SanitizedTransaction],
-    ) -> Result<EntryExec, OverlayError> {
-        let ec = self.epoch_ctx();
-        let cb = StoreCallback::new(
-            self.store.clone(),
-            ec.feature_set.clone(),
-            ec.svm_stakes.clone(),
-        );
-
-        // F3: every field set explicitly (no `..Default::default()` on a
-        // protocol-execution config) so a new SVM field fails the build and forces
-        // a review instead of silently taking a default. Values match agave's
-        // startup block replay.
-        let config = TransactionProcessingConfig {
-            // No simulation account overrides during replay.
-            account_overrides: None,
-            // Agave's BankForks enables this during startup replay above the
-            // snapshot root; bm's single-fork replay is always in that mode.
-            check_program_deployment_slot: true,
-            // Replay does not record logs.
-            log_messages_bytes_limit: None,
-            // Agave replay uses false (`runtime/src/bank.rs:4164`): failed
-            // cooperative program-cache assignment retries loading instead of
-            // failing the transaction as the banking path may.
-            limit_to_load_programs: false,
-            recording_config: ExecutionRecordingConfig {
-                enable_log_recording: false,
-                enable_return_data_recording: false,
-                enable_cpi_recording: false,
-                enable_transaction_balance_recording: false,
-            },
-            // A block commits its processed txs including fees-only failures;
-            // agave replay does NOT drop-on-failure or all-or-nothing the batch.
-            drop_on_failure: false,
-            all_or_nothing: false,
-            // Leader-side durable-nonce size filter; agave: "must not be enabled
-            // for replay".
-            strict_nonce_size_check: false,
-        };
-
-        // Real per-tx fee + compute-budget limits, so the payer is debited the
-        // exact fee a validator charges (base signature fee + ceil priority fee)
-        // and the loaded-accounts/CU budget gates execution identically. A
-        // malformed compute-budget instruction set yields Err, dropping the tx
-        // (not processed) exactly as agave's check does.
-        let check_start = Instant::now();
-        // `ec` is hoisted once per entry — check_result previously re-acquired
-        // the epoch RwLock + Arc-bumped per transaction.
-        let check_results: Vec<TransactionCheckResult> = txs
-            .iter()
-            .map(|tx| self.check_result(&ec, tx, &env.recent_set, &env.next_durable_nonce))
-            .collect();
-        let check_ns = elapsed_ns(check_start);
-
-        let svm_start = Instant::now();
-        let output = {
-            let processor = self.processor.read().unwrap();
-            let effective_epoch_of_deployments = self
-                .epoch_schedule
-                .get_epoch(slot.saturating_add(DELAY_VISIBILITY_SLOT_OFFSET));
-            let environment = TransactionProcessingEnvironment {
-                blockhash: env.exec_blockhash,
-                blockhash_lamports_per_signature: LAMPORTS_PER_SIGNATURE,
-                // bm replays pre-alpenglow mainnet history; agave derives this
-                // from `get_alpenglow_genesis_certificate().is_some()`, false here.
-                alpenglow_migration_succeeded: false,
-                epoch_total_stake: ec.svm_stakes.total_stake().get(),
-                feature_set: ec.svm_feature_set,
-                // agave 4.1: one paired execution+deployment env, mirroring
-                // Bank::load_and_execute_transactions.
-                program_runtime_environments: ProgramRuntimeEnvironments::new(
-                    processor.program_runtime_environment.clone(),
-                    processor.program_runtime_environment_for_epoch(effective_epoch_of_deployments),
-                ),
-                rent: ec.rent.clone(),
-            };
-            processor.load_and_execute_sanitized_transactions(
-                &cb,
-                txs,
-                check_results,
-                &environment,
-                &config,
+        slot: &SlotExecutionConfig,
+        prepared: &E::PreparedEntry,
+    ) -> Result<EntryEffects, BoxedExecutorError> {
+        self.executor
+            .execute_entry(
+                crate::ports::ExecuteEntry { slot, prepared },
+                &self.current_slot_state,
             )
-        };
-        let svm_ns = elapsed_ns(svm_start);
-
-        // Collect signature count + fees + writes over PROCESSED transactions
-        // (agave keys this on `Ok` results — executed plus fees-only, both
-        // fee-paying). signature_count uses only transaction signatures
-        // (precompile sigs excluded), matching `hash_internal_state`. Writes
-        // dedup per pubkey in tx order (last writable wins). No shared-state
-        // mutation here — folding into the bank hash + staging happens in
-        // `commit_group`.
-        let collect_start = Instant::now();
-        let mut signature_count: u64 = 0;
-        let mut transaction_fee: u64 = 0;
-        let mut prioritization_fee: u64 = 0;
-        let mut writes: HashMap<Pubkey, solana_account::AccountSharedData> = HashMap::new();
-        let mut successful_tx_indices = Vec::new();
-        let mut stake_cache_updates = Vec::new();
-        for (tx_index, (tx, result)) in txs.iter().zip(output.processing_results.iter()).enumerate()
-        {
-            let Ok(processed) = result else {
-                continue;
-            };
-            signature_count = signature_count.saturating_add(tx.num_transaction_signatures());
-            let fee_details = processed.fee_details();
-            transaction_fee = transaction_fee.saturating_add(fee_details.transaction_fee());
-            prioritization_fee =
-                prioritization_fee.saturating_add(fee_details.prioritization_fee());
-            match processed {
-                ProcessedTransaction::Executed(executed) => {
-                    if executed.was_successful() {
-                        successful_tx_indices.push(tx_index);
-                        stake_cache_updates.extend(
-                            executed
-                                .loaded_transaction
-                                .accounts
-                                .iter()
-                                .take(tx.account_keys().len())
-                                .cloned(),
-                        );
-                        for (index, (pubkey, account)) in
-                            executed.loaded_transaction.accounts.iter().enumerate()
-                        {
-                            if tx.is_writable(index) {
-                                writes.insert(*pubkey, account.clone());
-                            }
-                        }
-                    } else {
-                        for (pubkey, account) in
-                            executed.loaded_transaction.rollback_accounts.iter()
-                        {
-                            writes.insert(*pubkey, account.clone());
-                        }
-                    }
-                }
-                ProcessedTransaction::FeesOnly(fees_only) => {
-                    for (pubkey, account) in fees_only.rollback_accounts.iter() {
-                        writes.insert(*pubkey, account.clone());
-                    }
-                }
-            }
-        }
-        let collect_ns = elapsed_ns(collect_start);
-
-        Ok(EntryExec {
-            writes: writes.into_iter().collect(),
-            initial_states: cb.take_initial_states(),
-            signature_count,
-            fee: FeeDetails::new(transaction_fee, prioritization_fee),
-            successful_tx_indices,
-            stake_cache_updates,
-            check_ns,
-            svm_ns,
-            load_ns: cb.load_ns.load(std::sync::atomic::Ordering::Relaxed),
-            load_count: cb.load_count.load(std::sync::atomic::Ordering::Relaxed),
-            collect_ns,
-        })
+            .map_err(|error| Box::new(error) as BoxedExecutorError)
     }
 
     /// Commit an already-executed entry on the dataflow handler that executed it:
@@ -3039,123 +3041,48 @@ impl ReplayDriver {
     pub(crate) fn commit_group(
         &self,
         slot: Slot,
-        group: Vec<EntryExec>,
-    ) -> Result<ApplyWritesProfile, OverlayError> {
+        group: Vec<EntryEffects>,
+    ) -> Result<ApplyWritesProfile, ReplayStateError> {
         {
             let mut bh = lock_recover(&self.bankhash);
             for entry in &group {
                 bh.signature_count = bh.signature_count.saturating_add(entry.signature_count);
-                bh.fee_collector.accumulate(&entry.fee);
+                bh.fee_collector.accumulate(&FeeDetails::new(
+                    entry.fees.transaction_fee,
+                    entry.fees.prioritization_fee,
+                ));
             }
         }
 
-        let stakes_cache = self.ready_stakes_cache();
         let mut profile = ApplyWritesProfile::default();
         for entry in group {
-            let applied = self.apply_writes(slot, entry.writes, Some(&entry.initial_states))?;
-            if let Some(cache) = stakes_cache {
-                for (pubkey, account) in entry.stake_cache_updates {
-                    cache.check_and_store(&pubkey, &account, self.new_warmup_cooldown_rate_epoch());
-                }
-            }
+            let writes = entry
+                .writes
+                .into_iter()
+                .map(|update| (update.pubkey, update.account))
+                .collect();
+            let initial_states = entry
+                .writable_prestates
+                .into_iter()
+                .map(|prestate| {
+                    (
+                        prestate.pubkey,
+                        prestate.account.map(|account| account.account),
+                    )
+                })
+                .collect();
+            let applied = self.apply_writes(slot, writes, Some(&initial_states))?;
+            self.current_slot_state.stage_stake_updates(
+                entry
+                    .successful_loaded_accounts
+                    .into_iter()
+                    .map(|loaded| (loaded.pubkey, loaded.account)),
+            );
             profile.ns = profile.ns.saturating_add(applied.ns);
             profile.calls = profile.calls.saturating_add(applied.calls);
             profile.staged_writes = profile.staged_writes.saturating_add(applied.staged_writes);
         }
         Ok(profile)
-    }
-
-    /// Per-tx check stage, byte-exact to agave's
-    /// `check_age_and_compute_budget_limits` + `check_transaction_age`
-    /// (runtime/src/bank/check_transactions.rs): compute-budget/fee limits, then
-    /// blockhash-age classification into normal (nonce_address=None) vs
-    /// durable-nonce (nonce_address=Some), else `BlockhashNotFound`.
-    fn check_result(
-        &self,
-        ec: &EpochContext,
-        tx: &SanitizedTransaction,
-        recent_set: &HashSet<Hash>,
-        next_durable_nonce: &DurableNonce,
-    ) -> TransactionCheckResult {
-        let limits = ComputeBudgetInstructionDetails::try_from(tx.program_instructions_iter())
-            .and_then(|details| {
-                details.sanitize_and_convert_to_compute_budget_limits(&ec.feature_set)
-            })?;
-        // agave 4.1 refactored the fee/limits derivation: `calculate_fee_details`
-        // dropped its leading bool, and the fee inputs come straight off
-        // `ComputeBudgetLimits` (no `FeeBudgetLimits` round-trip). We mirror the
-        // `else` branch of check_transactions.rs — bm has no Bank-configured
-        // compute budget, so the tx's own limits govern.
-        let prioritization_fee = limits.get_prioritization_fee();
-        let fee_details = calculate_fee_details(
-            tx,
-            LAMPORTS_PER_SIGNATURE,
-            prioritization_fee,
-            FeeFeatures::from(&*ec.feature_set),
-        );
-        let raise_cpi_limit = ec
-            .feature_set
-            .is_active(&raise_cpi_nesting_limit_to_8::id());
-        let budget_and_limits = limits.get_compute_budget_and_limits(
-            limits.loaded_accounts_bytes,
-            fee_details,
-            raise_cpi_limit,
-        );
-        let nonce_address = self.resolve_nonce(tx, recent_set, next_durable_nonce)?;
-        Ok(CheckedTransactionDetails::new(
-            nonce_address,
-            budget_and_limits,
-        ))
-    }
-
-    /// Classify a tx by blockhash age, mirroring agave `check_transaction_age`:
-    /// `None` when its recent_blockhash is a valid recent blockhash (normal tx),
-    /// `Some(nonce_address)` when it's a verifiable durable-nonce tx, else
-    /// `Err(BlockhashNotFound)` (drop — matches agave dropping a stale tx).
-    fn resolve_nonce(
-        &self,
-        tx: &SanitizedTransaction,
-        recent_set: &HashSet<Hash>,
-        next_durable_nonce: &DurableNonce,
-    ) -> Result<Option<Pubkey>, TransactionError> {
-        if recent_set.contains(tx.recent_blockhash()) {
-            return Ok(None);
-        }
-        if let Some(nonce_address) = self.check_nonce_validity(tx, next_durable_nonce) {
-            return Ok(Some(nonce_address));
-        }
-        Err(TransactionError::BlockhashNotFound)
-    }
-
-    /// Port of agave `check_nonce_transaction_validity` + `load_message_nonce_data`
-    /// (check_transactions.rs:197-226): the tx is a valid durable-nonce tx iff its
-    /// stored nonce can still advance and the on-chain nonce account verifies
-    /// against the tx's recent_blockhash. Returns the nonce account address.
-    fn check_nonce_validity(
-        &self,
-        message: &SanitizedTransaction,
-        next_durable_nonce: &DurableNonce,
-    ) -> Option<Pubkey> {
-        let nonce_is_advanceable = message.recent_blockhash() != next_durable_nonce.as_hash();
-        if !nonce_is_advanceable {
-            return None;
-        }
-        // agave 4.1's `SVMMessage::get_durable_nonce` takes no arg — it now
-        // enforces the writable-static-nonce-account requirement unconditionally
-        // (the `require_static_nonce_account` gate is permanent). Fully-qualified
-        // to select the trait method over any inherent one.
-        let nonce_address = SVMMessage::get_durable_nonce(message)?;
-        // A StoreError here is FATAL (masking it as `None` would misclassify the
-        // tx as non-nonce and diverge); a genuinely absent account returns None.
-        let nonce_account = self
-            .store
-            .get(nonce_address)
-            .unwrap_or_else(|e| {
-                panic!("fatal store error reading nonce account {nonce_address}: {e}")
-            })?
-            .account;
-        verify_nonce_account(&nonce_account, message.recent_blockhash())?;
-        Some(*nonce_address)
     }
 
     /// agave `Bank::deposit_or_burn_fee`'s SIMD-0232 collector selection
@@ -3218,7 +3145,7 @@ impl ReplayDriver {
         parent_slot: Slot,
         last_blockhash: Hash,
         pool: &rayon::ThreadPool,
-    ) -> Result<(Hash, bm_store::Checkpoint), OverlayError> {
+    ) -> Result<(Hash, ReplayCheckpoint), ReplayStateError> {
         // Register this slot's blockhash into the recency window — agave does
         // this at the boundary tick, after all batches; the next slot then reads
         // it as its parent's `last_blockhash`.
@@ -3274,7 +3201,7 @@ impl ReplayDriver {
                 {
                     let collector_id = self.block_revenue_collector(&ec, &leader);
                     let account = self
-                        .store
+                        .current_slot_state
                         .get(&collector_id)?
                         .map(|overlay| overlay.account)
                         .unwrap_or_default();
@@ -3302,7 +3229,7 @@ impl ReplayDriver {
                     }
                 } else {
                     let account = self
-                        .store
+                        .current_slot_state
                         .get(&leader.id)?
                         .map(|overlay| overlay.account)
                         .unwrap_or_default();
@@ -3325,7 +3252,7 @@ impl ReplayDriver {
         // that balance leaves the total supply.
         if incinerator_touched {
             let incinerator_balance = self
-                .store
+                .current_slot_state
                 .get(&incinerator::id())?
                 .map(|overlay| overlay.account.lamports())
                 .unwrap_or(0);
@@ -3376,7 +3303,7 @@ impl ReplayDriver {
         // window. Serialization of these bounded in-memory structures is
         // effectively infallible; a failure here is a bug, so fail loud.
         let lt_hash = bh.accumulator.to_bytes().to_vec();
-        let bank_hashes = bincode::serialize(&bh.bank_hashes).expect("serialize bank-hash chain");
+        let bank_hashes = serialize_bank_hashes(&bh.bank_hashes);
         drop(guard);
 
         // Read the window blob without holding the bank-hash lock (separate
@@ -3394,37 +3321,38 @@ impl ReplayDriver {
             self.block_height.load(Ordering::Relaxed),
         ))
         .expect("serialize running epoch-boundary state");
-        let mut sections = self
-            .stakes_cache
-            .as_ref()
-            .filter(|_| self.stakes_cache_ready.load(Ordering::Acquire))
-            .map(|cache| {
-                vec![(
-                    crate::stakes::CHECKPOINT_SECTION.to_string(),
-                    cache.checkpoint_blob(slot),
-                )]
-            })
-            .unwrap_or_default();
+        let mut sections = crate::ports::CheckpointSections::default();
         if let Some(source) = &self.epoch_source {
-            sections.push((
-                EPOCH_SOURCE_CHECKPOINT_SECTION.to_string(),
-                source.checkpoint_blob(),
-            ));
+            sections
+                .insert(
+                    CheckpointSection::new(
+                        EPOCH_SOURCE_CHECKPOINT_SECTION,
+                        source.checkpoint_blob(),
+                    )
+                    .expect("fixed epoch-source checkpoint section is valid"),
+                )
+                .expect("epoch-source checkpoint section is unique and bounded");
         }
         // The running inflation curve travels with every checkpoint so a
         // resume after an inflation-transition boundary (bank.rs:5652-5661)
         // restores the exact bank value instead of the manifest's.
-        sections.push((
-            INFLATION_CHECKPOINT_SECTION.to_string(),
-            bincode::serialize(&self.epoch_ctx().inflation).expect("serialize running inflation"),
-        ));
+        sections
+            .insert(
+                CheckpointSection::new(
+                    INFLATION_CHECKPOINT_SECTION,
+                    bincode::serialize(&self.epoch_ctx().inflation)
+                        .expect("serialize running inflation"),
+                )
+                .expect("fixed inflation checkpoint section is valid"),
+            )
+            .expect("inflation checkpoint section is unique and bounded");
 
         // Return the slot's checkpoint WITHOUT sealing. The feed first records
         // this computed hash + this block's successful vote transactions, then
         // appends the oracle's pending state to the checkpoint before sealing.
         Ok((
             bank_hash,
-            bm_store::Checkpoint {
+            ReplayCheckpoint {
                 lt_hash,
                 bank_hashes,
                 recent_blockhashes,
@@ -3434,18 +3362,6 @@ impl ReplayDriver {
                 sections,
             },
         ))
-    }
-
-    /// Seal a finalized slot's writes + resume checkpoint into the asynchronous
-    /// flush stream. Execution, exact oracle reconciliation, and durable COW
-    /// generation are separate frontiers; pending oracle state travels with the
-    /// checkpoint so retroactive reconciliation survives restart.
-    pub fn seal_slot(
-        &self,
-        slot: Slot,
-        checkpoint: bm_store::Checkpoint,
-    ) -> Result<(), OverlayError> {
-        self.store.seal_slot(slot, Some(checkpoint))
     }
 
     /// The single chokepoint for staged account writes. Under W1 the lattice mix
@@ -3477,7 +3393,7 @@ impl ReplayDriver {
         slot: Slot,
         writes: Vec<(Pubkey, AccountSharedData)>,
         initials: Option<&HashMap<Pubkey, Option<AccountSharedData>>>,
-    ) -> Result<ApplyWritesProfile, OverlayError> {
+    ) -> Result<ApplyWritesProfile, ReplayStateError> {
         if writes.is_empty() {
             return Ok(ApplyWritesProfile::default());
         }
@@ -3487,11 +3403,7 @@ impl ReplayDriver {
         // account list, never through their net write-set (which also contains
         // failed/fees-only rollback accounts). Direct Bank::store_accounts-style
         // writes use this list after stage_commit succeeds.
-        let direct_stakes_cache = initials
-            .is_none()
-            .then(|| self.ready_stakes_cache())
-            .flatten();
-        let direct_stake_updates = direct_stakes_cache.is_some().then(|| writes.clone());
+        let direct_stake_updates = initials.is_none().then(|| writes.clone());
         if let Some(map) = initials {
             let mut bh = lock_recover(&self.bankhash);
             for (pubkey, new) in &writes {
@@ -3545,7 +3457,9 @@ impl ReplayDriver {
                 for pubkey in &need_capture {
                     prevs.push((
                         *pubkey,
-                        self.store.get(pubkey)?.map(|overlay| overlay.account),
+                        self.current_slot_state
+                            .get(pubkey)?
+                            .map(|overlay| overlay.account),
                     ));
                 }
                 let mut bh = lock_recover(&self.bankhash);
@@ -3554,11 +3468,9 @@ impl ReplayDriver {
                 }
             }
         }
-        self.store.stage_commit(slot, writes)?;
-        if let (Some(cache), Some(updates)) = (direct_stakes_cache, direct_stake_updates) {
-            for (pubkey, account) in updates {
-                cache.check_and_store(&pubkey, &account, self.new_warmup_cooldown_rate_epoch());
-            }
+        self.current_slot_state.stage(slot, writes);
+        if let Some(updates) = direct_stake_updates {
+            self.current_slot_state.stage_stake_updates(updates);
         }
         Ok(ApplyWritesProfile {
             ns: elapsed_ns(start),
@@ -3567,13 +3479,19 @@ impl ReplayDriver {
         })
     }
 
-    fn ready_stakes_cache(&self) -> Option<&ReplayStakesCache> {
-        let cache = self.stakes_cache.as_deref()?;
+    fn ready_stakes_cache(&self) -> Option<Arc<ReplayStakesCache>> {
+        let cache = self.stakes_cache.as_ref()?;
         assert!(
             self.stakes_cache_ready.load(Ordering::Acquire),
             "replay started before the stake cache durable delta was initialized"
         );
-        Some(cache)
+        if let Some(child) = self.child.lock().unwrap().as_ref() {
+            child.stakes_cache.clone()
+        } else if let Some(pending) = self.pending_epoch.lock().unwrap().as_ref() {
+            Some(pending.stakes_cache.clone())
+        } else {
+            Some(cache.clone())
+        }
     }
 
     /// Fold this slot's net accounts-delta lattice hash into the cumulative
@@ -3737,6 +3655,16 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn rw_read_recover<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn rw_write_recover<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// WS1: filter the resident vote-timestamp map to the accounts whose last vote
 /// is within the epoch window, for the stake-weighted Clock estimate. Pure
 /// in-RAM (no store reads) — the resident map (`BankHashState::vote_timestamps`)
@@ -3761,15 +3689,15 @@ fn gather_recent_timestamps(
 /// current vote accounts. Runs the parallel scan a SINGLE time (vs the old
 /// per-slot scan). A store read error while seeding is FATAL — a partial seed
 /// would silently drop a staked vote's timestamp and diverge the Clock.
-fn seed_vote_timestamps(
-    store: &OverlayStore,
+fn seed_vote_timestamps<S: ReplayState>(
+    store: &S,
     epoch_stakes: &HashMap<Pubkey, (u64, ())>,
 ) -> HashMap<Pubkey, (Slot, UnixTimestamp)> {
     use rayon::prelude::*;
     epoch_stakes
         .par_iter()
         .filter_map(|(vote_pubkey, _)| {
-            let overlay = store.get(vote_pubkey).unwrap_or_else(|e| {
+            let overlay = store.load_account(vote_pubkey).unwrap_or_else(|e| {
                 panic!("fatal store error seeding vote timestamp for {vote_pubkey}: {e}")
             })?;
             let vote_account = VoteAccount::try_from(overlay.account).ok()?;
@@ -3802,11 +3730,14 @@ fn update_vote_timestamp(
 /// Read a sysvar account from the store as a template. Clock is guaranteed to
 /// exist (the binary asserts it before constructing the driver); a missing
 /// account falls back to a default.
-fn read_sysvar_account(store: &OverlayStore, id: &Pubkey) -> solana_account::AccountSharedData {
+fn read_sysvar_account<S: ReplayState>(
+    store: &S,
+    id: &Pubkey,
+) -> solana_account::AccountSharedData {
     // A StoreError reading a sysvar template is FATAL (a masked error would seed
     // a default sysvar and diverge the bank hash); genuine absence defaults.
     store
-        .get(id)
+        .load_account(id)
         .unwrap_or_else(|e| panic!("fatal store error reading sysvar {id}: {e}"))
         .map(|overlay| overlay.account)
         .unwrap_or_default()
@@ -3816,13 +3747,13 @@ fn read_sysvar_account(store: &OverlayStore, id: &Pubkey) -> solana_account::Acc
 /// (F3 — for protocol-critical sysvars like Rent there is no correct default; a
 /// silent `unwrap_or_default` would seed a wrong value and diverge the bank
 /// hash). Tolerates agave's zero-padding the same way `read_sysvar` does.
-fn read_sysvar_required<T: serde::de::DeserializeOwned>(
-    store: &OverlayStore,
+fn read_sysvar_required<T: serde::de::DeserializeOwned, S: ReplayState>(
+    store: &S,
     id: &Pubkey,
     what: &str,
 ) -> T {
     let account = store
-        .get(id)
+        .load_account(id)
         .unwrap_or_else(|e| panic!("fatal store error reading required sysvar {what} ({id}): {e}"))
         .unwrap_or_else(|| panic!("required sysvar {what} ({id}) is absent from the store"));
     bincode::deserialize::<T>(account.account.data())
@@ -3832,11 +3763,14 @@ fn read_sysvar_required<T: serde::de::DeserializeOwned>(
 /// Deserialize a sysvar value from its snapshot account (default if absent).
 /// agave's stored sysvars are zero-padded past the live bytes, so this mirrors
 /// agave's own `from_account` (plain bincode, trailing bytes ignored).
-fn read_sysvar<T: serde::de::DeserializeOwned + Default>(store: &OverlayStore, id: &Pubkey) -> T {
+fn read_sysvar<T: serde::de::DeserializeOwned + Default, S: ReplayState>(
+    store: &S,
+    id: &Pubkey,
+) -> T {
     // A StoreError is FATAL; genuine absence (or a short/padded value) defaults,
     // mirroring agave's `from_account`.
     store
-        .get(id)
+        .load_account(id)
         .unwrap_or_else(|e| panic!("fatal store error reading sysvar {id}: {e}"))
         .and_then(|overlay| bincode::deserialize::<T>(overlay.account.data()).ok())
         .unwrap_or_default()
@@ -3857,73 +3791,51 @@ fn derive_sanitize(feature_set: &FeatureSet) -> SanitizeParams {
     }
 }
 
-/// Build the SVM program-runtime environment + compute budget for a feature set.
-/// Shared by construction + the epoch-boundary swap (a boundary feature can
-/// change syscall registration / CPI limits).
-fn build_runtime(svm_feature_set: &SVMFeatureSet) -> (ProgramRuntimeEnvironment, ComputeBudget) {
-    // agave 4.1 collapsed the two feature bools into `simd_0268_active`
-    // (= raise_cpi_nesting_limit_to_8), mirroring Bank::load_execute.
-    let compute_budget =
-        ComputeBudget::new_with_defaults(svm_feature_set.raise_cpi_nesting_limit_to_8);
-    let svm_budget = compute_budget.to_budget();
-    // agave 4.1 merged the separate v1/v2 loader environments into a single
-    // `create_program_runtime_environment` (svm/syscalls). The processor holds
-    // one `program_runtime_environment` for the current epoch; deployment uses
-    // `program_runtime_environment_for_epoch` at execute time.
-    let environment =
-        create_program_runtime_environment(svm_feature_set, &svm_budget, false, false)
-            .expect("syscall registration cannot fail with vetted feature set");
-    (environment, compute_budget)
+fn feature_activations(feature_set: &FeatureSet) -> Vec<FeatureActivation> {
+    feature_set
+        .active()
+        .iter()
+        .map(|(feature_id, activated_at)| FeatureActivation {
+            feature_id: *feature_id,
+            activated_at: *activated_at,
+        })
+        .collect()
 }
 
-fn register_builtins(
-    processor: &TransactionBatchProcessor<SingleForkGraph>,
-    feature_set: &FeatureSet,
-) {
-    // agave additionally skips a builtin whose program account was core-BPF
-    // migrated (`builtin_is_bpf`, bank.rs:5841-5852). The 4.1.1 production
-    // BUILTINS list carries zero `core_bpf_migration_config` entries (the
-    // stake/config/ALT migrations already shipped and were removed from the
-    // list), so the skip is statically dead here — but on a future agave
-    // rebase that reintroduces a migration config, registering the native
-    // builtin over a migrated BPF program would diverge every slot; re-check
-    // this against bank.rs `add_active_builtin_programs` on every rebase.
-    for builtin in BUILTINS {
-        if !is_builtin_enabled(builtin.enable_feature_id, feature_set) {
-            continue;
-        }
-        processor.add_builtin(
-            builtin.program_id,
-            ProgramCacheEntry::new_builtin(0, builtin.name.len(), builtin.register_fn),
-        );
-    }
-}
-
-fn is_builtin_enabled(enable_feature_id: Option<Pubkey>, feature_set: &FeatureSet) -> bool {
-    enable_feature_id.is_none_or(|feature_id| feature_set.is_active(&feature_id))
+fn epoch_execution_config(context: &EpochContext) -> EpochExecutionConfig {
+    EpochExecutionConfig::new(
+        context.epoch,
+        context.svm_stakes.clone(),
+        feature_activations(&context.feature_set),
+        context.rent.clone(),
+    )
+    .expect("validated replay epoch execution config")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use bm_store::{AccountWrite, AccountsStore};
-    use solana_keypair::keypair_from_seed;
-    use solana_message::Message;
     use solana_rent::Rent;
-    use solana_signer::Signer;
     use solana_stake_interface::{
         stake_flags::StakeFlags,
         state::{Delegation, Meta, Stake},
     };
-    use solana_system_interface::instruction as system_instruction;
-    use solana_transaction::Transaction;
+    use std::sync::atomic::AtomicBool;
 
+    use crate::ports::AccountReader;
     use crate::stakes::ReplayStakesSeed;
 
     const TEST_RESUME_SLOT: Slot = 42;
+
+    fn empty_checkpoint() -> ReplayCheckpoint {
+        ReplayCheckpoint {
+            lt_hash: Vec::new(),
+            bank_hashes: Vec::new(),
+            recent_blockhashes: Vec::new(),
+            running_state: Vec::new(),
+            sections: crate::ports::CheckpointSections::default(),
+        }
+    }
 
     struct TestEpochSource {
         catalog: EpochStakeCatalog,
@@ -4017,10 +3929,8 @@ mod tests {
     }
 
     fn stake_cache_test_driver() -> (
-        ReplayDriver,
+        ReplayDriver<crate::MemoryReplayState, crate::test_executor::TestExecutor>,
         Arc<ReplayStakesCache>,
-        crate::overlay::OverlayFlushWorker,
-        std::path::PathBuf,
     ) {
         test_driver_with_accounts(&[])
     }
@@ -4028,63 +3938,51 @@ mod tests {
     fn test_driver_with_accounts(
         extra_accounts: &[(Pubkey, AccountSharedData)],
     ) -> (
-        ReplayDriver,
+        ReplayDriver<crate::MemoryReplayState, crate::test_executor::TestExecutor>,
         Arc<ReplayStakesCache>,
-        crate::overlay::OverlayFlushWorker,
-        std::path::PathBuf,
     ) {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "bm-replay-driver-stakes-test-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
         let rent = Rent::default();
         let rent_data = bincode::serialize(&rent).unwrap();
         let stake_history_data = bincode::serialize(&StakeHistory::default()).unwrap();
         let recent_blockhashes_data = vec![0u8; MAX_RECENT_BLOCKHASHES * 40 + 8];
-        let mut writes = vec![
-            AccountWrite {
-                pubkey: sysvar::rent::id(),
-                lamports: rent.minimum_balance(rent_data.len()).max(1),
-                rent_epoch: 0,
-                owner: sysvar::id(),
-                executable: false,
-                data: &rent_data,
-            },
-            AccountWrite {
-                pubkey: sysvar::stake_history::id(),
-                lamports: rent.minimum_balance(StakeHistory::size_of()).max(1),
-                rent_epoch: 0,
-                owner: sysvar::id(),
-                executable: false,
-                data: &stake_history_data,
-            },
-            AccountWrite {
-                pubkey: sysvar::recent_blockhashes::id(),
-                lamports: rent.minimum_balance(recent_blockhashes_data.len()).max(1),
-                rent_epoch: 0,
-                owner: sysvar::id(),
-                executable: false,
-                data: &recent_blockhashes_data,
-            },
+        let sysvar_account = |lamports: u64, data: Vec<u8>| {
+            let mut account = AccountSharedData::new(lamports, data.len(), &sysvar::id());
+            account.set_data_from_slice(&data);
+            account
+        };
+        let mut accounts = vec![
+            (
+                sysvar::rent::id(),
+                sysvar_account(rent.minimum_balance(rent_data.len()).max(1), rent_data),
+            ),
+            (
+                sysvar::stake_history::id(),
+                sysvar_account(
+                    rent.minimum_balance(StakeHistory::size_of()).max(1),
+                    stake_history_data,
+                ),
+            ),
+            (
+                sysvar::recent_blockhashes::id(),
+                sysvar_account(
+                    rent.minimum_balance(recent_blockhashes_data.len()).max(1),
+                    recent_blockhashes_data,
+                ),
+            ),
         ];
-        writes.extend(extra_accounts.iter().map(|(pubkey, account)| AccountWrite {
-            pubkey: *pubkey,
-            lamports: account.lamports(),
-            rent_epoch: account.rent_epoch(),
-            owner: *account.owner(),
-            executable: account.executable(),
-            data: account.data(),
-        }));
-        base.commit_slot(1, &writes, &[], None).unwrap();
-        let (overlay, worker) = OverlayStore::spawn(base, 16, 0, 512);
+        accounts.extend(extra_accounts.iter().cloned());
+        let state = Arc::new(crate::MemoryReplayState::new(
+            1,
+            accounts.into_iter().map(|(pubkey, account)| {
+                (
+                    pubkey,
+                    crate::ports::VersionedAccount {
+                        account,
+                        modified_slot: 1,
+                    },
+                )
+            }),
+        ));
 
         let epoch_schedule = EpochSchedule::default();
         let clock = Clock {
@@ -4144,7 +4042,8 @@ mod tests {
             0,
         );
         let driver = ReplayDriver::new(
-            Arc::new(overlay),
+            crate::test_executor::TestExecutor::default(),
+            state,
             clock,
             epoch_schedule,
             epoch_stake_catalog,
@@ -4177,131 +4076,12 @@ mod tests {
                 None,
             )
             .unwrap();
-        (driver, cache, worker, dir)
-    }
-
-    #[test]
-    fn execute_entry_characterizes_mixed_svm_outcomes() {
-        const PAYER_LAMPORTS: u64 = 2_000_000;
-        const CREATED_LAMPORTS: u64 = 1_000_000;
-        const CREATED_SPACE: u64 = 8;
-
-        let missing_payer = keypair_from_seed(&[1; 32]).unwrap();
-        let create_payer = keypair_from_seed(&[2; 32]).unwrap();
-        let created = keypair_from_seed(&[3; 32]).unwrap();
-        let malformed_payer = keypair_from_seed(&[4; 32]).unwrap();
-        let malformed_recipient = Pubkey::new_from_array([5; 32]);
-        let created_owner = Pubkey::new_from_array([6; 32]);
-        let missing_program = Pubkey::new_from_array([7; 32]);
-
-        let payer_account =
-            AccountSharedData::new(PAYER_LAMPORTS, 0, &solana_sdk_ids::system_program::id());
-        let mut system_program = AccountSharedData::new(1, 0, &solana_sdk_ids::native_loader::id());
-        system_program.set_executable(true);
-        let seeded = vec![
-            (missing_payer.pubkey(), payer_account.clone()),
-            (create_payer.pubkey(), payer_account.clone()),
-            (malformed_payer.pubkey(), payer_account.clone()),
-            (solana_sdk_ids::system_program::id(), system_program.clone()),
-        ];
-        let (driver, cache, worker, dir) = test_driver_with_accounts(&seeded);
-        let env = driver.slot_exec_env();
-
-        let missing_program_tx = Transaction::new(
-            &[&missing_payer],
-            Message::new(
-                &[solana_instruction::Instruction::new_with_bytes(
-                    missing_program,
-                    &[],
-                    vec![],
-                )],
-                Some(&missing_payer.pubkey()),
-            ),
-            env.exec_blockhash,
-        );
-        let create_tx = Transaction::new(
-            &[&create_payer, &created],
-            Message::new(
-                &[system_instruction::create_account(
-                    &create_payer.pubkey(),
-                    &created.pubkey(),
-                    CREATED_LAMPORTS,
-                    CREATED_SPACE,
-                    &created_owner,
-                )],
-                Some(&create_payer.pubkey()),
-            ),
-            env.exec_blockhash,
-        );
-        let mut malformed_instruction =
-            system_instruction::transfer(&malformed_payer.pubkey(), &malformed_recipient, 1);
-        malformed_instruction.data = vec![0xff];
-        let malformed_tx = Transaction::new(
-            &[&malformed_payer],
-            Message::new(&[malformed_instruction], Some(&malformed_payer.pubkey())),
-            env.exec_blockhash,
-        );
-        let txs = [missing_program_tx, create_tx, malformed_tx].map(|tx| {
-            SanitizedTransaction::try_from_legacy_transaction(tx, &HashSet::new()).unwrap()
-        });
-
-        let exec = driver.execute_entry(&env, 2, &txs).unwrap();
-
-        let mut expected_create_payer = payer_account.clone();
-        expected_create_payer
-            .set_lamports(PAYER_LAMPORTS - 2 * LAMPORTS_PER_SIGNATURE - CREATED_LAMPORTS);
-        expected_create_payer.set_rent_epoch(u64::MAX);
-        let mut expected_created =
-            AccountSharedData::new(CREATED_LAMPORTS, CREATED_SPACE as usize, &created_owner);
-        expected_created.set_rent_epoch(u64::MAX);
-        let mut expected_missing_payer = payer_account.clone();
-        expected_missing_payer.set_lamports(PAYER_LAMPORTS - LAMPORTS_PER_SIGNATURE);
-        let mut expected_malformed_payer = payer_account.clone();
-        expected_malformed_payer.set_lamports(PAYER_LAMPORTS - LAMPORTS_PER_SIGNATURE);
-
-        let mut writes = exec.writes.clone();
-        writes.sort_unstable_by_key(|(pubkey, _)| *pubkey);
-        let mut expected_writes = vec![
-            (missing_payer.pubkey(), expected_missing_payer),
-            (create_payer.pubkey(), expected_create_payer.clone()),
-            (created.pubkey(), expected_created.clone()),
-            (malformed_payer.pubkey(), expected_malformed_payer),
-        ];
-        expected_writes.sort_unstable_by_key(|(pubkey, _)| *pubkey);
-        assert_eq!(writes, expected_writes);
-
-        assert_eq!(
-            exec.initial_states,
-            HashMap::from([
-                (missing_payer.pubkey(), Some(payer_account.clone())),
-                (create_payer.pubkey(), Some(payer_account.clone())),
-                (created.pubkey(), None),
-                (malformed_payer.pubkey(), Some(payer_account)),
-                (malformed_recipient, None),
-            ])
-        );
-        assert_eq!(exec.successful_tx_indices, vec![1]);
-        assert_eq!(
-            exec.stake_cache_updates,
-            vec![
-                (create_payer.pubkey(), expected_create_payer),
-                (created.pubkey(), expected_created),
-                (solana_sdk_ids::system_program::id(), system_program),
-            ]
-        );
-        assert_eq!(exec.signature_count, 4);
-        assert_eq!(exec.fee.transaction_fee(), 20_000);
-        assert_eq!(exec.fee.prioritization_fee(), 0);
-
-        drop(driver);
-        drop(cache);
-        worker.join().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
+        (driver, cache)
     }
 
     #[test]
     fn epoch_advance_activates_cache_and_publishes_svm_context() {
-        let (mut driver, cache, worker, dir) = stake_cache_test_driver();
+        let (mut driver, cache) = stake_cache_test_driver();
         let old_epoch = cache.epoch();
         let new_epoch = old_epoch + 1;
         let boundary_slot = driver.epoch_schedule.get_first_slot_in_epoch(new_epoch);
@@ -4331,22 +4111,112 @@ mod tests {
             published: AtomicBool::new(false),
         });
         driver.set_epoch_source(source.clone());
+        let parent_frontier = driver.current_slot();
+        let parent_clock = driver
+            .state
+            .load_account(&sysvar::clock::id())
+            .unwrap()
+            .map(|account| account.account);
+        let parent_executor = driver.executor.installed_lineage();
 
         assert!(driver.advance_epoch(boundary_slot).unwrap());
-        assert_eq!(cache.epoch(), new_epoch);
-        assert!(cache.history().get(old_epoch).is_some());
+        assert_eq!(
+            cache.epoch(),
+            old_epoch,
+            "boundary cache remains parent-private"
+        );
         assert!(catalog.get(target_epoch).is_some());
         if target_epoch != new_epoch {
             assert!(source.published.load(Ordering::Relaxed));
         }
-        assert_eq!(driver.epoch_beyond_support(boundary_slot), None);
+        assert_eq!(
+            driver.epoch_beyond_support(boundary_slot),
+            Some(new_epoch),
+            "metadata publication must not advance replay epoch authority"
+        );
+        driver.reserve_child().unwrap();
         driver
             .prepare_slot(boundary_slot, driver.current_slot())
             .unwrap();
+        assert_eq!(
+            driver.executor.installed_lineage(),
+            parent_executor,
+            "boundary executor configuration remains child-private"
+        );
+        let (installed_tx, installed_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        driver.inject_post_install_hook(move || {
+            installed_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        driver.inject_post_install_failure();
+        std::thread::scope(|scope| {
+            let install = scope.spawn(|| {
+                driver.install_and_apply_current_slot(boundary_slot, &mut empty_checkpoint())
+            });
+            installed_rx.recv().unwrap();
+            let (observed_tx, observed_rx) = std::sync::mpsc::sync_channel(1);
+            let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+            let driver_ref = &driver;
+            let observer = scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                observed_tx.send(driver_ref.current_slot()).unwrap();
+            });
+            started_rx.recv().unwrap();
+            assert!(
+                observed_rx
+                    .recv_timeout(std::time::Duration::from_millis(20))
+                    .is_err(),
+                "frontier read exposed temporary companion lineage"
+            );
+            release_tx.send(()).unwrap();
+            assert!(install.join().unwrap().is_err());
+            observer.join().unwrap();
+            assert_eq!(observed_rx.recv().unwrap(), parent_frontier);
+        });
+        assert_eq!(
+            driver.executor.install_count(),
+            0,
+            "post-install failure must roll executor lineage back before returning"
+        );
+        driver.abort_current_slot();
+        assert_eq!(driver.current_slot(), parent_frontier);
+        assert_eq!(cache.epoch(), old_epoch);
+        assert_eq!(driver.executor.installed_lineage(), parent_executor);
+        assert_eq!(driver.epoch_beyond_support(boundary_slot), Some(new_epoch));
+        assert_eq!(
+            driver
+                .state
+                .load_account(&sysvar::clock::id())
+                .unwrap()
+                .map(|account| account.account),
+            parent_clock,
+            "failed boundary must not publish its Clock account"
+        );
+
+        // Immutable artifact/catalog metadata survives the failed attempt, but
+        // the same boundary can be rebuilt and installed without losing its
+        // logical update-epoch-stakes branch.
+        driver.lineage_state.store(LINEAGE_READY, Ordering::Release);
+        assert!(driver.advance_epoch(boundary_slot).unwrap());
+        driver.reserve_child().unwrap();
+        driver
+            .prepare_slot(boundary_slot, driver.current_slot())
+            .unwrap();
+        driver
+            .install_and_apply_current_slot(boundary_slot, &mut empty_checkpoint())
+            .unwrap();
+        assert_eq!(cache.epoch(), new_epoch);
+        assert!(cache.history().get(old_epoch).is_some());
+        assert_eq!(driver.epoch_beyond_support(boundary_slot), None);
+        assert_eq!(
+            driver.executor.installed_lineage(),
+            (new_epoch, boundary_slot)
+        );
         let stored_history: StakeHistory = bincode::deserialize(
             driver
-                .store
-                .get(&sysvar::stake_history::id())
+                .state
+                .load_account(&sysvar::stake_history::id())
                 .unwrap()
                 .unwrap()
                 .account
@@ -4364,8 +4234,6 @@ mod tests {
 
         drop(driver);
         drop(cache);
-        drop(worker);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     fn test_stake_account(voter: Pubkey) -> AccountSharedData {
@@ -4433,7 +4301,7 @@ mod tests {
     fn zero_total_points_boundary_produces_empty_reward_set() {
         use solana_vote_program::vote_state::{VoteInit, VoteStateV3, VoteStateVersions};
 
-        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let (driver, cache) = stake_cache_test_driver();
 
         // One delegation to a vote account with ZERO epoch credits (fresh vote
         // state) → calculate_points sums to 0. credits_observed is nonzero so
@@ -4482,6 +4350,9 @@ mod tests {
             .get_first_slot_in_epoch(rewarded_epoch + 1);
         let distribution_vote_accounts = cache.vote_accounts();
         driver
+            .current_slot_state
+            .begin(driver.current_slot(), boundary_slot);
+        driver
             .begin_partitioned_rewards(rewarded_epoch, boundary_slot, &distribution_vote_accounts)
             .unwrap();
 
@@ -4501,8 +4372,6 @@ mod tests {
 
         drop(driver);
         drop(cache);
-        drop(worker);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -4678,27 +4547,47 @@ mod tests {
     }
 
     #[test]
+    fn bank_hash_checkpoint_encoding_is_insertion_order_independent() {
+        let entries = [
+            (9, Hash::new_from_array([9; 32])),
+            (2, Hash::new_from_array([2; 32])),
+            (7, Hash::new_from_array([7; 32])),
+        ];
+        let forward: HashMap<_, _> = entries.into_iter().collect();
+        let reverse: HashMap<_, _> = entries.into_iter().rev().collect();
+        assert_eq!(
+            serialize_bank_hashes(&forward),
+            serialize_bank_hashes(&reverse)
+        );
+        let decoded: HashMap<Slot, Hash> =
+            bincode::deserialize(&serialize_bank_hashes(&forward)).unwrap();
+        assert_eq!(decoded, forward);
+    }
+
+    #[test]
     fn stake_cache_ignores_svm_rollback_writes_but_applies_direct_writes() {
-        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let (driver, cache) = stake_cache_test_driver();
         assert!(driver.stakes_cache_ready());
         assert_eq!(driver.stakes_cache_counts(), Some((0, 0)));
 
         let rollback_pubkey = Pubkey::new_unique();
+        driver.reserve_child().unwrap();
+        driver.current_slot_state.begin(1, 2);
+        let slot_config = driver.slot_execution_config(2, 1, 0);
+        driver.executor.begin_slot_transition(&slot_config).unwrap();
         driver
             .commit_group(
-                1,
-                vec![EntryExec {
-                    writes: vec![(rollback_pubkey, test_stake_account(Pubkey::new_unique()))],
-                    initial_states: HashMap::from([(rollback_pubkey, None)]),
-                    signature_count: 0,
-                    fee: FeeDetails::new(0, 0),
-                    successful_tx_indices: Vec::new(),
-                    stake_cache_updates: Vec::new(),
-                    check_ns: 0,
-                    svm_ns: 0,
-                    load_ns: 0,
-                    load_count: 0,
-                    collect_ns: 0,
+                2,
+                vec![EntryEffects {
+                    writes: vec![crate::ports::AccountUpdate {
+                        pubkey: rollback_pubkey,
+                        account: test_stake_account(Pubkey::new_unique()),
+                    }],
+                    writable_prestates: vec![crate::ports::WritablePrestate {
+                        pubkey: rollback_pubkey,
+                        account: None,
+                    }],
+                    ..EntryEffects::default()
                 }],
             )
             .unwrap();
@@ -4711,17 +4600,23 @@ mod tests {
         let direct_pubkey = Pubkey::new_unique();
         driver
             .apply_writes(
-                1,
+                2,
                 vec![(direct_pubkey, test_stake_account(Pubkey::new_unique()))],
                 None,
             )
+            .unwrap();
+        assert_eq!(
+            cache.stake_account_count(),
+            0,
+            "direct stake updates remain child-private before logical apply"
+        );
+        driver
+            .install_and_apply_current_slot(2, &mut empty_checkpoint())
             .unwrap();
         assert_eq!(cache.stake_account_count(), 1);
         assert!(cache.stake_accounts().contains_key(&direct_pubkey));
 
         drop(driver);
-        worker.join().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// WS1: the in-RAM filter keeps exactly the votes within the epoch window,

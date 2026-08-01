@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use bm_snapshot::AccountsStore;
+use bm_store::AccountsStore;
 use solana_account::AccountSharedData;
 use solana_clock::Epoch;
 use solana_epoch_schedule::EpochSchedule;
@@ -65,7 +65,7 @@ pub(crate) struct ManifestEpochSource {
 /// Order matters: the rewards restore reads `epoch_vote_accounts` through the
 /// just-attached source.
 pub(crate) fn attach_epoch_source(
-    driver: &mut bm_replay::ReplayDriver,
+    driver: &mut bm_replay::ReplayDriver<AccountsStore, bm_svm::SvmExecutor>,
     epoch_vote_stakes: EpochVoteStakes,
     restored_epoch_artifacts: &BTreeMap<Epoch, EpochArtifact>,
     extract_dir: &Path,

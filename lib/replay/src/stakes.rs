@@ -142,7 +142,7 @@ impl CachedStakeAccount {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct ReplayStakes {
     vote_accounts: ReplayVoteAccounts,
     stake_accounts: HashMap<Pubkey, CachedStakeAccount>,
@@ -182,6 +182,21 @@ struct CacheOverride {
 }
 
 impl ReplayStakesCache {
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            state: RwLock::new(self.read().clone()),
+            manifest_fingerprint: self.manifest_fingerprint,
+        }
+    }
+
+    pub(crate) fn install(&self, child: Self) {
+        let child = child
+            .state
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *self.write() = child;
+    }
+
     /// Restores Agave's runtime stake representation from the manifest's
     /// delegation-only serialization and the accounts visible at the snapshot.
     pub fn from_seed<F>(seed: ReplayStakesSeed, load_account: F) -> Result<Self, ReplayStakesError>
@@ -598,11 +613,15 @@ impl ReplayStakesCache {
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, ReplayStakes> {
-        self.state.read().expect("replay stakes lock poisoned")
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, ReplayStakes> {
-        self.state.write().expect("replay stakes lock poisoned")
+        self.state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+bm-replay = { workspace = true, default-features = false, features = ["ports"] }
+solana-account = { workspace = true }
 solana-clock = { workspace = true }
 solana-pubkey = { workspace = true }
 
@@ -16,6 +18,7 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 crossbeam-epoch = { workspace = true }
+crossbeam-channel = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]

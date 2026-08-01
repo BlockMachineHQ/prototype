@@ -10,20 +10,20 @@ pub mod feed;
 mod kernel;
 #[cfg(feature = "kernel")]
 pub mod metrics;
-#[cfg(feature = "kernel")]
-pub mod overlay;
 #[cfg(feature = "ports")]
 pub mod ports;
+#[cfg(feature = "ports")]
+mod state;
+#[cfg(feature = "ports")]
+pub use state::{MemoryReplayState, MemoryReplayStateError};
 #[cfg(feature = "kernel")]
 pub mod stakes;
 
 // Internal-only helpers — not part of the crate's public API.
 #[cfg(feature = "kernel")]
-mod alt;
-#[cfg(feature = "kernel")]
-mod callback;
-#[cfg(feature = "kernel")]
 mod core_bpf_migration;
+#[cfg(feature = "kernel")]
+mod current_slot;
 #[cfg(feature = "kernel")]
 mod features;
 #[cfg(feature = "kernel")]
@@ -33,13 +33,13 @@ mod locks;
 #[cfg(feature = "kernel")]
 mod oracle;
 #[cfg(feature = "kernel")]
-mod read_cache;
-#[cfg(feature = "kernel")]
 mod rewards;
 #[cfg(feature = "kernel")]
 mod scheduler;
 #[cfg(feature = "kernel")]
 mod sysvars;
+#[cfg(all(test, feature = "kernel"))]
+mod test_executor;
 #[cfg(feature = "kernel")]
 mod timestamp;
 
@@ -49,9 +49,10 @@ pub use driver::{
     INFLATION_CHECKPOINT_SECTION, ReplayDriver, ResumeSeed,
 };
 #[cfg(feature = "kernel")]
-pub use feed::{ReplayHarness, forward_prefilter_max, spawn_feed, spawn_spool_collector};
-#[cfg(feature = "kernel")]
-pub use overlay::{OverlayAccount, OverlayError, OverlayFlushWorker, OverlayStore};
+pub use feed::{
+    BLOCK_ID_CHECKPOINT_SECTION, CoordinatorHooks, CoordinatorOutcome, ReplayCoordinator,
+    ReplayHarness, StoreHealth, decode_block_ref, encode_block_ref,
+};
 #[cfg(feature = "kernel")]
 pub use stakes::{
     CHECKPOINT_SECTION as STAKES_CHECKPOINT_SECTION, ReplayStakesCache, ReplayStakesError,

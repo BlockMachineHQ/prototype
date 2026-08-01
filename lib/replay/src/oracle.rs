@@ -28,22 +28,18 @@
 //! so a slot is reconciled when its duplicate-confirming vote is finally
 //! replayed, typically after bm computed the hash.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use bm_epoch::SlotConfirm;
 use bm_epoch::{EpochStakeCatalog, threshold_stake};
 #[cfg(test)]
 use bm_epoch::{EpochStakeContext, EpochStakeRecord};
-use bm_shred::vote_tally::SlotConfirm;
 use serde::{Deserialize, Serialize};
 use solana_clock::{Epoch, Slot};
 #[cfg(test)]
 use solana_epoch_schedule::EpochSchedule;
 use solana_hash::Hash;
-use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
-use solana_svm_transaction::svm_transaction::SVMTransaction;
-use solana_transaction::{Transaction, versioned::VersionedTransaction};
-use solana_vote::vote_parser;
 
 /// Named schema-v8 store checkpoint section carrying pending oracle state.
 pub const CHECKPOINT_SECTION: &str = "bankhash_oracle_v1";
@@ -53,59 +49,6 @@ const LEGACY_CHECKPOINT_VERSION: u32 = 1;
 /// executed slots. On overflow the computed hash is dropped EXPLICITLY and
 /// counted — never silently as the old replay-root prune did (audit P0-1).
 const RETENTION_SLOTS: Slot = 8192;
-
-/// The `(vote_account, last_voted_slot, attested_bank_hash)` a vote transaction
-/// carries, or `None` for a non-vote transaction (or a vote-program accounting
-/// instruction like Authorize/Withdraw, which carries no bank hash). The
-/// `vote_account` is the dedup + stake-weight key — agave keys duplicate
-/// confirmation on the vote account and weights it by that account's delegated
-/// stake (`cluster_info_vote_listener::sum_stake` →
-/// `vote_accounts().get_delegated_stake(vote_pubkey)`). The switch-proof hash on
-/// `*Switch` variants is NOT the bank hash and is correctly ignored by
-/// `last_voted_slot_hash`.
-pub fn vote_bank_hash(tx: &impl SVMTransaction) -> Option<(Pubkey, Slot, Hash)> {
-    let (vote_account, vote, _switch_proof, _signature) =
-        vote_parser::parse_sanitized_vote_transaction(tx)?;
-    let (slot, hash) = vote.last_voted_slot_hash()?;
-    Some((vote_account, slot, hash))
-}
-
-/// Same `(vote_account, last_voted_slot, attested_bank_hash)` triple as
-/// [`vote_bank_hash`], but extracted from a RAW `VersionedTransaction` read out of
-/// a block buffered AHEAD of the replay frontier — WITHOUT sanitizing or
-/// resolving address-lookup tables. This is what lets fork choice harvest the
-/// confirming votes for a slot before bm has replayed (and thus prepared the
-/// per-slot ALT state for) that region.
-///
-/// It is safe to skip ALT resolution because a vote transaction always carries
-/// the vote program and the vote account in its STATIC account keys — votes never
-/// route the vote account through a lookup table. We pre-filter on the static
-/// program id, then hand the legacy form to agave's own `parse_vote_transaction`.
-/// v0 vote transactions do not occur in practice (validators send legacy votes),
-/// so we skip them rather than fabricate an ALT context; a missed v0 vote can
-/// only *delay* a confirmation, never corrupt one.
-pub fn vote_bank_hash_versioned(tx: &VersionedTransaction) -> Option<(Pubkey, Slot, Hash)> {
-    let message = &tx.message;
-    // Cheap static-key pre-filter: is the first instruction to the vote program?
-    let instruction = message.instructions().first()?;
-    let program_id = message
-        .static_account_keys()
-        .get(usize::from(instruction.program_id_index))?;
-    if !solana_sdk_ids::vote::check_id(program_id) {
-        return None;
-    }
-    let VersionedMessage::Legacy(legacy_message) = message else {
-        return None;
-    };
-    let legacy = Transaction {
-        signatures: tx.signatures.clone(),
-        message: legacy_message.clone(),
-    };
-    let (vote_account, vote, _switch_proof, _signature) =
-        vote_parser::parse_vote_transaction(&legacy)?;
-    let (slot, hash) = vote.last_voted_slot_hash()?;
-    Some((vote_account, slot, hash))
-}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct OracleStats {
@@ -127,9 +70,9 @@ pub struct OracleStats {
 
 pub struct Oracle {
     /// Per-slot distinct-voter stake tally (the shared `VoteStakeTracker`).
-    cluster: HashMap<Slot, SlotConfirm>,
-    computed: HashMap<Slot, Hash>,
-    reconciled: HashSet<Slot>,
+    cluster: BTreeMap<Slot, SlotConfirm>,
+    computed: BTreeMap<Slot, Hash>,
+    reconciled: BTreeSet<Slot>,
     stats: OracleStats,
     /// Lowest slot we are still willing to reconcile. Pruning below the replay
     /// root drops the long tail of votes for slots bm has already moved past.
@@ -146,9 +89,9 @@ pub struct Oracle {
 #[derive(Serialize, Deserialize)]
 struct OracleCheckpoint {
     version: u32,
-    cluster: HashMap<Slot, SlotConfirm>,
-    computed: HashMap<Slot, Hash>,
-    reconciled: HashSet<Slot>,
+    cluster: BTreeMap<Slot, SlotConfirm>,
+    computed: BTreeMap<Slot, Hash>,
+    reconciled: BTreeSet<Slot>,
     stats: OracleStats,
     floor: Slot,
     reconciled_frontier: Slot,
@@ -161,9 +104,9 @@ struct OracleCheckpoint {
 #[derive(Serialize, Deserialize)]
 struct OracleCheckpointV1 {
     version: u32,
-    cluster: HashMap<Slot, SlotConfirm>,
-    computed: HashMap<Slot, Hash>,
-    reconciled: HashSet<Slot>,
+    cluster: BTreeMap<Slot, SlotConfirm>,
+    computed: BTreeMap<Slot, Hash>,
+    reconciled: BTreeSet<Slot>,
     stats: OracleStats,
     floor: Slot,
     reconciled_frontier: Slot,
@@ -214,8 +157,8 @@ fn static_stake_catalog(
 
 fn epoch_fingerprints(
     stake_catalog: &EpochStakeCatalog,
-    computed: &HashMap<Slot, Hash>,
-    cluster: &HashMap<Slot, SlotConfirm>,
+    computed: &BTreeMap<Slot, Hash>,
+    cluster: &BTreeMap<Slot, SlotConfirm>,
 ) -> Result<BTreeMap<Epoch, [u8; 32]>, String> {
     let mut fingerprints = BTreeMap::new();
     for slot in computed.keys().chain(cluster.keys()) {
@@ -229,8 +172,8 @@ fn epoch_fingerprints(
 
 fn validate_checkpoint_bounds(
     floor: Slot,
-    computed: &HashMap<Slot, Hash>,
-    cluster: &HashMap<Slot, SlotConfirm>,
+    computed: &BTreeMap<Slot, Hash>,
+    cluster: &BTreeMap<Slot, SlotConfirm>,
     reconciled_frontier: Slot,
     current_slot: Slot,
 ) -> Result<(), String> {
@@ -272,9 +215,9 @@ impl Oracle {
 
     pub fn new_with_catalog(floor: Slot, stake_catalog: EpochStakeCatalog) -> Self {
         Self {
-            cluster: HashMap::new(),
-            computed: HashMap::new(),
-            reconciled: HashSet::new(),
+            cluster: BTreeMap::new(),
+            computed: BTreeMap::new(),
+            reconciled: BTreeSet::new(),
             stats: OracleStats::default(),
             floor,
             // The snapshot/resume seed is the trusted starting point for this
@@ -623,6 +566,26 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_encoding_is_insertion_order_independent() {
+        let (stakes, total) = stakes_10();
+        let mut forward = Oracle::new(0, stakes.clone(), total);
+        let mut reverse = Oracle::new(0, stakes, total);
+        for slot in [5, 6] {
+            forward.observe_computed(slot, h(slot as u8));
+        }
+        for slot in [6, 5] {
+            reverse.observe_computed(slot, h(slot as u8));
+        }
+        for voter in [0, 1] {
+            forward.observe_cluster_vote(pk(voter), 5, h(5));
+        }
+        for voter in [1, 0] {
+            reverse.observe_cluster_vote(pk(voter), 5, h(5));
+        }
+        assert_eq!(forward.checkpoint_blob(), reverse.checkpoint_blob());
+    }
+
+    #[test]
     fn reconciles_match_only_once_threshold_crossed() {
         let (stakes, total) = stakes_10();
         let mut oracle = Oracle::new(100, stakes, total);
@@ -836,9 +799,9 @@ mod tests {
         let catalog = static_stake_catalog(stakes.clone(), total).unwrap();
         let blob = bincode::serialize(&OracleCheckpointV1 {
             version: LEGACY_CHECKPOINT_VERSION,
-            cluster: HashMap::new(),
-            computed: HashMap::from([(5, h(7))]),
-            reconciled: HashSet::new(),
+            cluster: BTreeMap::new(),
+            computed: BTreeMap::from([(5, h(7))]),
+            reconciled: BTreeSet::new(),
             stats: OracleStats {
                 computed: 1,
                 ..OracleStats::default()
@@ -883,9 +846,9 @@ mod tests {
         legacy_map.insert(pk(200), 0);
         let blob = bincode::serialize(&OracleCheckpointV1 {
             version: LEGACY_CHECKPOINT_VERSION,
-            cluster: HashMap::new(),
-            computed: HashMap::from([(5, h(7))]),
-            reconciled: HashSet::new(),
+            cluster: BTreeMap::new(),
+            computed: BTreeMap::from([(5, h(7))]),
+            reconciled: BTreeSet::new(),
             stats: OracleStats {
                 computed: 1,
                 ..OracleStats::default()
@@ -932,9 +895,9 @@ mod tests {
         let context = catalog.get(0).unwrap();
         let blob = bincode::serialize(&OracleCheckpointV1 {
             version: LEGACY_CHECKPOINT_VERSION,
-            cluster: HashMap::new(),
-            computed: HashMap::from([(31, h(7)), (32, h(8))]),
-            reconciled: HashSet::new(),
+            cluster: BTreeMap::new(),
+            computed: BTreeMap::from([(31, h(7)), (32, h(8))]),
+            reconciled: BTreeSet::new(),
             stats: OracleStats::default(),
             floor: 0,
             reconciled_frontier: 0,

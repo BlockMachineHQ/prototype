@@ -17,9 +17,10 @@ bm-snapshot = { path = "lib/snapshot" }
 # No rocksdb, no SST ingest — see docs/design/bm-accounts-store.md +
 # docs/design/bounded-slab-delta.md.
 bm-store = { path = "lib/store" }
-# SVM-direct replay layer: consumes decoded FEC sets, executes transactions
-# against bm-store via solana-svm, and produces verified bit-identical state.
-bm-replay = { path = "lib/replay" }
+# Replay-owned ports and generic kernel; the concrete SVM implementation is
+# selected separately by the binary composition root.
+bm-replay = { path = "lib/replay", default-features = false }
+bm-svm = { path = "lib/svm" }
 # env / logging / shared infra
 dotenvy = "0.15"
 tracing = "0.1"
@@ -70,7 +71,7 @@ anyhow = "=1.0.103"
 # the BlockMachineHQ/agave fork via [patch.crates-io] below (re-exposes the public
 # shred::recover 4.1 sealed behind Bank — docs/design/agave-4.1-migration.md).
 solana-ledger = "=4.1.2"
-solana-entry = "=4.1.2"
+solana-entry = { version = "=4.1.2", features = ["agave-unstable-api"] }
 # Sysvar pubkey constants (CLOCK_ID, EPOCH_SCHEDULE_ID) + EpochSchedule layout
 # used by bin/bm's leader-schedule bootstrap. At the versions the rest of the
 # 4.1.2 stack resolves.
@@ -115,7 +116,7 @@ solana-zk-token-proof-program = "=4.1.2"
 solana-zk-elgamal-proof-program = "=4.1.2"
 # Active reserved-account-keys set (write-lock demotion list), built from the
 # real FeatureSet so sanitize matches agave's `Bank::get_reserved_account_keys`.
-agave-reserved-account-keys = "=4.1.2"
+agave-reserved-account-keys = { version = "=4.1.2", features = ["agave-unstable-api"] }
 # Precompile (Ed25519 / Secp256k1 / Secp256r1) recognition + verification, so the
 # replay callback mirrors agave `Bank::is_precompile` / `process_precompile`.
 # Versions match Cargo.lock's existing transitive resolution.
@@ -154,13 +155,13 @@ blake3 = "1.8.3"
 solana-sha256-hasher = "=3.1.0"
 # Parse feature-gate accounts to reconstruct the real active FeatureSet at the
 # replay slot (vs all_enabled). Already in the lockfile.
-solana-feature-gate-interface = "=4.0.0"
+solana-feature-gate-interface = { version = "=4.0.0", features = ["bincode"] }
 # Core-BPF migration machinery (wip-epoch Phase 3): UpgradeableLoaderState +
 # get_program_data_address for the boundary program/programdata synthesis
 # (agave runtime/src/bank/builtins/core_bpf_migration). Version already
 # resolved transitively via the SVM boundary — do not bump independently.
 solana-loader-v3-interface = { version = "=7.0.0", features = ["bincode"] }
-solana-inflation = "=3.1.1"
+solana-inflation = { version = "=3.1.1", features = ["serde"] }
 solana-epoch-rewards-hasher = "=3.1.0"
 solana-epoch-rewards = "=3.1.0"
 solana-slot-hashes = "=3.1.0"

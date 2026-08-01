@@ -92,6 +92,26 @@ pub struct SlotSysvars {
     recent_blockhashes: VecDeque<(Hash, u64)>,
 }
 
+impl Clone for SlotSysvars {
+    fn clone(&self) -> Self {
+        Self {
+            epoch_schedule: self.epoch_schedule.clone(),
+            ns_per_slot: self.ns_per_slot,
+            clock: self.clock.clone(),
+            clock_account: self.clock_account.clone(),
+            slot_hashes: bincode::deserialize(
+                &bincode::serialize(&self.slot_hashes).expect("serialize SlotHashes snapshot"),
+            )
+            .expect("deserialize SlotHashes snapshot"),
+            slot_hashes_account: self.slot_hashes_account.clone(),
+            slot_history: self.slot_history.clone(),
+            slot_history_account: self.slot_history_account.clone(),
+            recent_blockhashes_account: self.recent_blockhashes_account.clone(),
+            recent_blockhashes: self.recent_blockhashes.clone(),
+        }
+    }
+}
+
 impl SlotSysvars {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -191,13 +211,6 @@ impl SlotSysvars {
             (sysvar::slot_history::id(), slot_history_account),
             (sysvar::recent_blockhashes::id(), recent_blockhashes_account),
         ]
-    }
-
-    /// A standalone copy of the live SlotHashes for ALT resolution. `SlotHashes`
-    /// is not `Clone`, so reconstruct it from its (already descending-sorted)
-    /// entries via `SlotHashes::new`.
-    pub fn slot_hashes_snapshot(&self) -> SlotHashes {
-        SlotHashes::new(self.slot_hashes.slot_hashes())
     }
 
     /// Mirror of `Bank::update_clock` + `get_timestamp_estimate` (intra-epoch).

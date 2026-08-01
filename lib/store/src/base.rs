@@ -51,8 +51,10 @@ pub struct IndexEntry {
     pub _pad: u32,
     /// Byte offset of the record's `StoredMeta` within its landed append-vec.
     pub offset: u64,
+    /// Exact slot of the winning append-vec account version.
+    pub modified_slot: u64,
 }
-const _: () = assert!(std::mem::size_of::<IndexEntry>() == 48);
+const _: () = assert!(std::mem::size_of::<IndexEntry>() == 56);
 
 pub(crate) fn base_dir(db: &Path) -> PathBuf {
     db.join("base")
@@ -426,6 +428,7 @@ impl Base {
                         owner,
                         executable: rec.executable,
                         data: rec.data.to_vec(),
+                        modified_slot: entry.modified_slot,
                     },
                 ));
             }
@@ -458,6 +461,7 @@ impl Base {
             owner: Pubkey::new_from_array(rec.owner),
             executable: rec.executable,
             data: rec.data.to_vec(),
+            modified_slot: entry.modified_slot,
         }))
     }
 }
@@ -472,6 +476,7 @@ mod tests {
             av_index: 0,
             _pad: 0,
             offset: 0,
+            modified_slot: 0,
         }
     }
 
