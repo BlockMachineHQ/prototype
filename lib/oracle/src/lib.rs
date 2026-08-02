@@ -15,7 +15,7 @@ use thiserror::Error;
 
 const CHECKPOINT_VERSION: u32 = 2;
 const LEGACY_CHECKPOINT_VERSION: u32 = 1;
-const RETENTION_SLOTS: Slot = 8192;
+pub const RETENTION_SLOTS: Slot = 8192;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VoteAttestation {

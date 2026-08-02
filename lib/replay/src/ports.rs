@@ -683,15 +683,13 @@ pub trait TransactionExecutor: Send + Sync + 'static {
     /// Build the slot processor in child-private state for every child.
     fn begin_slot_transition(&self, config: &SlotExecutionConfig) -> Result<(), Self::Error>;
 
-    /// Retire rollback authority for the previously successful child. Called
-    /// only after the next child has atomically reserved the lineage.
-    fn retire_rollback(&self);
+    /// Publish the fully prepared child. Replay calls this only after the final
+    /// fallible state apply succeeds; implementations perform ownership swaps
+    /// only and cannot reject the child.
+    fn commit_child(&self);
 
-    /// Install the fully prepared child while retaining its parent for rollback.
-    fn install_child(&self);
-
-    /// Restore the retained parent, or discard an uninstalled child.
-    fn rollback_child(&self);
+    /// Discard an unpublished child after execution or state-apply failure.
+    fn discard_child(&self);
 
     fn prepare_entry<A: AccountReader>(
         &self,

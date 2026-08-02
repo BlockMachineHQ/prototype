@@ -5,9 +5,8 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 
 use crate::Collector;
@@ -17,57 +16,75 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct MetricsServer {
     addr: SocketAddr,
-    shutdown: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    listener: TcpListener,
+    collector: Collector,
 }
 
 impl MetricsServer {
-    pub(crate) fn spawn(addr: SocketAddr, collector: Collector) -> io::Result<Self> {
+    /// Bind the HTTP listener without starting the service loop.
+    pub fn bind(addr: SocketAddr, collector: Collector) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let bound = listener.local_addr()?;
 
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let flag = shutdown.clone();
-        let handle = thread::Builder::new()
-            .name("bm-metrics-http".into())
-            .spawn(move || run(listener, collector, flag))?;
-
-        tracing::info!(addr = %bound, "metrics endpoint listening on /metrics");
         Ok(Self {
             addr: bound,
-            shutdown,
-            handle: Some(handle),
+            listener,
+            collector,
         })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
-}
 
-impl Drop for MetricsServer {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+    /// Serve requests until the caller-owned shutdown flag is set.
+    ///
+    /// This method does not spawn. The composition owner chooses where it runs
+    /// and is responsible for joining that execution resource.
+    pub fn run(self, shutdown: &AtomicBool) -> Result<MetricsServerExit, MetricsServerError> {
+        tracing::info!(addr = %self.addr, "metrics endpoint listening on /metrics");
+        loop {
+            if shutdown.load(Ordering::Relaxed) {
+                return Ok(MetricsServerExit::Shutdown);
+            }
+            match self.listener.accept() {
+                Ok((stream, _peer)) => {
+                    if let Err(e) = handle(stream, &self.collector) {
+                        tracing::debug!(error = %e, "metrics connection ended");
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(ACCEPT_POLL),
+                Err(e) => return Err(MetricsServerError::Accept(e)),
+            }
         }
     }
 }
 
-fn run(listener: TcpListener, collector: Collector, shutdown: Arc<AtomicBool>) {
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
-            break;
+/// Intentional metrics service completion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MetricsServerExit {
+    Shutdown,
+}
+
+/// Fatal metrics service failure.
+#[derive(Debug)]
+pub enum MetricsServerError {
+    Accept(io::Error),
+}
+
+impl std::fmt::Display for MetricsServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Accept(error) => write!(f, "metrics listener accept failed: {error}"),
         }
-        match listener.accept() {
-            Ok((stream, _peer)) => {
-                if let Err(e) = handle(stream, &collector) {
-                    tracing::debug!(error = %e, "metrics connection ended");
-                }
-            }
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(ACCEPT_POLL),
-            Err(e) => tracing::warn!(error = %e, "metrics accept error"),
+    }
+}
+
+impl std::error::Error for MetricsServerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Accept(error) => Some(error),
         }
     }
 }

@@ -124,7 +124,6 @@ pub struct SvmExecutor {
 struct ExecutorLineage {
     installed: Arc<ExecutorState>,
     child: Option<Arc<ExecutorState>>,
-    rollback: Option<Arc<ExecutorState>>,
 }
 
 struct ExecutorState {
@@ -168,7 +167,6 @@ impl SvmExecutor {
                     slot: None,
                 }),
                 child: None,
-                rollback: None,
             }),
             _fork_graph: fork_graph,
         }
@@ -314,7 +312,6 @@ impl TransactionExecutor for SvmExecutor {
             rent: config.rent().clone(),
         });
         let mut lineage = self.lineage_write();
-        lineage.rollback = None;
         lineage.child = Some(Arc::new(ExecutorState {
             processor,
             epoch: Some(epoch),
@@ -343,25 +340,15 @@ impl TransactionExecutor for SvmExecutor {
         Ok(())
     }
 
-    fn retire_rollback(&self) {
-        self.lineage_write().rollback = None;
-    }
-
-    fn install_child(&self) {
+    fn commit_child(&self) {
         let mut lineage = self.lineage_write();
         if let Some(child) = lineage.child.take() {
-            let parent = std::mem::replace(&mut lineage.installed, child);
-            lineage.rollback = Some(parent);
+            lineage.installed = child;
         }
     }
 
-    fn rollback_child(&self) {
-        let mut lineage = self.lineage_write();
-        if let Some(parent) = lineage.rollback.take() {
-            lineage.installed = parent;
-        } else {
-            lineage.child = None;
-        }
+    fn discard_child(&self) {
+        self.lineage_write().child = None;
     }
 
     fn prepare_entry<A: AccountReader>(
@@ -936,7 +923,7 @@ mod tests {
         let executor = SvmExecutor::new();
         executor.configure_epoch(&epoch).unwrap();
         executor.begin_slot_transition(&slot).unwrap();
-        executor.install_child();
+        executor.commit_child();
         (executor, slot)
     }
 
@@ -975,7 +962,7 @@ mod tests {
         ));
         executor.begin_slot_transition(&child_slot).unwrap();
         executor.validate_slot(&child_slot).unwrap();
-        executor.rollback_child();
+        executor.discard_child();
         executor.validate_slot(&parent_slot).unwrap();
         assert!(matches!(
             executor.validate_slot(&child_slot),
@@ -987,7 +974,7 @@ mod tests {
 
         executor.begin_epoch_transition(&child_epoch).unwrap();
         executor.begin_slot_transition(&child_slot).unwrap();
-        executor.install_child();
+        executor.commit_child();
         executor.validate_slot(&child_slot).unwrap();
     }
 
@@ -1062,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn poisoned_executor_lineage_does_not_break_owned_swaps_or_rollback() {
+    fn poisoned_executor_lineage_does_not_break_owned_commit_or_discard() {
         let blockhash = Hash::new_from_array([22; 32]);
         let (executor, parent_slot) = configured_executor(blockhash);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1074,10 +1061,11 @@ mod tests {
         let child_slot =
             SlotExecutionConfig::new(3, 2, 0, 0, blockhash, vec![blockhash], 5_000).unwrap();
         executor.begin_slot_transition(&child_slot).unwrap();
-        executor.install_child();
-        executor.validate_slot(&child_slot).unwrap();
-        executor.rollback_child();
+        executor.discard_child();
         executor.validate_slot(&parent_slot).unwrap();
+        executor.begin_slot_transition(&child_slot).unwrap();
+        executor.commit_child();
+        executor.validate_slot(&child_slot).unwrap();
     }
 
     #[test]
@@ -1333,7 +1321,7 @@ mod tests {
         let executor = SvmExecutor::new();
         executor.configure_epoch(&epoch).unwrap();
         executor.begin_slot_transition(&slot).unwrap();
-        executor.install_child();
+        executor.commit_child();
         executor
             .prepare_entry(
                 PrepareEntry {

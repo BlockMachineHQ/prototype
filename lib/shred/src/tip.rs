@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ::metrics::gauge;
@@ -13,7 +12,10 @@ use solana_gossip::crds::Cursor;
 use solana_pubkey::Pubkey;
 use solana_vote::vote_parser;
 
-use crate::metrics::{TIP_RECENT_VOTERS, TIP_SLOT, TIP_SUPPORT_STAKE_FRACTION, TIP_SUPPORT_VOTERS};
+const TIP_SLOT: &str = "bm_tip_slot";
+const TIP_RECENT_VOTERS: &str = "bm_tip_recent_voters";
+const TIP_SUPPORT_VOTERS: &str = "bm_tip_support_voters";
+const TIP_SUPPORT_STAKE_FRACTION: &str = "bm_tip_support_stake_fraction";
 
 /// Drain cadence for the CRDS vote table — agave's gossip-consumer tick
 /// (`GOSSIP_SLEEP_MILLIS = 100`, `gossip/src/cluster_info.rs:99`, the cadence
@@ -44,16 +46,32 @@ pub enum TipExit {
     Shutdown,
 }
 
-pub fn spawn(
+pub type TipResult = Result<TipExit, std::convert::Infallible>;
+pub type TipState = Arc<AtomicU64>;
+
+pub struct TipProxy {
     cluster_info: Arc<ClusterInfo>,
     stake_catalog: EpochStakeCatalog,
-    tip_out: Arc<AtomicU64>,
-    exit: Arc<AtomicBool>,
-) -> io::Result<JoinHandle<Result<TipExit, std::convert::Infallible>>> {
-    validate_stake_catalog(&stake_catalog)?;
-    Builder::new()
-        .name("bmTipGossip".into())
-        .spawn(move || run(cluster_info, stake_catalog, tip_out, exit))
+    tip_out: TipState,
+}
+
+impl TipProxy {
+    pub fn new(
+        cluster_info: Arc<ClusterInfo>,
+        stake_catalog: EpochStakeCatalog,
+        tip_out: TipState,
+    ) -> io::Result<Self> {
+        validate_stake_catalog(&stake_catalog)?;
+        Ok(Self {
+            cluster_info,
+            stake_catalog,
+            tip_out,
+        })
+    }
+
+    pub fn run(self, exit: &AtomicBool) -> TipResult {
+        run(self.cluster_info, self.stake_catalog, self.tip_out, exit)
+    }
 }
 
 fn validate_stake_catalog(stake_catalog: &EpochStakeCatalog) -> io::Result<()> {
@@ -69,9 +87,9 @@ fn validate_stake_catalog(stake_catalog: &EpochStakeCatalog) -> io::Result<()> {
 fn run(
     cluster_info: Arc<ClusterInfo>,
     stake_catalog: EpochStakeCatalog,
-    tip_out: Arc<AtomicU64>,
-    exit: Arc<AtomicBool>,
-) -> Result<TipExit, std::convert::Infallible> {
+    tip_out: TipState,
+    exit: &AtomicBool,
+) -> TipResult {
     let mut cursor = Cursor::default();
     let catalog_snapshot = stake_catalog.snapshot();
     let voter_capacity = catalog_snapshot
@@ -148,7 +166,7 @@ fn run(
         }
 
         last_tick = now;
-        sleep_interruptible(POLL_INTERVAL, &exit);
+        sleep_interruptible(POLL_INTERVAL, exit);
     }
     Ok(TipExit::Shutdown)
 }

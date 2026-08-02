@@ -30,6 +30,7 @@ use solana_pubkey::Pubkey;
 use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use bm_store::AccountsStore;
 use std::thread;
@@ -70,22 +71,31 @@ pub struct SnapshotPair {
     pub peers: Vec<(Pubkey, SocketAddr)>,
 }
 
+#[derive(Debug)]
+pub enum DiscoverOutcome {
+    Pair(SnapshotPair),
+    Shutdown,
+    GossipTerminated,
+}
+
+pub use discover::DiscoverError;
+
 impl SnapshotPair {
     pub fn full_filename(&self) -> String {
         format!("snapshot-{}-{}.tar.zst", self.full_slot, self.full_hash)
     }
 }
 
-/// Probe gossip-discovered RPC peers for the consensus snapshot. Holds
-/// only `&GossipTable`; once this returns, the caller is free to
-/// `gossip_table.shutdown()` while the download proceeds. CRDS keeps
-/// growing as long as gossip is alive (~140 MB/min on mainnet), so
-/// shutting it down before the long download phase is the right move
-/// for binaries that don't need shred ingest.
+/// Probe gossip-discovered RPC peers for the consensus snapshot.
+///
+/// The finite worker pool observes both caller-owned cancellation and aggregate
+/// gossip termination. On either outcome, queued probes are abandoned and every
+/// in-flight HTTP request and worker is joined before return.
 pub fn discover(
     gossip_table: &GossipTable,
     probe_timeout: Duration,
-) -> anyhow::Result<SnapshotPair> {
+    cancelled: &AtomicBool,
+) -> Result<DiscoverOutcome, DiscoverError> {
     // Overall per-request deadline (covers DNS, connect, write, all
     // redirect hops). timeout_read alone is per-recv via SO_RCVTIMEO,
     // so a probe that stalls in DNS resolution on a hostname redirect
@@ -98,7 +108,10 @@ pub fn discover(
         .timeout_write(Duration::from_secs(5))
         .build();
 
-    let pair = discover::run(gossip_table, &agent)?;
+    let outcome = discover::run(gossip_table, &agent, cancelled)?;
+    let DiscoverOutcome::Pair(pair) = outcome else {
+        return Ok(outcome);
+    };
 
     tracing::info!(
         full_slot = pair.full_slot,
@@ -109,7 +122,7 @@ pub fn discover(
         "consensus snapshot pair",
     );
 
-    Ok(pair)
+    Ok(DiscoverOutcome::Pair(pair))
 }
 
 /// Highest-slot compatible local full + incremental archive pair in
@@ -384,7 +397,10 @@ fn stream_latest_incremental(
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
         anyhow::bail!("snapshot bootstrap cancelled");
     }
-    let buckets = discover::resolve_latest_incremental(agent, peers, full_slot);
+    let buckets = discover::resolve_latest_incremental(agent, peers, full_slot, &cancelled)?;
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        anyhow::bail!("snapshot bootstrap cancelled");
+    }
     if buckets.is_empty() {
         return Err(BaseRolled { full_slot }.into());
     }

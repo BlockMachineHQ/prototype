@@ -11,6 +11,74 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 **Last updated:** 2026-08-02.
 
+**The target transactional `ReplayKernel` contract is locally complete after
+the final audit remediation (2026-08-02; no new live claim).** Preflight and
+execution keep bank-hash, sysvar, running-state, blockhash, epoch/reward/stake,
+executor, checkpoint, and output child state private while every external read
+view remains at the parent. All allocation, validation, pruning, vote conversion,
+checkpoint construction, statistics, metric values, and generation arithmetic
+precede the all-or-nothing `ReplayState::apply_block`; metric handles resolve at
+kernel construction, metric values travel in `AppliedBlock`, and ATC emits them
+only after `execute_block` has returned the coherently committed child. An armed
+`PreparedBlock` drop now synchronously rolls back a genuinely Ready boundary's
+pending epoch and executor child before terminalizing.
+Acknowledgement consumes the already-committed token after ATC's unchanged
+oracle/checkpoint/publisher admission sequence and does not advance lineage.
+Real-kernel apply failure, concurrent visibility, Ready-boundary abandonment,
+immediate frontier equality, infallible-publication typing, fixed-width golden
+output, and multi-boundary restart hashes pass. The final local gate passes all
+390 workspace tests, all-target/all-feature check, strict clippy, release build,
+dependency inspection, rustfmt, and diff checks. This is local deterministic
+evidence only: P0-3, P0-10/live replay/reopen, memory-envelope, and promotion
+gates remain open.
+
+**The reviewed ATC lifecycle blockers are locally remediated (2026-08-02; no
+new live claim).** Steady gossip shutdown is token-race-safe; discovery observes
+aggregate gossip death promptly; repair bind and every fallible steady service
+acquisition complete behind a private startup gate before selection/replay or
+publisher execution; the warm spool slider remains live through replay open and
+retires only at commit; and first required-service error/panic/premature-return
+identity and source now survive through `AtcError`. First-tip cancellation is a
+clean shutdown, startup metrics/shred roots outrank rollback cascades, and shred
+aggregation prefers downstream fatal roots over upstream disconnect fallout.
+The process-global recorder's single-use/no-in-process-retry contract is explicit.
+Focused ATC/gossip/shred tests, workspace all-target/all-feature check, strict
+focused clippy, rustfmt, and diff checks pass. No host/live replay, P0-10,
+memory-envelope, or promotion claim advances.
+
+**The final atomic process-composition cut is locally complete (2026-08-02; no
+new live claim).** `bm-atc` now owns metrics hosting, validated resource/config
+derivation, store bootstrap/reuse, snapshot-fetch/spool overlap, warm handoff,
+all channels and required service hosts, typed supervision, startup rollback,
+accepted-work disposition, producer-stop notification, aggregate metrics, and
+ordered shred/gossip/publisher/metrics shutdown. Its public process surface is
+grouped `AtcConfig`, caller-owned `ShutdownToken`, and typed `run` outcome/error;
+bootstrap, spool, and steady-state state remain private. `bin/bm` is only the
+allocator/CLI/tracing/signal/exit shell and has no direct selected-component
+dependency. All eight former `main.rs` lifecycle tests moved to ATC owner tests;
+the CLI RAM validation test moved to aggregate ATC config validation. Focused
+ATC/binary tests, workspace all-target/all-feature check, strict clippy, release
+build, rustfmt, dependency trees, and diff checks pass. This closes the local
+Phase 10 structural gate only; no live replay/reopen, P0-10, memory-envelope, or
+promotion gate advances -> [plan](docs/design/componentized-replay.md).
+
+**The replay-lane `bm-atc` ownership cut is locally complete (2026-08-02; no new
+live claim).** Replay initialization, selected-block processing, generated-epoch
+publication, oracle reconciliation, checkpoint admission, acknowledgement, and
+publication-service lifecycle now have one final owner in `bm-atc`; the binary
+implementation and private boundary-test module are deleted. All 11 high-value
+boundary contracts now exercise ATC's public controller/channel seam or live as
+owner-private policy tests, and the byte-exact fixture moved to `lib/atc/tests/`.
+The boundary soak also fixed short-epoch restart retention: epoch contexts and
+artifacts required by the oracle's 8,192-slot window now survive independently
+of the normal five execution contexts. The API exposes no compatibility alias,
+test-only feature, intermediate execution-data bag, or partially initialized
+controller. Locked ATC, epoch, store, binary, workspace-check, rustfmt, and diff
+gates pass; the relevant shred suite passed with one known saturation-test flake
+passing on focused rerun. The final process-composition cut described above
+supersedes its then-open Phase 10 ownership remainder ->
+[plan](docs/design/componentized-replay.md).
+
 **Componentized replay Phases 7 and 8 are deterministically complete and their
 bounded exact-host lifecycle smoke passes (2026-08-01).** Main now owns
 provenance-bound public-kernel preflight, atomic five-context epoch
@@ -41,8 +109,9 @@ retention, and kernel identity/generation checks remain; review proved those
 provenance checks prevent cross-kernel block identity from being bound to another
 kernel's state. The local gate passes 368 workspace tests, all-target/all-feature
 check, strict clippy, release build, rustfmt, dashboard parse, and diff checks.
-Phase 10 lifecycle hardening, Phase 6/P0-10 live replay/reopen, and every promotion
-gate remain open -> [plan](docs/design/componentized-replay.md), Backlog #19/#37.
+At that milestone Phase 10 remained open; the final local cut above supersedes
+that structural remainder. Phase 6/P0-10 live replay/reopen and every promotion
+gate remain open -> [plan](docs/design/componentized-replay.md).
 
 **Componentized replay Phase 6 has passed final deterministic remediation, but is
 not closed (2026-08-01; exact-candidate live execution/reconciliation pending).**
@@ -165,7 +234,7 @@ solely in the **Promotion gates (wip → main)** matrix below.
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `a6d0682` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The full former `wip-epoch` Tower-era line is integrated; that branch/ref and worktree are retired.** Exact `a6d0682` matched 1004→1005, clean-reopened, then a fresh baseline exact-reconciled manifest-seeded 1006→1007. The latter run OOMed before its attended clean restart or generated/restored 1007→1008 target; checkpoint pressure and base-absent delta tombstones are now attributed for `wip-oom` implementation → [terminal OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md), Backlog #34/#36. |
 | `wip-mod` | `4b1a3a3` Phase 7B/8B cutover | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Phases 7/8 complete deterministically; bounded exact-host lifecycle smoke passes.** Main owns epoch/oracle/checkpoint/ack ordering; seven generated boundaries and eight deterministic restarts are exact. The stale host fixture reached phase 9 and clean-reopened but completed no child. Transitional cleanup, Phase 6/P0-10 live replay, and final cold validation remain open → [cutover](docs/reports/2026-08-01-componentized-replay-phase7b8b-cutover.md), Backlog #11/#37. |
-| `wip-mod-cleanup` | local Phase 9 subtractive candidate over `d67053c` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Transitional replay deletion and boundary simplification pass the 368-test local gate.** No host/live claim: Phase 10 lifecycle hardening, Phase 6/P0-10 live evidence, and all promotion gates remain open, Backlog #19/#37. |
+| `wip-mod-cleanup` | local Phase 10 process-composition candidate over `d67053c` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Final ATC process ownership passes the local test/check/clippy/release/dependency gate.** No host/live claim: Phase 6/P0-10 live evidence, memory stabilization, and all promotion gates remain open. |
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `archive/core-hardening` | `e6cfb84` | 4.1.1 | **Archived unmerged hardening reference.** Preserves the H0 design/status commit, H1a's six malformed-state regression tests, and the explicitly unvalidated H1b follow-on. No dedicated worktree; none of this work is included in `wip`. |
 | `archive/spec-replayer-attempt-1` | `f30f71d` | — | **Archived attempt 1.** Preserves the full stacked prototype: confirmed-stream milestone `c2934cd` plus 19 processed-replay/StakesCache experiment commits. Reference only; do not merge wholesale; salvage list in audit §6. |
@@ -173,14 +242,21 @@ solely in the **Promotion gates (wip → main)** matrix below.
 
 ## NOW
 
-**`wip-mod-cleanup` has completed the local Phase 9 subtractive gate.** It narrows
-mechanism-heavy policy, deletes the unreachable replay feed/coordinator and
-forwarding surfaces, replaces the cross-component byte permit with checked local
-envelopes, and removes redundant capacity-one link machinery. Exact BlockRef
-ordering/source retention, kernel provenance, required-service supervision,
-authoritative rescans, fidelity, durability, and the synchronous core remain.
-The full 368-test/check/clippy/release/format/dashboard/diff gate passes; no host or
-live replay claim is made. Residual lifecycle hardening is next ->
+**Replay logical application now satisfies the target private-child transaction
+contract locally.** `execute_block` returns only after `ReplayState`, companion
+state, exact committed `BlockRef`, and generation publish together; external
+`ReplayApplied` remains gated by ATC's oracle/checkpoint/publisher admission.
+No protocol ordering changed and no Agave source port was required. P0-3,
+P0-10/live execution/reopen, memory stabilization, and promotion remain open ->
+[plan](docs/design/componentized-replay.md), Backlog #11/#34/#37.
+
+**`wip-mod-cleanup` has completed the local Phase 10 process-composition cut.**
+ATC now owns the complete process lifecycle behind typed config/shutdown/outcome/
+error contracts, while the binary is the OS shell. Exact BlockRef ordering/source
+retention, kernel provenance, authoritative rescans, fidelity, durability, and
+the synchronous core remain unchanged. The focused tests plus workspace check,
+strict clippy, release, format, dependency, and diff gates pass; no host or live
+replay claim is made. Phase 6/P0-10 live evidence and memory stabilization remain ->
 [rulebook](docs/development/code-design.md),
 [plan](docs/design/componentized-replay.md), Backlog #19/#37.
 
@@ -807,7 +883,7 @@ later invalidates earlier soak evidence. Checked items roll into the
 
 **Phase 6 — liveness (P0-7, P0-9, §3.4)**
 - [x] 18. Authoritative complete-block readiness from identity-qualified window rescans; capacity-one notifications are coalescing wakeups only, so notification loss cannot strand a block
-- [ ] 19. Stage supervision: migrate required services to the [caller-owned lifecycle and supervision rules](docs/development/code-design.md#service-architecture); worker panic/early-exit → process-fatal; SIGINT/SIGTERM from process start. The automatic runtime watchdog is removed; any future bounded-run timer requires explicit operator authorization. Required shred/repair/tip/selection/coordinator/vote/publisher exits are now attributable and supervised through bootstrap and phase 5. After Backlog #37 deletes transitional surfaces, Phase 10 hardens the residual hidden long-lived execution, process-level resource/lifecycle ownership, startup rollback, and ordered shutdown according to actual risk (P0-9)
+- [x] 19. Stage supervision: required-service panic/error/premature-return is process-fatal; SIGINT/SIGTERM registers at process start against the caller-owned token; ATC owns process resources, service hosting, startup rollback, accepted-work shutdown, producer-stop notification, and ordered shred/gossip/publisher/metrics drain. The automatic runtime watchdog remains removed; any future bounded run requires explicit operator authorization (P0-9; local deterministic closure, no host/live claim)
 - [ ] 20. Repair discovery cursor; account all ring/FEC/channel memory; retryable spill/promote/take; handoff root reconciliation. Prune-safe vote re-harvest (`57a62d0`) + completed-slot immutability are landed on `wip`
 
 **Phase 7 — gates + hygiene (§3.7)**
@@ -838,7 +914,7 @@ non-blocking integration follow-ups; items 34–37 are active)**
   vote-stake map, and checkpoint artifact refs to agave's
   `MAX_LEADER_SCHEDULE_STAKES = 5` window (bank.rs:243, 2399-2407); the resume
   loader skips-and-deletes refs below the bound so pruning cannot wedge an
-  unclean restart (`bin/bm/src/epoch_source.rs`, `lib/epoch/src/lib.rs`).
+  unclean restart (`lib/atc/src/epoch.rs`, `lib/epoch/src/lib.rs`).
   Startup/restored raw-map normalization is tracked separately in item 31
 - [x] 27. M5: the SVM stake context is now keyed by agave's unconditional
   `epoch + 1` read (bank.rs:5277-5284) at construction and at every boundary;
@@ -962,7 +1038,7 @@ non-blocking integration follow-ups; items 34–37 are active)**
   and >=48 h with a stable final-12-h memory slope. No watchdog or automatic
   restart without explicit operator authorization →
   [attribution + acceptance](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md).
-- [ ] 37. **Componentize replay behind replay-owned ports.** Make `bm-replay` a
+- [x] 37. **Componentize replay behind replay-owned ports.** Make `bm-replay` a
   generic selected-block kernel with ports-only and kernel compile surfaces;
   implement its logical account-state contract in `bm-store`, extract the
   synchronous transaction engine into `bm-svm`, move shared epoch stake/cache/
@@ -972,9 +1048,12 @@ non-blocking integration follow-ups; items 34–37 are active)**
   only logical state and transaction execution behind static replay-owned traits;
   keep epoch/oracle/kernel orchestration as concrete synchronous calls and epoch
   data as immutable snapshots. Independently scheduled selection/acknowledgement
-  and coalescing byte-bounded generation publication use hosted channels; keep
-  boundary ordering, 52% selection, persistence, pools, threads, and supervision
-  in their owning components and `bin/bm`.
+  and coalescing byte-bounded generation publication use hosted channels. The
+  final top-of-DAG `bm-atc` control plane owns cross-component ordering,
+  persistence policy, pools, threads, service supervision, and ordered shutdown;
+  `bin/bm` becomes the OS/CLI/signal shell. Durable epoch publication is the
+  first clean ATC cut; no temporary adapters, parts bags, or dual path were
+  introduced.
   Focused store/shred/SVM/epoch/oracle builds must exclude unrelated bm
   implementations. Migrate through golden comparisons and delete all temporary
   adapters before cutover. **Phase 0 characterization foundation added
@@ -999,9 +1078,12 @@ non-blocking integration follow-ups; items 34–37 are active)**
   and clean-reopen smoke. The isolated stale fixture executed no child because its
   snapshot was about one million slots behind. Phase 6 remains open pending
   executed/reconciled live slots and duplicate-version evidence. Phase 9 has
-  deleted transitional adapters and passed its local gate; Phase 10 next hardens
-  only the residual lifecycle boundaries. Current mutation is not yet the target
-  transactional kernel, and
+  deleted transitional adapters and passed its local gate. **Phase 10 locally
+  complete 2026-08-02:** final process composition, resources, service hosts,
+  rollback, supervision, accepted-work disposition, and ordered shutdown moved
+  atomically into `bm-atc`; the binary is the OS shell. No compatibility alias,
+  parts bag, dual path, or public partial runtime state was introduced. This is a
+  local structural closure only; Phase 6/P0-10 live evidence remains open, and
   Backlog #36 remains open ->
   [plan](docs/design/componentized-replay.md),
   [Phase 0 evidence](docs/reports/2026-07-31-componentized-replay-phase0-characterization.md),
@@ -1052,7 +1134,7 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | P0-6 | **FULL TOWER-ERA CODE INTEGRATED IN `wip`; MANIFEST-SEEDED N→N+1 LIVE-VALIDATED; GENERATED/RESTORED BOUNDARY OPEN:** code milestone `a6d0682` writes `StakeHistory`, rotates one shared epoch catalog, supplies E+1 SVM callbacks, generates/persists N+2+, restores active rewards/cache state, ports every Tower-era transition class through VAT/SIMD-0232/core-BPF, and handles LastRestartSlot + hard-fork mixing. It exact-matched 1004→1005 and clean-reopened; the fresh baseline later exact-reconciled manifest-seeded 1006→1007 at `435024000` but OOMed before its attended clean restart ([first report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md), [latest report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md)). After `wip-oom` memory stabilization, an exact candidate must clean-restart and exact-match generated/restored 1007→1008 at `435456000`. Missing structural state or Alpenglow still clean-halts before block take; integrity/publication/reward failures remain fatal. |
 | P0-7 | **FIXED 2026-08-01:** completion delivery is a capacity-one coalescing wakeup only; selection authoritatively rescans identity-qualified complete blocks every 100 ms and at startup |
 | P0-8 | **FIXED 2026-07-13** (Backlog #1): `open` deletes only its marked `window/` child; root/`$HOME`/unmarked dirs refused |
-| P0-9 | **PARTIALLY CONTAINED:** process-start signals and caller cancellation now cover bootstrap; required shred, repair, tip, selection, coordinator, vote-listener, and publisher panic/error/premature-return paths are attributable and supervised. After transitional deletion, residual caller-hosting, process lifecycle/resource ownership, startup rollback, and risk-proportionate shutdown coverage remain componentization Phase 10. |
+| P0-9 | **FIXED LOCALLY 2026-08-02:** process-start signals and caller cancellation cover bootstrap through shutdown; ATC hosts and supervises required metrics, gossip, shred, repair, tip, selection, replay, vote-listener, and publisher services with transactional startup rollback, accepted-work disposition, producer-stop notification, and ordered drain. The promotion fault-injection matrix remains independently open. |
 | P0-10 | **FINAL DETERMINISTIC REMEDIATION PASSES; NOT CLOSED:** Tower last-data-shred Merkle roots and chained parent IDs flow through snapshot/checkpoint seed, fixed-FEC completion, exact-version fork choice, BlockId/FEC-root directed repair, bounded/reclaimed identity spill, fatal no-authority spill exhaustion and checked oversized-block refusal, acknowledgement, prune, and clean reopen. The production duplicate seam and current 368-test local gate pass; closure awaits exact-candidate executed/reconciled live slots and advanced clean reopen. |
 
 P1s: `limit_to_load_programs=false` is landed + host-exercised on `wip`;

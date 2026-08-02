@@ -1,7 +1,4 @@
-use std::{
-    sync::{Arc, atomic::AtomicBool},
-    thread::JoinHandle,
-};
+use std::net::SocketAddr;
 
 use solana_gossip::cluster_info::ClusterInfo;
 use thiserror::Error;
@@ -16,6 +13,8 @@ pub mod repair;
 pub mod selection;
 pub mod sigverify;
 pub mod socket;
+pub mod tip;
+pub mod vote_listener;
 pub mod window;
 
 pub use fork_choice::ForkChoice;
@@ -42,7 +41,7 @@ pub enum ShredServiceExit {
     Shutdown,
 }
 
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum ShredServiceError {
     #[error("upstream input disconnected while live")]
     InputDisconnected,
@@ -52,137 +51,148 @@ pub enum ShredServiceError {
     RepairInputDisconnected,
     #[error("fatal shred-window insert: {0}")]
     FatalInsert(String),
+    #[error("external receiver panicked: {0}")]
+    ExternalReceiverPanic(String),
 }
 
 pub type ShredServiceResult = std::thread::Result<Result<ShredServiceExit, ShredServiceError>>;
 
-enum ShredServiceThread {
-    External(JoinHandle<()>),
-    Owned(JoinHandle<Result<ShredServiceExit, ShredServiceError>>),
-}
-
-struct ShredServiceHandle {
-    service: ShredService,
-    thread: ShredServiceThread,
+/// Complete, thread-free service values for the caller-hosted shred aggregate.
+pub struct ShredServices {
+    pub external_receivers: receiver::ExternalReceiverService,
+    pub prefilter: prefilter::ShredPrefilter,
+    pub sigverify: sigverify::ShredSigverify,
+    pub decode: decode::ShredDecode,
 }
 
 pub struct ShredStage {
-    pub advertised: std::net::SocketAddr,
+    pub advertised: SocketAddr,
     pub filter: ShredFilterState,
     pub slot_pubkeys: SharedSlotPubkeys,
     /// Producer half of the repair->decode hand-off (decode is the single
     /// window inserter). Held here so the channel stays connected for the
     /// stage's lifetime whether or not repair runs.
     repair_insert_tx: crossbeam_channel::Sender<Vec<u8>>,
-    services: Vec<ShredServiceHandle>,
-}
-
-/// Spawn the shred substrate. Returns the stage handle and the decoded
-/// completion-readiness receiver — `main` decides what consumes it (the spool
-/// collector during the bootstrap download, the SVM-feed stage once the
-/// `ReplayDriver` exists). Splitting it out avoids holding a Receiver inside
-/// ShredStage when we know `crossbeam_channel::Receiver` is mpmc and wouldn't
-/// survive being cloned across both consumers.
-pub fn spawn(
-    cluster_info: &ClusterInfo,
-    ingress: TvuIngress,
-    recv_buffer_size: Option<usize>,
-    window: ShredWindow,
-    exit: Arc<AtomicBool>,
-    fatal: Arc<AtomicBool>,
-) -> std::io::Result<(ShredStage, crossbeam_channel::Receiver<()>)> {
-    window
-        .set_expected_shred_version(cluster_info.my_shred_version())
-        .map_err(std::io::Error::other)?;
-    let bound = socket::bind(cluster_info, ingress, recv_buffer_size)?;
-    tracing::info!(
-        bound = %bound.advertised,
-        sockets = bound.sockets.len(),
-        ?ingress,
-        "TVU sockets bound",
-    );
-
-    let recv = receiver::spawn(&bound.sockets, exit.clone());
-    let filter = ShredFilterState::new(cluster_info.my_shred_version());
-    let pre = prefilter::spawn(recv.batches, recv.stats, filter.clone(), exit.clone());
-
-    let slot_pubkeys = SharedSlotPubkeys::default();
-    let sv = sigverify::spawn(pre.downstream, slot_pubkeys.clone(), exit.clone());
-    let dec = decode::spawn(sv.downstream, window, exit, fatal);
-
-    let mut services: Vec<_> = recv
-        .services
-        .into_iter()
-        .map(|receiver| ShredServiceHandle {
-            service: ShredService::Receiver(receiver.index),
-            thread: ShredServiceThread::External(receiver.thread),
-        })
-        .collect();
-    services.push(ShredServiceHandle {
-        service: ShredService::Prefilter,
-        thread: ShredServiceThread::Owned(pre.thread),
-    });
-    services.push(ShredServiceHandle {
-        service: ShredService::Sigverify,
-        thread: ShredServiceThread::Owned(sv.thread),
-    });
-    services.push(ShredServiceHandle {
-        service: ShredService::Decode,
-        thread: ShredServiceThread::Owned(dec.thread),
-    });
-
-    let stage = ShredStage {
-        advertised: bound.advertised,
-        filter,
-        slot_pubkeys,
-        repair_insert_tx: dec.repair_insert_tx,
-        services,
-    };
-    Ok((stage, dec.downstream))
 }
 
 impl ShredStage {
-    /// Block until every spawned thread exits. Caller is responsible for
-    /// flipping the exit flag first.
-    pub fn join(mut self) -> Vec<(ShredService, ShredServiceResult)> {
-        self.services
-            .drain(..)
-            .map(ShredServiceHandle::join)
-            .collect()
-    }
+    /// Validate the window version, bind TVU sockets, and allocate every stage
+    /// link and service value without starting bm-owned long-lived work.
+    /// Starting each value returned by `external_receivers.into_receivers()` is
+    /// the explicit exception for Agave's dependency-owned receiver threads;
+    /// the caller hosts every other `run`.
+    pub fn init(
+        cluster_info: &ClusterInfo,
+        ingress: TvuIngress,
+        recv_buffer_size: Option<usize>,
+        window: ShredWindow,
+    ) -> std::io::Result<(Self, ShredServices, crossbeam_channel::Receiver<()>)> {
+        window
+            .set_expected_shred_version(cluster_info.my_shred_version())
+            .map_err(std::io::Error::other)?;
+        let bound = socket::bind(cluster_info, ingress, recv_buffer_size)?;
+        tracing::info!(
+            bound = %bound.advertised,
+            sockets = bound.sockets.len(),
+            ?ingress,
+            "TVU sockets bound",
+        );
 
-    /// Join one service that has exited so the composition root can classify a
-    /// panic, typed error, or premature clean return during phase 5.
-    pub fn join_finished(&mut self) -> Option<(ShredService, ShredServiceResult)> {
-        let index = self
-            .services
-            .iter()
-            .position(ShredServiceHandle::is_finished)?;
-        Some(self.services.remove(index).join())
+        let (external_receivers, recv) = receiver::ExternalReceiverService::new(bound.sockets);
+        let filter = ShredFilterState::new(cluster_info.my_shred_version());
+        let (prefilter, prefiltered) =
+            prefilter::ShredPrefilter::new(recv.batches, recv.stats, filter.clone());
+        let slot_pubkeys = SharedSlotPubkeys::default();
+        let (sigverify, verified) =
+            sigverify::ShredSigverify::new(prefiltered, slot_pubkeys.clone());
+        let (decode, readiness, repair_insert_tx) = decode::ShredDecode::new(verified, window);
+
+        let stage = Self {
+            advertised: bound.advertised,
+            filter,
+            slot_pubkeys,
+            repair_insert_tx,
+        };
+        let services = ShredServices {
+            external_receivers,
+            prefilter,
+            sigverify,
+            decode,
+        };
+        Ok((stage, services, readiness))
     }
 
     /// Sender for repair's verified shreds into decode (the single window
-    /// inserter) — hand this to `repair::spawn`.
+    /// inserter) — hand this to `repair::RepairService::new`.
     pub fn repair_insert_sender(&self) -> crossbeam_channel::Sender<Vec<u8>> {
         self.repair_insert_tx.clone()
     }
 }
 
-impl ShredServiceHandle {
-    fn is_finished(&self) -> bool {
-        match &self.thread {
-            ShredServiceThread::External(thread) => thread.is_finished(),
-            ShredServiceThread::Owned(thread) => thread.is_finished(),
-        }
-    }
+#[cfg(test)]
+mod lifecycle_tests {
+    use std::sync::atomic::AtomicBool;
 
-    fn join(self) -> (ShredService, ShredServiceResult) {
-        let result = match self.thread {
-            ShredServiceThread::External(thread) => {
-                thread.join().map(|()| Ok(ShredServiceExit::Shutdown))
-            }
-            ShredServiceThread::Owned(thread) => thread.join(),
-        };
-        (self.service, result)
+    use solana_streamer::packet::PacketBatch;
+
+    use super::*;
+
+    #[test]
+    fn lower_stages_are_caller_runnable_and_preserve_link_capacities() {
+        let exit = AtomicBool::new(true);
+
+        let (external, receive_ports) = receiver::ExternalReceiverService::new(Vec::new());
+        assert_eq!(receive_ports.batches.capacity(), Some(64 * 1024));
+        assert!(external.into_receivers().is_empty());
+
+        let (prefilter, prefiltered) = prefilter::ShredPrefilter::new(
+            receive_ports.batches,
+            receive_ports.stats,
+            ShredFilterState::new(1),
+        );
+        assert_eq!(prefiltered.capacity(), Some(8192));
+        assert!(matches!(
+            prefilter.run(&exit),
+            Ok(ShredServiceExit::Shutdown)
+        ));
+
+        let (_prefilter_tx, sigverify_inbox) = crossbeam_channel::bounded::<PacketBatch>(1);
+        let (sigverify, verified) =
+            sigverify::ShredSigverify::new(sigverify_inbox, SharedSlotPubkeys::default());
+        assert_eq!(verified.capacity(), Some(8192));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        assert!(matches!(
+            sigverify.run(pool, &exit),
+            Ok(ShredServiceExit::Shutdown)
+        ));
+
+        let dir = std::env::temp_dir().join(format!(
+            "bm-shred-lifecycle-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let window = ShredWindow::open(
+            &dir,
+            WindowConfig {
+                ram_slots: 0,
+                ram_bytes: 1024,
+                identity_disk_bytes: 1024,
+            },
+            0,
+        )
+        .unwrap();
+        let (_verified_tx, decode_inbox) = crossbeam_channel::bounded::<PacketBatch>(1);
+        let (decode, readiness, repair_insert) = decode::ShredDecode::new(decode_inbox, window);
+        assert_eq!(readiness.capacity(), Some(1));
+        assert_eq!(repair_insert.capacity(), Some(64 * 1024));
+        assert!(matches!(
+            decode.run(&exit, &AtomicBool::new(false)),
+            Ok(ShredServiceExit::Shutdown)
+        ));
+        drop((readiness, repair_insert));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

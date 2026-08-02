@@ -1072,7 +1072,24 @@ dependencies = [
 name = "bm"
 version = "0.1.0"
 dependencies = [
+ "bm-atc",
+ "clap",
+ "ctrlc",
+ "dotenvy",
+ "solana-keypair",
+ "solana-net-utils",
+ "solana-pubkey 4.2.0",
+ "tikv-jemallocator",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "bm-atc"
+version = "0.1.0"
+dependencies = [
  "agave-feature-set",
+ "anyhow",
  "bincode",
  "bm-epoch",
  "bm-gossip",
@@ -1083,10 +1100,7 @@ dependencies = [
  "bm-snapshot",
  "bm-store",
  "bm-svm",
- "clap",
  "crossbeam-channel",
- "ctrlc",
- "dotenvy",
  "metrics",
  "rayon",
  "solana-account 4.3.1",
@@ -1095,7 +1109,6 @@ dependencies = [
  "solana-epoch-rewards",
  "solana-epoch-schedule",
  "solana-feature-gate-interface",
- "solana-gossip",
  "solana-hard-forks",
  "solana-hash",
  "solana-inflation",
@@ -1107,7 +1120,6 @@ dependencies = [
  "solana-net-utils",
  "solana-pubkey 4.2.0",
  "solana-rent",
- "solana-sanitize",
  "solana-sdk-ids",
  "solana-signature",
  "solana-signer",
@@ -1115,12 +1127,11 @@ dependencies = [
  "solana-system-interface 3.2.0",
  "solana-transaction",
  "solana-vote",
+ "solana-vote-interface",
  "solana-vote-program",
  "tempfile",
  "thiserror 2.0.18",
- "tikv-jemallocator",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1264,12 +1275,14 @@ dependencies = [
  "solana-net-utils",
  "solana-packet",
  "solana-pubkey 4.2.0",
+ "solana-sanitize",
  "solana-sdk-ids",
  "solana-signature",
  "solana-signer",
  "solana-streamer",
  "solana-transaction",
  "solana-vote",
+ "solana-vote-program",
  "thiserror 2.0.18",
  "tracing",
  "wincode",
@@ -1304,6 +1317,7 @@ dependencies = [
  "solana-vote-program",
  "tar",
  "tempfile",
+ "thiserror 2.0.18",
  "tracing",
  "ureq",
  "zstd",

@@ -132,9 +132,9 @@ Historical proposed changes (with file anchors):
 1. **Reorder bootstrap.** After gossip connect + peer discovery, fork into:
    - (a) snapshot download/unpack → `bm-store` (existing phase 1 path:
      `bm_snapshot::fetch`/`unpack`), and
-   - (b) bind TVU + receiver/prefilter/sigverify/decode→`ShredWindow`
-     (`bm_shred::spawn`, `lib/shred/src/lib.rs`) **plus repair**, running on
-     threads while (a) proceeds.
+   - (b) bind TVU + initialize the receiver/prefilter/sigverify/decode
+     `ShredStage` (`lib/shred/src/lib.rs`) **plus repair**, with ATC hosting the
+     service threads while (a) proceeds.
 2. **Fetch the freshest incremental.** `lib/snapshot/src/discover.rs` /
    `fetch.rs::run_pair` must prefer the most recent incremental snapshot a peer
    offers (smallest `T0 − S`). At the time, discovery picked the consensus

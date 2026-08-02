@@ -19,13 +19,21 @@ struct Lineage {
 struct State {
     installed: Lineage,
     child: Option<Lineage>,
-    rollback: Option<Lineage>,
     install_count: usize,
 }
 
-#[derive(Default)]
 pub(crate) struct TestExecutor {
     state: Mutex<State>,
+    execute_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Default for TestExecutor {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            execute_hook: Mutex::new(None),
+        }
+    }
 }
 
 impl TestExecutor {
@@ -36,6 +44,14 @@ impl TestExecutor {
 
     pub(crate) fn install_count(&self) -> usize {
         self.state.lock().unwrap().install_count
+    }
+
+    pub(crate) fn has_child(&self) -> bool {
+        self.state.lock().unwrap().child.is_some()
+    }
+
+    pub(crate) fn set_execute_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.execute_hook.lock().unwrap() = Some(Box::new(hook));
     }
 }
 
@@ -86,26 +102,17 @@ impl TransactionExecutor for TestExecutor {
         Ok(())
     }
 
-    fn retire_rollback(&self) {
-        self.state.lock().unwrap().rollback = None;
-    }
-
-    fn install_child(&self) {
+    fn commit_child(&self) {
         let mut state = self.state.lock().unwrap();
         if let Some(child) = state.child.take() {
-            state.rollback = Some(state.installed);
             state.installed = child;
             state.install_count += 1;
         }
     }
 
-    fn rollback_child(&self) {
+    fn discard_child(&self) {
         let mut state = self.state.lock().unwrap();
         state.child = None;
-        if let Some(parent) = state.rollback.take() {
-            state.installed = parent;
-            state.install_count = state.install_count.saturating_sub(1);
-        }
     }
 
     fn prepare_entry<A: AccountReader>(
@@ -124,6 +131,9 @@ impl TransactionExecutor for TestExecutor {
         _request: ExecuteEntry<'_, Self::PreparedEntry>,
         _accounts: &A,
     ) -> Result<EntryEffects, ExecutorError<Self::Error>> {
+        if let Some(hook) = self.execute_hook.lock().unwrap().take() {
+            hook();
+        }
         Ok(EntryEffects::default())
     }
 

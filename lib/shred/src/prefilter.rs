@@ -3,7 +3,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread::{Builder, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -105,8 +104,10 @@ impl ShredFilterState {
 }
 
 pub struct ShredPrefilter {
-    pub downstream: Receiver<PacketBatch>,
-    pub thread: JoinHandle<Result<ShredServiceExit, ShredServiceError>>,
+    inbox: Receiver<PacketBatch>,
+    recv_stats: Arc<StreamerReceiveStats>,
+    downstream: Sender<PacketBatch>,
+    state: ShredFilterState,
 }
 
 /// Drain `inbox` (the receiver half of the TVU EvictingSender), run
@@ -117,141 +118,144 @@ pub struct ShredPrefilter {
 /// We don't drop the entire batch when some packets fail — sigverify and
 /// decoder downstream both honor `Meta::discard`, so per-packet marking lets
 /// good shreds in the same recvmmsg burst keep flowing.
-pub fn spawn(
-    inbox: Receiver<PacketBatch>,
-    recv_stats: Arc<StreamerReceiveStats>,
-    state: ShredFilterState,
-    exit: Arc<AtomicBool>,
-) -> ShredPrefilter {
-    let (downstream_tx, downstream) = bounded::<PacketBatch>(8192);
+impl ShredPrefilter {
+    pub fn new(
+        inbox: Receiver<PacketBatch>,
+        recv_stats: Arc<StreamerReceiveStats>,
+        state: ShredFilterState,
+    ) -> (Self, Receiver<PacketBatch>) {
+        let (downstream, downstream_rx) = bounded::<PacketBatch>(8192);
+        (
+            Self {
+                inbox,
+                recv_stats,
+                downstream,
+                state,
+            },
+            downstream_rx,
+        )
+    }
 
-    let thread = Builder::new()
-        .name("solBlockMShredPre".into())
-        .spawn(move || run(inbox, recv_stats, downstream_tx, state, exit))
-        .expect("spawn shred prefilter");
+    pub fn run(self, exit: &AtomicBool) -> Result<ShredServiceExit, ShredServiceError> {
+        let Self {
+            inbox,
+            recv_stats,
+            downstream,
+            state,
+        } = self;
+        let mut last_log = Instant::now();
 
-    ShredPrefilter { downstream, thread }
-}
+        // Hoist metric handles once (the registry lookup happens here, not per
+        // packet); per-event pushes are then a single uncontended atomic — this
+        // thread is the only writer. Counters are pushed AT the event; gauges (which
+        // sample current state) are set at the cadence tick below, which runs even on
+        // a starved iteration.
+        let hb = counter!(PREFILTER_HEARTBEAT);
+        let m_packets = counter!(PREFILTER_PACKETS);
+        let m_discarded = counter!(PREFILTER_DISCARDED);
+        let m_above_window = counter!(PREFILTER_SLOT_ABOVE_WINDOW);
+        let m_forward_dropped = counter!(PREFILTER_FORWARD_DROPPED);
+        let m_receive_dropped = counter!(RECEIVE_DROPPED);
+        let g_recv_depth = gauge!(RECV_CHANNEL_DEPTH);
+        let g_downstream_depth = gauge!(PREFILTER_DOWNSTREAM_DEPTH);
+        let g_live_tip = gauge!(INGEST_LIVE_TIP_SLOT);
 
-fn run(
-    inbox: Receiver<PacketBatch>,
-    recv_stats: Arc<StreamerReceiveStats>,
-    downstream: Sender<PacketBatch>,
-    state: ShredFilterState,
-    exit: Arc<AtomicBool>,
-) -> Result<ShredServiceExit, ShredServiceError> {
-    let mut last_log = Instant::now();
+        // Monotone highest shred slot seen = the live mainnet tip under Jito. Kept
+        // across iterations and published to its gauge at the cadence.
+        let mut max_seen_slot: u64 = 0;
 
-    // Hoist metric handles once (the registry lookup happens here, not per
-    // packet); per-event pushes are then a single uncontended atomic — this
-    // thread is the only writer. Counters are pushed AT the event; gauges (which
-    // sample current state) are set at the cadence tick below, which runs even on
-    // a starved iteration.
-    let hb = counter!(PREFILTER_HEARTBEAT);
-    let m_packets = counter!(PREFILTER_PACKETS);
-    let m_discarded = counter!(PREFILTER_DISCARDED);
-    let m_above_window = counter!(PREFILTER_SLOT_ABOVE_WINDOW);
-    let m_forward_dropped = counter!(PREFILTER_FORWARD_DROPPED);
-    let m_receive_dropped = counter!(RECEIVE_DROPPED);
-    let g_recv_depth = gauge!(RECV_CHANNEL_DEPTH);
-    let g_downstream_depth = gauge!(PREFILTER_DOWNSTREAM_DEPTH);
-    let g_live_tip = gauge!(INGEST_LIVE_TIP_SLOT);
+        while !exit.load(Ordering::Relaxed) {
+            hb.increment(1);
 
-    // Monotone highest shred slot seen = the live mainnet tip under Jito. Kept
-    // across iterations and published to its gauge at the cadence.
-    let mut max_seen_slot: u64 = 0;
-
-    while !exit.load(Ordering::Relaxed) {
-        hb.increment(1);
-
-        // Sample gauges every cadence from a guaranteed tick (runs even when the
-        // receive times out, so the live-tip + depth gauges never go stale).
-        if last_log.elapsed() >= Duration::from_secs(5) {
-            g_recv_depth.set(inbox.len() as f64);
-            g_downstream_depth.set(downstream.len() as f64);
-            if max_seen_slot > 0 {
-                g_live_tip.set(max_seen_slot as f64);
+            // Sample gauges every cadence from a guaranteed tick (runs even when the
+            // receive times out, so the live-tip + depth gauges never go stale).
+            if last_log.elapsed() >= Duration::from_secs(5) {
+                g_recv_depth.set(inbox.len() as f64);
+                g_downstream_depth.set(downstream.len() as f64);
+                if max_seen_slot > 0 {
+                    g_live_tip.set(max_seen_slot as f64);
+                }
+                m_receive_dropped
+                    .absolute(recv_stats.num_packets_dropped.load(Ordering::Relaxed) as u64);
+                tracing::info!(live_tip_slot = max_seen_slot, "shred prefilter window");
+                last_log = Instant::now();
             }
-            m_receive_dropped
-                .absolute(recv_stats.num_packets_dropped.load(Ordering::Relaxed) as u64);
-            tracing::info!(live_tip_slot = max_seen_slot, "shred prefilter window");
-            last_log = Instant::now();
-        }
 
-        let mut batch = match inbox.recv_timeout(RECV_TIMEOUT) {
-            Ok(b) => b,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) if exit.load(Ordering::Acquire) => {
-                return Ok(ShredServiceExit::Shutdown);
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(ShredServiceError::InputDisconnected);
-            }
-        };
+            let mut batch = match inbox.recv_timeout(RECV_TIMEOUT) {
+                Ok(b) => b,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) if exit.load(Ordering::Acquire) => {
+                    return Ok(ShredServiceExit::Shutdown);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(ShredServiceError::InputDisconnected);
+                }
+            };
 
-        let (root, max_slot, shred_version) = state.snapshot();
-        // Keep root < max_slot: the discard gate treats the window as
-        // (root, max_slot]. Guard in case a caller pokes set_max_slot backwards.
-        let max_slot = max_slot.max(root.saturating_add(1));
+            let (root, max_slot, shred_version) = state.snapshot();
+            // Keep root < max_slot: the discard gate treats the window as
+            // (root, max_slot]. Guard in case a caller pokes set_max_slot backwards.
+            let max_slot = max_slot.max(root.saturating_add(1));
 
-        let mut batch_kept = 0usize;
-        for mut pkt in batch.iter_mut() {
-            m_packets.increment(1);
-            // Cheapest possible live-tip capture: read the version (agave
-            // shred::wire layout, fixed offset 77..79 — `get_version` is
-            // pub(super), so the bytes are inlined) and slot (`layout::get_slot`,
-            // offset 65..73) straight off the raw datagram — no shred-variant
-            // parse, no allocation. The version gate drops foreign/garbage packets
-            // so they can't poison the monotone live-tip max. We must read even
-            // soon-to-be-discarded packets: during catch-up the live tip runs far
-            // above [root, max_slot], so the ABOVE-window discards ARE the tip.
-            let data = pkt.as_ref().data(..);
-            if let Some(data) = data {
-                let version = data.get(77..79).map(|b| u16::from_le_bytes([b[0], b[1]]));
-                if version == Some(shred_version)
-                    && let Some(slot) = layout::get_slot(data)
-                {
-                    max_seen_slot = max_seen_slot.max(slot);
-                    if slot > max_slot {
-                        m_above_window.increment(1);
+            let mut batch_kept = 0usize;
+            for mut pkt in batch.iter_mut() {
+                m_packets.increment(1);
+                // Cheapest possible live-tip capture: read the version (agave
+                // shred::wire layout, fixed offset 77..79 — `get_version` is
+                // pub(super), so the bytes are inlined) and slot (`layout::get_slot`,
+                // offset 65..73) straight off the raw datagram — no shred-variant
+                // parse, no allocation. The version gate drops foreign/garbage packets
+                // so they can't poison the monotone live-tip max. We must read even
+                // soon-to-be-discarded packets: during catch-up the live tip runs far
+                // above [root, max_slot], so the ABOVE-window discards ARE the tip.
+                let data = pkt.as_ref().data(..);
+                if let Some(data) = data {
+                    let version = data.get(77..79).map(|b| u16::from_le_bytes([b[0], b[1]]));
+                    if version == Some(shred_version)
+                        && let Some(slot) = layout::get_slot(data)
+                    {
+                        max_seen_slot = max_seen_slot.max(slot);
+                        if slot > max_slot {
+                            m_above_window.increment(1);
+                        }
                     }
                 }
+                let discard =
+                    data.is_none_or(|d| should_discard_shred(d, root, max_slot, shred_version));
+                if discard {
+                    m_discarded.increment(1);
+                    pkt.meta_mut().set_discard(true);
+                } else {
+                    batch_kept += 1;
+                }
             }
-            let discard =
-                data.is_none_or(|d| should_discard_shred(d, root, max_slot, shred_version));
-            if discard {
-                m_discarded.increment(1);
-                pkt.meta_mut().set_discard(true);
-            } else {
-                batch_kept += 1;
-            }
-        }
 
-        // Skip batches with nothing in-window: every packet was discarded (during
-        // catch-up the live tip runs thousands of slots ahead of the replay window,
-        // so whole turbine batches fall outside [root, max_slot]). Both sigverify
-        // and decode skip discarded packets, so forwarding such a batch does no
-        // downstream work — it only burns a channel slot and, when the channel is
-        // full, inflates the forward-drop counter into a scary-but-benign number.
-        // Dropping it here also frees the sigverify/decode threads (and the CPU the
-        // replay exec pool wants) from iterating empty batches. No in-window shred
-        // is ever lost: a mixed batch (batch_kept > 0) is still forwarded intact.
-        if batch_kept == 0 {
-            continue;
-        }
-        // Best-effort forward — drop on full so a slow sigverify can't apply
-        // backpressure to the kernel receive buffer. A dropped batch that DID carry
-        // in-window shreds is a real bottleneck signal, so count it.
-        match downstream.try_send(batch) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => m_forward_dropped.increment(1),
-            Err(TrySendError::Disconnected(_)) if exit.load(Ordering::Acquire) => {
-                return Ok(ShredServiceExit::Shutdown);
+            // Skip batches with nothing in-window: every packet was discarded (during
+            // catch-up the live tip runs thousands of slots ahead of the replay window,
+            // so whole turbine batches fall outside [root, max_slot]). Both sigverify
+            // and decode skip discarded packets, so forwarding such a batch does no
+            // downstream work — it only burns a channel slot and, when the channel is
+            // full, inflates the forward-drop counter into a scary-but-benign number.
+            // Dropping it here also frees the sigverify/decode threads (and the CPU the
+            // replay exec pool wants) from iterating empty batches. No in-window shred
+            // is ever lost: a mixed batch (batch_kept > 0) is still forwarded intact.
+            if batch_kept == 0 {
+                continue;
             }
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(ShredServiceError::OutputDisconnected);
+            // Best-effort forward — drop on full so a slow sigverify can't apply
+            // backpressure to the kernel receive buffer. A dropped batch that DID carry
+            // in-window shreds is a real bottleneck signal, so count it.
+            match downstream.try_send(batch) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => m_forward_dropped.increment(1),
+                Err(TrySendError::Disconnected(_)) if exit.load(Ordering::Acquire) => {
+                    return Ok(ShredServiceExit::Shutdown);
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err(ShredServiceError::OutputDisconnected);
+                }
             }
         }
+        Ok(ShredServiceExit::Shutdown)
     }
-    Ok(ShredServiceExit::Shutdown)
 }

@@ -1,0 +1,56 @@
+[package]
+name = "bm-atc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+bincode = { workspace = true }
+bm-epoch = { workspace = true }
+bm-gossip = { workspace = true }
+bm-metrics = { workspace = true }
+bm-oracle = { workspace = true }
+bm-replay = { workspace = true, features = ["kernel"] }
+bm-shred = { workspace = true }
+bm-snapshot = { workspace = true }
+bm-store = { workspace = true }
+bm-svm = { workspace = true }
+crossbeam-channel = { workspace = true }
+metrics = { workspace = true }
+rayon = { workspace = true }
+solana-account = { workspace = true }
+solana-clock = { workspace = true }
+solana-epoch-schedule = { workspace = true }
+solana-hash = { workspace = true }
+solana-inflation = { workspace = true }
+solana-keypair = { workspace = true }
+solana-leader-schedule = { workspace = true }
+solana-net-utils = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-sdk-ids = { workspace = true }
+solana-transaction = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+agave-feature-set = { workspace = true }
+solana-account = { workspace = true }
+solana-entry = { workspace = true }
+solana-epoch-rewards = { workspace = true }
+solana-feature-gate-interface = { workspace = true }
+solana-hard-forks = { workspace = true }
+solana-keypair = { workspace = true }
+solana-last-restart-slot = { workspace = true }
+solana-ledger = { workspace = true }
+solana-loader-v3-interface = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-rent = { workspace = true }
+solana-signature = { workspace = true }
+solana-signer = { workspace = true }
+solana-stake-interface = { workspace = true }
+solana-system-interface = { workspace = true }
+solana-transaction = { workspace = true, features = ["verify"] }
+solana-vote = { workspace = true }
+solana-vote-interface = { workspace = true }
+solana-vote-program = { workspace = true }
+tempfile = "3"

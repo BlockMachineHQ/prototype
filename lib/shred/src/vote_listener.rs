@@ -45,12 +45,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::selection::{HARVEST_WINDOW, NormalizedVote, RepairView, VerifiedVoteBatch};
 use ::metrics::{counter, gauge};
 use bm_epoch::EpochStakeCatalog;
-use bm_shred::selection::{HARVEST_WINDOW, NormalizedVote, RepairView, VerifiedVoteBatch};
 use crossbeam_channel::{SendTimeoutError, Sender};
 use solana_clock::Slot;
 use solana_gossip::cluster_info::ClusterInfo;
@@ -61,14 +60,21 @@ use solana_transaction::Transaction;
 use solana_vote::vote_parser;
 use thiserror::Error;
 
-use crate::metrics::{
-    VOTELISTENER_APPLIED, VOTELISTENER_DRAINED, VOTELISTENER_FORWARD_BLOCKED_NS,
-    VOTELISTENER_FORWARD_CAPACITY, VOTELISTENER_FORWARD_DEPTH, VOTELISTENER_FORWARD_DISCONNECTED,
-    VOTELISTENER_FORWARD_SATURATED, VOTELISTENER_HEARTBEAT, VOTELISTENER_OUT_OF_WINDOW,
-    VOTELISTENER_PARSE_FAILED, VOTELISTENER_SIGVERIFY_FAILED, VOTELISTENER_UNAUTHORIZED,
-    VOTELISTENER_UNSUPPORTED_EPOCH,
-};
 use crate::tip::sleep_interruptible;
+
+const VOTELISTENER_DRAINED: &str = "bm_votelistener_drained_total";
+const VOTELISTENER_SIGVERIFY_FAILED: &str = "bm_votelistener_sigverify_failed_total";
+const VOTELISTENER_PARSE_FAILED: &str = "bm_votelistener_parse_failed_total";
+const VOTELISTENER_UNAUTHORIZED: &str = "bm_votelistener_unauthorized_total";
+const VOTELISTENER_UNSUPPORTED_EPOCH: &str = "bm_votelistener_unsupported_epoch_total";
+const VOTELISTENER_APPLIED: &str = "bm_votelistener_applied_total";
+const VOTELISTENER_OUT_OF_WINDOW: &str = "bm_votelistener_out_of_window_total";
+const VOTELISTENER_HEARTBEAT: &str = "bm_votelistener_heartbeat_total";
+const VOTELISTENER_FORWARD_BLOCKED_NS: &str = "bm_votelistener_forward_blocked_ns_total";
+const VOTELISTENER_FORWARD_SATURATED: &str = "bm_votelistener_forward_saturated_total";
+const VOTELISTENER_FORWARD_DISCONNECTED: &str = "bm_votelistener_forward_disconnected_total";
+const VOTELISTENER_FORWARD_DEPTH: &str = "bm_votelistener_forward_depth";
+const VOTELISTENER_FORWARD_CAPACITY: &str = "bm_votelistener_forward_capacity";
 
 /// agave `GOSSIP_SLEEP_MILLIS` (`gossip/src/cluster_info.rs:99`).
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -84,22 +90,39 @@ pub enum VoteListenerError {
     SelectionDisconnected,
 }
 
-pub fn spawn(
+pub type VoteListenerResult = Result<VoteListenerExit, VoteListenerError>;
+
+pub struct VerifiedVoteListener {
     cluster_info: Arc<ClusterInfo>,
     epoch_stake_catalog: EpochStakeCatalog,
     repair_view: RepairView,
     votes_tx: Sender<VerifiedVoteBatch>,
-    exit: Arc<AtomicBool>,
-) -> std::io::Result<JoinHandle<Result<VoteListenerExit, VoteListenerError>>> {
-    Builder::new().name("bmVoteListener".into()).spawn(move || {
-        run(
+}
+
+impl VerifiedVoteListener {
+    pub fn new(
+        cluster_info: Arc<ClusterInfo>,
+        epoch_stake_catalog: EpochStakeCatalog,
+        repair_view: RepairView,
+        votes_tx: Sender<VerifiedVoteBatch>,
+    ) -> Self {
+        Self {
             cluster_info,
             epoch_stake_catalog,
             repair_view,
             votes_tx,
+        }
+    }
+
+    pub fn run(self, exit: &AtomicBool) -> VoteListenerResult {
+        run(
+            self.cluster_info,
+            self.epoch_stake_catalog,
+            self.repair_view,
+            self.votes_tx,
             exit,
         )
-    })
+    }
 }
 
 fn run(
@@ -107,8 +130,8 @@ fn run(
     epoch_stake_catalog: EpochStakeCatalog,
     repair_view: RepairView,
     votes_tx: Sender<VerifiedVoteBatch>,
-    exit: Arc<AtomicBool>,
-) -> Result<VoteListenerExit, VoteListenerError> {
+    exit: &AtomicBool,
+) -> VoteListenerResult {
     let mut cursor = Cursor::default();
     let contexts = epoch_stake_catalog.snapshot();
     let supported_epochs: Vec<_> = contexts.keys().copied().collect();
@@ -148,11 +171,11 @@ fn run(
                     }
                 })
                 .collect();
-            let result = forward_votes(&repair_view, &votes_tx, &verified, &exit, &mut stats);
+            let result = forward_votes(&repair_view, &votes_tx, &verified, exit, &mut stats);
             stats.flush();
             result?;
         }
-        sleep_interruptible(POLL_INTERVAL, &exit);
+        sleep_interruptible(POLL_INTERVAL, exit);
     }
     Ok(VoteListenerExit::Shutdown)
 }

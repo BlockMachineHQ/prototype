@@ -27,6 +27,7 @@ memmap2 = { workspace = true }
 metrics = { workspace = true }
 tar = { workspace = true }
 tracing = { workspace = true }
+thiserror = { workspace = true }
 ureq = { workspace = true }
 zstd = { workspace = true }
 rayon = { workspace = true }

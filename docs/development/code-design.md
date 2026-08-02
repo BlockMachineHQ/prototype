@@ -173,12 +173,12 @@ impl Service {
 ```
 
 `lib/snapshot/src/av.rs` plus the caller-owned thread in
-`lib/snapshot/src/lib.rs::extract_attempt` is the closest current exemplar:
-initialization is separate from `run`, the caller chooses the bounded channel
-and thread, closes the producer, joins the worker, and preserves its typed root
-cause. `bm_shred::spawn`, hidden constructor spawns, and anonymous aggregate
-join sets are migration targets, not templates. Their current disposition is
-owned by `PROGRESS.md` Backlog #19/P0-9.
+`lib/snapshot/src/lib.rs::extract_attempt` and the ATC-hosted shred run loops are
+current exemplars: initialization is separate from `run`, the caller chooses the
+bounded channels and threads, closes producers, joins workers, and preserves
+typed root causes. Hidden constructor spawns and anonymous aggregate join sets
+remain prohibited; current conformance is owned by `PROGRESS.md` Backlog
+#19/P0-9.
 
 ## Links and channels
 

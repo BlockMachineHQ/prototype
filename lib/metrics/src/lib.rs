@@ -4,9 +4,10 @@
 //! collection and serving are ours, so this links into the threads-only
 //! substrate without dragging in an async runtime.
 //!
-//! [`install`] sets the global recorder and spawns the `/metrics` HTTP
-//! server, returning a [`MetricsServer`] handle whose shutdown flag the
-//! caller folds into its own ctrl-c path.
+//! [`install_recorder`] installs the global recorder. HTTP service construction
+//! is separate: [`MetricsServer::bind`] acquires the listener without starting
+//! work, and the composition owner hosts [`MetricsServer::run`] and joins its
+//! execution resource explicitly.
 //!
 //! Histograms are rendered as a Prometheus summary (`_count` + `_sum`); the
 //! bm pipeline only emits counters and gauges today, but the facade
@@ -17,7 +18,6 @@ mod server;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -26,7 +26,7 @@ use metrics::{
     SharedString, Unit,
 };
 
-pub use server::MetricsServer;
+pub use server::{MetricsServer, MetricsServerError, MetricsServerExit};
 
 /// The coarse bootstrap-stage gauge name.
 pub const PHASE: &str = "bm_phase";
@@ -72,7 +72,7 @@ pub fn set_phase(phase: Phase) {
     metrics::gauge!(PHASE).set(phase as u8 as f64);
 }
 
-/// Register HELP/TYPE for [`PHASE`]. Call once after [`install`].
+/// Register HELP/TYPE for [`PHASE`]. Call once after [`install_recorder`].
 pub fn describe_phase() {
     metrics::describe_gauge!(
         PHASE,
@@ -128,7 +128,7 @@ pub fn init_stages() {
     }
 }
 
-/// Register HELP/TYPE for [`STAGE_ACTIVE`]. Call once after [`install`].
+/// Register HELP/TYPE for [`STAGE_ACTIVE`]. Call once after [`install_recorder`].
 pub fn describe_stages() {
     metrics::describe_gauge!(
         STAGE_ACTIVE,
@@ -137,23 +137,33 @@ pub fn describe_stages() {
     );
 }
 
-/// Install the global recorder and spawn the `/metrics` pull server bound to
-/// `addr`. Errors if a recorder is already installed or the bind fails.
-pub fn install(addr: SocketAddr) -> std::io::Result<MetricsServer> {
+/// Install and return the process-global metrics collector.
+///
+/// This registers a process-global callback but does not bind a listener or
+/// start long-lived work. Call [`MetricsServer::bind`] separately when an HTTP
+/// endpoint is wanted.
+pub fn install_recorder() -> Result<Collector, RecorderInstallError> {
     let collector = Collector::default();
-    metrics::set_global_recorder(collector.clone()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "a global metrics recorder is already installed",
-        )
-    })?;
-    MetricsServer::spawn(addr, collector)
+    metrics::set_global_recorder(collector.clone()).map_err(|_| RecorderInstallError)?;
+    Ok(collector)
 }
+
+/// The process already has a global metrics recorder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecorderInstallError;
+
+impl std::fmt::Display for RecorderInstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a global metrics recorder is already installed")
+    }
+}
+
+impl std::error::Error for RecorderInstallError {}
 
 /// The atomic-registry `Recorder`. Public so other bm crates' TESTS can drive
 /// the real facade path deterministically (`metrics::with_local_recorder` +
 /// [`Collector::render`]) — e.g. asserting a fatal-path counter is scrapeable
-/// (Backlog #5). Production use is only ever via [`install`].
+/// (Backlog #5). Production use is normally via [`install_recorder`].
 #[derive(Clone, Default)]
 pub struct Collector {
     registry: Arc<Registry>,
@@ -414,6 +424,8 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpStream;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
 
     // `with_local_recorder` drives the real facade path (counter!/gauge!)
     // against our Collector without touching the process-global recorder, so
@@ -445,8 +457,11 @@ mod tests {
             metrics::counter!("bm_http_total").increment(7);
         });
 
-        let server = MetricsServer::spawn("127.0.0.1:0".parse().unwrap(), collector).unwrap();
+        let server = MetricsServer::bind("127.0.0.1:0".parse().unwrap(), collector).unwrap();
         let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let run_shutdown = shutdown.clone();
+        let handle = thread::spawn(move || server.run(&run_shutdown));
 
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.write_all(b"GET /metrics HTTP/1.0\r\n\r\n").unwrap();
@@ -456,5 +471,8 @@ mod tests {
         assert!(resp.contains("200 OK"), "{resp}");
         assert!(resp.contains("Content-Type: text/plain"), "{resp}");
         assert!(resp.contains("\nbm_http_total 7\n"), "{resp}");
+
+        shutdown.store(true, Ordering::Relaxed);
+        assert_eq!(handle.join().unwrap().unwrap(), MetricsServerExit::Shutdown);
     }
 }

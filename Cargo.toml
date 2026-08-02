@@ -5,6 +5,7 @@ package.version = "0.1.0"
 package.edition = "2024"
 
 [workspace.dependencies]
+bm-atc = { path = "lib/atc" }
 bm-epoch = { path = "lib/epoch" }
 bm-gossip = { path = "lib/gossip" }
 bm-metrics = { path = "lib/metrics" }
@@ -19,7 +20,7 @@ bm-snapshot = { path = "lib/snapshot" }
 # docs/design/bounded-slab-delta.md.
 bm-store = { path = "lib/store" }
 # Replay-owned ports and generic kernel; the concrete SVM implementation is
-# selected separately by the binary composition root.
+# selected separately by the top-of-DAG bm-atc control plane as ownership moves.
 bm-replay = { path = "lib/replay", default-features = false }
 bm-svm = { path = "lib/svm" }
 # env / logging / shared infra

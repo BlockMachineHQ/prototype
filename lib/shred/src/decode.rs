@@ -1,9 +1,5 @@
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::{Builder, JoinHandle},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -38,43 +34,56 @@ const PROMOTE_PER_ITERATION: usize = 4;
 const REPAIR_INSERT_CHANNEL_SIZE: usize = 64 * 1024;
 
 pub struct ShredDecode {
-    pub downstream: Receiver<()>,
-    /// Producer half of the repair->decode hand-off: repair sigverifies its
-    /// responses and forwards the payloads here, making decode the SINGLE
-    /// window inserter (repair no longer contends the window mutex per shred).
-    pub repair_insert_tx: Sender<Vec<u8>>,
-    pub thread: JoinHandle<Result<ShredServiceExit, ShredServiceError>>,
-}
-
-pub fn spawn(
-    inbox: Receiver<PacketBatch>,
-    window: ShredWindow,
-    exit: Arc<AtomicBool>,
-    fatal: Arc<AtomicBool>,
-) -> ShredDecode {
-    // Coalescing wakeup only. Selection rescans the authoritative identity
-    // window on every wake and every 100 ms timeout, so losing an edge-triggered
-    // notification cannot strand a complete version.
-    let (downstream_tx, downstream) = bounded::<()>(1);
-    let (repair_insert_tx, repair_insert_rx) = bounded::<Vec<u8>>(REPAIR_INSERT_CHANNEL_SIZE);
-    let thread = Builder::new()
-        .name("solBlockMShredDec".into())
-        .spawn(move || run(inbox, repair_insert_rx, window, downstream_tx, exit, fatal))
-        .expect("spawn shred decode");
-    ShredDecode {
-        downstream,
-        repair_insert_tx,
-        thread,
-    }
-}
-
-fn run(
     inbox: Receiver<PacketBatch>,
     repair_inbox: Receiver<Vec<u8>>,
     window: ShredWindow,
     downstream: Sender<()>,
-    exit: Arc<AtomicBool>,
-    fatal: Arc<AtomicBool>,
+}
+
+impl ShredDecode {
+    pub fn new(
+        inbox: Receiver<PacketBatch>,
+        window: ShredWindow,
+    ) -> (Self, Receiver<()>, Sender<Vec<u8>>) {
+        // Coalescing wakeup only. Selection rescans the authoritative identity
+        // window on every wake and every 100 ms timeout, so losing an edge-triggered
+        // notification cannot strand a complete version.
+        let (downstream, downstream_rx) = bounded::<()>(1);
+        let (repair_insert_tx, repair_inbox) = bounded::<Vec<u8>>(REPAIR_INSERT_CHANNEL_SIZE);
+        (
+            Self {
+                inbox,
+                repair_inbox,
+                window,
+                downstream,
+            },
+            downstream_rx,
+            repair_insert_tx,
+        )
+    }
+
+    pub fn run(
+        self,
+        exit: &AtomicBool,
+        fatal: &AtomicBool,
+    ) -> Result<ShredServiceExit, ShredServiceError> {
+        let Self {
+            inbox,
+            repair_inbox,
+            window,
+            downstream,
+        } = self;
+        run_loop(inbox, repair_inbox, window, downstream, exit, fatal)
+    }
+}
+
+fn run_loop(
+    inbox: Receiver<PacketBatch>,
+    repair_inbox: Receiver<Vec<u8>>,
+    window: ShredWindow,
+    downstream: Sender<()>,
+    exit: &AtomicBool,
+    fatal: &AtomicBool,
 ) -> Result<ShredServiceExit, ShredServiceError> {
     // Resolve every metric handle ONCE here. The expensive part of the `metrics`
     // facade is handle resolution (a registry mutex + hashmap lookup in
@@ -198,8 +207,8 @@ fn run(
                             let _ = complete;
                             if !notify_readiness(
                                 &downstream,
-                                &exit,
-                                &fatal,
+                                exit,
+                                fatal,
                                 &m_completion_dropped,
                                 &m_completion_disconnected_live,
                                 &m_completion_disconnected_shutdown,
@@ -211,7 +220,7 @@ fn run(
                             }
                         }
                         Err(error) => {
-                            if mark_fatal_insert(&error, &exit, &fatal) {
+                            if mark_fatal_insert(&error, exit, fatal) {
                                 tracing::error!(%error, "shred recording cannot recover; shutting down");
                                 return Err(ShredServiceError::FatalInsert(error.to_string()));
                             }
@@ -241,8 +250,8 @@ fn run(
                         let _ = complete;
                         if !notify_readiness(
                             &downstream,
-                            &exit,
-                            &fatal,
+                            exit,
+                            fatal,
                             &m_repair_completion_dropped,
                             &m_repair_completion_disconnected_live,
                             &m_repair_completion_disconnected_shutdown,
@@ -256,7 +265,7 @@ fn run(
                     Ok(InsertResult::Duplicate | InsertResult::Ignored) => {}
                     Err(error) => {
                         m_repair_window_errors.increment(1);
-                        if mark_fatal_insert(&error, &exit, &fatal) {
+                        if mark_fatal_insert(&error, exit, fatal) {
                             tracing::error!(%error, "repair shred recording cannot recover; shutting down");
                             return Err(ShredServiceError::FatalInsert(error.to_string()));
                         } else {

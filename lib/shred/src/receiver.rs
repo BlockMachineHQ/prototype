@@ -23,47 +23,94 @@ pub const SHRED_FETCH_CHANNEL_SIZE: usize = 1024 * 64;
 /// latency for far fewer channel sends under bursty leader broadcasts.
 const TURBINE_COALESCE: Duration = Duration::from_millis(1);
 
-pub struct ShredReceiver {
-    pub batches: Receiver<PacketBatch>,
-    pub stats: Arc<StreamerReceiveStats>,
-    pub services: Vec<ShredReceiverService>,
+pub struct ExternalReceiverService {
+    sockets: Vec<Arc<UdpSocket>>,
+    sender: EvictingSender<PacketBatch>,
+    recycler: PacketBatchRecycler,
+    stats: Arc<StreamerReceiveStats>,
 }
 
-/// Identity wrapper for Agave's externally hosted receiver loop. Agave returns
-/// only `JoinHandle<()>`; `ShredStage` adapts that completion into bm's typed
-/// required-service result without erasing which socket receiver exited.
-pub struct ShredReceiverService {
+pub struct ShredReceiverPorts {
+    pub batches: Receiver<PacketBatch>,
+    pub stats: Arc<StreamerReceiveStats>,
+}
+
+/// Identity wrapper for an Agave-owned receiver thread. The caller retains each
+/// handle so completion remains attributable to the socket receiver that exited.
+pub struct ExternalReceiverHandle {
     pub index: usize,
     pub thread: JoinHandle<()>,
 }
 
-pub fn spawn(sockets: &[Arc<UdpSocket>], exit: Arc<AtomicBool>) -> ShredReceiver {
-    let (sender, batches) = EvictingSender::new_bounded(SHRED_FETCH_CHANNEL_SIZE);
-    let recycler = PacketBatchRecycler::default();
-    let stats = Arc::new(StreamerReceiveStats::new("blockmachine_shred_receive"));
+pub struct ExternalReceiver {
+    index: usize,
+    socket: Arc<UdpSocket>,
+    sender: EvictingSender<PacketBatch>,
+    recycler: PacketBatchRecycler,
+    stats: Arc<StreamerReceiveStats>,
+}
 
-    let services = sockets
-        .iter()
-        .enumerate()
-        .map(|(i, socket)| {
-            let thread = receiver(
-                format!("solBlockMShredRcv{i:02}"),
-                socket.clone(),
-                exit.clone(),
-                sender.clone(),
-                recycler.clone(),
-                stats.clone(),
-                Some(TURBINE_COALESCE),
-                true,  // use pinned packet memory (matches agave turbine path)
-                false, // not a staked-only service
-            );
-            ShredReceiverService { index: i, thread }
-        })
-        .collect();
+impl ExternalReceiverService {
+    /// Prepare Agave's lossy receive link without starting receiver threads.
+    pub fn new(sockets: Vec<Arc<UdpSocket>>) -> (Self, ShredReceiverPorts) {
+        let (sender, batches) = EvictingSender::new_bounded(SHRED_FETCH_CHANNEL_SIZE);
+        let recycler = PacketBatchRecycler::default();
+        let stats = Arc::new(StreamerReceiveStats::new("blockmachine_shred_receive"));
 
-    ShredReceiver {
-        batches,
-        stats,
-        services,
+        let service = Self {
+            sockets,
+            sender,
+            recycler,
+            stats: stats.clone(),
+        };
+        let ports = ShredReceiverPorts { batches, stats };
+        (service, ports)
+    }
+
+    /// Split the external aggregate into individually startable receivers so
+    /// the caller can retain each handle before starting the next one.
+    pub fn into_receivers(self) -> Vec<ExternalReceiver> {
+        self.sockets
+            .into_iter()
+            .enumerate()
+            .map(|(index, socket)| ExternalReceiver {
+                index,
+                socket,
+                sender: self.sender.clone(),
+                recycler: self.recycler.clone(),
+                stats: self.stats.clone(),
+            })
+            .collect()
+    }
+}
+
+impl ExternalReceiver {
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Start one dependency-owned `solana-streamer` receiver thread.
+    ///
+    /// `solana_streamer::streamer::receiver` does not expose its blocking loop;
+    /// it accepts an exit token and returns only `JoinHandle<()>`. This is the
+    /// aggregate's explicit External lifecycle boundary: the caller starts it,
+    /// retains every attributed handle, hosts an attributed join monitor,
+    /// cancels through `exit`, and joins the handles during rollback or shutdown.
+    pub fn start(self, thread_name: String, exit: Arc<AtomicBool>) -> ExternalReceiverHandle {
+        let thread = receiver(
+            thread_name,
+            self.socket,
+            exit,
+            self.sender,
+            self.recycler,
+            self.stats,
+            Some(TURBINE_COALESCE),
+            true,  // use pinned packet memory (matches agave turbine path)
+            false, // not a staked-only service
+        );
+        ExternalReceiverHandle {
+            index: self.index,
+            thread,
+        }
     }
 }

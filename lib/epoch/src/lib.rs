@@ -257,8 +257,9 @@ impl EpochStakeCatalog {
     }
 
     /// Publish one leader-schedule epoch and apply Agave's five-context
-    /// retention window in the same COW snapshot swap. Required epochs are
-    /// validated against the prospective snapshot before it becomes visible.
+    /// execution window in the same COW snapshot swap. Explicitly required
+    /// older contexts remain available to bounded consumers such as oracle
+    /// reconciliation; requirements are validated before publication.
     pub fn publish_and_prune(
         &self,
         context: EpochStakeContext,
@@ -279,7 +280,9 @@ impl EpochStakeCatalog {
         let mut next = (**contexts).clone();
         next.entry(published_epoch)
             .or_insert_with(|| Arc::new(context));
-        next.retain(|&epoch, _| epoch >= bound && epoch <= published_epoch);
+        next.retain(|&epoch, _| {
+            (epoch >= bound && epoch <= published_epoch) || required_epochs.contains(&epoch)
+        });
         for &epoch in required_epochs {
             if !next.contains_key(&epoch) {
                 return Err(EpochStakeError::RequiredEpochUnavailable(epoch));
@@ -527,10 +530,12 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&unchanged, &catalog.snapshot()));
 
+        assert_eq!(catalog.publish_and_prune(context(6, 60), &[1, 6]), Ok(0));
+        let retained = catalog.snapshot();
+        assert!(!Arc::ptr_eq(&unchanged, &retained));
         assert_eq!(
-            catalog.publish_and_prune(context(6, 60), &[1, 6]),
-            Err(EpochStakeError::RequiredEpochUnavailable(1))
+            retained.keys().copied().collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 6]
         );
-        assert!(Arc::ptr_eq(&unchanged, &catalog.snapshot()));
     }
 }

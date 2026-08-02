@@ -1,21 +1,21 @@
-//! Main-owned epoch publication and checkpoint-reference orchestration.
+use std::{collections::BTreeMap, path::Path};
 
-use std::collections::BTreeMap;
-use std::path::Path;
-
-use bm_epoch::artifacts::{
-    ArtifactIdentity, EpochArtifactRefs, EpochArtifactRepository, artifact_identity,
-    decode_artifact_refs, encode_artifact_refs, generated_epoch_retention_bound,
+use bm_epoch::{
+    GeneratedEpochData, PublishedEpochData,
+    artifacts::{
+        ArtifactIdentity, EpochArtifact, EpochArtifactRefs, EpochArtifactRepository,
+        artifact_identity, decode_artifact_refs, encode_artifact_refs,
+        generated_epoch_retention_bound,
+    },
 };
-pub(crate) use bm_epoch::artifacts::{EpochArtifact, EpochVoteStakes};
-use bm_epoch::{EpochExecutionData, GeneratedEpochData, PublishedEpochData};
+use bm_replay::ReplayDriver;
 use bm_store::AccountsStore;
 use solana_clock::Epoch;
 use solana_epoch_schedule::EpochSchedule;
 
-pub(crate) use bm_epoch::leaders::authorized_voters_for_epoch;
-
-pub(crate) struct EpochOrchestrator {
+/// Publishes generated epoch state in the required durable order: artifact,
+/// stake catalog, shred leaders, then checkpoint reference.
+pub struct EpochPublicationController {
     repository: EpochArtifactRepository,
     refs: BTreeMap<Epoch, ArtifactIdentity>,
     catalog: bm_epoch::EpochStakeCatalog,
@@ -23,8 +23,8 @@ pub(crate) struct EpochOrchestrator {
     epoch_schedule: EpochSchedule,
 }
 
-impl EpochOrchestrator {
-    pub(crate) fn new(
+impl EpochPublicationController {
+    pub fn new(
         extract_dir: &Path,
         restored: &BTreeMap<Epoch, EpochArtifact>,
         catalog: bm_epoch::EpochStakeCatalog,
@@ -44,9 +44,7 @@ impl EpochOrchestrator {
         })
     }
 
-    /// Artifact -> catalog -> shred leaders -> checkpoint reference. Replay is
-    /// resumed only after this complete synchronous sequence succeeds.
-    pub(crate) fn publish_generated(
+    pub fn publish_generated(
         &mut self,
         generated: GeneratedEpochData,
     ) -> Result<PublishedEpochData, String> {
@@ -68,11 +66,22 @@ impl EpochOrchestrator {
                 "published epoch {epoch} artifact identity disagrees with execution data"
             ));
         }
+        let publication_slot = self.epoch_schedule.get_first_slot_in_epoch(epoch);
+        let retained_from_epoch = self.epoch_schedule.get_epoch(
+            publication_slot.saturating_sub(bm_oracle::RETENTION_SLOTS.saturating_sub(1)),
+        );
+        let mut retained_epochs = self
+            .catalog
+            .snapshot()
+            .keys()
+            .copied()
+            .filter(|retained| *retained >= retained_from_epoch)
+            .collect::<Vec<_>>();
+        if !retained_epochs.contains(&epoch) {
+            retained_epochs.push(epoch);
+        }
         self.catalog
-            .publish_and_prune(
-                (*execution.stakes).clone(),
-                &[epoch.saturating_sub(1), epoch],
-            )
+            .publish_and_prune((*execution.stakes).clone(), &retained_epochs)
             .map_err(|error| format!("publish generated epoch {epoch} context: {error}"))?;
         let prune_before = self
             .epoch_schedule
@@ -88,7 +97,7 @@ impl EpochOrchestrator {
         })
     }
 
-    pub(crate) fn checkpoint_blob(&self) -> Result<Vec<u8>, String> {
+    pub fn checkpoint_blob(&self) -> Result<Vec<u8>, String> {
         encode_artifact_refs(&EpochArtifactRefs::new(
             self.refs
                 .iter()
@@ -97,7 +106,11 @@ impl EpochOrchestrator {
     }
 
     fn prune(&mut self, epoch: Epoch) {
-        let bound = generated_epoch_retention_bound(epoch);
+        let publication_slot = self.epoch_schedule.get_first_slot_in_epoch(epoch);
+        let oracle_epoch_bound = self.epoch_schedule.get_epoch(
+            publication_slot.saturating_sub(bm_oracle::RETENTION_SLOTS.saturating_sub(1)),
+        );
+        let bound = generated_epoch_retention_bound(epoch).min(oracle_epoch_bound);
         let stale = self
             .refs
             .range(..bound)
@@ -112,32 +125,22 @@ impl EpochOrchestrator {
     }
 }
 
-pub(crate) fn execution_data(
-    vote_stakes: &EpochVoteStakes,
+pub(crate) fn install_initial_execution_data(
+    driver: &ReplayDriver<AccountsStore, bm_svm::SvmExecutor>,
+    vote_stakes: &bm_epoch::artifacts::EpochVoteStakes,
     epoch_schedule: &EpochSchedule,
-) -> Result<BTreeMap<Epoch, EpochExecutionData>, String> {
-    vote_stakes
-        .iter()
-        .map(|(&epoch, rows)| {
-            bm_epoch::leaders::execution_data(epoch, epoch_schedule, rows).map(|data| (epoch, data))
-        })
-        .collect()
-}
-
-pub(crate) fn install_execution_data(
-    driver: &bm_replay::ReplayDriver<AccountsStore, bm_svm::SvmExecutor>,
-    data: &BTreeMap<Epoch, EpochExecutionData>,
 ) -> Result<(), String> {
-    for execution in data.values() {
-        driver.install_epoch_execution_data(execution.clone(), false)?;
+    for (&epoch, rows) in vote_stakes {
+        let execution = bm_epoch::leaders::execution_data(epoch, epoch_schedule, rows)?;
+        driver.install_epoch_execution_data(execution, false)?;
     }
     driver.restore_partitioned_rewards_if_active()
 }
 
-pub(crate) fn load_epoch_artifacts(
+pub fn load_epoch_artifacts(
     store: &AccountsStore,
     extract_dir: &Path,
-    resume_epoch: Epoch,
+    retained_from_epoch: Epoch,
 ) -> Result<BTreeMap<Epoch, EpochArtifact>, String> {
     let Some(blob) = store.checkpoint_section(bm_replay::EPOCH_ARTIFACTS_CHECKPOINT_SECTION) else {
         return if store.checkpoint_slot().is_some() {
@@ -151,5 +154,5 @@ pub(crate) fn load_epoch_artifacts(
     };
     let refs = decode_artifact_refs(&blob)?;
     EpochArtifactRepository::new(extract_dir.join("db/meta/epoch-artifacts"))
-        .restore(&refs, resume_epoch)
+        .restore_from_epoch(&refs, retained_from_epoch)
 }

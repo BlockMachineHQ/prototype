@@ -282,18 +282,23 @@ live tip from the gossip vote-tip proxy.
 bin/
   bm/                  Single substrate binary with no bm-owned Tokio runtime or async execution.
                        Transitive Agave dependencies may contain Tokio. See "Runtime phases".
-    src/main.rs          Five lifecycle phases; bootstrap extract/index/open, gossip, tip, and spool lanes overlap.
+    src/main.rs          OS shell only: allocator, dotenv/CLI, tracing, process-start signals,
+                         AtcConfig construction, ATC invocation, and exit mapping.
     src/cli.rs           CliArgs (clap): Gossip/Snapshot/TVU/Spool/Observability. Defaults ~/.blockmachine/{snapshots,ledger}, repair ON.
-    src/tip.rs           Gossip-vote tip proxy (no RPC): independently drains CRDS through its own cursor every
-                         100 ms, anchors the spool prefilter from manifest capture, and is adopted by phase 5.
-    src/vote_listener.rs Independently scheduled blocking phase-5 listener with its own CRDS cursor: 100 ms drain,
-                         exact 1-2 required signatures, one vote instruction, full sigverify, frozen-context +
-                         authorized-signer + `(root, root+128]` gates → ForkChoice; rejects are counted.
-    src/metrics.rs       bm-binary metric names + the coarse bm_phase gauge.
                        (The snapshot-free shred-probe / fork-probe diagnostics were deleted with lib/rpc —
                        zero-RPC line; the old store-lt-check rocksdb-layout diagnostic was retired earlier.)
 
 lib/
+  atc/                 Top-of-DAG production composition root. Owns validated process config, resource
+                       derivation, bootstrap/spool/steady-state controllers, metrics hosting, every required
+                       service/channel, replay/publisher lifecycle, supervision, and ordered shutdown.
+    src/process.rs       Private five-phase composition; snapshot/gossip/tip/spool overlap and warm handoff.
+    src/metrics.rs       ATC aggregate metric names/descriptions + coarse phase/stage gauges.
+    src/epoch.rs         EpochPublicationController: validates then durably publishes the canonical artifact,
+                         swaps the bounded epoch catalog, installs shred leaders, and advances checkpoint refs.
+    src/replay.rs        Final ReplayController: replay initialization/processing, epoch/oracle/checkpoint/ack
+                         ordering, aggregate runtime metrics, and publication-service drain.
+    src/*_tests.rs        Owner-private boundary/lifecycle tests for ATC capabilities.
   gossip/              Thin wrapper around solana_gossip ClusterInfo + GossipService.
   metrics/             Metrics backend for the `metrics` facade (NO tokio): atomic-registry Recorder + std-only
                        /metrics HTTP responder. NOT metrics-exporter-prometheus (it drags in hyper+tokio).
@@ -309,10 +314,11 @@ lib/
     src/manifest.rs      extract_manifest_blob: pull the snapshot manifest out of the tar → persisted <db>/manifest.bin;
                          preserves HardForks (slot + registration count) for LastRestartSlot + bank-hash mixing.
                          NOTE: the download + manifest are TRUSTED, not cryptographically verified (audit P0-5).
-    src/discover.rs      Gossip-peer snapshot discovery (parallel probe pools) → ranked (full, incremental) candidates.
+    src/discover.rs      Cancellable gossip-peer snapshot discovery (caller-hosted parallel probe pools) →
+                         ranked (full, incremental) candidates; gossip death and worker failures are typed.
     src/unpack.rs        Shared tar-walk extract pipeline (streaming AND local-archive paths feed it).
                          Mid-stream manifest hook: the full's bank manifest (early in the tar) is handed
-                         to main the moment it's captured, so the spool bootstraps while the download runs.
+                         to ATC the moment it's captured, so the spool bootstraps while the download runs.
                          NOTE: discards the snapshot status cache, so replay starts without duplicate-tx
                          protection (audit P0-3).
   store/               Persistent mmap account state/cache/publication owner: immutable snapshot append-vec base +
@@ -339,7 +345,8 @@ lib/
                        EpochStakeRecord/Context values, artifacts, the COW epoch catalog + deterministic fingerprint,
                        and the pinned duplicate-threshold cutoff. No other bm crate or direct ledger/solana-svm edge;
                        its full transitive tree includes solana-svm-transaction.
-  shred/               TVU substrate + repair + resident shred ring. bm_shred::spawn(...) → (ShredStage, Receiver<SlotComplete>).
+  shred/               TVU substrate + repair + resident shred ring. ShredStage::init acquires the complete
+                       stage without spawning bm-owned work; ATC hosts and supervises each typed run loop.
     src/socket.rs        bind_tvu: multi-bind UDP (SO_REUSEPORT, one socket per receiver thread).
     src/receiver.rs      solana_streamer receiver bridge: 1 ms coalesce → bounded EvictingSender (drop-oldest).
     src/prefilter.rs     Port of agave ShredFetchStage::modify_packets. agave 4.1 sealed should_discard_shred behind
@@ -349,7 +356,7 @@ lib/
     src/sigverify.rs     Rayon pool + LRU cache + shared SlotPubkeys; solana_ledger::sigverify_shreds per batch.
     src/decode.rs        The SINGLE window inserter and sole SlotComplete sender: turbine-verified packets +
                           repair-verified payloads (bounded repair->decode hand-off) → ShredWindow::insert_payload.
-                          An unexpected sender disconnect while replay runs is fatal; full stage supervision remains P0-9.
+                          An unexpected sender disconnect while replay runs is fatal; ATC supervises the full stage.
     src/window.rs        ShredWindow — frontier-anchored RESIDENT RING (docs/design/frontier-anchored-shred-ring.md,
                          landed 70fbede). RAM working set [frontier, frontier+K] so take_slot never faults, an
                          incremental O(1) window index (no O(N)-under-lock scans), and disk as prefetch-OVERFLOW
@@ -381,8 +388,8 @@ lib/
     src/ports.rs         Replay-owned lightweight synchronous contracts (`bm-replay[ports]`): exact logical
                          state/account-reader and transaction-executor capabilities plus identity-qualified
                          block/ack DTOs carrying the checked retained-byte envelope.
-    src/kernel.rs        Public provenance-bound single-lineage ReplayKernel: preflight, resume after main-owned
-                         epoch publication, execute + logical apply, and exact typed acknowledgement. Main owns
+    src/kernel.rs        Public provenance-bound single-lineage ReplayKernel: preflight, resume after ATC-owned
+                         epoch publication, execute + logical apply, and exact typed acknowledgement. Main currently owns
                          synchronous oracle/checkpoint/publisher ordering; wrong/stale lineage and slot failure are fatal.
     src/execution.rs     Current private block-verification, checkpoint-codec, and dataflow execution path used by the kernel.
                          Replay prepares/sanitizes the selected slot and executes only through the dataflow
@@ -424,7 +431,7 @@ lib/
     src/metrics.rs       Replay-pipeline metric names; historical metric names remain where compatibility requires them.
 ```
 
-## Runtime phases (`bin/bm/src/main.rs`)
+## Runtime phases (`lib/atc/src/process.rs`)
 
 These are five lifecycle phases, not a straight-line worker pipeline. During
 network bootstrap, extraction/index/store-open overlap the live gossip, tip-proxy,
@@ -439,8 +446,8 @@ The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
    **parallel bootstrap** — `fetch_and_unpack` runs on its own thread, STREAMING
    the download straight into extract (no compressed archive on disk;
    decode/land/scatter overlap the download). The bank manifest is captured
-   inline AND handed mid-stream to main (it sits before the accounts section in
-   the tar, so it lands minutes in); main then keeps gossip ALIVE and
+   inline AND handed mid-stream to ATC (it sits before the accounts section in
+   the tar, so it lands minutes in); ATC then keeps gossip ALIVE and
    `start_spool`s — the manifest's frozen epoch stakes supply the initial
    sigverify leader schedule (normally whole epochs N + N+1; phase 5 can later
    install generated N+2+ schedules) and the gossip
@@ -461,8 +468,8 @@ The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
 4. **Hand-off / re-connect.** Spool path: retire the spool window slider,
    harvest the spool **seed** for the feed, hand the warm gossip + shred stage +
    window + the RUNNING gossip tip proxy to phase 5.
-   Reuse/local-archive path: re-join gossip and `bm_shred::spawn`.
-5. **Replay + steady-state repair.** `set_root(bank_slot)`; main's replay coordinator
+   Reuse/local-archive path: re-join gossip and host a fresh shred stage.
+5. **Replay + steady-state repair.** `set_root(bank_slot)`; ATC's ReplayController
    drives the selected-block stop-and-wait path while the forward prefilter window
    tracks the live tip (`max_slot = tip + margin`) so
    turbine keeps spooling across `[frontier, tip]` and replay drains it from below
@@ -591,9 +598,9 @@ Prose docs live under `docs/`:
     current retained dataflow/harvest/DAG runtime; tx-DAG and prep measurements
     are historical and their runtime paths are retired), `agave-4.1-migration.md`
     (the landed 4.1.1 migration + fork runbook),
-    `componentized-replay.md` (the proposed clean-cut migration to a generic
+    `componentized-replay.md` (the landed clean-cut migration to a generic
     replay kernel plus focused `bm-svm`, dependency-leaf `bm-epoch`, independent
-    `bm-oracle`, replay-owned state ports, and main-owned composition),
+    `bm-oracle`, replay-owned state ports, and ATC-owned composition),
     `epoch-boundary-replay.md` (the E0–E4 epoch line; the guarded code integrated
     in `wip` now implements `StakeHistory`, shared stake consumers, N+2+
     generation, and restart restoration; 1004→1005 and manifest-seeded

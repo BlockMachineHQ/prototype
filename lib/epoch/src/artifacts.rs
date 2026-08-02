@@ -292,6 +292,40 @@ impl EpochArtifactRepository {
         Ok(artifacts)
     }
 
+    pub fn restore_from_epoch(
+        &self,
+        refs: &EpochArtifactRefs,
+        retained_from_epoch: Epoch,
+    ) -> Result<BTreeMap<Epoch, EpochArtifact>, String> {
+        validate_refs(refs)?;
+        let mut artifacts = BTreeMap::new();
+        for &(epoch, expected_hash) in refs.iter() {
+            if epoch < retained_from_epoch {
+                continue;
+            }
+            let path = self.path(epoch, &expected_hash);
+            let bytes = std::fs::read(&path).map_err(|error| {
+                format!("read required epoch artifact {}: {error}", path.display())
+            })?;
+            let actual_hash = *blake3::hash(&bytes).as_bytes();
+            if actual_hash != expected_hash {
+                return Err(format!(
+                    "epoch artifact {} checksum mismatch",
+                    path.display()
+                ));
+            }
+            let artifact = decode_artifact(&bytes, epoch)?;
+            if artifact.epoch != epoch || artifact_identity(&artifact)? != expected_hash {
+                return Err(format!(
+                    "epoch artifact {} identity mismatch",
+                    path.display()
+                ));
+            }
+            artifacts.insert(epoch, artifact);
+        }
+        Ok(artifacts)
+    }
+
     pub fn remove(&self, epoch: Epoch, hash: &ArtifactIdentity) -> Result<(), String> {
         let path = self.path(epoch, hash);
         match std::fs::remove_file(&path) {

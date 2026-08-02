@@ -35,7 +35,6 @@ use solana_sysvar::SysvarSerialize;
 use solana_transaction::versioned::VersionedTransaction;
 use solana_vote::vote_account::VoteAccount;
 use solana_vote_program::vote_state::VoteStateV4;
-use thiserror::Error;
 
 use crate::bankhash::{self, AccountsLtHash};
 use crate::current_slot::CurrentSlotState;
@@ -452,25 +451,25 @@ struct ChildTransaction {
     stakes_cache: Option<Arc<ReplayStakesCache>>,
     install_stakes_cache: Option<ReplayStakesCache>,
     install_epoch: Option<Arc<EpochContext>>,
-    installed_generated_epoch: Option<Epoch>,
+    install_epoch_execution: Option<Arc<BTreeMap<Epoch, EpochExecutionData>>>,
+    install_generated_uninstalled_epochs: Option<HashSet<Epoch>>,
+}
+
+pub(crate) struct PreparedStateApplication {
+    update: crate::ports::ReplayStateUpdate,
+    slot: Slot,
+    bank_hash: Hash,
+    child: ChildTransaction,
 }
 
 const LINEAGE_READY: u8 = 0;
 const LINEAGE_EXECUTING: u8 = 1;
-const LINEAGE_APPLIED: u8 = 2;
-const LINEAGE_TERMINAL: u8 = 3;
+const LINEAGE_TERMINAL: u8 = 2;
 
 #[derive(Debug)]
 pub(crate) enum ReserveChildError {
     Executing,
-    Applied,
     Terminal,
-}
-
-#[derive(Debug, Error)]
-#[error("replay driver cannot acknowledge child from lineage state {state}")]
-pub struct AcknowledgeChildError {
-    state: u8,
 }
 
 struct ReservationGuard<
@@ -503,10 +502,6 @@ pub struct ReplayDriver<S: ReplayState, E: TransactionExecutor<Transaction = Ver
     /// Child construction and execution remain outside this short barrier.
     publication: RwLock<()>,
     child: Mutex<Option<ChildTransaction>>,
-    #[cfg(test)]
-    fail_after_install: AtomicBool,
-    #[cfg(test)]
-    post_install_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Epoch-scoped state (features, bank/SVM stake contexts, rent, epoch number),
     /// swapped atomically at an epoch boundary. Readers go through `epoch_ctx()`;
     /// intra-epoch it never changes.
@@ -537,10 +532,12 @@ pub struct ReplayDriver<S: ReplayState, E: TransactionExecutor<Transaction = Ver
     /// by the time the first boundary is reached (the vote oracle validates it
     /// there for free). Intra-epoch it feeds nothing bank-hash-affecting.
     capitalization: AtomicU64,
+    committed_capitalization: AtomicU64,
     /// Running block height — incremented once per PRODUCED block (every replayed
     /// slot; cluster-skipped slots never enter the feed). Partitioned epoch-reward
     /// distribution is indexed by block height, so this must be exact.
     block_height: AtomicU64,
+    committed_block_height: AtomicU64,
     /// Genesis `slots_per_year`, constant, for the epoch-boundary reward total
     /// (`rewards::inflation_validator_rewards`). The inflation curve itself is
     /// epoch-scoped (`EpochContext.inflation`).
@@ -559,6 +556,9 @@ pub struct ReplayDriver<S: ReplayState, E: TransactionExecutor<Transaction = Ver
     sysvars: Mutex<SlotSysvars>,
     /// Bank-hash machinery, seeded from the manifest/checkpoint at construction.
     bankhash: Mutex<BankHashState>,
+    /// Parent-visible bank-hash head. The mutable `bankhash` value above is the
+    /// private child workspace while a slot is executing.
+    committed_chain_head: RwLock<(Slot, Hash)>,
     /// WS1 in-RAM vote-timestamp filter cost, cumulative; swapped to 0 at the
     /// feed's metrics cadence (no hot-path facade emit).
     vote_timestamp_ns: AtomicU64,
@@ -805,6 +805,12 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
                 panic!("configure transaction executor epoch {epoch}: {error}")
             });
 
+        let committed_chain_head = bankhash
+            .bank_hashes
+            .iter()
+            .max_by_key(|(slot, _)| **slot)
+            .map(|(slot, hash)| (*slot, *hash))
+            .expect("bank-hash chain is seeded");
         Self {
             current_slot_state: CurrentSlotState::new(state.clone()),
             state,
@@ -812,10 +818,6 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
             lineage_state: AtomicU8::new(LINEAGE_READY),
             publication: RwLock::new(()),
             child: Mutex::new(None),
-            #[cfg(test)]
-            fail_after_install: AtomicBool::new(false),
-            #[cfg(test)]
-            post_install_hook: Mutex::new(None),
             epoch: RwLock::new(Arc::new(epoch_ctx)),
             pending_epoch: Mutex::new(None),
             generated_uninstalled_epochs: Mutex::new(HashSet::new()),
@@ -827,13 +829,16 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
             epoch_schedule,
             hard_forks,
             capitalization: AtomicU64::new(capitalization),
+            committed_capitalization: AtomicU64::new(capitalization),
             block_height: AtomicU64::new(block_height),
+            committed_block_height: AtomicU64::new(block_height),
             slots_per_year,
             reward_status: Mutex::new(rewards::RewardStatus::Inactive),
             ticks_per_slot,
             hashes_per_tick,
             sysvars: Mutex::new(sysvars),
             bankhash: Mutex::new(bankhash),
+            committed_chain_head: RwLock::new(committed_chain_head),
             vote_timestamp_ns: AtomicU64::new(0),
             recent_blockhashes: Mutex::new(recent_blockhashes),
         }
@@ -884,29 +889,6 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
 
     pub fn epoch_execution_context_count(&self) -> usize {
         rw_read_recover(&self.epoch_execution).len()
-    }
-
-    fn prune_epoch_execution(&self, leader_schedule_epoch: Epoch) {
-        let bound = bm_epoch::artifacts::generated_epoch_retention_bound(leader_schedule_epoch);
-        let installed_epoch = self.installed_epoch_ctx().epoch;
-        let svm_epoch = installed_epoch.saturating_add(1);
-        assert!(
-            installed_epoch >= bound && svm_epoch >= bound,
-            "epoch execution retention bound {bound} would remove installed bank/SVM contexts {installed_epoch}/{svm_epoch}"
-        );
-        let mut installed = rw_write_recover(&self.epoch_execution);
-        let mut next = (**installed).clone();
-        next.retain(|&epoch, _| epoch >= bound);
-        assert!(
-            next.contains_key(&installed_epoch) && next.contains_key(&svm_epoch),
-            "epoch execution retention lost installed bank/SVM contexts {installed_epoch}/{svm_epoch}"
-        );
-        assert!(
-            next.len() <= bm_epoch::artifacts::MAX_LEADER_SCHEDULE_STAKES as usize,
-            "epoch execution retention exceeds Agave's rolling context bound: {}",
-            next.len()
-        );
-        *installed = Arc::new(next);
     }
 
     fn epoch_vote_accounts(&self, epoch: Epoch) -> Option<Arc<HashMap<Pubkey, AccountSharedData>>> {
@@ -1137,7 +1119,7 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
             .distribution_starting_block_height
             .checked_add(epoch_rewards.num_partitions)
             .ok_or_else(|| "EpochRewards distribution block-height overflow".to_string())?;
-        let next_block_height = self.block_height().saturating_add(1);
+        let next_block_height = self.working_block_height().saturating_add(1);
         if next_block_height < epoch_rewards.distribution_starting_block_height
             || next_block_height >= distribution_end
         {
@@ -1334,8 +1316,8 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
         let parent_bankhash = lock_recover(&self.bankhash).clone();
         let parent_sysvars = self.sysvars.lock().unwrap().clone();
         let parent_reward_status = self.reward_status.lock().unwrap().clone();
-        let parent_capitalization = self.capitalization();
-        let parent_block_height = self.block_height();
+        let parent_capitalization = self.working_capitalization();
+        let parent_block_height = self.working_block_height();
         let parent_recent_blockhashes = self.recent_blockhashes.lock().unwrap().clone();
 
         // Update the child BANK epoch inputs used while evaluating the boundary.
@@ -1428,11 +1410,19 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
 
     /// Current running total lamport supply (capitalization).
     pub fn capitalization(&self) -> u64 {
-        self.capitalization.load(Ordering::Relaxed)
+        self.committed_capitalization.load(Ordering::Acquire)
     }
 
     /// Current running block height (produced blocks since genesis).
     pub fn block_height(&self) -> u64 {
+        self.committed_block_height.load(Ordering::Acquire)
+    }
+
+    fn working_capitalization(&self) -> u64 {
+        self.capitalization.load(Ordering::Relaxed)
+    }
+
+    fn working_block_height(&self) -> u64 {
         self.block_height.load(Ordering::Relaxed)
     }
 
@@ -1446,7 +1436,7 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
     /// keys + instruction-limit flags), consumed by the feed's transaction
     /// sanitization so it matches agave's replay sanitize call site.
     pub fn sanitize_params(&self) -> Arc<SanitizeParams> {
-        self.epoch_ctx().sanitize.clone()
+        self.installed_epoch_ctx().sanitize.clone()
     }
 
     /// Genesis PoH constants for agave's `verify_ticks` (`ticks_per_slot`,
@@ -1474,23 +1464,6 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
             .store(LINEAGE_TERMINAL, Ordering::Release);
     }
 
-    pub(crate) fn acknowledge_applied(&self) -> Result<(), AcknowledgeChildError> {
-        self.lineage_state
-            .compare_exchange(
-                LINEAGE_APPLIED,
-                LINEAGE_READY,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map_err(|state| {
-                self.mark_terminal();
-                AcknowledgeChildError { state }
-            })?;
-        lock_recover(&self.child).take();
-        self.executor.retire_rollback();
-        Ok(())
-    }
-
     pub(crate) fn reserve_child(&self) -> Result<(), ReserveChildError> {
         match self.lineage_state.compare_exchange(
             LINEAGE_READY,
@@ -1500,7 +1473,6 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
         ) {
             Ok(_) => {}
             Err(LINEAGE_EXECUTING) => return Err(ReserveChildError::Executing),
-            Err(LINEAGE_APPLIED) => return Err(ReserveChildError::Applied),
             Err(_) => return Err(ReserveChildError::Terminal),
         }
 
@@ -1508,8 +1480,6 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
             driver: self,
             armed: true,
         };
-        self.executor.retire_rollback();
-
         let pending = lock_recover(&self.pending_epoch);
         let (bankhash, sysvars, reward_status, capitalization, block_height, recent_blockhashes) =
             if let Some(pending) = pending.as_ref() {
@@ -1526,8 +1496,8 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
                     lock_recover(&self.bankhash).clone(),
                     lock_recover(&self.sysvars).clone(),
                     lock_recover(&self.reward_status).clone(),
-                    self.capitalization(),
-                    self.block_height(),
+                    self.working_capitalization(),
+                    self.working_block_height(),
                     lock_recover(&self.recent_blockhashes).clone(),
                 )
             };
@@ -1560,18 +1530,21 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
             stakes_cache: child_stakes,
             install_stakes_cache: None,
             install_epoch: None,
-            installed_generated_epoch: None,
+            install_epoch_execution: None,
+            install_generated_uninstalled_epochs: None,
         });
         reservation.armed = false;
         Ok(())
     }
 
-    pub(crate) fn install_and_apply_current_slot(
+    /// Complete every allocation and validation needed to publish the child.
+    /// The returned value leaves only `ReplayState::apply_block` and infallible
+    /// ownership publication for `apply_prepared_child`.
+    pub(crate) fn prepare_current_slot_application(
         &self,
         slot: Slot,
         checkpoint: &mut ReplayCheckpoint,
-    ) -> Result<(), ReplayStateError> {
-        let _publication = rw_write_recover(&self.publication);
+    ) -> PreparedStateApplication {
         let update = self.current_slot_state.update();
         let stake_updates = self.current_slot_state.take_stake_updates();
         let mut child_guard = lock_recover(&self.child);
@@ -1595,16 +1568,58 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
                 )
                 .expect("replay checkpoint section names and bounds are valid");
         }
-        if let Some(pending) = lock_recover(&self.pending_epoch).take() {
+        let pending_epoch = { lock_recover(&self.pending_epoch).take() };
+        if let Some(pending) = pending_epoch {
             child.install_epoch = Some(pending.context);
-            child.installed_generated_epoch = pending.generated_epoch;
+            if let Some(epoch) = pending.generated_epoch {
+                let mut generated = child.rollback.generated_uninstalled_epochs.clone();
+                generated.remove(&epoch);
+                child.install_generated_uninstalled_epochs = Some(generated);
+                child.install_epoch_execution = Some(self.pruned_epoch_execution(epoch));
+            }
+        }
+        let bank_hash = lock_recover(&self.bankhash)
+            .bank_hashes
+            .get(&slot)
+            .copied()
+            .expect("prepared child bank hash must exist before state apply");
+        drop(child_guard);
+        let child = lock_recover(&self.child)
+            .take()
+            .expect("executing lineage must own a prepared child transaction");
+        self.current_slot_state.abort();
+        PreparedStateApplication {
+            update,
+            slot,
+            bank_hash,
+            child,
+        }
+    }
+
+    /// The state apply is the final fallible child operation. Its success is
+    /// followed only by ownership swaps and atomic publication of values that
+    /// were fully materialized by `prepare_current_slot_application`.
+    pub(crate) fn apply_prepared_child(
+        &self,
+        application: PreparedStateApplication,
+    ) -> Result<(), ReplayStateError> {
+        let _publication = rw_write_recover(&self.publication);
+        let PreparedStateApplication {
+            update,
+            slot,
+            bank_hash,
+            child,
+        } = application;
+        if let Err(error) = self.state.apply_block(&update) {
+            self.restore_private_parent(child);
+            return Err(error);
         }
 
-        // Install rollback-capable companion lineage before the logical state.
-        // ReplayState::apply_block is the final fallible operation, so a failure
-        // can restore every companion while the parent state remains untouched.
-        // The publication barrier prevents readers from observing the temporary
-        // installed-child/state-parent combination.
+        self.publish_preapplied_child(slot, bank_hash, child);
+        Ok(())
+    }
+
+    fn publish_preapplied_child(&self, slot: Slot, bank_hash: Hash, mut child: ChildTransaction) {
         if let (Some(cache), Some(install)) =
             (&self.stakes_cache, child.install_stakes_cache.take())
         {
@@ -1613,42 +1628,56 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
         if let Some(epoch) = child.install_epoch.take() {
             *rw_write_recover(&self.epoch) = epoch;
         }
-        let installed_generated_epoch = child.installed_generated_epoch.take();
-        if let Some(epoch) = installed_generated_epoch {
-            lock_recover(&self.generated_uninstalled_epochs).remove(&epoch);
+        if let Some(execution) = child.install_epoch_execution.take() {
+            *rw_write_recover(&self.epoch_execution) = execution;
         }
-        self.executor.install_child();
+        if let Some(generated) = child.install_generated_uninstalled_epochs.take() {
+            *lock_recover(&self.generated_uninstalled_epochs) = generated;
+        }
+        self.executor.commit_child();
+        self.committed_capitalization
+            .store(self.working_capitalization(), Ordering::Release);
+        self.committed_block_height
+            .store(self.working_block_height(), Ordering::Release);
+        *rw_write_recover(&self.committed_chain_head) = (slot, bank_hash);
+        self.lineage_state.store(LINEAGE_READY, Ordering::Release);
+    }
 
-        #[cfg(test)]
-        {
-            if let Some(hook) = lock_recover(&self.post_install_hook).take() {
-                hook();
-            }
-        }
-        #[cfg(test)]
-        let injected_failure = self.fail_after_install.swap(false, Ordering::AcqRel);
-        #[cfg(not(test))]
-        let injected_failure = false;
-        let result = if injected_failure {
-            Err(ReplayStateError::Invariant(
-                "injected post-install publication failure".to_string(),
-            ))
-        } else {
-            self.state.apply_block(&update)
-        };
-        if let Err(error) = result {
-            drop(child_guard);
-            self.rollback_current_slot();
-            return Err(error);
-        }
+    fn restore_private_parent(&self, child: ChildTransaction) {
+        *lock_recover(&self.bankhash) = child.rollback.bankhash;
+        *lock_recover(&self.sysvars) = child.rollback.sysvars;
+        *lock_recover(&self.reward_status) = child.rollback.reward_status;
+        self.capitalization
+            .store(child.rollback.capitalization, Ordering::Relaxed);
+        self.block_height
+            .store(child.rollback.block_height, Ordering::Relaxed);
+        *lock_recover(&self.recent_blockhashes) = child.rollback.recent_blockhashes;
+        self.executor.discard_child();
+    }
 
-        // No fallible work or callback follows the all-or-nothing state apply.
-        if let Some(epoch) = installed_generated_epoch {
-            self.prune_epoch_execution(epoch);
-        }
-        // Release publishes state and all companion lineage as one driver view.
-        self.lineage_state.store(LINEAGE_APPLIED, Ordering::Release);
-        Ok(())
+    fn pruned_epoch_execution(
+        &self,
+        leader_schedule_epoch: Epoch,
+    ) -> Arc<BTreeMap<Epoch, EpochExecutionData>> {
+        let bound = bm_epoch::artifacts::generated_epoch_retention_bound(leader_schedule_epoch);
+        let installed_epoch = self.epoch_ctx().epoch;
+        let svm_epoch = installed_epoch.saturating_add(1);
+        assert!(
+            installed_epoch >= bound && svm_epoch >= bound,
+            "epoch execution retention bound {bound} would remove installed bank/SVM contexts {installed_epoch}/{svm_epoch}"
+        );
+        let mut next = (**rw_read_recover(&self.epoch_execution)).clone();
+        next.retain(|&epoch, _| epoch >= bound);
+        assert!(
+            next.contains_key(&installed_epoch) && next.contains_key(&svm_epoch),
+            "epoch execution retention lost installed bank/SVM contexts {installed_epoch}/{svm_epoch}"
+        );
+        assert!(
+            next.len() <= bm_epoch::artifacts::MAX_LEADER_SCHEDULE_STAKES as usize,
+            "epoch execution retention exceeds Agave's rolling context bound: {}",
+            next.len()
+        );
+        Arc::new(next)
     }
 
     fn rollback_current_slot(&self) {
@@ -1667,7 +1696,7 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
             }
             *lock_recover(&self.generated_uninstalled_epochs) =
                 child.rollback.generated_uninstalled_epochs;
-            self.executor.rollback_child();
+            self.executor.discard_child();
         } else if let Some(pending) = lock_recover(&self.pending_epoch).take() {
             *lock_recover(&self.bankhash) = pending.parent_bankhash;
             *lock_recover(&self.sysvars) = pending.parent_sysvars;
@@ -1677,7 +1706,7 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
             self.block_height
                 .store(pending.parent_block_height, Ordering::Relaxed);
             *lock_recover(&self.recent_blockhashes) = pending.parent_recent_blockhashes;
-            self.executor.rollback_child();
+            self.executor.discard_child();
         }
         lock_recover(&self.pending_epoch).take();
         self.current_slot_state.abort();
@@ -1688,28 +1717,13 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
         self.rollback_current_slot();
     }
 
-    #[cfg(test)]
-    pub(crate) fn inject_post_install_failure(&self) {
-        self.fail_after_install.store(true, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn inject_post_install_hook(&self, hook: impl FnOnce() + Send + 'static) {
-        *lock_recover(&self.post_install_hook) = Some(Box::new(hook));
-    }
-
     /// The bank hash at the chain head (highest chained slot), so the feed seeds
     /// its oracle from the slot replay resumes at. On a pristine start the chain
     /// holds exactly the snapshot slot, so the head IS the snapshot slot + its
     /// manifest hash; on resume it is the checkpoint slot + its persisted hash.
     /// Cluster votes (which lag, near the tip) cross-check against this head.
     pub fn chain_head(&self) -> (Slot, Hash) {
-        let bh = lock_recover(&self.bankhash);
-        bh.bank_hashes
-            .iter()
-            .max_by_key(|(s, _)| **s)
-            .map(|(s, h)| (*s, *h))
-            .expect("bank-hash chain is seeded with at least the snapshot/checkpoint slot")
+        *rw_read_recover(&self.committed_chain_head)
     }
 
     /// Frozen `(vote_pubkey → delegated_stake)` + total active stake for the bank
@@ -2589,7 +2603,7 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
         }
 
         // Inflation pool (agave calculate_epoch_inflation_rewards, bank.rs:2511).
-        let capitalization = self.capitalization();
+        let capitalization = self.working_capitalization();
         let current_epoch = self.epoch_schedule.get_epoch(boundary_slot);
         let inflation_num_slots = self.inflation_num_slots(&feature_set, current_epoch);
         let slot_in_year =
@@ -2732,7 +2746,7 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
         // bank's canonical height is therefore `block_height() + 1`. This value
         // is written verbatim into the hashed EpochRewards sysvar, so the +1
         // convention shift is load-bearing for the boundary bank hash.
-        let current_block_height = self.block_height() + 1;
+        let current_block_height = self.working_block_height() + 1;
         let distribution_starting_block_height = current_block_height + 1;
         // Seed = the boundary bank's last blockhash (== the parent slot's hash at
         // the front of the recency window, agave last_blockhash()).
@@ -2815,7 +2829,7 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
         // used to set `distribution_starting_block_height` in `begin` above, so
         // the comparison + `partition_index` below match agave
         // (distribution.rs:55-56,110).
-        let block_height = self.block_height() + 1;
+        let block_height = self.working_block_height() + 1;
         if block_height < active.distribution_starting_block_height {
             return Ok(());
         }
@@ -3567,6 +3581,25 @@ impl<S: ReplayState, E: TransactionExecutor<Transaction = VersionedTransaction>>
     }
 }
 
+#[cfg(test)]
+impl<S: ReplayState> ReplayDriver<S, crate::test_executor::TestExecutor> {
+    pub(crate) fn test_executor_lineage(&self) -> (u64, u64) {
+        self.executor.installed_lineage()
+    }
+
+    pub(crate) fn set_test_execute_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        self.executor.set_execute_hook(hook);
+    }
+
+    pub(crate) fn test_has_pending_epoch(&self) -> bool {
+        lock_recover(&self.pending_epoch).is_some()
+    }
+
+    pub(crate) fn test_executor_has_child(&self) -> bool {
+        self.executor.has_child()
+    }
+}
+
 fn elapsed_ns(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
@@ -4146,72 +4179,48 @@ mod tests {
             parent_executor,
             "boundary executor configuration remains child-private"
         );
-        let (installed_tx, installed_rx) = std::sync::mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-        driver.inject_post_install_hook(move || {
-            installed_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        });
-        driver.inject_post_install_failure();
-        std::thread::scope(|scope| {
-            let install = scope.spawn(|| {
-                driver.install_and_apply_current_slot(boundary_slot, &mut empty_checkpoint())
-            });
-            installed_rx.recv().unwrap();
-            let (observed_tx, observed_rx) = std::sync::mpsc::sync_channel(1);
-            let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
-            let driver_ref = &driver;
-            let observer = scope.spawn(move || {
-                started_tx.send(()).unwrap();
-                observed_tx.send(driver_ref.current_slot()).unwrap();
-            });
-            started_rx.recv().unwrap();
-            assert!(
-                observed_rx
-                    .recv_timeout(std::time::Duration::from_millis(20))
-                    .is_err(),
-                "frontier read exposed temporary companion lineage"
-            );
-            release_tx.send(()).unwrap();
-            assert!(install.join().unwrap().is_err());
-            observer.join().unwrap();
-            assert_eq!(observed_rx.recv().unwrap(), parent_frontier);
-        });
+        let parent_chain = driver.chain_head();
+        lock_recover(&driver.bankhash)
+            .bank_hashes
+            .insert(boundary_slot, Hash::new_unique());
+        let mut checkpoint = empty_checkpoint();
+        let application = driver.prepare_current_slot_application(boundary_slot, &mut checkpoint);
+        assert_eq!(driver.current_slot(), parent_frontier);
+        assert_eq!(driver.chain_head(), parent_chain);
         assert_eq!(
             driver.executor.install_count(),
             0,
-            "post-install failure must roll executor lineage back before returning"
+            "executor child remains private before logical apply"
         );
-        driver.abort_current_slot();
-        assert_eq!(driver.current_slot(), parent_frontier);
-        assert_eq!(cache.epoch(), old_epoch);
-        assert_eq!(driver.executor.installed_lineage(), parent_executor);
-        assert_eq!(driver.epoch_beyond_support(boundary_slot), Some(new_epoch));
+        driver.apply_prepared_child(application).unwrap();
+        assert_eq!(driver.current_slot(), boundary_slot);
+        assert_eq!(driver.chain_head().0, boundary_slot);
+        assert_eq!(cache.epoch(), new_epoch);
+        assert_eq!(driver.executor.installed_lineage().0, new_epoch);
+        assert_eq!(driver.epoch_beyond_support(boundary_slot), None);
+        let committed_clock = driver
+            .state
+            .load_account(&sysvar::clock::id())
+            .unwrap()
+            .unwrap();
         assert_eq!(
+            bincode::deserialize::<Clock>(committed_clock.account.data())
+                .unwrap()
+                .slot,
+            boundary_slot,
+            "committed boundary must publish its Clock account"
+        );
+        assert_ne!(
             driver
                 .state
                 .load_account(&sysvar::clock::id())
                 .unwrap()
                 .map(|account| account.account),
-            parent_clock,
-            "failed boundary must not publish its Clock account"
+            parent_clock
         );
 
         drop(driver);
         drop(cache);
-    }
-
-    #[test]
-    fn acknowledgement_from_wrong_driver_state_is_typed_and_does_not_advance() {
-        let (driver, _cache) = stake_cache_test_driver();
-        let frontier = driver.current_slot();
-        let error = driver.acknowledge_applied().unwrap_err();
-        assert_eq!(driver.current_slot(), frontier);
-        assert!(error.to_string().contains("lineage state"));
-        assert_eq!(
-            driver.lineage_state.load(Ordering::Acquire),
-            LINEAGE_TERMINAL
-        );
     }
 
     fn test_stake_account(voter: Pubkey) -> AccountSharedData {
@@ -4543,6 +4552,13 @@ mod tests {
     }
 
     #[test]
+    fn post_apply_publication_is_infallible_by_type() {
+        type Driver = ReplayDriver<crate::MemoryReplayState, crate::test_executor::TestExecutor>;
+        let publish: fn(&Driver, Slot, Hash, ChildTransaction) = Driver::publish_preapplied_child;
+        let _: fn(&Driver, Slot, Hash, ChildTransaction) -> () = publish;
+    }
+
+    #[test]
     fn stake_cache_ignores_svm_rollback_writes_but_applies_direct_writes() {
         let (driver, cache) = stake_cache_test_driver();
         assert!(driver.stakes_cache_ready());
@@ -4583,14 +4599,16 @@ mod tests {
                 None,
             )
             .unwrap();
+        lock_recover(&driver.bankhash)
+            .bank_hashes
+            .insert(2, Hash::new_unique());
         assert_eq!(
             cache.stake_account_count(),
             0,
             "direct stake updates remain child-private before logical apply"
         );
-        driver
-            .install_and_apply_current_slot(2, &mut empty_checkpoint())
-            .unwrap();
+        let application = driver.prepare_current_slot_application(2, &mut empty_checkpoint());
+        driver.apply_prepared_child(application).unwrap();
         assert_eq!(cache.stake_account_count(), 1);
         assert!(cache.stake_accounts().contains_key(&direct_pubkey));
 

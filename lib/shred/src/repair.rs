@@ -6,7 +6,6 @@ use std::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
-    thread::{Builder, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -158,8 +157,8 @@ pub enum RepairError {
     DecodeDisconnected,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn spawn(
+pub struct RepairService {
+    socket: UdpSocket,
     config: RepairConfig,
     cluster_info: Arc<ClusterInfo>,
     identity: Arc<Keypair>,
@@ -167,33 +166,64 @@ pub fn spawn(
     slot_pubkeys: SharedSlotPubkeys,
     insert_tx: Sender<Vec<u8>>,
     repair_view: RepairView,
-    exit: Arc<AtomicBool>,
-) -> std::io::Result<JoinHandle<Result<RepairExit, RepairError>>> {
-    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port);
-    let socket = UdpSocket::bind(bind_addr)?;
-    socket.set_read_timeout(Some(REPAIR_RECV_TIMEOUT))?;
-    let local_addr = socket.local_addr()?;
-    tracing::info!(%local_addr, "repair socket bound");
+    cache: RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
+}
 
-    let cache = RwLock::new(SigverifyLru::new(SIGVERIFY_CACHE_CAPACITY));
+impl RepairService {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: RepairConfig,
+        cluster_info: Arc<ClusterInfo>,
+        identity: Arc<Keypair>,
+        window: ShredWindow,
+        slot_pubkeys: SharedSlotPubkeys,
+        insert_tx: Sender<Vec<u8>>,
+        repair_view: RepairView,
+    ) -> std::io::Result<Self> {
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port);
+        let socket = UdpSocket::bind(bind_addr)?;
+        socket.set_read_timeout(Some(REPAIR_RECV_TIMEOUT))?;
+        let local_addr = socket.local_addr()?;
+        tracing::info!(%local_addr, "repair socket bound");
 
-    Builder::new()
-        .name("bmRepair".into())
-        .spawn(move || {
-            run(
-                socket,
-                config,
-                cluster_info,
-                identity,
-                window,
-                slot_pubkeys,
-                insert_tx,
-                repair_view,
-                cache,
-                exit,
-            )
+        Ok(Self {
+            socket,
+            config,
+            cluster_info,
+            identity,
+            window,
+            slot_pubkeys,
+            insert_tx,
+            repair_view,
+            cache: RwLock::new(SigverifyLru::new(SIGVERIFY_CACHE_CAPACITY)),
         })
-        .map_err(|e| std::io::Error::other(format!("spawn repair: {e}")))
+    }
+
+    pub fn run(self, exit: &AtomicBool) -> Result<RepairExit, RepairError> {
+        let Self {
+            socket,
+            config,
+            cluster_info,
+            identity,
+            window,
+            slot_pubkeys,
+            insert_tx,
+            repair_view,
+            cache,
+        } = self;
+        run_loop(
+            socket,
+            config,
+            cluster_info,
+            identity,
+            window,
+            slot_pubkeys,
+            insert_tx,
+            repair_view,
+            cache,
+            exit,
+        )
+    }
 }
 
 // Mirrors agave's `RepairProtocol`. bincode encodes the variant discriminant by
@@ -317,7 +347,7 @@ struct RepairStats {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(
+fn run_loop(
     socket: UdpSocket,
     config: RepairConfig,
     cluster_info: Arc<ClusterInfo>,
@@ -327,7 +357,7 @@ fn run(
     insert_tx: Sender<Vec<u8>>,
     repair_view: RepairView,
     cache: RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
-    exit: Arc<AtomicBool>,
+    exit: &AtomicBool,
 ) -> Result<RepairExit, RepairError> {
     let mut in_flight = HashMap::<Nonce, InflightRequest>::new();
     let mut cooldowns = HashMap::<RequestKey, Instant>::new();
@@ -1096,13 +1126,56 @@ impl InflightRequest {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use solana_entry::entry::Entry;
     use solana_hash::Hash;
     use solana_keypair::Keypair;
     use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+    use solana_net_utils::SocketAddrSpace;
     use solana_signature::Signature;
 
     use super::*;
+
+    #[test]
+    fn repair_service_runs_on_caller_and_observes_shutdown() {
+        let identity = Arc::new(Keypair::new());
+        let contact_info =
+            ClusterInfo::gossip_contact_info(identity.pubkey(), "127.0.0.1:0".parse().unwrap(), 5);
+        let cluster_info = Arc::new(ClusterInfo::new(
+            contact_info,
+            identity.clone(),
+            SocketAddrSpace::Global,
+        ));
+        let dir = std::env::temp_dir().join(format!("bm-repair-service-{}", Pubkey::new_unique()));
+        let window = ShredWindow::open(
+            &dir,
+            crate::WindowConfig {
+                ram_slots: 0,
+                ram_bytes: 1024,
+                identity_disk_bytes: 1024,
+            },
+            0,
+        )
+        .unwrap();
+        let (insert_tx, _insert_rx) = crossbeam_channel::bounded(1);
+        let service = RepairService::new(
+            RepairConfig::steady_state(0, Vec::new()),
+            cluster_info,
+            identity,
+            window,
+            SharedSlotPubkeys::default(),
+            insert_tx,
+            RepairView::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            service.run(&AtomicBool::new(true)),
+            Ok(RepairExit::Shutdown)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn request_redundancy_is_nonzero() {

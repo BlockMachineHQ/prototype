@@ -31,7 +31,8 @@ bm-svm ------+
 bm-shred ----+--> bm-epoch [leaf domain component]
 bm-oracle ---/
 
-bin/bm --> every selected component [composition root]
+bin/bm --> bm-atc --> every selected component
+ [OS shell]  [top-of-DAG control plane]
 ```
 
 The arrows from implementation crates to `bm-replay` are ports-only
@@ -52,9 +53,20 @@ initially owns the default gate and sends caller-selected complete blocks over a
 bounded channel. Replay neither receives nor validates a Solana-style
 confirmation claim.
 
-`bin/bm` remains the only process composition root. It owns cross-component
+`bm-atc` is the production composition root. It owns cross-component
 coordination, process resource policy, shutdown, supervision, persistence policy,
-and exact ordering.
+and exact ordering. `bin/bm` remains the only product binary and owns only the OS
+boundary: allocator selection, environment/CLI parsing, tracing, signal
+registration, ATC invocation, and final exit status. Signal registration creates
+the caller-owned process cancellation mechanism and passes it into ATC; ATC does
+not register signals or create a private process-lifetime cancellation flag.
+
+ATC grows only by clean ownership cuts. A cut introduces the final controller,
+switches production and its contract tests in the same change, and deletes the
+old owner. It does not add compatibility aliases, forwarding wrappers, duplicate
+paths, `*Parts` transfer bags, test-only production features, or publicly
+representable partial startup/handoff/shutdown states. Responsibilities not yet
+moved remain wholly with their current owner until their complete cutover.
 
 ## Goals
 
@@ -69,8 +81,8 @@ and exact ordering.
    concurrency, and resource policy behind narrow replay-owned contracts.
 5. Keep independently scheduled coordination explicit, bounded, and observable;
    channels remain the selected production mechanism where they fit.
-6. Keep long-lived execution caller-hostable and make main own process lifecycle
-   policy.
+6. Keep long-lived execution caller-hostable and make `bm-atc` own process
+   lifecycle policy.
 7. Preserve distinct fork-gated, executed, oracle-reconciled, state-applied, and
    durable frontiers.
 8. Give shared epoch state and bank-hash reconciliation independent owners
@@ -130,7 +142,7 @@ phase. Do not introduce a speculation trait, candidate channel, fork-store API,
 or runtime mode until a concrete implementation is designed. Likewise,
 Alpenglow is a future cross-component protocol transition: `bm-epoch` owns its
 validated epoch-domain data, `bm-shred` owns admission/evidence/selection,
-`bm-replay` owns exact state-transition ordering, and `bin/bm` owns coordinated
+`bm-replay` owns exact state-transition ordering, and `bm-atc` owns coordinated
 readiness and cutover. The current Tower-era vote input and 52% bm-local gate are
 the v0.1 selection policy, not replay-kernel contracts.
 
@@ -148,12 +160,13 @@ tests do not compile unrelated implementation crates:
 | `bm-epoch` | every other bm crate |
 | `bm-oracle` | replay kernel, concrete store, SVM, or shred implementations |
 | `bm-metrics` | any other bm crate |
+| `bm-atc` | `bin/bm` and process-global allocator, CLI, tracing-subscriber, or signal-registration facilities |
 
 Implementation crates do compile the lightweight replay contract surface. That
 is the selected consequence of owning the traits in `bm-replay` and placing the
 implementations beside their concrete types. Rust's orphan rules make this
 dependency necessary: `bm-store` can implement a replay-owned trait for its
-local `AccountsStore`; `bin/bm` cannot implement that trait for the foreign type
+local `AccountsStore`; `bm-atc` cannot implement that trait for the foreign type
 without a local newtype.
 
 ## Package features
@@ -226,12 +239,12 @@ The component-level decisions are:
 | replay -> store logical state | Static `ReplayState` trait | Hot account reads, coherent scans, and synchronous all-or-nothing logical block apply |
 | replay -> SVM | Static `TransactionExecutor` trait | Prepare/execute on replay-owned pools; effects return synchronously for ordered commit |
 | SVM -> replay account view | Static `AccountReader` capability trait | Overlay-before-parent reads; no direct SVM-to-store edge |
-| shred selection -> coordinator | Bounded channel | Capacity-one reliable `ReplayBlock` transfer within the process memory envelope |
-| coordinator -> shred selection | Bounded channel | Capacity-one, reliable `ReplayApplied` acknowledgement |
-| coordinator -> store publisher | Bounded channel | Bounded checkpoint/generation candidates with typed service failure |
-| coordinator -> replay kernel | Concrete direct call | `preflight_block`, then one `execute_block` transaction returning `AppliedBlock` |
-| replay/coordinator -> epoch | Concrete direct call + immutable snapshots | Synchronous transition calculation/publication; epoch-scoped reader views |
-| coordinator -> oracle | Concrete direct call | Reconcile in executed-block order before checkpoint acceptance and acknowledgement |
+| shred selection -> ATC coordinator | Bounded channel | Capacity-one reliable `ReplayBlock` transfer within the process memory envelope |
+| ATC coordinator -> shred selection | Bounded channel | Capacity-one, reliable `ReplayApplied` acknowledgement |
+| ATC coordinator -> store publisher | Bounded channel | Bounded checkpoint/generation candidates with typed service failure |
+| ATC coordinator -> replay kernel | Concrete direct call | `preflight_block`, then one `execute_block` transaction returning `AppliedBlock` |
+| replay/ATC coordinator -> epoch | Concrete direct call + immutable snapshots | Synchronous transition calculation/publication; epoch-scoped reader views |
+| ATC coordinator -> oracle | Concrete direct call | Reconcile in executed-block order before checkpoint acceptance and acknowledgement |
 | epoch -> SVM/shred/oracle | Immutable snapshots | Frozen execution stakes, leaders, and vote weights atomically installed between blocks |
 | components -> metrics | Direct metrics-facade calls | Pre-registered hot handles and aggregated updates; no telemetry queue |
 | metrics HTTP service -> registry | Shared read view | Caller-hosted responder reads the atomic registry |
@@ -272,13 +285,24 @@ ReplayBlock
 ```
 
 Before logical application, all account writes, sysvars, status-cache changes,
-bank-hash state, epoch state, and runtime lineage remain in kernel-local working
-state; unrelated `ReplayState` readers continue to see the parent. Once the
-complete child transition and net account delta are built, `execute_block`
-asks `ReplayState` to publish the delta all-or-nothing. After that succeeds,
-installing the already-built in-kernel child state is mechanically infallible:
-an ownership move/state flip with no allocation, serialization, callback,
-validation, or other fallible work.
+bank-hash state, running capitalization/block height, recent blockhashes,
+epoch/reward/stake state, executor lineage, checkpoint output, converted votes,
+and statistics remain in kernel-local working state; every external state and
+kernel read view continues to see the exact parent. Allocation, validation,
+pruning plans, checkpoint construction, output conversion, and checked
+generation arithmetic complete before `ReplayState::apply_block`, which is the
+final fallible operation. After that succeeds, a unit-returning private function
+installs the already-built child by ownership swaps and atomic stores only. A
+short publication barrier makes the `ReplayState` frontier, companion views,
+exact committed `BlockRef`, and kernel generation observable together.
+Replay metric handles resolve once at kernel construction and each slot's metric
+values are staged before logical apply in `AppliedBlock`. ATC emits them only
+after `execute_block` has returned the coherently committed child, so metrics
+facade code cannot unwind the execute transaction post-commit. Dropping an armed
+`PreparedBlock` synchronously invokes a private abandonment callback: a Ready
+epoch boundary's pending epoch transition and executor child are discarded
+before the kernel is terminalized, while all installed parent views remain
+unchanged.
 
 Execution or state-apply failure is fatal to that kernel instance and advances
 neither parent frontier. There is no public pending-child handle,
@@ -313,7 +337,9 @@ pub struct ReplayBlock {
 block-version identity carried through snapshot/checkpoint state, shred
 reconstruction, selection, acknowledgement, repair, and pruning. Production may
 not acknowledge or prune solely by slot when duplicate versions are possible;
-P0-10 remains open for live evidence, not for a temporary slot-only identity.
+the separate P0-10 evidence and closure gate remains owned by
+[`PROGRESS.md`](../../PROGRESS.md), and this structural contract does not
+substitute for it.
 
 The entries remain untrusted protocol input. Replay still verifies parent
 continuity, PoH, ticks, transaction signatures, sanitization, transaction
@@ -531,7 +557,7 @@ frontier.
 - checkpoints, persistence, channels, services, threads, or pools.
 
 There is no channel between replay and SVM. This is a synchronous hot boundary
-and uses static generic dispatch. Main owns the pools on which replay invokes the
+and uses static generic dispatch. ATC owns the pools on which replay invokes the
 executor.
 
 ## What remains in `bm-replay`
@@ -586,7 +612,7 @@ independently scheduled components, so their active boundary is a channel.
 ```text
 bm-shred receive/FEC/window/repair/52%-selection
   -> bounded ReplayBlock channel
-  -> bin/bm coordinator
+  -> bm-atc coordinator
   -> ReplayKernel::preflight_block / execute_block
   -> bounded ReplayApplied channel
   -> bm-shred root/prune
@@ -601,7 +627,7 @@ none can produce `ReplayApplied` or authorize root advance/pruning.
 | Field | Contract |
 |---|---|
 | Producer | `bm-shred` selection service |
-| Consumer | `bin/bm` replay coordinator |
+| Consumer | `bm-atc` replay coordinator |
 | Item | `ReplayBlock` |
 | Capacity | One item; the checked per-block retained envelope covers every outstanding transfer |
 | Ordering | FIFO selected-chain order |
@@ -631,7 +657,7 @@ pub struct ReplayApplied {
 
 | Field | Contract |
 |---|---|
-| Producer | `bin/bm` replay coordinator |
+| Producer | `bm-atc` replay coordinator |
 | Consumer | `bm-shred` selection service |
 | Capacity | One item |
 | Ordering | Monotone slot order |
@@ -733,7 +759,7 @@ pub struct EpochExecutionData {
 }
 ```
 
-The mutable catalog has one logical writer in main. Consumers receive immutable
+The mutable catalog has one logical writer in ATC. Consumers receive immutable
 snapshots; they do not mutate publication or retention policy. The catalog may
 encapsulate copy-on-write synchronization, but it is state, not an event bus.
 
@@ -757,7 +783,7 @@ pub enum BlockPreflight {
 }
 ```
 
-For `NeedsEpochPublication`, main synchronously:
+For `NeedsEpochPublication`, `bm-atc` synchronously:
 
 1. asks `bm-epoch::EpochRepository` to durably publish the canonical artifact;
 2. validates and publishes the immutable context into the epoch catalog;
@@ -771,7 +797,7 @@ typed `ReplayHaltReason` clean halt. The reason is intentionally not epoch-only:
 future Alpenglow support requires coordinated epoch, shred selection, replay,
 and composition changes. Artifact, identity, catalog-publication, or
 schedule-installation failure remains fatal. Replay owns the exact
-feature/reward/sysvar/application order after resumption; main owns the
+feature/reward/sysvar/application order after resumption; ATC owns the
 cross-component publication transaction.
 
 ## Oracle boundary
@@ -780,18 +806,18 @@ The vote-derived bank-hash oracle is supporting validation, not selected-block
 execution. Extract it into `bm-oracle`, which owns exact-hash vote tallying,
 pending and reconciled state, the 8192-slot retention rule, statistics, and its
 checkpoint codec. Replay returns its computed bank hash and normalized
-successful executed votes. Main applies them to the oracle synchronously before
+successful executed votes. ATC applies them to the oracle synchronously before
 checkpoint composition.
 
 `bm-oracle` consumes immutable `bm-epoch` stake snapshots and owns a small
 `VoteAttestation` input value. It does not parse SVM transactions and does not
 depend on replay kernel, shred, store, or SVM implementations. Raw vote parsing
 for selection remains shred-side; successful vote extraction remains at the
-replay/SVM boundary, and main maps that output into `VoteAttestation`.
+replay/SVM boundary, and ATC maps that output into `VoteAttestation`.
 
 Do not add an asynchronous oracle-vote channel: it creates ordering and
 checkpoint races without useful concurrency. A mismatch is a typed fatal result
-that main routes to store publication refusal and poison handling. `bm-oracle`
+that ATC routes to store publication refusal and poison handling. `bm-oracle`
 does not know about the concrete store, process exit, or fatal metrics flushing.
 
 ## Persistence boundary
@@ -818,7 +844,7 @@ ordered representation before encoding; direct serialization of randomized
 `HashMap`/`HashSet` iteration order is not an exact checkpoint-byte contract.
 
 Generation cadence, candidate coalescing, durability, fsync, recovery, and
-poison state remain entirely in `bm-store` and its main-owned service host.
+poison state remain entirely in `bm-store` and its ATC-owned service host.
 
 ### Publication link outcomes
 
@@ -831,8 +857,8 @@ candidate or returns an error.
 
 | Field | Contract |
 |---|---|
-| Producer | Main-owned store publication controller on the replay coordinator thread |
-| Consumer | Main-hosted `bm-store` publication service |
+| Producer | ATC-owned store publication controller on the replay coordinator thread |
+| Consumer | ATC-hosted `bm-store` publication service |
 | Item | Store-owned immutable generation candidate: logical-state reference, slot/frontier, and bounded opaque component sections |
 | Capacity | At most one candidate executing plus one pending; admission keeps retained state and serialization inside the store/process envelope |
 | Ordering | Monotone slot order; a newer candidate contains a complete superseding state |
@@ -853,7 +879,8 @@ generation, and only then reports clean success.
 ## Metrics
 
 `bm-metrics` remains self-contained. It owns only the recorder, Prometheus
-exposition, and HTTP server. Main installs and hosts it.
+exposition, and HTTP server. ATC installs and hosts it on caller-owned execution
+resources; `bin/bm` only supplies OS-shell configuration and cancellation.
 
 Each component owns its metric definitions:
 
@@ -865,7 +892,7 @@ Each component owns its metric definitions:
 | `bm-oracle` | pending, reconciliation, matches, mismatches, retention age-outs |
 | `bm-store` | resident/cold loads, logical apply, dirty state, generation, disk |
 | `bm-shred` | receive, FEC, repair, window, spill, selection, link pressure |
-| `bin/bm` | service lifecycle, cross-component frontiers, end-to-end lag |
+| `bm-atc` | service lifecycle, cross-component frontiers, end-to-end lag |
 
 No metrics trait is introduced. Components may emit through the `metrics` facade
 and return structured timing snapshots for deterministic component benchmarks.
@@ -880,7 +907,7 @@ activities remain caller-hostable and follow the rulebook's lifecycle outcomes.
 A blocking `run` method is the expected simplification where it fits, not a
 required universal API signature.
 
-Main owns the material process-level decisions, including:
+ATC owns the material process-level decisions, including:
 
 - all channel construction and capacities;
 - item and byte budgets;
@@ -911,13 +938,13 @@ Channels inside a crate do not become component APIs:
   request queue. Their work executes synchronously on caller-owned resources.
 
 Metrics updates never use an event channel. Components resolve hot handles
-outside event loops or aggregate before direct facade emission. Main separately
-hosts the HTTP responder over the registry's shared read view with explicit
-shutdown and typed completion.
+outside event loops or aggregate before direct facade emission. `bin/bm` invokes
+ATC with caller-owned cancellation; ATC hosts the HTTP responder over the
+registry's shared read view with explicit shutdown and typed completion.
 
 ## Production composition
 
-Illustrative main wiring:
+Illustrative ATC wiring:
 
 ```rust,ignore
 let state = Arc::new(AccountsStore::open(store_config)?);
@@ -973,9 +1000,11 @@ The acknowledgement point is after all of these synchronous steps succeed:
 3. `bm-oracle` observation with no mismatch;
 4. store publication-controller acceptance of the complete checkpoint candidate.
 
-Main then sends `ReplayApplied`. It does not wait for coarse generation
-serialization or fsync. If any step fails, main does not acknowledge the block,
+ATC then sends `ReplayApplied`. It does not wait for coarse generation
+serialization or fsync. If any step fails, ATC does not acknowledge the block,
 so `bm-shred` retains its authoritative source while fatal shutdown begins.
+`acknowledge` validates and consumes the token for the already-applied exact
+child; it does not advance kernel lineage or perform generation arithmetic.
 
 ## Final Cargo graph
 
@@ -993,15 +1022,17 @@ bm-snapshot -> bm-store
 bm-snapshot -> bm-gossip
 bm-snapshot -> bm-metrics
 
-bin/bm      -> bm-replay[kernel]
-bin/bm      -> bm-store
-bin/bm      -> bm-svm
-bin/bm      -> bm-shred
-bin/bm      -> bm-epoch
-bin/bm      -> bm-oracle
-bin/bm      -> bm-snapshot
-bin/bm      -> bm-gossip
-bin/bm      -> bm-metrics
+bm-atc      -> bm-replay[kernel]
+bm-atc      -> bm-store
+bm-atc      -> bm-svm
+bm-atc      -> bm-shred
+bm-atc      -> bm-epoch
+bm-atc      -> bm-oracle
+bm-atc      -> bm-snapshot
+bm-atc      -> bm-gossip
+bm-atc      -> bm-metrics
+
+bin/bm      -> bm-atc
 ```
 
 Prohibited final dependencies:
@@ -1015,6 +1046,8 @@ bm-oracle -> bm-replay[kernel]
 bm-oracle -> bm-store
 bm-oracle -> bm-svm
 bm-oracle -> bm-shred
+bm-atc    -> bin/bm
+bin/bm    -> selected bm implementation crates other than bm-atc
 ```
 
 ## Component benchmarks
@@ -1145,7 +1178,7 @@ Acceptance: golden outputs and failure behavior are unchanged at pool widths 1,
   execute-entry body, result normalization, and program-cache deployment.
 - Implement `TransactionExecutor for SvmExecutor`.
 - Keep replay scheduling and effect commitment unchanged.
-- Wire `SvmExecutor` from main and delete forwarding wrappers after parity.
+- Wire `SvmExecutor` from ATC and delete forwarding wrappers after parity.
 
 Acceptance: old and new entry effects, block state, and bank hashes match; focused
 `bm-svm` tests and benchmark require no store, shred, or replay kernel.
@@ -1177,9 +1210,9 @@ Perform this as one coherent change:
 2. Remove `bm-store` from replay dependencies.
 3. Add `bm-store -> bm-replay[ports]`.
 4. Implement `ReplayState for AccountsStore`.
-5. Add a direct production `bin/bm -> bm-store` dependency and stop using
+5. Add a direct production `bm-atc -> bm-store` dependency and stop using
    `bm-snapshot` as the runtime store namespace.
-6. Move real store/replay integration tests to `bin/bm`.
+6. Move real store/replay integration tests to `bm-atc`.
 7. Separate logical `apply_block` from generation publication.
 8. Preserve exact account modification slots in base and delta reads so
    `VersionedAccount.modified_slot` is real rather than the global bank slot.
@@ -1214,7 +1247,7 @@ saturation, disconnect, and shutdown tests.
 - Replace `EpochSource` with immutable `EpochExecutionData` and the two-step
   preflight/publication protocol.
 - Move artifact publication calls, checkpoint-reference composition, catalog
-  publication, and sigverify schedule installation to main-owned orchestration.
+  publication, and sigverify schedule installation to ATC-owned orchestration.
 - Keep epoch runtime reconfiguration between blocks with no execution in flight;
   move pure reward calculation only when it returns ordered effects without
   applying account state.
@@ -1229,7 +1262,7 @@ no replay, SVM, store, shred, ledger, or snapshot implementation.
 - Return computed bank hash and successful votes from the kernel.
 - Move oracle tally, retention, statistics, and checkpoint codec into
   `bm-oracle`; feed it normalized votes plus immutable `bm-epoch` snapshots.
-- Apply oracle reconciliation synchronously in main.
+- Apply oracle reconciliation synchronously in ATC.
 - Do not add an oracle worker or vote/hash channel.
 - Compose independently owned checkpoint sections before publication.
 - Keep executed, reconciled, state-applied, and durable frontiers separate.
@@ -1260,13 +1293,21 @@ Acceptance: one production path remains and package dependency assertions pass.
 After simplification exposes the remaining real service boundaries:
 
 - make hidden long-lived execution caller-hostable;
-- move material process resource, shutdown, and supervision decisions to main;
+- move material process resource, shutdown, and supervision decisions to
+  `bm-atc`, leaving `bin/bm` as the OS shell;
 - close residual startup rollback and ordered-shutdown gaps for required
   services.
 
 Acceptance: required-service panic, error, and premature return remain fatal;
 tests cover the residual startup, accepted-work, and shutdown risks of the
 simplified production path.
+
+This acceptance closes the componentized-replay structure and residual lifecycle
+ownership only. It is not an acceptance gate for P0-3 transaction-admission
+parity, P0-10 live block-identity evidence, live replay/reopen validation, the
+process memory envelope, or branch promotion. Their requirements and current
+disposition remain owned by [`PROGRESS.md`](../../PROGRESS.md); Phase 10 neither
+duplicates nor advances them.
 
 ## Validation
 
@@ -1280,6 +1321,7 @@ cargo test -p bm-svm
 cargo test -p bm-shred
 cargo test -p bm-epoch
 cargo test -p bm-oracle
+cargo test -p bm-atc
 cargo test -p bm-snapshot
 cargo test --workspace
 cargo tree -d
@@ -1295,6 +1337,11 @@ cargo tree -d
   `solana-svm`; its full transitive tree includes `solana-svm-transaction`.
 - `bm-oracle` contains `bm-epoch` but not replay kernel, store, SVM, or shred.
 - `bm-replay` contains no concrete implementation crate.
+- `bm-atc` owns the selected production component dependencies and does not
+  depend on `bin/bm` or process-global allocator, CLI, tracing-subscriber, or
+  signal-registration facilities.
+- `bin/bm` depends on `bm-atc`, not directly on selected bm implementation
+  crates in the final graph.
 - A focused `bm-store` or `bm-shred` check does not compile the concrete
   `solana-svm` or program-runtime implementation through replay ports, and the
   ports surface adds no bm-owned async runtime.
@@ -1327,6 +1374,11 @@ cargo tree -d
 - Source retention until `ReplayApplied` and exact `BlockRef` acknowledgement.
 - Completion notification loss with authoritative rescan.
 - Required-service panic and premature return.
+- Process-start SIGINT/SIGTERM registration in `bin/bm`, propagation through the
+  caller-owned cancellation passed to ATC, and the same typed cleanup path for
+  early bootstrap and steady-state signals.
+- ATC partial-startup rollback, attributable required-service completion, and
+  cancellation/join ownership without detached work.
 - Publication coalescing, resource exhaustion, publisher death, and dirty-suffix
   backpressure.
 - Accepted-work and final-publication shutdown ordering.
@@ -1362,10 +1414,10 @@ pool widths, and correctness digest for every benchmark. Compare:
 | Status-cache omission is hidden by refactor | Treat status-cache parity as an explicit kernel acceptance gate |
 | Shred channel retains unbounded blocks | Capacity one plus a complete retained-memory envelope; source retains authority |
 | Acknowledgement prunes too early | Ack only after successful logical apply and synchronous fatal validation |
-| Epoch artifact side effects race execution | Two-step preflight; no window take or account mutation before explicit main-owned publication completes |
+| Epoch artifact side effects race execution | Two-step preflight; no window take or account mutation before explicit ATC-owned publication completes |
 | Shared epoch crate becomes a second replay kernel | Limit it to epoch stake/reward calculation, immutable contexts, leaders, and artifact durability; replay retains block ordering and account application |
 | Epoch crate pulls ledger/RocksDB through `SlotPubkeys` | Own the equivalent map shape locally and assert the focused dependency tree |
-| Oracle extraction changes fatal policy | Return typed reconciliation outcomes; main remains the sole store-poison/publication-refusal owner |
+| Oracle extraction changes fatal policy | Return typed reconciliation outcomes; ATC remains the sole store-poison/publication-refusal owner |
 | Crate boundaries become request services | Restrict component traits to state and execution; keep epoch, oracle, and kernel orchestration synchronous |
 | Shared fork-choice mutex remains an event bus | Give selection one writer, feed verified votes through a bounded port, and publish immutable repair views |
 | Future speculation expands the committed store into fork MVCC | Keep `ReplayState` single-lineage; use bounded ephemeral overlays and independent kernel/runtime sessions |
@@ -1386,8 +1438,11 @@ pool widths, and correctness digest for every benchmark. Compare:
   after internally staging the offered block?
 - `bm-oracle`: does stake-weighted vote evidence exactly reconcile a computed
   bank hash?
-- `bin/bm`: how are components connected, scheduled, supervised, persisted, and
-  observed?
+- `bm-atc`: how are components connected, scheduled, supervised, persisted, and
+  observed under caller-owned cancellation?
+- `bin/bm`: how are process-global OS concerns initialized, signals translated
+  into caller-owned cancellation for ATC, and ATC's result mapped to final exit
+  status?
 
 This is the target architecture. Current completion, remaining adapters, and
 cutover status are owned by [`PROGRESS.md`](../../PROGRESS.md).

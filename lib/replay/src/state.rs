@@ -1,7 +1,10 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fmt::{Display, Formatter},
-    sync::RwLock,
+    sync::{
+        RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use solana_account::ReadableAccount;
@@ -42,6 +45,7 @@ struct MemoryStateInner {
 /// Exact, synchronous replay state for contract tests and component benchmarks.
 pub struct MemoryReplayState {
     inner: RwLock<MemoryStateInner>,
+    fail_next_apply: AtomicBool,
 }
 
 impl MemoryReplayState {
@@ -54,7 +58,13 @@ impl MemoryReplayState {
                 frontier,
                 accounts: accounts.into_iter().collect(),
             }),
+            fail_next_apply: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_apply(&self) {
+        self.fail_next_apply.store(true, Ordering::Release);
     }
 }
 
@@ -86,6 +96,11 @@ impl ReplayState for MemoryReplayState {
     }
 
     fn apply_block(&self, update: &ReplayStateUpdate) -> Result<(), ReplayStateError> {
+        if self.fail_next_apply.swap(false, Ordering::AcqRel) {
+            return Err(ReplayStateError::Invariant(
+                "injected memory replay-state apply failure".into(),
+            ));
+        }
         let mut inner = self.inner.write().unwrap();
         if inner.frontier != update.parent_slot() {
             return Err(ReplayStateError::WrongParent {

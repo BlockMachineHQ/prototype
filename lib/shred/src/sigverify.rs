@@ -18,14 +18,13 @@ use std::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
-    thread::{Builder, JoinHandle},
     time::{Duration, Instant},
 };
 
 use ::metrics::{counter, gauge};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
 use lazy_lru::LruCache;
-use rayon::{ThreadPool, ThreadPoolBuilder};
+use rayon::ThreadPool;
 use solana_clock::Slot;
 use solana_ledger::sigverify_shreds::{LruCache as SigverifyLru, SlotPubkeys, verify_shreds};
 use solana_pubkey::Pubkey;
@@ -50,7 +49,7 @@ const SIGVERIFY_CACHE_CAPACITY: usize = 64 * 1024;
 /// Rayon pool size for sigverify. Tiny — sigverify is signature-bound, not
 /// memory-bound, and oversubscribing the host's cores hurts when shred
 /// receivers and replay want CPU too.
-const SIGVERIFY_POOL_THREADS: usize = 4;
+pub const SIGVERIFY_POOL_THREADS: usize = 4;
 
 /// Shared, swappable map of `slot -> leader identity pubkey` consumed by
 /// `verify_shreds`. Epoch schedules are installed atomically while retaining
@@ -293,32 +292,43 @@ mod tests {
 }
 
 pub struct ShredSigverify {
-    pub downstream: Receiver<PacketBatch>,
-    pub thread: JoinHandle<Result<ShredServiceExit, ShredServiceError>>,
-}
-
-pub fn spawn(
     inbox: Receiver<PacketBatch>,
+    downstream: Sender<PacketBatch>,
     slot_pubkeys: SharedSlotPubkeys,
-    exit: Arc<AtomicBool>,
-) -> ShredSigverify {
-    let (downstream_tx, downstream) = bounded::<PacketBatch>(8192);
-    let pool = ThreadPoolBuilder::new()
-        .num_threads(SIGVERIFY_POOL_THREADS)
-        .thread_name(|i| format!("solBlockMShredSv{i:02}"))
-        .build()
-        .expect("build sigverify thread pool");
-    let cache = RwLock::new(SigverifyLru::new(SIGVERIFY_CACHE_CAPACITY));
-
-    let thread = Builder::new()
-        .name("solBlockMShredSv".into())
-        .spawn(move || run(inbox, downstream_tx, slot_pubkeys, pool, cache, exit))
-        .expect("spawn sigverify");
-
-    ShredSigverify { downstream, thread }
 }
 
-fn run(
+impl ShredSigverify {
+    pub fn new(
+        inbox: Receiver<PacketBatch>,
+        slot_pubkeys: SharedSlotPubkeys,
+    ) -> (Self, Receiver<PacketBatch>) {
+        let (downstream, downstream_rx) = bounded::<PacketBatch>(8192);
+        (
+            Self {
+                inbox,
+                downstream,
+                slot_pubkeys,
+            },
+            downstream_rx,
+        )
+    }
+
+    pub fn run(
+        self,
+        pool: ThreadPool,
+        exit: &AtomicBool,
+    ) -> Result<ShredServiceExit, ShredServiceError> {
+        let Self {
+            inbox,
+            downstream,
+            slot_pubkeys,
+        } = self;
+        let cache = RwLock::new(SigverifyLru::new(SIGVERIFY_CACHE_CAPACITY));
+        run_loop(inbox, downstream, slot_pubkeys, pool, cache, exit)
+    }
+}
+
+fn run_loop(
     inbox: Receiver<PacketBatch>,
     downstream: Sender<PacketBatch>,
     slot_pubkeys: SharedSlotPubkeys,
@@ -333,7 +343,7 @@ fn run(
             (),
         >,
     >,
-    exit: Arc<AtomicBool>,
+    exit: &AtomicBool,
 ) -> Result<ShredServiceExit, ShredServiceError> {
     let mut last_log = Instant::now();
 

@@ -1,10 +1,12 @@
 use std::{
+    any::Any,
     net::SocketAddr,
     ops::Deref,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -15,16 +17,63 @@ use solana_keypair::Keypair;
 use solana_net_utils::SocketAddrSpace;
 use solana_signer::Signer;
 
-/// How often to poll CRDS while waiting for peers.
-const PEER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Bounds cancellation latency while waiting for CRDS discovery.
+const PEER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerWaitOutcome {
+    Ready { peer_count: usize },
+    TimedOut { peer_count: usize },
+    Shutdown { peer_count: usize },
+    ServiceTerminated { peer_count: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GossipServiceState {
+    Running,
+    ShutdownRequested,
+    Terminated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GossipServiceExit {
+    Shutdown,
+}
+
+#[derive(Debug)]
+pub enum GossipServiceError {
+    PrematureTermination,
+    WorkerPanic(String),
+    MonitorPanic(String),
+}
+
+impl std::fmt::Display for GossipServiceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PrematureTermination => {
+                formatter.write_str("Agave gossip service terminated before shutdown was requested")
+            }
+            Self::WorkerPanic(message) => {
+                write!(formatter, "Agave gossip worker panicked: {message}")
+            }
+            Self::MonitorPanic(message) => {
+                write!(formatter, "bm gossip join monitor panicked: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GossipServiceError {}
+
+pub type GossipServiceResult = Result<GossipServiceExit, GossipServiceError>;
 
 // Connects to the gossip network
 // to pull in the `ClusterInfo` table
 // Uses public IP
 pub struct GossipTable {
     cluster_info: Arc<ClusterInfo>,
-    handle: Option<GossipService>,
-    exit: Arc<AtomicBool>,
+    join_monitor: Option<JoinHandle<std::thread::Result<()>>>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl Deref for GossipTable {
@@ -36,12 +85,27 @@ impl Deref for GossipTable {
 }
 
 impl GossipTable {
-    /// Connect to the gossip network
-    pub fn connect(
+    /// Start Agave gossip against the caller-owned process shutdown token.
+    ///
+    /// `GossipService::new` necessarily starts Agave-owned threads and only
+    /// exposes one consuming, blocking aggregate `join`. Its internal handles
+    /// are private, so bm cannot identify or observe one worker returning while
+    /// another remains live. The join monitor compensates for the available API:
+    /// [`Self::service_state`] detects aggregate termination without blocking,
+    /// and [`Self::join`] preserves aggregate panic and premature-exit outcomes.
+    pub fn start(
         id_kp: Arc<Keypair>,
         entrypoints: &[SocketAddr],
         gossip_host: SocketAddr,
+        shutdown: Arc<AtomicBool>,
     ) -> std::io::Result<Self> {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "gossip startup cancelled by process shutdown",
+            ));
+        }
+
         // extract the id pk
         let id_pk = id_kp.pubkey();
         tracing::info!(id = %id_pk, "identity");
@@ -118,80 +182,83 @@ impl GossipTable {
             Arc::new(cluster_info)
         };
 
-        // Spawn the gossip service
-        let exit = Arc::new(AtomicBool::new(false));
-        let handle = GossipService::new(
+        // Agave does not expose caller-hostable gossip loops. Retain its
+        // aggregate join in a monitor thread so the composition owner can at
+        // least supervise termination of the externally owned aggregate.
+        let service = GossipService::new(
             &cluster_info,
             None,
             gossip_sockets,
             None,
             true,
             None,
-            exit.clone(),
+            shutdown.clone(),
         );
+        let join_monitor = std::thread::Builder::new()
+            .name("bmGossipJoin".into())
+            .spawn(move || service.join())
+            .inspect_err(|_| {
+                // The closure owns the opaque service by this point, so Agave
+                // offers no handles to join on this exceptional spawn failure.
+                // Cancellation is the only available rollback control.
+                shutdown.store(true, Ordering::Release);
+            })?;
 
         Ok(Self {
             cluster_info,
-            handle: Some(handle),
-            exit,
+            join_monitor: Some(join_monitor),
+            shutdown,
         })
     }
 
-    /// Poll CRDS until `PEER_TARGET_COUNT` peers are visible or `PEER_WAIT_TIMEOUT` elapses.
-    pub fn wait_for_peers(&self, discovery_target: usize, discovery_timeout: Duration) {
-        let deadline = Instant::now() + discovery_timeout;
-
-        loop {
-            let peer_count = self.cluster_info.gossip_peers().len();
-            tracing::info!(
-                peers = peer_count,
-                target = discovery_target,
-                "populating CRDS"
-            );
-
-            if self.exit.load(Ordering::Relaxed) {
-                tracing::info!(peers = peer_count, "wait_for_peers aborted by shutdown");
-                return;
-            }
-
-            if peer_count >= discovery_target {
-                tracing::info!(
-                    peers = peer_count,
-                    target = discovery_target,
-                    "CRDS populated"
-                );
-                return;
-            }
-
-            let now = Instant::now();
-
-            if now >= deadline {
-                tracing::warn!(
-                    peers = peer_count,
-                    target = discovery_target,
-                    "wait_for_peers deadline elapsed"
-                );
-                return;
-            }
-
-            // Don't oversleep past the deadline.
-            std::thread::sleep(PEER_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
-        }
+    /// Poll CRDS until the target, deadline, caller-owned shutdown, or aggregate
+    /// gossip termination wins. Termination is checked every poll so a dead
+    /// service does not hide behind the discovery timeout; the caller then joins
+    /// this value to recover the typed root cause.
+    pub fn wait_for_peers(
+        &self,
+        discovery_target: usize,
+        discovery_timeout: Duration,
+    ) -> PeerWaitOutcome {
+        wait_for_peers_with(
+            || self.cluster_info.gossip_peers().len(),
+            || self.service_state() == GossipServiceState::Terminated,
+            &self.shutdown,
+            discovery_target,
+            discovery_timeout,
+        )
     }
 
-    // Shut down the gossip service
-    pub fn shutdown(mut self) {
-        self.stop();
-    }
-
-    fn stop(&mut self) {
-        self.exit.store(true, Ordering::Relaxed);
-
-        if let Some(handle) = self.handle.take()
-            && let Err(e) = handle.join()
+    pub fn service_state(&self) -> GossipServiceState {
+        if self
+            .join_monitor
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
         {
-            tracing::warn!(?e, "gossip service join failed");
+            GossipServiceState::Terminated
+        } else if self.shutdown.load(Ordering::Acquire) {
+            GossipServiceState::ShutdownRequested
+        } else {
+            GossipServiceState::Running
         }
+    }
+
+    pub fn join(mut self) -> GossipServiceResult {
+        self.join_inner()
+    }
+
+    pub fn shutdown_and_join(mut self) -> GossipServiceResult {
+        self.shutdown.store(true, Ordering::Release);
+        self.join_inner()
+    }
+
+    fn join_inner(&mut self) -> GossipServiceResult {
+        let monitor = self
+            .join_monitor
+            .take()
+            .expect("gossip service join is called exactly once");
+        let result = monitor.join();
+        classify_join_result(self.shutdown.load(Ordering::Acquire), result)
     }
 
     pub fn print_peers(&self) {
@@ -211,8 +278,158 @@ impl GossipTable {
     }
 }
 
+fn classify_join_result(
+    shutdown_requested: bool,
+    result: std::thread::Result<std::thread::Result<()>>,
+) -> GossipServiceResult {
+    match result {
+        Ok(Ok(())) if shutdown_requested => Ok(GossipServiceExit::Shutdown),
+        Ok(Ok(())) => Err(GossipServiceError::PrematureTermination),
+        Ok(Err(panic)) => Err(GossipServiceError::WorkerPanic(panic_message(panic))),
+        Err(panic) => Err(GossipServiceError::MonitorPanic(panic_message(panic))),
+    }
+}
+
+fn wait_for_peers_with(
+    mut peer_count: impl FnMut() -> usize,
+    mut service_terminated: impl FnMut() -> bool,
+    shutdown: &AtomicBool,
+    discovery_target: usize,
+    discovery_timeout: Duration,
+) -> PeerWaitOutcome {
+    let deadline = Instant::now() + discovery_timeout;
+
+    loop {
+        let peer_count = peer_count();
+        tracing::info!(
+            peers = peer_count,
+            target = discovery_target,
+            "populating CRDS"
+        );
+
+        if shutdown.load(Ordering::Acquire) {
+            tracing::info!(peers = peer_count, "wait_for_peers aborted by shutdown");
+            return PeerWaitOutcome::Shutdown { peer_count };
+        }
+
+        if service_terminated() {
+            tracing::error!(
+                peers = peer_count,
+                "gossip terminated while populating CRDS"
+            );
+            return PeerWaitOutcome::ServiceTerminated { peer_count };
+        }
+
+        if peer_count >= discovery_target {
+            tracing::info!(
+                peers = peer_count,
+                target = discovery_target,
+                "CRDS populated"
+            );
+            return PeerWaitOutcome::Ready { peer_count };
+        }
+
+        let now = Instant::now();
+
+        if now >= deadline {
+            tracing::warn!(
+                peers = peer_count,
+                target = discovery_target,
+                "wait_for_peers deadline elapsed"
+            );
+            return PeerWaitOutcome::TimedOut { peer_count };
+        }
+
+        // Don't oversleep past the deadline.
+        std::thread::sleep(PEER_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+    }
+}
+
+fn panic_message(panic: Box<dyn Any + Send + 'static>) -> String {
+    match panic.downcast::<String>() {
+        Ok(message) => *message,
+        Err(panic) => match panic.downcast::<&'static str>() {
+            Ok(message) => (*message).to_owned(),
+            Err(_) => "non-string panic payload".to_owned(),
+        },
+    }
+}
+
 impl Drop for GossipTable {
     fn drop(&mut self) {
-        self.stop();
+        if self.join_monitor.is_none() {
+            return;
+        }
+        self.shutdown.store(true, Ordering::Release);
+        if let Err(error) = self.join_inner() {
+            tracing::error!(%error, "gossip service failed during rollback");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_wait_reports_ready_and_timeout() {
+        let shutdown = AtomicBool::new(false);
+        assert_eq!(
+            wait_for_peers_with(|| 3, || false, &shutdown, 2, Duration::ZERO),
+            PeerWaitOutcome::Ready { peer_count: 3 }
+        );
+        assert_eq!(
+            wait_for_peers_with(|| 1, || false, &shutdown, 2, Duration::ZERO),
+            PeerWaitOutcome::TimedOut { peer_count: 1 }
+        );
+    }
+
+    #[test]
+    fn peer_wait_is_promptly_cancellable() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let waiter_shutdown = shutdown.clone();
+        let started = Instant::now();
+        let waiter = std::thread::spawn(move || {
+            wait_for_peers_with(|| 0, || false, &waiter_shutdown, 1, Duration::from_secs(10))
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        shutdown.store(true, Ordering::Release);
+
+        assert_eq!(
+            waiter.join().unwrap(),
+            PeerWaitOutcome::Shutdown { peer_count: 0 }
+        );
+        assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn peer_wait_reports_service_termination_without_waiting_for_deadline() {
+        let shutdown = AtomicBool::new(false);
+        let started = Instant::now();
+        assert_eq!(
+            wait_for_peers_with(|| 7, || true, &shutdown, 100, Duration::from_secs(10),),
+            PeerWaitOutcome::ServiceTerminated { peer_count: 7 }
+        );
+        assert!(started.elapsed() < PEER_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn join_outcomes_preserve_shutdown_premature_and_panic() {
+        assert_eq!(
+            classify_join_result(true, Ok(Ok(()))).unwrap(),
+            GossipServiceExit::Shutdown
+        );
+        assert!(matches!(
+            classify_join_result(false, Ok(Ok(()))),
+            Err(GossipServiceError::PrematureTermination)
+        ));
+        assert!(matches!(
+            classify_join_result(false, Ok(Err(Box::new("worker failed")))),
+            Err(GossipServiceError::WorkerPanic(message)) if message == "worker failed"
+        ));
+        assert!(matches!(
+            classify_join_result(false, Err(Box::new("monitor failed"))),
+            Err(GossipServiceError::MonitorPanic(message)) if message == "monitor failed"
+        ));
     }
 }

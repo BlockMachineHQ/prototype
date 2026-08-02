@@ -14,7 +14,6 @@ use solana_pubkey::Pubkey;
 const DEFAULT_SHRED_RAM_SLOTS: u64 = 8192;
 const DEFAULT_SHRED_RAM_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 const DEFAULT_IDENTITY_SPILL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-const MIN_SHRED_RAM_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Where TVU shreds are sourced from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -229,7 +228,6 @@ pub struct CliArgs {
         env = "SHRED_RAM_BYTES",
         help_heading = "TVU",
         default_value_t = DEFAULT_SHRED_RAM_BYTES,
-        value_parser = parse_shred_ram_bytes,
     )]
     pub shred_ram_bytes: u64,
 
@@ -359,22 +357,6 @@ pub fn parse_secs(s: &str) -> Result<Duration, std::num::ParseIntError> {
     s.parse::<u64>().map(Duration::from_secs)
 }
 
-fn parse_shred_ram_bytes(s: &str) -> Result<u64, String> {
-    let bytes = s
-        .parse::<u64>()
-        .map_err(|error| format!("invalid shred RAM budget {s:?}: {error}"))?;
-    if bytes < MIN_SHRED_RAM_BYTES {
-        return Err(format!(
-            "shred RAM budget must be at least {MIN_SHRED_RAM_BYTES} bytes (512 MiB); \
-             zero/unlimited is unsafe"
-        ));
-    }
-    if bytes % 2 != 0 {
-        return Err("shred RAM budget must be even so its two bounded stores split exactly".into());
-    }
-    Ok(bytes)
-}
-
 pub fn parse_port_range(s: &str) -> Result<PortRange, String> {
     let (lo, hi) = s
         .split_once('-')
@@ -412,17 +394,50 @@ pub fn expand_tilde(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shred_ram_budget_rejects_unbounded_and_undersized_values() {
-        assert!(parse_shred_ram_bytes("0").is_err());
-        assert!(parse_shred_ram_bytes(&(MIN_SHRED_RAM_BYTES - 1).to_string()).is_err());
-        assert_eq!(
-            parse_shred_ram_bytes(&MIN_SHRED_RAM_BYTES.to_string()).unwrap(),
-            MIN_SHRED_RAM_BYTES
-        );
+impl CliArgs {
+    pub fn into_atc_config(self) -> Result<bm_atc::AtcConfig, bm_atc::AtcConfigError> {
+        let ingress = match self.ingress {
+            Ingress::Turbine => bm_atc::IngressConfig::Turbine {
+                port_range: self.tvu_port_range,
+            },
+            Ingress::Jito => bm_atc::IngressConfig::Jito {
+                bind_addr: self.jito_bind,
+            },
+        };
+        bm_atc::AtcConfig::new(
+            bm_atc::GossipConfig::new(
+                self.entrypoints,
+                self.gossip_host,
+                self.identity,
+                self.peer_discovery_timeout,
+                self.peer_discovery_target,
+            ),
+            bm_atc::SnapshotConfig::new(
+                self.snapshot_archives_dir,
+                self.ledger_dir,
+                self.snapshot_connect_timeout,
+                self.snapshot_probe_timeout,
+                self.snapshot_min_peer_kbps,
+            ),
+            bm_atc::TvuConfig::new(
+                ingress,
+                self.tvu_num_sockets,
+                self.tvu_recv_buffer_bytes,
+                self.shreds_dir,
+                self.shred_ram_slots,
+                self.shred_ram_bytes,
+                self.identity_spill_bytes,
+                self.repair,
+                self.repair_port,
+                self.repair_validators,
+            ),
+            bm_atc::ReplayConfig::new(
+                self.replay_exec_threads,
+                self.read_cache_bytes,
+                self.checkpoint_interval_slots,
+            ),
+            bm_atc::SpoolConfig::new(self.leader_window_behind, self.leader_window_ahead),
+            bm_atc::ObservabilityConfig::new(self.metrics_bind),
+        )
     }
 }

@@ -3,81 +3,25 @@ name = "bm"
 version.workspace = true
 edition.workspace = true
 
-# BlockMachine substrate. The composition root overlaps snapshot acquisition,
-# gossip/tip sampling, and TVU spool bootstrap, then hands the warm shred window
-# to supervised selection + replay coordination and steady-state repair.
+# BlockMachine OS shell. Process composition and service lifecycle live in
+# bm-atc; this package owns allocator, CLI, tracing, signals, and exit mapping.
 
 [features]
 default = ["jemalloc"]
 jemalloc = ["dep:jemallocator"]
 
 [dependencies]
-bm-epoch = { workspace = true }
-bm-gossip = { workspace = true }
-bm-metrics = { workspace = true }
-bm-oracle = { workspace = true }
-bm-replay = { workspace = true, features = ["kernel"] }
-bm-svm = { workspace = true }
-bm-shred = { workspace = true }
-bm-snapshot = { workspace = true }
-bm-store = { workspace = true }
+bm-atc = { workspace = true }
 
-# AccountSharedData is what the leader schedule consumes (the manifest's frozen
-# vote accounts). Clock + EpochSchedule are bincode-deserialized straight from
-# the sysvar account bodies.
-solana-account = { workspace = true }
-solana-clock = { workspace = true }
-solana-epoch-schedule = { workspace = true }
-solana-inflation = { workspace = true }
-solana-gossip = { workspace = true }
-solana-hash = { workspace = true }
 solana-keypair = { workspace = true }
-# Leader schedule construction (Spike #12) from the manifest's frozen epoch
-# stakes; no Bank / LeaderScheduleCache.
-solana-leader-schedule = { workspace = true }
 solana-net-utils = { workspace = true }
 solana-pubkey = { workspace = true }
-solana-sanitize = { workspace = true }
-solana-sdk-ids = { workspace = true }
-solana-transaction = { workspace = true, features = ["verify"] }
-solana-vote = { workspace = true }
 
-bincode = { workspace = true }
 clap = { workspace = true }
-# Decode → feed/collector SlotComplete channel handed across the spool hand-off.
-crossbeam-channel = { workspace = true }
-metrics = { workspace = true }
-rayon = { workspace = true }
 ctrlc = { workspace = true }
 dotenvy = { workspace = true }
-thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [target.'cfg(not(any(target_env = "msvc", target_os = "freebsd")))'.dependencies]
 jemallocator = { workspace = true, optional = true }
-
-[dev-dependencies]
-solana-ledger = { workspace = true }
-solana-hash = { workspace = true }
-solana-signature = { workspace = true }
-solana-signer = { workspace = true }
-solana-vote-program = { workspace = true }
-# Integrated boundary test (PROGRESS.md item 28): fabricates a real base
-# (bm-store bootstrap helpers), PoH entries, stake/vote state, and txs.
-solana-entry = { workspace = true }
-solana-epoch-rewards = { workspace = true }
-solana-rent = { workspace = true }
-solana-stake-interface = { workspace = true }
-solana-system-interface = { workspace = true }
-# Pending-feature boundary fixture (wip-epoch Phase 1): a real FEATURE_NAMES
-# gate id + the Feature account layout the generic activation write mutates.
-agave-feature-set = { workspace = true }
-solana-feature-gate-interface = { workspace = true }
-# Core-BPF migration fixture (wip-epoch Phase 3): fabricate the loader-v3
-# stake program/programdata/buffer accounts the stake-v5 upgrade rewrites.
-solana-loader-v3-interface = { workspace = true }
-# Hard-fork fixture: fabricate and assert the LastRestartSlot sysvar.
-solana-hard-forks = { workspace = true }
-solana-last-restart-slot = { workspace = true }
-tempfile = "3"

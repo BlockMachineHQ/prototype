@@ -18,6 +18,7 @@ solana-message = { workspace = true }
 solana-net-utils = { workspace = true }
 solana-packet = { workspace = true }
 solana-pubkey = { workspace = true }
+solana-sanitize = { workspace = true }
 solana-signature = { workspace = true }
 solana-sdk-ids = { workspace = true }
 solana-signer = { workspace = true }
@@ -38,3 +39,4 @@ wincode = { workspace = true }
 
 [dev-dependencies]
 bm-metrics = { workspace = true }
+solana-vote-program = { workspace = true }
