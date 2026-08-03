@@ -49,25 +49,19 @@ release watermark. Do not mix serving into core replay work).
    matrix. This file is the stable how-it-works / how-to-operate reference and
    deliberately carries **no** current status, soak results, throughput
    numbers, or per-branch state.
-2. **Read the [code design rulebook](docs/development/code-design.md) before
-   changing code.** It is the normative owner of service lifecycle, links,
-   fidelity, failure, durability, resource, dependency, test, and documentation
-   rules, including safety and trust boundaries. New and substantially changed
-   code follows it; current migration debt remains in `PROGRESS.md`.
-3. **Facts live once; cross-link, never copy.** Status → `PROGRESS.md`. Stable
-   code-design policy → `docs/development/code-design.md`.
+2. **Facts live once; cross-link, never copy.** Status → `PROGRESS.md`.
    Mechanisms/operations → this file. Evidence → `docs/reports/` (immutable;
    corrections are prepend-only banners). History →
    `docs/reports/changelog.md`. Gaps + rationale → the
    [2026-07-13 audit](docs/reports/2026-07-13-full-implementation-audit.md)
    (the authoritative gap register every fidelity/durability claim in this
    repo is qualified against). Feature plans → `docs/design/`.
-4. **Update in the same commit.** Any land / soak / decision updates
+3. **Update in the same commit.** Any land / soak / decision updates
    PROGRESS.md (NOW, backlog checkboxes, branch table, last-updated) and
    prepends a one-line changelog entry, in the same change-set.
-5. **Ephemeral todos don't survive the session.** Anything that must outlive
+4. **Ephemeral todos don't survive the session.** Anything that must outlive
    the session is written into PROGRESS.md NOW/Backlog before it ends.
-6. **Qualified fidelity language.** "`mismatched=0`" always means *among
+5. **Qualified fidelity language.** "`mismatched=0`" always means *among
    oracle-reconciled slots on that build* (P0-1); cite commit, hardware,
    ingress, and slot range.
 
@@ -549,13 +543,10 @@ descendant harvest remains. There is no full commitment ladder yet.
 
 ## Fidelity discipline (non-negotiable)
 
-The normative requirements are [`FID-1` through `FID-9` and the failure rules in
-the code design rulebook](docs/development/code-design.md#protocol-fidelity).
-In short, the rulebook requires protocol-touching code to reproduce pinned agave
-constants, ordering, layout, side effects, and failure semantics exactly; feed
-only real protocol values; and fail loud rather than guessing or skipping. The
-reference's deliberate warn-and-continue cases are reproduced just as exactly as
-its aborts.
+Protocol-touching code reproduces pinned agave constants, ordering, layout, side
+effects, and failure semantics exactly, feeds only real protocol values, and
+fails loud rather than guessing or skipping. The reference's deliberate
+warn-and-continue cases are reproduced just as exactly as its aborts.
 
 Current replay behavior is fatal on a reconciled bank-hash mismatch, a slot that
 cannot replay, a missing required value such as an ALT, and an SVM panic. The
@@ -567,10 +558,6 @@ links.
 
 Prose docs live under `docs/`:
 
-- **`docs/development/`** — normative engineering policy:
-  [`code-design.md`](docs/development/code-design.md) owns service lifecycle,
-  links, fidelity, failure, durability, resource, observability, dependency,
-  safety/trust, testing, exception, and documentation rules.
 - **`docs/architecture/`** — `replay-index.md` (SUPERSEDED — described a retired
   durable-index design; the current window is `lib/shred/src/window.rs`, see
   `docs/design/frontier-anchored-shred-ring.md`).
@@ -631,9 +618,6 @@ disk — 2026-07-09 audit; restore them or rely on the source + `docs/reference/
 
 ## "Verify before changing" rules
 
-Normative dependency, boundary, and code-shape policy lives in
-[`DEP-1` through `DEP-6`](docs/development/code-design.md#dependencies-and-boundaries)
-and [`DOC-4` through `DOC-7`](docs/development/code-design.md#documentation-and-code-shape).
 The project-specific constraints below explain the current dependency mechanism:
 
 - Don't add `litesvm` — it pulls a full 3.1.14 stack that reintroduces the dual

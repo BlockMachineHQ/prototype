@@ -103,10 +103,6 @@ Capability history and host evidence live in
 [`docs/reports/changelog.md`](docs/reports/changelog.md). The durable mechanism
 and fidelity gaps are summarized in [`CLAUDE.md`](CLAUDE.md) and the
 [implementation audit](docs/reports/2026-07-13-full-implementation-audit.md).
-Stable engineering policy lives in the
-[`code design rulebook`](docs/development/code-design.md), separate from current
-status, operational mechanisms, and historical evidence. It also preserves bm's
-explicit no-Tower 52% selection policy as distinct from Agave replay fidelity.
 
 ## Build & run
 
@@ -210,10 +206,6 @@ phases.
 - [`PROGRESS.md`](PROGRESS.md) — **the single owner of current state**: branch
   table, NOW, the living backlog, gates, known-broken register, landed
   capabilities. Start here for status.
-- [`docs/development/code-design.md`](docs/development/code-design.md) — the
-  normative rulebook for service ownership, links, fidelity, failure,
-  durability, resource bounds, observability, dependencies, safety/trust, tests,
-  and documentation.
 - [`CLAUDE.md`](CLAUDE.md) — architecture, module map, runtime phases, replay
   mechanisms, operations, and project-specific dependency constraints.
 - [`docs/reports/changelog.md`](docs/reports/changelog.md) — newest-first
@@ -243,8 +235,6 @@ to be a verbatim port of agave (constants, order of operations, byte layout),
 cross-referenced to agave `file:line`. The current feed hard-halts on a bank-hash
 mismatch, an un-replayable slot, or an SVM panic, and missing real values are hard
 errors rather than guessed defaults. Current conformance gaps remain in
-[`PROGRESS.md`](PROGRESS.md#known-broken-p0-register). The normative requirements,
-including exact reference failure semantics and documented exceptions, live in the
-[`code design rulebook`](docs/development/code-design.md#protocol-fidelity);
+[`PROGRESS.md`](PROGRESS.md#known-broken-p0-register), while
 [`CLAUDE.md`](CLAUDE.md#fidelity-discipline-non-negotiable) describes the current
-mechanisms and gaps.
+requirements, mechanisms, and gaps.
