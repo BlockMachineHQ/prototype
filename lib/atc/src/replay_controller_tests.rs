@@ -1554,7 +1554,6 @@ fn production_orchestration_classifies_publication_failure_fatal_without_ack() {
     shutdown.producers_stopped();
     let error = replay_thread.join().unwrap().unwrap_err();
     assert!(matches!(error, ReplayControllerError::EpochPublication(_)));
-    assert_eq!(error.fatal_reason(), "epoch_advance");
     drop(store);
     let reopened = bm_store::AccountsStore::open(&dir.path().join("db")).unwrap();
     assert_eq!(reopened.bank_slot(), BOUNDARY_1 - 1);

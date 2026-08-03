@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "memory allocator selected",
     );
 
-    let config = cli::CliArgs::parse().into_atc_config()?;
+    let config = cli::CliArgs::parse().try_into()?;
     match bm_atc::run(config, shutdown) {
         Ok(bm_atc::RunOutcome::Shutdown | bm_atc::RunOutcome::CleanHalt) => Ok(()),
         Err(error) => {

@@ -90,7 +90,7 @@ impl ShredStage {
         window
             .set_expected_shred_version(cluster_info.my_shred_version())
             .map_err(std::io::Error::other)?;
-        let bound = socket::bind(cluster_info, ingress, recv_buffer_size)?;
+        let bound = socket::TvuSockets::bind(ingress, cluster_info, recv_buffer_size)?;
         tracing::info!(
             bound = %bound.advertised,
             sockets = bound.sockets.len(),
@@ -188,10 +188,7 @@ mod lifecycle_tests {
         let (decode, readiness, repair_insert) = decode::ShredDecode::new(decode_inbox, window);
         assert_eq!(readiness.capacity(), Some(1));
         assert_eq!(repair_insert.capacity(), Some(64 * 1024));
-        assert!(matches!(
-            decode.run(&exit, &AtomicBool::new(false)),
-            Ok(ShredServiceExit::Shutdown)
-        ));
+        assert!(matches!(decode.run(&exit), Ok(ShredServiceExit::Shutdown)));
         drop((readiness, repair_insert));
         std::fs::remove_dir_all(dir).unwrap();
     }

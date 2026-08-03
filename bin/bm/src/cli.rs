@@ -340,11 +340,96 @@ pub struct CliArgs {
     pub metrics_bind: SocketAddr,
 }
 
-pub fn parse_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {
+impl TryInto<bm_atc::AtcConfig> for CliArgs {
+    type Error = bm_atc::AtcConfigError;
+
+    fn try_into(self) -> Result<bm_atc::AtcConfig, Self::Error> {
+        let Self {
+            entrypoints,
+            gossip_host,
+            identity,
+            peer_discovery_timeout,
+            peer_discovery_target,
+            snapshot_archives_dir,
+            ledger_dir,
+            snapshot_connect_timeout,
+            snapshot_probe_timeout,
+            snapshot_min_peer_kbps,
+            ingress,
+            jito_bind,
+            tvu_port_range,
+            tvu_num_sockets,
+            tvu_recv_buffer_bytes,
+            shreds_dir,
+            shred_ram_slots,
+            shred_ram_bytes,
+            identity_spill_bytes,
+            repair,
+            repair_port,
+            repair_validators,
+            replay_exec_threads,
+            read_cache_bytes,
+            checkpoint_interval_slots,
+            leader_window_behind,
+            leader_window_ahead,
+            metrics_bind,
+        } = self;
+
+        let ingress = match ingress {
+            Ingress::Turbine => bm_atc::IngressConfig::Turbine {
+                port_range: tvu_port_range,
+            },
+            Ingress::Jito => bm_atc::IngressConfig::Jito {
+                bind_addr: jito_bind,
+            },
+        };
+
+        bm_atc::AtcConfig::new(
+            bm_atc::GossipConfig {
+                entrypoints,
+                identity,
+                peer_discovery_timeout,
+                peer_discovery_target,
+                host: gossip_host,
+            },
+            bm_atc::SnapshotConfig {
+                ledger_dir,
+                archives_dir: snapshot_archives_dir,
+                connect_timeout: snapshot_connect_timeout,
+                probe_timeout: snapshot_probe_timeout,
+                min_peer_kbps: snapshot_min_peer_kbps,
+            },
+            bm_atc::TvuConfig {
+                ingress,
+                shreds_dir,
+                shred_ram_slots,
+                shred_ram_bytes,
+                identity_spill_bytes,
+                repair,
+                repair_port,
+                repair_validators,
+                num_sockets: tvu_num_sockets,
+                recv_buffer_bytes: tvu_recv_buffer_bytes,
+            },
+            bm_atc::ReplayConfig {
+                read_cache_bytes,
+                checkpoint_interval_slots,
+                execution_threads: replay_exec_threads,
+            },
+            bm_atc::SpoolConfig {
+                leader_window_behind,
+                leader_window_ahead,
+            },
+            bm_atc::ObservabilityConfig { metrics_bind },
+        )
+    }
+}
+
+fn parse_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {
     Ok(expand_tilde(s))
 }
 
-pub fn parse_addr(s: &str) -> Result<SocketAddr, std::io::Error> {
+fn parse_addr(s: &str) -> Result<SocketAddr, std::io::Error> {
     s.to_socket_addrs()?.next().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -353,11 +438,11 @@ pub fn parse_addr(s: &str) -> Result<SocketAddr, std::io::Error> {
     })
 }
 
-pub fn parse_secs(s: &str) -> Result<Duration, std::num::ParseIntError> {
+fn parse_secs(s: &str) -> Result<Duration, std::num::ParseIntError> {
     s.parse::<u64>().map(Duration::from_secs)
 }
 
-pub fn parse_port_range(s: &str) -> Result<PortRange, String> {
+fn parse_port_range(s: &str) -> Result<PortRange, String> {
     let (lo, hi) = s
         .split_once('-')
         .ok_or_else(|| format!("expected LO-HI, got {s:?}"))?;
@@ -373,71 +458,23 @@ pub fn parse_port_range(s: &str) -> Result<PortRange, String> {
     Ok((lo, hi))
 }
 
-pub fn parse_keypair(s: &str) -> Result<Arc<Keypair>, String> {
+fn parse_keypair(s: &str) -> Result<Arc<Keypair>, String> {
     let path = expand_tilde(s);
     solana_keypair::read_keypair_file(&path)
         .map_err(|e| format!("failed to read keypair from {}: {e}", path.display()))
         .map(Arc::new)
 }
 
-pub fn parse_pubkey(s: &str) -> Result<Pubkey, String> {
+fn parse_pubkey(s: &str) -> Result<Pubkey, String> {
     s.parse::<Pubkey>()
         .map_err(|e| format!("invalid pubkey {s:?}: {e}"))
 }
 
-pub fn expand_tilde(s: &str) -> PathBuf {
+fn expand_tilde(s: &str) -> PathBuf {
     if let Some(rest) = s.strip_prefix("~/")
         && let Some(home) = std::env::var_os("HOME")
     {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(s)
-}
-
-impl CliArgs {
-    pub fn into_atc_config(self) -> Result<bm_atc::AtcConfig, bm_atc::AtcConfigError> {
-        let ingress = match self.ingress {
-            Ingress::Turbine => bm_atc::IngressConfig::Turbine {
-                port_range: self.tvu_port_range,
-            },
-            Ingress::Jito => bm_atc::IngressConfig::Jito {
-                bind_addr: self.jito_bind,
-            },
-        };
-        bm_atc::AtcConfig::new(
-            bm_atc::GossipConfig::new(
-                self.entrypoints,
-                self.gossip_host,
-                self.identity,
-                self.peer_discovery_timeout,
-                self.peer_discovery_target,
-            ),
-            bm_atc::SnapshotConfig::new(
-                self.snapshot_archives_dir,
-                self.ledger_dir,
-                self.snapshot_connect_timeout,
-                self.snapshot_probe_timeout,
-                self.snapshot_min_peer_kbps,
-            ),
-            bm_atc::TvuConfig::new(
-                ingress,
-                self.tvu_num_sockets,
-                self.tvu_recv_buffer_bytes,
-                self.shreds_dir,
-                self.shred_ram_slots,
-                self.shred_ram_bytes,
-                self.identity_spill_bytes,
-                self.repair,
-                self.repair_port,
-                self.repair_validators,
-            ),
-            bm_atc::ReplayConfig::new(
-                self.replay_exec_threads,
-                self.read_cache_bytes,
-                self.checkpoint_interval_slots,
-            ),
-            bm_atc::SpoolConfig::new(self.leader_window_behind, self.leader_window_ahead),
-            bm_atc::ObservabilityConfig::new(self.metrics_bind),
-        )
-    }
 }

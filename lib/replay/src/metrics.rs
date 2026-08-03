@@ -256,7 +256,7 @@ pub fn describe() {
 
     describe_gauge!(
         BM_FATAL,
-        "1 when the replay feed declared a fatal halt, labeled by reason (bank_hash_mismatch, svm_panic, ambiguous_parent, ...); absent otherwise"
+        "1 when a required BlockMachine service declared a fatal halt; absent otherwise"
     );
     describe_counter!(
         BANKHASH_MATCHED,

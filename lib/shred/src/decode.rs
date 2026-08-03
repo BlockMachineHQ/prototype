@@ -62,18 +62,14 @@ impl ShredDecode {
         )
     }
 
-    pub fn run(
-        self,
-        exit: &AtomicBool,
-        fatal: &AtomicBool,
-    ) -> Result<ShredServiceExit, ShredServiceError> {
+    pub fn run(self, exit: &AtomicBool) -> Result<ShredServiceExit, ShredServiceError> {
         let Self {
             inbox,
             repair_inbox,
             window,
             downstream,
         } = self;
-        run_loop(inbox, repair_inbox, window, downstream, exit, fatal)
+        run_loop(inbox, repair_inbox, window, downstream, exit)
     }
 }
 
@@ -83,7 +79,6 @@ fn run_loop(
     window: ShredWindow,
     downstream: Sender<()>,
     exit: &AtomicBool,
-    fatal: &AtomicBool,
 ) -> Result<ShredServiceExit, ShredServiceError> {
     // Resolve every metric handle ONCE here. The expensive part of the `metrics`
     // facade is handle resolution (a registry mutex + hashmap lookup in
@@ -205,22 +200,16 @@ fn run_loop(
                             m_inserted.increment(1);
                             m_completed.increment(1);
                             let _ = complete;
-                            if !notify_readiness(
+                            notify_readiness(
                                 &downstream,
                                 exit,
-                                fatal,
                                 &m_completion_dropped,
                                 &m_completion_disconnected_live,
                                 &m_completion_disconnected_shutdown,
-                            ) {
-                                if exit.load(Ordering::Acquire) {
-                                    return Ok(ShredServiceExit::Shutdown);
-                                }
-                            return Err(ShredServiceError::OutputDisconnected);
-                            }
+                            )?;
                         }
                         Err(error) => {
-                            if mark_fatal_insert(&error, exit, fatal) {
+                            if is_fatal_insert_error(&error) {
                                 tracing::error!(%error, "shred recording cannot recover; shutting down");
                                 return Err(ShredServiceError::FatalInsert(error.to_string()));
                             }
@@ -248,24 +237,18 @@ fn run_loop(
                         m_repair_inserted.increment(1);
                         m_repair_completed.increment(1);
                         let _ = complete;
-                        if !notify_readiness(
+                        notify_readiness(
                             &downstream,
                             exit,
-                            fatal,
                             &m_repair_completion_dropped,
                             &m_repair_completion_disconnected_live,
                             &m_repair_completion_disconnected_shutdown,
-                        ) {
-                            if exit.load(Ordering::Acquire) {
-                                return Ok(ShredServiceExit::Shutdown);
-                            }
-                                return Err(ShredServiceError::OutputDisconnected);
-                        }
+                        )?;
                     }
                     Ok(InsertResult::Duplicate | InsertResult::Ignored) => {}
                     Err(error) => {
                         m_repair_window_errors.increment(1);
-                        if mark_fatal_insert(&error, exit, fatal) {
+                        if is_fatal_insert_error(&error) {
                             tracing::error!(%error, "repair shred recording cannot recover; shutting down");
                             return Err(ShredServiceError::FatalInsert(error.to_string()));
                         } else {
@@ -290,27 +273,25 @@ fn run_loop(
 fn notify_readiness(
     downstream: &Sender<()>,
     exit: &AtomicBool,
-    fatal: &AtomicBool,
     coalesced: &::metrics::Counter,
     disconnected_live: &::metrics::Counter,
     disconnected_shutdown: &::metrics::Counter,
-) -> bool {
+) -> Result<(), ShredServiceError> {
     match downstream.try_send(()) {
-        Ok(()) => true,
+        Ok(()) => Ok(()),
         Err(TrySendError::Full(())) => {
             coalesced.increment(1);
-            true
+            Ok(())
         }
         Err(TrySendError::Disconnected(())) => {
             if exit.load(Ordering::Acquire) {
                 disconnected_shutdown.increment(1);
+                Ok(())
             } else {
                 disconnected_live.increment(1);
                 tracing::error!("selection readiness receiver disconnected while live");
-                fatal.store(true, Ordering::Release);
-                exit.store(true, Ordering::Release);
+                Err(ShredServiceError::OutputDisconnected)
             }
-            false
         }
     }
 }
@@ -318,15 +299,6 @@ fn notify_readiness(
 fn is_fatal_insert_error(error: &WindowError) -> bool {
     matches!(error, WindowError::Io(_))
         || matches!(error, WindowError::Identity(error) if error.requires_fatal_insert_shutdown())
-}
-
-fn mark_fatal_insert(error: &WindowError, exit: &AtomicBool, fatal: &AtomicBool) -> bool {
-    if !is_fatal_insert_error(error) {
-        return false;
-    }
-    fatal.store(true, Ordering::Release);
-    exit.store(true, Ordering::Release);
-    true
 }
 
 #[cfg(test)]
@@ -345,11 +317,7 @@ mod tests {
                 limit: 10,
             }),
         ] {
-            let exit = AtomicBool::new(false);
-            let fatal = AtomicBool::new(false);
-            assert!(mark_fatal_insert(&error, &exit, &fatal));
-            assert!(exit.load(Ordering::Acquire));
-            assert!(fatal.load(Ordering::Acquire));
+            assert!(is_fatal_insert_error(&error));
         }
     }
 
@@ -360,33 +328,34 @@ mod tests {
             let (tx, rx) = bounded(1);
             tx.send(()).unwrap();
             let exit = AtomicBool::new(false);
-            let fatal = AtomicBool::new(false);
             let coalesced = counter!(DECODE_COMPLETION_DROPPED);
             let disconnected_live = counter!(DECODE_COMPLETION_DISCONNECTED, "outcome" => "live");
             let disconnected_shutdown =
                 counter!(DECODE_COMPLETION_DISCONNECTED, "outcome" => "shutdown");
-            assert!(notify_readiness(
-                &tx,
-                &exit,
-                &fatal,
-                &coalesced,
-                &disconnected_live,
-                &disconnected_shutdown,
-            ));
+            assert!(
+                notify_readiness(
+                    &tx,
+                    &exit,
+                    &coalesced,
+                    &disconnected_live,
+                    &disconnected_shutdown,
+                )
+                .is_ok()
+            );
             assert!(!exit.load(Ordering::Acquire));
-            assert!(!fatal.load(Ordering::Acquire));
 
             drop(rx);
-            assert!(!notify_readiness(
-                &tx,
-                &exit,
-                &fatal,
-                &coalesced,
-                &disconnected_live,
-                &disconnected_shutdown,
+            assert!(matches!(
+                notify_readiness(
+                    &tx,
+                    &exit,
+                    &coalesced,
+                    &disconnected_live,
+                    &disconnected_shutdown,
+                ),
+                Err(ShredServiceError::OutputDisconnected)
             ));
-            assert!(exit.load(Ordering::Acquire));
-            assert!(fatal.load(Ordering::Acquire));
+            assert!(!exit.load(Ordering::Acquire));
         });
         let rendered = collector.render();
         assert!(

@@ -196,30 +196,6 @@ pub enum ReplayControllerError {
     },
 }
 
-impl ReplayControllerError {
-    pub fn fatal_reason(&self) -> &'static str {
-        match self {
-            Self::SelectedDisconnected => "selection_coordinator_link_disconnected",
-            Self::AppliedDisconnected => "coordinator_selection_ack_link_disconnected",
-            Self::AppliedFull => "coordinator_selection_ack_link_full",
-            Self::OracleMismatch(_) | Self::OracleMismatchAndPoison { .. } => "bank_hash_mismatch",
-            Self::EpochPublication(_)
-            | Self::PostPublicationResume { .. }
-            | Self::PostPublicationResumeFailed { .. } => "epoch_advance",
-            Self::Publisher(_) | Self::PublisherHostPanic | Self::PublisherPremature(_) => {
-                "overlay"
-            }
-            Self::PublisherDrainAfterFailure { replay, .. } => replay.fatal_reason(),
-            Self::Initialization { .. }
-            | Self::Kernel(_)
-            | Self::OracleCheckpoint(_)
-            | Self::CheckpointSection { .. }
-            | Self::EncodeOracleCheckpoint(_)
-            | Self::EncodeEpochCheckpoint(_) => "coordinator_error",
-        }
-    }
-}
-
 impl From<bm_replay::KernelError> for ReplayControllerError {
     fn from(error: bm_replay::KernelError) -> Self {
         Self::Kernel(Box::new(error))
@@ -1534,7 +1510,6 @@ mod tests {
                 outcome: PostPublicationOutcome::CleanHalt,
             }
         ));
-        assert_eq!(error.fatal_reason(), "epoch_advance");
     }
 
     #[test]
