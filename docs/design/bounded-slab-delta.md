@@ -1,5 +1,12 @@
 # Bounded slab delta — the storage soak fix
 
+> **2026-08-05 schema-v9 candidate:** `fix/store-v9-critical` removes a deleted
+> key entirely when it is absent from the immutable base and retains `Loc::Tomb`
+> only to shadow a base row. Generation writes serialize directly from held
+> shard guards through a hashing writer, eliminating the flattened index and two
+> full serialization buffers. v8 stores rebuild rather than migrate. Unit tests
+> pass; the 32-GiB host acceptance remains open.
+>
 > **2026-07-27 memory-envelope qualification:** "bounded" still does not bound
 > delta-index cardinality. Exact baseline `a6d0682` OOMed with 20.19M indexed
 > keys, including 12.22M tombstones; a uniform sample projects about 9.49M
@@ -16,8 +23,8 @@
 > allocator remains a workload reuse plateau, but durability is now periodic COW:
 > every Loc referenced by the last checksummed state generation is held out of
 > reuse/unlink until a newer generation publishes. Unclean restart restores that
-> generation; transactional `commit_slot` prevents torn slot publication. Schema
-> is v8. The original allocator plan remains below as history.
+> generation; transactional `commit_slot` prevents torn slot publication. This
+> mechanism continues under v9. The original allocator plan remains below as history.
 
 > **Status (2026-07-13): LANDED** (branch `wip-storage`, retired; store schema
 > **v6**; 24 h host soak 2026-07-04 — capacity plateaued, 98.8% slot reuse).

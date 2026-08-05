@@ -8,7 +8,7 @@ first). Facts live once: *status* here, *mechanisms/how-to-operate* in
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
-**Last updated:** 2026-08-03.
+**Last updated:** 2026-08-05.
 
 **`wip-core` is retired (2026-07-19).** It was a full ancestor of
 `wip-spec-replay` (which carries its 4.1.1 docs head), so deleting it lost no
@@ -22,6 +22,7 @@ solely in the **Promotion gates (wip → main)** matrix below.
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `a6d0682` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The full former `wip-epoch` Tower-era line is integrated; that branch/ref and worktree are retired.** Exact `a6d0682` matched 1004→1005, clean-reopened, then a fresh baseline exact-reconciled manifest-seeded 1006→1007. The latter run OOMed before its attended clean restart or generated/restored 1007→1008 target; checkpoint pressure and base-absent delta tombstones are now attributed for `wip-oom` implementation → [terminal OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md), Backlog #34/#36. |
+| `fix/store-v9-critical` | schema-v9 candidate | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Implementation branch, not host-validated.** Schema v9 preserves account modification slots through base/delta/cache/SVM loads, removes base-absent tombstones, and streams checksummed generations directly from held index shards without index/payload/envelope-sized checkpoint copies. v8 stores are rejected and rebuilt; Backlog #34/#36 acceptance remains open. |
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `archive/core-hardening` | `e6cfb84` | 4.1.1 | **Archived unmerged hardening reference.** Preserves the H0 design/status commit, H1a's six malformed-state regression tests, and the explicitly unvalidated H1b follow-on. No dedicated worktree; none of this work is included in `wip`. |
 | `archive/spec-replayer-attempt-1` | `f30f71d` | — | **Archived attempt 1.** Preserves the full stacked prototype: confirmed-stream milestone `c2934cd` plus 19 processed-replay/StakesCache experiment commits. Reference only; do not merge wholesale; salvage list in audit §6. |
@@ -764,10 +765,10 @@ non-blocking integration follow-ups; items 34–36 are active)**
   + 1` slot IDs beyond their last durable generation; the baseline dashboard
   independently showed `flush_backlog=64`. Its 903-MB state carries 20.19M
   delta-index entries, including 12.22M tombstones; sampled evidence projects
-  about 9.49M base-absent tombstones. Implement on `wip-oom`: checkpoint-stage
-  and all-memory telemetry, exact snapshot preallocation, direct-to-temp
-  envelope serialization, crash-safe base-absent tombstone removal, and
-  conservative cache/queue sizing. Then prove repeated >=903-MB-equivalent
+  about 9.49M base-absent tombstones. The unsoaked `fix/store-v9-critical`
+  candidate removes base-absent tombstones and streams generations directly to
+  their temporary file without flattened-index or payload-sized copies; the
+  remaining telemetry and conservative cache/queue work stays open. Then prove repeated >=903-MB-equivalent
   generations, >=2,400-slot lag recovery, an epoch crossing, clean restart,
   and >=48 h with a stable final-12-h memory slope. No watchdog or automatic
   restart without explicit operator authorization →

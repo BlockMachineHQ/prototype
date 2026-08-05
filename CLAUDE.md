@@ -325,9 +325,9 @@ lib/
                          until the next durable generation; free-lists rebuild on restore (not serialized).
     src/store.rs         Facade: get = delta→base; commit_slot is reserve/write-all then publish-all; inner store flock
                          plus an outer snapshot-lifecycle lock; dirty/poison marker + checksummed/identity-bound
-                         schema-v8 state envelope (checksum covers serialized state, not segment contents); periodic
+                         schema-v9 fixed-header streamed state (checksum covers serialized state, not segment contents); periodic
                          COW generations (default threshold 512 slot IDs) make unclean restart safe and bounded.
-    src/encode.rs        Lean bm delta record (56-byte header + data, NO legacy AccountHash / write_version).
+    src/encode.rs        Lean bm delta record (64-byte header incl. modification slot + data, NO legacy AccountHash / write_version).
   shred/               TVU substrate + repair + resident shred ring. bm_shred::spawn(...) → (ShredStage, Receiver<SlotComplete>).
     src/socket.rs        bind_tvu: multi-bind UDP (SO_REUSEPORT, one socket per receiver thread).
     src/receiver.rs      solana_streamer receiver bridge: 1 ms coalesce → bounded EvictingSender (drop-oldest).

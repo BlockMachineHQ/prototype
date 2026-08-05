@@ -218,21 +218,20 @@ impl OverlayStore {
             .get_base
             .fetch_add(1, Ordering::Relaxed);
         // W2: serve a hot account read by many txs from the cache (Arc-clone, no
-        // mmap base read + re-parse). The slot is recomputed from the current
-        // durable frontier so a cache hit is byte-identical to a fresh base read;
-        // only the expensive `account_from_view` deserialize is cached.
+        // mmap base read + re-parse). The cache retains the account's actual
+        // modification slot alongside its bytes.
         if let Some(cache) = &self.inner.read_cache {
-            if let Some(account) = cache.load(pubkey) {
+            if let Some((account, slot)) = cache.load(pubkey) {
                 return Ok(Some(OverlayAccount {
                     account,
-                    slot: self.inner.base.bank_slot(),
+                    slot,
                     durable: true,
                 }));
             }
             return self.inner.base.get(pubkey).map(|view| {
                 view.map(|view| {
-                    let overlay = account_from_view(view, self.inner.base.bank_slot());
-                    cache.store(*pubkey, overlay.account.clone());
+                    let overlay = account_from_view(view);
+                    cache.store(*pubkey, overlay.account.clone(), overlay.slot);
                     overlay
                 })
             });
@@ -240,7 +239,7 @@ impl OverlayStore {
         self.inner
             .base
             .get(pubkey)
-            .map(|view| view.map(|view| account_from_view(view, self.inner.base.bank_slot())))
+            .map(|view| view.map(account_from_view))
     }
 
     /// Every account currently resolvable through the overlay whose owner is one
@@ -268,12 +267,11 @@ impl OverlayStore {
                 // HotEntry::Deleted → seen (shadows base), excluded.
             }
         }
-        let slot = self.inner.base.bank_slot();
         for (pk, view) in self.inner.base.accounts_by_owner(owners)? {
             if seen.contains(&pk) {
                 continue;
             }
-            out.push((pk, account_from_view(view, slot).account));
+            out.push((pk, account_from_view(view).account));
         }
         Ok(out)
     }
@@ -593,7 +591,7 @@ fn mark_durable_and_evict(
             evicted.durable
         );
         if let Some(cache) = &inner.read_cache {
-            cache.store(pubkey, evicted.account);
+            cache.store(pubkey, evicted.account, evicted.slot);
             seeded += 1;
         }
     }
@@ -605,7 +603,7 @@ fn mark_durable_and_evict(
     }
 }
 
-fn account_from_view(view: AccountView, slot: Slot) -> OverlayAccount {
+fn account_from_view(view: AccountView) -> OverlayAccount {
     // Move the store's owned data Vec straight into the account — one memcpy
     // total on the read path. The previous new_rent_epoch + set_data_from_slice
     // form paid three passes (store copy, zero-fill alloc, re-copy) per read.
@@ -620,7 +618,7 @@ fn account_from_view(view: AccountView, slot: Slot) -> OverlayAccount {
     });
     OverlayAccount {
         account,
-        slot,
+        slot: view.modification_slot,
         durable: true,
     }
 }
@@ -776,6 +774,7 @@ mod tests {
         // The next read of A is a read-cache HIT (no base miss), byte-identical
         // to the value it was committed with — the churn is gone.
         let got = overlay.get(&pk_a).unwrap().expect("A resolvable");
+        assert_eq!(got.slot, 5);
         assert_eq!(got.account.lamports(), 10);
         assert_eq!(got.account.data(), b"acct-a");
         let stats = overlay.take_read_stats();

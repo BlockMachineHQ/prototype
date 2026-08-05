@@ -8,6 +8,10 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-08-05
+
+- **Implemented the unsoaked schema-v9 critical store candidate on `fix/store-v9-critical`** — account modification slots now survive base/delta/read-cache loads into SVM, delta-only deletes remove their index keys while base deletes retain tombstones, and generation persistence streams a checksummed fixed-header payload directly from held index shards without flattened-index or payload/envelope-sized copies; v8 stores deliberately rebuild, targeted store/replay/snapshot tests and clippy pass, while Backlog #34/#36 host acceptance remains open → [current status](../../PROGRESS.md)
+
 ## 2026-08-03
 
 - **Removed the standalone code-design rulebook** — active documentation now keeps project-specific mechanisms and constraints in `CLAUDE.md` and current migration work in `PROGRESS.md`; the 2026-07-27 entry below remains unchanged as historical evidence and its retired rulebook link no longer resolves → [current status](../../PROGRESS.md)

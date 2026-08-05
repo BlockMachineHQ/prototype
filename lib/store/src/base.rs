@@ -263,9 +263,38 @@ impl ShardIndex {
 }
 
 pub(crate) struct Base {
-    av_mmaps: Vec<Mmap>,
+    append_vecs: Vec<BaseAppendVec>,
     shards: Vec<ShardIndex>,
     count: u64,
+}
+
+struct BaseAppendVec {
+    mmap: Mmap,
+    modification_slot: u64,
+}
+
+fn append_vec_slot(filename: &str) -> Result<u64> {
+    let Some((slot, id)) = filename.split_once('.') else {
+        return Err(StoreError::Corrupt(format!(
+            "invalid append-vec registry filename {filename:?}"
+        )));
+    };
+    if slot.is_empty() || id.is_empty() || id.contains('.') {
+        return Err(StoreError::Corrupt(format!(
+            "invalid append-vec registry filename {filename:?}"
+        )));
+    }
+    let slot = slot.parse().map_err(|_| {
+        StoreError::Corrupt(format!(
+            "invalid append-vec slot in registry filename {filename:?}"
+        ))
+    })?;
+    let _: u64 = id.parse().map_err(|_| {
+        StoreError::Corrupt(format!(
+            "invalid append-vec id in registry filename {filename:?}"
+        ))
+    })?;
+    Ok(slot)
 }
 
 impl Base {
@@ -286,19 +315,23 @@ impl Base {
         // 2026-06-30 cold start ~6.5 min. `map` preserves registry order, so
         // `av_mmaps[av_index]` stays correct.
         let open_start = std::time::Instant::now();
-        let av_mmaps: Vec<Mmap> = filenames
+        let append_vecs: Vec<BaseAppendVec> = filenames
             .par_iter()
             .map(|name| {
+                let modification_slot = append_vec_slot(name)?;
                 let path = accounts.join(name);
                 let file = File::open(&path).map_err(|e| {
                     StoreError::Corrupt(format!("open landed append-vec {}: {e}", path.display()))
                 })?;
                 // SAFETY: base append-vecs are immutable for the store's lifetime.
-                Ok(unsafe { MmapOptions::new().map(&file)? })
+                Ok(BaseAppendVec {
+                    mmap: unsafe { MmapOptions::new().map(&file)? },
+                    modification_slot,
+                })
             })
-            .collect::<Result<Vec<Mmap>>>()?;
+            .collect::<Result<Vec<BaseAppendVec>>>()?;
         tracing::info!(
-            append_vecs = av_mmaps.len(),
+            append_vecs = append_vecs.len(),
             elapsed_ms = open_start.elapsed().as_millis() as u64,
             "base append-vecs mmap'd"
         );
@@ -359,7 +392,7 @@ impl Base {
         }
 
         Ok(Some(Base {
-            av_mmaps,
+            append_vecs,
             shards,
             count,
         }))
@@ -400,18 +433,21 @@ impl Base {
                 if skip.contains(&entry.pubkey) {
                     continue;
                 }
-                let mmap = self.av_mmaps.get(entry.av_index as usize).ok_or_else(|| {
-                    StoreError::Corrupt(format!(
-                        "base entry av_index {} out of range",
-                        entry.av_index
-                    ))
-                })?;
-                let rec = appendvec::parse_at(mmap, entry.offset as usize).map_err(|reason| {
-                    StoreError::Malformed {
+                let append_vec =
+                    self.append_vecs
+                        .get(entry.av_index as usize)
+                        .ok_or_else(|| {
+                            StoreError::Corrupt(format!(
+                                "base entry av_index {} out of range",
+                                entry.av_index
+                            ))
+                        })?;
+                let rec = appendvec::parse_at(&append_vec.mmap, entry.offset as usize).map_err(
+                    |reason| StoreError::Malformed {
                         context: "base appendvec",
                         reason: reason.into(),
-                    }
-                })?;
+                    },
+                )?;
                 let owner = Pubkey::new_from_array(rec.owner);
                 if !owners.contains(&owner) {
                     continue;
@@ -421,6 +457,7 @@ impl Base {
                     pubkey,
                     AccountView {
                         pubkey,
+                        modification_slot: append_vec.modification_slot,
                         lamports: rec.lamports,
                         rent_epoch: rec.rent_epoch,
                         owner,
@@ -438,21 +475,26 @@ impl Base {
         let Some(entry) = self.shards[arr[0] as usize].get(arr) else {
             return Ok(None);
         };
-        let mmap = self.av_mmaps.get(entry.av_index as usize).ok_or_else(|| {
-            StoreError::Corrupt(format!(
-                "base entry av_index {} out of range",
-                entry.av_index
-            ))
-        })?;
-        let rec = appendvec::parse_at(mmap, entry.offset as usize).map_err(|reason| {
-            StoreError::Malformed {
-                context: "base appendvec",
-                reason: reason.into(),
-            }
-        })?;
+        let append_vec = self
+            .append_vecs
+            .get(entry.av_index as usize)
+            .ok_or_else(|| {
+                StoreError::Corrupt(format!(
+                    "base entry av_index {} out of range",
+                    entry.av_index
+                ))
+            })?;
+        let rec =
+            appendvec::parse_at(&append_vec.mmap, entry.offset as usize).map_err(|reason| {
+                StoreError::Malformed {
+                    context: "base appendvec",
+                    reason: reason.into(),
+                }
+            })?;
         debug_assert_eq!(&rec.pubkey, arr, "base index points at the wrong record");
         Ok(Some(AccountView {
             pubkey: *pubkey,
+            modification_slot: append_vec.modification_slot,
             lamports: rec.lamports,
             rent_epoch: rec.rent_epoch,
             owner: Pubkey::new_from_array(rec.owner),
@@ -472,6 +514,14 @@ mod tests {
             av_index: 0,
             _pad: 0,
             offset: 0,
+        }
+    }
+
+    #[test]
+    fn append_vec_registry_filename_yields_modification_slot() {
+        assert_eq!(append_vec_slot("123.456").unwrap(), 123);
+        for invalid in ["123", "123.", ".456", "123.456.extra", "slot.456"] {
+            assert!(append_vec_slot(invalid).is_err(), "accepted {invalid}");
         }
     }
 

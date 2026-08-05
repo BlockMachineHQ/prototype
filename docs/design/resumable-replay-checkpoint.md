@@ -1,5 +1,13 @@
 # Resumable replay checkpoint
 
+> **2026-08-05 schema-v9 candidate:** `fix/store-v9-critical` replaces the nested
+> v8 envelope with a fixed header and streams the bincode payload directly from
+> held delta-index shard guards through a BLAKE3 hashing writer. Checkpoint writes
+> no longer flatten the index or allocate payload/envelope-sized byte vectors.
+> Delta-only deletes leave no tombstone. v8 stores rebuild rather than migrate;
+> unit tests pass, while >=903-MB-equivalent and 32-GiB host validation remains
+> open under Backlog #34/#36.
+>
 > **2026-07-27 memory-envelope qualification:** the schema-v8 crash contract
 > remains correct, but its current publication implementation is not memory
 > bounded on the 32-GiB host. Both observed OOMs ended exactly at
@@ -38,7 +46,7 @@
 > after an unclean exit the prior `state.bin` was stale/unsafe. The ~9 s clean
 > restart figure is a
 > **warm-cache** measurement; a cold reopen still eagerly maps ~500 k files.
-> Store schema is now **v8** (bounded slab + COW generations; the "v4" note
+> Store schema is now **v9** (bounded slab + COW generations; the "v4" note
 > below, the v5 reference, and the whole §"Design" `WriteBatch`/CF-keys plan are historical).
 > Since 2026-07-15 the guarded epoch candidate in `wip` also checkpoints replay
 > stake-cache state and content-addressed generated epoch-artifact references,
@@ -48,17 +56,17 @@
 > The *resume seed selection* (checkpoint vs pristine vs fail-fast, §5) survives
 > unchanged.
 
-## Schema-v8 mechanism (current)
+## Schema-v9 mechanism (current candidate)
 
 - `commit_slot` first reserves and writes every live record without changing the
   index. Any allocation/I/O failure releases all reservations. Only after every
   write succeeds does the infallible publish phase repoint/tombstone index keys and
   advance `bank_slot` plus the in-RAM checkpoint.
-- A generation flushes segment mmaps, serializes the delta index and checkpoint
-  (including the pending oracle section), wraps them in a schema/store-identity/
-  slot/checksum envelope, syncs the temporary file, renames it to `state.bin`, and
-  syncs the directory. The checksum covers this serialized payload, not segment
-  contents; segment bytes are synced before publication.
+- A generation flushes segment mmaps, holds all index-shard read guards, and
+  streams the delta index plus checkpoint through a hashing writer into
+  `state.bin.tmp`. A fixed schema/store-identity/slot/length/checksum header is
+  patched before sync, rename, and directory sync. The checksum covers the
+  serialized payload, not segment contents; segment bytes are synced first.
 - Superseded Locs named by the current durable generation cannot enter free-list
   reuse or segment unlink. Publishing the replacement generation releases those
   pins into epoch reclamation.
