@@ -12,6 +12,10 @@ compact live-status page.
 
 - **Implemented the unsoaked schema-v9 critical store candidate on `fix/store-v9-critical`** — account modification slots now survive base/delta/read-cache loads into SVM, delta-only deletes remove their index keys while base deletes retain tombstones, and generation persistence streams a checksummed fixed-header payload directly from held index shards without flattened-index or payload/envelope-sized copies; v8 stores deliberately rebuild, targeted store/replay/snapshot tests and clippy pass, while Backlog #34/#36 host acceptance remains open → [current status](../../PROGRESS.md)
 
+## 2026-08-04
+
+- **Launched an operator-stopped fresh current-`wip` cold characterization run** — exact code milestone `a6d0682` / binary `b6f8df6a…17dfb7` selected the 21-peer `436944451+437044838` snapshot pair, installed epoch-1011/1012 manifest state, and began a 118.1-GB pure-pipe stream with Jito spool active; no replay, fidelity, memory-stability, or boundary result is claimed yet, and passive telemetry is archived separately with no timer or automatic restart → [active status](../../PROGRESS.md), Backlog #34/#36
+
 ## 2026-08-03
 
 - **Removed the standalone code-design rulebook** — active documentation now keeps project-specific mechanisms and constraints in `CLAUDE.md` and current migration work in `PROGRESS.md`; the 2026-07-27 entry below remains unchanged as historical evidence and its retired rulebook link no longer resolves → [current status](../../PROGRESS.md)

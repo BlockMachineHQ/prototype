@@ -21,7 +21,7 @@ solely in the **Promotion gates (wip → main)** matrix below.
 | Branch | Code milestone | Agave | Role / state |
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
-| `wip` | `a6d0682` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The full former `wip-epoch` Tower-era line is integrated; that branch/ref and worktree are retired.** Exact `a6d0682` matched 1004→1005, clean-reopened, then a fresh baseline exact-reconciled manifest-seeded 1006→1007. The latter run OOMed before its attended clean restart or generated/restored 1007→1008 target; checkpoint pressure and base-absent delta tombstones are now attributed for `wip-oom` implementation → [terminal OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md), Backlog #34/#36. |
+| `wip` | `a6d0682` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **The full former `wip-epoch` Tower-era line is integrated; that branch/ref and worktree are retired.** Exact `a6d0682` matched 1004→1005, clean-reopened, then a fresh baseline exact-reconciled manifest-seeded 1006→1007. The latter run OOMed before its attended clean restart or generated/restored 1007→1008 target; checkpoint pressure and base-absent delta tombstones are now attributed for `wip-oom` implementation. A fresh characterization rerun of the same exact code is active on `ssh snapshot` as recorded in NOW → [terminal OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md), Backlog #34/#36. |
 | `fix/store-v9-critical` | schema-v9 candidate | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Implementation branch, not host-validated.** Schema v9 preserves account modification slots through base/delta/cache/SVM loads, removes base-absent tombstones, and streams checksummed generations directly from held index shards without index/payload/envelope-sized checkpoint copies. v8 stores are rejected and rebuilt; Backlog #34/#36 acceptance remains open. |
 | `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
 | `archive/core-hardening` | `e6cfb84` | 4.1.1 | **Archived unmerged hardening reference.** Preserves the H0 design/status commit, H1a's six malformed-state regression tests, and the explicitly unvalidated H1b follow-on. No dedicated worktree; none of this work is included in `wip`. |
@@ -30,8 +30,31 @@ solely in the **Promotion gates (wip → main)** matrix below.
 
 ## NOW
 
-**Backlog #34's exact baseline cold control OOM-terminated on `ssh snapshot`
-(2026-07-25); no bm process is running.** Exact binary
+**A new operator-stopped current-`wip` cold characterization run is active on
+`ssh snapshot`.** At `2026-08-03T21:12:14Z`, tmux
+`wip-9f6ad52-cold-20260804` started exact code milestone `a6d0682` (current
+docs head `9f6ad52`; no non-doc changes since the code milestone) using binary
+`/home/sol/bins/bm-wip-epoch-a6d0682`, SHA-256
+`b6f8df6a…17dfb7`, jemalloc, Jito loopback + UDP repair, the host-specific
+8-GiB read cache, and a fresh empty root
+`/home/sol/.blockmachine/wip-9f6ad52-cold-20260804`. There is no timeout,
+watchdog, or automatic restart. The launch selected the 21-peer consensus
+snapshot pair `436944451+437044838` (epoch 1011), installed manifest epochs
+1011+1012, started the Jito spool, and began streaming the 118,091,481,381-byte
+full snapshot from the first-ranked peer. This is launch evidence only: replay,
+catch-up, hash reconciliation, memory stability, and boundary acceptance are
+not yet claimed. Passive telemetry is archived by tmux
+`wip-9f6ad52-cold-20260804-monitor` under `/home/sol/logs/bm/`.
+
+The prior 562.8-GB `phase10-f4d3503-fresh` fixture was operator-authorized for
+retirement after its August 3 `main` control clean-checkpointed slot `436987030`
+and exited nonzero on a missing ALT. Its durable state/manifest and all terminal
+log hashes are preserved in
+`/home/sol/logs/bm/retire-phase10-f4d3503-fresh-20260804.record`; the fixture
+was removed before the new root was created.
+
+**Backlog #34's prior exact baseline cold control OOM-terminated on
+`ssh snapshot` (2026-07-25).** Exact binary
 `/home/sol/bins/bm-wip-epoch-a6d0682`
 (`b6f8df6a…17dfb7`) completed the wiped snapshot bootstrap, replayed from landed
 bank slot `434804327`, and oracle-reconciled manifest-seeded 1006→1007 at
@@ -54,9 +77,9 @@ This attributes checkpoint pressure as the immediate trigger and base-absent
 tombstones as confirmed monotone retention, not every byte of process RSS →
 [terminal report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md).
 
-The root `/home/sol/.blockmachine/epoch34-fresh-a6d0682` remains dirty but not
-poisoned at durable `435156585`; no automatic recovery, cleanup, or restart is
-authorized. P0-6 remains open because the OOM prevented the required attended
+At terminal capture, root `/home/sol/.blockmachine/epoch34-fresh-a6d0682` was
+dirty but not poisoned at durable `435156585`; it is not the root used by the
+new run. P0-6 remains open because the OOM prevented the required attended
 clean restart and generated/restored 1007→1008 at `435456000`. Documentation
 lands on `wip`; implementation, instrumentation, tests, and soak validation land
 on `wip-oom`.
