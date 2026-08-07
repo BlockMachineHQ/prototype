@@ -881,8 +881,9 @@ write described above. The guarded successor, expanded on the former
 `wip-epoch` line and now integrated in `wip`, exact-matched live 1004→1005 and
 clean-reopened. Adaptive r3 exact-matched manifest-seeded 1005→1006 before its
 later OOM; exact baseline `a6d0682` then exact-reconciled manifest-seeded
-1006→1007 before repeating the checkpoint-pressure OOM. After `wip-oom`, the
-next target is the generated/restored N+1→N+2 live match. Historical report:
+1006→1007 before repeating the checkpoint-pressure OOM. After integrated `wip`
+passes memory stabilization, the next target is the generated/restored N+1→N+2
+live match. Historical report:
 `docs/reports/2026-07-08-epoch-boundary-live-soak.md` plus the 2026-07-13 core plan.
 
 **Deterministic coverage (item 28, expanded by `wip-epoch` Phases 1–8):** the integrated

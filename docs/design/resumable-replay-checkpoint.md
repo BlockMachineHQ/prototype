@@ -1,12 +1,12 @@
 # Resumable replay checkpoint
 
-> **2026-08-05 schema-v9 candidate:** `fix/store-v9-critical` replaces the nested
+> **2026-08-07 schema-v9 integration:** integrated `wip` replaces the nested
 > v8 envelope with a fixed header and streams the bincode payload directly from
 > held delta-index shard guards through a BLAKE3 hashing writer. Checkpoint writes
 > no longer flatten the index or allocate payload/envelope-sized byte vectors.
 > Delta-only deletes leave no tombstone. v8 stores rebuild rather than migrate;
-> unit tests pass, while >=903-MB-equivalent and 32-GiB host validation remains
-> open under Backlog #34/#36.
+> the exact cold run published 442 generations but failed the 32-GiB memory
+> envelope, which remains open under Backlog #34/#36.
 >
 > **2026-07-27 memory-envelope qualification:** the schema-v8 crash contract
 > remains correct, but its current publication implementation is not memory

@@ -1,11 +1,12 @@
 # Bounded slab delta — the storage soak fix
 
-> **2026-08-05 schema-v9 candidate:** `fix/store-v9-critical` removes a deleted
+> **2026-08-07 schema-v9 integration:** integrated `wip` removes a deleted
 > key entirely when it is absent from the immutable base and retains `Loc::Tomb`
 > only to shadow a base row. Generation writes serialize directly from held
 > shard guards through a hashing writer, eliminating the flattened index and two
-> full serialization buffers. v8 stores rebuild rather than migrate. Unit tests
-> pass; the 32-GiB host acceptance remains open.
+> full serialization buffers. v8 stores rebuild rather than migrate. The exact
+> cold run validated those mechanisms but failed the 32-GiB memory envelope; see
+> `docs/reports/2026-08-06-store-v9-cold-memory-guard.md` and Backlog #36.
 >
 > **2026-07-27 memory-envelope qualification:** "bounded" still does not bound
 > delta-index cardinality. Exact baseline `a6d0682` OOMed with 20.19M indexed

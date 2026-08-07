@@ -8,8 +8,13 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-08-07
+
+- **Promoted schema v9 into `wip` under an explicit integration override, without accepting the memory envelope** — exact `62f0422` published 442 streamed generations and clean-stopped under the authorized 4-GiB guard with `226172 = 226154 matched + 17 unreconciled + 1 pending`, `mismatched=0`, proving the multi-copy/tombstone fixes; natural lag nevertheless reached 5.7k when 22-26s synchronous generations and heavier slots filled the flush queue, driving Zone-H shreds to 8.64 GB and the run to 25.20 GiB anonymous RSS + 0.85 GiB page tables. Backlog #34/#36 and every 48-hour/restart/boundary gate remain open → [terminal report](2026-08-06-store-v9-cold-memory-guard.md), [current status](../../PROGRESS.md)
+
 ## 2026-08-05
 
+- **Launched exact schema-v9 fresh host validation after a second v8 control OOM** — current-`wip` `a6d0682` repeated rc=137 with a full 64-request flush queue, 4,359-slot lag, 26.19 GiB anonymous RSS + 0.78 GiB page tables, and exact terminal hash accounting (`172264 = 172240 + 23 + 1`, `mismatched=0`); its evidence was hash-preserved and 534-GiB root retired under operator authorization, then `fix/store-v9-critical @ 62f0422` / `6ad104ae…11871f3` started from an empty root with independent memory/state telemetry and an authorized 4-GiB/100-GiB safety stop. Snapshot `437345464+437385000` streaming extract is launch evidence only; all Backlog #34/#36 acceptance remains open → [active status](../../PROGRESS.md)
 - **Implemented the unsoaked schema-v9 critical store candidate on `fix/store-v9-critical`** — account modification slots now survive base/delta/read-cache loads into SVM, delta-only deletes remove their index keys while base deletes retain tombstones, and generation persistence streams a checksummed fixed-header payload directly from held index shards without flattened-index or payload/envelope-sized copies; v8 stores deliberately rebuild, targeted store/replay/snapshot tests and clippy pass, while Backlog #34/#36 host acceptance remains open → [current status](../../PROGRESS.md)
 
 ## 2026-08-04

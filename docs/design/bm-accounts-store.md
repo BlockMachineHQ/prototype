@@ -1,11 +1,12 @@
 # Fast-start account store: mmap base + append delta (replacing the rocksdb unpack)
 
-> **2026-08-05 schema-v9 candidate:** `fix/store-v9-critical` preserves each
+> **2026-08-07 schema-v9 integration:** integrated `wip` preserves each
 > account's real modification slot, removes delta-only keys instead of retaining
 > useless tombstones, and streams checksummed state directly from the sharded
 > index to `state.bin.tmp`. There is deliberately no v8 compatibility or
-> migration; stores rebuild. Unit tests pass, but host memory/replay acceptance
-> remains open under Backlog #34/#36.
+> migration; stores rebuild. The exact cold run validated publication and clean
+> shutdown but failed the host memory envelope, which remains open under Backlog
+> #34/#36.
 >
 > **2026-07-13 Phase-2 update:** schema v8 introduced the immutable base +
 > bounded slab/free-list delta + periodic checksummed COW generations. The sparse
