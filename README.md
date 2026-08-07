@@ -106,6 +106,13 @@ and fidelity gaps are summarized in [`CLAUDE.md`](CLAUDE.md) and the
 
 ## Build & run
 
+Host operating systems and deployment inputs are pinned by the repository-root
+Nix flake. The reusable NixOS layout, P1 commissioning procedure, and encrypted
+Alloy configuration are documented in
+[`docs/development/nixos-hosts.md`](docs/development/nixos-hosts.md). A local
+Cargo build remains useful for development; deployed hosts must use an exact Git
+revision and its committed `flake.lock`.
+
 ```sh
 cargo build
 

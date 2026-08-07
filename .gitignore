@@ -1,4 +1,6 @@
 target/
+/result
+/result-*
 
 # Run-artifact logs (tee'd bm output): large, reproducible — keep them local,
 # never in git. Prose docs under docs/ are tracked; raw per-run logs are not.

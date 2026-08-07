@@ -123,59 +123,37 @@ store, `bm` skips gossip + download + unpack and reopens it directly.
 ContactInfo lack a gossip addr → phase 5 errors. Pass a real public `ip:port`
 (env `GOSSIP_HOST`).
 
-## Running on the remote host (`ssh snapshot`)
+## NixOS hosts
 
-`bm` runs on a remote box reachable as `ssh snapshot` — a Nuremberg server
-(public IP `152.53.86.48`), Debian, **fish** shell. Advertise gossip on port
-`8001`, i.e. `GOSSIP_HOST=152.53.86.48:8001`.
+The retired `ssh snapshot` host is replaced by two Nuremberg Netcup hosts:
 
-**ALWAYS run every remote process inside a named `tmux` session** (never a bare
-background job). The operator watches live via `tmux attach -t <name>`, and only
-the persistent tmux server's children survive an SSH disconnect — a plain
-`nohup`/`setsid` daemon started over SSH gets reaped by systemd-logind
-`KillUserProcesses` the moment the launching connection closes. Work around these
-quirks, don't fight them:
+- `BM-EU-S1` / `bm-eu-s1` (`152.53.86.48`, user `bm`) — staging.
+- `BM-EU-P1` / `bm-eu-p1` (`159.195.75.212`, user `bm`) — production.
 
-- **`ssh snapshot '<cmd>'` runs `<cmd>` in fish, not bash.** Wrap every
-  bash-syntax command: `ssh snapshot "bash -lc '<cmd>'"`. Bare `$`, `^`,
-  `2>&1`, `grep -vE "^$"` etc. break under fish (`Expected a variable name…`).
-- **Launch a persistent process with one clean detached session** and nothing
-  else in the command:
-  `ssh snapshot 'tmux new-session -d -s <name> "bash /tmp/<script>.sh"'`
-  (the bare-fish form is fine here — `tmux new-session …` is valid fish).
-- **Never put a bash redirect (`> log 2>&1`) in the tmux command string** —
-  tmux runs the session command through **fish**, which chokes on it and the
-  session dies instantly. Put any redirect *inside* the bash script, or read the
-  pane with `tmux capture-pane -pt <name>`.
-- **Check state in a SEPARATE ssh connection** (a fresh `ssh snapshot "bash -lc
-  '...'"`), never in the launching command — a command that spawns a long-lived
-  process can hold the SSH channel open and return no output.
-- **`scp` launch scripts** rather than fighting nested ssh→bash→tmux→fish
-  quoting: write `/tmp/start-*.sh` locally, `scp` them over, run via tmux.
-- **Always run with quiet logs** — a no-consensus replay otherwise spews GBs of
-  per-vote WARNs:
+Both hosts use `~/.ssh/bm` with `IdentitiesOnly yes`. Host operating systems,
+storage layouts, security policy, and Alloy telemetry are declared by the
+repository-root Nix flake; the runbook is
+[`docs/development/nixos-hosts.md`](docs/development/nixos-hosts.md). Every
+install and activation uses an exact Git revision and committed `flake.lock`,
+never a moving branch. Long-lived services are systemd units, not ad hoc tmux
+processes. Historical reports retain their original `ssh snapshot`, Debian,
+tmux, paths, and IP descriptions as evidence.
 
-  ```sh
-  env RUST_LOG=info,solana_metrics=warn,solana_gossip::cluster_info=warn \
-    REPLAY_READ_CACHE_BYTES=8589934592 \
-    GOSSIP_HOST=152.53.86.48:8001 cargo run -p bm --release
-  ```
-
-  The 8 GiB read-cache tuning override is specific to this 32 GiB host. The
-  portable CLI default remains 4 GiB; a 2026-07-14 host A-HD-A exercised the
-  8 GiB budget with no observed memory pressure or evictions but did not compare
-  4 versus 8 GiB.
+P1 and S1 are both 32-GiB-class machines. The portable 4-GiB read-cache default
+remains in force; do not restore the historical host-specific 8-GiB override.
+Current `wip` has not passed the 32-GiB memory-envelope gate, so provisioning P1
+does not authorize a production bm process.
 
 ### Jito ShredStream ingress (the `--ingress jito` path)
 
-A Jito proxy at `/home/sol/shredstream-proxy/target/release/jito-shredstream-proxy`
-forwards raw mainnet shreds to **`127.0.0.1:8001`**. Run it (in its own tmux
-session) and point a consumer at the loopback:
+A Jito proxy managed as a separate systemd service will forward raw mainnet
+shreds to **`127.0.0.1:8001`**. Its private fork/package and service are deferred
+until after base-host commissioning. Point a consumer at the loopback:
 
 - `bm --ingress jito --jito-bind 127.0.0.1:8001` binds that loopback port and
   does **not** advertise TVU; gossip stays up for repair peers + `shred_version`.
-- **Because the proxy uses `8001`, gossip must use a different port**:
-  `GOSSIP_HOST=152.53.86.48:8002`.
+- **Because the proxy uses `8001`, gossip must use a different public port**:
+  `GOSSIP_HOST=<host-public-ip>:8002`.
 
 ## Observability
 

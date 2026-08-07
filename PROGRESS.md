@@ -8,7 +8,7 @@ first). Facts live once: *status* here, *mechanisms/how-to-operate* in
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
-**Last updated:** 2026-08-07.
+**Last updated:** 2026-08-08.
 
 **`wip-core` is retired (2026-07-19).** It was a full ancestor of
 `wip-spec-replay` (which carries its 4.1.1 docs head), so deleting it lost no
@@ -29,6 +29,19 @@ solely in the **Promotion gates (wip → main)** matrix below.
 | `archive/wip-wire` (tag) | `52b23b8` | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
+
+**Reproducible NixOS host commissioning is prepared; P1 is still the disposable
+Debian image and no install has run yet.** The pinned NixOS 26.05 flake declares
+shared base/security/user/Alloy modules, reusable BIOS/ext4 storage and
+production/staging roles, plus explicit `bm-eu-p1` disk and dual-stack network
+facts. P1's encrypted Grafana Cloud token has both operator-recovery and
+preserved-host-key age recipients; the generated x86_64 system closure evaluates,
+the Alloy source parses, the dashboard is valid JSON, key-only bootstrap SSH and
+kexec prerequisites pass, and `/dev/vda` remains untouched. The initial activation
+is base NixOS + node telemetry only: bm/Jito stay absent, and the open 32-GiB
+memory gate still forbids a production replay process. Commissioning and
+post-reboot acceptance are Backlog #37 →
+[`docs/development/nixos-hosts.md`](docs/development/nixos-hosts.md).
 
 **Schema v9 is integrated into `wip` under an explicit override, but its fresh
 cold run failed the 32-GiB memory envelope.** Exact
@@ -812,6 +825,19 @@ non-blocking integration follow-ups; items 34–36 are active)**
   memory slope. No watchdog or automatic restart without explicit operator
   authorization → [v9 terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md),
   [original attribution](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md).
+
+**Phase 10 — reproducible host operations**
+- [ ] 37. **Commission `bm-eu-p1` from the pinned NixOS flake, then add
+  `bm-eu-s1` from fresh inventory.** Shared NixOS 26.05 policy, the explicit P1
+  BIOS/ext4 layout and static dual-stack network, key-only `bm` access,
+  sops-nix Alloy credentials, stable per-host labels, and the updated dashboard
+  are prepared and evaluate cleanly. P1 is still Debian until the destructive
+  `nixos-anywhere` run completes. Acceptance requires two successful boots,
+  root/password SSH refusal, disk/network/DNS/sudo/QEMU checks, active Alloy,
+  and Grafana `up{job="node",instance="bm-eu-p1"} == 1`. S1 must be inventoried
+  after its reset; do not copy P1 host facts. This infrastructure work does not
+  authorize bm on P1 before Backlog #36 passes →
+  [runbook](docs/development/nixos-hosts.md).
 
 ## Promotion gates (wip → main)
 

@@ -1,0 +1,3 @@
+{...}: {
+  blockmachine.alloy.environment = "staging";
+}

@@ -8,6 +8,10 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-08-08
+
+- **Prepared reproducible NixOS commissioning for the Netcup production/staging fleet without touching P1's disk** — the pinned NixOS 26.05 flake now separates shared policy, storage profiles, roles, and explicit host facts; `bm-eu-p1` has a reviewed BIOS/ext4/no-swap and static dual-stack declaration, key-only access, sops-nix Grafana credentials, declarative Alloy node telemetry with collision-free labels, and dashboard job scoping; x86_64 evaluation, Alloy parsing, JSON/diff checks, preserved-host-key matching, bootstrap SSH, and kexec prerequisites pass, while destructive install plus two-reboot/Grafana acceptance remain Backlog #37 and bm remains forbidden by the open 32-GiB gate → [runbook](../development/nixos-hosts.md), [current status](../../PROGRESS.md)
+
 ## 2026-08-07
 
 - **Promoted schema v9 into `wip` under an explicit integration override, without accepting the memory envelope** — exact `62f0422` published 442 streamed generations and clean-stopped under the authorized 4-GiB guard with `226172 = 226154 matched + 17 unreconciled + 1 pending`, `mismatched=0`, proving the multi-copy/tombstone fixes; natural lag nevertheless reached 5.7k when 22-26s synchronous generations and heavier slots filled the flush queue, driving Zone-H shreds to 8.64 GB and the run to 25.20 GiB anonymous RSS + 0.85 GiB page tables. Backlog #34/#36 and every 48-hour/restart/boundary gate remain open → [terminal report](2026-08-06-store-v9-cold-memory-guard.md), [current status](../../PROGRESS.md)
