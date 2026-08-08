@@ -79,8 +79,8 @@ disabled → [S1 report](docs/reports/2026-08-08-bm-eu-s1-nixos-commissioning.md
 [base report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
 [runbook](docs/development/nixos-hosts.md).
 
-**The post-NixOS substrate regression is isolated and a measured fleet candidate
-is active on S1; P1 is not activated.** With bm clean-checkpointed at
+**The post-NixOS substrate regression is isolated and the shared fleet candidate
+was measured first on S1.** With bm clean-checkpointed at
 `437967649` and bm/Jito stopped, an A-B-A on the same RS 4000 G12 found Linux
 6.12 and 6.18 CPU capacity equivalent after host variance, but fresh-file direct
 writes reached `1,896 MiB/s` on 6.12 versus `779 MiB/s` on 6.18 (2.43x), while
@@ -92,34 +92,39 @@ end-to-end loss is excluded because the provider then policed UDP to 293 Mbit/s)
 The shared Netcup profile therefore pins 6.12 LTS and only those socket values;
 no backlog/scheduler/rotational/read-ahead override was justified. Final S1
 closure `/nix/store/1s8nlza2…` boots 6.12.101 with Jito/Alloy active, bm inactive,
-zero failed units and no kernel error; P1 served only as a transient iperf peer
-and was not rebuilt or rebooted →
+zero failed units and no kernel error; during this benchmark P1 served only as a
+transient iperf peer and was not rebuilt or rebooted →
 [report](docs/reports/2026-08-08-nixos-kernel-host-performance.md),
 [runbook](docs/development/nixos-hosts.md).
 
-**A guarded six-hour S1 warm-resume soak is RUNNING on exact `b800de5`.** Binary
-`d9e75009…e9e77` and closure `/nix/store/1s8nlza2…` started at
-`2026-08-08T16:44:45Z` from the clean durable slot `437967649`; warm store open
-took 25.318s and phase 9 reached an initial `4.198 slots/s` against a `2.297
-slots/s` tip rate with lag `61,595`. Initial accounting is exact: `10,075
-computed = 10,074 matched + 1 pending`, reconciled mismatches 0, flush backlog
-0, every observed channel-drop counter 0, prefetch faults 0, host
-`MemAvailable≈24 GiB`, and disk available ≈456 GiB. The authorized transient
-guard polls every 10s and sends the service's graceful SIGINT on the first of
-`22:44:45Z`, `MemAvailable<4 GiB`, or disk availability `<100 GiB`; neither bm
-nor the guard restarts. A first guard invocation fail-closed before bm startup
-because of a disk-stat PATH bug and is excluded; corrected invocation
-`03a2b0aa…` is active. This is launch evidence only, not a completed soak or a
-closed memory/fidelity/restart/boundary gate →
-[launch report](docs/reports/2026-08-08-s1-kernel-performance-soak-launch.md).
+**The guarded S1 warm-resume soak FAILED after 26m52s for duplicate fleet
+identity, not replay or resource pressure.** Exact `b800de5` reduced lag
+`61,595→59,581`; its last synchronized sample was `15,346 computed = 15,344
+matched + 2 pending`, mismatches/drops/prefetch faults 0, at `3.791 slots/s`
+versus a `2.364 slots/s` tip. P1 bm auto-started with the same `LGQ9…SjM1`
+identity at 17:10:15Z; S1 logged Agave's duplicate-instance error at 17:11:31Z
+and exited status 1 six seconds later. The guard explicitly observed exit before
+any threshold. Nineteen later slots are excluded from synchronized accounting;
+the S1 store is dirty, not poisoned, at durable `437973281`, and stays stopped.
+This does not complete the soak or close a memory/fidelity/restart/boundary gate
+→ [launch report](docs/reports/2026-08-08-s1-kernel-performance-soak-launch.md),
+[terminal report](docs/reports/2026-08-08-s1-kernel-performance-soak-terminal.md).
 
-**The operator explicitly authorizes an early P1 Linux-6.12 rollout with bm
-auto-start before S1's six-hour terminal result.** P1 keeps
-`blockmachine.runtime.allowBmStart=true`, no memory/timer watchdog, no swap, and
-`Restart=no`; rebooting into the measured shared Netcup profile therefore starts
-the existing unguarded bm service automatically. This is a deliberate rollout
-override, not a completed S1 soak, restored 32-GiB memory gate, or promotion
-claim. The prior Linux-6.18 system generation remains the host rollback target.
+**The authorized early P1 Linux-6.12 rollout is active and passed initial host
+and replay acceptance.** Exact pushed `6125cc6` installed generation 6 closure
+`/nix/store/sg0anfzd…`, which rebooted into Linux 6.12.101, 128-KiB read-ahead,
+and the measured 4-MiB defaults/128-MiB socket maxima. Jito, Alloy, and unguarded
+bm auto-started with zero restarts or failed units; no kernel I/O/OOM/watchdog
+error appeared. bm restored durable `437917919` through the unclean-reopen path
+and advanced to `437919645`. The 17:24:39Z sample was exact: `22,163 computed =
+22,160 matched + 1 aged-out + 2 pending`, mismatches/drops/prefetch faults 0,
+flush backlog 0, 20.6 GiB host memory and 448 GiB disk available. Over the first
+13-minute phase-9 window lag widened 95 slots (`115,046→115,141`) while repair
+populated the gap, despite a terminal `2.489 slots/s` smoothed rate versus
+`2.374` tip. This is an initial rollout pass, not catch-up or a restored 32-GiB
+gate; generation 5 / Linux 6.18.42 remains the rollback target. The runbook now
+forbids overlapping fleet bm processes while both hosts share one identity →
+[rollout report](docs/reports/2026-08-08-p1-linux-6.12-rollout.md).
 
 **Schema v9 is integrated into `wip` under an explicit override, but its fresh
 cold run failed the 32-GiB memory envelope.** Exact
@@ -920,7 +925,7 @@ non-blocking integration follow-ups; items 34–36 are active)**
   manual mutable `bm-dev.service`; no production `bm.service` exists. The local
   sentinel-guarded rsync workflow transfers tracked/non-ignored source without
   secrets, builds incrementally on S1, and never pulls Git; restart is explicit.
-  P1's runtime output remains behaviorally identical and P1 was not activated.
+  P1's runtime output remains behaviorally identical.
   Runtime `ddbf867` reproducibly builds bm and the
   hardened Jito proxy, source-restricts Jito UDP, and refuses every bm start while
   `allowBmStart=false`; both package builds and the full closure pass on P1.
@@ -943,7 +948,12 @@ non-blocking integration follow-ups; items 34–36 are active)**
   datasource-side `up{instance="bm-eu-s1",environment="staging"}` check; the
   read-only Grafana MCP is disabled in this session. A subsequent bm-free S1
   A-B-A isolated the post-NixOS host regression and validated shared Linux 6.12
-  plus 4-MiB/128-MiB UDP socket policy; P1 remains unactivated →
+  plus 4-MiB/128-MiB UDP socket policy. Authorized rollout `6125cc6` subsequently
+  installed that profile on P1 and passed reboot plus initial replay acceptance;
+  its automatic bm start also terminated the same-identity S1 soak, so the
+  runbook now forbids cross-host bm overlap →
+  [P1 rollout](docs/reports/2026-08-08-p1-linux-6.12-rollout.md),
+  [S1 terminal report](docs/reports/2026-08-08-s1-kernel-performance-soak-terminal.md),
   [performance report](docs/reports/2026-08-08-nixos-kernel-host-performance.md),
   [S1 report](docs/reports/2026-08-08-bm-eu-s1-nixos-commissioning.md),
   [start report](docs/reports/2026-08-08-p1-bm-start.md),

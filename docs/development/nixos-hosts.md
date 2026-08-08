@@ -66,6 +66,12 @@ service users. Both services use the same approved public identity. Rotation is
 an encrypted secret update followed by an exact NixOS deployment; never copy a
 plaintext keypair onto P1.
 
+Because P1 and S1 receive that same identity, never overlap `bm.service` and
+`bm-dev.service` across the two hosts. Agave treats the second gossip instance
+as a duplicate validator identity and terminates an instance. Before starting
+either bm service, verify the other host's bm service is inactive. The two Jito
+proxy services may remain active concurrently.
+
 S1 instead grants the same runtime-only secret to `bm` and the dedicated Jito
 service user. Secret rotation tries to restart both consumers; an inactive
 `bm-dev.service` stays inactive.
