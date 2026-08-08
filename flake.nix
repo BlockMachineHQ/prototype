@@ -66,6 +66,28 @@
       jitoSource = jito-shredstream-proxy;
       rustPlatform = jitoRustPlatform;
     };
+    bmDevShell = linuxPkgs.mkShell {
+      packages = [
+        bmToolchain
+        linuxPkgs.clang
+        linuxPkgs.cmake
+        linuxPkgs.git
+        linuxPkgs.perl
+        linuxPkgs.pkg-config
+        linuxPkgs.protobuf
+      ];
+      buildInputs = [
+        linuxPkgs.bzip2
+        linuxPkgs.libclang
+        linuxPkgs.lz4
+        linuxPkgs.openssl
+        linuxPkgs.systemd
+        linuxPkgs.zlib
+        linuxPkgs.zstd
+      ];
+      LIBCLANG_PATH = "${nixpkgs.lib.getLib linuxPkgs.libclang}/lib";
+      OPENSSL_NO_VENDOR = 1;
+    };
   in {
     nixosConfigurations.bm-eu-p1 = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
@@ -76,6 +98,18 @@
         disko.nixosModules.disko
         sops-nix.nixosModules.sops
         ./nix/hosts/bm-eu-p1
+      ];
+    };
+
+    nixosConfigurations.bm-eu-s1 = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      specialArgs = {
+        inherit inputs bmPackage jitoPackage;
+      };
+      modules = [
+        disko.nixosModules.disko
+        sops-nix.nixosModules.sops
+        ./nix/hosts/bm-eu-s1
       ];
     };
 
@@ -95,12 +129,19 @@
       };
     });
 
+    devShells.x86_64-linux.default = bmDevShell;
+
     formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.alejandra);
 
     checks.x86_64-linux = {
       bm = bmPackage;
       jito-shredstream-proxy = jitoPackage;
       p1-system = self.nixosConfigurations.bm-eu-p1.config.system.build.toplevel;
+      s1-system = self.nixosConfigurations.bm-eu-s1.config.system.build.toplevel;
+      host-policy = linuxPkgs.callPackage ./nix/tests/host-policy.nix {
+        p1 = self.nixosConfigurations.bm-eu-p1;
+        s1 = self.nixosConfigurations.bm-eu-s1;
+      };
     };
   };
 }

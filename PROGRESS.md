@@ -32,7 +32,8 @@ solely in the **Promotion gates (wip → main)** matrix below.
 
 **`bm-eu-p1` is commissioned on the pinned NixOS 26.05 flake; Jito is live and
 the operator has explicitly authorized an unguarded persistent bm run despite
-the open 32-GiB memory gate; S1 remains pending.** Exact
+the open 32-GiB memory gate; S1's development-only configuration is fully
+evaluated and awaits explicit approval for destructive installation.** Exact
 base configuration `aba3b532fe4887d504a067a418087369759b787c`
 installed the reusable BIOS/ext4/no-swap production role, explicit static
 dual-stack network, key-only `bm` access, QEMU guest support, sops-nix secrets,
@@ -60,7 +61,16 @@ closure `/nix/store/w5cc3890…` started at `2026-08-08T01:09:26Z`; initial
 acceptance reached phase 4 streaming extract for full 437845962 + incremental
 437896271, Jito spool reception, `up{job="bm",instance="bm-eu-p1"}=1`, zero bm/
 Jito restarts, and no failed units. This run does not close the 32-GiB gate.
-Backlog #37 remains open only for fresh-inventory `bm-eu-s1` commissioning →
+Fresh S1 inventory now confirms legacy BIOS, `/dev/vda` 1 TiB, 12 vCPU, 31 GiB
+RAM, no swap, MAC/static dual-stack routes, and SSH fingerprint
+`SHA256:Kkq56…OfI`. Its independent staging configuration reuses the P1 storage
+profile and shared security policy, adds both SOPS recipients, pinned Jito and
+Rust 1.97.1 development shell, persistent Cargo caches, a manual mutable
+`bm-dev.service`, and a sentinel-guarded rsync/incremental-build script without
+remote Git. It declares no `bm.service`; P1's runtime behavior is unchanged and
+P1 was not activated. Local flake, host-policy, P1/S1 toplevel, and dev-shell
+evaluations pass. Backlog #37 remains open for the explicitly gated
+disk-destructive install and two-boot/Grafana/development-workflow acceptance →
 [start report](docs/reports/2026-08-08-p1-bm-start.md),
 [runtime report](docs/reports/2026-08-08-bm-eu-p1-runtime-commissioning.md),
 [base report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
@@ -857,8 +867,16 @@ non-blocking integration follow-ups; items 34–36 are active)**
   are landed at `aba3b53`. P1 is now commissioned: two boots, root/password SSH
   refusal, disk/network/DNS/sudo/QEMU checks, active Alloy, no failed units, and
   remote-write queue drain all pass. Grafana read-side node and bm `up` checks
-  pass on the production datasource. S1 must be inventoried after its reset; do
-  not copy P1 host facts. Runtime `ddbf867` reproducibly builds bm and the
+  pass on the production datasource. S1's fresh inventory is now captured and
+  independently declared: legacy BIOS, 1-TiB `/dev/vda`, 12 vCPU, 31 GiB RAM,
+  no swap, MAC/static dual-stack routes, and verified SSH fingerprint. It reuses
+  only the shared BIOS/ext4 storage and fleet policy, carries staging Alloy
+  labels, SOPS/Jito, a pinned Rust 1.97.1 dev shell, persistent Cargo caches, and
+  manual mutable `bm-dev.service`; no production `bm.service` exists. The local
+  sentinel-guarded rsync workflow transfers tracked/non-ignored source without
+  secrets, builds incrementally on S1, and never pulls Git; restart is explicit.
+  P1's runtime output remains behaviorally identical and P1 was not activated.
+  Runtime `ddbf867` reproducibly builds bm and the
   hardened Jito proxy, source-restricts Jito UDP, and refuses every bm start while
   `allowBmStart=false`; both package builds and the full closure pass on P1.
   SOPS delivery passed, but the first selected identity was rejected by Jito and
@@ -871,7 +889,10 @@ non-blocking integration follow-ups; items 34–36 are active)**
   start-refused, Alloy is active, and no units failed. P1 runtime commissioning
   is complete. Explicit override `bc4c3af` subsequently enabled and started bm;
   initial extraction/spool/systemd/Grafana checks pass, but that exception does
-  not prove or close Backlog #36. Only fresh S1 inventory keeps this item open →
+  not prove or close Backlog #36. S1 configuration evaluation passes; this item
+  remains open for explicit approval of the `/dev/vda`-destructive
+  `nixos-anywhere --copy-host-keys` install, then two-boot, Grafana staging-label,
+  Jito, security, and incremental-build acceptance →
   [start report](docs/reports/2026-08-08-p1-bm-start.md),
   [runtime report](docs/reports/2026-08-08-bm-eu-p1-runtime-commissioning.md),
   [base report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),

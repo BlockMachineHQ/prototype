@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+host="${BM_S1_HOST:-bm-eu-s1}"
+remote_root="/home/bm/blockmachine"
+restart=false
+
+usage() {
+  printf 'usage: %s [--restart]\n' "$0" >&2
+}
+
+while (($#)); do
+  case "$1" in
+    --restart)
+      restart=true
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+repo_root=$(git rev-parse --show-toplevel)
+
+ssh "$host" \
+  'test "$(cat /home/bm/blockmachine/.bm-s1-dev-root)" = blockmachine-s1-development-root'
+
+git -C "$repo_root" ls-files --cached --others --exclude-standard -- \
+  . \
+  ':(exclude)secrets/**' \
+  ':(exclude)target/**' \
+  ':(exclude)result' \
+  ':(exclude)result-*' |
+  rsync \
+    --archive \
+    --compress \
+    --delete \
+    --delete-excluded \
+    --filter='protect /.bm-s1-dev-root' \
+    --exclude='/.git/***' \
+    --exclude='/secrets/***' \
+    --exclude='/target/***' \
+    --exclude='/result' \
+    --exclude='/result-*' \
+    --include='*/' \
+    --include-from=- \
+    --exclude='*' \
+    "$repo_root/" "$host:$remote_root/"
+
+ssh "$host" \
+  'CARGO_HOME=/var/cache/blockmachine/cargo CARGO_TARGET_DIR=/var/cache/blockmachine/target nix develop path:/home/bm/blockmachine --command cargo build -p bm --release --locked'
+
+if "$restart"; then
+  ssh "$host" sudo systemctl restart bm-dev.service
+fi

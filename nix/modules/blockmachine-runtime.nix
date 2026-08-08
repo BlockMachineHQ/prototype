@@ -8,29 +8,7 @@
 }: let
   cfg = config.blockmachine.runtime;
   identityPath = config.sops.secrets.blockmachine_identity.path;
-  jitoSourceIps = [
-    "74.118.140.240"
-    "202.8.8.174"
-    "64.130.42.228"
-    "64.130.43.92"
-    "64.130.55.26"
-    "64.130.42.227"
-    "64.130.43.19"
-    "64.130.55.28"
-    "63.254.166.12"
-    "198.13.134.208"
-    "198.13.134.231"
-    "64.130.50.14"
-    "198.13.137.137"
-    "64.130.40.25"
-    "64.130.47.93"
-    "64.130.57.171"
-    "64.130.40.23"
-    "64.130.40.22"
-    "64.130.40.21"
-    "64.130.40.26"
-    "64.130.40.24"
-  ];
+  jitoSourceIps = import ../lib/jito-source-ips.nix;
   bmCommand = lib.escapeShellArgs [
     "${cfg.bmPackage}/bin/bm"
     "--identity"

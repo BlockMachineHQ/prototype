@@ -12,9 +12,10 @@ The active host names are:
 | `bm-eu-p1` | production | `159.195.75.212` |
 | `bm-eu-s1` | staging | `152.53.86.48` |
 
-Only `bm-eu-p1` is currently declared. Add `bm-eu-s1` after it is reset to its
-fresh Debian image and its disk, firmware, MAC, routes, and DNS state have been
-captured. Do not copy P1's host facts into S1.
+Both hosts are declared from independently captured inventory. They share the
+BIOS/GPT/ext4 storage profile and common security policy, but each host owns its
+network facts. P1 is an immutable production closure; S1 is a development host
+whose bm source and binary are intentionally mutable outside the Nix store.
 
 ## Evaluate
 
@@ -38,10 +39,12 @@ operator recovery key and to each enabled host's preserved SSH host key. Never
 put plaintext credentials in Git, Nix expressions, command arguments, or shell
 history.
 
-When adding a host, add its age recipient to `.sops.yaml`, then run:
+When adding a host, convert its preserved ED25519 SSH host key to an age
+recipient, add it to both rules in `.sops.yaml`, then run:
 
 ```sh
 sops updatekeys secrets/alloy.yaml
+sops updatekeys secrets/solana-identity.yaml
 ```
 
 The NixOS Alloy module materializes a root-only environment file in `/run`.
@@ -54,6 +57,10 @@ The BlockMachine runtime module materializes the fleet-wide Solana keypair under
 service users. Both services use the same approved public identity. Rotation is
 an encrypted secret update followed by an exact NixOS deployment; never copy a
 plaintext keypair onto P1.
+
+S1 instead grants the same runtime-only secret to `bm` and the dedicated Jito
+service user. Secret rotation tries to restart both consumers; an inactive
+`bm-dev.service` stays inactive.
 
 ## Build and deploy P1
 
@@ -92,6 +99,39 @@ minutes for its final checkpoint.
 Jito ShredStream's published shutdown date is 2026-09-05. This configuration is
 therefore transitional and provides no ingress continuity beyond that date.
 
+## Develop on S1
+
+S1 has the same pinned Jito ingress and network ports as P1, but it does not
+declare `bm.service` and does not build the immutable bm package as part of its
+system closure. `bm-dev.service` runs
+`/var/cache/blockmachine/target/release/bm`, is never enabled at boot, never
+auto-restarts, and is started only by an operator. It retains the production
+SIGINT and ten-minute checkpoint shutdown contract.
+
+The x86_64 Linux default dev shell pins Rust 1.97.1 and all native dependencies
+needed by the workspace. Cargo's registry/git cache and target directory live
+under `/var/cache/blockmachine`; source lives at `/home/bm/blockmachine`. Both
+survive source synchronization and NixOS activation.
+
+From a local working tree, synchronize tracked plus non-ignored files and build
+incrementally on S1:
+
+```sh
+scripts/bm-s1-dev
+```
+
+The script excludes `secrets/` and build outputs, refuses to sync unless the
+NixOS-managed destination sentinel is present, and never runs Git remotely. It
+builds only; explicitly restart the mutable unit after a successful build with:
+
+```sh
+scripts/bm-s1-dev --restart
+```
+
+Override only the SSH target when necessary, for example
+`BM_S1_HOST=bm@152.53.86.48 scripts/bm-s1-dev`. The remote source root is fixed
+to protect the operator home from rsync deletion.
+
 ## Commission P1
 
 P1 is a KVM guest booted in legacy BIOS mode with one 1-TiB VirtIO disk. Its
@@ -115,17 +155,47 @@ nix run .#nixos-anywhere -- \
 needed to decrypt P1's SOPS secrets. The command destroys the selected disk;
 inspect the committed host and storage modules immediately before running it.
 
+## Commission S1
+
+S1 is a legacy-BIOS KVM guest with one 1-TiB VirtIO disk. Its declaration uses
+the shared destructive `/dev/vda` GPT/BIOS-GRUB/ext4/no-swap profile and its own
+captured static dual-stack network facts. Before installation, verify the live
+ED25519 fingerprint is exactly:
+
+```text
+SHA256:Kkq56XzyRmApRae8wb4jWKk4RA0TMtG17chNzCOgOfI
+```
+
+After evaluating a clean exact revision, install from the disposable Debian
+root account:
+
+```sh
+nix run .#nixos-anywhere -- \
+  --flake .#bm-eu-s1 \
+  --target-host root@152.53.86.48 \
+  --build-on-remote \
+  --copy-host-keys \
+  --print-build-logs \
+  -i ~/.ssh/bm
+```
+
+`--copy-host-keys` is mandatory: it preserves SSH trust continuity and S1's age
+identity for both encrypted files. This command erases `/dev/vda`; stop for
+explicit operator approval immediately before running it.
+
 ## Verify
 
-After installation, access P1 only through the operator alias as user `bm`.
-Verify both address families, DNS, routes, GRUB, the ext4 mount, zero swap,
+After installation, access either host only through its operator alias as user
+`bm`. Verify both address families, DNS, routes, GRUB, the ext4 mount, zero swap,
 passwordless sudo, the QEMU guest agent, Alloy, and a second reboot. Root SSH and
-password authentication must fail. In Grafana, require:
+password authentication must fail. In Grafana, require the matching instance:
 
 ```promql
 up{job="integrations/unix",instance="bm-eu-p1"} == 1
 ```
 
-The initial P1 generation does not run bm or Jito. Current `wip` has not passed
-the 31-GiB production memory envelope, so installing the host does not authorize
-a production replay process.
+For S1, additionally require `jito-shredstream-proxy.service` active,
+`bm-dev.service` inactive and disabled, no `bm.service` unit, staging labels in
+Grafana, and a successful incremental build. Starting `bm-dev` remains a
+separate manual development action. Installing either host does not close or
+override the 32-GiB production memory gate recorded in `PROGRESS.md`.

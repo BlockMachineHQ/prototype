@@ -139,6 +139,12 @@ never a moving branch. Long-lived services are systemd units, not ad hoc tmux
 processes. Historical reports retain their original `ssh snapshot`, Debian,
 tmux, paths, and IP descriptions as evidence.
 
+S1 is development-only: it declares pinned Jito plus a manual, mutable
+`bm-dev.service`, but no production `bm.service`. `scripts/bm-s1-dev` rsyncs the
+local tracked/non-ignored source set (excluding secrets) and builds with pinned
+Rust 1.97.1 into persistent host Cargo/target caches without any remote Git pull;
+service restart is opt-in. P1 remains immutable and closure-deployed.
+
 P1 and S1 are both 32-GiB-class machines. The portable 4-GiB read-cache default
 remains in force; do not restore the historical host-specific 8-GiB override.
 Current `wip` has not passed the 32-GiB memory-envelope gate, so provisioning P1
