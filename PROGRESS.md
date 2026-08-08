@@ -10,11 +10,12 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 **Last updated:** 2026-08-08.
 
-**`wip-core` is retired (2026-07-19).** It was a full ancestor of
-`wip-spec-replay` (which carries its 4.1.1 docs head), so deleting it lost no
-work. Its open stabilization gates (fresh cold start, catch-up, tip hold,
-repair-only recovery, clean resume, the fault-injection matrix, and CI) now live
-solely in the **Promotion gates (wip → main)** matrix below.
+**Only `main` and `wip` are live branches.** All other feature and experiment
+branches were retired on 2026-08-08. The final modularization experiment is
+preserved only as tag `archive/wip-mod`; its work is not integrated into `wip`.
+Open stabilization gates (fresh cold start, catch-up, tip hold, repair-only
+recovery, clean resume, the fault-injection matrix, and CI) live solely in the
+**Promotion gates (wip → main)** matrix below.
 
 ## Branches
 
@@ -22,11 +23,6 @@ solely in the **Promotion gates (wip → main)** matrix below.
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `62f0422` schema v9 | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Schema v9 is integrated under an explicit override; the 32-GiB envelope and wip→main gates remain open.** It preserves account modification slots, removes base-absent tombstones, and streams checksummed generations without index/payload/envelope-sized checkpoint copies; v8 stores are rejected and rebuilt. The exact cold run published 442 generations and clean-stopped with exact terminal accounting, but natural lag drove resident shreds and memory to the authorized guard → [terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md), Backlog #34/#36. |
-| `fix/store-v9-critical` | `62f0422` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward under the explicit integration override; retained as the schema-v9 implementation reference.** Its host run is implementation evidence, not a memory-envelope, restart, epoch-boundary, or 48-hour acceptance pass. |
-| `wip-deps-upgrade` | `72d5fec` | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Merged into `wip` by fast-forward; no longer a separate candidate.** Retained as the dependency-upgrade reference branch. |
-| `archive/core-hardening` | `e6cfb84` | 4.1.1 | **Archived unmerged hardening reference.** Preserves the H0 design/status commit, H1a's six malformed-state regression tests, and the explicitly unvalidated H1b follow-on. No dedicated worktree; none of this work is included in `wip`. |
-| `archive/spec-replayer-attempt-1` | `f30f71d` | — | **Archived attempt 1.** Preserves the full stacked prototype: confirmed-stream milestone `c2934cd` plus 19 processed-replay/StakesCache experiment commits. Reference only; do not merge wholesale; salvage list in audit §6. |
-| `archive/wip-wire` (tag) | `52b23b8` | — | Salvaged lib/stream + seal_slot-tap code from retired `wip-wire`. |
 
 ## NOW
 
@@ -270,7 +266,7 @@ oracle state, and matched through `434160084` before a clean `434160091`
 checkpoint → [terminal report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md).
 The later fresh baseline exact-reconciled manifest-seeded 1006→1007 at
 `435024000` but OOMed before an attended clean restart. **Next:** land and
-validate the memory-envelope fixes on `wip-oom`, then clean-restart an exact
+validate the memory-envelope fixes on `wip`, then clean-restart an exact
 candidate before generated/restored-state 1007→1008 at `435456000`. P0-6
 remains open until the latter matches.
 
@@ -281,7 +277,7 @@ checkout is `/Users/aniket/Projects/Solana/agave` on fork branch
 `bm-4.1.2-shred-exports` at `31086c97`, tracking `bm-fork`. That commit is upstream
 `v4.1.2` plus only the existing 25-line Bank-free `shred::recover` export. The
 isolated dependency-upgrade and version-specific Agave worktrees were removed
-after their refs were preserved. Compatible direct updates are
+after integration. Compatible direct updates are
 `tikv-jemallocator 0.6.1`, `anyhow 1.0.103`, `rand 0.9.5`, `memmap2 0.9.11`,
 `bytemuck 1.25.1`, `crossbeam-channel 0.5.16`, `crossbeam-epoch 0.9.20`, and
 `tar 0.4.46`; incompatible serialization/network major bumps remain out. Local
@@ -327,8 +323,7 @@ the locked all-target check, `-D warnings` clippy, changed-file rustfmt,
 default-jemalloc and system-control release builds, metadata, and
 `git diff --check`. This integration
 does **not** claim a live boundary match, close P0-6, satisfy the wip→main matrix,
-or transfer the separate hardening work now preserved at
-`archive/core-hardening`. The fully merged
+or transfer the separate hardening experiment. The fully merged
 `wip-core-epoch` branch is retired after the fast-forward →
 [promotion record](docs/reports/2026-07-15-epoch-wip-integration-promotion.md).
 
@@ -544,18 +539,11 @@ their nonzero/unique invariants. Other stage panics and early exits are not yet
 fully supervised, so P0-9, P0-7, and the full fault/promotion matrices remain
 open.
 
-**Obsolete source lines are retired.** `wip-core-norpc`, `wip-norpc`,
-`wip-replay-seal`, `wip-replay-seal-core-rebase`, `wip-safe-core-cleanup`, and
-the local pre-rebase backup were deleted without archive tags after their
-selected work reached `wip`; their dedicated worktrees were removed. Historical
-commit IDs and local convenience refs may remain in the evidence trail. The
-separate hardening line is preserved locally and on `origin` as
-`archive/core-hardening @ e6cfb84`: H1a is regression-tested, the H1b follow-on
-is explicitly unvalidated, and its dedicated worktree is removed. It is not
-part of the epoch promotion.
-The stacked Yellowstone/processed-replayer prototype is preserved as the single
-`archive/spec-replayer-attempt-1` branch; its two former active refs are retired.
-It remains reference/salvage material, not an integration candidate.
+**Obsolete source lines are retired.** Only `main` and `wip` remain as branches;
+all feature, hardening, speculative-replay, dependency-upgrade, and local backup
+branches and their dedicated worktrees are removed. Historical commit IDs remain
+in the evidence trail. The latest modularization experiment alone is retained as
+tag `archive/wip-mod`; it is reference material, not an integration candidate.
 
 **The replay-seal candidate is promoted through `wip-core` into `wip` by
 fast-forward.** Promotion base `5b526e4` carries tested implementation `36bcc0d`:
@@ -1069,7 +1057,7 @@ Detailed plans and validation targets live in the linked docs.
   restartable stake/reward state, and N+2+ generation have deterministic
   coverage; 1004→1005 exact-matched live and clean-reopened, and the fresh
   baseline exact-reconciled manifest-seeded 1006→1007 before its OOM. After
-  `wip-oom` memory stabilization, an exact candidate must clean-restart and
+  memory stabilization on `wip`, an exact candidate must clean-restart and
   exact-match generated/restored-state 1007→1008; Alpenglow remains explicitly
   unsupported →
   `docs/design/epoch-boundary-replay.md` +
@@ -1078,8 +1066,7 @@ Detailed plans and validation targets live in the linked docs.
   Yellowstone-surface egress over the `seal_slot` tap (seal precedes exact
   reconciliation, so verified output must gate each slot on an exact match or
   maintain a separate contiguous verified frontier; the highest-match gauge is
-  not a release watermark). Attempt 1 is preserved at
-  `archive/spec-replayer-attempt-1` → `docs/design/bm-stream-egress.md` (surface
+  not a release watermark) → `docs/design/bm-stream-egress.md` (surface
   superseded; mechanisms inherited).
 - **Upstream a `Bank`-free FEC `recover` to anza** → retire the agave fork.
 - **Shred-derived tip metric** (today: gossip-vote stake-weighted proxy).

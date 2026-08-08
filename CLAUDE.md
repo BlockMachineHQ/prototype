@@ -76,21 +76,16 @@ per-branch commits + state live in the **PROGRESS.md branch table**.
 - **`wip`** — **the integration baseline.** Not automatically the next promotion
   candidate. The open stabilization work (fresh cold start, catch-up, tip hold,
   repair-only recovery, clean resume, the fault-injection matrix, and CI) is
-  tracked by the **wip→main promotion gates in PROGRESS.md**; there is no longer
-  a separate `wip-core` stabilization branch (retired 2026-07-19 — it was a full
-  ancestor of `wip-spec-replay`, which carries its docs head). Tower-era epoch
+  tracked by the **wip→main promotion gates in PROGRESS.md**; there are no live
+  feature or experiment branches. Tower-era epoch
   boundaries are implemented and manifest-seeded N→N+1 is live-proven; the
   generated/restored N+1→N+2 acceptance and 32-GiB memory envelope remain open
   and must fail closed, not be silently treated as success.
-- **`wip-<feature>`** — **implementation + design-in-progress** for one feature
-  line (designated next: `wip-oom`; future example: `wip-yellowstone`). The unmerged
-  safe-core hardening work is preserved at `archive/core-hardening` without a
-  dedicated worktree. Retired examples: `wip-core-epoch`, `wip-storage`,
-  `wip-wire`, `wip-replay-optimize`. Carries the design doc under `docs/design/`
-  and the code until it's ready to merge into `wip`. Deleted once fully merged
-  (or, if superseded, once anything worth salvaging has been — `wip-wire`'s
-  unmerged lib/stream + seal_slot-tap code survives at the local tag
-  `archive/wip-wire`).
+
+Only `main` and `wip` are maintained as branches. New experiments start from
+`wip` and must be integrated or explicitly archived before their temporary
+branch and worktree are removed. The retired modularization experiment is
+preserved as tag `archive/wip-mod`.
 
 The whole agave 4.1.2 stack builds from the `BlockMachineHQ/agave` fork
 (`bm-4.1.2-shred-exports`) via `[patch.crates-io]` — mechanism + runbook in
@@ -98,7 +93,7 @@ The whole agave 4.1.2 stack builds from the `BlockMachineHQ/agave` fork
 bit-faithful **within** an epoch. The former `wip-epoch @ a6d0682` code is
 integrated in `wip`: it exact-matched live 1004→1005 and clean-reopened, then a
 fresh baseline exact-reconciled manifest-seeded 1006→1007 before OOMing.
-Memory-envelope fixes land on `wip-oom`; generated/restored 1007→1008 remains
+Memory-envelope fixes land on `wip`; generated/restored 1007→1008 remains
 the P0-6 acceptance target. Missing preflight state and the documented
 Alpenglow transition halt before block take; integrity/publication and
 reward-reconstruction failures are fatal (PROGRESS.md Known-broken P0-6,
