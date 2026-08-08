@@ -97,6 +97,22 @@ and was not rebuilt or rebooted →
 [report](docs/reports/2026-08-08-nixos-kernel-host-performance.md),
 [runbook](docs/development/nixos-hosts.md).
 
+**A guarded six-hour S1 warm-resume soak is RUNNING on exact `b800de5`.** Binary
+`d9e75009…e9e77` and closure `/nix/store/1s8nlza2…` started at
+`2026-08-08T16:44:45Z` from the clean durable slot `437967649`; warm store open
+took 25.318s and phase 9 reached an initial `4.198 slots/s` against a `2.297
+slots/s` tip rate with lag `61,595`. Initial accounting is exact: `10,075
+computed = 10,074 matched + 1 pending`, reconciled mismatches 0, flush backlog
+0, every observed channel-drop counter 0, prefetch faults 0, host
+`MemAvailable≈24 GiB`, and disk available ≈456 GiB. The authorized transient
+guard polls every 10s and sends the service's graceful SIGINT on the first of
+`22:44:45Z`, `MemAvailable<4 GiB`, or disk availability `<100 GiB`; neither bm
+nor the guard restarts. A first guard invocation fail-closed before bm startup
+because of a disk-stat PATH bug and is excluded; corrected invocation
+`03a2b0aa…` is active. This is launch evidence only, not a completed soak or a
+closed memory/fidelity/restart/boundary gate →
+[launch report](docs/reports/2026-08-08-s1-kernel-performance-soak-launch.md).
+
 **Schema v9 is integrated into `wip` under an explicit override, but its fresh
 cold run failed the 32-GiB memory envelope.** Exact
 `fix/store-v9-critical @ 62f04221662235d1786797e16bcc3e9b06855e2a`, binary
