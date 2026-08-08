@@ -26,6 +26,6 @@
     allowBmStart = false;
     publicIp = "159.195.75.212";
     publicGossipAddress = "159.195.75.212:8002";
-    identitySecretFile = ../../../secrets/bm-eu-p1.yaml;
+    identitySecretFile = ../../../secrets/solana-identity.yaml;
   };
 }

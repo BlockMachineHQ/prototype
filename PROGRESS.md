@@ -31,7 +31,8 @@ solely in the **Promotion gates (wip → main)** matrix below.
 ## NOW
 
 **`bm-eu-p1` is commissioned on the pinned NixOS 26.05 flake; its gated runtime
-generation is prepared but not yet activated, and S1 remains pending.** Exact
+is installed, a corrected shared identity generation is pending activation, and
+S1 remains pending.** Exact
 base configuration `aba3b532fe4887d504a067a418087369759b787c`
 installed the reusable BIOS/ext4/no-swap production role, explicit static
 dual-stack network, key-only `bm` access, QEMU guest support, sops-nix secrets,
@@ -39,12 +40,15 @@ and declarative Alloy node telemetry. Two boots passed disk/network/DNS/sudo/
 service acceptance; root and password SSH are refused, no units failed, and
 Alloy drained 33,715 samples to Grafana Cloud with zero failed or pending samples.
 This session lacks Grafana Viewer credentials, so the read-side `up` PromQL check
-remains explicit. The pending generation pins Rust 1.97.1 bm and hardened Jito
-`7b897c2`, encrypts the approved shared identity to P1, enables only Jito, and
-sets systemd `RefuseManualStart=true` for bm. Both packages build on P1; no
-runtime activation or Jito-auth result is claimed yet. The open 32-GiB memory
-gate still forbids production replay. Backlog #37 remains open for deployment,
-the read-side check, and fresh-inventory `bm-eu-s1` commissioning →
+remains explicit. Runtime commit `ddbf867` pins Rust 1.97.1 bm and hardened Jito
+`7b897c2`, and sets systemd `RefuseManualStart=true` for bm; both packages and
+the full closure built on P1, SOPS delivery passed, and bm stayed inactive. The
+first Jito auth exposed an operator key-selection error: `4zSV…8oqh` was rejected
+as unauthorized, so Jito was stopped with zero shreds. The fleet-wide secret is
+now corrected to intended identity `LGQ9…SjM1`, with activation/auth acceptance
+still pending. The open 32-GiB memory gate still forbids production replay.
+Backlog #37 remains open for corrected deployment, the read-side check, and
+fresh-inventory `bm-eu-s1` commissioning →
 [report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
 [runbook](docs/development/nixos-hosts.md).
 
@@ -841,12 +845,14 @@ non-blocking integration follow-ups; items 34–36 are active)**
   remote-write queue drain all pass. The read-side Grafana
   `up{job="node",instance="bm-eu-p1"} == 1` check remains because this session
   has no Viewer credential. S1 must be inventoried after its reset; do not copy
-  P1 host facts. A pending runtime generation now reproducibly builds bm and the
-  hardened Jito proxy, encrypts the approved shared identity, source-restricts
-  Jito UDP, enables Jito only, and refuses every bm start while
-  `allowBmStart=false`; both package builds pass on P1, but activation/auth/reboot
-  acceptance are not yet claimed. This infrastructure work does not authorize
-  bm on P1 before Backlog #36 passes →
+  P1 host facts. Runtime `ddbf867` reproducibly builds bm and the hardened Jito
+  proxy, source-restricts Jito UDP, and refuses every bm start while
+  `allowBmStart=false`; both package builds and the full closure pass on P1.
+  SOPS delivery passed, but the first selected identity was rejected by Jito and
+  the proxy was stopped with zero shreds. A corrected fleet-wide identity secret
+  (`LGQ9…SjM1`) and inactive-bm restart gate await activation/auth/reboot
+  acceptance. This infrastructure work does not authorize bm on P1 before
+  Backlog #36 passes →
   [commissioning report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
   [runbook](docs/development/nixos-hosts.md).
 

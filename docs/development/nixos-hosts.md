@@ -33,9 +33,9 @@ Every install or deployment uses a clean, exact Git revision and its committed
 
 Alloy's Grafana Cloud token lives only in SOPS-encrypted `secrets/alloy.yaml`
 under the key `gcloud_rw_api_key`. P1's approved Solana identity lives only in
-`secrets/bm-eu-p1.yaml` under `identity_json`. Both are encrypted to an operator
-recovery key and to each enabled host's preserved SSH host key. Never put
-plaintext credentials in Git, Nix expressions, command arguments, or shell
+`secrets/solana-identity.yaml` under `identity_json`. Both are encrypted to an
+operator recovery key and to each enabled host's preserved SSH host key. Never
+put plaintext credentials in Git, Nix expressions, command arguments, or shell
 history.
 
 When adding a host, add its age recipient to `.sops.yaml`, then run:
@@ -49,7 +49,7 @@ Alloy remote-writes node metrics with stable `instance`, `environment`,
 `region`, and `provider` labels. The bm scrape remains disabled until the bm
 service is declared and binds `127.0.0.1:9100`.
 
-The BlockMachine runtime module materializes the Solana keypair under
+The BlockMachine runtime module materializes the fleet-wide Solana keypair under
 `/run/secrets`, mode `0440`, for only the `bm-runtime` and `jito-shredstream`
 service users. Both services use the same approved public identity. Rotation is
 an encrypted secret update followed by an exact NixOS deployment; never copy a

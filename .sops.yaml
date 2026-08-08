@@ -6,7 +6,7 @@ creation_rules:
           - age1exvffkmu074ym8udepgk0hzet9j7p6j2dcmraentcf7vrxhyepksfkx3lc
           # bm-eu-p1's preserved SSH host key.
           - age13lxw6pynxnzat4zlfqnk7nnqrfjf4h0vanvt4j58vrerz9lfps2qecvmmy
-  - path_regex: secrets/bm-eu-p1\.yaml$
+  - path_regex: secrets/solana-identity\.yaml$
     key_groups:
       - age:
           # Operator recovery key (~/.ssh/bm).

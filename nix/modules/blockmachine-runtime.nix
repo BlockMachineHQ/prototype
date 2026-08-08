@@ -114,10 +114,11 @@ in {
       owner = "root";
       group = "blockmachine-identity";
       mode = "0440";
-      restartUnits = [
-        "jito-shredstream-proxy.service"
-        "bm.service"
-      ];
+      restartUnits =
+        [
+          "jito-shredstream-proxy.service"
+        ]
+        ++ lib.optionals cfg.allowBmStart ["bm.service"];
     };
 
     environment.systemPackages = [
