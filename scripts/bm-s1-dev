@@ -29,7 +29,7 @@ done
 repo_root=$(git rev-parse --show-toplevel)
 
 ssh "$host" \
-  'test "$(cat /home/bm/blockmachine/.bm-s1-dev-root)" = blockmachine-s1-development-root'
+  'test "$(cat /home/bm/.bm-s1-dev-root)" = blockmachine-s1-development-root'
 
 git -C "$repo_root" ls-files --cached --others --exclude-standard -- \
   . \
@@ -42,7 +42,6 @@ git -C "$repo_root" ls-files --cached --others --exclude-standard -- \
     --compress \
     --delete \
     --delete-excluded \
-    --filter='protect /.bm-s1-dev-root' \
     --exclude='/.git/***' \
     --exclude='/secrets/***' \
     --exclude='/target/***' \

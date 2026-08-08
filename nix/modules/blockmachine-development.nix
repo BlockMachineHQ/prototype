@@ -107,8 +107,8 @@ in {
     ];
 
     systemd.tmpfiles.rules = [
+      "f /home/bm/.bm-s1-dev-root 0640 bm users - blockmachine-s1-development-root"
       "d /home/bm/blockmachine 0750 bm users -"
-      "f /home/bm/blockmachine/.bm-s1-dev-root 0640 bm users - blockmachine-s1-development-root"
       "d /var/cache/blockmachine 0750 bm users -"
       "d /var/cache/blockmachine/cargo 0750 bm users -"
       "d /var/cache/blockmachine/target 0750 bm users -"
