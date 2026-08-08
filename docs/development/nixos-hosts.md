@@ -128,9 +128,9 @@ builds only; explicitly restart the mutable unit after a successful build with:
 scripts/bm-s1-dev --restart
 ```
 
-Override only the SSH target when necessary, for example
-`BM_S1_HOST=bm@152.53.86.48 scripts/bm-s1-dev`. The remote source root is fixed
-to protect the operator home from rsync deletion.
+The default target is `bm@152.53.86.48`. Override only the SSH target when
+necessary, for example `BM_S1_HOST=bm-eu-s1 scripts/bm-s1-dev`. The remote source
+root is fixed to protect the operator home from rsync deletion.
 
 ## Commission P1
 
@@ -192,6 +192,7 @@ password authentication must fail. In Grafana, require the matching instance:
 
 ```promql
 up{job="integrations/unix",instance="bm-eu-p1"} == 1
+up{job="integrations/unix",instance="bm-eu-s1",environment="staging"} == 1
 ```
 
 For S1, additionally require `jito-shredstream-proxy.service` active,

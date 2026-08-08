@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-host="${BM_S1_HOST:-bm-eu-s1}"
+host="${BM_S1_HOST:-bm@152.53.86.48}"
 remote_root="/home/bm/blockmachine"
 restart=false
 

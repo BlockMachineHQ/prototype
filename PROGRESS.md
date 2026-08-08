@@ -32,8 +32,7 @@ solely in the **Promotion gates (wip → main)** matrix below.
 
 **`bm-eu-p1` is commissioned on the pinned NixOS 26.05 flake; Jito is live and
 the operator has explicitly authorized an unguarded persistent bm run despite
-the open 32-GiB memory gate; S1's development-only configuration is fully
-evaluated and awaits explicit approval for destructive installation.** Exact
+the open 32-GiB memory gate; development-only S1 is now commissioned.** Exact
 base configuration `aba3b532fe4887d504a067a418087369759b787c`
 installed the reusable BIOS/ext4/no-swap production role, explicit static
 dual-stack network, key-only `bm` access, QEMU guest support, sops-nix secrets,
@@ -61,16 +60,20 @@ closure `/nix/store/w5cc3890…` started at `2026-08-08T01:09:26Z`; initial
 acceptance reached phase 4 streaming extract for full 437845962 + incremental
 437896271, Jito spool reception, `up{job="bm",instance="bm-eu-p1"}=1`, zero bm/
 Jito restarts, and no failed units. This run does not close the 32-GiB gate.
-Fresh S1 inventory now confirms legacy BIOS, `/dev/vda` 1 TiB, 12 vCPU, 31 GiB
-RAM, no swap, MAC/static dual-stack routes, and SSH fingerprint
-`SHA256:Kkq56…OfI`. Its independent staging configuration reuses the P1 storage
-profile and shared security policy, adds both SOPS recipients, pinned Jito and
-Rust 1.97.1 development shell, persistent Cargo caches, a manual mutable
-`bm-dev.service`, and a sentinel-guarded rsync/incremental-build script without
-remote Git. It declares no `bm.service`; P1's runtime behavior is unchanged and
-P1 was not activated. Local flake, host-policy, P1/S1 toplevel, and dev-shell
-evaluations pass. Backlog #37 remains open for the explicitly gated
-disk-destructive install and two-boot/Grafana/development-workflow acceptance →
+S1 installed from exact configuration `3d04021` with preserved SSH host keys;
+the final sentinel correction `97f2349` is active as
+`/nix/store/s8175pd7…`. Two boots pass GRUB/ext4/no-swap, static dual-stack/DNS,
+sudo, root/password SSH refusal, QEMU, SOPS, firewall, and zero-failed-unit
+acceptance. Pinned Jito authenticates and forwards (`189740` unique shreds in a
+15-second interval, `fail_forward=0`, zero restarts); Alloy renders
+`instance=bm-eu-s1,environment=staging` and drained its remote-write queue
+`1365→0` with failed samples zero. There is no `bm.service`; manual
+`bm-dev.service` stayed inactive across reboot. The rsync workflow excludes
+secrets and remote Git, built bm with Rust 1.97.1 in 5m26s, then reused the
+persistent cache in 0.59s; binary `d9e75009…e9e77`. P1 was not activated.
+Backlog #37 remains open only for the Grafana datasource-side staging `up` query,
+which was unavailable because this OpenCode session's read-only Grafana MCP is
+disabled → [S1 report](docs/reports/2026-08-08-bm-eu-s1-nixos-commissioning.md),
 [start report](docs/reports/2026-08-08-p1-bm-start.md),
 [runtime report](docs/reports/2026-08-08-bm-eu-p1-runtime-commissioning.md),
 [base report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
@@ -889,10 +892,15 @@ non-blocking integration follow-ups; items 34–36 are active)**
   start-refused, Alloy is active, and no units failed. P1 runtime commissioning
   is complete. Explicit override `bc4c3af` subsequently enabled and started bm;
   initial extraction/spool/systemd/Grafana checks pass, but that exception does
-  not prove or close Backlog #36. S1 configuration evaluation passes; this item
-  remains open for explicit approval of the `/dev/vda`-destructive
-  `nixos-anywhere --copy-host-keys` install, then two-boot, Grafana staging-label,
-  Jito, security, and incremental-build acceptance →
+  not prove or close Backlog #36. S1 exact configuration `3d04021` plus the
+  final active sentinel correction `97f2349` now pass installation, preserved
+  host-key/SOPS recovery, two boots, disk/network/DNS/sudo/QEMU/security,
+  source-restricted Jito forwarding, zero failed units/restarts, manual-inactive
+  `bm-dev` with no `bm.service`, staging Alloy queue drain, and cold plus
+  incremental Rust 1.97.1 builds. This item remains open only for the Grafana
+  datasource-side `up{instance="bm-eu-s1",environment="staging"}` check; the
+  read-only Grafana MCP is disabled in this session →
+  [S1 report](docs/reports/2026-08-08-bm-eu-s1-nixos-commissioning.md),
   [start report](docs/reports/2026-08-08-p1-bm-start.md),
   [runtime report](docs/reports/2026-08-08-bm-eu-p1-runtime-commissioning.md),
   [base report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
