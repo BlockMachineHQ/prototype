@@ -8,6 +8,29 @@
 }: let
   cfg = config.blockmachine.runtime;
   identityPath = config.sops.secrets.blockmachine_identity.path;
+  jitoSourceIps = [
+    "74.118.140.240"
+    "202.8.8.174"
+    "64.130.42.228"
+    "64.130.43.92"
+    "64.130.55.26"
+    "64.130.42.227"
+    "64.130.43.19"
+    "64.130.55.28"
+    "63.254.166.12"
+    "198.13.134.208"
+    "198.13.134.231"
+    "64.130.50.14"
+    "198.13.137.137"
+    "64.130.40.25"
+    "64.130.47.93"
+    "64.130.57.171"
+    "64.130.40.23"
+    "64.130.40.22"
+    "64.130.40.21"
+    "64.130.40.26"
+    "64.130.40.24"
+  ];
   bmCommand = lib.escapeShellArgs [
     "${cfg.bmPackage}/bin/bm"
     "--identity"
@@ -195,9 +218,16 @@ in {
         8002
         9001
       ];
-      extraInputRules = ''
-        ip saddr { 74.118.140.240, 202.8.8.174, 64.130.42.228, 64.130.43.92, 64.130.55.26, 64.130.42.227, 64.130.43.19, 64.130.55.28, 63.254.166.12, 198.13.134.208, 198.13.134.231, 64.130.50.14, 198.13.137.137, 64.130.40.25, 64.130.47.93, 64.130.57.171, 64.130.40.23, 64.130.40.22, 64.130.40.21, 64.130.40.26, 64.130.40.24 } udp dport 8000 accept comment "Jito ShredStream"
-      '';
+      extraCommands =
+        lib.concatMapStringsSep "\n" (ip: ''
+          ${pkgs.iptables}/bin/iptables -I nixos-fw 1 -p udp -s ${ip} --dport 8000 -j nixos-fw-accept
+        '')
+        jitoSourceIps;
+      extraStopCommands =
+        lib.concatMapStringsSep "\n" (ip: ''
+          ${pkgs.iptables}/bin/iptables -D nixos-fw -p udp -s ${ip} --dport 8000 -j nixos-fw-accept 2>/dev/null || true
+        '')
+        jitoSourceIps;
     };
 
     blockmachine.alloy.scrapeBm = true;

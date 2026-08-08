@@ -31,8 +31,8 @@ solely in the **Promotion gates (wip → main)** matrix below.
 ## NOW
 
 **`bm-eu-p1` is commissioned on the pinned NixOS 26.05 flake; its gated runtime
-is installed, a corrected shared identity generation is pending activation, and
-S1 remains pending.** Exact
+and corrected fleet identity are installed, a firewall-backend correction is
+pending activation, and S1 remains pending.** Exact
 base configuration `aba3b532fe4887d504a067a418087369759b787c`
 installed the reusable BIOS/ext4/no-swap production role, explicit static
 dual-stack network, key-only `bm` access, QEMU guest support, sops-nix secrets,
@@ -45,10 +45,14 @@ remains explicit. Runtime commit `ddbf867` pins Rust 1.97.1 bm and hardened Jito
 the full closure built on P1, SOPS delivery passed, and bm stayed inactive. The
 first Jito auth exposed an operator key-selection error: `4zSV…8oqh` was rejected
 as unauthorized, so Jito was stopped with zero shreds. The fleet-wide secret is
-now corrected to intended identity `LGQ9…SjM1`, with activation/auth acceptance
-still pending. The open 32-GiB memory gate still forbids production replay.
-Backlog #37 remains open for corrected deployment, the read-side check, and
-fresh-inventory `bm-eu-s1` commissioning →
+now corrected to intended identity `LGQ9…SjM1`: P1 rendered byte-identical bytes,
+Jito authorization and heartbeats passed, and live UDP arrived from documented
+sources. The first source restriction used the inactive nftables-only option on
+P1's iptables backend, so packets hit the final drop; temporary source-specific
+accepts immediately produced ~22k-40k packets/s and zero forward failures. The
+declarative iptables correction awaits activation. The open 32-GiB memory gate
+still forbids production replay. Backlog #37 remains open for that correction,
+reboot/read-side acceptance, and fresh-inventory `bm-eu-s1` commissioning →
 [report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
 [runbook](docs/development/nixos-hosts.md).
 
@@ -849,10 +853,13 @@ non-blocking integration follow-ups; items 34–36 are active)**
   proxy, source-restricts Jito UDP, and refuses every bm start while
   `allowBmStart=false`; both package builds and the full closure pass on P1.
   SOPS delivery passed, but the first selected identity was rejected by Jito and
-  the proxy was stopped with zero shreds. A corrected fleet-wide identity secret
-  (`LGQ9…SjM1`) and inactive-bm restart gate await activation/auth/reboot
-  acceptance. This infrastructure work does not authorize bm on P1 before
-  Backlog #36 passes →
+  the proxy was stopped with zero shreds. Corrected fleet identity `LGQ9…SjM1`
+  then rendered byte-identically and passed Jito auth/heartbeat; live packets
+  reached the host, but the nftables-only source rule was inert on P1's iptables
+  backend. Temporary source-specific accepts proved reception at ~22k-40k
+  packets/s with zero forward failures; the equivalent declarative iptables
+  correction awaits activation and reboot acceptance. This infrastructure work
+  does not authorize bm on P1 before Backlog #36 passes →
   [commissioning report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
   [runbook](docs/development/nixos-hosts.md).
 
