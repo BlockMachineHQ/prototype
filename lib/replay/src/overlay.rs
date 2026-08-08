@@ -14,9 +14,8 @@ use thiserror::Error;
 use crate::metrics::{OVERLAY_ACCOUNTS_WRITTEN, OVERLAY_SLOTS_COMMITTED};
 use crate::read_cache::ReadCache;
 
-/// Bound sealed-slot memory while a periodic generation msyncs + serializes the
-/// full delta index. Backpressure after 64 slots is preferable to an unbounded
-/// account/checkpoint queue that can OOM during a slow checkpoint.
+/// Bound sealed-slot memory while the single store writer drains canonical
+/// account changes.
 const FLUSH_QUEUE_CAPACITY: usize = 64;
 
 #[derive(Debug, Error)]
@@ -35,9 +34,6 @@ type Result<T> = std::result::Result<T, OverlayError>;
 pub struct OverlayAccount {
     pub account: AccountSharedData,
     pub slot: Slot,
-    /// Written to the mutable account-store delta, not necessarily captured by
-    /// the latest crash-safe COW generation.
-    durable: bool,
 }
 
 pub struct OverlayStore {
@@ -52,7 +48,6 @@ pub struct OverlayFlushWorker {
 
 struct OverlayInner {
     base: Arc<AccountsStore>,
-    max_hot_accounts: usize,
     writes: RwLock<HotState>,
     /// The current (un-sealed) slot's net write-set, accumulated across every
     /// `stage_commit` (prepare-sysvars + per-entry commits + finalize fees) and
@@ -77,18 +72,13 @@ struct OverlayInner {
     /// Cumulative `commit_slot` nanoseconds (flush worker), swapped out at the
     /// feed's metrics cadence — no per-flush facade emit on the write path.
     flush_commit_ns: AtomicU64,
-    /// Slot-ID threshold for periodic generations. Generation work runs on this
-    /// module's flush worker; the bounded queue can add a later sealed suffix.
-    checkpoint_interval_slots: Slot,
 }
 
 #[derive(Default)]
 struct ReadStats {
     get_hot: AtomicU64,
     get_base: AtomicU64,
-    /// Durable accounts seeded into the read cache on hot-map eviction (the warm
-    /// hand-off). Counted here because the seed originates in eviction code, not
-    /// in the cache's own load/miss path.
+    /// Flushed accounts seeded into the read cache during the warm hand-off.
     base_cache_seed: AtomicU64,
 }
 
@@ -122,54 +112,35 @@ struct FlushRequest {
     slot: Slot,
     writes: Vec<(Pubkey, AccountSharedData)>,
     deletes: Vec<Pubkey>,
-    /// Resume checkpoint published by the same transactional `commit_slot` as
-    /// the slot's accounts.
+    /// Present only in the final queue item of a controlled shutdown.
     checkpoint: Option<Checkpoint>,
 }
 
 #[derive(Clone)]
 enum HotEntry {
     Account(OverlayAccount),
-    /// A staged delete shadowing the base until its slot flushes (removed by
-    /// `mark_durable_and_evict` at that flush, so it never needs a durable
-    /// flag — the old one was write-only).
+    /// A staged delete shadowing the base until its slot flushes.
     Deleted {
         slot: Slot,
     },
 }
 
-/// The hot map plus its incremental eviction index, mutated together under the
-/// one `writes` lock so they can never diverge.
-///
-/// `durable_order` holds exactly the durable `Account` entries, keyed
-/// `(slot, pubkey)` — the same (oldest-slot-first, then pubkey) order the old
-/// full sort produced. It is maintained incrementally (insert on durable-mark,
-/// remove on overwrite/evict) so eviction pops the oldest in
-/// O(evicted · log n). The old form re-SCANNED and re-SORTED the whole ~1M-entry
-/// map under the WRITE lock on every over-cap flush — an O(N)-under-hot-lock
-/// stall of every handler's account load, the 2026-07-04 anti-pattern class.
-/// (Durable `Deleted` tombstones are never indexed: they are removed at their
-/// own slot's flush and seed nothing.)
+/// Account changes that have not yet reached the canonical delta. Flushed values
+/// are handed directly to the read cache and removed, so this map is bounded by
+/// the current slot plus the store writer's queue rather than a second durable
+/// account cache.
 #[derive(Default)]
 struct HotState {
     entries: HashMap<Pubkey, HotEntry>,
-    durable_order: std::collections::BTreeSet<(Slot, Pubkey)>,
 }
 
 impl OverlayStore {
     /// `read_cache_bytes` is the W2 base read-cache byte budget; `0` disables it.
-    pub fn spawn(
-        base: Arc<AccountsStore>,
-        max_hot_accounts: usize,
-        read_cache_bytes: usize,
-        checkpoint_interval_slots: Slot,
-    ) -> (Self, OverlayFlushWorker) {
-        assert!(checkpoint_interval_slots > 0);
+    pub fn spawn(base: Arc<AccountsStore>, read_cache_bytes: usize) -> (Self, OverlayFlushWorker) {
         let (flush_tx, flush_rx) = crossbeam_channel::bounded(FLUSH_QUEUE_CAPACITY);
         let read_cache = (read_cache_bytes > 0).then(|| ReadCache::new(read_cache_bytes));
         let inner = Arc::new(OverlayInner {
             base,
-            max_hot_accounts,
             writes: RwLock::new(HotState::default()),
             pending: Mutex::new(PendingSlot::default()),
             flush_failed: AtomicBool::new(false),
@@ -177,7 +148,6 @@ impl OverlayStore {
             read_cache,
             read_stats: ReadStats::default(),
             flush_commit_ns: AtomicU64::new(0),
-            checkpoint_interval_slots,
         });
         let worker_inner = inner.clone();
         let thread = Builder::new()
@@ -222,11 +192,7 @@ impl OverlayStore {
         // modification slot alongside its bytes.
         if let Some(cache) = &self.inner.read_cache {
             if let Some((account, slot)) = cache.load(pubkey) {
-                return Ok(Some(OverlayAccount {
-                    account,
-                    slot,
-                    durable: true,
-                }));
+                return Ok(Some(OverlayAccount { account, slot }));
             }
             return self.inner.base.get(pubkey).map(|view| {
                 view.map(|view| {
@@ -323,8 +289,8 @@ impl OverlayStore {
         for (pubkey, account) in writes {
             // W2: invalidate the base read cache the instant an account is
             // written. While its hot entry lives, reads are served from `hot`
-            // (which shadows the cache); when the hot entry is later evicted
-            // (post-flush, once durable), `mark_durable_and_evict` re-seeds the
+            // (which shadows the cache); when the hot entry leaves after flush,
+            // `complete_flush` re-seeds the
             // cache directly with that durable value — the warm hand-off — so the
             // account never faults the mmap base on the way back and can never be
             // served stale.
@@ -338,31 +304,22 @@ impl OverlayStore {
                 let entry = HotEntry::Account(OverlayAccount {
                     account: account.clone(),
                     slot,
-                    durable: false,
                 });
                 pending
                     .actions
                     .insert(pubkey, PendingAction::Write(account));
                 entry
             };
-            // A replaced durable Account leaves the eviction index (the new
-            // entry is durable=false until its own slot flushes).
-            if let Some(HotEntry::Account(old)) = hot.entries.insert(pubkey, new_entry)
-                && old.durable
-            {
-                hot.durable_order.remove(&(old.slot, pubkey));
-            }
+            hot.entries.insert(pubkey, new_entry);
         }
         Ok(())
     }
 
-    /// Drain the slot's accumulated writes into a single `FlushRequest` —
-    /// carrying the resume `checkpoint` in the same atomic `commit_slot` — and
-    /// hand it to the flush worker. Always sends (even with no account changes)
-    /// so the durable `bank_slot`/`checkpoint_slot` advance to a full-slot
-    /// boundary. The flush is fire-and-forget; the worker marks the slot's hot
-    /// entries durable + evicts once the batch is committed.
-    pub fn seal_slot(&self, slot: Slot, checkpoint: Option<Checkpoint>) -> Result<()> {
+    /// Drain the slot's accumulated writes into one `FlushRequest` and hand it
+    /// to the canonical writer. Always sends, even with no account changes, so
+    /// `bank_slot` advances at a full-slot boundary. The worker removes matching
+    /// hot entries after the batch commits.
+    pub fn seal_slot(&self, slot: Slot) -> Result<()> {
         self.check_flush_error()?;
 
         let mut pending = self.inner.pending.lock().unwrap();
@@ -387,7 +344,21 @@ impl OverlayStore {
                 slot,
                 writes,
                 deletes,
-                checkpoint,
+                checkpoint: None,
+            })
+            .map_err(|_| OverlayError::FlushStopped)
+    }
+
+    /// Queue the one reusable checkpoint after every sealed slot write. FIFO
+    /// ordering makes the checkpoint and account image describe the same slot.
+    pub fn checkpoint_on_shutdown(&self, slot: Slot, checkpoint: Checkpoint) -> Result<()> {
+        self.check_flush_error()?;
+        self.flush_tx
+            .send(FlushRequest {
+                slot,
+                writes: Vec::new(),
+                deletes: Vec::new(),
+                checkpoint: Some(checkpoint),
             })
             .map_err(|_| OverlayError::FlushStopped)
     }
@@ -417,10 +388,6 @@ impl OverlayStore {
     /// Bounded-delta storage stats for the metrics cadence.
     pub fn delta_stats(&self) -> bm_store::DeltaTierStats {
         self.inner.base.delta_stats()
-    }
-
-    pub fn durable_slot(&self) -> Slot {
-        self.inner.base.durable_slot()
     }
 
     pub fn checkpoint_section(&self, name: &str) -> Option<Vec<u8>> {
@@ -518,38 +485,34 @@ fn flush_request(inner: &OverlayInner, request: FlushRequest) -> Result<()> {
         commit_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
         Ordering::Relaxed,
     );
-    if request.slot.saturating_sub(inner.base.durable_slot()) >= inner.checkpoint_interval_slots {
-        let checkpoint_start = std::time::Instant::now();
-        inner.base.persist_generation()?;
-        tracing::info!(
-            slot = request.slot,
-            elapsed_ms = checkpoint_start.elapsed().as_millis() as u64,
-            "durable COW generation checkpointed"
-        );
+    if request.checkpoint.is_none() {
+        counter!(OVERLAY_SLOTS_COMMITTED).increment(1);
+        counter!(OVERLAY_ACCOUNTS_WRITTEN).increment(request.writes.len() as u64);
+        complete_flush(inner, request.slot, &request.writes, &request.deletes);
     }
-    counter!(OVERLAY_SLOTS_COMMITTED).increment(1);
-    counter!(OVERLAY_ACCOUNTS_WRITTEN).increment(request.writes.len() as u64);
-    mark_durable_and_evict(inner, request.slot, &request.writes, &request.deletes);
     Ok(())
 }
 
-fn mark_durable_and_evict(
+fn complete_flush(
     inner: &OverlayInner,
     slot: Slot,
     writes: &[(Pubkey, AccountSharedData)],
     deletes: &[Pubkey],
 ) {
     let mut hot = inner.writes.write().unwrap();
+    let mut seeded = 0u64;
     for (pubkey, _) in writes {
-        let marked = match hot.entries.get_mut(pubkey) {
-            Some(HotEntry::Account(account)) if account.slot == slot && !account.durable => {
-                account.durable = true;
-                true
-            }
-            _ => false,
+        let flushed = if matches!(hot.entries.get(pubkey), Some(HotEntry::Account(account)) if account.slot == slot)
+        {
+            hot.entries.remove(pubkey)
+        } else {
+            None
         };
-        if marked {
-            hot.durable_order.insert((slot, *pubkey));
+        if let Some(HotEntry::Account(flushed)) = flushed
+            && let Some(cache) = &inner.read_cache
+        {
+            cache.store(*pubkey, flushed.account, flushed.slot);
+            seeded += 1;
         }
     }
     for pubkey in deletes {
@@ -559,42 +522,6 @@ fn mark_durable_and_evict(
         }
     }
 
-    if inner.max_hot_accounts == 0 || hot.entries.len() <= inner.max_hot_accounts {
-        return;
-    }
-
-    // Evict the oldest durable entries until back under the cap — O(evicted ·
-    // log n) pops off the incremental index; the map is never scanned. Runs
-    // out of index (a map full of not-yet-durable entries) → stop, exactly as
-    // the old candidate filter did.
-    let mut seeded = 0u64;
-    while hot.entries.len() > inner.max_hot_accounts {
-        let Some((entry_slot, pubkey)) = hot.durable_order.pop_first() else {
-            break;
-        };
-        // Warm hand-off: an evicted durable Account holds exactly the value it
-        // was committed to base with (the hot map is pubkey-keyed, so a later
-        // write would have replaced this entry, reset durable=false, and removed
-        // it from the index). Seeding it into the read cache is byte-identical
-        // to a fresh base read, and spares the next reader a guaranteed miss +
-        // mmap fault + re-materialize.
-        let Some(HotEntry::Account(evicted)) = hot.entries.remove(&pubkey) else {
-            // The index and map are mutated together under this lock — a
-            // dangling index entry is a bm bug, not a recoverable state.
-            panic!("eviction index entry {pubkey} (slot {entry_slot}) has no hot Account");
-        };
-        assert!(
-            evicted.durable && evicted.slot == entry_slot,
-            "eviction index out of sync for {pubkey}: indexed slot {entry_slot}, \
-             entry slot {} durable {}",
-            evicted.slot,
-            evicted.durable
-        );
-        if let Some(cache) = &inner.read_cache {
-            cache.store(pubkey, evicted.account, evicted.slot);
-            seeded += 1;
-        }
-    }
     if seeded > 0 {
         inner
             .read_stats
@@ -619,7 +546,6 @@ fn account_from_view(view: AccountView) -> OverlayAccount {
     OverlayAccount {
         account,
         slot: view.modification_slot,
-        durable: true,
     }
 }
 
@@ -662,7 +588,7 @@ mod tests {
         assert!(base.get(&pubkey).unwrap().is_some());
         assert!(rx.try_recv().is_err(), "no flush before seal");
 
-        overlay.seal_slot(2, None).unwrap();
+        overlay.seal_slot(2).unwrap();
         let request = rx.try_recv().unwrap();
         flush_request(overlay.inner.as_ref(), request).unwrap();
 
@@ -694,7 +620,7 @@ mod tests {
         overlay.stage_commit(5, vec![(pk, late.clone())]).unwrap();
 
         assert!(rx.try_recv().is_err(), "no flush before seal");
-        overlay.seal_slot(5, None).unwrap();
+        overlay.seal_slot(5).unwrap();
 
         let request = rx.try_recv().unwrap();
         assert!(rx.try_recv().is_err(), "exactly one flush per slot");
@@ -711,19 +637,17 @@ mod tests {
     }
 
     #[test]
-    fn eviction_seeds_read_cache_no_miss_on_the_way_back() {
+    fn flushed_account_seeds_read_cache_and_leaves_hot_map() {
         let dir = temp_store_dir();
         let base = Arc::new(AccountsStore::open(&dir).unwrap());
         let owner = Pubkey::new_unique();
         let pk_a = Pubkey::new_unique();
         let pk_b = Pubkey::new_unique();
 
-        // A real read cache + max_hot_accounts = 1 so the second slot's flush
-        // evicts the older durable entry (A) and re-seeds the cache with it.
+        // A successful flush hands the value directly to the read cache.
         let (flush_tx, flush_rx) = crossbeam_channel::unbounded();
         let inner = Arc::new(OverlayInner {
             base: base.clone(),
-            max_hot_accounts: 1,
             writes: RwLock::new(HotState::default()),
             pending: Mutex::new(PendingSlot::default()),
             flush_failed: AtomicBool::new(false),
@@ -731,28 +655,23 @@ mod tests {
             read_cache: Some(ReadCache::new(1 << 20)),
             read_stats: ReadStats::default(),
             flush_commit_ns: AtomicU64::new(0),
-            checkpoint_interval_slots: 512,
         });
         let overlay = OverlayStore { inner, flush_tx };
 
-        // Slot 5: write A, flush. hot.len()==1 <= max, no eviction yet.
+        // Slot 5: write A and flush it into the cache as it leaves hot state.
         let mut a = AccountSharedData::new(10, 0, &owner);
         a.set_data_from_slice(b"acct-a");
         overlay.stage_commit(5, vec![(pk_a, a)]).unwrap();
-        overlay.seal_slot(5, None).unwrap();
+        overlay.seal_slot(5).unwrap();
         flush_request(overlay.inner.as_ref(), flush_rx.try_recv().unwrap()).unwrap();
-        assert_eq!(
-            overlay.take_read_stats().base_cache_seed,
-            0,
-            "no eviction yet"
-        );
+        assert_eq!(overlay.take_read_stats().base_cache_seed, 1);
+        assert!(overlay.is_empty());
 
-        // Slot 6: write B, flush. hot = {A(slot5), B(slot6)} > 1 → evict A (lower
-        // slot) and seed the read cache with A's durable value.
+        // A remains available from the read cache after later writes.
         let mut b = AccountSharedData::new(20, 0, &owner);
         b.set_data_from_slice(b"acct-b");
         overlay.stage_commit(6, vec![(pk_b, b)]).unwrap();
-        overlay.seal_slot(6, None).unwrap();
+        overlay.seal_slot(6).unwrap();
         flush_request(overlay.inner.as_ref(), flush_rx.try_recv().unwrap()).unwrap();
 
         assert!(
@@ -763,13 +682,10 @@ mod tests {
                 .unwrap()
                 .entries
                 .contains_key(&pk_a),
-            "A evicted from hot"
+            "flushed A removed from hot"
         );
         let stats = overlay.take_read_stats();
-        assert_eq!(
-            stats.base_cache_seed, 1,
-            "evicted durable A seeds the cache"
-        );
+        assert_eq!(stats.base_cache_seed, 1, "flushed B seeds the cache");
 
         // The next read of A is a read-cache HIT (no base miss), byte-identical
         // to the value it was committed with — the churn is gone.
@@ -791,64 +707,22 @@ mod tests {
     }
 
     #[test]
-    fn overwriting_a_durable_entry_removes_it_from_the_eviction_index() {
+    fn flushed_account_leaves_hot_map_without_read_cache() {
         let dir = temp_store_dir();
         let base = Arc::new(AccountsStore::open(&dir).unwrap());
         let owner = Pubkey::new_unique();
-        let pk_a = Pubkey::new_unique();
-        let pk_b = Pubkey::new_unique();
-        let pk_c = Pubkey::new_unique();
-
-        let (flush_tx, flush_rx) = crossbeam_channel::unbounded();
-        let inner = Arc::new(OverlayInner {
-            base: base.clone(),
-            max_hot_accounts: 2,
-            writes: RwLock::new(HotState::default()),
-            pending: Mutex::new(PendingSlot::default()),
-            flush_failed: AtomicBool::new(false),
-            flush_error: Mutex::new(None),
-            read_cache: Some(ReadCache::new(1 << 20)),
-            read_stats: ReadStats::default(),
-            flush_commit_ns: AtomicU64::new(0),
-            checkpoint_interval_slots: 512,
-        });
-        let overlay = OverlayStore { inner, flush_tx };
-
-        // Slot 5: A + B become durable. Index = {(5,A), (5,B)}.
-        let acct = |lamports: u64, data: &[u8]| {
-            let mut a = AccountSharedData::new(lamports, 0, &owner);
-            a.set_data_from_slice(data);
-            a
-        };
+        let pubkey = Pubkey::new_unique();
+        let (overlay, flush_rx) = overlay_without_worker(base.clone());
         overlay
-            .stage_commit(5, vec![(pk_a, acct(10, b"a1")), (pk_b, acct(11, b"b1"))])
+            .stage_commit(5, vec![(pubkey, AccountSharedData::new(10, 0, &owner))])
             .unwrap();
-        overlay.seal_slot(5, None).unwrap();
+        overlay.seal_slot(5).unwrap();
         flush_request(overlay.inner.as_ref(), flush_rx.try_recv().unwrap()).unwrap();
-
-        // Slot 6: A is REWRITTEN (its stale (5, A) index entry must go — the new
-        // value is not durable yet) and C is added. hot = {A(6), B(5), C(6)} > 2:
-        // eviction must pop B (the only remaining durable), never the fresh A.
-        overlay
-            .stage_commit(6, vec![(pk_a, acct(20, b"a2")), (pk_c, acct(12, b"c1"))])
-            .unwrap();
-        overlay.seal_slot(6, None).unwrap();
-        flush_request(overlay.inner.as_ref(), flush_rx.try_recv().unwrap()).unwrap();
-
-        let hot = overlay.inner.writes.read().unwrap();
-        assert!(
-            hot.entries.contains_key(&pk_a),
-            "rewritten A must survive eviction (its old durable index entry was removed)"
+        assert!(overlay.is_empty());
+        assert_eq!(
+            overlay.get(&pubkey).unwrap().unwrap().account.lamports(),
+            10
         );
-        assert!(
-            !hot.entries.contains_key(&pk_b),
-            "B (oldest remaining durable) is the eviction victim"
-        );
-        drop(hot);
-        // A serves its slot-6 value from the hot map, not the stale slot-5 one.
-        let got = overlay.get(&pk_a).unwrap().expect("A resolvable");
-        assert_eq!(got.account.lamports(), 20);
-        assert_eq!(got.account.data(), b"a2");
 
         drop(overlay);
         drop(flush_rx);
@@ -860,7 +734,6 @@ mod tests {
         let (flush_tx, flush_rx) = crossbeam_channel::unbounded();
         let inner = Arc::new(OverlayInner {
             base,
-            max_hot_accounts: 1024,
             writes: RwLock::new(HotState::default()),
             pending: Mutex::new(PendingSlot::default()),
             flush_failed: AtomicBool::new(false),
@@ -868,7 +741,6 @@ mod tests {
             read_cache: None,
             read_stats: ReadStats::default(),
             flush_commit_ns: AtomicU64::new(0),
-            checkpoint_interval_slots: 512,
         });
         (OverlayStore { inner, flush_tx }, flush_rx)
     }

@@ -1,5 +1,14 @@
 # Bounded slab delta — the storage soak fix
 
+> **2026-08-09 schema-v10 `wip-fast` supersession:** the bounded slab/free-list
+> allocator remains because append-only churn previously reached 419 GB. Crash
+> generations do not. Readers now retain their pubkey shard read lock through the
+> owned mmap copy; the writer obtains the shard write lock, repoints the index,
+> and immediately recycles the old slot. This removes crossbeam epochs, deferred
+> callbacks, Loc generations/retries, pending-free accounting, and generation
+> pins while preserving the measured workload-capacity plateau. Free-lists still
+> rebuild only after a clean shutdown checkpoint.
+>
 > **2026-08-07 schema-v9 integration:** integrated `wip` removes a deleted
 > key entirely when it is absent from the immutable base and retains `Loc::Tomb`
 > only to shadow a base row. Generation writes serialize directly from held
@@ -36,7 +45,7 @@
 > guard is the actual hard stop). **(2, historical)** the old `state.bin` was
 > clean-exit-only; the Phase-2 COW contract above replaced that mechanism.
 
-## COW qualification (current)
+## COW qualification (historical schema v8/v9)
 
 The allocator still has one mutable current location per pubkey, but a superseded
 location can be in three states: reader-epoch pending, generation-pinned, or reusable.
@@ -240,10 +249,8 @@ crash without turning observability into hot-path overhead.
 | Metric | Type | Purpose |
 |---|---:|---|
 | `bm_overlay_delta_occupied_slot_bytes` | gauge | Slab bytes currently occupied by live records. Compare with `alive_bytes` for fragmentation. |
-| `bm_overlay_delta_pending_free_bytes` | gauge | Retired slots not yet reusable because reader epochs have not drained. Should not trend upward. |
 | `bm_overlay_delta_allocations_total` | counter | Allocation denominator for reuse health. |
 | `bm_overlay_delta_reused_allocations_total` | counter | Free-list hits. Reuse ratio should rise once hot churn warms up. |
-| `bm_overlay_delta_read_retries_total` | counter | Optimistic read retries. Should be near zero; growth indicates reuse/read contention. |
 | `bm_store_disk_available_bytes` | gauge | Filesystem runway before segment allocation would fail. |
 | `bm_overlay_flush_commit_ns_total` | counter | Time spent committing flushed slots into the durable store. Detects storage sliding before backlog explodes. |
 | `bm_replay_vote_timestamp_ns_total` | counter | Cost of the WS1 timestamp path. Confirms the old serial vote-account scan is gone. |
@@ -253,7 +260,6 @@ Derived checks:
 - Delta still growing: `rate(bm_overlay_delta_capacity_bytes[10m])`.
 - Reuse working: `rate(bm_overlay_delta_reused_allocations_total[5m]) / rate(bm_overlay_delta_allocations_total[5m])`.
 - Fragmentation: `bm_overlay_delta_occupied_slot_bytes - bm_overlay_delta_alive_bytes`.
-- Reclamation stuck: `bm_overlay_delta_pending_free_bytes` trending up.
 - Disk runway: `bm_store_disk_available_bytes`.
 - Flush sliding: `rate(bm_overlay_flush_commit_ns_total[5m]) / rate(bm_overlay_slots_committed_total[5m])`.
 - Timestamp fixed: `rate(bm_replay_vote_timestamp_ns_total[5m]) / rate(bm_replay_slots_total[5m])`.
@@ -293,7 +299,6 @@ soak proves the lean set is insufficient.
 - Delta capacity plateaus under hot churn; `capacity_bytes` does not grow linearly
   with slots once the active working set is warm.
 - Reuse ratio rises during steady-state replay.
-- `pending_free_bytes` does not trend upward while replay is healthy.
 - `flush_backlog` and average flush commit time remain stable.
 - Disk available bytes stays comfortably above the segment-allocation guard.
 </content>

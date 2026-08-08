@@ -10,9 +10,10 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
 **Last updated:** 2026-08-10.
 
-**Only `main` and `wip` are live branches.** All other feature and experiment
-branches were retired on 2026-08-08. The final modularization experiment is
-preserved only as tag `archive/wip-mod`; its work is not integrated into `wip`.
+**`main` and `wip` remain maintained; `wip-fast` is the active temporary
+throughput cut.** Earlier feature and experiment branches were retired on
+2026-08-08. The final modularization experiment is preserved only as tag
+`archive/wip-mod`; its work is not integrated into `wip`.
 Open stabilization gates (fresh cold start, catch-up, tip hold, repair-only
 recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 **Promotion gates (wip → main)** matrix below.
@@ -23,6 +24,7 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `62f0422` schema v9 | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Schema v9 is integrated under an explicit override; the 32-GiB envelope and wip→main gates remain open.** It preserves account modification slots, removes base-absent tombstones, and streams checksummed generations without index/payload/envelope-sized checkpoint copies; v8 stores are rejected and rebuilt. The exact cold run published 442 generations and clean-stopped with exact terminal accounting, but natural lag drove resident shreds and memory to the authorized guard → [terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md), Backlog #34/#36. |
+| `wip-fast` | working tree, schema v10 | 4.1.2 (same fork) | **Temporary throughput-first storage cut, locally implemented and test-green but not host-validated.** Periodic generations, per-slot resume serialization, generation pins, epoch reclamation, poison/store-id protocols, and the durable million-account hot cache are removed. One controlled-shutdown checkpoint remains; dirty/incompatible/mismatched state forces a fresh network snapshot. |
 
 ## NOW
 
@@ -33,6 +35,28 @@ removed 15,628 dead paths and freed 571.9 GiB; the store fell from 577 GiB to
 495 MiB. Local evaluation now uses the Git-aware `.` flake reference. The S1
 development workflow is unchanged because its rsync source explicitly excludes
 `target/` and `.git`, with Cargo outputs outside the source tree.
+
+**`wip-fast` now implements the clean-shutdown-only schema-v10 storage cut; host
+throughput and memory validation are pending.** Ordinary replay no longer
+serializes checkpoint state or publishes full-state generations. Delta readers
+hold one of 256 shard locks through their owned copy, allowing immediate slot
+reuse without crossbeam epochs, Loc generations, deferred callbacks, retries, or
+generation pins. Successfully flushed accounts seed the 4-GiB read cache and
+leave the hot map immediately instead of accumulating toward one million duplicate
+entries. The single async canonical writer remains pending an A/B against
+synchronous seal commits. On a controlled exit the feed stops between slots,
+queues the only resume checkpoint behind all sealed writes, drains the writer,
+then streams schema-v10 `state.bin`, records a lost-state sentinel, and clears
+dirty last. Read-only startup no longer destroys resumability: the first canonical
+mutation fsyncs dirty before touching delta state. A typed feed exit authorizes
+publication only after a clean checkpoint queue; completion-channel disconnects
+and every other fatal exit remain unpersisted. A crash, interrupted or missing
+checkpoint, mismatch, old schema, or `--fresh-snapshot` forces a new network
+snapshot; no crash recovery or backward compatibility remains. Local gates so
+far: 40 store, 24 snapshot, 115 replay, and 25 bm tests pass, including the
+production-seam N→N+1→restart→N+2 boundary test. This removes the known periodic
+checkpoint/queue/lag feedback mechanism but is not a 32-GiB envelope, throughput,
+live fidelity, or promotion result.
 
 **`bm-eu-p1` is commissioned on the pinned NixOS 26.05 flake; Jito is live and
 the operator has explicitly authorized an unguarded persistent bm run despite
@@ -101,20 +125,23 @@ transient iperf peer and was not rebuilt or rebooted →
 [report](docs/reports/2026-08-08-nixos-kernel-host-performance.md),
 [runbook](docs/development/nixos-hosts.md).
 
-**A true P1 cold soak is RUNNING after an operator-authorized complete data
-wipe.** The preceding resumed process clean-stopped at durable `437920898`, then
-the 531-GiB ledger plus snapshot/shred roots were deleted and verified empty.
-Exact `7cf6686` / binary `1042450c…72f2` started from zero state at
-17:35:04Z on Linux 6.12.101. Ten peers selected fresh full `437945997` plus
-incremental `438036233`; pure-pipe download/extract is active, and the inline
-manifest started Jito spool for epochs 1013/1014. At 17:36:48Z the full was
-0.305% complete at about 5.0 MB/s, extraction had landed 1.084 GB / 856
-append-vecs / 1.257M accounts, all observed drops and prefetch faults were zero,
-and host runway was 29.1 GiB memory plus 975.7 GiB disk. S1 remains stopped to
-avoid the shared-identity collision. The existing P1 exception remains
-persistent and unguarded with no swap and `Restart=no`; this is cold-launch
-evidence only, not completed bootstrap/replay, catch-up, memory, restart,
-boundary, or promotion acceptance →
+**The bounded P1 schema-v9 cold control completed bootstrap, catch-up, tip hold,
+and clean shutdown; P1 is stopped for the authorized schema-v10 replacement.**
+Exact `7cf6686` / binary `1042450c…72f2` ran from an empty disk on Linux 6.12.101
+for 3h36m35s. It opened full `437945997` plus incremental `438036233` at bank
+slot `438042433`, caught up in 724 seconds after feed start, and held lag 1. The
+last synchronized sample was exact: `24331 computed = 24329 matched + 2 pending`,
+mismatches/aged-outs/running-state drops/prefetch faults 0, at 2.384 slots/s with
+18.3 GiB host memory and 445.5 GiB disk available. The empty flush queue still
+coexisted with 1,000,099 durable hot accounts, directly preserving the schema-v9
+control mechanism removed by v10. SIGINT stopped at `438066838`, final accounting
+was `24370 = 24368 + 2`, and the clean generation published in seven seconds;
+14 repair hand-off drops occurred only after SIGINT during teardown and are
+excluded from the synchronized zero-drop claim. This is not a 48-hour memory,
+spill/promotion, repair-only, resume, boundary, or promotion pass. Both fleet bm
+services are inactive; the operator authorized retiring P1's disposable roots
+and replacing the candidate under attended, no-watchdog operation →
+[terminal report](docs/reports/2026-08-08-p1-cold-soak-terminal.md),
 [launch report](docs/reports/2026-08-08-p1-cold-soak-launch.md).
 
 **The guarded S1 warm-resume soak FAILED after 26m52s for duplicate fleet
@@ -396,7 +423,7 @@ member removal (remove-then-owner-transition restart divergence closed), a
 forward checkpoint on a sidecar store without `replay_stakes_v1` is refused,
 live publication prunes the active catalog, newly generated vote maps, and
 checkpoint artifact refs to agave's `MAX_LEADER_SCHEDULE_STAKES = 5` window
-with a skip-and-delete resume loader (startup/restored raw-map normalization is
+  with a strict clean-checkpoint resume loader (startup/restored raw-map normalization is
 the non-blocking Backlog #31 follow-up), the SVM stake context is keyed by
 agave's unconditional `epoch + 1` read, and `stake-capture.capable`
 disambiguates a lost sidecar (hard error) from a genuine pre-capture legacy
@@ -739,9 +766,9 @@ later invalidates earlier soak evidence. Checked items roll into the
 - [x] 5. Emit mismatch counter at reconciliation time + `bm_fatal{reason}`; flush terminal counters on feed exit
 
 **Phase 2 — trustworthy frontiers**
-- [x] 6. Executed / oracle-reconciled / durable frontiers; pending hashes/tallies survive root advance + restart; explicit 8192-slot retention counter; mismatch blocks persistence and poison-refuses an already-durable bad generation (P0-1 containment)
-- [x] 7. Crash contract: preallocated durable dirty/poison marker + periodic COW generations; generation-referenced Locs cannot reuse/unlink; valid unclean reopen resumes the last generation, invalid dirty state rebuilds from base, clean corruption fails closed (P0-4)
-- [x] 8. Transactional `commit_slot` (reserve/write-all then publish-all); flush/persist errors → nonzero exit; lifecycle + open-store flocks; checksummed identity-bound schema-v9 streamed state; bounded flush queue
+- [x] 6. Executed / oracle-reconciled frontiers; pending hashes/tallies survive root advance + clean restart; explicit 8192-slot retention counter; mismatch blocks the only shutdown checkpoint (P0-1 containment)
+- [x] 7. Schema-v10 crash contract on `wip-fast`: the first canonical mutation fsyncs dirty before changing delta state (read-only startup stays reusable); only a typed, clean controlled shutdown is resumable; fatal/crash/interruption/mismatch/incompatible schema forces a fresh network snapshot after mutation; no WAL, crash rollback, poison protocol, or backward compatibility (P0-4 scope cut)
+- [x] 8. One ordered canonical writer; write/persist errors → nonzero + dirty fresh-snapshot restart; lifecycle + open-store flocks; checksummed schema-v10 shutdown state; bounded flush queue
 
 **Phase 3 — vote + canonical-chain inputs**
 - [ ] 9. Only verified/executed votes into fork choice (P0-2; verified gossip supplement landed, raw descendant-block harvest remains)
@@ -900,7 +927,7 @@ non-blocking integration follow-ups; items 34–36 are active)**
   it without a current code review and clean validation evidence →
   [adaptive report](docs/reports/2026-07-23-adaptive-bootstrap-r3-boundary-match-oom.md),
   [baseline report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md).
-- [ ] 36. **Establish a stable 32-GiB memory envelope on `wip`.** Two v8 runs
+- [ ] 36. **Establish a stable 32-GiB memory envelope.** Two v8 runs
   were kernel OOM-killed near the same total charge: adaptive r3 at 27.90 GiB
   anonymous RSS + 1.12 GiB PTEs, then exact baseline `a6d0682` at 28.00 GiB +
   0.95 GiB. Both ended exactly `577 = 512 checkpoint interval + 64 flush queue
@@ -913,9 +940,12 @@ non-blocking integration follow-ups; items 34–36 are active)**
   accounting. It still FAILED the envelope: full-state generation time stepped
   to 22-26s, the flush queue filled, natural lag reached 5.7k slots, Zone H held
   8.64 GB, and the 4-GiB guard fired at 25.20 GiB anonymous RSS + 0.85 GiB page
-  tables. Add checkpoint-stage timings and all-memory attribution, remove or
-  amortize synchronous generation stalls, return to the 4-GiB cache budget, and
-  reduce Zone H so lag exercises spill/promotion. Then prove >=2,400-slot lag
+  tables. `wip-fast` removes periodic generation work, per-slot checkpoint
+  serialization, generation pins/epochs, and durable hot-map retention under a
+  deliberate clean-shutdown-only contract; targeted tests pass, but no host run
+  has measured throughput, RSS, delta capacity, or shutdown duration. Validate
+  this cut with the 4-GiB cache budget and reduce Zone H so lag exercises
+  spill/promotion. Then prove >=2,400-slot lag
   recovery, an epoch crossing, clean restart, and >=48 h with a stable final-12-h
   memory slope. No watchdog or automatic restart without explicit operator
   authorization → [v9 terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md),
@@ -993,11 +1023,11 @@ therefore no longer a fully-gated baseline until those close. The matrix below
 is retained as the true bar:
 
 - [ ] 1. Deterministic suite green (every audit §8 highest-value test, in CI)
-- [ ] 2. Fault-injection matrix green (SIGKILL at every persistence step; Nth-write failures; stage panics → nonzero exit)
+- [ ] 2. Fault-injection matrix green (interrupted final-checkpoint steps force fresh snapshot; write failures and stage panics → nonzero exit)
 - [ ] 3. Fresh cold start (wiped disk) → verified snapshot build → catch-up → `lag=0` — cold start + catch-up (to lag 1) demonstrated 2026-07-15, but the snapshot is **trusted, not verified** (P0-5), so this stays unchecked → [cold-soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md)
 - [ ] 4. Multi-hour tip hold through traffic spikes — ~7 h stall-free tip hold observed 2026-07-15 (single run, no injected spikes) → [cold-soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md)
 - [ ] 5. Repair-only recovery after ingress loss on the exact candidate (the historical ~103k-slot repair-only result predates it)
-- [x] 6. Clean Ctrl+C resume + literal SIGKILL recovery passed: 3.17–3.71s store reopen, bounded suffix replay, pending oracle state intact ([smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
+- [ ] 6. Schema-v10 clean Ctrl+C resume + dirty-start fresh-network-snapshot behavior on the exact candidate; historical literal-SIGKILL generation recovery is intentionally retired
 - [x] 7. Spill/promotion path exercised in `phase2-soak`: 1,725 promotions, 72 MB overflow, `prefetch_faults=0` at the 2026-07-13 18:26 UTC sample ([smoke report addendum](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md))
 - [ ] 8. Epoch-boundary hygiene: supported boundaries reconcile exactly; missing structural state or Alpenglow halts before block take with an explicit reason and no poisoned checkpoint — the clean-halt half was live-demonstrated 2026-07-20; integrated `wip` code exact-matched 1004→1005 with a clean post-boundary resume on 2026-07-22, then manifest-seeded 1006→1007 on 2026-07-25 ([live-match report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md), [fresh-control report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md)); the box stays unchecked pending a clean restart and generated/restored-state 1007→1008 match
 - [x] 9. Reporting: exact commit/binary/hardware/ingress/slot range + executed / oracle-reconciled / unreconciled-dropped counters (not just `mismatched=0`) is exercised on integrated `wip` code by the baseline cold-control report (`352401 = 352286 + 110 + 5`, with 14 post-sample replay lines explicitly excluded) → [terminal report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md)
@@ -1009,15 +1039,15 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 
 | # | Defect |
 |---|---|
-| P0-1 | **CONTAINED, coverage still bounded:** execution/seal can precede exact reconciliation, but computed hashes are no longer replay-root-pruned; pending state survives restart, 8192-slot age-outs are explicit/counted, and retroactive mismatch blocks/poisons persistence. `mismatched=0` remains reconciled-slots-only. |
+| P0-1 | **CONTAINED, coverage still bounded:** execution/seal can precede exact reconciliation, but computed hashes are no longer replay-root-pruned; pending state survives clean restart, 8192-slot age-outs are explicit/counted, and retroactive mismatch blocks the shutdown checkpoint. `mismatched=0` remains reconciled-slots-only. |
 | P0-2 | **PARTIALLY MITIGATED:** a 100 ms gossip stream now full-sigverifies votes + checks the epoch-authorized signer before weighting fork choice; descendant-block `harvest_votes` still counts raw, execution-unverified txs (the catch-up path). The oracle counts only successfully executed votes. |
 | P0-3 | No status cache (discarded at unpack); `AlreadyProcessed`/lock/v1/cost checks missing |
-| P0-4 | **IMPLEMENTED + host-smoked:** transactional slot commit + schema-v9 checksummed streamed COW generations + dirty/poison contract + lifecycle/open-store locks; clean + literal-SIGKILL smoke passed, but the exhaustive persistence-step/Nth-write fault matrix remains |
+| P0-4 | **SCOPE CUT ON `wip-fast`, LOCAL TESTS PASS, HOST OPEN:** schema v10 retains ordered canonical writes, lazy pre-mutation dirty fsync, typed checkpoint authorization, checksummed clean-shutdown state, and lifecycle/open-store locks, but deliberately removes crash recovery and backward compatibility. Read-only startup remains reusable; dirty, fatal-after-mutation, interrupted, mismatched, or incompatible state forces a fresh network snapshot. Final-checkpoint interruption and live clean-resume acceptance remain open. |
 | P0-5 | Snapshot download + manifest trusted, not verified |
 | P0-6 | **FULL TOWER-ERA CODE INTEGRATED IN `wip`; MANIFEST-SEEDED N→N+1 LIVE-VALIDATED; GENERATED/RESTORED BOUNDARY OPEN:** code milestone `a6d0682` writes `StakeHistory`, rotates one shared epoch catalog, supplies E+1 SVM callbacks, generates/persists N+2+, restores active rewards/cache state, ports every Tower-era transition class through VAT/SIMD-0232/core-BPF, and handles LastRestartSlot + hard-fork mixing. It exact-matched 1004→1005 and clean-reopened; the fresh baseline later exact-reconciled manifest-seeded 1006→1007 at `435024000` but OOMed before its attended clean restart ([first report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md), [latest report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md)). After integrated `wip` passes memory stabilization, an exact candidate must clean-restart and exact-match generated/restored 1007→1008 at `435456000`. Missing structural state or Alpenglow still clean-halts before block take; integrity/publication/reward failures remain fatal. |
 | P0-7 | Completion-hint trimming can wedge a slot (lossy one-shot hints) |
 | P0-8 | **FIXED 2026-07-13** (Backlog #1): `open` deletes only its marked `window/` child; root/`$HOME`/unmarked dirs refused |
-| P0-9 | **PARTIALLY CONTAINED:** decode owns the only completion sender (unexpected disconnect = fatal nonzero), and since `36cfeed` main supervises the feed thread — any feed death without an orderly halt is `bm_fatal{reason="feed_dead"}` + nonzero (was: zombie until the watchdog's false-clean rc=0). Vote-listener/tip/repair/harvest worker panics themselves remain unsupervised (a listener panic that poisons the fork-choice mutex now surfaces as a loud feed death) |
+| P0-9 | **PARTIALLY CONTAINED:** decode owns the only completion sender (unexpected disconnect = fatal nonzero and cannot authorize checkpoint publication), while typed `FeedExit` plus join supervision makes every feed panic/fatal exit non-persistable. Vote-listener/tip/repair/harvest worker panics themselves remain unsupervised (a listener panic that poisons the fork-choice mutex now surfaces as a loud feed death) |
 | P0-10 | Slot-only block identity — hash-blind window/fork-choice/repair |
 
 P1s: `limit_to_load_programs=false` is landed + host-exercised on `wip`;
@@ -1044,7 +1074,7 @@ linked reports. Every `mismatched=0` claim = among oracle-reconciled slots (P0-1
 | Execute path S1+S2+S3+S5+F3 (PoH/tick verify, handler-thread commit) | [2026-07-05 soak](docs/reports/2026-07-05-wip-replay-s1-s2-soak.md) | `wip-replay-execute-path.md` |
 | Replay-seal T0/T1 + bounded harvest/DAG workers + T4 config parity | [corrected A-B-A](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md), [worker split](docs/reports/2026-07-14-replay-seal-hd8-ab.md) | `replay-seal-throughput.md` |
 | D1 parent capture at load (`6e3a901`; unit-tested, NOT separately host-soaked) | — | `wip-replay-execute-path.md` |
-| Resumable replay (~9 s clean baseline) + schema-v9 periodic streamed COW/oracle crash recovery (memory envelope still open) | [2026-07-13 fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md), [2026-08-06 v9 run](docs/reports/2026-08-06-store-v9-cold-memory-guard.md) | `resumable-replay-checkpoint.md` |
+| Resumable replay: historical schema-v9 crash generations retired on `wip-fast`; schema-v10 clean-shutdown-only resume is locally covered and host-open | [historical 2026-07-13 fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md), [historical 2026-08-06 v9 run](docs/reports/2026-08-06-store-v9-cold-memory-guard.md) | `resumable-replay-checkpoint.md` |
 | Guarded multi-epoch replay integrated in `wip`: `StakeHistory`, shared stake consumers, N+2+ generation, restart restoration; consecutive manifest-seeded live N→N+1 exact matches, generated/restored match still open | [2026-07-22 live match](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md), [2026-07-23 r3](docs/reports/2026-07-23-adaptive-bootstrap-r3-boundary-match-oom.md), [2026-07-25 baseline](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md), item 28 (`3bc4625`) | `epoch-boundary-replay.md` |
 | agave 4.1.1 migration (~20.5 h / 178 k-slot soak) | [2026-07-09](docs/reports/2026-07-09-agave-4.1-jito-soak.md) | `agave-4.1-migration.md` |
 | Jito ingress + metrics endpoint (the snapshot-free `fork-probe` was later retired with `lib/rpc`) | [2026-06-27](docs/reports/2026-06-27-jito-ingress-catchup.md) | — |

@@ -28,8 +28,9 @@ active `FeatureSet`), cross-checked
 for free by the vote oracle; a reconciled mismatch is a fatal halt — but oracle
 coverage is not total: execution/seal precedes exact reconciliation, and hashes
 still unreconciled after the explicit 8192-slot retention bound are dropped with
-an explicit counter (not silently, P0-1). Pending hashes/tallies survive restart;
-a mismatch blocks persistence and poison-refuses an already-durable bad generation.
+an explicit counter (not silently, P0-1). Pending hashes/tallies survive a clean
+restart; a mismatch blocks the shutdown checkpoint and the dirty store is replaced
+from a fresh network snapshot.
 A snapshot **manifest is mandatory** (frozen
 epoch stakes + bank-hash seed) — no fallback mode. Bootstrap is a **pure-pipe
 streaming extract** (the `.tar.zst` never lands on disk; decode/land/scatter
@@ -76,16 +77,17 @@ per-branch commits + state live in the **PROGRESS.md branch table**.
 - **`wip`** — **the integration baseline.** Not automatically the next promotion
   candidate. The open stabilization work (fresh cold start, catch-up, tip hold,
   repair-only recovery, clean resume, the fault-injection matrix, and CI) is
-  tracked by the **wip→main promotion gates in PROGRESS.md**; there are no live
-  feature or experiment branches. Tower-era epoch
+  tracked by the **wip→main promotion gates in PROGRESS.md**. Tower-era epoch
   boundaries are implemented and manifest-seeded N→N+1 is live-proven; the
   generated/restored N+1→N+2 acceptance and 32-GiB memory envelope remain open
   and must fail closed, not be silently treated as success.
+- **`wip-fast`** — temporary throughput-first cut from `wip`. It removes periodic
+  crash generations in favor of one controlled-shutdown checkpoint; current
+  implementation and validation state live in PROGRESS.md.
 
-Only `main` and `wip` are maintained as branches. New experiments start from
-`wip` and must be integrated or explicitly archived before their temporary
-branch and worktree are removed. The retired modularization experiment is
-preserved as tag `archive/wip-mod`.
+`main` and `wip` remain the maintained lines. `wip-fast` must be integrated or
+explicitly archived when this throughput cut concludes. The retired modularization
+experiment is preserved as tag `archive/wip-mod`.
 
 The whole agave 4.1.2 stack builds from the `BlockMachineHQ/agave` fork
 (`bm-4.1.2-shred-exports`) via `[patch.crates-io]` — mechanism + runbook in
@@ -220,9 +222,9 @@ fraction after handler-side commit, and retained `_prepare_slot_ns_total`,
 `tip_support_voters`, `tip_support_stake_fraction`,
 `tip_slots_per_sec`); **verified vote listener** (`votelistener_{drained,
 sigverify_failed,parse_failed,unauthorized,unsupported_epoch,applied,
-out_of_window,heartbeat}_total`); three frontiers (`replay_executed_frontier`,
-`_oracle_reconciled_frontier` = highest exact-match slot, NOT contiguous
-coverage, `_durable_frontier`); **bank hash**
+out_of_window,heartbeat}_total`); replay frontiers
+(`replay_executed_frontier`, `_oracle_reconciled_frontier` = highest exact-match
+slot, NOT contiguous coverage); **bank hash**
 (`bankhash_computed_total`, `_reconciled_total`, `_matched_total`, `_mismatched_total`
 must stay 0 — emitted AT reconciliation time so a fatal mismatch is scrapeable
 on the terminal state, `_computed_unreconciled_total`, `_oldest_unreconciled_slot`,
@@ -231,17 +233,17 @@ on the terminal state, `_computed_unreconciled_total`, `_oldest_unreconciled_slo
 set to 1 the moment the feed declares a fatal halt; the feed also force-flushes
 all counters on every exit path); **overlay** (`overlay_hot_accounts`,
 `_flush_backlog`, `_slots_committed_total`, read-path `_get_hot/_get_base_total` +
-`_base_cache_hit/_miss/_evicts/_seed_total` (`_seed` = durable accounts handed to the
-read cache on hot-map eviction — the warm hand-off), delta tier `_delta_segments` +
+`_base_cache_hit/_miss/_evicts/_seed_total` (`_seed` = flushed accounts handed to the
+read cache during the warm hand-off), delta tier `_delta_segments` +
 `_delta_alive_bytes` + `_delta_capacity_bytes` + bounded-delta health
-`_delta_occupied_slot_bytes`/`_delta_pending_free_bytes`/`_delta_allocations_total`/
-`_delta_reused_allocations_total`/`_delta_read_retries_total` + `flush_commit_ns_total`
+`_delta_occupied_slot_bytes`/`_delta_allocations_total`/
+`_delta_reused_allocations_total` + `flush_commit_ns_total`
 + `bm_store_disk_available_bytes` + WS1 `bm_replay_vote_timestamp_ns_total`).
 
 Do not treat these slot gauges as one synchronized ladder. `bm_ingest_live_tip_slot`
 is the raw received-shred edge; `bm_tip_slot` is the gossip-vote proxy;
 `bm_forkchoice_{confirmed,heaviest}_tip` describe gate state; and the replay
-frontiers describe execution, the highest exact-match slot, and durability. The
+frontiers describe execution and the highest exact-match slot. The
 oracle-reconciled gauge can advance over pending or explicitly aged-out gaps; it
 is not a contiguous verification frontier.
 `bm_replay_lag_slots` is measured against `bm_tip_slot`. Their producers flush at
@@ -301,15 +303,16 @@ lib/
                          bisect a shard then slice the mmap. Lock-free.
     src/appendvec.rs     agave append-vec record parser (StoredMeta + AccountMeta + data, 136-byte overhead).
     src/delta.rs         Bounded slab/free-list delta: class-homogeneous mmap'd segments (single-writer/many-reader),
-                         sharded RwLock index (Live | Tomb). Overwrites recycle a slot (free-list first) so capacity
-                         plateaus toward the live set; reader safety is epoch-guarded (crossbeam-epoch) + an optimistic
-                         Loc/generation re-check; drained segments unlink (Arc-guarded); disk-runway guard (statvfs +
-                         Linux fallocate) fails loud before an mmap store can SIGBUS. Superseded Locs stay COW-pinned
-                         until the next durable generation; free-lists rebuild on restore (not serialized).
-    src/store.rs         Facade: get = delta→base; commit_slot is reserve/write-all then publish-all; inner store flock
-                         plus an outer snapshot-lifecycle lock; dirty/poison marker + checksummed/identity-bound
-                         schema-v9 fixed-header streamed state (checksum covers serialized state, not segment contents); periodic
-                         COW generations (default threshold 512 slot IDs) make unclean restart safe and bounded.
+                         sharded RwLock index (Live | Tomb). A reader holds its shard read lock through the owned record
+                         copy, so the writer can recycle the old slot immediately after repointing; drained segments
+                         unlink (Arc-guarded). The disk-runway guard (statvfs + Linux fallocate) fails loud before mmap
+                         can SIGBUS; free-lists rebuild on clean restore and are not serialized.
+    src/store.rs         Facade: get = delta→base; one ordered canonical writer; inner store flock plus an outer
+                         snapshot-lifecycle lock. Schema v10 streams one checksummed fixed-header state file only after
+                         controlled shutdown has stopped replay and drained slot writes; a tiny sentinel prevents a lost
+                         state file from looking pristine. Read-only startup leaves a clean checkpoint reusable; the first
+                         canonical mutation fsyncs dirty before changing delta state. Dirty, mismatched, interrupted, or
+                         old-schema stores are never resumed and force a fresh network snapshot.
     src/encode.rs        Lean bm delta record (64-byte header incl. modification slot + data, NO legacy AccountHash / write_version).
   shred/               TVU substrate + repair + resident shred ring. bm_shred::spawn(...) → (ShredStage, Receiver<SlotComplete>).
     src/socket.rs        bind_tvu: multi-bind UDP (SO_REUSEPORT, one socket per receiver thread).
@@ -354,8 +357,8 @@ lib/
                          get() reads hot-then-W2-cache-then-base; stage_commit queues a slot (zero-lamport write =
                          delete) and invalidates the read cache for each written pubkey.
     src/read_cache.rs    W2 base read cache — agave ReadOnlyAccountsCache port (sharded map + byte budget +
-                         background sampled-LRU evictor). Keyed by pubkey, invalidated on write, re-seeded on
-                         hot-map eviction (the warm hand-off: durable == base, so no miss on the way back).
+                         background sampled-LRU evictor). Keyed by pubkey, invalidated on write, re-seeded when
+                         each successful flush removes the account from the hot map (the warm hand-off).
                          Serves Arc-clones, not re-deserializes. --read-cache-bytes (0 disables). 88% hit on mainnet.
     src/driver.rs        ReplayDriver — a solana-svm TransactionBatchProcessor (real active FeatureSet, NOT
                          all_enabled). execute_entry → load_and_execute; commit_group stages to overlay in entry
@@ -403,7 +406,7 @@ lib/
                          hash_rewards_into_partitions — verbatim agave reward math, driven by driver.rs advance_epoch.
     src/oracle.rs        Vote oracle — FREE bank-hash verification from replayed vote txs (no RPC). Stake-weighted
                          per (slot,hash); reconciles once a hash crosses 52% (mirrors VoteStakeTracker, not
-                         first-vote-wins). Pending state is checkpointed; a mismatch is FATAL + store-poisoning.
+                         first-vote-wins). Pending state is checkpointed; a mismatch is FATAL and blocks persistence.
     src/metrics.rs       Replay-pipeline metric names (feed frontier, vote oracle, overlay write path).
 ```
 
@@ -457,14 +460,14 @@ The `bm_phase` gauge tracks these (0 Idle → 9 Replay; the enum in
    harvest remains the execution-unverified catch-up source (P0-2). If `--repair`,
    a `RepairConfig::steady_state` repair coexists. Block on ctrl-c or a
    replay/fatal halt; there is no automatic runtime watchdog, and none may be
-   added without explicit operator authorization. The flush worker checkpoints
-   every `--checkpoint-interval-slots` slot IDs
-   (default 512). On exit it drains then publishes the final generation. Clean
-   restart resumes the final slot; an unclean restart restores the last COW
-   generation and replays the later suffix (up to 64 queued sealed blocks can sit
-   beyond the threshold; skipped slots widen slot-ID distance). Invalid dirty
-   state discards the delta and reopens the immutable base; clean corruption and
-   poison fail closed (P0-4).
+    added without explicit operator authorization. On every controlled exit the
+    feed stops between slots and returns typed checkpoint authorization only after
+    queueing one resume checkpoint behind all sealed slot writes. Main publishes
+    `state.bin` only with that authorization and a clean worker drain; fatal feed
+    exits never authorize publication. Clean restart resumes that final slot. A
+    crash, interrupted shutdown, bank-hash mismatch, or old schema forces a fresh
+    network snapshot; `--fresh-snapshot` provides the same explicit operator path.
+    There is no WAL or crash recovery.
 
 ## Replay fidelity
 

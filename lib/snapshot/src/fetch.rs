@@ -183,8 +183,8 @@ impl Read for WatchdogReader {
         }
 
         if self.last_log.elapsed() >= Duration::from_secs(2) {
-            let mb_per_s = (self.read_total as f64) / self.started.elapsed().as_secs_f64()
-                / 1_000_000.0;
+            let mb_per_s =
+                (self.read_total as f64) / self.started.elapsed().as_secs_f64() / 1_000_000.0;
             let pct_val = self
                 .content_len
                 .map(|len| (self.read_total as f64 / len as f64) * 100.0);

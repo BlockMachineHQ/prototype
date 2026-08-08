@@ -1,5 +1,12 @@
 # Epoch-boundary replay: crossing epochs with a bit-faithful bank hash
 
+> **PERSISTENCE UPDATE (2026-08-09):** `wip-fast` preserves the clean-restart
+> epoch state described here but captures it only in the one controlled-shutdown
+> schema-v10 checkpoint. Dirty or interrupted runs cannot restore generated epoch
+> artifacts and instead force a fresh network snapshot. Historical poison/COW
+> procedures below remain evidence for their original builds, not current
+> operations. The generated/restored live boundary acceptance remains open.
+>
 > **VALIDATION UPDATE (2026-07-27) — integrated baseline crossed 1006→1007,
 > then OOMed before restart.** The former `wip-epoch` code through `a6d0682` is
 > integrated in `wip`; that branch/ref and worktree are retired. Exact baseline

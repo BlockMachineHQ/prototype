@@ -111,7 +111,8 @@ sets systemd `RefuseManualStart=true`. Changing that value is an explicit
 committed authorization. Do not authorize it before the 32-GiB memory gate
 passes unless the operator explicitly accepts and records the guard or
 unguarded OOM risk. bm never auto-restarts; systemd sends SIGINT and allows ten
-minutes for its final checkpoint.
+minutes for its one final checkpoint. If that deadline is exceeded, the retained
+dirty marker forces a fresh network snapshot on the next start.
 
 Jito ShredStream's published shutdown date is 2026-09-05. This configuration is
 therefore transitional and provides no ingress continuity beyond that date.
@@ -123,7 +124,8 @@ declare `bm.service` and does not build the immutable bm package as part of its
 system closure. `bm-dev.service` runs
 `/var/cache/blockmachine/target/release/bm`, is never enabled at boot, never
 auto-restarts, and is started only by an operator. It retains the production
-SIGINT and ten-minute checkpoint shutdown contract.
+SIGINT and ten-minute clean-checkpoint shutdown contract; an interrupted stop
+requires a fresh network snapshot.
 
 The x86_64 Linux default dev shell pins Rust 1.97.1 and all native dependencies
 needed by the workspace. Cargo's registry/git cache and target directory live

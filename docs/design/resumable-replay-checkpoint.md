@@ -1,5 +1,22 @@
 # Resumable replay checkpoint
 
+> **2026-08-09 schema-v10 `wip-fast` supersession:** the current throughput cut
+> deliberately supports clean-shutdown resume only. Ordinary replay performs no
+> checkpoint serialization or state publication. A controlled exit stops between
+> slots, queues one resume checkpoint after all sealed account batches, drains the
+> canonical writer, msyncs segments, streams a checksummed `state.bin`, atomically
+> renames it, writes a tiny clean-checkpoint sentinel, and clears `delta/dirty`
+> last. The sentinel prevents a lost `state.bin` from being mistaken for a
+> pristine extraction. A crash, interrupted checkpoint,
+> bank-hash mismatch, dirty open, or old schema forces a fresh network snapshot;
+> `--fresh-snapshot` requests the same path. There is no WAL, generation rollback,
+> poison protocol, store identity, or backward compatibility. Opening a clean
+> checkpoint does not dirty it; the first canonical mutation fsyncs dirty before
+> touching delta state. The feed returns typed checkpoint authorization, and main
+> refuses publication on every fatal exit even if a request was accidentally
+> queued. Delta slot reuse is immediate after shard-lock reader quiescence. Local
+> deterministic restart tests pass; host acceptance remains open.
+>
 > **2026-08-07 schema-v9 integration:** integrated `wip` replaces the nested
 > v8 envelope with a fixed header and streams the bincode payload directly from
 > held delta-index shard guards through a BLAKE3 hashing writer. Checkpoint writes
@@ -56,7 +73,7 @@
 > The *resume seed selection* (checkpoint vs pristine vs fail-fast, §5) survives
 > unchanged.
 
-## Schema-v9 mechanism (current candidate)
+## Schema-v9 mechanism (historical)
 
 - `commit_slot` first reserves and writes every live record without changing the
   index. Any allocation/I/O failure releases all reservations. Only after every

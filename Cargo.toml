@@ -202,11 +202,6 @@ serde = { version = "=1.0.228", features = ["derive"] }
 # Receiver half of solana-streamer's EvictingSender is a crossbeam Receiver;
 # the version pin matches what the rest of the stack already resolves to.
 crossbeam-channel = "=0.5.16"
-# Epoch-based reclamation for the bounded slab delta: a freed slot rejoins its
-# class free-list only after every reader pinned before the free has drained, so
-# the single writer never overwrites bytes a reader may still be memcpying (the
-# slot-reuse read-safety mechanism). Already resolved transitively via rayon.
-crossbeam-epoch = "=0.9.20"
 # statvfs (disk-runway gauge) + fallocate (reserve a new delta segment's blocks
 # before any mmap write, so segment growth can't SIGBUS on a full disk). Already
 # in tree at 1.1.4; pinning reuses that resolution.

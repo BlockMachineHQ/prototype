@@ -44,7 +44,7 @@ mainnet snapshot + turbine/Jito shreds
     -> streaming extract + mmap AccountsStore
     -> prefilter -> sigverify -> FEC -> resident shred ring + UDP repair
     -> 52% duplicate-confirmation latch -> solana-svm replay
-    -> lattice bank hash -> vote oracle -> durable checkpoint
+    -> lattice bank hash -> vote oracle -> controlled-shutdown checkpoint
 ```
 
 The `AccountsStore` is an immutable append-vec snapshot base plus a bounded
@@ -75,13 +75,14 @@ supervision of every remaining stage is still open under P0-9.
 | 2026-07-15 | A wiped-disk bootstrap held the tip for ~7 h; the epoch candidate produced byte-identical BM straight-through versus BM clean-restart bank hashes across two synthetic 32-slot boundaries (`N -> N+1 -> restart -> N+2`) — deterministic restart coverage, not an Agave golden test or live boundary match | [cold soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md), [epoch milestone](docs/reports/changelog.md#2026-07-15) |
 | 2026-07-22 | `wip-epoch` produced bm's first live exact epoch-boundary hash match at mainnet 1004→1005, repeated it on the full Tower-era feature candidate, then clean-reopened post-boundary and continued exact matching | [live boundary report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md) |
 | 2026-07-25 | The epoch code, now integrated in `wip`, exact-reconciled manifest-seeded 1006→1007 on a fresh baseline run; that run then repeated the prior OOM at the exact checkpoint/flush-queue boundary, attributing checkpoint pressure and base-absent delta tombstone retention for `wip-oom` | [checkpoint-pressure OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md) |
+| 2026-08-09 | `wip-fast` removed periodic generations and per-slot checkpoint serialization; schema v10 writes one clean-exit checkpoint and forces a fresh network snapshot after any dirty or incompatible start | [current status](PROGRESS.md) |
 
 ### Next milestones
 
 Current ordering, ownership, and check state live in
 [`PROGRESS.md`](PROGRESS.md#backlog-living). The next outcomes are:
 
-- Land and validate the 32-GiB memory-envelope fixes on `wip-oom`, then
+- Host-validate the throughput-first schema-v10 cut and its memory envelope, then
   live-validate the remaining clean-restart `N+1 -> N+2`
   generated/restored-stakes boundary.
 - Admit only verified or successfully executed votes into fork choice and carry
@@ -131,9 +132,9 @@ mainnet-beta; ledger/snapshot dirs default under `~/.blockmachine`. Flags live i
 `bin/bm/src/cli.rs` (grouped **Gossip** / **Snapshot** / **TVU** / **Spool** /
 **Observability** in `--help`).
 
-**Reuse is implicit.** If `<ledger_dir>/extracted/db/` holds a populated store, `bm`
-skips gossip + download + unpack and reopens it — resuming replay from the
-persisted checkpoint when one exists.
+**Reuse is clean-only.** If `<ledger_dir>/extracted/db/` holds a current-schema
+clean checkpoint, `bm` resumes it. A dirty, interrupted, mismatched, or incompatible
+store forces a fresh network snapshot. `--fresh-snapshot` requests that explicitly.
 
 For long mainnet soaks, run under `tmux` and filter the noisy targets:
 
@@ -162,9 +163,9 @@ The slot gauges describe different edges:
   `bm_tip_support_stake_fraction`.
 - `bm_forkchoice_confirmed_tip` and `bm_forkchoice_heaviest_tip` describe bm's
   52% latch and heaviest tracked branch.
-- `bm_replay_executed_frontier`, `bm_replay_oracle_reconciled_frontier`, and
-  `bm_replay_durable_frontier` separate execution, the highest exact-match slot,
-  and durable persistence. The oracle value is not a proof of gap-free coverage:
+- `bm_replay_executed_frontier` and `bm_replay_oracle_reconciled_frontier`
+  separate execution from the highest exact-match slot. The oracle value is not
+  a proof of gap-free coverage:
   pending and explicitly aged-out unreconciled hashes can exist below it.
 
 `bm_replay_lag_slots` is measured against `bm_tip_slot`, not the raw shred edge.

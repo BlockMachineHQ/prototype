@@ -442,7 +442,6 @@ fn persist_epoch_artifact(
 pub(crate) fn load_epoch_artifacts(
     store: &AccountsStore,
     extract_dir: &Path,
-    resume_epoch: Epoch,
 ) -> Result<BTreeMap<Epoch, EpochArtifact>, String> {
     let Some(blob) = store.checkpoint_section(bm_replay::EPOCH_SOURCE_CHECKPOINT_SECTION) else {
         return Ok(BTreeMap::new());
@@ -455,15 +454,6 @@ pub(crate) fn load_epoch_artifacts(
             refs.version
         ));
     }
-    // A restorable checkpoint can lag a boundary that already pruned artifacts
-    // (an unclean restart restores the last durable COW generation, at most one
-    // boundary behind the pruning publish). That publish deleted files below
-    // `(resume_epoch + 2) - (MAX_LEADER_SCHEDULE_STAKES - 1)` in the worst case,
-    // so refs below that are stale-by-construction: skip them (nothing reads
-    // epochs that old — the oracle's pending window spans at most 2 epochs and
-    // leaders need N-1..N+1) instead of hard-failing on their pruned files. A
-    // missing file for a ref AT or ABOVE the bound remains fatal.
-    let skip_below = generated_epoch_retention_bound(resume_epoch.saturating_add(2));
     let artifact_dir = extract_dir.join("db/meta/epoch-artifacts");
     let mut artifacts = BTreeMap::new();
     let mut prior = None;
@@ -472,26 +462,6 @@ pub(crate) fn load_epoch_artifacts(
             return Err("epoch artifact references are not sorted and unique".into());
         }
         prior = Some(epoch);
-        if epoch < skip_below {
-            tracing::info!(
-                epoch,
-                skip_below,
-                resume_epoch,
-                "skipping checkpoint-referenced epoch artifact below the retention bound",
-            );
-            let stale = epoch_artifact_path(&artifact_dir, epoch, &expected_hash);
-            if let Err(error) = std::fs::remove_file(&stale)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(
-                    epoch,
-                    path = %stale.display(),
-                    %error,
-                    "failed to delete stale epoch artifact",
-                );
-            }
-            continue;
-        }
         let path = epoch_artifact_path(&artifact_dir, epoch, &expected_hash);
         let bytes = std::fs::read(&path)
             .map_err(|error| format!("read required epoch artifact {}: {error}", path.display()))?;

@@ -787,7 +787,7 @@
   {
    "type": "timeseries",
    "title": "Slot markers - live, fork choice, and trust frontiers",
-   "description": "Absolute slot markers without assuming a strict ordering: live shred edge, heaviest fork, gossip-vote tip, 52% duplicate-confirmation latch, executed/sealed state, latest exact bank-hash match, and synced durable generation. Latest exact match is not contiguous coverage; pending and age-outs are shown below. First gap and repair reach render only when nonzero.",
+   "description": "Absolute slot markers without assuming a strict ordering: live shred edge, heaviest fork, gossip-vote tip, 52% duplicate-confirmation latch, executed/sealed state, and latest exact bank-hash match. Latest exact match is not contiguous coverage; pending and age-outs are shown below. First gap and repair reach render only when nonzero.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -917,21 +917,6 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "durable generation"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "dark-blue"
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
        "options": "first gap"
       },
       "properties": [
@@ -1045,16 +1030,6 @@
      "expr": "max(bm_replay_oracle_reconciled_frontier{instance=\"$instance\"})",
      "legendFormat": "latest exact match",
      "refId": "F"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "max(bm_replay_durable_frontier{instance=\"$instance\"})",
-     "legendFormat": "durable generation",
-     "refId": "G"
     },
     {
      "datasource": {
@@ -2417,8 +2392,8 @@
   },
   {
    "type": "timeseries",
-   "title": "Durability & persistent-store pressure",
-   "description": "Crash rollback exposure, flush state, disk runway, and pending reclaimed bytes. Byte series use the right axis.",
+   "title": "Persistent-store pressure",
+   "description": "Canonical-store flush state and disk runway. Disk bytes use the right axis.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -2514,16 +2489,6 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "clamp_min(max(bm_replay_executed_frontier{instance=\"$instance\"}) - max(bm_replay_durable_frontier{instance=\"$instance\"}), 0)",
-     "legendFormat": "rollback slots",
-     "refId": "A"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
      "expr": "min(bm_store_disk_available_bytes{instance=\"$instance\"})",
      "legendFormat": "disk free",
      "refId": "B"
@@ -2547,16 +2512,6 @@
      "expr": "max(bm_overlay_flush_error{instance=\"$instance\"})",
      "legendFormat": "flush error",
      "refId": "D"
-    },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
-     },
-     "editorMode": "code",
-     "expr": "max(bm_overlay_delta_pending_free_bytes{instance=\"$instance\"})",
-     "legendFormat": "pending free",
-     "refId": "G"
     }
    ]
   },
@@ -7004,7 +6959,7 @@
     {
      "type": "timeseries",
      "title": "Delta capacity vs live set (bounded)",
-     "description": "The bound in action: occupied slot bytes (allocated slabs, incl. class-rounding slack) and capacity should PLATEAU toward alive bytes (the live account payload) instead of growing unboundedly. pending_free = tombstoned bytes awaiting epoch reclamation; a persistent climb means readers are pinning reclamation.",
+     "description": "The bound in action: occupied slot bytes (allocated slabs, including class-rounding slack) and capacity should plateau toward alive bytes instead of growing unboundedly.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -7105,17 +7060,7 @@
        "expr": "max(bm_overlay_delta_alive_bytes{instance=\"$instance\"})",
        "legendFormat": "alive",
        "refId": "C"
-      },
-      {
-       "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-       },
-       "editorMode": "code",
-       "expr": "max(bm_overlay_delta_pending_free_bytes{instance=\"$instance\"})",
-       "legendFormat": "pending_free",
-       "refId": "D"
-      }
+       }
      ]
     },
     {
@@ -7266,8 +7211,8 @@
     },
     {
      "type": "timeseries",
-     "title": "Allocation reuse ratio & read retries",
-     "description": "reuse ratio = free-list-served ÷ total allocations (rising toward 1.0 as the working set stabilizes = the bound working). read_retries/s = optimistic Loc/generation re-checks that lost a race with slot reuse and re-read; a nonzero-but-small rate is healthy, a spike means heavy reader/writer contention on churned slots.",
+     "title": "Allocation reuse ratio",
+     "description": "Free-list-served allocations divided by total allocations. The ratio should rise toward 1.0 as the bounded working set stabilizes.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -7322,26 +7267,7 @@
           }
          }
         ]
-       },
-       {
-        "matcher": {
-         "id": "byName",
-         "options": "read_retries/s"
-        },
-        "properties": [
-         {
-          "id": "custom.axisPlacement",
-          "value": "right"
-         },
-         {
-          "id": "color",
-          "value": {
-           "mode": "fixed",
-           "fixedColor": "orange"
-          }
-         }
-        ]
-       }
+        }
       ]
      },
      "options": {
@@ -7368,17 +7294,7 @@
        "expr": "sum(rate(bm_overlay_delta_reused_allocations_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_overlay_delta_allocations_total{instance=\"$instance\"}[$__rate_interval])) > 0)",
        "legendFormat": "reuse_ratio",
        "refId": "A"
-      },
-      {
-       "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-       },
-       "editorMode": "code",
-       "expr": "sum(rate(bm_overlay_delta_read_retries_total{instance=\"$instance\"}[$__rate_interval]))",
-       "legendFormat": "read_retries/s",
-       "refId": "B"
-      }
+       }
      ]
     },
     {
@@ -7543,7 +7459,7 @@
     {
      "type": "timeseries",
      "title": "Delta flush rate - slots & accounts /s",
-     "description": "OverlayStore flush into the mutable bounded delta. slots_committed/s should track replay slots/s; accounts_written/s is delta write volume. This is not COW durability: the durable frontier advances only when a synced generation is published.",
+     "description": "OverlayStore flush into the mutable bounded delta. slots_committed/s should track replay slots/s; accounts_written/s is canonical delta write volume.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -7647,8 +7563,8 @@
    "panels": [
     {
      "type": "timeseries",
-     "title": "Trust frontiers - executed vs latest exact match vs durable",
-     "description": "Executed/sealed state, highest exact bank-hash match, and synced COW durable restart point. Latest exact match can advance over unreconciled slots; use pending, oldest age, and age-out counters for coverage.",
+     "title": "Trust frontiers - executed vs latest exact match",
+     "description": "Executed/sealed state and highest exact bank-hash match. Latest exact match can advance over unreconciled slots; use pending, oldest age, and age-out counters for coverage.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -7714,22 +7630,7 @@
           }
          }
         ]
-       },
-       {
-        "matcher": {
-         "id": "byName",
-         "options": "durable generation"
-        },
-        "properties": [
-         {
-          "id": "color",
-          "value": {
-           "mode": "fixed",
-           "fixedColor": "dark-blue"
-          }
-         }
-        ]
-       }
+        }
       ]
      },
      "options": {
@@ -7766,17 +7667,7 @@
        "expr": "max(bm_replay_oracle_reconciled_frontier{instance=\"$instance\"})",
        "legendFormat": "latest exact match",
        "refId": "B"
-      },
-      {
-       "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-       },
-       "editorMode": "code",
-       "expr": "max(bm_replay_durable_frontier{instance=\"$instance\"})",
-       "legendFormat": "durable generation",
-       "refId": "C"
-      }
+       }
      ]
     },
     {

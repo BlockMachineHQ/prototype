@@ -5,17 +5,17 @@
 //! per pubkey suffices.
 //!
 //! Read path: `delta` (live record or tombstone) then `base`. Write path:
-//! transactionally reserve/write a full slot, then publish its index changes.
-//! Periodic checksummed COW generations make unclean restart safe: locations
-//! referenced by the last durable `state.bin` are pinned against reuse/unlink
-//! until the next generation is atomically published. A dirty reopen restores
-//! that generation; invalid dirty state falls back to the immutable base.
+//! apply canonical slot changes directly to the delta.
+//! A controlled shutdown writes the only reusable checkpoint. Opening is
+//! read-only with respect to resume eligibility; the first canonical mutation
+//! durably marks the store dirty before changing delta state. An unclean reopen
+//! is rejected so the caller replaces the derived store from a fresh snapshot.
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use bincode::Options;
 use serde::{Deserialize, Serialize};
@@ -42,31 +42,24 @@ use crate::error::{Result, StoreError};
 /// checkpoints carry named extension `sections` (forward-extensible without a
 /// schema bump). A v7 `state.bin` fails at open → rebuild.
 /// v9: account modification slots are preserved in delta records and the state
-/// file uses a streamed fixed header. Existing stores are rebuilt, not migrated.
-pub(crate) const SCHEMA_VERSION: u32 = 9;
+/// file uses a streamed fixed header.
+/// v10: clean-shutdown-only persistence; periodic COW generations, crash restore,
+/// store identity, and durable poisoning are removed. Existing stores rebuild.
+pub(crate) const SCHEMA_VERSION: u32 = 10;
 
 const STATE_FILE: &str = "state.bin";
 const STATE_TMP_FILE: &str = "state.bin.tmp";
-const STATE_MAGIC: [u8; 8] = *b"BMSTATE9";
-const STATE_HEADER_LEN: usize = 76;
-/// Durable proof that this store has published at least one state generation.
-/// If this marker exists but a CLEAN open cannot find `state.bin`, absence is
-/// corruption — never reinterpret it as a pristine base and delete the delta.
-const GENERATION_FILE: &str = "generation";
-/// Present from the first writable open until a clean shutdown generation is
-/// durable. Presence on open means the previous run was unclean; a valid
-/// `state.bin` is still safe because COW pins preserve every referenced Loc.
+const STATE_MAGIC: [u8; 8] = *b"BMSTAT10";
+const STATE_HEADER_LEN: usize = 60;
+/// Created before the first canonical mutation and removed only after the final
+/// shutdown checkpoint is durable.
 const DIRTY_FILE: &str = "dirty";
-const DIRTY_MARKER_LEN: usize = 4096;
-const POISON_PREFIX: &[u8] = b"BM_POISONED_V1\n";
-const POISON_FILE: &str = "poisoned";
-const POISONED_STATE_FILE: &str = "state.bin.poisoned";
+/// Distinguishes a pristine extracted snapshot (no state file yet) from a clean
+/// checkpoint whose state file was lost. It carries no generation semantics.
+const RESUME_MARKER_FILE: &str = "resume_checkpoint";
 /// Advisory exclusive lock under `meta/` held for the process lifetime — two
 /// `bm` processes must never mutate one store (audit Backlog #8).
 const LOCK_FILE: &str = "lock";
-/// 16 random-ish bytes under `meta/` identifying THIS store instance, so a
-/// `state.bin` copied from (or left behind by) a different store is refused.
-const STORE_ID_FILE: &str = "store_id";
 
 /// Owned read result. `data` is copied out of the mmap (no decompress).
 pub struct AccountView {
@@ -85,20 +78,16 @@ pub struct DeltaAccountScan {
     pub tombstones: Vec<Pubkey>,
 }
 
-/// Bounded-delta storage stats sampled at the metrics cadence. `allocations`,
-/// `reused`, and `read_retries` are cumulative counters (the feed emits them via
-/// `.absolute()`); the rest are point-in-time gauges. `occupied_slot_bytes` vs
-/// `alive_bytes` exposes slab fragmentation; `pending_free_bytes` should not
-/// trend up (reclamation keeping pace with reader quiescence).
+/// Bounded-delta storage stats sampled at the metrics cadence. `allocations` and
+/// `reused` are cumulative counters; the rest are point-in-time gauges.
+/// `occupied_slot_bytes` versus `alive_bytes` exposes slab fragmentation.
 pub struct DeltaTierStats {
     pub segments: usize,
     pub alive_bytes: u64,
     pub capacity_bytes: u64,
     pub occupied_slot_bytes: u64,
-    pub pending_free_bytes: u64,
     pub allocations: u64,
     pub reused: u64,
-    pub read_retries: u64,
     pub disk_available_bytes: u64,
 }
 
@@ -111,8 +100,8 @@ pub struct AccountWrite<'a> {
     pub data: &'a [u8],
 }
 
-/// Bank-hash resume checkpoint, stashed in RAM on each `commit_slot` and
-/// persisted with the delta at shutdown. The blobs are opaque to the store —
+/// Bank-hash resume checkpoint captured once during controlled shutdown. The
+/// blobs are opaque to the store —
 /// `bm_replay` encodes the lattice accumulator (`lt_hash`), the serialized
 /// parent-hash chain (`bank_hashes`), and the blockhash-validity window
 /// (`recent_blockhashes`).
@@ -123,7 +112,7 @@ pub struct Checkpoint {
     /// Epoch-boundary running state (`bm_replay` encodes running `capitalization`
     /// + `block_height`).
     ///
-    /// Mandatory and nonempty under schema v8+; the replay reader rejects an
+    /// Mandatory and nonempty under schema v10; the replay reader rejects an
     /// absent, empty, or corrupt value rather than reseeding from the manifest.
     pub running_state: Vec<u8>,
     /// Named opaque extension sections, persisted verbatim with the checkpoint.
@@ -138,7 +127,7 @@ struct StoredCheckpoint {
     lt_hash: Vec<u8>,
     bank_hashes: Vec<u8>,
     recent_blockhashes: Vec<u8>,
-    // MANDATORY under schema v8+ (no `#[serde(default)]` leniency): a checkpoint
+    // Mandatory under schema v10 (no `#[serde(default)]` leniency): a checkpoint
     // without running state cannot be resumed safely — the old manifest fallback
     // silently reseeded snapshot-slot capitalization/block-height (audit P0-6).
     running_state: Vec<u8>,
@@ -272,21 +261,18 @@ pub struct AccountsStore {
     base_count: u64,
     delta: Delta,
     bank_slot: AtomicU64,
-    /// Last slot captured by a fully synced + atomically renamed state
-    /// generation. Unlike `bank_slot`, this never advances on an in-RAM commit.
-    durable_slot: AtomicU64,
-    /// Set immediately on any reconciled bank-hash mismatch. Even when the
-    /// durable generation predates the mismatch (and is safe to recover), this
-    /// process must not persist its newer divergent in-RAM state at shutdown.
+    /// Set immediately on any reconciled bank-hash mismatch. The process must
+    /// not persist divergent in-RAM state at shutdown.
     refuse_persist: AtomicBool,
-    /// Serializes generation publication against mismatch classification. A
-    /// mismatch either wins first (publication sees refuse=true) or waits for an
-    /// in-flight publication, then sees its new durable frontier and poisons it.
-    generation_gate: Mutex<()>,
+    /// Fast path for the lazy clean-to-dirty transition. The marker is fsynced
+    /// before the first canonical mutation, not merely by opening the store.
+    dirty_marked: AtomicBool,
+    /// 0 = writable, 1 = final checkpoint captured, 2 = state published.
+    lifecycle: AtomicU8,
+    /// Serializes state publication against mismatch refusal. Ordinary slot
+    /// commits use the atomic lifecycle check and remain single-writer.
+    persistence_gate: Mutex<()>,
     checkpoint: Mutex<Option<StoredCheckpoint>>,
-    store_id: [u8; 16],
-    #[cfg(test)]
-    fail_generation_marker: AtomicBool,
     /// Exclusive advisory flock on `meta/lock`, held for the store's lifetime
     /// (released on drop). Never read — existence IS the mechanism.
     _lock: File,
@@ -303,29 +289,29 @@ impl AccountsStore {
 
         // Exclusive lock FIRST — everything after this may mutate the store.
         let lock = acquire_exclusive_lock(dir)?;
-        if meta_dir(dir).join(POISON_FILE).exists() || dir.join(POISONED_STATE_FILE).exists() {
-            return Err(StoreError::Poisoned {
-                dir: dir.to_path_buf(),
-            });
-        }
         let prior_dirty = inspect_dirty(dir)?;
-        if prior_dirty == DirtyState::Poisoned {
-            return Err(StoreError::Poisoned {
+        if prior_dirty == DirtyState::Unclean {
+            return Err(StoreError::FreshSnapshotRequired {
                 dir: dir.to_path_buf(),
+                reason: "previous writable session did not complete its shutdown checkpoint",
             });
         }
-        let was_dirty = prior_dirty == DirtyState::Unclean;
-        let store_id = load_or_create_store_id(&meta_dir(dir))?;
 
         // Version: stamp on first open, validate thereafter.
         let version_path = meta_dir(dir).join("version");
         match fs::read(&version_path) {
             Ok(bytes) => {
-                let found = parse_u32_le(&bytes)?;
+                let found = parse_u32_le(&bytes).map_err(|error| {
+                    tracing::error!(%error, "store schema marker is malformed");
+                    StoreError::FreshSnapshotRequired {
+                        dir: dir.to_path_buf(),
+                        reason: "on-disk schema marker is malformed",
+                    }
+                })?;
                 if found != SCHEMA_VERSION {
-                    return Err(StoreError::SchemaMismatch {
-                        found,
-                        expected: SCHEMA_VERSION,
+                    return Err(StoreError::FreshSnapshotRequired {
+                        dir: dir.to_path_buf(),
+                        reason: "on-disk schema is not current",
                     });
                 }
             }
@@ -335,7 +321,13 @@ impl AccountsStore {
             Err(e) => return Err(e.into()),
         }
 
-        let base = Base::load(dir)?;
+        let base = Base::load(dir).map_err(|error| {
+            tracing::error!(%error, "snapshot base is not reusable");
+            StoreError::FreshSnapshotRequired {
+                dir: dir.to_path_buf(),
+                reason: "snapshot base is incomplete or corrupt",
+            }
+        })?;
         let base_count = base.as_ref().map_or(0, Base::count);
 
         let state_path = dir.join(STATE_FILE);
@@ -344,85 +336,49 @@ impl AccountsStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(e.into()),
         };
-        let generation_path = meta_dir(dir).join(GENERATION_FILE);
-        let generation_exists = match fs::metadata(&generation_path) {
+        let resume_marker_exists = match fs::metadata(meta_dir(dir).join(RESUME_MARKER_FILE)) {
             Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e.into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
         };
-        if !state_exists && !was_dirty && generation_exists {
-            return Err(StoreError::Corrupt(
-                "clean store generation marker exists but state.bin is missing".into(),
-            ));
+        if !state_exists && resume_marker_exists {
+            return Err(StoreError::FreshSnapshotRequired {
+                dir: dir.to_path_buf(),
+                reason: "clean shutdown checkpoint state is missing",
+            });
         }
         let (bank_slot, checkpoint, delta) = if state_exists {
-            match read_validated_state(&state_path, store_id) {
-                Ok(state) => {
-                    if was_dirty {
-                        tracing::warn!(
-                            bank_slot = state.bank_slot,
-                            "unclean store reopen; restoring last durable COW generation"
-                        );
-                    }
-                    // Delta::restore may clean unlisted COW files, so the dirty
-                    // marker must be durable first. If a CLEAN generation fails
-                    // restore, remove the marker again: retry must remain a
-                    // clean-corruption refusal, never silently downgrade to the
-                    // unclean fallback.
-                    ensure_dirty(dir)?;
-                    match Delta::restore(&delta_dir(dir), state.delta) {
-                        Ok(delta) => (state.bank_slot, state.checkpoint, delta),
-                        Err(error) if was_dirty => {
-                            tracing::error!(
-                                %error,
-                                "unclean durable generation cannot restore; discarding delta"
-                            );
-                            discard_state_files(dir)?;
-                            let bank_slot = bootstrap_bank_slot(dir)?;
-                            let delta = Delta::create(&delta_dir(dir))?;
-                            (bank_slot, None, delta)
-                        }
-                        Err(error) => {
-                            let _ = clear_dirty(dir);
-                            return Err(error);
-                        }
-                    }
+            let state = read_validated_state(&state_path).map_err(|error| {
+                tracing::error!(%error, "stored shutdown checkpoint is not reusable");
+                StoreError::FreshSnapshotRequired {
+                    dir: dir.to_path_buf(),
+                    reason: "shutdown checkpoint is incompatible or corrupt",
                 }
-                Err(error) if was_dirty => {
-                    tracing::error!(
-                        %error,
-                        "unclean store has no valid durable generation; discarding delta"
-                    );
-                    discard_state_files(dir)?;
-                    let bank_slot = bootstrap_bank_slot(dir)?;
-                    let delta = Delta::create(&delta_dir(dir))?;
-                    (bank_slot, None, delta)
+            })?;
+            let delta = Delta::restore(&delta_dir(dir), state.delta).map_err(|error| {
+                tracing::error!(%error, "stored delta is not reusable");
+                StoreError::FreshSnapshotRequired {
+                    dir: dir.to_path_buf(),
+                    reason: "shutdown checkpoint delta is incomplete or corrupt",
                 }
-                Err(error) => return Err(error),
-            }
+            })?;
+            (state.bank_slot, state.checkpoint, delta)
         } else {
-            if was_dirty {
-                tracing::warn!("unclean store had no durable generation; opening pristine base");
-            }
-            ensure_dirty(dir)?;
             let bank_slot = bootstrap_bank_slot(dir)?;
             let delta = Delta::create(&delta_dir(dir))?;
             (bank_slot, None, delta)
         };
-
         Ok(Self {
             dir: dir.to_path_buf(),
             base,
             base_count,
             delta,
             bank_slot: AtomicU64::new(bank_slot),
-            durable_slot: AtomicU64::new(bank_slot),
             refuse_persist: AtomicBool::new(false),
-            generation_gate: Mutex::new(()),
+            dirty_marked: AtomicBool::new(false),
+            lifecycle: AtomicU8::new(0),
+            persistence_gate: Mutex::new(()),
             checkpoint: Mutex::new(checkpoint),
-            store_id,
-            #[cfg(test)]
-            fail_generation_marker: AtomicBool::new(false),
             _lock: lock,
         })
     }
@@ -431,97 +387,55 @@ impl AccountsStore {
         self.bank_slot.load(Ordering::Relaxed)
     }
 
-    /// Last slot covered by a synced, checksummed state generation.
-    pub fn durable_slot(&self) -> Slot {
-        self.durable_slot.load(Ordering::Acquire)
-    }
-
     /// Record a reconciled bank-hash mismatch before the feed declares its fatal
-    /// halt. Persistence is refused for the rest of this process. If the bad
-    /// slot is already at/below the durable generation, write + fsync a poison
-    /// marker and move state.bin aside so NO future open can resume it.
+    /// halt. Persistence is refused; the retained dirty marker forces a fresh
+    /// snapshot on the next start.
     pub fn record_bank_hash_mismatch(
         &self,
         slot: Slot,
         computed: [u8; 32],
         cluster: [u8; 32],
     ) -> Result<()> {
-        let _generation = self.generation_gate.lock().unwrap();
+        let _persistence = self.persistence_gate.lock().unwrap();
         self.refuse_persist.store(true, Ordering::Release);
-        if slot > self.durable_slot() {
+        if let Err(dirty_error) = self.ensure_dirty_locked() {
+            let state_path = self.dir.join(STATE_FILE);
+            let invalidate_result = (|| -> Result<()> {
+                let mut state = fs::OpenOptions::new().write(true).open(&state_path)?;
+                state.seek(SeekFrom::Start(0))?;
+                state.write_all(b"INVALID!")?;
+                state.sync_all()?;
+                Ok(())
+            })();
+            if let Err(invalidate_error) = invalidate_result {
+                return Err(StoreError::Corrupt(format!(
+                    "failed to make late mismatch durable: dirty marker: {dirty_error}; state invalidation: {invalidate_error}"
+                )));
+            }
+        }
+        tracing::error!(
+            slot,
+            ?computed,
+            ?cluster,
+            "store persistence refused after bank-hash mismatch"
+        );
+        Ok(())
+    }
+
+    fn ensure_dirty_before_mutation(&self) -> Result<()> {
+        if self.dirty_marked.load(Ordering::Acquire) {
             return Ok(());
         }
+        let _persistence = self.persistence_gate.lock().unwrap();
+        self.ensure_dirty_locked()
+    }
 
-        // Poison the already-allocated dirty marker FIRST. This needs no new
-        // directory entry or disk allocation. Still attempt the independent
-        // poison file and state rename if it fails: one damaged evidence path
-        // must not leave a known-bad durable generation resumable.
-        let mut refusal_durable = false;
-        let mut errors = Vec::new();
-        let dirty_path = delta_dir(&self.dir).join(DIRTY_FILE);
-        let mut marker = vec![0u8; DIRTY_MARKER_LEN];
-        let marker_text = format!(
-            "BM_POISONED_V1\nslot={slot}\ncomputed={computed:?}\ncluster={cluster:?}\ndurable_slot={}\n",
-            self.durable_slot()
-        );
-        let marker_bytes = marker_text.as_bytes();
-        let copy_len = marker_bytes.len().min(marker.len());
-        marker[..copy_len].copy_from_slice(&marker_bytes[..copy_len]);
-        match (|| -> Result<()> {
-            let mut dirty_file = fs::OpenOptions::new().write(true).open(&dirty_path)?;
-            dirty_file.write_all(&marker)?;
-            dirty_file.sync_all()?;
-            Ok(())
-        })() {
-            Ok(()) => refusal_durable = true,
-            Err(error) => errors.push(format!("dirty poison marker: {error}")),
-        }
-
-        let meta = meta_dir(&self.dir);
-        let poison = meta.join(POISON_FILE);
-        let tmp = meta.join("poisoned.tmp");
-        let evidence = format!(
-            "slot={slot}\ncomputed={computed:?}\ncluster={cluster:?}\ndurable_slot={}\n",
-            self.durable_slot()
-        );
-        match (|| -> Result<()> {
-            fs::write(&tmp, evidence)?;
-            File::open(&tmp)?.sync_all()?;
-            fs::rename(&tmp, &poison)?;
-            File::open(&meta)?.sync_all()?;
-            Ok(())
-        })() {
-            Ok(()) => refusal_durable = true,
-            Err(error) => errors.push(format!("meta poison marker: {error}")),
-        }
-
-        let state = self.dir.join(STATE_FILE);
-        match (|| -> Result<bool> {
-            match fs::metadata(&state) {
-                Ok(_) => {
-                    fs::rename(&state, self.dir.join(POISONED_STATE_FILE))?;
-                    File::open(&self.dir)?.sync_all()?;
-                    Ok(true)
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(error) => Err(error.into()),
-            }
-        })() {
-            Ok(renamed) => refusal_durable |= renamed,
-            Err(error) => errors.push(format!("state poison rename: {error}")),
-        }
-
-        if !refusal_durable {
-            return Err(StoreError::Corrupt(format!(
-                "failed to poison durable generation: {}",
-                errors.join("; ")
-            )));
-        }
-        if !errors.is_empty() {
-            return Err(StoreError::Corrupt(format!(
-                "store is poison-refused but evidence is incomplete: {}",
-                errors.join("; ")
-            )));
+    /// `persistence_gate` must be held when this is called from a path that can
+    /// race checkpoint publication or mismatch refusal.
+    fn ensure_dirty_locked(&self) -> Result<()> {
+        if !self.dirty_marked.load(Ordering::Acquire) {
+            ensure_dirty(&self.dir)?;
+            self.dirty_marked.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -611,12 +525,9 @@ impl AccountsStore {
         Ok(out)
     }
 
-    /// Apply one rooted replay commit **transactionally** (audit P0-4B /
-    /// Backlog #8). Phase 1 reserves + writes every record without touching the
-    /// index — a failure (disk exhaustion, segment-create I/O error) releases
-    /// the reservations and leaves account/index state at the prior slot.
-    /// Phase 2 publishes: index repoints + tombstones, pure in-memory and
-    /// infallible. `bank_slot` and the RAM checkpoint advance only on success.
+    /// Apply one canonical slot. Any write failure leaves the process dirty and
+    /// is fatal; dirty stores are never reopened, so no rollback machinery is
+    /// needed inside the store.
     pub fn commit_slot(
         &self,
         bank_slot: Slot,
@@ -624,14 +535,24 @@ impl AccountsStore {
         deletes: &[Pubkey],
         checkpoint: Option<&Checkpoint>,
     ) -> Result<()> {
-        let _generation = self.generation_gate.lock().unwrap();
-        // Phase 1 — stage. `staged[i]` pairs `writes[i]`; `None` marks a
-        // zero-lamport write (a delete, nothing to reserve).
-        let mut staged: Vec<Option<crate::delta::Reservation>> = Vec::with_capacity(writes.len());
+        if self.lifecycle.load(Ordering::Acquire) != 0 {
+            return Err(StoreError::StoreClosed {
+                dir: self.dir.clone(),
+            });
+        }
+        if checkpoint.is_some_and(|checkpoint| checkpoint.running_state.is_empty()) {
+            return Err(StoreError::InvalidCheckpoint {
+                reason: "running_state is empty",
+            });
+        }
+        self.ensure_dirty_before_mutation()?;
+        for pubkey in deletes {
+            self.apply_delete(pubkey);
+        }
         let mut encoded = Vec::new();
         for write in writes {
             if write.lamports == 0 {
-                staged.push(None);
+                self.apply_delete(&write.pubkey);
                 continue;
             }
             encode::write_record(
@@ -643,46 +564,20 @@ impl AccountsStore {
                 write.executable,
                 write.data,
             );
-            match self.delta.reserve(&encoded) {
-                Ok(res) => staged.push(Some(res)),
-                Err(e) => {
-                    // Rollback: nothing was published, so readers never saw
-                    // these slots — release them synchronously.
-                    for res in staged.into_iter().flatten() {
-                        self.delta.release(res);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-
-        // Phase 2 — publish. `writes`/`deletes` key sets are disjoint (the
-        // overlay drains a pubkey-keyed map), so ordering between them is
-        // immaterial; keep the historical delete-then-write order.
-        for pubkey in deletes {
-            self.apply_delete(pubkey);
-        }
-        for (write, res) in writes.iter().zip(staged) {
-            match res {
-                None => self.apply_delete(&write.pubkey),
-                Some(res) => {
-                    // `publish` returns the pre-write delta state, so only a key
-                    // absent from the delta consults the base for len tracking.
-                    let prev = self.delta.publish(write.pubkey.as_array(), res);
-                    let present_before = match prev {
-                        Some(live) => live,
-                        None => self.base_contains(&write.pubkey),
-                    };
-                    if !present_before {
-                        self.delta.add_extra_len(1);
-                    }
-                }
+            let prev = self.delta.put(write.pubkey.as_array(), &encoded)?;
+            let present_before = match prev {
+                Some(live) => live,
+                None => self.base_contains(&write.pubkey),
+            };
+            if !present_before {
+                self.delta.add_extra_len(1);
             }
         }
 
         self.bank_slot.store(bank_slot, Ordering::Relaxed);
         if let Some(cp) = checkpoint {
             *self.checkpoint.lock().unwrap() = Some(StoredCheckpoint::from(cp));
+            self.lifecycle.store(1, Ordering::Release);
         }
         Ok(())
     }
@@ -706,10 +601,8 @@ impl AccountsStore {
             alive_bytes: s.alive_bytes,
             capacity_bytes: s.capacity_bytes,
             occupied_slot_bytes: s.occupied_slot_bytes,
-            pending_free_bytes: s.pending_free_bytes,
             allocations: s.allocations,
             reused: s.reused,
-            read_retries: s.read_retries,
             disk_available_bytes: self.delta.disk_available_bytes(),
         }
     }
@@ -748,7 +641,7 @@ impl AccountsStore {
 
     /// The epoch-boundary running-state blob (running `capitalization` +
     /// `block_height`). `None` when no checkpoint is present. Mandatory in every
-    /// checkpoint under schema v8+ (pre-blob checkpoints are rejected at open by
+    /// checkpoint under schema v10 (older checkpoints are rejected at open by
     /// the version bump); an empty blob on a present checkpoint is a corruption
     /// signal the caller must refuse, never a "reseed from manifest" hint.
     pub fn running_state_blob(&self) -> Option<Vec<u8>> {
@@ -771,27 +664,29 @@ impl AccountsStore {
         })
     }
 
-    /// Finish a clean exit: msync the delta segments, stream one checksummed
-    /// `state.bin`, and fsync the directory so the rename itself is durable.
-    pub fn persist_generation(&self) -> Result<()> {
-        self.persist_state(false)
-    }
-
     pub fn persist_on_shutdown(&self) -> Result<()> {
-        self.persist_state(true)
+        self.persist_state()
     }
 
-    #[cfg(test)]
-    fn inject_generation_marker_failure(&self) {
-        self.fail_generation_marker.store(true, Ordering::Relaxed);
-    }
-
-    fn persist_state(&self, clean_shutdown: bool) -> Result<()> {
-        let _generation = self.generation_gate.lock().unwrap();
+    fn persist_state(&self) -> Result<()> {
+        let _persistence = self.persistence_gate.lock().unwrap();
         if self.refuse_persist.load(Ordering::Acquire) {
-            return Err(StoreError::Poisoned {
+            return Err(StoreError::PersistenceRefused {
                 dir: self.dir.clone(),
             });
+        }
+        match self.lifecycle.load(Ordering::Acquire) {
+            0 => {
+                return Err(StoreError::NoShutdownCheckpoint {
+                    dir: self.dir.clone(),
+                });
+            }
+            1 => {}
+            _ => {
+                return Err(StoreError::StoreClosed {
+                    dir: self.dir.clone(),
+                });
+            }
         }
         self.delta.flush_segments()?;
         let bank_slot = self.bank_slot();
@@ -816,12 +711,7 @@ impl AccountsStore {
         drop(checkpoint);
         writer.flush()?;
         writer.seek(SeekFrom::Start(0))?;
-        writer.write_all(&state_header(
-            bank_slot,
-            self.store_id,
-            payload_len,
-            checksum,
-        ))?;
+        writer.write_all(&state_header(bank_slot, payload_len, checksum))?;
         writer.flush()?;
         writer.get_ref().sync_all()?;
         drop(writer);
@@ -829,31 +719,10 @@ impl AccountsStore {
         // Without the directory fsync the rename can be lost by a crash shortly
         // after a "clean" shutdown, resurrecting the previous state.bin.
         File::open(&self.dir)?.sync_all()?;
-        // The new state is now authoritative. Publish this before any later
-        // metadata work can fail so a waiting mismatch poisons the visible file.
-        self.durable_slot.store(bank_slot, Ordering::Release);
-        #[cfg(test)]
-        if self.fail_generation_marker.swap(false, Ordering::Relaxed) {
-            return Err(std::io::Error::other("injected generation marker failure").into());
-        }
-        let generation = meta_dir(&self.dir).join(GENERATION_FILE);
-        match fs::metadata(&generation) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::write(&generation, SCHEMA_VERSION.to_le_bytes())?;
-                File::open(&generation)?.sync_all()?;
-                File::open(meta_dir(&self.dir))?.sync_all()?;
-            }
-            Err(e) => return Err(e.into()),
-        }
-        // The atomic rename made this generation authoritative. Anything it no
-        // longer references can finally enter reader-epoch reclamation; a crash
-        // before this point restores the old generation whose Locs stayed pinned.
-        self.delta.release_generation_pins();
-
-        if clean_shutdown {
-            clear_dirty(&self.dir)?;
-        }
+        ensure_resume_marker(&self.dir)?;
+        self.lifecycle.store(2, Ordering::Release);
+        clear_dirty(&self.dir)?;
+        self.dirty_marked.store(false, Ordering::Release);
         Ok(())
     }
 }
@@ -870,22 +739,18 @@ fn bootstrap_bank_slot(dir: &Path) -> Result<Slot> {
 enum DirtyState {
     Clean,
     Unclean,
-    Poisoned,
 }
 
 fn inspect_dirty(dir: &Path) -> Result<DirtyState> {
     let path = delta_dir(dir).join(DIRTY_FILE);
     match fs::read(path) {
-        Ok(bytes) if bytes.starts_with(POISON_PREFIX) => Ok(DirtyState::Poisoned),
         Ok(_) => Ok(DirtyState::Unclean),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DirtyState::Clean),
         Err(e) => Err(e.into()),
     }
 }
 
-/// Durably mark this writable lifetime dirty. The fixed preallocated block is
-/// later overwritten in-place with a poison record; that fail-closed transition
-/// does not need free disk space or a new directory entry.
+/// Durably mark this writable lifetime dirty.
 fn ensure_dirty(dir: &Path) -> Result<()> {
     let delta = delta_dir(dir);
     let path = delta.join(DIRTY_FILE);
@@ -894,13 +759,9 @@ fn ensure_dirty(dir: &Path) -> Result<()> {
             .create_new(true)
             .write(true)
             .open(&path)?;
-        file.write_all(&vec![0u8; DIRTY_MARKER_LEN])?;
+        file.write_all(b"dirty\n")?;
         file.sync_all()?;
         File::open(delta)?.sync_all()?;
-    } else if fs::metadata(&path)?.len() < DIRTY_MARKER_LEN as u64 {
-        let mut file = fs::OpenOptions::new().write(true).open(&path)?;
-        file.write_all(&vec![0u8; DIRTY_MARKER_LEN])?;
-        file.sync_all()?;
     }
     Ok(())
 }
@@ -915,20 +776,21 @@ fn clear_dirty(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn discard_state_files(dir: &Path) -> Result<()> {
-    for name in [STATE_FILE, "state.bin.tmp"] {
-        match fs::remove_file(dir.join(name)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+fn ensure_resume_marker(dir: &Path) -> Result<()> {
+    let meta = meta_dir(dir);
+    let path = meta.join(RESUME_MARKER_FILE);
+    match fs::metadata(&path) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
-    match fs::remove_file(meta_dir(dir).join(GENERATION_FILE)) {
-        Ok(()) => File::open(meta_dir(dir))?.sync_all()?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    File::open(dir)?.sync_all()?;
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)?;
+    file.write_all(&SCHEMA_VERSION.to_le_bytes())?;
+    file.sync_all()?;
+    File::open(meta)?.sync_all()?;
     Ok(())
 }
 
@@ -951,64 +813,22 @@ fn acquire_exclusive_lock(dir: &Path) -> Result<File> {
     }
 }
 
-/// Load (or mint on first open) the 16-byte store-instance identity. Uniqueness
-/// — not secrecy — is the requirement: it only has to distinguish this store
-/// instance from any other so a foreign/stale `state.bin` is refused at open.
-fn load_or_create_store_id(meta: &Path) -> Result<[u8; 16]> {
-    let path = meta.join(STORE_ID_FILE);
-    match fs::read(&path) {
-        Ok(bytes) => bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| StoreError::Malformed {
-                context: "meta store_id",
-                reason: format!("expected 16 bytes, got {}", bytes.len()),
-            }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut hasher = blake3::Hasher::new();
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            hasher.update(&nanos.to_le_bytes());
-            hasher.update(&std::process::id().to_le_bytes());
-            hasher.update(path.as_os_str().as_encoded_bytes());
-            let id: [u8; 16] = hasher.finalize().as_bytes()[..16]
-                .try_into()
-                .expect("blake3 output is 32 bytes");
-            let tmp = meta.join("store_id.tmp");
-            fs::write(&tmp, id)?;
-            File::open(&tmp)?.sync_all()?;
-            fs::rename(tmp, &path)?;
-            File::open(meta)?.sync_all()?;
-            Ok(id)
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
 fn bincode_options() -> impl Options {
     bincode::DefaultOptions::new().with_fixint_encoding()
 }
 
-fn state_header(
-    bank_slot: Slot,
-    store_id: [u8; 16],
-    payload_len: u64,
-    checksum: [u8; 32],
-) -> [u8; STATE_HEADER_LEN] {
+fn state_header(bank_slot: Slot, payload_len: u64, checksum: [u8; 32]) -> [u8; STATE_HEADER_LEN] {
     let mut header = [0u8; STATE_HEADER_LEN];
     header[0..8].copy_from_slice(&STATE_MAGIC);
     header[8..12].copy_from_slice(&SCHEMA_VERSION.to_le_bytes());
     header[12..20].copy_from_slice(&bank_slot.to_le_bytes());
-    header[20..36].copy_from_slice(&store_id);
-    header[36..44].copy_from_slice(&payload_len.to_le_bytes());
-    header[44..76].copy_from_slice(&checksum);
+    header[20..28].copy_from_slice(&payload_len.to_le_bytes());
+    header[28..60].copy_from_slice(&checksum);
     header
 }
 
-/// Validate the fixed v9 header and payload checksum before decoding state.
-fn read_validated_state(path: &Path, store_id: [u8; 16]) -> Result<StoredState> {
+/// Validate the fixed header and payload checksum before decoding state.
+fn read_validated_state(path: &Path) -> Result<StoredState> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     if file_len < STATE_HEADER_LEN as u64 {
@@ -1029,14 +849,8 @@ fn read_validated_state(path: &Path, store_id: [u8; 16]) -> Result<StoredState> 
         });
     }
     let bank_slot = u64::from_le_bytes(header[12..20].try_into().unwrap());
-    let state_store_id: [u8; 16] = header[20..36].try_into().unwrap();
-    if state_store_id != store_id {
-        return Err(StoreError::Corrupt(
-            "state.bin was written by a different store instance".into(),
-        ));
-    }
-    let payload_len = u64::from_le_bytes(header[36..44].try_into().unwrap());
-    let checksum: [u8; 32] = header[44..76].try_into().unwrap();
+    let payload_len = u64::from_le_bytes(header[20..28].try_into().unwrap());
+    let checksum: [u8; 32] = header[28..60].try_into().unwrap();
     let expected_len = (STATE_HEADER_LEN as u64)
         .checked_add(payload_len)
         .ok_or_else(|| StoreError::Corrupt("state.bin payload length overflow".into()))?;
@@ -1094,6 +908,25 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    fn persist(store: &AccountsStore) {
+        if store.lifecycle.load(Ordering::Acquire) == 0 {
+            store
+                .commit_slot(store.bank_slot(), &[], &[], Some(&checkpoint()))
+                .unwrap();
+        }
+        store.persist_on_shutdown().unwrap();
+    }
+
+    fn checkpoint() -> Checkpoint {
+        Checkpoint {
+            lt_hash: vec![0; 8],
+            bank_hashes: vec![],
+            recent_blockhashes: vec![],
+            running_state: vec![0; 16],
+            sections: vec![],
+        }
+    }
+
     #[test]
     fn open_creates_empty_store() {
         let dir = tempdir().unwrap();
@@ -1106,34 +939,30 @@ mod tests {
     #[test]
     fn schema_mismatch_errors() {
         let dir = tempdir().unwrap();
-        AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path()).unwrap();
+        persist(&store);
+        drop(store);
         fs::write(meta_dir(dir.path()).join("version"), 99u32.to_le_bytes()).unwrap();
         match AccountsStore::open(dir.path()) {
-            Err(StoreError::SchemaMismatch { found, expected }) => {
-                assert_eq!(found, 99);
-                assert_eq!(expected, SCHEMA_VERSION);
-            }
-            Err(other) => panic!("expected SchemaMismatch, got error {other:?}"),
-            Ok(_) => panic!("expected SchemaMismatch, got Ok(_)"),
+            Err(StoreError::FreshSnapshotRequired { .. }) => {}
+            Err(other) => panic!("expected fresh-snapshot refusal, got {other:?}"),
+            Ok(_) => panic!("old schema must not open"),
         }
     }
 
-    /// Any pre-v8 store fails open: v7 rejected missing `running_state`
-    /// checkpoints (audit P0-6 / Backlog #3); v8 rejects any un-enveloped
-    /// `state.bin` (audit P0-4 / Backlog #8). Rebuild, never migrate.
+    /// Old stores are derived artifacts and always request a fresh snapshot.
     #[test]
     fn older_schema_store_fails_open() {
         let dir = tempdir().unwrap();
-        AccountsStore::open(dir.path()).unwrap();
-        for old in [6u32, 7u32, 8u32] {
+        let store = AccountsStore::open(dir.path()).unwrap();
+        persist(&store);
+        drop(store);
+        for old in [6u32, 7u32, 8u32, 9u32] {
             fs::write(meta_dir(dir.path()).join("version"), old.to_le_bytes()).unwrap();
             match AccountsStore::open(dir.path()) {
-                Err(StoreError::SchemaMismatch { found, expected }) => {
-                    assert_eq!(found, old);
-                    assert_eq!(expected, SCHEMA_VERSION);
-                }
-                Err(other) => panic!("expected SchemaMismatch, got error {other:?}"),
-                Ok(_) => panic!("expected SchemaMismatch, got Ok(_)"),
+                Err(StoreError::FreshSnapshotRequired { .. }) => {}
+                Err(other) => panic!("expected fresh-snapshot refusal, got {other:?}"),
+                Ok(_) => panic!("old schema must not open"),
             }
         }
     }
@@ -1334,7 +1163,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(store.checkpoint_slot(), Some(42));
-            store.persist_on_shutdown().unwrap();
+            persist(&store);
         }
 
         let store = AccountsStore::open(dir.path()).unwrap();
@@ -1472,7 +1301,7 @@ mod tests {
         assert!(store.get(&pk0).unwrap().is_none());
         assert_eq!(store.delta.index_snapshot(), vec![(pk0.to_bytes(), false)]);
         assert_eq!(store.len(), 1499);
-        store.persist_on_shutdown().unwrap();
+        persist(&store);
         drop(store);
         let store = AccountsStore::open(dir.path()).unwrap();
         assert!(store.get(&pk0).unwrap().is_none());
@@ -1503,7 +1332,7 @@ mod tests {
                 .unwrap();
             store.commit_slot(20, &[], &[], None).unwrap();
             assert_eq!(store.get(&key).unwrap().unwrap().modification_slot, 10);
-            store.persist_on_shutdown().unwrap();
+            persist(&store);
         }
         let store = AccountsStore::open(dir.path()).unwrap();
         assert_eq!(store.bank_slot(), 20);
@@ -1533,53 +1362,16 @@ mod tests {
         store.commit_slot(2, &[], &[key], None).unwrap();
         assert!(store.delta.index_snapshot().is_empty());
         assert_eq!(store.len(), 0);
-        store.persist_on_shutdown().unwrap();
+        persist(&store);
         drop(store);
 
         let store = AccountsStore::open(dir.path()).unwrap();
         assert!(store.delta.index_snapshot().is_empty());
         assert_eq!(store.len(), 0);
-    }
-
-    #[test]
-    fn delta_only_delete_obeys_generation_cow() {
-        let dir = tempdir().unwrap();
-        let key = Pubkey::new_unique();
-        let owner = Pubkey::new_unique();
-        {
-            let store = AccountsStore::open(dir.path()).unwrap();
-            store
-                .commit_slot(
-                    10,
-                    &[AccountWrite {
-                        pubkey: key,
-                        lamports: 1,
-                        rent_epoch: 0,
-                        owner,
-                        executable: false,
-                        data: b"durable-ten",
-                    }],
-                    &[],
-                    None,
-                )
-                .unwrap();
-            store.persist_generation().unwrap();
-            store.commit_slot(11, &[], &[key], None).unwrap();
-            assert!(store.get(&key).unwrap().is_none());
-        }
-
-        {
-            let store = AccountsStore::open(dir.path()).unwrap();
-            assert_eq!(store.bank_slot(), 10);
-            assert!(store.get(&key).unwrap().is_some());
-            store.commit_slot(11, &[], &[key], None).unwrap();
-            store.persist_generation().unwrap();
-        }
-
+        drop(store);
         let store = AccountsStore::open(dir.path()).unwrap();
-        assert_eq!(store.bank_slot(), 11);
-        assert!(store.get(&key).unwrap().is_none());
         assert!(store.delta.index_snapshot().is_empty());
+        assert_eq!(store.len(), 0);
     }
 
     #[test]
@@ -1605,17 +1397,14 @@ mod tests {
                             data: &data,
                         }],
                         &[],
-                        Some(&Checkpoint {
-                            lt_hash: vec![0u8; 8],
-                            bank_hashes: vec![],
-                            recent_blockhashes: vec![],
-                            running_state: vec![],
-                            sections: vec![],
-                        }),
+                        None,
                     )
                     .unwrap();
             }
             assert_eq!(store.len(), 2000);
+            store
+                .commit_slot(2000, &[], &[], Some(&checkpoint()))
+                .unwrap();
             store.persist_on_shutdown().unwrap();
         }
 
@@ -1630,448 +1419,243 @@ mod tests {
     }
 
     #[test]
-    fn commit_slot_failure_rolls_back_the_whole_slot() {
-        let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
-        let owner = Pubkey::new_unique();
-        let existing = Pubkey::new_unique();
-        let deleted = Pubkey::new_unique();
-        let new_key = Pubkey::new_unique();
-        let write = |pubkey, lamports, data: &'static [u8]| AccountWrite {
-            pubkey,
-            lamports,
-            rent_epoch: 0,
-            owner,
-            executable: false,
-            data,
-        };
-        store
-            .commit_slot(
-                1,
-                &[write(existing, 10, b"old"), write(deleted, 20, b"keep")],
-                &[],
-                None,
-            )
-            .unwrap();
-
-        // Reserve the first write, fail the second. Deletes publish only after
-        // every reservation succeeds, so NONE of slot 2 may become visible.
-        store.delta.inject_reserve_failure_after(1);
-        assert!(
-            store
-                .commit_slot(
-                    2,
-                    &[write(existing, 30, b"new"), write(new_key, 40, b"new-key"),],
-                    &[deleted],
-                    None,
-                )
-                .is_err()
-        );
-
-        assert_eq!(store.bank_slot(), 1);
-        assert_eq!(store.len(), 2);
-        assert_eq!(store.get(&existing).unwrap().unwrap().data, b"old");
-        assert_eq!(store.get(&deleted).unwrap().unwrap().data, b"keep");
-        assert!(store.get(&new_key).unwrap().is_none());
-    }
-
-    #[test]
     fn state_envelope_rejects_payload_corruption() {
         let dir = tempdir().unwrap();
         {
             let store = AccountsStore::open(dir.path()).unwrap();
             store.commit_slot(1, &[], &[], None).unwrap();
-            store.persist_on_shutdown().unwrap();
+            persist(&store);
         }
 
         let path = dir.path().join(STATE_FILE);
         let mut bytes = fs::read(&path).unwrap();
         bytes[STATE_HEADER_LEN] ^= 0x80;
         fs::write(&path, bytes).unwrap();
-        match AccountsStore::open(dir.path()) {
-            Err(StoreError::Corrupt(message)) => {
-                assert!(message.contains("checksum"), "unexpected error: {message}");
-            }
-            Err(other) => panic!("expected checksum corruption, got {other:?}"),
-            Ok(_) => panic!("corrupt state.bin must not open"),
-        }
+        assert!(matches!(
+            AccountsStore::open(dir.path()),
+            Err(StoreError::FreshSnapshotRequired { .. })
+        ));
         assert!(
             !delta_dir(dir.path()).join(DIRTY_FILE).exists(),
             "a failed clean-state validation must not reclassify the next open as unclean"
         );
         assert!(matches!(
             AccountsStore::open(dir.path()),
-            Err(StoreError::Corrupt(_))
+            Err(StoreError::FreshSnapshotRequired { .. })
+        ));
+    }
+
+    #[test]
+    fn missing_clean_checkpoint_state_requires_fresh_snapshot() {
+        let dir = tempdir().unwrap();
+        {
+            let store = AccountsStore::open(dir.path()).unwrap();
+            store
+                .commit_slot(10, &[], &[], Some(&checkpoint()))
+                .unwrap();
+            store.persist_on_shutdown().unwrap();
+        }
+        fs::remove_file(dir.path().join(STATE_FILE)).unwrap();
+        assert!(matches!(
+            AccountsStore::open(dir.path()),
+            Err(StoreError::FreshSnapshotRequired { .. })
         ));
     }
 
     #[test]
     fn state_header_rejects_truncation_and_trailing_bytes() {
         let dir = tempdir().unwrap();
-        let store_id = {
+        {
             let store = AccountsStore::open(dir.path()).unwrap();
             store.commit_slot(1, &[], &[], None).unwrap();
-            store.persist_on_shutdown().unwrap();
-            store.store_id
-        };
+            persist(&store);
+        }
         let path = dir.path().join(STATE_FILE);
         let valid = fs::read(&path).unwrap();
 
         fs::write(&path, &valid[..STATE_HEADER_LEN - 1]).unwrap();
-        assert!(read_validated_state(&path, store_id).is_err());
+        assert!(read_validated_state(&path).is_err());
 
         let mut trailing = valid.clone();
         trailing.push(0);
         fs::write(&path, trailing).unwrap();
-        assert!(read_validated_state(&path, store_id).is_err());
-    }
-
-    #[test]
-    fn unclean_reopen_restores_last_durable_generation() {
-        let dir = tempdir().unwrap();
-        let owner = Pubkey::new_unique();
-        let key = Pubkey::new_unique();
-        {
-            let store = AccountsStore::open(dir.path()).unwrap();
-            store
-                .commit_slot(
-                    10,
-                    &[AccountWrite {
-                        pubkey: key,
-                        lamports: 10,
-                        rent_epoch: 0,
-                        owner,
-                        executable: false,
-                        data: b"generation-10",
-                    }],
-                    &[],
-                    None,
-                )
-                .unwrap();
-            store.persist_generation().unwrap();
-            assert_eq!(store.durable_slot(), 10);
-
-            // Post-generation mutation: the old Loc is generation-pinned, so a
-            // crash cannot reuse it underneath slot 10's state.bin.
-            store
-                .commit_slot(
-                    11,
-                    &[AccountWrite {
-                        pubkey: key,
-                        lamports: 11,
-                        rent_epoch: 0,
-                        owner,
-                        executable: false,
-                        data: b"uncheckpointed-11",
-                    }],
-                    &[],
-                    None,
-                )
-                .unwrap();
-            assert_eq!(store.bank_slot(), 11);
-            assert!(delta_dir(dir.path()).join(DIRTY_FILE).exists());
-            // Drop without persist_on_shutdown: model SIGKILL (the advisory
-            // lock releases, the durable dirty marker remains).
-        }
-
-        let store = AccountsStore::open(dir.path()).unwrap();
-        assert_eq!(store.bank_slot(), 10);
-        assert_eq!(store.durable_slot(), 10);
-        assert_eq!(store.get(&key).unwrap().unwrap().data, b"generation-10");
-    }
-
-    #[test]
-    fn newer_generation_advances_unclean_recovery_point() {
-        let dir = tempdir().unwrap();
-        let owner = Pubkey::new_unique();
-        let key = Pubkey::new_unique();
-        {
-            let store = AccountsStore::open(dir.path()).unwrap();
-            for slot in [10u64, 20] {
-                let data = slot.to_le_bytes();
-                store
-                    .commit_slot(
-                        slot,
-                        &[AccountWrite {
-                            pubkey: key,
-                            lamports: slot,
-                            rent_epoch: 0,
-                            owner,
-                            executable: false,
-                            data: &data,
-                        }],
-                        &[],
-                        None,
-                    )
-                    .unwrap();
-                store.persist_generation().unwrap();
-            }
-            store
-                .commit_slot(
-                    21,
-                    &[AccountWrite {
-                        pubkey: key,
-                        lamports: 21,
-                        rent_epoch: 0,
-                        owner,
-                        executable: false,
-                        data: b"not durable",
-                    }],
-                    &[],
-                    None,
-                )
-                .unwrap();
-        }
-
-        let store = AccountsStore::open(dir.path()).unwrap();
-        assert_eq!(store.bank_slot(), 20);
-        assert_eq!(store.get(&key).unwrap().unwrap().data, 20u64.to_le_bytes());
-    }
-
-    #[test]
-    fn corrupt_unclean_generation_discards_delta_fail_closed() {
-        let dir = tempdir().unwrap();
-        {
-            let store = AccountsStore::open(dir.path()).unwrap();
-            store
-                .commit_slot(
-                    1,
-                    &[AccountWrite {
-                        pubkey: Pubkey::new_unique(),
-                        lamports: 1,
-                        rent_epoch: 0,
-                        owner: Pubkey::new_unique(),
-                        executable: false,
-                        data: b"delta-only",
-                    }],
-                    &[],
-                    None,
-                )
-                .unwrap();
-            store.persist_generation().unwrap();
-        }
-
-        let path = dir.path().join(STATE_FILE);
-        let mut bytes = fs::read(&path).unwrap();
-        bytes[STATE_HEADER_LEN] ^= 0x80;
-        fs::write(&path, bytes).unwrap();
-
-        // Dirty + invalid generation cannot resume. The safe fallback is the
-        // immutable base (empty in this synthetic test), never partial delta.
-        let store = AccountsStore::open(dir.path()).unwrap();
-        assert_eq!(store.bank_slot(), 0);
-        assert!(store.is_empty());
-        assert!(!dir.path().join(STATE_FILE).exists());
-    }
-
-    #[test]
-    fn missing_segment_in_unclean_generation_discards_delta_fail_closed() {
-        let dir = tempdir().unwrap();
-        {
-            let store = AccountsStore::open(dir.path()).unwrap();
-            store
-                .commit_slot(
-                    1,
-                    &[AccountWrite {
-                        pubkey: Pubkey::new_unique(),
-                        lamports: 1,
-                        rent_epoch: 0,
-                        owner: Pubkey::new_unique(),
-                        executable: false,
-                        data: b"delta-only",
-                    }],
-                    &[],
-                    None,
-                )
-                .unwrap();
-            store.persist_generation().unwrap();
-        }
-        let segment = fs::read_dir(delta_dir(dir.path()))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("seg_") && name.ends_with(".dat"))
-            })
-            .expect("durable generation segment");
-        fs::remove_file(segment).unwrap();
-
-        let store = AccountsStore::open(dir.path()).unwrap();
-        assert_eq!(store.bank_slot(), 0);
-        assert!(store.is_empty());
-        assert!(!dir.path().join(STATE_FILE).exists());
-    }
-
-    #[test]
-    fn clean_missing_state_is_corruption_not_pristine_fallback() {
-        let dir = tempdir().unwrap();
-        {
-            let store = AccountsStore::open(dir.path()).unwrap();
-            store
-                .commit_slot(
-                    1,
-                    &[AccountWrite {
-                        pubkey: Pubkey::new_unique(),
-                        lamports: 1,
-                        rent_epoch: 0,
-                        owner: Pubkey::new_unique(),
-                        executable: false,
-                        data: b"must-not-delete",
-                    }],
-                    &[],
-                    None,
-                )
-                .unwrap();
-            store.persist_on_shutdown().unwrap();
-        }
-        assert!(meta_dir(dir.path()).join(GENERATION_FILE).exists());
-        let segments_before = fs::read_dir(delta_dir(dir.path())).unwrap().count();
-        fs::remove_file(dir.path().join(STATE_FILE)).unwrap();
-
-        assert!(matches!(
-            AccountsStore::open(dir.path()),
-            Err(StoreError::Corrupt(message)) if message.contains("state.bin is missing")
-        ));
-        assert_eq!(
-            fs::read_dir(delta_dir(dir.path())).unwrap().count(),
-            segments_before,
-            "clean missing state must not delete delta segments"
-        );
+        assert!(read_validated_state(&path).is_err());
     }
 
     #[test]
     fn clean_shutdown_clears_dirty_marker() {
         let dir = tempdir().unwrap();
         let store = AccountsStore::open(dir.path()).unwrap();
+        assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());
+        store.commit_slot(1, &[], &[], None).unwrap();
         assert!(delta_dir(dir.path()).join(DIRTY_FILE).exists());
-        store.persist_on_shutdown().unwrap();
+        persist(&store);
         assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());
     }
 
     #[test]
-    fn published_state_is_durable_before_later_metadata_failure() {
+    fn read_only_clean_reopen_remains_reusable() {
         let dir = tempdir().unwrap();
         {
             let store = AccountsStore::open(dir.path()).unwrap();
-            store.commit_slot(10, &[], &[], None).unwrap();
-            store.inject_generation_marker_failure();
-            let error = store.persist_generation().unwrap_err();
-            assert!(error.to_string().contains("generation marker"));
-            assert_eq!(store.durable_slot(), 10);
             store
-                .record_bank_hash_mismatch(10, [1u8; 32], [2u8; 32])
+                .commit_slot(10, &[], &[], Some(&checkpoint()))
                 .unwrap();
+            store.persist_on_shutdown().unwrap();
         }
-        assert!(matches!(
-            AccountsStore::open(dir.path()),
-            Err(StoreError::Poisoned { .. })
-        ));
-    }
-
-    #[test]
-    fn mismatch_after_durable_frontier_refuses_new_persist_but_keeps_safe_generation() {
-        let dir = tempdir().unwrap();
         {
             let store = AccountsStore::open(dir.path()).unwrap();
-            store.commit_slot(10, &[], &[], None).unwrap();
-            store.persist_generation().unwrap();
-            store.commit_slot(11, &[], &[], None).unwrap();
-            store
-                .record_bank_hash_mismatch(11, [1u8; 32], [2u8; 32])
-                .unwrap();
-            assert!(matches!(
-                store.persist_on_shutdown(),
-                Err(StoreError::Poisoned { .. })
-            ));
-            assert!(!meta_dir(dir.path()).join(POISON_FILE).exists());
+            assert_eq!(store.bank_slot(), 10);
+            assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());
         }
-
-        // Slot 10 predates the mismatch and remains a valid fast-restart point.
         let store = AccountsStore::open(dir.path()).unwrap();
         assert_eq!(store.bank_slot(), 10);
     }
 
     #[test]
-    fn mismatch_at_durable_frontier_poison_refuses_resume() {
+    fn shutdown_without_new_checkpoint_stays_dirty() {
+        let dir = tempdir().unwrap();
+        let store = AccountsStore::open(dir.path()).unwrap();
+        store.commit_slot(1, &[], &[], None).unwrap();
+        assert!(matches!(
+            store.persist_on_shutdown(),
+            Err(StoreError::NoShutdownCheckpoint { .. })
+        ));
+        drop(store);
+        assert!(matches!(
+            AccountsStore::open(dir.path()),
+            Err(StoreError::FreshSnapshotRequired { .. })
+        ));
+    }
+
+    #[test]
+    fn crash_after_clean_resume_requires_fresh_snapshot() {
         let dir = tempdir().unwrap();
         {
             let store = AccountsStore::open(dir.path()).unwrap();
-            store.commit_slot(10, &[], &[], None).unwrap();
-            store.persist_generation().unwrap();
             store
-                .record_bank_hash_mismatch(10, [1u8; 32], [2u8; 32])
+                .commit_slot(10, &[], &[], Some(&checkpoint()))
                 .unwrap();
-            assert!(meta_dir(dir.path()).join(POISON_FILE).exists());
-            assert!(dir.path().join(POISONED_STATE_FILE).exists());
+            store.persist_on_shutdown().unwrap();
+        }
+        {
+            let store = AccountsStore::open(dir.path()).unwrap();
+            store.commit_slot(11, &[], &[], None).unwrap();
+            // Drop with dirty present: model a crash outside the clean path.
         }
         assert!(matches!(
             AccountsStore::open(dir.path()),
-            Err(StoreError::Poisoned { .. })
+            Err(StoreError::FreshSnapshotRequired { .. })
         ));
     }
 
     #[test]
-    fn mismatch_attempts_other_poison_paths_after_dirty_marker_failure() {
+    fn mismatch_refuses_shutdown_checkpoint() {
+        let dir = tempdir().unwrap();
+        let store = AccountsStore::open(dir.path()).unwrap();
+        store
+            .commit_slot(10, &[], &[], Some(&checkpoint()))
+            .unwrap();
+        store
+            .record_bank_hash_mismatch(10, [1; 32], [2; 32])
+            .unwrap();
+        assert!(matches!(
+            store.persist_on_shutdown(),
+            Err(StoreError::PersistenceRefused { .. })
+        ));
+    }
+
+    #[test]
+    fn checkpoint_closes_store_and_late_mismatch_redirties_it() {
+        let dir = tempdir().unwrap();
+        let store = AccountsStore::open(dir.path()).unwrap();
+        store
+            .commit_slot(10, &[], &[], Some(&checkpoint()))
+            .unwrap();
+        store.persist_on_shutdown().unwrap();
+        assert!(matches!(
+            store.commit_slot(11, &[], &[], None),
+            Err(StoreError::StoreClosed { .. })
+        ));
+        store
+            .record_bank_hash_mismatch(10, [1; 32], [2; 32])
+            .unwrap();
+        drop(store);
+        assert!(matches!(
+            AccountsStore::open(dir.path()),
+            Err(StoreError::FreshSnapshotRequired { .. })
+        ));
+    }
+
+    #[test]
+    fn empty_running_state_cannot_close_store() {
+        let dir = tempdir().unwrap();
+        let store = AccountsStore::open(dir.path()).unwrap();
+        let mut invalid = checkpoint();
+        invalid.running_state.clear();
+        assert!(matches!(
+            store.commit_slot(10, &[], &[], Some(&invalid)),
+            Err(StoreError::InvalidCheckpoint { .. })
+        ));
+        assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());
+    }
+
+    #[test]
+    fn mismatch_before_first_mutation_requires_fresh_snapshot() {
         let dir = tempdir().unwrap();
         {
             let store = AccountsStore::open(dir.path()).unwrap();
-            store.commit_slot(10, &[], &[], None).unwrap();
-            store.persist_generation().unwrap();
-            fs::remove_file(delta_dir(dir.path()).join(DIRTY_FILE)).unwrap();
-
-            let error = store
-                .record_bank_hash_mismatch(10, [1u8; 32], [2u8; 32])
-                .unwrap_err();
-            assert!(error.to_string().contains("evidence is incomplete"));
-            assert!(meta_dir(dir.path()).join(POISON_FILE).exists());
-            assert!(dir.path().join(POISONED_STATE_FILE).exists());
+            store
+                .commit_slot(10, &[], &[], Some(&checkpoint()))
+                .unwrap();
+            store.persist_on_shutdown().unwrap();
+        }
+        {
+            let store = AccountsStore::open(dir.path()).unwrap();
+            assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());
+            store
+                .record_bank_hash_mismatch(10, [1; 32], [2; 32])
+                .unwrap();
         }
         assert!(matches!(
             AccountsStore::open(dir.path()),
-            Err(StoreError::Poisoned { .. })
+            Err(StoreError::FreshSnapshotRequired { .. })
         ));
     }
 
     #[test]
-    fn mismatch_racing_generation_is_either_unpublished_or_poisoned() {
+    fn mismatch_racing_shutdown_publication_never_leaves_reusable_state() {
         use std::sync::{Arc, Barrier};
 
-        for _ in 0..32 {
+        for _ in 0..16 {
             let dir = tempdir().unwrap();
             let store = Arc::new(AccountsStore::open(dir.path()).unwrap());
-            store.commit_slot(10, &[], &[], None).unwrap();
-            store.persist_generation().unwrap();
-            store.commit_slot(11, &[], &[], None).unwrap();
+            store
+                .commit_slot(10, &[], &[], Some(&checkpoint()))
+                .unwrap();
 
             let start = Arc::new(Barrier::new(3));
             let persist_store = store.clone();
             let persist_start = start.clone();
             let persist = std::thread::spawn(move || {
                 persist_start.wait();
-                persist_store.persist_generation()
+                persist_store.persist_on_shutdown()
             });
             let mismatch_store = store.clone();
             let mismatch_start = start.clone();
             let mismatch = std::thread::spawn(move || {
                 mismatch_start.wait();
-                mismatch_store.record_bank_hash_mismatch(11, [1u8; 32], [2u8; 32])
+                mismatch_store.record_bank_hash_mismatch(10, [1; 32], [2; 32])
             });
             start.wait();
-            let persist_result = persist.join().unwrap();
+            let _ = persist.join().unwrap();
             mismatch.join().unwrap().unwrap();
+            drop(store);
 
-            if store.durable_slot() == 11 {
-                assert_eq!(inspect_dirty(dir.path()).unwrap(), DirtyState::Poisoned);
-                assert!(dir.path().join(POISONED_STATE_FILE).exists());
-            } else {
-                assert_eq!(store.durable_slot(), 10);
-                assert!(
-                    persist_result.is_err(),
-                    "mismatch-first must refuse publish"
-                );
-                assert_ne!(inspect_dirty(dir.path()).unwrap(), DirtyState::Poisoned);
-            }
+            assert!(matches!(
+                AccountsStore::open(dir.path()),
+                Err(StoreError::FreshSnapshotRequired { .. })
+            ));
         }
     }
 
@@ -2084,6 +1668,7 @@ mod tests {
             Err(other) => panic!("expected Locked, got {other:?}"),
             Ok(_) => panic!("second opener must not share the store"),
         }
+        persist(&first);
         drop(first);
         AccountsStore::open(dir.path()).unwrap();
     }

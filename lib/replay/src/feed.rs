@@ -35,12 +35,11 @@ use crate::metrics::{
     FORKCHOICE_UNKNOWN_EPOCH_VOTES, OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_HIT,
     OVERLAY_BASE_CACHE_MISS, OVERLAY_BASE_CACHE_SEED, OVERLAY_DELTA_ALIVE_BYTES,
     OVERLAY_DELTA_ALLOCATIONS, OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
-    OVERLAY_DELTA_PENDING_FREE_BYTES, OVERLAY_DELTA_READ_RETRIES, OVERLAY_DELTA_REUSED_ALLOCATIONS,
-    OVERLAY_DELTA_SEGMENTS, OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_COMMIT_NS, OVERLAY_FLUSH_ERROR,
-    OVERLAY_GET_BASE, OVERLAY_GET_HOT, OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS,
-    REPLAY_APPLY_WRITES_NS, REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS,
-    REPLAY_CHECKPOINT_SEAL_NS, REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN,
-    REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_DAG_CALC_NS, REPLAY_DURABLE_FRONTIER, REPLAY_ENTRIES,
+    OVERLAY_DELTA_REUSED_ALLOCATIONS, OVERLAY_DELTA_SEGMENTS, OVERLAY_FLUSH_BACKLOG,
+    OVERLAY_FLUSH_COMMIT_NS, OVERLAY_FLUSH_ERROR, OVERLAY_GET_BASE, OVERLAY_GET_HOT,
+    OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS, REPLAY_APPLY_WRITES_NS,
+    REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS, REPLAY_COMMIT_COLLECT_NS,
+    REPLAY_COMPLETED_SEEN, REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_DAG_CALC_NS, REPLAY_ENTRIES,
     REPLAY_ENTRY_LOCKS_NS, REPLAY_EXEC_GROUPS, REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES,
     REPLAY_EXECUTE_CHECK_NS, REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS,
     REPLAY_EXECUTED_FRONTIER, REPLAY_FEED_DISPATCH_NS, REPLAY_FINALIZE_SLOT_NS,
@@ -483,7 +482,8 @@ impl HarvestState {
 /// discarding the band the download opened up, only to re-fetch it via repair.
 /// Floored at `frontier + MIN_FORWARD_SLOTS` so a not-yet-warmed tip (0) still
 /// admits the immediate lookahead. Shared with the bootstrap hand-off, which seeds
-/// `max_slot` from the spool's RPC tip. See docs/design/continuous-spool-to-tip.md.
+/// `max_slot` from the gossip-native spool tip. See
+/// docs/design/continuous-spool-to-tip.md.
 pub fn forward_prefilter_max(tip: Slot, frontier: Slot) -> Slot {
     tip.saturating_add(FORWARD_TIP_MARGIN)
         .max(frontier.saturating_add(MIN_FORWARD_SLOTS))
@@ -551,10 +551,6 @@ struct SlotOutcome {
     profile: SlotProfile,
     /// bm's computed bank hash for this finalized slot.
     computed_hash: Hash,
-    /// The slot's resume checkpoint, captured at finalize but NOT yet sealed. The
-    /// feed appends pending oracle state before sealing; reconciliation normally
-    /// arrives retroactively from descendant blocks.
-    checkpoint: bm_store::Checkpoint,
     /// `(vote_account, voted_slot, attested_bank_hash)` harvested from this
     /// slot's vote txs. The vote account is the oracle's stake-weight key.
     votes: Vec<(Pubkey, Slot, Hash)>,
@@ -589,14 +585,11 @@ struct SlotProfile {
     /// T0: per-pass feed-loop residue outside `replay_slot`. harvest_votes_ns
     /// accumulates across selection passes (including Wait passes), so per-slot
     /// division is amortized. oracle_reconcile_ns: `reconcile_oracle` (hash
-    /// record + vote tally + retro reconciliation). checkpoint_seal_ns: the
-    /// pending-oracle `checkpoint_blob` bincode + `seal_slot` handoff (added by
-    /// Backlog #6 — measured here for the first time). housekeeping_ns:
+    /// record + vote tally + retro reconciliation). housekeeping_ns:
     /// set_slot / flush-error check / prefilter root / window prune /
     /// fork-choice root / harvested retain.
     harvest_votes_ns: u64,
     oracle_reconcile_ns: u64,
-    checkpoint_seal_ns: u64,
     housekeeping_ns: u64,
     execute_commit_ns: u64,
     commit_collect_ns: u64,
@@ -637,9 +630,6 @@ impl SlotProfile {
         self.oracle_reconcile_ns = self
             .oracle_reconcile_ns
             .saturating_add(other.oracle_reconcile_ns);
-        self.checkpoint_seal_ns = self
-            .checkpoint_seal_ns
-            .saturating_add(other.checkpoint_seal_ns);
         self.housekeeping_ns = self.housekeeping_ns.saturating_add(other.housekeeping_ns);
         self.execute_commit_ns = self
             .execute_commit_ns
@@ -760,6 +750,15 @@ pub fn spawn_spool_collector(
         .expect("spawn spool collector")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedExit {
+    /// The feed stopped between slots and queued the sole shutdown checkpoint
+    /// behind every sealed-slot write.
+    CleanCheckpointQueued,
+    /// The run is not persistable. Main must leave any mutated store dirty.
+    Fatal,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_feed(
     rx: Receiver<SlotComplete>,
@@ -773,7 +772,7 @@ pub fn spawn_feed(
     fatal: Arc<AtomicBool>,
     exec_threads: usize,
     legacy_stake_weights: Option<(HashMap<Pubkey, u64>, u64)>,
-) -> JoinHandle<()> {
+) -> JoinHandle<FeedExit> {
     Builder::new()
         .name("bmReplayFeed".into())
         .spawn(move || {
@@ -807,7 +806,7 @@ fn run(
     fatal: Arc<AtomicBool>,
     exec_threads: usize,
     legacy_stake_weights: Option<(HashMap<Pubkey, u64>, u64)>,
-) {
+) -> FeedExit {
     let pool = ThreadPoolBuilder::new()
         .num_threads(REPLAY_VERIFY_THREADS)
         .thread_name(|i| format!("bmReplayVerify{i:02}"))
@@ -866,22 +865,22 @@ fn run(
                 Err(error) => {
                     tracing::error!(%error, "replay feed halted — invalid oracle checkpoint");
                     fatal_halt(&exit, &fatal, "oracle_checkpoint");
-                    return;
+                    return FeedExit::Fatal;
                 }
             }
         }
-        // Schema v8 forward checkpoints MUST carry pending oracle state. There
+        // Forward checkpoints MUST carry pending oracle state. There
         // is no shipped compatibility case: accepting absence would silently
         // forget unreconciled computed hashes after restart (audit P0-1).
         (Some(checkpoint_slot), None) => {
             tracing::error!(checkpoint_slot, "forward checkpoint has no oracle section");
             fatal_halt(&exit, &fatal, "oracle_checkpoint");
-            return;
+            return FeedExit::Fatal;
         }
         (None, Some(_)) => {
             tracing::error!("oracle section present without a store checkpoint");
             fatal_halt(&exit, &fatal, "oracle_checkpoint");
-            return;
+            return FeedExit::Fatal;
         }
         (None, None) => {
             let mut oracle = Oracle::new_with_catalog(driver.current_slot(), epoch_stake_catalog);
@@ -922,11 +921,13 @@ fn run(
         &fork_choice,
         &mut harvest,
         &mut dag,
+        &exit,
         &tip,
     ) {
         Ok(FeedControl::Continue) => {}
         Ok(FeedControl::EpochBoundary { slot, epoch }) => {
             halt_at_epoch_boundary(&driver, slot, epoch, &exit);
+            let feed_exit = finish_clean_feed(&driver, &oracle, &exit, &fatal);
             flush_metrics(
                 &mut stats,
                 &slots,
@@ -936,7 +937,7 @@ fn run(
                 &tip,
                 &mut dag,
             );
-            return;
+            return feed_exit;
         }
         Err(error) => {
             tracing::error!(%error, "replay feed halted — fatal divergence");
@@ -950,7 +951,7 @@ fn run(
                 &tip,
                 &mut dag,
             );
-            return;
+            return FeedExit::Fatal;
         }
     }
 
@@ -1004,7 +1005,7 @@ fn run(
                             &tip,
                             &mut dag,
                         );
-                        return;
+                        return FeedExit::Fatal;
                     }
                 } else {
                     slots.insert(slot, complete.parent_slot);
@@ -1028,11 +1029,13 @@ fn run(
                     &fork_choice,
                     &mut harvest,
                     &mut dag,
+                    &exit,
                     &tip,
                 ) {
                     Ok(FeedControl::Continue) => {}
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
                         halt_at_epoch_boundary(&driver, slot, epoch, &exit);
+                        let feed_exit = finish_clean_feed(&driver, &oracle, &exit, &fatal);
                         flush_metrics(
                             &mut stats,
                             &slots,
@@ -1042,7 +1045,7 @@ fn run(
                             &tip,
                             &mut dag,
                         );
-                        return;
+                        return feed_exit;
                     }
                     Err(error) => {
                         tracing::error!(%error, "replay feed halted — fatal divergence");
@@ -1056,12 +1059,24 @@ fn run(
                             &tip,
                             &mut dag,
                         );
-                        return;
+                        return FeedExit::Fatal;
                     }
                 }
             }
             FeedEvent::Complete(Err(_)) => {
                 handle_completion_disconnect(&exit, &fatal);
+                if fatal.load(Ordering::Relaxed) {
+                    flush_metrics(
+                        &mut stats,
+                        &slots,
+                        &driver,
+                        &oracle,
+                        &fork_choice,
+                        &tip,
+                        &mut dag,
+                    );
+                    return FeedExit::Fatal;
+                }
                 break;
             }
             FeedEvent::Harvest(Ok(result)) => {
@@ -1081,11 +1096,13 @@ fn run(
                     &fork_choice,
                     &mut harvest,
                     &mut dag,
+                    &exit,
                     &tip,
                 ) {
                     Ok(FeedControl::Continue) => {}
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
                         halt_at_epoch_boundary(&driver, slot, epoch, &exit);
+                        let feed_exit = finish_clean_feed(&driver, &oracle, &exit, &fatal);
                         flush_metrics(
                             &mut stats,
                             &slots,
@@ -1095,7 +1112,7 @@ fn run(
                             &tip,
                             &mut dag,
                         );
-                        return;
+                        return feed_exit;
                     }
                     Err(error) => {
                         tracing::error!(%error, "replay feed halted — fatal divergence");
@@ -1109,7 +1126,7 @@ fn run(
                             &tip,
                             &mut dag,
                         );
-                        return;
+                        return FeedExit::Fatal;
                     }
                 }
             }
@@ -1130,11 +1147,13 @@ fn run(
                     &fork_choice,
                     &mut harvest,
                     &mut dag,
+                    &exit,
                     &tip,
                 ) {
                     Ok(FeedControl::Continue) => {}
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
                         halt_at_epoch_boundary(&driver, slot, epoch, &exit);
+                        let feed_exit = finish_clean_feed(&driver, &oracle, &exit, &fatal);
                         flush_metrics(
                             &mut stats,
                             &slots,
@@ -1144,7 +1163,7 @@ fn run(
                             &tip,
                             &mut dag,
                         );
-                        return;
+                        return feed_exit;
                     }
                     Err(error) => {
                         tracing::error!(%error, "replay feed halted — fatal divergence");
@@ -1158,7 +1177,7 @@ fn run(
                             &tip,
                             &mut dag,
                         );
-                        return;
+                        return FeedExit::Fatal;
                     }
                 }
             }
@@ -1181,11 +1200,13 @@ fn run(
                     &fork_choice,
                     &mut harvest,
                     &mut dag,
+                    &exit,
                     &tip,
                 ) {
                     Ok(FeedControl::Continue) => {}
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
                         halt_at_epoch_boundary(&driver, slot, epoch, &exit);
+                        let feed_exit = finish_clean_feed(&driver, &oracle, &exit, &fatal);
                         flush_metrics(
                             &mut stats,
                             &slots,
@@ -1195,7 +1216,7 @@ fn run(
                             &tip,
                             &mut dag,
                         );
-                        return;
+                        return feed_exit;
                     }
                     Err(error) => {
                         tracing::error!(%error, "replay feed halted — fatal divergence");
@@ -1209,7 +1230,7 @@ fn run(
                             &tip,
                             &mut dag,
                         );
-                        return;
+                        return FeedExit::Fatal;
                     }
                 }
             }
@@ -1307,9 +1328,11 @@ fn run(
         }
     }
 
+    let feed_exit = finish_feed(&driver, &oracle, &exit, &fatal);
+
     // Terminal flush for the remaining exit paths (external `exit` via Ctrl+C
-    // and a disconnected completion channel): final counter deltas must not die
-    // with the thread (Backlog #5).
+    // and an orderly completion-channel teardown): final counter deltas must not
+    // die with the thread (Backlog #5).
     flush_metrics(
         &mut stats,
         &slots,
@@ -1319,6 +1342,7 @@ fn run(
         &tip,
         &mut dag,
     );
+    feed_exit
 }
 
 /// Signal a fatal replay divergence and stop the feed. Mirrors agave:
@@ -1328,10 +1352,9 @@ fn run(
 ///
 /// Unlike a raw `process::exit`, this flips `exit` (halting sibling
 /// ingest/repair) AND `fatal`, then RETURNS so the caller can drop out of `run`.
-/// The feed thread ending lets main's graceful shutdown drain the flush worker
-/// and shutdown. A retroactive mismatch marks the store non-persistable; if its
-/// slot already entered a durable COW generation, that generation is poisoned
-/// and future resume is refused. `fatal` tells main to exit non-zero.
+/// The feed thread ending lets main drain the flush worker and shut down. A
+/// mismatch marks the store non-persistable; dirty startup then requires a fresh
+/// snapshot. `fatal` tells main to exit non-zero.
 ///
 /// Sets `bm_fatal{reason=…}` FIRST (Backlog #5): the periodic emission may
 /// never run again, so the cause must be scrapeable from the terminal state.
@@ -1422,6 +1445,50 @@ fn halt_at_epoch_boundary(driver: &ReplayDriver, slot: Slot, new_epoch: u64, exi
     exit.store(true, Ordering::Relaxed);
 }
 
+fn queue_shutdown_checkpoint(driver: &ReplayDriver, oracle: &Oracle) -> Result<(), OverlayError> {
+    let slot = driver.current_slot();
+    let mut checkpoint = driver.shutdown_checkpoint(slot);
+    checkpoint.sections.push((
+        oracle::CHECKPOINT_SECTION.to_string(),
+        oracle.checkpoint_blob(),
+    ));
+    driver.checkpoint_on_shutdown(slot, checkpoint)
+}
+
+fn finish_clean_feed(
+    driver: &ReplayDriver,
+    oracle: &Oracle,
+    exit: &Arc<AtomicBool>,
+    fatal: &Arc<AtomicBool>,
+) -> FeedExit {
+    if let Err(error) = driver.store.check_flush_error() {
+        tracing::error!(%error, "cannot queue shutdown checkpoint after flush failure");
+        fatal_halt(exit, fatal, "overlay");
+        return FeedExit::Fatal;
+    }
+    match queue_shutdown_checkpoint(driver, oracle) {
+        Ok(()) => FeedExit::CleanCheckpointQueued,
+        Err(error) => {
+            tracing::error!(%error, "failed to queue shutdown checkpoint");
+            fatal_halt(exit, fatal, "overlay");
+            FeedExit::Fatal
+        }
+    }
+}
+
+fn finish_feed(
+    driver: &ReplayDriver,
+    oracle: &Oracle,
+    exit: &Arc<AtomicBool>,
+    fatal: &Arc<AtomicBool>,
+) -> FeedExit {
+    if fatal.load(Ordering::Relaxed) {
+        FeedExit::Fatal
+    } else {
+        finish_clean_feed(driver, oracle, exit, fatal)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replay_ready_slots(
     slots: &mut BTreeMap<Slot, Slot>,
@@ -1436,9 +1503,13 @@ fn replay_ready_slots(
     fork_choice: &Mutex<ForkChoice>,
     harvest: &mut HarvestState,
     dag: &mut DagState,
+    exit: &AtomicBool,
     tip: &AtomicU64,
 ) -> Result<FeedControl, ReplayFeedError> {
     loop {
+        if exit.load(Ordering::Relaxed) {
+            return Ok(FeedControl::Continue);
+        }
         let parent = driver.current_slot();
         // Confirmation-gated: harvest the confirming votes that live in buffered
         // descendant blocks before deciding. The second deshred + vote parse runs
@@ -1528,24 +1599,7 @@ fn replay_ready_slots(
             .oracle_reconcile_ns
             .saturating_add(elapsed_ns(reconcile_start));
 
-        // Executed and oracle-reconciled are deliberately separate frontiers:
-        // confirming votes normally arrive in descendants, so execution/seal
-        // must continue while the oracle retains pending hashes. Persist that
-        // pending state in the SAME slot checkpoint so a restart forgets no
-        // validation work (audit P0-1 / Backlog #6). (T0: timed — the pending
-        // blob is a per-seal bincode of the oracle's pending maps, serial on
-        // the feed thread.)
-        let seal_start = Instant::now();
-        let mut checkpoint = outcome.checkpoint;
-        checkpoint.sections.push((
-            oracle::CHECKPOINT_SECTION.to_string(),
-            oracle.checkpoint_blob(),
-        ));
-        driver.seal_slot(slot, checkpoint)?;
-        stats.profile.checkpoint_seal_ns = stats
-            .profile
-            .checkpoint_seal_ns
-            .saturating_add(elapsed_ns(seal_start));
+        driver.seal_slot(slot)?;
 
         let housekeeping_start = Instant::now();
         driver.set_slot(slot);
@@ -1728,7 +1782,6 @@ fn check_reconcile(
 }
 
 fn record_store_mismatch(driver: &ReplayDriver, slot: Slot, computed: Hash, cluster: Hash) {
-    let durable_frontier = driver.store.durable_slot();
     if let Err(error) =
         driver
             .store
@@ -1737,7 +1790,7 @@ fn record_store_mismatch(driver: &ReplayDriver, slot: Slot, computed: Hash, clus
         // The store sets its in-memory persist refusal BEFORE touching disk.
         // Even if evidence I/O fails, this process cannot publish newer
         // divergent state during shutdown.
-        tracing::error!(slot, durable_frontier, %error, "failed to persist store poison evidence");
+        tracing::error!(slot, %error, "failed to record store persistence refusal");
     }
 }
 
@@ -1773,11 +1826,41 @@ impl ReplayHarness {
         }
     }
 
-    /// Replay one completed slot's entries. Returns bm's computed bank hash +
-    /// the unsealed resume checkpoint; the caller seals via
-    /// `ReplayDriver::seal_slot`, exactly as the feed does after appending its
-    /// oracle section. Any replay failure is returned as the feed's fatal
-    /// error text — never tolerated or skipped.
+    /// Build the same section-complete final checkpoint shape as the live feed.
+    /// The harness has no vote stream, so its oracle contains only the current
+    /// computed chain head.
+    pub fn shutdown_checkpoint(&self, driver: &ReplayDriver) -> bm_store::Checkpoint {
+        let slot = driver.current_slot();
+        let mut oracle = Oracle::new_with_catalog(slot, driver.epoch_stake_catalog());
+        let (head_slot, head_hash) = driver.chain_head();
+        oracle.observe_computed(head_slot, head_hash);
+        let mut checkpoint = driver.shutdown_checkpoint(slot);
+        checkpoint.sections.push((
+            oracle::CHECKPOINT_SECTION.to_string(),
+            oracle.checkpoint_blob(),
+        ));
+        checkpoint
+    }
+
+    /// Exercise the live feed's v2 oracle restore requirements on a harness
+    /// checkpoint before replay continues.
+    pub fn validate_restored_oracle(&self, driver: &ReplayDriver) -> Result<(), String> {
+        match (
+            driver.store.checkpoint_slot(),
+            driver.store.checkpoint_section(oracle::CHECKPOINT_SECTION),
+        ) {
+            (Some(slot), Some(blob)) => {
+                Oracle::restore_with_catalog(&blob, slot, driver.epoch_stake_catalog(), None)
+                    .map(|_| ())
+            }
+            (Some(_), None) => Err("forward checkpoint has no oracle section".into()),
+            (None, Some(_)) => Err("oracle section exists without a checkpoint".into()),
+            (None, None) => Ok(()),
+        }
+    }
+
+    /// Replay one completed slot's entries. The checkpoint return is retained
+    /// for restart integration tests; production builds it only at shutdown.
     pub fn replay(
         &self,
         slot: Slot,
@@ -1796,7 +1879,7 @@ impl ReplayHarness {
             0,
         )
         .map_err(|error| error.to_string())?;
-        Ok((outcome.computed_hash, outcome.checkpoint))
+        Ok((outcome.computed_hash, driver.shutdown_checkpoint(slot)))
     }
 }
 
@@ -1927,8 +2010,7 @@ fn replay_slot(
     // (== agave's `last_blockhash`). T1: the lattice fold inside runs on
     // `exec_pool` (idle here — the slot's handlers joined at scope exit).
     let finalize_start = Instant::now();
-    let (computed_hash, checkpoint) =
-        driver.finalize_slot(slot, parent_slot, block_hash, exec_pool)?;
+    let computed_hash = driver.finalize_slot(slot, parent_slot, block_hash, exec_pool)?;
     profile.finalize_slot_ns = elapsed_ns(finalize_start);
 
     Ok(SlotOutcome {
@@ -1936,7 +2018,6 @@ fn replay_slot(
         tx_count,
         profile,
         computed_hash,
-        checkpoint,
         votes,
         dag_job: Some(dag_job),
     })
@@ -2606,7 +2687,6 @@ fn emit_log(
     counter!(REPLAY_DAG_CALC_NS).increment(stats.profile.dag_calc_ns);
     counter!(REPLAY_HARVEST_VOTES_NS).increment(stats.profile.harvest_votes_ns);
     counter!(REPLAY_ORACLE_RECONCILE_NS).increment(stats.profile.oracle_reconcile_ns);
-    counter!(REPLAY_CHECKPOINT_SEAL_NS).increment(stats.profile.checkpoint_seal_ns);
     counter!(REPLAY_HOUSEKEEPING_NS).increment(stats.profile.housekeeping_ns);
     counter!(REPLAY_SVM_LOAD_NS).increment(stats.profile.svm_load_ns);
     counter!(REPLAY_SVM_LOAD_COUNT).increment(stats.profile.svm_load_count);
@@ -2619,7 +2699,6 @@ fn emit_log(
     counter!(OVERLAY_BASE_CACHE_SEED).increment(read_stats.base_cache_seed);
     gauge!(REPLAY_EXECUTED_FRONTIER).set(current_slot as f64);
     gauge!(REPLAY_ORACLE_RECONCILED_FRONTIER).set(oracle.reconciled_frontier() as f64);
-    gauge!(REPLAY_DURABLE_FRONTIER).set(driver.store.durable_slot() as f64);
     gauge!(REPLAY_BUFFERED_SLOTS).set(slots.len() as f64);
     gauge!(REPLAY_SLOTS_PER_SEC).set(replay_rate);
     gauge!(TIP_SLOTS_PER_SEC).set(tip_rate);
@@ -2661,10 +2740,8 @@ fn emit_log(
     gauge!(OVERLAY_DELTA_ALIVE_BYTES).set(delta.alive_bytes as f64);
     gauge!(OVERLAY_DELTA_CAPACITY_BYTES).set(delta.capacity_bytes as f64);
     gauge!(OVERLAY_DELTA_OCCUPIED_SLOT_BYTES).set(delta.occupied_slot_bytes as f64);
-    gauge!(OVERLAY_DELTA_PENDING_FREE_BYTES).set(delta.pending_free_bytes as f64);
     counter!(OVERLAY_DELTA_ALLOCATIONS).absolute(delta.allocations);
     counter!(OVERLAY_DELTA_REUSED_ALLOCATIONS).absolute(delta.reused);
-    counter!(OVERLAY_DELTA_READ_RETRIES).absolute(delta.read_retries);
     gauge!(STORE_DISK_AVAILABLE_BYTES).set(delta.disk_available_bytes as f64);
     counter!(OVERLAY_FLUSH_COMMIT_NS).increment(driver.store.take_flush_commit_ns());
     counter!(REPLAY_VOTE_TIMESTAMP_NS).increment(driver.take_vote_timestamp_ns());
@@ -2698,7 +2775,6 @@ fn emit_log(
         dag_calc_ms = ns_to_ms(stats.profile.dag_calc_ns),
         harvest_votes_ms = ns_to_ms(stats.profile.harvest_votes_ns),
         oracle_reconcile_ms = ns_to_ms(stats.profile.oracle_reconcile_ns),
-        checkpoint_seal_ms = ns_to_ms(stats.profile.checkpoint_seal_ns),
         housekeeping_ms = ns_to_ms(stats.profile.housekeeping_ns),
         // Summed SVM work / parallel execute wall.
         realized_parallelism =
@@ -2731,7 +2807,6 @@ fn emit_log(
         bankhash_computed_unreconciled = ostats.computed_unreconciled,
         oldest_unreconciled = oracle.oldest_unreconciled(),
         oracle_reconciled_frontier = oracle.reconciled_frontier(),
-        durable_frontier = driver.store.durable_slot(),
         "replay feed window",
     );
 
@@ -2840,7 +2915,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (overlay, worker) = OverlayStore::spawn(base, 1024, 0, 512);
+        let (overlay, worker) = OverlayStore::spawn(base, 0);
 
         let accounts_lt_hash = [0u16; 1024];
         let parent_hash = Hash::new_unique();
@@ -2947,7 +3022,7 @@ mod tests {
     }
 
     #[test]
-    fn valid_replay_produces_concrete_hash_and_checkpoint() {
+    fn valid_replay_produces_concrete_hash_and_shutdown_checkpoint() {
         let (driver, worker, dir, poh_start) = replay_test_driver();
         let verify_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let exec_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
@@ -2962,11 +3037,8 @@ mod tests {
             0,
         )
         .unwrap();
-        let SlotOutcome {
-            computed_hash,
-            checkpoint,
-            ..
-        } = outcome;
+        let computed_hash = outcome.computed_hash;
+        let checkpoint = driver.shutdown_checkpoint(2);
         let chained: HashMap<Slot, Hash> = bincode::deserialize(&checkpoint.bank_hashes).unwrap();
 
         assert_eq!(chained.get(&2), Some(&computed_hash));
@@ -3240,6 +3312,21 @@ mod tests {
             out.contains("bm_fatal{reason=\"completion_channel_disconnected\"} 1"),
             "completion disconnect must record its fatal reason, got:\n{out}"
         );
+
+        let (driver, worker, dir, _) = replay_test_driver();
+        let oracle = Oracle::new_with_catalog(driver.current_slot(), driver.epoch_stake_catalog());
+        assert_eq!(
+            finish_feed(&driver, &oracle, &exit, &fatal),
+            FeedExit::Fatal
+        );
+        assert_eq!(
+            driver.store.flush_backlog(),
+            0,
+            "fatal disconnect must not queue a shutdown checkpoint"
+        );
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3252,6 +3339,17 @@ mod tests {
         });
         assert!(exit.load(Ordering::Relaxed));
         assert!(!fatal.load(Ordering::Relaxed));
+
+        let (driver, worker, dir, _) = replay_test_driver();
+        let oracle = Oracle::new_with_catalog(driver.current_slot(), driver.epoch_stake_catalog());
+        assert_eq!(
+            finish_feed(&driver, &oracle, &exit, &fatal),
+            FeedExit::CleanCheckpointQueued
+        );
+        assert_eq!(driver.store.flush_backlog(), 1);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
         assert!(!collector.render().contains("bm_fatal"));
     }
 

@@ -1,5 +1,16 @@
 # Fast-start account store: mmap base + append delta (replacing the rocksdb unpack)
 
+> **2026-08-09 schema-v10 `wip-fast` supersession:** the current store is the
+> immutable snapshot append-vec base plus the bounded slab/free-list delta and one
+> checksummed clean-shutdown state file plus a tiny sentinel that distinguishes
+> a pristine extraction from a lost state file. There are no periodic generations,
+> generation pins, crash rollback, poison/store-ID protocols, per-slot checkpoint
+> blobs, or backward compatibility. Flushed overlay values seed the read cache and
+> leave the hot map immediately. Read-only startup preserves clean resumability;
+> the first canonical mutation fsyncs dirty before changing delta state. Dirty or
+> incompatible state is never paired with the old snapshot base; startup forces a
+> fresh network snapshot instead.
+>
 > **2026-08-07 schema-v9 integration:** integrated `wip` preserves each
 > account's real modification slot, removes delta-only keys instead of retaining
 > useless tombstones, and streams checksummed state directly from the sharded
@@ -40,7 +51,7 @@
 > failure. Also note: the "pure-pipe" streaming extract is the **network**
 > path; the local-archive path still lands and deletes archives.
 
-## Current schema-v9 layout
+## Historical schema-v9 layout
 
 `<extract>/` owns the process-lifetime `.store.lock`; this survives replacement of
 the child `db/` during bootstrap. The completed store contains:

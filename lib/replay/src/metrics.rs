@@ -12,7 +12,6 @@ use ::metrics::{describe_counter, describe_gauge};
 // ---- feed (replay frontier) ----
 pub const REPLAY_EXECUTED_FRONTIER: &str = "bm_replay_executed_frontier";
 pub const REPLAY_ORACLE_RECONCILED_FRONTIER: &str = "bm_replay_oracle_reconciled_frontier";
-pub const REPLAY_DURABLE_FRONTIER: &str = "bm_replay_durable_frontier";
 pub const REPLAY_BUFFERED_SLOTS: &str = "bm_replay_buffered_slots";
 pub const REPLAY_PARENT_STALL: &str = "bm_replay_parent_stall";
 pub const REPLAY_LAG_SLOTS: &str = "bm_replay_lag_slots";
@@ -60,7 +59,6 @@ pub const REPLAY_ENTRY_LOCKS_NS: &str = "bm_replay_entry_locks_ns_total";
 pub const REPLAY_DAG_CALC_NS: &str = "bm_replay_dag_calc_ns_total";
 pub const REPLAY_HARVEST_VOTES_NS: &str = "bm_replay_harvest_votes_ns_total";
 pub const REPLAY_ORACLE_RECONCILE_NS: &str = "bm_replay_oracle_reconcile_ns_total";
-pub const REPLAY_CHECKPOINT_SEAL_NS: &str = "bm_replay_checkpoint_seal_ns_total";
 pub const REPLAY_HOUSEKEEPING_NS: &str = "bm_replay_housekeeping_ns_total";
 pub const REPLAY_EXEC_POOL_THREADS: &str = "bm_replay_exec_pool_threads";
 // Fatal-halt flag, labeled by cause (`bm_fatal{reason=...}`). Set to 1 the
@@ -117,10 +115,8 @@ pub const OVERLAY_DELTA_ALIVE_BYTES: &str = "bm_overlay_delta_alive_bytes";
 pub const OVERLAY_DELTA_CAPACITY_BYTES: &str = "bm_overlay_delta_capacity_bytes";
 // Bounded-delta health (docs/design/bounded-slab-delta.md "Storage metrics").
 pub const OVERLAY_DELTA_OCCUPIED_SLOT_BYTES: &str = "bm_overlay_delta_occupied_slot_bytes";
-pub const OVERLAY_DELTA_PENDING_FREE_BYTES: &str = "bm_overlay_delta_pending_free_bytes";
 pub const OVERLAY_DELTA_ALLOCATIONS: &str = "bm_overlay_delta_allocations_total";
 pub const OVERLAY_DELTA_REUSED_ALLOCATIONS: &str = "bm_overlay_delta_reused_allocations_total";
-pub const OVERLAY_DELTA_READ_RETRIES: &str = "bm_overlay_delta_read_retries_total";
 pub const OVERLAY_FLUSH_COMMIT_NS: &str = "bm_overlay_flush_commit_ns_total";
 pub const STORE_DISK_AVAILABLE_BYTES: &str = "bm_store_disk_available_bytes";
 pub const REPLAY_VOTE_TIMESTAMP_NS: &str = "bm_replay_vote_timestamp_ns_total";
@@ -133,9 +129,9 @@ pub const OVERLAY_GET_BASE: &str = "bm_overlay_get_base_total";
 pub const OVERLAY_BASE_CACHE_HIT: &str = "bm_overlay_base_cache_hit_total";
 pub const OVERLAY_BASE_CACHE_MISS: &str = "bm_overlay_base_cache_miss_total";
 pub const OVERLAY_BASE_CACHE_EVICTS: &str = "bm_overlay_base_cache_evicts_total";
-// base_cache_seed: durable accounts handed straight to the read cache when
-// evicted from the hot map (warm hand-off) — the value the account is written
-// with, so the next reader hits instead of faulting the mmap + re-materializing.
+// base_cache_seed: successfully flushed accounts handed straight to the read
+// cache as they leave the hot map, so the next reader avoids rematerializing the
+// durable delta record.
 pub const OVERLAY_BASE_CACHE_SEED: &str = "bm_overlay_base_cache_seed_total";
 
 /// Register HELP/TYPE metadata for every replay metric. Call once, after the
@@ -143,15 +139,11 @@ pub const OVERLAY_BASE_CACHE_SEED: &str = "bm_overlay_base_cache_seed_total";
 pub fn describe() {
     describe_gauge!(
         REPLAY_EXECUTED_FRONTIER,
-        "Highest slot executed and sealed into the in-process account store"
+        "Highest slot executed and sealed into the canonical-writer queue"
     );
     describe_gauge!(
         REPLAY_ORACLE_RECONCILED_FRONTIER,
         "Highest slot whose exact computed bank hash matched the cluster-attested hash"
-    );
-    describe_gauge!(
-        REPLAY_DURABLE_FRONTIER,
-        "Highest slot captured by a synced checksummed COW store generation"
     );
     describe_gauge!(
         REPLAY_BUFFERED_SLOTS,
@@ -296,10 +288,6 @@ pub fn describe() {
         "Nanoseconds recording the computed bank hash + tallying this block's votes in the oracle after each slot (serial on the feed thread)"
     );
     describe_counter!(
-        REPLAY_CHECKPOINT_SEAL_NS,
-        "Nanoseconds serializing the pending-oracle checkpoint blob and handing the sealed slot to the flush worker (serial on the feed thread; the durability itself is async)"
-    );
-    describe_counter!(
         REPLAY_HOUSEKEEPING_NS,
         "Nanoseconds of post-commit housekeeping per slot (set_slot, flush-error check, prefilter root, window prune, fork-choice root, harvested retain)"
     );
@@ -426,10 +414,6 @@ pub fn describe() {
         OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
         "Slab bytes occupied by live records (incl. per-slot slack); occupied_slot_bytes - alive_bytes is slab fragmentation"
     );
-    describe_gauge!(
-        OVERLAY_DELTA_PENDING_FREE_BYTES,
-        "Retired slots not yet reusable because reader epochs have not drained; should not trend upward"
-    );
     describe_counter!(
         OVERLAY_DELTA_ALLOCATIONS,
         "Delta slot allocations (reuse denominator)"
@@ -437,10 +421,6 @@ pub fn describe() {
     describe_counter!(
         OVERLAY_DELTA_REUSED_ALLOCATIONS,
         "Delta slot allocations served from the free-list; reused/allocations is the reuse ratio"
-    );
-    describe_counter!(
-        OVERLAY_DELTA_READ_RETRIES,
-        "Optimistic delta read retries; near-zero healthy, growth indicates reuse/read contention"
     );
     describe_counter!(
         OVERLAY_FLUSH_COMMIT_NS,
@@ -476,6 +456,6 @@ pub fn describe() {
     );
     describe_counter!(
         OVERLAY_BASE_CACHE_SEED,
-        "Durable accounts seeded into the read cache on hot-map eviction (warm hand-off)"
+        "Successfully flushed accounts seeded into the read cache as they leave the hot map"
     );
 }

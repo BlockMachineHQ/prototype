@@ -532,12 +532,18 @@ pub fn load_manifest_seed(extract_dir: &Path) -> anyhow::Result<ManifestSeed> {
         .with_context(|| format!("parse persisted manifest {}", path.display()))
 }
 
-/// Reopen a previously-built store at `extract_dir/db/`. Returns an
-/// empty store (bank_slot == 0) if the directory doesn't exist yet —
-/// callers should treat `bank_slot() == 0` as "needs build".
-pub fn open_store(extract_dir: &Path) -> anyhow::Result<AccountsStore> {
+/// Reopen a previously-built store. `None` means reuse is forbidden and the
+/// caller must perform a fresh network snapshot bootstrap.
+pub fn open_store(extract_dir: &Path) -> anyhow::Result<Option<AccountsStore>> {
     let db_dir = extract_dir.join("db");
-    Ok(AccountsStore::open(&db_dir)?)
+    match AccountsStore::open(&db_dir) {
+        Ok(store) => Ok(Some(store)),
+        Err(bm_store::StoreError::FreshSnapshotRequired { reason, .. }) => {
+            tracing::warn!(%reason, "existing store is not reusable; forcing a fresh network snapshot");
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(test)]
@@ -568,5 +574,24 @@ mod tests {
         corrupt.extend_from_slice(b"not a manifest");
         std::fs::write(db.join(MANIFEST_FILE), corrupt).unwrap();
         assert!(load_manifest_seed(&extract).is_err());
+    }
+
+    #[test]
+    fn read_only_open_does_not_make_store_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let extract = dir.path().join("extracted");
+        let store = open_store(&extract).unwrap().expect("new empty store");
+        drop(store);
+        assert!(open_store(&extract).unwrap().is_some());
+    }
+
+    #[test]
+    fn mutated_store_without_checkpoint_requests_fresh_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let extract = dir.path().join("extracted");
+        let store = open_store(&extract).unwrap().expect("new empty store");
+        store.commit_slot(1, &[], &[], None).unwrap();
+        drop(store);
+        assert!(open_store(&extract).unwrap().is_none());
     }
 }

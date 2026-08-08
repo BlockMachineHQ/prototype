@@ -11,10 +11,25 @@ pub enum StoreError {
     },
     #[error("schema version mismatch: on-disk {found}, expected {expected}")]
     SchemaMismatch { found: u32, expected: u32 },
+    /// This derived store cannot be reused under the clean-shutdown-only
+    /// contract. The caller must replace it from a fresh network snapshot.
+    #[error("store at {dir} requires a fresh snapshot: {reason}")]
+    FreshSnapshotRequired {
+        dir: std::path::PathBuf,
+        reason: &'static str,
+    },
+    #[error("store at {dir} refuses a shutdown checkpoint after replay divergence")]
+    PersistenceRefused { dir: std::path::PathBuf },
+    #[error("store at {dir} has no checkpoint captured by this shutdown")]
+    NoShutdownCheckpoint { dir: std::path::PathBuf },
+    #[error("invalid shutdown checkpoint: {reason}")]
+    InvalidCheckpoint { reason: &'static str },
+    #[error("store at {dir} is closed after its shutdown checkpoint")]
+    StoreClosed { dir: std::path::PathBuf },
     /// On-disk state that doesn't reconcile on open (missing/short index, a
     /// state file referencing an absent segment, a corrupt serialized blob).
-    /// bm-store is a derived artifact: unclean recovery may discard the delta;
-    /// clean corruption fails loud and requires a pristine base/re-extract.
+    /// bm-store is a derived artifact: corruption fails loud and requires a
+    /// fresh snapshot.
     #[error("corrupt store state: {0}")]
     Corrupt(String),
     /// The filesystem lacks runway to back a new delta segment. Fail loud here
@@ -25,11 +40,6 @@ pub enum StoreError {
     /// processes mutating one mmap store corrupt it — refuse, never share.
     #[error("store at {dir} is locked by another process")]
     Locked { dir: std::path::PathBuf },
-    /// A bank-hash mismatch reached a durable generation. Resuming this store
-    /// would build on known-divergent state; only a pristine base/re-extract is
-    /// allowed.
-    #[error("store at {dir} is poisoned and cannot resume")]
-    Poisoned { dir: std::path::PathBuf },
 }
 
 impl From<bincode::Error> for StoreError {
