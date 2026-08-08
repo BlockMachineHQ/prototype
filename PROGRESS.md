@@ -113,6 +113,14 @@ because of a disk-stat PATH bug and is excluded; corrected invocation
 closed memory/fidelity/restart/boundary gate →
 [launch report](docs/reports/2026-08-08-s1-kernel-performance-soak-launch.md).
 
+**The operator explicitly authorizes an early P1 Linux-6.12 rollout with bm
+auto-start before S1's six-hour terminal result.** P1 keeps
+`blockmachine.runtime.allowBmStart=true`, no memory/timer watchdog, no swap, and
+`Restart=no`; rebooting into the measured shared Netcup profile therefore starts
+the existing unguarded bm service automatically. This is a deliberate rollout
+override, not a completed S1 soak, restored 32-GiB memory gate, or promotion
+claim. The prior Linux-6.18 system generation remains the host rollback target.
+
 **Schema v9 is integrated into `wip` under an explicit override, but its fresh
 cold run failed the 32-GiB memory envelope.** Exact
 `fix/store-v9-critical @ 62f04221662235d1786797e16bcc3e9b06855e2a`, binary
