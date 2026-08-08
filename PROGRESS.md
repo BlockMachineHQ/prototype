@@ -39,10 +39,10 @@ dual-stack network, key-only `bm` access, QEMU guest support, sops-nix secrets,
 and declarative Alloy node telemetry. Two boots passed disk/network/DNS/sudo/
 service acceptance; root and password SSH are refused, no units failed, and
 Alloy drained 33,715 samples to Grafana Cloud with zero failed or pending samples.
-This session lacks Grafana Viewer credentials, so the read-side `up` PromQL check
-remains explicit. Runtime commit `ddbf867` pins Rust 1.97.1 bm and hardened Jito
-`7b897c2`, and sets systemd `RefuseManualStart=true` for bm; both packages and
-the full closure built on P1, SOPS delivery passed, and bm stayed inactive. The
+Viewer-side checks now pass for `up{job="integrations/unix",instance="bm-eu-p1"}`
+and the live bm scrape. Runtime commit `ddbf867` pins Rust 1.97.1 bm and hardened
+Jito `7b897c2`, and sets systemd `RefuseManualStart=true` for bm; both packages
+and the full closure built on P1, SOPS delivery passed, and bm stayed inactive. The
 first Jito auth exposed an operator key-selection error: `4zSV…8oqh` was rejected
 as unauthorized, so Jito was stopped with zero shreds. The fleet-wide secret is
 now corrected to intended identity `LGQ9…SjM1`: P1 rendered byte-identical bytes,
@@ -55,9 +55,13 @@ counters, the rendered identity hash matches, Alloy is active, no units failed,
 and bm remained inactive with `RefuseManualStart=yes` through commissioning.
 On 2026-08-08 the operator explicitly selected an unguarded persistent exception:
 `allowBmStart=true`, no memory/timer watchdog, no swap, and the known repeated
-OOM risk accepted; `Restart=no` and graceful SIGINT shutdown remain. This run
-does not close the 32-GiB gate. Backlog #37 remains open only for Grafana
-read-side verification and fresh-inventory `bm-eu-s1` commissioning →
+OOM risk accepted; `Restart=no` and graceful SIGINT shutdown remain. Exact
+closure `/nix/store/w5cc3890…` started at `2026-08-08T01:09:26Z`; initial
+acceptance reached phase 4 streaming extract for full 437845962 + incremental
+437896271, Jito spool reception, `up{job="bm",instance="bm-eu-p1"}=1`, zero bm/
+Jito restarts, and no failed units. This run does not close the 32-GiB gate.
+Backlog #37 remains open only for fresh-inventory `bm-eu-s1` commissioning →
+[start report](docs/reports/2026-08-08-p1-bm-start.md),
 [runtime report](docs/reports/2026-08-08-bm-eu-p1-runtime-commissioning.md),
 [base report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
 [runbook](docs/development/nixos-hosts.md).
@@ -852,11 +856,10 @@ non-blocking integration follow-ups; items 34–36 are active)**
   sops-nix Alloy credentials, stable per-host labels, and the updated dashboard
   are landed at `aba3b53`. P1 is now commissioned: two boots, root/password SSH
   refusal, disk/network/DNS/sudo/QEMU checks, active Alloy, no failed units, and
-  remote-write queue drain all pass. The read-side Grafana
-  `up{job="node",instance="bm-eu-p1"} == 1` check remains because this session
-  has no Viewer credential. S1 must be inventoried after its reset; do not copy
-  P1 host facts. Runtime `ddbf867` reproducibly builds bm and the hardened Jito
-  proxy, source-restricts Jito UDP, and refuses every bm start while
+  remote-write queue drain all pass. Grafana read-side node and bm `up` checks
+  pass on the production datasource. S1 must be inventoried after its reset; do
+  not copy P1 host facts. Runtime `ddbf867` reproducibly builds bm and the
+  hardened Jito proxy, source-restricts Jito UDP, and refuses every bm start while
   `allowBmStart=false`; both package builds and the full closure pass on P1.
   SOPS delivery passed, but the first selected identity was rejected by Jito and
   the proxy was stopped with zero shreds. Corrected fleet identity `LGQ9…SjM1`
@@ -866,8 +869,10 @@ non-blocking integration follow-ups; items 34–36 are active)**
   iptables rules and passed activation plus reboot: Jito receives and forwards
   with zero failures/restarts, rule counters rise, SOPS matches, bm remains
   start-refused, Alloy is active, and no units failed. P1 runtime commissioning
-  is complete; Viewer-side `up` and fresh S1 inventory keep this item open. This
-  infrastructure work does not authorize bm on P1 before Backlog #36 passes →
+  is complete. Explicit override `bc4c3af` subsequently enabled and started bm;
+  initial extraction/spool/systemd/Grafana checks pass, but that exception does
+  not prove or close Backlog #36. Only fresh S1 inventory keeps this item open →
+  [start report](docs/reports/2026-08-08-p1-bm-start.md),
   [runtime report](docs/reports/2026-08-08-bm-eu-p1-runtime-commissioning.md),
   [base report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
   [runbook](docs/development/nixos-hosts.md).

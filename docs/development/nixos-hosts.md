@@ -123,7 +123,7 @@ passwordless sudo, the QEMU guest agent, Alloy, and a second reboot. Root SSH an
 password authentication must fail. In Grafana, require:
 
 ```promql
-up{job="node",instance="bm-eu-p1"} == 1
+up{job="integrations/unix",instance="bm-eu-p1"} == 1
 ```
 
 The initial P1 generation does not run bm or Jito. Current `wip` has not passed
