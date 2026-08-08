@@ -17,6 +17,14 @@ BIOS/GPT/ext4 storage profile and common security policy, but each host owns its
 network facts. P1 is an immutable production closure; S1 is a development host
 whose bm source and binary are intentionally mutable outside the Nix store.
 
+The shared Netcup KVM profile pins Linux 6.12 LTS and gives UDP sockets 4 MiB by
+default with 128 MiB maxima. This is measured fleet policy, not a generic
+validator-tuning bundle: the S1 kernel A/B found equivalent CPU capacity, a
+2.43x fresh-allocation sequential-write advantage over Linux 6.18, and zero new
+local receive-buffer errors after the socket change. Scheduler, rotational,
+backlog, and explicit read-ahead overrides remain absent because the same test
+did not establish a net benefit for them.
+
 ## Evaluate
 
 The local operator machine is Apple silicon while the servers are x86_64 Linux.

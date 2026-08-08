@@ -79,6 +79,24 @@ disabled → [S1 report](docs/reports/2026-08-08-bm-eu-s1-nixos-commissioning.md
 [base report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
 [runbook](docs/development/nixos-hosts.md).
 
+**The post-NixOS substrate regression is isolated and a measured fleet candidate
+is active on S1; P1 is not activated.** With bm clean-checkpointed at
+`437967649` and bm/Jito stopped, an A-B-A on the same RS 4000 G12 found Linux
+6.12 and 6.18 CPU capacity equivalent after host variance, but fresh-file direct
+writes reached `1,896 MiB/s` on 6.12 versus `779 MiB/s` on 6.18 (2.43x), while
+direct random reads were within 5% at QD1 and equal at QD32; the synthetic mmap
+random-read case traded 11.7%. TCP held 2.1-2.38 Gbit/s on both. Untuned 6.12
+added 1,950 UDP receive-buffer errors during the packet-rate suite; 4-MiB socket
+defaults plus 128-MiB maxima added zero in the controlled follow-on (whose
+end-to-end loss is excluded because the provider then policed UDP to 293 Mbit/s).
+The shared Netcup profile therefore pins 6.12 LTS and only those socket values;
+no backlog/scheduler/rotational/read-ahead override was justified. Final S1
+closure `/nix/store/1s8nlza2…` boots 6.12.101 with Jito/Alloy active, bm inactive,
+zero failed units and no kernel error; P1 served only as a transient iperf peer
+and was not rebuilt or rebooted →
+[report](docs/reports/2026-08-08-nixos-kernel-host-performance.md),
+[runbook](docs/development/nixos-hosts.md).
+
 **Schema v9 is integrated into `wip` under an explicit override, but its fresh
 cold run failed the 32-GiB memory envelope.** Exact
 `fix/store-v9-critical @ 62f04221662235d1786797e16bcc3e9b06855e2a`, binary
@@ -899,7 +917,10 @@ non-blocking integration follow-ups; items 34–36 are active)**
   `bm-dev` with no `bm.service`, staging Alloy queue drain, and cold plus
   incremental Rust 1.97.1 builds. This item remains open only for the Grafana
   datasource-side `up{instance="bm-eu-s1",environment="staging"}` check; the
-  read-only Grafana MCP is disabled in this session →
+  read-only Grafana MCP is disabled in this session. A subsequent bm-free S1
+  A-B-A isolated the post-NixOS host regression and validated shared Linux 6.12
+  plus 4-MiB/128-MiB UDP socket policy; P1 remains unactivated →
+  [performance report](docs/reports/2026-08-08-nixos-kernel-host-performance.md),
   [S1 report](docs/reports/2026-08-08-bm-eu-s1-nixos-commissioning.md),
   [start report](docs/reports/2026-08-08-p1-bm-start.md),
   [runtime report](docs/reports/2026-08-08-bm-eu-p1-runtime-commissioning.md),

@@ -38,6 +38,14 @@
       expr = p1.config.blockmachine.alloy.environment;
       expected = "production";
     };
+    p1UsesValidatedKernel = {
+      expr = lib.hasPrefix "6.12." p1.config.boot.kernelPackages.kernel.version;
+      expected = true;
+    };
+    p1KeepsUdpReceiveHeadroom = {
+      expr = p1.config.boot.kernel.sysctl."net.core.rmem_max";
+      expected = 134217728;
+    };
     p1KeepsAuthorizedBootStart = {
       expr = p1Services.bm.wantedBy;
       expected = ["multi-user.target"];
@@ -68,6 +76,14 @@
     s1HasStagingLabels = {
       expr = s1.config.blockmachine.alloy.environment;
       expected = "staging";
+    };
+    s1UsesValidatedKernel = {
+      expr = lib.hasPrefix "6.12." s1.config.boot.kernelPackages.kernel.version;
+      expected = true;
+    };
+    s1KeepsUdpReceiveDefault = {
+      expr = s1.config.boot.kernel.sysctl."net.core.rmem_default";
+      expected = 4194304;
     };
     s1UsesConfirmedDisk = {
       expr = s1.config.disko.devices.disk.system.device;
