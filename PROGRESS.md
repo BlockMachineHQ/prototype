@@ -30,9 +30,8 @@ solely in the **Promotion gates (wip → main)** matrix below.
 
 ## NOW
 
-**`bm-eu-p1` is commissioned on the pinned NixOS 26.05 flake; its gated runtime
-and corrected fleet identity are installed, a firewall-backend correction is
-pending activation, and S1 remains pending.** Exact
+**`bm-eu-p1` is commissioned on the pinned NixOS 26.05 flake; Jito is live while
+bm is package-present but start-refused, and S1 remains pending.** Exact
 base configuration `aba3b532fe4887d504a067a418087369759b787c`
 installed the reusable BIOS/ext4/no-swap production role, explicit static
 dual-stack network, key-only `bm` access, QEMU guest support, sops-nix secrets,
@@ -47,13 +46,16 @@ first Jito auth exposed an operator key-selection error: `4zSV…8oqh` was rejec
 as unauthorized, so Jito was stopped with zero shreds. The fleet-wide secret is
 now corrected to intended identity `LGQ9…SjM1`: P1 rendered byte-identical bytes,
 Jito authorization and heartbeats passed, and live UDP arrived from documented
-sources. The first source restriction used the inactive nftables-only option on
-P1's iptables backend, so packets hit the final drop; temporary source-specific
-accepts immediately produced ~22k-40k packets/s and zero forward failures. The
-declarative iptables correction awaits activation. The open 32-GiB memory gate
-still forbids production replay. Backlog #37 remains open for that correction,
-reboot/read-side acceptance, and fresh-inventory `bm-eu-s1` commissioning →
-[report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
+sources. Runtime correction `797ff39` installs source-specific rules on P1's
+actual iptables backend. Exact closure `/nix/store/wkmmlrbc…` passed activation
+and reboot: Jito receives ~490k-520k packets/15s and forwards ~183k-189k unique
+shreds with zero failures and zero restarts; the 21 source rules have rising
+counters, the rendered identity hash matches, Alloy is active, no units failed,
+and bm remains inactive with `RefuseManualStart=yes`. The open 32-GiB memory gate
+still forbids production replay. Backlog #37 remains open only for Grafana
+read-side verification and fresh-inventory `bm-eu-s1` commissioning →
+[runtime report](docs/reports/2026-08-08-bm-eu-p1-runtime-commissioning.md),
+[base report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
 [runbook](docs/development/nixos-hosts.md).
 
 **Schema v9 is integrated into `wip` under an explicit override, but its fresh
@@ -856,11 +858,14 @@ non-blocking integration follow-ups; items 34–36 are active)**
   the proxy was stopped with zero shreds. Corrected fleet identity `LGQ9…SjM1`
   then rendered byte-identically and passed Jito auth/heartbeat; live packets
   reached the host, but the nftables-only source rule was inert on P1's iptables
-  backend. Temporary source-specific accepts proved reception at ~22k-40k
-  packets/s with zero forward failures; the equivalent declarative iptables
-  correction awaits activation and reboot acceptance. This infrastructure work
-  does not authorize bm on P1 before Backlog #36 passes →
-  [commissioning report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
+  backend. Runtime correction `797ff39` installed the equivalent source-specific
+  iptables rules and passed activation plus reboot: Jito receives and forwards
+  with zero failures/restarts, rule counters rise, SOPS matches, bm remains
+  start-refused, Alloy is active, and no units failed. P1 runtime commissioning
+  is complete; Viewer-side `up` and fresh S1 inventory keep this item open. This
+  infrastructure work does not authorize bm on P1 before Backlog #36 passes →
+  [runtime report](docs/reports/2026-08-08-bm-eu-p1-runtime-commissioning.md),
+  [base report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
   [runbook](docs/development/nixos-hosts.md).
 
 ## Promotion gates (wip → main)
