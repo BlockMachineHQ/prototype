@@ -54,7 +54,7 @@ git -C "$repo_root" ls-files --cached --others --exclude-standard -- \
     "$repo_root/" "$host:$remote_root/"
 
 ssh "$host" \
-  'CARGO_HOME=/var/cache/blockmachine/cargo CARGO_TARGET_DIR=/var/cache/blockmachine/target nix develop path:/home/bm/blockmachine --command cargo build -p bm --release --locked'
+  'CARGO_HOME=/var/cache/blockmachine/cargo CARGO_TARGET_DIR=/var/cache/blockmachine/target nix develop path:/home/bm/blockmachine --command cargo build --manifest-path /home/bm/blockmachine/Cargo.toml -p bm --release --locked'
 
 if "$restart"; then
   ssh "$host" sudo systemctl restart bm-dev.service
