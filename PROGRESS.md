@@ -30,8 +30,9 @@ solely in the **Promotion gates (wip → main)** matrix below.
 
 ## NOW
 
-**`bm-eu-p1` is commissioned on the pinned NixOS 26.05 flake; Jito is live while
-bm is package-present but start-refused, and S1 remains pending.** Exact
+**`bm-eu-p1` is commissioned on the pinned NixOS 26.05 flake; Jito is live and
+the operator has explicitly authorized an unguarded persistent bm run despite
+the open 32-GiB memory gate; S1 remains pending.** Exact
 base configuration `aba3b532fe4887d504a067a418087369759b787c`
 installed the reusable BIOS/ext4/no-swap production role, explicit static
 dual-stack network, key-only `bm` access, QEMU guest support, sops-nix secrets,
@@ -51,8 +52,11 @@ actual iptables backend. Exact closure `/nix/store/wkmmlrbc…` passed activatio
 and reboot: Jito receives ~490k-520k packets/15s and forwards ~183k-189k unique
 shreds with zero failures and zero restarts; the 21 source rules have rising
 counters, the rendered identity hash matches, Alloy is active, no units failed,
-and bm remains inactive with `RefuseManualStart=yes`. The open 32-GiB memory gate
-still forbids production replay. Backlog #37 remains open only for Grafana
+and bm remained inactive with `RefuseManualStart=yes` through commissioning.
+On 2026-08-08 the operator explicitly selected an unguarded persistent exception:
+`allowBmStart=true`, no memory/timer watchdog, no swap, and the known repeated
+OOM risk accepted; `Restart=no` and graceful SIGINT shutdown remain. This run
+does not close the 32-GiB gate. Backlog #37 remains open only for Grafana
 read-side verification and fresh-inventory `bm-eu-s1` commissioning →
 [runtime report](docs/reports/2026-08-08-bm-eu-p1-runtime-commissioning.md),
 [base report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),

@@ -85,8 +85,9 @@ addresses. bm advertises gossip on public UDP `8002`, uses fixed repair UDP
 `blockmachine.runtime.allowBmStart = false` removes bm from the boot target and
 sets systemd `RefuseManualStart=true`. Changing that value is an explicit
 committed authorization. Do not authorize it before the 32-GiB memory gate
-passes or an attended guarded exception is recorded. bm never auto-restarts;
-systemd sends SIGINT and allows ten minutes for its final checkpoint.
+passes unless the operator explicitly accepts and records the guard or
+unguarded OOM risk. bm never auto-restarts; systemd sends SIGINT and allows ten
+minutes for its final checkpoint.
 
 Jito ShredStream's published shutdown date is 2026-09-05. This configuration is
 therefore transitional and provides no ingress continuity beyond that date.

@@ -23,7 +23,7 @@
 
   blockmachine.runtime = {
     enable = true;
-    allowBmStart = false;
+    allowBmStart = true;
     publicIp = "159.195.75.212";
     publicGossipAddress = "159.195.75.212:8002";
     identitySecretFile = ../../../secrets/solana-identity.yaml;
