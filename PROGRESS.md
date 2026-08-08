@@ -97,6 +97,22 @@ transient iperf peer and was not rebuilt or rebooted →
 [report](docs/reports/2026-08-08-nixos-kernel-host-performance.md),
 [runbook](docs/development/nixos-hosts.md).
 
+**A true P1 cold soak is RUNNING after an operator-authorized complete data
+wipe.** The preceding resumed process clean-stopped at durable `437920898`, then
+the 531-GiB ledger plus snapshot/shred roots were deleted and verified empty.
+Exact `7cf6686` / binary `1042450c…72f2` started from zero state at
+17:35:04Z on Linux 6.12.101. Ten peers selected fresh full `437945997` plus
+incremental `438036233`; pure-pipe download/extract is active, and the inline
+manifest started Jito spool for epochs 1013/1014. At 17:36:48Z the full was
+0.305% complete at about 5.0 MB/s, extraction had landed 1.084 GB / 856
+append-vecs / 1.257M accounts, all observed drops and prefetch faults were zero,
+and host runway was 29.1 GiB memory plus 975.7 GiB disk. S1 remains stopped to
+avoid the shared-identity collision. The existing P1 exception remains
+persistent and unguarded with no swap and `Restart=no`; this is cold-launch
+evidence only, not completed bootstrap/replay, catch-up, memory, restart,
+boundary, or promotion acceptance →
+[launch report](docs/reports/2026-08-08-p1-cold-soak-launch.md).
+
 **The guarded S1 warm-resume soak FAILED after 26m52s for duplicate fleet
 identity, not replay or resource pressure.** Exact `b800de5` reduced lag
 `61,595→59,581`; its last synchronized sample was `15,346 computed = 15,344
@@ -951,7 +967,10 @@ non-blocking integration follow-ups; items 34–36 are active)**
   plus 4-MiB/128-MiB UDP socket policy. Authorized rollout `6125cc6` subsequently
   installed that profile on P1 and passed reboot plus initial replay acceptance;
   its automatic bm start also terminated the same-identity S1 soak, so the
-  runbook now forbids cross-host bm overlap →
+  runbook now forbids cross-host bm overlap. The operator then clean-stopped P1,
+  wiped all disposable bm data, and launched the required cold soak from empty
+  roots; bootstrap/replay acceptance is pending →
+  [P1 cold launch](docs/reports/2026-08-08-p1-cold-soak-launch.md),
   [P1 rollout](docs/reports/2026-08-08-p1-linux-6.12-rollout.md),
   [S1 terminal report](docs/reports/2026-08-08-s1-kernel-performance-soak-terminal.md),
   [performance report](docs/reports/2026-08-08-nixos-kernel-host-performance.md),
