@@ -41,9 +41,10 @@ metrics = "0.24"
 # Already in tree transitively via solana-pubkey; pinning to that version
 # avoids duplicates.
 bs58 = "=0.5.1"
-# Sync ctrl-c — main blocks on a recv_timeout off this handler instead of
-# pulling tokio::signal in just for shutdown.
-ctrlc = "3"
+# Sync signal handling — main blocks on a recv_timeout off this handler instead
+# of pulling tokio::signal in just for shutdown. `termination` extends Unix
+# handling from SIGINT to SIGTERM/SIGHUP for systemd lifecycle parity.
+ctrlc = { version = "3", features = ["termination"] }
 
 # cli
 clap = { version = "4", features = ["derive", "env"] }

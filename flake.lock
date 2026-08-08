@@ -20,6 +20,26 @@
         "type": "github"
       }
     },
+    "jito-shredstream-proxy": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1784321477,
+        "narHash": "sha256-wBbl+TIThR/Gj3BU/tlCpBFI38JPDPGZGsj89K6bsZ0=",
+        "ref": "bm-hardening",
+        "rev": "7b897c296c92052534b444f2301cfae1334d4445",
+        "revCount": 81,
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/BlockMachineHQ/shredstream-proxy.git"
+      },
+      "original": {
+        "ref": "bm-hardening",
+        "rev": "7b897c296c92052534b444f2301cfae1334d4445",
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/BlockMachineHQ/shredstream-proxy.git"
+      }
+    },
     "nix-vm-test": {
       "inputs": {
         "nixpkgs": [
@@ -128,9 +148,31 @@
     "root": {
       "inputs": {
         "disko": "disko",
+        "jito-shredstream-proxy": "jito-shredstream-proxy",
         "nixos-anywhere": "nixos-anywhere",
         "nixpkgs": "nixpkgs",
+        "rust-overlay": "rust-overlay",
         "sops-nix": "sops-nix"
+      }
+    },
+    "rust-overlay": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1786076960,
+        "narHash": "sha256-jfR6OhwurCKn1tREyfOcK/Omxf1Q/DzDDFbnEr1mBLs=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "57a23bfaf4f7017267294b161175db1e32eb1c85",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
       }
     },
     "sops-nix": {

@@ -3,6 +3,7 @@
     ../../modules/base.nix
     ../../modules/netcup-kvm.nix
     ../../modules/alloy.nix
+    ../../modules/blockmachine-runtime.nix
     ../../storage/single-disk-bios-ext4.nix
     ../../roles/bm-production.nix
     ./networking.nix
@@ -18,5 +19,13 @@
   blockmachine.alloy = {
     enable = true;
     secretFile = ../../../secrets/alloy.yaml;
+  };
+
+  blockmachine.runtime = {
+    enable = true;
+    allowBmStart = false;
+    publicIp = "159.195.75.212";
+    publicGossipAddress = "159.195.75.212:8002";
+    identitySecretFile = ../../../secrets/bm-eu-p1.yaml;
   };
 }

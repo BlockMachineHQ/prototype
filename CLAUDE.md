@@ -146,14 +146,18 @@ does not authorize a production bm process.
 
 ### Jito ShredStream ingress (the `--ingress jito` path)
 
-A Jito proxy managed as a separate systemd service will forward raw mainnet
-shreds to **`127.0.0.1:8001`**. Its private fork/package and service are deferred
-until after base-host commissioning. Point a consumer at the loopback:
+A Jito proxy managed as a separate systemd service forwards raw mainnet shreds
+to **`127.0.0.1:8001`**. P1 packages the public BlockMachine hardened fork at
+`7b897c2` with its exact submodule and Rust toolchain; sops-nix gives it the same
+approved Solana identity as bm. Point a consumer at the loopback:
 
 - `bm --ingress jito --jito-bind 127.0.0.1:8001` binds that loopback port and
   does **not** advertise TVU; gossip stays up for repair peers + `shred_version`.
 - **Because the proxy uses `8001`, gossip must use a different public port**:
   `GOSSIP_HOST=<host-public-ip>:8002`.
+
+Jito has announced ShredStream shutdown for 2026-09-05. The P1 unit is a
+transitional ingress and must not be described as available after that date.
 
 ## Observability
 

@@ -31,10 +31,11 @@ Every install or deployment uses a clean, exact Git revision and its committed
 
 ## Secrets
 
-Alloy's Grafana Cloud token lives only in SOPS-encrypted
-`secrets/alloy.yaml` under the key `gcloud_rw_api_key`. It is encrypted to an
-operator recovery key and to each enabled host's preserved SSH host key. Never
-put plaintext credentials in Git, Nix expressions, command arguments, or shell
+Alloy's Grafana Cloud token lives only in SOPS-encrypted `secrets/alloy.yaml`
+under the key `gcloud_rw_api_key`. P1's approved Solana identity lives only in
+`secrets/bm-eu-p1.yaml` under `identity_json`. Both are encrypted to an operator
+recovery key and to each enabled host's preserved SSH host key. Never put
+plaintext credentials in Git, Nix expressions, command arguments, or shell
 history.
 
 When adding a host, add its age recipient to `.sops.yaml`, then run:
@@ -47,6 +48,48 @@ The NixOS Alloy module materializes a root-only environment file in `/run`.
 Alloy remote-writes node metrics with stable `instance`, `environment`,
 `region`, and `provider` labels. The bm scrape remains disabled until the bm
 service is declared and binds `127.0.0.1:9100`.
+
+The BlockMachine runtime module materializes the Solana keypair under
+`/run/secrets`, mode `0440`, for only the `bm-runtime` and `jito-shredstream`
+service users. Both services use the same approved public identity. Rotation is
+an encrypted secret update followed by an exact NixOS deployment; never copy a
+plaintext keypair onto P1.
+
+## Build and deploy P1
+
+The flake builds bm with pinned Rust 1.97.1 and the BlockMachine-hardened Jito
+proxy with pinned Rust 1.84.1. The proxy source is the public fork at exact
+commit `7b897c296c92052534b444f2301cfae1334d4445`, including its pinned protobuf
+submodule. P1 never has a Git checkout and never runs `git pull`; the operator
+deploys the closure of an exact committed flake revision.
+
+Evaluate locally, then build and activate on P1:
+
+```sh
+nix --extra-experimental-features 'nix-command flakes' \
+  flake check --no-build 'path:.'
+
+nixos-rebuild switch \
+  --flake .#bm-eu-p1 \
+  --target-host BM-EU-P1 \
+  --build-host BM-EU-P1 \
+  --use-remote-sudo
+```
+
+The Jito unit authenticates with the shared identity, receives Frankfurt and
+Amsterdam streams on public UDP `8000`, and forwards to bm on
+`127.0.0.1:8001`. The firewall source-restricts `8000` to Jito's published
+addresses. bm advertises gossip on public UDP `8002`, uses fixed repair UDP
+`9001`, and binds metrics only to `127.0.0.1:9100`.
+
+`blockmachine.runtime.allowBmStart = false` removes bm from the boot target and
+sets systemd `RefuseManualStart=true`. Changing that value is an explicit
+committed authorization. Do not authorize it before the 32-GiB memory gate
+passes or an attended guarded exception is recorded. bm never auto-restarts;
+systemd sends SIGINT and allows ten minutes for its final checkpoint.
+
+Jito ShredStream's published shutdown date is 2026-09-05. This configuration is
+therefore transitional and provides no ingress continuity beyond that date.
 
 ## Commission P1
 
