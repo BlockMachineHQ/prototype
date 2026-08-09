@@ -29,7 +29,7 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 ## NOW
 
 **`bm-eu-d1` is commissioned as the minimal Debian development replacement for
-retired S1; P1 multi-destination Jito forwarding is prepared but not activated.**
+retired S1, and exact P1 multi-destination Jito forwarding is live.**
 The fresh Debian 13 / Linux 6.12.101 host has key-only lowercase `bm` access,
 root/password SSH refusal, no swap, zero failed units, nftables allowing Jito
 UDP `8001` only from P1 plus public gossip `8002` and repair `9001`, and the
@@ -40,9 +40,16 @@ failure that ended the S1 run. The tracked/non-ignored source at `54aea8b`
 built release bm in 4m57s under `~/prototype` with binary
 `897d9faf…d0b1b3`; no secrets were synchronized. P1's evaluated candidate keeps
 its loopback destination and adds `152.53.86.48:8001`; local flake evaluation,
-the x86 host-policy assertion, and exact ExecStart inspection pass. P1 remains
-unchanged until exact-revision activation, and no D1 runtime or soak result is
-claimed.
+the x86 host-policy assertion, and exact ExecStart inspection passed. Exact
+`63fbd53` activated closure `/nix/store/lldkln5…` with only an attended Jito
+restart: P1 bm retained PID 450845 and zero restarts, Jito resumed heartbeat with
+zero failed forwards, and D1 captured source-correct packets with zero kernel
+drops. D1 bm is running in tmux as PID 47016: snapshot consensus selected
+`438246140+438291752`, the manifest started all eight Jito sockets and the spool,
+and initial stage drops/prefetch faults are zero. This is host/forwarding/launch
+acceptance only; D1 bootstrap, replay, fidelity, catch-up, memory, clean resume,
+boundary, soak, and every promotion gate remain open ->
+[commissioning report](docs/reports/2026-08-10-bm-eu-d1-debian-commissioning.md).
 
 **The local Nix-store source-bloat incident is resolved.** Local runbook
 evaluation used `path:.`, bypassing Git's source filtering and repeatedly copying
