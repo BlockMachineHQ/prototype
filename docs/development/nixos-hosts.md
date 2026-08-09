@@ -32,8 +32,11 @@ Evaluation is local; installation closure builds run on the remote installer.
 
 ```sh
 nix --extra-experimental-features 'nix-command flakes' \
-  flake check --no-build 'path:.'
+  flake check --no-build .
 ```
+
+Keep the Git-aware `.` reference for local checkouts. `path:.` bypasses Git's
+ignore filtering and can copy the local `target/` tree into `/nix/store`.
 
 Every install or deployment uses a clean, exact Git revision and its committed
 `flake.lock`. Branch names are not deployment identities.
@@ -88,7 +91,7 @@ Evaluate locally, then build and activate on P1:
 
 ```sh
 nix --extra-experimental-features 'nix-command flakes' \
-  flake check --no-build 'path:.'
+  flake check --no-build .
 
 nixos-rebuild switch \
   --flake .#bm-eu-p1 \

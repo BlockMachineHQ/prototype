@@ -8,7 +8,7 @@ first). Facts live once: *status* here, *mechanisms/how-to-operate* in
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
-**Last updated:** 2026-08-08.
+**Last updated:** 2026-08-10.
 
 **Only `main` and `wip` are live branches.** All other feature and experiment
 branches were retired on 2026-08-08. The final modularization experiment is
@@ -25,6 +25,14 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 | `wip` | `62f0422` schema v9 | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Schema v9 is integrated under an explicit override; the 32-GiB envelope and wip→main gates remain open.** It preserves account modification slots, removes base-absent tombstones, and streams checksummed generations without index/payload/envelope-sized checkpoint copies; v8 stores are rejected and rebuilt. The exact cold run published 442 generations and clean-stopped with exact terminal accounting, but natural lag drove resident shreds and memory to the authorized guard → [terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md), Backlog #34/#36. |
 
 ## NOW
+
+**The local Nix-store source-bloat incident is resolved.** Local runbook
+evaluation used `path:.`, bypassing Git's source filtering and repeatedly copying
+the ignored 18-GiB `target/` tree into flake source paths. Garbage collection
+removed 15,628 dead paths and freed 571.9 GiB; the store fell from 577 GiB to
+495 MiB. Local evaluation now uses the Git-aware `.` flake reference. The S1
+development workflow is unchanged because its rsync source explicitly excludes
+`target/` and `.git`, with Cargo outputs outside the source tree.
 
 **`bm-eu-p1` is commissioned on the pinned NixOS 26.05 flake; Jito is live and
 the operator has explicitly authorized an unguarded persistent bm run despite

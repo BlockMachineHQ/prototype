@@ -8,6 +8,10 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-08-10
+
+- **Removed 571.9 GiB of local Nix-store source bloat and corrected the evaluation runbook** — `path:.` had bypassed Git filtering and copied the ignored 18-GiB `target/` tree into repeated flake sources; GC deleted 15,628 dead paths, reducing the store from 577 GiB to 495 MiB, and local checks now use the Git-aware `.` reference while the explicitly filtered S1 workflow remains unchanged → [runbook](../development/nixos-hosts.md), [current status](../../PROGRESS.md)
+
 ## 2026-08-08
 
 - **Reduced the live branch model to `main` and `wip`** — all feature and experiment branches were retired locally and on `origin`; the latest modularization experiment is retained only as tag `archive/wip-mod`, and the primary checkout now carries `main` while the integration checkout carries `wip` → [current status](../../PROGRESS.md)
