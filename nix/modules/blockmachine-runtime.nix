@@ -42,7 +42,7 @@
     "--desired-regions"
     "frankfurt,amsterdam"
     "--dest-ip-ports"
-    "127.0.0.1:8001"
+    (lib.concatStringsSep "," cfg.jitoDestinations)
     "--src-bind-port"
     "8000"
     "--public-ip"
@@ -66,6 +66,12 @@ in {
     publicGossipAddress = lib.mkOption {
       type = lib.types.str;
       description = "Public IP:port advertised for Solana gossip.";
+    };
+
+    jitoDestinations = lib.mkOption {
+      type = lib.types.nonEmptyListOf lib.types.str;
+      default = ["127.0.0.1:8001"];
+      description = "Static IP:port destinations receiving deduplicated Jito shreds.";
     };
 
     identitySecretFile = lib.mkOption {

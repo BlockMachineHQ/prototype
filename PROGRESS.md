@@ -28,6 +28,22 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 
 ## NOW
 
+**`bm-eu-d1` is commissioned as the minimal Debian development replacement for
+retired S1; P1 multi-destination Jito forwarding is prepared but not activated.**
+The fresh Debian 13 / Linux 6.12.101 host has key-only lowercase `bm` access,
+root/password SSH refusal, no swap, zero failed units, nftables allowing Jito
+UDP `8001` only from P1 plus public gossip `8002` and repair `9001`, and the
+measured 4-MiB/128-MiB socket defaults/maxima effective after reboot. Rust
+1.97.1 and Agave CLI 4.1.2 are installed; independent D1 identity
+`3Bd2eVU9Q6vmopB5w25TDM9CkVR7AAKpKBm9uWn2o3bi` prevents the duplicate-instance
+failure that ended the S1 run. The tracked/non-ignored source at `54aea8b`
+built release bm in 4m57s under `~/prototype` with binary
+`897d9faf…d0b1b3`; no secrets were synchronized. P1's evaluated candidate keeps
+its loopback destination and adds `152.53.86.48:8001`; local flake evaluation,
+the x86 host-policy assertion, and exact ExecStart inspection pass. P1 remains
+unchanged until exact-revision activation, and no D1 runtime or soak result is
+claimed.
+
 **The local Nix-store source-bloat incident is resolved.** Local runbook
 evaluation used `path:.`, bypassing Git's source filtering and repeatedly copying
 the ignored 18-GiB `target/` tree into flake source paths. Garbage collection

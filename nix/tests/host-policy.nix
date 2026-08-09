@@ -61,6 +61,10 @@
       expr = builtins.all (ip: lib.hasInfix "-s ${ip} --dport 8000" p1.config.networking.firewall.extraCommands) expectedJitoSourceIps;
       expected = true;
     };
+    p1ForwardsJitoToLocalAndD1 = {
+      expr = lib.hasInfix "--dest-ip-ports 127.0.0.1:8001,152.53.86.48:8001" p1Services.jito-shredstream-proxy.serviceConfig.ExecStart;
+      expected = true;
+    };
     s1HasOnlyDevelopmentRuntime = {
       expr = builtins.hasAttr "bm-dev" s1Services && !(builtins.hasAttr "bm" s1Services);
       expected = true;

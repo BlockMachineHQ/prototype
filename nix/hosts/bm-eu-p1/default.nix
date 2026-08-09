@@ -26,6 +26,10 @@
     allowBmStart = true;
     publicIp = "159.195.75.212";
     publicGossipAddress = "159.195.75.212:8002";
+    jitoDestinations = [
+      "127.0.0.1:8001"
+      "152.53.86.48:8001"
+    ];
     identitySecretFile = ../../../secrets/solana-identity.yaml;
   };
 }

@@ -10,6 +10,7 @@ compact live-status page.
 
 ## 2026-08-10
 
+- **Commissioned minimal Debian development host `bm-eu-d1` and prepared P1 multi-destination Jito forwarding without activation** — D1 passes key-only SSH, no-swap, firewall, measured socket, pinned Rust/Agave CLI, independent-identity, reboot, and 4m57s release-build acceptance; the evaluated P1 candidate retains loopback shreds and adds source-restricted D1 UDP `8001`, while P1 and every runtime/soak gate remain unchanged pending exact deployment → [current status](../../PROGRESS.md)
 - **Removed 571.9 GiB of local Nix-store source bloat and corrected the evaluation runbook** — `path:.` had bypassed Git filtering and copied the ignored 18-GiB `target/` tree into repeated flake sources; GC deleted 15,628 dead paths, reducing the store from 577 GiB to 495 MiB, and local checks now use the Git-aware `.` reference while the explicitly filtered S1 workflow remains unchanged → [runbook](../development/nixos-hosts.md), [current status](../../PROGRESS.md)
 
 ## 2026-08-09
