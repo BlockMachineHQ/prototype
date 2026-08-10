@@ -24,37 +24,30 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `62f0422` schema v9 | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Schema v9 is integrated under an explicit override; the 32-GiB envelope and wip→main gates remain open.** It preserves account modification slots, removes base-absent tombstones, and streams checksummed generations without index/payload/envelope-sized checkpoint copies; v8 stores are rejected and rebuilt. The exact cold run published 442 generations and clean-stopped with exact terminal accounting, but natural lag drove resident shreds and memory to the authorized guard → [terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md), Backlog #34/#36. |
-| `wip-fast` | `54aea8b`, schema v10 | 4.1.2 (same fork) | **Temporary throughput-first storage cut, locally test-green with an unguarded cold P1 soak running; no host gate is closed.** Periodic generations, per-slot resume serialization, generation pins, epoch reclamation, poison/store-id protocols, and the durable million-account hot cache are removed. One controlled-shutdown checkpoint remains; dirty/incompatible/mismatched state forces a fresh network snapshot. |
+| `wip-fast` | `54aea8b`, schema v10 | 4.1.2 (same fork) | **Temporary throughput-first storage cut, locally test-green with unguarded cold P1 and D1 runs tip-held; replay promotion and memory gates remain open.** Periodic generations, per-slot resume serialization, generation pins, epoch reclamation, poison/store-id protocols, and the durable million-account hot cache are removed. One controlled-shutdown checkpoint remains; dirty/incompatible/mismatched state forces a fresh network snapshot. |
 
 ## NOW
 
-**`bm-eu-d1` is commissioned as the minimal Debian development host, and exact
-P1 multi-destination Jito forwarding is live.**
-The fresh Debian 13 / Linux 6.12.101 host has key-only lowercase `bm` access,
-root/password SSH refusal, no swap, zero failed units, nftables allowing Jito
-UDP `8001` only from P1 plus public gossip `8002` and repair `9001`, and the
-measured 4-MiB/128-MiB socket defaults/maxima effective after reboot. Rust
-1.97.1 and Agave CLI 4.1.2 are installed; independent D1 identity
-`3Bd2eVU9Q6vmopB5w25TDM9CkVR7AAKpKBm9uWn2o3bi` permits concurrent operation
-with P1. The tracked/non-ignored source at `54aea8b`
-built release bm in 4m57s under `~/prototype` with binary
-`897d9faf…d0b1b3`; no secrets were synchronized. P1's evaluated candidate keeps
-its loopback destination and adds `152.53.86.48:8001`; local flake evaluation,
-the x86 host-policy assertion, and exact ExecStart inspection passed. Exact
-`63fbd53` activated closure `/nix/store/lldkln5…` with only an attended Jito
-restart: P1 bm retained PID 450845 and zero restarts, Jito resumed heartbeat with
-zero failed forwards, and D1 captured source-correct packets with zero kernel
-drops. D1 bm is running in tmux as PID 47016: snapshot consensus selected
-`438246140+438291752`, the manifest started all eight Jito sockets and the spool,
-and initial stage drops/prefetch faults are zero. Alloy 1.17.1 now scrapes its
-self-check, Unix host metrics, and bm every five seconds with
-`instance=bm-eu-d1,environment=development`; validation, no-restart reload,
-target health, and remote-write checks pass with zero failures, while viewer-side
-Grafana PromQL remains unrun for lack of read credentials. This is
-host/forwarding/launch acceptance only; D1 bootstrap, replay, fidelity, catch-up,
-memory, clean resume, boundary, soak, and every promotion gate remain open ->
-[commissioning report](docs/reports/2026-08-10-bm-eu-d1-debian-commissioning.md),
-[Alloy report](docs/reports/2026-08-10-bm-eu-d1-alloy.md).
+**Both exact `54aea8b` schema-v10 cold runs completed bootstrap and are tip-held
+on P1 and D1; the memory and replay-promotion gates remain open.** At the
+2026-08-10 11:36:51Z coordinated Grafana sample, D1/P1 were phase 9 at lag 1/0
+and 2.375/2.386 slots/s. Accounting was exact:
+`85,656 = 85,651 matched + 4 explicitly unreconciled + 1 pending` on D1 and
+`117,758 = 117,753 + 4 + 1` on P1, with `mismatched=0` among oracle-reconciled
+slots, cluster-only/disagreement counters zero, fatal state zero, and both
+complete pipeline-heartbeat checks passing. P1's drops and prefetch faults stayed
+zero. D1 retained 1,953 sigverify-forward drops and two prefetch faults from its
+operator-attributed slow-peer bootstrap; neither advanced in the subsequent six
+hours, and steady state held within six slots of tip. D1 still had 12.7 MB of
+disk overflow, so this is not full-run loss-free evidence. Six-hour anonymous
+pages rose 1.89 GB on D1 and 1.63 GB on P1, with 20.1/19.4 GB host memory still
+available; neither the stable final-12-hour slope nor the 48-hour envelope is
+established. Viewer-side Grafana now confirms both D1 bm and node `up=1`, closing
+host-operations Backlog #37 without closing Backlog #36 or any replay gate ->
+[live checkpoint](docs/reports/2026-08-10-p1-d1-schema-v10-live-check.md),
+[D1 commissioning](docs/reports/2026-08-10-bm-eu-d1-debian-commissioning.md),
+[D1 Alloy](docs/reports/2026-08-10-bm-eu-d1-alloy.md),
+[P1 launch](docs/reports/2026-08-09-p1-schema-v10-cold-launch.md).
 
 **The local Nix-store source-bloat incident is resolved.** Local runbook
 evaluation used `path:.`, bypassing Git's source filtering and repeatedly copying
@@ -881,18 +874,22 @@ non-blocking integration follow-ups; items 34–36 are active)**
   deliberate clean-shutdown-only contract; targeted tests pass. One no-swap
   schema-v10 host attempt reached a 30.3-GiB systemd peak and terminated on an
   alternative-stack allocation failure, so the memory gate remains explicitly
-  failed rather than untested; P1 and D1 still lack a qualifying run that covers
-  stable RSS, delta capacity, and controlled-shutdown duration. Validate this cut
+  failed rather than untested. The 2026-08-10 dual-host checkpoint reached tip
+  hold with substantial runway and exact reconciled accounting, but rolling
+  six-hour anonymous pages still rose 1.89 GB on D1 and 1.63 GB on P1; both still
+  lack a qualifying run that covers stable RSS, delta capacity, and
+  controlled-shutdown duration. Validate this cut
   with the 4-GiB cache budget and reduce Zone H so lag exercises
   spill/promotion. Then prove >=2,400-slot lag
   recovery, an epoch crossing, clean restart, and >=48 h with a stable final-12-h
   memory slope. No watchdog or automatic restart without explicit operator
   authorization → [v9 terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md),
   [schema-v10 terminal report](docs/reports/2026-08-09-s1-schema-v10-cold-terminal.md),
+  [P1/D1 live checkpoint](docs/reports/2026-08-10-p1-d1-schema-v10-live-check.md),
   [original attribution](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md).
 
 **Phase 10 — reproducible host operations**
-- [ ] 37. **Maintain reproducible P1 production operations and accepted D1
+- [x] 37. **Maintain reproducible P1 production operations and accepted D1
   development operations.** P1 is the sole flake-declared host. Its NixOS 26.05
   BIOS/ext4/no-swap layout, static dual-stack network, key-only access, pinned
   bm/Jito packages, sops-nix secrets, source-restricted Jito ingress, systemd
@@ -903,11 +900,13 @@ non-blocking integration follow-ups; items 34–36 are active)**
   `152.53.86.48:8001`; packet capture proves delivery without restarting P1 bm.
   D1 host/security/socket/build checks pass, bm reached streaming snapshot plus
   live spool, and local Alloy target/remote-write checks pass at five-second
-  intervals. This item remains open only for viewer-side D1 node and bm
-  `up{instance="bm-eu-d1",environment="development"}` confirmation. Host
-  commissioning does not close Backlog #36 or any replay promotion gate →
+  intervals. Viewer-side Grafana now returns 1 for D1's bm and Unix-node `up`
+  series with the intended development labels, and the complete replay-pipeline
+  heartbeat check returns 1. Host commissioning is complete; it does not close
+  Backlog #36 or any replay promotion gate →
   [D1 commissioning report](docs/reports/2026-08-10-bm-eu-d1-debian-commissioning.md),
   [D1 Alloy report](docs/reports/2026-08-10-bm-eu-d1-alloy.md),
+  [P1/D1 live checkpoint](docs/reports/2026-08-10-p1-d1-schema-v10-live-check.md),
   [P1 runtime report](docs/reports/2026-08-08-bm-eu-p1-runtime-commissioning.md),
   [P1 base report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
   [runbook](docs/development/nixos-hosts.md).

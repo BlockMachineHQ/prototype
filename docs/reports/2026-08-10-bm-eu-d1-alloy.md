@@ -1,5 +1,11 @@
 # bm-eu-d1 Alloy configuration
 
+> **Subsequent validation (2026-08-10):** Viewer-side Grafana access became
+> available. Both required `up` queries returned 1 with
+> `instance="bm-eu-d1",environment="development"`; the bm dashboard's complete
+> replay-pipeline heartbeat check also returned 1. The coordinated evidence is
+> in the [P1/D1 schema-v10 live checkpoint](2026-08-10-p1-d1-schema-v10-live-check.md).
+
 **Date:** 2026-08-09 UTC
 **Published:** 2026-08-10
 **Host:** `bm-eu-d1`
