@@ -28,6 +28,7 @@
     publicGossipAddress = "159.195.75.212:8002";
     jitoDestinations = [
       "127.0.0.1:8001"
+      # D1 receives direct Jito ingress from P1; it has no local proxy.
       "152.53.86.48:8001"
     ];
     identitySecretFile = ../../../secrets/solana-identity.yaml;

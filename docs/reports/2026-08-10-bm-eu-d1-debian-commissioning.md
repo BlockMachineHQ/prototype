@@ -1,5 +1,10 @@
 # bm-eu-d1 Debian commissioning
 
+> **Subsequent status (2026-08-10):** The final capture-time statement that D1
+> had no Alloy was superseded later that operating session by the separately
+> validated [D1 Alloy configuration](2026-08-10-bm-eu-d1-alloy.md). Evidence was
+> captured on 2026-08-09 UTC and published/indexed under 2026-08-10.
+
 **Date:** 2026-08-09 UTC
 **D1:** `152.53.86.48`, Debian 13, Linux 6.12.101, 12 vCPU, 31 GiB RAM
 **P1 forwarding revision:** `63fbd53`

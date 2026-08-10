@@ -24,19 +24,19 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `62f0422` schema v9 | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Schema v9 is integrated under an explicit override; the 32-GiB envelope and wip→main gates remain open.** It preserves account modification slots, removes base-absent tombstones, and streams checksummed generations without index/payload/envelope-sized checkpoint copies; v8 stores are rejected and rebuilt. The exact cold run published 442 generations and clean-stopped with exact terminal accounting, but natural lag drove resident shreds and memory to the authorized guard → [terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md), Backlog #34/#36. |
-| `wip-fast` | `47acb9d`, schema v10 | 4.1.2 (same fork) | **Temporary throughput-first storage cut, locally implemented and test-green but not host-validated.** Periodic generations, per-slot resume serialization, generation pins, epoch reclamation, poison/store-id protocols, and the durable million-account hot cache are removed. One controlled-shutdown checkpoint remains; dirty/incompatible/mismatched state forces a fresh network snapshot. |
+| `wip-fast` | `54aea8b`, schema v10 | 4.1.2 (same fork) | **Temporary throughput-first storage cut, locally test-green with an unguarded cold P1 soak running; no host gate is closed.** Periodic generations, per-slot resume serialization, generation pins, epoch reclamation, poison/store-id protocols, and the durable million-account hot cache are removed. One controlled-shutdown checkpoint remains; dirty/incompatible/mismatched state forces a fresh network snapshot. |
 
 ## NOW
 
-**`bm-eu-d1` is commissioned as the minimal Debian development replacement for
-retired S1, and exact P1 multi-destination Jito forwarding is live.**
+**`bm-eu-d1` is commissioned as the minimal Debian development host, and exact
+P1 multi-destination Jito forwarding is live.**
 The fresh Debian 13 / Linux 6.12.101 host has key-only lowercase `bm` access,
 root/password SSH refusal, no swap, zero failed units, nftables allowing Jito
 UDP `8001` only from P1 plus public gossip `8002` and repair `9001`, and the
 measured 4-MiB/128-MiB socket defaults/maxima effective after reboot. Rust
 1.97.1 and Agave CLI 4.1.2 are installed; independent D1 identity
-`3Bd2eVU9Q6vmopB5w25TDM9CkVR7AAKpKBm9uWn2o3bi` prevents the duplicate-instance
-failure that ended the S1 run. The tracked/non-ignored source at `54aea8b`
+`3Bd2eVU9Q6vmopB5w25TDM9CkVR7AAKpKBm9uWn2o3bi` permits concurrent operation
+with P1. The tracked/non-ignored source at `54aea8b`
 built release bm in 4m57s under `~/prototype` with binary
 `897d9faf…d0b1b3`; no secrets were synchronized. P1's evaluated candidate keeps
 its loopback destination and adds `152.53.86.48:8001`; local flake evaluation,
@@ -46,22 +46,32 @@ restart: P1 bm retained PID 450845 and zero restarts, Jito resumed heartbeat wit
 zero failed forwards, and D1 captured source-correct packets with zero kernel
 drops. D1 bm is running in tmux as PID 47016: snapshot consensus selected
 `438246140+438291752`, the manifest started all eight Jito sockets and the spool,
-and initial stage drops/prefetch faults are zero. This is host/forwarding/launch
-acceptance only; D1 bootstrap, replay, fidelity, catch-up, memory, clean resume,
-boundary, soak, and every promotion gate remain open ->
-[commissioning report](docs/reports/2026-08-10-bm-eu-d1-debian-commissioning.md).
+and initial stage drops/prefetch faults are zero. Alloy 1.17.1 now scrapes its
+self-check, Unix host metrics, and bm every five seconds with
+`instance=bm-eu-d1,environment=development`; validation, no-restart reload,
+target health, and remote-write checks pass with zero failures, while viewer-side
+Grafana PromQL remains unrun for lack of read credentials. This is
+host/forwarding/launch acceptance only; D1 bootstrap, replay, fidelity, catch-up,
+memory, clean resume, boundary, soak, and every promotion gate remain open ->
+[commissioning report](docs/reports/2026-08-10-bm-eu-d1-debian-commissioning.md),
+[Alloy report](docs/reports/2026-08-10-bm-eu-d1-alloy.md).
 
 **The local Nix-store source-bloat incident is resolved.** Local runbook
 evaluation used `path:.`, bypassing Git's source filtering and repeatedly copying
 the ignored 18-GiB `target/` tree into flake source paths. Garbage collection
 removed 15,628 dead paths and freed 571.9 GiB; the store fell from 577 GiB to
-495 MiB. Local evaluation now uses the Git-aware `.` flake reference. The S1
-development workflow is unchanged because its rsync source explicitly excludes
-`target/` and `.git`, with Cargo outputs outside the source tree.
+495 MiB. Local evaluation now uses the Git-aware `.` flake reference.
 
-**`wip-fast` now implements the clean-shutdown-only schema-v10 storage cut; host
-throughput and memory validation are pending.** Ordinary replay no longer
-serializes checkpoint state or publishes full-state generations. Delta readers
+**S1 is retired from active infrastructure.** Its flake output, host declaration,
+mutable runtime module, staging role, policy checks, rsync script, and SOPS
+recipient are removed. Both encrypted files were re-keyed to the operator and P1;
+D1 remains outside that secret domain with its independent identity. P1 is the
+sole flake-declared host, P1-to-D1 forwarding remains protected by host policy,
+and historical S1 evidence remains only in reports and the changelog.
+
+**`wip-fast` now implements the clean-shutdown-only schema-v10 storage cut; P1
+and D1 host throughput and memory acceptance remain open.** Ordinary replay no
+longer serializes checkpoint state or publishes full-state generations. Delta readers
 hold one of 256 shard locks through their owned copy, allowing immediate slot
 reuse without crossbeam epochs, Loc generations, deferred callbacks, retries, or
 generation pins. Successfully flushed accounts seed the 4-GiB read cache and
@@ -81,120 +91,23 @@ production-seam N→N+1→restart→N+2 boundary test. This removes the known pe
 checkpoint/queue/lag feedback mechanism but is not a 32-GiB envelope, throughput,
 live fidelity, or promotion result.
 
-**`bm-eu-p1` is commissioned on the pinned NixOS 26.05 flake; Jito is live and
-the operator has explicitly authorized an unguarded persistent bm run despite
-the open 32-GiB memory gate; development-only S1 is now commissioned.** Exact
-base configuration `aba3b532fe4887d504a067a418087369759b787c`
-installed the reusable BIOS/ext4/no-swap production role, explicit static
-dual-stack network, key-only `bm` access, QEMU guest support, sops-nix secrets,
-and declarative Alloy node telemetry. Two boots passed disk/network/DNS/sudo/
-service acceptance; root and password SSH are refused, no units failed, and
-Alloy drained 33,715 samples to Grafana Cloud with zero failed or pending samples.
-Viewer-side checks now pass for `up{job="integrations/unix",instance="bm-eu-p1"}`
-and the live bm scrape. Runtime commit `ddbf867` pins Rust 1.97.1 bm and hardened
-Jito `7b897c2`, and sets systemd `RefuseManualStart=true` for bm; both packages
-and the full closure built on P1, SOPS delivery passed, and bm stayed inactive. The
-first Jito auth exposed an operator key-selection error: `4zSV…8oqh` was rejected
-as unauthorized, so Jito was stopped with zero shreds. The fleet-wide secret is
-now corrected to intended identity `LGQ9…SjM1`: P1 rendered byte-identical bytes,
-Jito authorization and heartbeats passed, and live UDP arrived from documented
-sources. Runtime correction `797ff39` installs source-specific rules on P1's
-actual iptables backend. Exact closure `/nix/store/wkmmlrbc…` passed activation
-and reboot: Jito receives ~490k-520k packets/15s and forwards ~183k-189k unique
-shreds with zero failures and zero restarts; the 21 source rules have rising
-counters, the rendered identity hash matches, Alloy is active, no units failed,
-and bm remained inactive with `RefuseManualStart=yes` through commissioning.
-On 2026-08-08 the operator explicitly selected an unguarded persistent exception:
-`allowBmStart=true`, no memory/timer watchdog, no swap, and the known repeated
-OOM risk accepted; `Restart=no` and graceful SIGINT shutdown remain. Exact
-closure `/nix/store/w5cc3890…` started at `2026-08-08T01:09:26Z`; initial
-acceptance reached phase 4 streaming extract for full 437845962 + incremental
-437896271, Jito spool reception, `up{job="bm",instance="bm-eu-p1"}=1`, zero bm/
-Jito restarts, and no failed units. This run does not close the 32-GiB gate.
-S1 installed from exact configuration `3d04021` with preserved SSH host keys;
-the final sentinel correction `97f2349` is active as
-`/nix/store/s8175pd7…`. Two boots pass GRUB/ext4/no-swap, static dual-stack/DNS,
-sudo, root/password SSH refusal, QEMU, SOPS, firewall, and zero-failed-unit
-acceptance. Pinned Jito authenticates and forwards (`189740` unique shreds in a
-15-second interval, `fail_forward=0`, zero restarts); Alloy renders
-`instance=bm-eu-s1,environment=staging` and drained its remote-write queue
-`1365→0` with failed samples zero. There is no `bm.service`; manual
-`bm-dev.service` stayed inactive across reboot. The rsync workflow excludes
-secrets and remote Git, built bm with Rust 1.97.1 in 5m26s, then reused the
-persistent cache in 0.59s; binary `d9e75009…e9e77`. P1 was not activated.
-Backlog #37 remains open only for the Grafana datasource-side staging `up` query,
-which was unavailable because this OpenCode session's read-only Grafana MCP is
-disabled → [S1 report](docs/reports/2026-08-08-bm-eu-s1-nixos-commissioning.md),
-[start report](docs/reports/2026-08-08-p1-bm-start.md),
-[runtime report](docs/reports/2026-08-08-bm-eu-p1-runtime-commissioning.md),
-[base report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
-[runbook](docs/development/nixos-hosts.md).
-
-**The post-NixOS substrate regression is isolated and the shared fleet candidate
-was measured first on S1.** With bm clean-checkpointed at
-`437967649` and bm/Jito stopped, an A-B-A on the same RS 4000 G12 found Linux
-6.12 and 6.18 CPU capacity equivalent after host variance, but fresh-file direct
-writes reached `1,896 MiB/s` on 6.12 versus `779 MiB/s` on 6.18 (2.43x), while
-direct random reads were within 5% at QD1 and equal at QD32; the synthetic mmap
-random-read case traded 11.7%. TCP held 2.1-2.38 Gbit/s on both. Untuned 6.12
-added 1,950 UDP receive-buffer errors during the packet-rate suite; 4-MiB socket
-defaults plus 128-MiB maxima added zero in the controlled follow-on (whose
-end-to-end loss is excluded because the provider then policed UDP to 293 Mbit/s).
-The shared Netcup profile therefore pins 6.12 LTS and only those socket values;
-no backlog/scheduler/rotational/read-ahead override was justified. Final S1
-closure `/nix/store/1s8nlza2…` boots 6.12.101 with Jito/Alloy active, bm inactive,
-zero failed units and no kernel error; during this benchmark P1 served only as a
-transient iperf peer and was not rebuilt or rebooted →
-[report](docs/reports/2026-08-08-nixos-kernel-host-performance.md),
-[runbook](docs/development/nixos-hosts.md).
-
-**The bounded P1 schema-v9 cold control completed bootstrap, catch-up, tip hold,
-and clean shutdown; P1 is stopped for the authorized schema-v10 replacement.**
-Exact `7cf6686` / binary `1042450c…72f2` ran from an empty disk on Linux 6.12.101
-for 3h36m35s. It opened full `437945997` plus incremental `438036233` at bank
-slot `438042433`, caught up in 724 seconds after feed start, and held lag 1. The
-last synchronized sample was exact: `24331 computed = 24329 matched + 2 pending`,
-mismatches/aged-outs/running-state drops/prefetch faults 0, at 2.384 slots/s with
-18.3 GiB host memory and 445.5 GiB disk available. The empty flush queue still
-coexisted with 1,000,099 durable hot accounts, directly preserving the schema-v9
-control mechanism removed by v10. SIGINT stopped at `438066838`, final accounting
-was `24370 = 24368 + 2`, and the clean generation published in seven seconds;
-14 repair hand-off drops occurred only after SIGINT during teardown and are
-excluded from the synchronized zero-drop claim. This is not a 48-hour memory,
-spill/promotion, repair-only, resume, boundary, or promotion pass. Both fleet bm
-services are inactive; the operator authorized retiring P1's disposable roots
-and replacing the candidate under attended, no-watchdog operation →
-[terminal report](docs/reports/2026-08-08-p1-cold-soak-terminal.md),
-[launch report](docs/reports/2026-08-08-p1-cold-soak-launch.md).
-
-**The guarded S1 warm-resume soak FAILED after 26m52s for duplicate fleet
-identity, not replay or resource pressure.** Exact `b800de5` reduced lag
-`61,595→59,581`; its last synchronized sample was `15,346 computed = 15,344
-matched + 2 pending`, mismatches/drops/prefetch faults 0, at `3.791 slots/s`
-versus a `2.364 slots/s` tip. P1 bm auto-started with the same `LGQ9…SjM1`
-identity at 17:10:15Z; S1 logged Agave's duplicate-instance error at 17:11:31Z
-and exited status 1 six seconds later. The guard explicitly observed exit before
-any threshold. Nineteen later slots are excluded from synchronized accounting;
-the S1 store is dirty, not poisoned, at durable `437973281`, and stays stopped.
-This does not complete the soak or close a memory/fidelity/restart/boundary gate
-→ [launch report](docs/reports/2026-08-08-s1-kernel-performance-soak-launch.md),
-[terminal report](docs/reports/2026-08-08-s1-kernel-performance-soak-terminal.md).
-
-**The authorized early P1 Linux-6.12 rollout is active and passed initial host
-and replay acceptance.** Exact pushed `6125cc6` installed generation 6 closure
-`/nix/store/sg0anfzd…`, which rebooted into Linux 6.12.101, 128-KiB read-ahead,
-and the measured 4-MiB defaults/128-MiB socket maxima. Jito, Alloy, and unguarded
-bm auto-started with zero restarts or failed units; no kernel I/O/OOM/watchdog
-error appeared. bm restored durable `437917919` through the unclean-reopen path
-and advanced to `437919645`. The 17:24:39Z sample was exact: `22,163 computed =
-22,160 matched + 1 aged-out + 2 pending`, mismatches/drops/prefetch faults 0,
-flush backlog 0, 20.6 GiB host memory and 448 GiB disk available. Over the first
-13-minute phase-9 window lag widened 95 slots (`115,046→115,141`) while repair
-populated the gap, despite a terminal `2.489 slots/s` smoothed rate versus
-`2.374` tip. This is an initial rollout pass, not catch-up or a restored 32-GiB
-gate; generation 5 / Linux 6.18.42 remains the rollback target. The runbook now
-forbids overlapping fleet bm processes while both hosts share one identity →
-[rollout report](docs/reports/2026-08-08-p1-linux-6.12-rollout.md).
+**Exact `54aea8b` / schema-v10 binary `baaba9c...c37a` is RUNNING cold on P1
+under the operator-selected unguarded persistent exception; this is launch
+evidence, not a soak result.** A clean detached worktree passed flake evaluation
+and built exact closure `/nix/store/w9mh2bg...` before activation. With no other
+process using P1's identity, the already-authorized reset recreated only P1's
+ledger/snapshot/shred roots empty and left 976.5 GiB available. P1 started at
+21:37:12Z with `Restart=no`, no memory/timer watchdog, no swap, and the portable
+4-GiB read cache. Discovery probed 96 RPC candidates, found 36 matches, and 35
+peers agreed on full `438246140` plus incremental `438275047`. The selected full
+source probed at 147,511 KB/s; the 118.6-GB pure-pipe stream began at 21:38:08Z,
+and the inline manifest installed epochs 1014/1015 plus started the Jito spool.
+At 21:39:47Z P1 remained active with zero restarts, 26.9 GiB host memory and 878
+GiB disk available; exposed drop counters and prefetch faults were zero, Jito
+forward failures were zero, and no unit or error-priority bm record had failed.
+Bootstrap completion, replay, fidelity, catch-up, memory slope, clean shutdown/
+resume, epoch crossing, and every promotion gate remain open ->
+[launch report](docs/reports/2026-08-09-p1-schema-v10-cold-launch.md).
 
 **Schema v9 is integrated into `wip` under an explicit override, but its fresh
 cold run failed the 32-GiB memory envelope.** Exact
@@ -965,68 +878,38 @@ non-blocking integration follow-ups; items 34–36 are active)**
   8.64 GB, and the 4-GiB guard fired at 25.20 GiB anonymous RSS + 0.85 GiB page
   tables. `wip-fast` removes periodic generation work, per-slot checkpoint
   serialization, generation pins/epochs, and durable hot-map retention under a
-  deliberate clean-shutdown-only contract; targeted tests pass, but no host run
-  has measured throughput, RSS, delta capacity, or shutdown duration. Validate
-  this cut with the 4-GiB cache budget and reduce Zone H so lag exercises
+  deliberate clean-shutdown-only contract; targeted tests pass. One no-swap
+  schema-v10 host attempt reached a 30.3-GiB systemd peak and terminated on an
+  alternative-stack allocation failure, so the memory gate remains explicitly
+  failed rather than untested; P1 and D1 still lack a qualifying run that covers
+  stable RSS, delta capacity, and controlled-shutdown duration. Validate this cut
+  with the 4-GiB cache budget and reduce Zone H so lag exercises
   spill/promotion. Then prove >=2,400-slot lag
   recovery, an epoch crossing, clean restart, and >=48 h with a stable final-12-h
   memory slope. No watchdog or automatic restart without explicit operator
   authorization → [v9 terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md),
+  [schema-v10 terminal report](docs/reports/2026-08-09-s1-schema-v10-cold-terminal.md),
   [original attribution](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md).
 
 **Phase 10 — reproducible host operations**
-- [ ] 37. **Commission `bm-eu-p1` from the pinned NixOS flake, then add
-  `bm-eu-s1` from fresh inventory.** Shared NixOS 26.05 policy, the explicit P1
-  BIOS/ext4 layout and static dual-stack network, key-only `bm` access,
-  sops-nix Alloy credentials, stable per-host labels, and the updated dashboard
-  are landed at `aba3b53`. P1 is now commissioned: two boots, root/password SSH
-  refusal, disk/network/DNS/sudo/QEMU checks, active Alloy, no failed units, and
-  remote-write queue drain all pass. Grafana read-side node and bm `up` checks
-  pass on the production datasource. S1's fresh inventory is now captured and
-  independently declared: legacy BIOS, 1-TiB `/dev/vda`, 12 vCPU, 31 GiB RAM,
-  no swap, MAC/static dual-stack routes, and verified SSH fingerprint. It reuses
-  only the shared BIOS/ext4 storage and fleet policy, carries staging Alloy
-  labels, SOPS/Jito, a pinned Rust 1.97.1 dev shell, persistent Cargo caches, and
-  manual mutable `bm-dev.service`; no production `bm.service` exists. The local
-  sentinel-guarded rsync workflow transfers tracked/non-ignored source without
-  secrets, builds incrementally on S1, and never pulls Git; restart is explicit.
-  P1's runtime output remains behaviorally identical.
-  Runtime `ddbf867` reproducibly builds bm and the
-  hardened Jito proxy, source-restricts Jito UDP, and refuses every bm start while
-  `allowBmStart=false`; both package builds and the full closure pass on P1.
-  SOPS delivery passed, but the first selected identity was rejected by Jito and
-  the proxy was stopped with zero shreds. Corrected fleet identity `LGQ9…SjM1`
-  then rendered byte-identically and passed Jito auth/heartbeat; live packets
-  reached the host, but the nftables-only source rule was inert on P1's iptables
-  backend. Runtime correction `797ff39` installed the equivalent source-specific
-  iptables rules and passed activation plus reboot: Jito receives and forwards
-  with zero failures/restarts, rule counters rise, SOPS matches, bm remains
-  start-refused, Alloy is active, and no units failed. P1 runtime commissioning
-  is complete. Explicit override `bc4c3af` subsequently enabled and started bm;
-  initial extraction/spool/systemd/Grafana checks pass, but that exception does
-  not prove or close Backlog #36. S1 exact configuration `3d04021` plus the
-  final active sentinel correction `97f2349` now pass installation, preserved
-  host-key/SOPS recovery, two boots, disk/network/DNS/sudo/QEMU/security,
-  source-restricted Jito forwarding, zero failed units/restarts, manual-inactive
-  `bm-dev` with no `bm.service`, staging Alloy queue drain, and cold plus
-  incremental Rust 1.97.1 builds. This item remains open only for the Grafana
-  datasource-side `up{instance="bm-eu-s1",environment="staging"}` check; the
-  read-only Grafana MCP is disabled in this session. A subsequent bm-free S1
-  A-B-A isolated the post-NixOS host regression and validated shared Linux 6.12
-  plus 4-MiB/128-MiB UDP socket policy. Authorized rollout `6125cc6` subsequently
-  installed that profile on P1 and passed reboot plus initial replay acceptance;
-  its automatic bm start also terminated the same-identity S1 soak, so the
-  runbook now forbids cross-host bm overlap. The operator then clean-stopped P1,
-  wiped all disposable bm data, and launched the required cold soak from empty
-  roots; bootstrap/replay acceptance is pending →
-  [P1 cold launch](docs/reports/2026-08-08-p1-cold-soak-launch.md),
-  [P1 rollout](docs/reports/2026-08-08-p1-linux-6.12-rollout.md),
-  [S1 terminal report](docs/reports/2026-08-08-s1-kernel-performance-soak-terminal.md),
-  [performance report](docs/reports/2026-08-08-nixos-kernel-host-performance.md),
-  [S1 report](docs/reports/2026-08-08-bm-eu-s1-nixos-commissioning.md),
-  [start report](docs/reports/2026-08-08-p1-bm-start.md),
-  [runtime report](docs/reports/2026-08-08-bm-eu-p1-runtime-commissioning.md),
-  [base report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
+- [ ] 37. **Maintain reproducible P1 production operations and accepted D1
+  development operations.** P1 is the sole flake-declared host. Its NixOS 26.05
+  BIOS/ext4/no-swap layout, static dual-stack network, key-only access, pinned
+  bm/Jito packages, sops-nix secrets, source-restricted Jito ingress, systemd
+  shutdown contract, Alloy labels, two-boot checks, and production Grafana `up`
+  queries pass. D1 is deliberately manual Debian with an independent identity,
+  no repository secrets, no local Jito proxy, no bm systemd service, and attended
+  tmux operation. Exact P1 forwarding preserves loopback bm and adds D1 at
+  `152.53.86.48:8001`; packet capture proves delivery without restarting P1 bm.
+  D1 host/security/socket/build checks pass, bm reached streaming snapshot plus
+  live spool, and local Alloy target/remote-write checks pass at five-second
+  intervals. This item remains open only for viewer-side D1 node and bm
+  `up{instance="bm-eu-d1",environment="development"}` confirmation. Host
+  commissioning does not close Backlog #36 or any replay promotion gate →
+  [D1 commissioning report](docs/reports/2026-08-10-bm-eu-d1-debian-commissioning.md),
+  [D1 Alloy report](docs/reports/2026-08-10-bm-eu-d1-alloy.md),
+  [P1 runtime report](docs/reports/2026-08-08-bm-eu-p1-runtime-commissioning.md),
+  [P1 base report](docs/reports/2026-08-08-bm-eu-p1-nixos-commissioning.md),
   [runbook](docs/development/nixos-hosts.md).
 
 ## Promotion gates (wip → main)

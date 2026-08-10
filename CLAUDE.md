@@ -120,44 +120,46 @@ store, `bm` skips gossip + download + unpack and reopens it directly.
 ContactInfo lack a gossip addr → phase 5 errors. Pass a real public `ip:port`
 (env `GOSSIP_HOST`).
 
-## NixOS hosts
+## P1 and D1 hosts
 
-The retired `ssh snapshot` host is replaced by two Nuremberg Netcup hosts:
+The current Nuremberg Netcup topology is:
 
-- `BM-EU-S1` / `bm-eu-s1` (`152.53.86.48`, user `bm`) — staging.
-- `BM-EU-P1` / `bm-eu-p1` (`159.195.75.212`, user `bm`) — production.
+- `bm-eu-p1` (`159.195.75.212`, user `bm`) — production, declarative NixOS.
+- `bm-eu-d1` (`152.53.86.48`, user `bm`) — development, manual Debian.
 
-Both hosts use `~/.ssh/bm` with `IdentitiesOnly yes`. Host operating systems,
-storage layouts, security policy, and Alloy telemetry are declared by the
-repository-root Nix flake; the runbook is
-[`docs/development/nixos-hosts.md`](docs/development/nixos-hosts.md). Every
-install and activation uses an exact Git revision and committed `flake.lock`,
-never a moving branch. Long-lived services are systemd units, not ad hoc tmux
-processes. Historical reports retain their original `ssh snapshot`, Debian,
-tmux, paths, and IP descriptions as evidence.
+The repository-root flake declares only P1. Every P1 install and activation uses
+an exact Git revision and committed `flake.lock`, never a moving branch. P1 runs
+long-lived Jito, bm, and Alloy services under systemd and receives its secrets
+through sops-nix.
 
-S1 is development-only: it declares pinned Jito plus a manual, mutable
-`bm-dev.service`, but no production `bm.service`. `scripts/bm-s1-dev` rsyncs the
-local tracked/non-ignored source set (excluding secrets) and builds with pinned
-Rust 1.97.1 into persistent host Cargo/target caches without any remote Git pull;
-service restart is opt-in. P1 remains immutable and closure-deployed.
+D1 deliberately has no NixOS output, repository-managed bm service, local Jito
+proxy, or access to P1's Solana identity. It builds an exact tracked source set
+under `~/prototype`, runs bm in an attended tmux session, and uses an independent
+persistent identity so P1 and D1 may run concurrently. D1's manually installed
+Alloy uses its installer-created root-only credential drop-in. Send Ctrl-C and
+wait for bm's final checkpoint before rebooting or terminating D1. The complete
+runbook is [`docs/development/nixos-hosts.md`](docs/development/nixos-hosts.md).
 
-P1 and S1 are both 32-GiB-class machines. The portable 4-GiB read-cache default
-remains in force; do not restore the historical host-specific 8-GiB override.
-Current `wip` has not passed the 32-GiB memory-envelope gate, so provisioning P1
-does not authorize a production bm process.
+Both are 32-GiB-class machines. The portable 4-GiB read-cache default remains in
+force; do not restore the historical host-specific 8-GiB override. Current `wip`
+has not passed the 32-GiB memory-envelope gate, so provisioning or operating
+either host does not close that gate. Historical reports retain their original
+host names, paths, and topology as evidence.
 
 ### Jito ShredStream ingress (the `--ingress jito` path)
 
-A Jito proxy managed as a separate systemd service forwards raw mainnet shreds
-to **`127.0.0.1:8001`**. P1 packages the public BlockMachine hardened fork at
+A Jito proxy managed as a separate P1 systemd service forwards raw mainnet
+shreds to P1 bm at **`127.0.0.1:8001`** and D1 at
+**`152.53.86.48:8001`**. P1 packages the public BlockMachine hardened fork at
 `7b897c2` with its exact submodule and Rust toolchain; sops-nix gives it the same
-approved Solana identity as bm. Point a consumer at the loopback:
+approved Solana identity as P1 bm. Point P1 bm at the loopback:
 
 - `bm --ingress jito --jito-bind 127.0.0.1:8001` binds that loopback port and
   does **not** advertise TVU; gossip stays up for repair peers + `shred_version`.
 - **Because the proxy uses `8001`, gossip must use a different public port**:
   `GOSSIP_HOST=<host-public-ip>:8002`.
+- D1 has no local proxy; its bm binds `--jito-bind 152.53.86.48:8001`, and its
+  firewall accepts that port only from P1.
 
 Jito has announced ShredStream shutdown for 2026-09-05. The P1 unit is a
 transitional ingress and must not be described as available after that date.

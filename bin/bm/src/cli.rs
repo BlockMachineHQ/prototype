@@ -149,10 +149,11 @@ pub struct CliArgs {
 
     // ---- TVU ingest (Phase 3).
     /// Shred ingest source. `turbine` (default) binds + advertises TVU. `jito`
-    /// binds the private `--jito-bind` loopback port a local jito-shredstream-proxy
-    /// forwards to and does NOT advertise TVU, so the cluster never sends us the
-    /// turbine firehose — only the proxy's deduplicated forward arrives. Gossip
-    /// stays connected for repair-peer discovery + shred_version.
+    /// binds the configured `--jito-bind` endpoint and does NOT advertise TVU,
+    /// so the cluster never sends us the turbine firehose -- only the proxy's
+    /// deduplicated forward arrives. The proxy is normally local, but a remote
+    /// source may forward to a source-restricted public bind. Gossip stays
+    /// connected for repair-peer discovery + shred_version.
     #[arg(
         long,
         env = "INGRESS",
@@ -162,8 +163,8 @@ pub struct CliArgs {
     )]
     pub ingress: Ingress,
 
-    /// Loopback address the Jito ShredStream proxy forwards shreds to (only used
-    /// with `--ingress jito`). Must match the proxy's `--dest-ip-ports`.
+    /// Address the Jito ShredStream proxy forwards shreds to (only used with
+    /// `--ingress jito`). Must match the proxy's `--dest-ip-ports`.
     #[arg(
         long,
         env = "JITO_BIND",
