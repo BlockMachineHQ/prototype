@@ -10,6 +10,7 @@ compact live-status page.
 
 ## 2026-08-13
 
+- **Closed the first D1 `wip-frontier` arm as an invalid coupled-configuration failure and locally gated repair response-debt pacing** — D1's fast bootstrap reached phase 9 at `438878020`, but its 512-slot tail yielded `spool_seed_slots=0`; a saturated 16K repair handoff dropped 2,960,556 of 3,409,964 verified responses, completed no confirmed root child, and replayed zero slots before a clean checkpoint. Grafana retained the unchanged frontier/drop total. New request debt is now capped by decode-channel headroom and the complete 278-test local gate passes; the corrected D1 arm will keep P1's slot/count/32K-channel limits and differ only at 1-GiB shred memory. F5 remains open -> [evidence](2026-08-13-wip-frontier-ab-launch.md), [current status](../../PROGRESS.md)
 - **Launched the exact `29ea1c4` `wip-frontier` fresh P1/D1 A/B without advancing F5** — after wiping both documented terminal schema-v10 stores, P1 started the 2-GiB/1,024-slot arm at 2026-08-12 20:00:33Z and D1 started a proportionally tighter 1-GiB/512-slot arm at 20:01:06Z; both independently selected snapshot pair `438847900 -> 438876312` and entered streaming extract without an early fatal/error. This records provenance only: cache construction, catch-up, tip hold, repair recovery, stall plateau, clean restart, epoch boundary, and memory acceptance remain unproven -> [launch](2026-08-13-wip-frontier-ab-launch.md), [current status](../../PROGRESS.md)
 
 ## 2026-08-12

@@ -67,3 +67,43 @@ follow-up remains fresh bootstrap completion, catch-up, tip hold, an attended
 Jito cut/reconnect and repair burst, at least 2,400 repair-only slots, a stall
 longer than 12,040 seconds with flat occupancy, controlled shutdown, clean
 restart, and generated/restored epoch-boundary acceptance.
+
+## First D1 arm: invalid configuration failure
+
+D1's fast peer completed both snapshot downloads and the full extract, base
+index, store open, and phase-9 handoff. The store root was `438878020`, but the
+512-slot `BootstrapLiveTail` cache had retained only the newest live tail after
+the root-to-tip gap exceeded its slot bound. Handoff therefore reported
+`bm_spool_seed_slots=0`.
+
+Steady-state repair started at `438878021` and eventually completed one block,
+but no linked descendant vote coverage accumulated: the heaviest child subtree
+stake remained zero and `bm_replay_slots_total` remained zero. The smaller
+repair-to-decode channel was continuously full. At the controlled stop on
+2026-08-12 20:26:03Z, preserved metrics reported:
+
+- root/frontier `438878020`, tip `438879975`;
+- 3,409,964 verified repair responses;
+- 2,960,556 repair inserts dropped before decode;
+- 2,325,431 push capacity drops;
+- zero replayed slots and zero heaviest-child subtree stake;
+- 467,597,469 retained shred bytes under the 1-GiB logical limit.
+
+Grafana Cloud independently retained frontier `438878020` and repair handoff
+drops `2,960,556`. D1 clean-stopped and published `state.bin`; the failed-run
+metrics and 715-KiB log remain on D1 as
+`~/wip-frontier-d1-failed.{metrics,log}`.
+
+This arm is not a valid memory A/B: slot, FEC, shred, conflict, and repair-channel
+limits changed together. The repair implementation also allowed queued inserts
+plus outstanding response nonces to exceed channel capacity, making predictable
+response shedding self-sustaining.
+
+The follow-up correction caps each tick's new request datagrams to
+`repair_channel_capacity - queued_inserts - in_flight_nonces`. Urgent/discovery
+quota splitting remains unchanged inside available headroom. Its deterministic
+response-debt test and the complete 278-test workspace, all-target check,
+workspace clippy with warnings denied, rustfmt, and release build pass locally.
+The corrected D1 run will reuse the clean root checkpoint and keep P1's 1,024
+slots, count limits, and 32,768-shred repair channel, changing only shred memory
+to 1 GiB. No F5 item is accepted from this failure or local correction.

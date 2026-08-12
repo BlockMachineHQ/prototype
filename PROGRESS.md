@@ -26,20 +26,26 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `62f0422` schema v9 | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Schema v9 is integrated under an explicit override; the 32-GiB envelope and wip→main gates remain open.** It preserves account modification slots, removes base-absent tombstones, and streams checksummed generations without index/payload/envelope-sized checkpoint copies; v8 stores are rejected and rebuilt. The exact cold run published 442 generations and clean-stopped with exact terminal accounting, but natural lag drove resident shreds and memory to the authorized guard → [terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md), Backlog #34/#36. |
 | `wip-fast` | `54aea8b`, schema v10 | 4.1.2 (same fork) | **Temporary throughput-first storage cut, locally test-green but terminally failed on both cold hosts: P1 OOMed under a confirmation-gate stall and D1 failed closed on an undecodable repaired-region slot; replay promotion and memory gates remain open.** Periodic generations, per-slot resume serialization, generation pins, epoch reclamation, poison/store-id protocols, and the durable million-account hot cache are removed. One controlled-shutdown checkpoint remains; dirty/incompatible/mismatched state forces a fresh network snapshot. |
-| `wip-frontier` | `29ea1c4`, based on `wip-fast` | 4.1.2 fork `f64e58c039` | **RAM-only frontier-cache and repair-integration candidate; local gate passes and fresh P1/D1 A/B is running, with no host acceptance claim yet.** The candidate replaces the ring/disk overflow with hard capacities, coherent MR/CMR FEC state, authoritative generation-checked readiness, eviction-journal-driven repair invalidation, generation-checked repair admission, and persistent quota-isolated widening discovery. Bounded orphan ancestry remains deferred/open because the legacy response seam accepts shred payloads only. P1 runs the experimental 2-GiB/1,024-slot arm and D1 the tighter 1-GiB/512-slot arm. F5, P0-2, P0-10, the 32-GiB envelope, and all promotion gates remain open -> [plan](docs/design/bounded-frontier-shred-cache.md), [launch](docs/reports/2026-08-13-wip-frontier-ab-launch.md). |
+| `wip-frontier` | `29ea1c4` host baseline + local repair-pacing correction, based on `wip-fast` | 4.1.2 fork `f64e58c039` | **RAM-only frontier-cache and repair-integration candidate; P1 fresh bootstrap continues, while the first D1 arm was clean-stopped as an invalid coupled-configuration failure before replay advanced.** The candidate replaces the ring/disk overflow with hard capacities, coherent MR/CMR FEC state, authoritative generation-checked readiness, eviction-journal-driven repair invalidation, generation-checked repair admission, and persistent quota-isolated widening discovery. D1's halved slot/count/channel limits produced an empty spool seed and saturated repair handoff; a locally test-green correction caps request debt by decode-channel headroom. Bounded orphan ancestry, F5, P0-2, P0-10, the 32-GiB envelope, and all promotion gates remain open -> [plan](docs/design/bounded-frontier-shred-cache.md), [launch/first-arm failure](docs/reports/2026-08-13-wip-frontier-ab-launch.md). |
 
 ## NOW
 
-**Exact `29ea1c4` is now running a fresh P1/D1 A/B, but has no host acceptance
-evidence yet.** P1 started at 2026-08-12 20:00:33Z with the experimental 2-GiB,
-1,024-slot limits; D1 started at 20:01:06Z with tighter 1-GiB, 512-slot limits
-and proportionally halved count/channel limits. Both terminal schema-v10 stores
-were wiped under operator authorization, both hosts independently selected the
-same `438847900 -> 438876312` snapshot pair, and both entered streaming extract
-without an early fatal/error. This is launch provenance only: shred capacity is
-not constructed until after bootstrap, and no catch-up, tip hold, stall plateau,
-repair-only recovery, clean restart, epoch boundary, memory envelope, or F5 item
-is accepted -> [launch](docs/reports/2026-08-13-wip-frontier-ab-launch.md).
+**The first D1 arm is closed as an invalid coupled-configuration failure; P1's
+exact `29ea1c4` fresh bootstrap continues.** D1's fast snapshot reached phase 9
+at root `438878020`, but its 512-slot bootstrap tail had no root-adjacent ready
+candidate (`spool_seed_slots=0`). Repair completed only one buffered block while
+the halved 16,384-shred handoff saturated: 3,409,964 verified responses produced
+2,960,556 pre-decode drops, push capacity drops reached 2,325,431, child subtree
+stake stayed zero, and replay executed no slot as tip reached `438879975`.
+Grafana independently retained the unchanged frontier and repair-drop total. D1
+clean-stopped at 2026-08-12 20:26:03Z and published a reusable root checkpoint;
+its metrics and log remain on-host. This does not compare memory alone because
+slot/count/channel limits also changed. A local correction now caps new repair
+requests to `channel capacity - queued inserts - in-flight nonces`; the complete
+278-test workspace, all-target check, clippy `-D warnings`, rustfmt, and release
+build pass. The corrected D1 arm will retain P1's 1,024-slot/count/32K-channel
+configuration and differ only in the 1-GiB shred-memory limit ->
+[evidence](docs/reports/2026-08-13-wip-frontier-ab-launch.md).
 
 The implementation follows Firedancer's fixed-footprint/evict-and-repair
 principle without copying its large-host capacities or alternate-block
@@ -64,7 +70,7 @@ MR/CMR helpers; bm owns resource and replay policy. This does not close P0-2,
 P0-10, Backlog #36, or any promotion gate ->
 [plan](docs/design/bounded-frontier-shred-cache.md). The Agave fork is
 `f64e58c039`; the 2-GiB/1,024-slot defaults are experimental pending host A/B.
-Local gates: 277 locked workspace tests (72 shred, 114 replay, 25 bm, and 66
+Local gates: 278 locked workspace tests (73 shred, 114 replay, 25 bm, and 66
 supporting-crate tests), locked all-target check, workspace clippy `-D warnings`,
 rustfmt, both release allocator builds, dashboard JSON parse, dependency-tree
 inspection, and diff hygiene pass. F5 host acceptance is not done, with no soak,

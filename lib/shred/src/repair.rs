@@ -395,6 +395,13 @@ fn run(
             // (2048 req/tick) the map otherwise accumulates ~200k stale entries
             // between 10 s sweeps, inflating every try_send_request probe.
             cooldowns.retain(|_, last| last.elapsed() < REQUEST_COOLDOWN);
+            let response_headroom = response_headroom(
+                insert_tx
+                    .capacity()
+                    .expect("repair insert channel is bounded"),
+                insert_tx.len(),
+                in_flight.len(),
+            );
             send_repair_requests(
                 &socket,
                 &config,
@@ -409,6 +416,7 @@ fn run(
                 &mut discovery_cursor,
                 &mut stats,
                 now,
+                response_headroom,
             );
             last_tick = now;
         }
@@ -629,6 +637,7 @@ fn send_repair_requests(
     discovery_cursor: &mut Slot,
     stats: &mut RepairStats,
     now: Instant,
+    response_headroom: usize,
 ) {
     // Snapshot the confirmed canonical chain (lock fork choice briefly, clone a
     // small Vec, release) so `repair_targets` can skip cluster-skipped gaps and
@@ -668,7 +677,15 @@ fn send_repair_requests(
     // stays under the throttle onset regardless of pool size. While the pool is
     // still small (bootstrap), MIN keeps exploration flowing to grow it.
     let requests_per_tick = ((pools.verified.len() as f64 * PER_PEER_REQUESTS_PER_TICK) as usize)
-        .clamp(MIN_REQUESTS_PER_TICK, MAX_REQUESTS_PER_TICK);
+        .clamp(MIN_REQUESTS_PER_TICK, MAX_REQUESTS_PER_TICK)
+        .min(response_headroom);
+    stats.last_requests_budget = requests_per_tick as u64;
+    stats.last_unverified_peers = pools.unverified.len() as u64;
+    stats.last_candidate_peers = (pools.verified.len() + pools.unverified.len()) as u64;
+    if requests_per_tick == 0 {
+        stats.last_requests_sent = 0;
+        return;
+    }
 
     let (urgent_budget, discovery_budget) = split_request_budget(
         requests_per_tick,
@@ -767,10 +784,11 @@ fn send_repair_requests(
 
     // Per-tick budget/effort + peer-pool composition, so the dashboard can tell
     // whether gap-fill is budget-, peer-, or cooldown-bound.
-    stats.last_requests_budget = requests_per_tick as u64;
     stats.last_requests_sent = (urgent_sent + discovery_sent) as u64;
-    stats.last_unverified_peers = pools.unverified.len() as u64;
-    stats.last_candidate_peers = (pools.verified.len() + pools.unverified.len()) as u64;
+}
+
+fn response_headroom(channel_capacity: usize, queued: usize, in_flight: usize) -> usize {
+    channel_capacity.saturating_sub(queued.saturating_add(in_flight))
 }
 
 /// Send `key` to up to `redundancy` distinct peers (round-robined), each with a
@@ -1222,6 +1240,13 @@ mod tests {
         assert_eq!(split_request_budget(64, true, true), (56, 8));
         assert_eq!(split_request_budget(64, true, false), (64, 0));
         assert_eq!(split_request_budget(64, false, true), (0, 64));
+    }
+
+    #[test]
+    fn response_debt_caps_new_requests_to_decode_headroom() {
+        assert_eq!(response_headroom(32_768, 4_096, 8_192), 20_480);
+        assert_eq!(response_headroom(32_768, 16_384, 16_384), 0);
+        assert_eq!(response_headroom(32_768, 30_000, 10_000), 0);
     }
 
     #[test]
