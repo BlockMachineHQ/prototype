@@ -8,7 +8,7 @@ first). Facts live once: *status* here, *mechanisms/how-to-operate* in
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
-**Last updated:** 2026-08-10.
+**Last updated:** 2026-08-12.
 
 **`main` and `wip` remain maintained; `wip-fast` is the active temporary
 throughput cut.** Earlier feature and experiment branches were retired on
@@ -24,30 +24,35 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 |---|---|---|---|
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `62f0422` schema v9 | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Schema v9 is integrated under an explicit override; the 32-GiB envelope and wip→main gates remain open.** It preserves account modification slots, removes base-absent tombstones, and streams checksummed generations without index/payload/envelope-sized checkpoint copies; v8 stores are rejected and rebuilt. The exact cold run published 442 generations and clean-stopped with exact terminal accounting, but natural lag drove resident shreds and memory to the authorized guard → [terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md), Backlog #34/#36. |
-| `wip-fast` | `54aea8b`, schema v10 | 4.1.2 (same fork) | **Temporary throughput-first storage cut, locally test-green with unguarded cold P1 and D1 runs tip-held; replay promotion and memory gates remain open.** Periodic generations, per-slot resume serialization, generation pins, epoch reclamation, poison/store-id protocols, and the durable million-account hot cache are removed. One controlled-shutdown checkpoint remains; dirty/incompatible/mismatched state forces a fresh network snapshot. |
+| `wip-fast` | `54aea8b`, schema v10 | 4.1.2 (same fork) | **Temporary throughput-first storage cut, locally test-green but terminally failed on both cold hosts: P1 OOMed under a confirmation-gate stall and D1 failed closed on an undecodable repaired-region slot; replay promotion and memory gates remain open.** Periodic generations, per-slot resume serialization, generation pins, epoch reclamation, poison/store-id protocols, and the durable million-account hot cache are removed. One controlled-shutdown checkpoint remains; dirty/incompatible/mismatched state forces a fresh network snapshot. |
 
 ## NOW
 
-**Both exact `54aea8b` schema-v10 cold runs completed bootstrap and are tip-held
-on P1 and D1; the memory and replay-promotion gates remain open.** At the
-2026-08-10 11:36:51Z coordinated Grafana sample, D1/P1 were phase 9 at lag 1/0
-and 2.375/2.386 slots/s. Accounting was exact:
-`85,656 = 85,651 matched + 4 explicitly unreconciled + 1 pending` on D1 and
-`117,758 = 117,753 + 4 + 1` on P1, with `mismatched=0` among oracle-reconciled
-slots, cluster-only/disagreement counters zero, fatal state zero, and both
-complete pipeline-heartbeat checks passing. P1's drops and prefetch faults stayed
-zero. D1 retained 1,953 sigverify-forward drops and two prefetch faults from its
-operator-attributed slow-peer bootstrap; neither advanced in the subsequent six
-hours, and steady state held within six slots of tip. D1 still had 12.7 MB of
-disk overflow, so this is not full-run loss-free evidence. Six-hour anonymous
-pages rose 1.89 GB on D1 and 1.63 GB on P1, with 20.1/19.4 GB host memory still
-available; neither the stable final-12-hour slope nor the 48-hour envelope is
-established. Viewer-side Grafana now confirms both D1 bm and node `up=1`, closing
-host-operations Backlog #37 without closing Backlog #36 or any replay gate ->
-[live checkpoint](docs/reports/2026-08-10-p1-d1-schema-v10-live-check.md),
-[D1 commissioning](docs/reports/2026-08-10-bm-eu-d1-debian-commissioning.md),
-[D1 Alloy](docs/reports/2026-08-10-bm-eu-d1-alloy.md),
-[P1 launch](docs/reports/2026-08-09-p1-schema-v10-cold-launch.md).
+**Both exact `54aea8b` schema-v10 cold runs are terminal failures; neither store
+is resumable.** P1 was global-OOM-killed at 2026-08-10 23:08:39Z after a
+12,040-second confirmation-gate stall at `438454329`: replay buffered all 8,192
+configured Zone-H slots, retained 13.11 GB of primary shreds, spilled another
+43.12 GB, and reached a 30.2-GiB systemd peak with `flush_backlog=0`. Terminal
+accounting was exact: `177,799 = 177,788 matched + 10 explicitly unreconciled +
+1 pending`, `mismatched=0` among oracle-reconciled slots. This is a schema-v10
+memory-envelope failure driven by gate-stall/ring retention, not the retired
+periodic-checkpoint mechanism.
+
+D1 later failed closed at 2026-08-12 04:20:59Z while taking slot `438738659`:
+deshredded bytes failed wincode entry decoding with `Sequence length would
+overflow ... u16::MAX`. The P1-hosted Jito proxy had recorded transport errors,
+then repeated gRPC `FailedPrecondition: "Solana network is degraded."` responses;
+D1's live edge jumped about 3.7k slots and repair delivered a large verified
+backfill before the fatal. bm emitted `bm_fatal{reason="window"}=1`, refused
+checkpoint authorization, and exited nonzero with exact accounting
+`429,493 = 429,445 matched + 44 explicitly unreconciled + 4 pending`,
+`mismatched=0` among oracle-reconciled slots. P0-10 variant mixing is plausible
+but unproven without the accepted payload/Merkle/FEC identities. D1 retained
+memory runway and had no OOM. The earlier tip-hold checkpoint remains valid
+historical evidence, but neither run closes Backlog #36, clean resume, recovery,
+boundary, or any replay-promotion gate ->
+[combined terminal report](docs/reports/2026-08-12-p1-d1-schema-v10-terminal.md),
+[live checkpoint](docs/reports/2026-08-10-p1-d1-schema-v10-live-check.md).
 
 **The local Nix-store source-bloat incident is resolved.** Local runbook
 evaluation used `path:.`, bypassing Git's source filtering and repeatedly copying
@@ -62,8 +67,8 @@ D1 remains outside that secret domain with its independent identity. P1 is the
 sole flake-declared host, P1-to-D1 forwarding remains protected by host policy,
 and historical S1 evidence remains only in reports and the changelog.
 
-**`wip-fast` now implements the clean-shutdown-only schema-v10 storage cut; P1
-and D1 host throughput and memory acceptance remain open.** Ordinary replay no
+**`wip-fast` now implements the clean-shutdown-only schema-v10 storage cut; host
+throughput acceptance remains open and memory acceptance has failed.** Ordinary replay no
 longer serializes checkpoint state or publishes full-state generations. Delta readers
 hold one of 256 shard locks through their owned copy, allowing immediate slot
 reuse without crossbeam epochs, Loc generations, deferred callbacks, retries, or
@@ -84,22 +89,11 @@ production-seam N→N+1→restart→N+2 boundary test. This removes the known pe
 checkpoint/queue/lag feedback mechanism but is not a 32-GiB envelope, throughput,
 live fidelity, or promotion result.
 
-**Exact `54aea8b` / schema-v10 binary `baaba9c...c37a` is RUNNING cold on P1
-under the operator-selected unguarded persistent exception; this is launch
-evidence, not a soak result.** A clean detached worktree passed flake evaluation
-and built exact closure `/nix/store/w9mh2bg...` before activation. With no other
-process using P1's identity, the already-authorized reset recreated only P1's
-ledger/snapshot/shred roots empty and left 976.5 GiB available. P1 started at
-21:37:12Z with `Restart=no`, no memory/timer watchdog, no swap, and the portable
-4-GiB read cache. Discovery probed 96 RPC candidates, found 36 matches, and 35
-peers agreed on full `438246140` plus incremental `438275047`. The selected full
-source probed at 147,511 KB/s; the 118.6-GB pure-pipe stream began at 21:38:08Z,
-and the inline manifest installed epochs 1014/1015 plus started the Jito spool.
-At 21:39:47Z P1 remained active with zero restarts, 26.9 GiB host memory and 878
-GiB disk available; exposed drop counters and prefetch faults were zero, Jito
-forward failures were zero, and no unit or error-priority bm record had failed.
-Bootstrap completion, replay, fidelity, catch-up, memory slope, clean shutdown/
-resume, epoch crossing, and every promotion gate remain open ->
+**The exact `54aea8b` P1 cold launch is closed as an OOM memory-envelope
+failure.** Its launch provenance remains in the original report; terminal
+mechanism and accounting live only in the combined report above. The abrupt kill
+left the schema-v10 store dirty and forces a fresh network snapshot ->
+[terminal report](docs/reports/2026-08-12-p1-d1-schema-v10-terminal.md),
 [launch report](docs/reports/2026-08-09-p1-schema-v10-cold-launch.md).
 
 **Schema v9 is integrated into `wip` under an explicit override, but its fresh
@@ -871,20 +865,23 @@ non-blocking integration follow-ups; items 34–36 are active)**
   8.64 GB, and the 4-GiB guard fired at 25.20 GiB anonymous RSS + 0.85 GiB page
   tables. `wip-fast` removes periodic generation work, per-slot checkpoint
   serialization, generation pins/epochs, and durable hot-map retention under a
-  deliberate clean-shutdown-only contract; targeted tests pass. One no-swap
-  schema-v10 host attempt reached a 30.3-GiB systemd peak and terminated on an
-  alternative-stack allocation failure, so the memory gate remains explicitly
-  failed rather than untested. The 2026-08-10 dual-host checkpoint reached tip
-  hold with substantial runway and exact reconciled accounting, but rolling
-  six-hour anonymous pages still rose 1.89 GB on D1 and 1.63 GB on P1; both still
-  lack a qualifying run that covers stable RSS, delta capacity, and
-  controlled-shutdown duration. Validate this cut
-  with the 4-GiB cache budget and reduce Zone H so lag exercises
-  spill/promotion. Then prove >=2,400-slot lag
+  deliberate clean-shutdown-only contract; targeted tests pass. Its first
+  no-swap schema-v10 host attempt reached a 30.3-GiB systemd peak and terminated
+  on an alternative-stack allocation failure. Exact `54aea8b` then failed on P1
+  by global OOM at a 30.2-GiB cgroup peak: a 12,040-second confirmation-gate stall
+  filled all 8,192 protected Zone-H slots with 13.11 GB of resident primary
+  shreds while another 43.12 GB spilled to disk; `flush_backlog=0`, so this is
+  not the retired periodic-checkpoint mechanism. D1 ran beyond 48 hours with
+  memory runway but failed fatally on an undecodable repaired-region slot after
+  Jito degradation, preventing controlled shutdown/resume acceptance. The
+  memory gate therefore remains explicitly failed rather than untested, and both
+  mutated stores are non-resumable. Validate this cut with the 4-GiB cache budget
+  and reduce or otherwise bound Zone H during long gate stalls. Then prove >=2,400-slot lag
   recovery, an epoch crossing, clean restart, and >=48 h with a stable final-12-h
   memory slope. No watchdog or automatic restart without explicit operator
   authorization → [v9 terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md),
   [schema-v10 terminal report](docs/reports/2026-08-09-s1-schema-v10-cold-terminal.md),
+  [P1/D1 combined terminal report](docs/reports/2026-08-12-p1-d1-schema-v10-terminal.md),
   [P1/D1 live checkpoint](docs/reports/2026-08-10-p1-d1-schema-v10-live-check.md),
   [original attribution](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md).
 
@@ -953,7 +950,7 @@ One line each; full detail in [audit §2](docs/reports/2026-07-13-full-implement
 | P0-7 | Completion-hint trimming can wedge a slot (lossy one-shot hints) |
 | P0-8 | **FIXED 2026-07-13** (Backlog #1): `open` deletes only its marked `window/` child; root/`$HOME`/unmarked dirs refused |
 | P0-9 | **PARTIALLY CONTAINED:** decode owns the only completion sender (unexpected disconnect = fatal nonzero and cannot authorize checkpoint publication), while typed `FeedExit` plus join supervision makes every feed panic/fatal exit non-persistable. Vote-listener/tip/repair/harvest worker panics themselves remain unsupervised (a listener panic that poisons the fork-choice mutex now surfaces as a loud feed death) |
-| P0-10 | Slot-only block identity — hash-blind window/fork-choice/repair |
+| P0-10 | Slot-only block identity — hash-blind window/fork-choice/repair. The 2026-08-12 D1 run failed entry decoding on a completed repaired-region slot after Jito degradation and a large verified repair burst; variant mixing is plausible but unproven because accepted payload/Merkle/FEC identities were not retained. |
 
 P1s: `limit_to_load_programs=false` is landed + host-exercised on `wip`;
 F2 block cost limits remain unported (unblocked, non-hash), and real epoch-stake

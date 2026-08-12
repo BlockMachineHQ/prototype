@@ -76,6 +76,7 @@ supervision of every remaining stage is still open under P0-9.
 | 2026-07-22 | `wip-epoch` produced bm's first live exact epoch-boundary hash match at mainnet 1004→1005, repeated it on the full Tower-era feature candidate, then clean-reopened post-boundary and continued exact matching | [live boundary report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md) |
 | 2026-07-25 | The epoch code, now integrated in `wip`, exact-reconciled manifest-seeded 1006→1007 on a fresh baseline run; that run then repeated the prior OOM at the exact checkpoint/flush-queue boundary, attributing checkpoint pressure and base-absent delta tombstone retention for `wip-oom` | [checkpoint-pressure OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md) |
 | 2026-08-09 | `wip-fast` removed periodic generations and per-slot checkpoint serialization; schema v10 writes one clean-exit checkpoint and forces a fresh network snapshot after any dirty or incompatible start | [current status](PROGRESS.md) |
+| 2026-08-12 | Both schema-v10 cold hosts failed terminally: P1 OOMed after a confirmation-gate stall filled the protected shred ring, while D1 failed closed on an undecodable repaired-region slot after Jito/Solana degradation | [combined terminal report](docs/reports/2026-08-12-p1-d1-schema-v10-terminal.md) |
 
 ### Next milestones
 

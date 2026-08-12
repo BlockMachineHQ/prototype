@@ -8,6 +8,10 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-08-12
+
+- **Closed both exact `54aea8b` schema-v10 cold runs as terminal failures** — P1 was global-OOM-killed at a 30.2-GiB cgroup peak after a 12,040-second confirmation-gate stall filled all 8,192 protected Zone-H slots with 13.11 GB of resident shreds while 43.12 GB spilled to disk (`flush_backlog=0`), proving the 32-GiB envelope still fails without periodic checkpoints; D1 later emitted `bm_fatal{reason="window"}` on an undecodable completed slot after Jito returned `FailedPrecondition: "Solana network is degraded."` and repair delivered a large verified backfill. Both terminal hash identities close exactly with zero reconciled mismatches, both dirty stores require fresh snapshots, and P0-10 variant mixing remains plausible but unproven without retained payload/Merkle/FEC identity → [terminal report](2026-08-12-p1-d1-schema-v10-terminal.md), [current status](../../PROGRESS.md)
+
 ## 2026-08-10
 
 - **Advanced both exact schema-v10 cold runs to live tip-hold evidence and completed D1 viewer-side metrics acceptance** — at the coordinated `11:36:51Z` Grafana sample D1/P1 were phase 9 at lag 1/0 and 2.375/2.386 slots/s with exact accounting `85656 = 85651 matched + 4 unreconciled + 1 pending` / `117758 = 117753 + 4 + 1`, reconciled mismatches and fatal state zero, and all pipeline heartbeats live. D1's slow-peer bootstrap left 1,953 sigverify-forward drops plus two prefetch faults, both flat for six hours; P1 remained loss-free. Six-hour anonymous pages still rose 1.89/1.63 GB, so the memory gate remains open; viewer-side D1 bm/node `up` checks now close host-operations Backlog #37 → [report](2026-08-10-p1-d1-schema-v10-live-check.md), [current status](../../PROGRESS.md)
