@@ -7,15 +7,14 @@ use solana_keypair::Keypair;
 use solana_net_utils::PortRange;
 use solana_pubkey::Pubkey;
 
-// Frontier-anchored resident shred ring (docs/design/frontier-anchored-shred-ring.md).
-// Zone H `(root, root+K]` is held RAM-resident so `take_slot` at the replay
-// frontier never faults to disk; K = `--shred-ram-slots`. When resident payloads
-// exceed `--shred-ram-bytes`, the farthest-from-frontier lead spills to disk as
-// prefetch overflow (Zone C). 8192 slots ≈ 6.5 GB is a deep working set; the RAM
-// budget bounds total residency (Zone H + un-spilled headroom) so the window can
-// never grow into the page-cache-eviction death-spiral the disk-backed window hit.
-const DEFAULT_SHRED_RAM_SLOTS: u64 = 8192;
-const DEFAULT_SHRED_RAM_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+// Experimental F3 hard capacities. These are containment defaults, not host-soak
+// accepted tuning; count limits independently bound allocator/tiny-object attacks.
+const DEFAULT_SHRED_MEMORY_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const DEFAULT_SHRED_MAX_SLOTS: usize = 1024;
+const DEFAULT_SHRED_MAX_FEC_SETS: usize = 64 * 1024;
+const DEFAULT_SHRED_MAX_SHREDS: usize = 1024 * 1024;
+const DEFAULT_SHRED_MAX_CONFLICTS: usize = 1024;
+const DEFAULT_REPAIR_CHANNEL_SHREDS: usize = 32 * 1024;
 
 /// Where TVU shreds are sourced from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -202,40 +201,46 @@ pub struct CliArgs {
     #[arg(long, env = "TVU_RECV_BUFFER_BYTES", help_heading = "TVU")]
     pub tvu_recv_buffer_bytes: Option<usize>,
 
-    /// Directory for transient disk-backed shreds. Defaults to
-    /// `<ledger_dir>/shreds` when unset. bm only ever deletes the `window/`
-    /// subdirectory it creates (and marks) inside this path — an existing
-    /// unmarked non-empty `window/`, a filesystem root, or `$HOME` is refused
-    /// at startup.
+    /// Hard logical byte limit for the RAM-only shred cache, including fixed
+    /// recovery and bounded repair-channel reservations. Experimental default 2 GiB.
     #[arg(
-        long,
-        env = "SHREDS_DIR",
+        long = "shred-memory-bytes",
+        env = "SHRED_MEMORY_BYTES",
         help_heading = "TVU",
-        value_parser = parse_path,
+        default_value_t = DEFAULT_SHRED_MEMORY_BYTES,
     )]
-    pub shreds_dir: Option<PathBuf>,
+    pub shred_memory_bytes: usize,
 
-    /// Zone H width K: slots `(root, root+K]` kept RAM-resident so the replay
-    /// frontier's `take_slot` never faults to disk. See
-    /// docs/design/frontier-anchored-shred-ring.md.
+    /// Maximum tracked slots in the RAM-only shred cache (experimental).
     #[arg(
-        long = "shred-ram-slots",
-        env = "SHRED_RAM_SLOTS",
+        long = "shred-max-slots",
+        env = "SHRED_MAX_SLOTS",
         help_heading = "TVU",
-        default_value_t = DEFAULT_SHRED_RAM_SLOTS,
+        default_value_t = DEFAULT_SHRED_MAX_SLOTS,
     )]
-    pub shred_ram_slots: u64,
+    pub shred_max_slots: usize,
 
-    /// Total resident RAM budget in bytes for shred payloads; the far-ahead lead
-    /// beyond Zone H spills to disk (prefetch overflow) once exceeded (0 = never
-    /// spill / whole window in RAM).
+    /// Maximum active FEC sets retained across all slots (experimental).
     #[arg(
-        long = "shred-ram-bytes",
-        env = "SHRED_RAM_BYTES",
+        long = "shred-max-fec-sets",
+        env = "SHRED_MAX_FEC_SETS",
         help_heading = "TVU",
-        default_value_t = DEFAULT_SHRED_RAM_BYTES,
+        default_value_t = DEFAULT_SHRED_MAX_FEC_SETS,
     )]
-    pub shred_ram_bytes: u64,
+    pub shred_max_fec_sets: usize,
+
+    /// Maximum retained data and coding shred records (experimental).
+    #[arg(long, env = "SHRED_MAX_SHREDS", help_heading = "TVU", default_value_t = DEFAULT_SHRED_MAX_SHREDS)]
+    pub shred_max_shreds: usize,
+
+    /// Maximum retained ambiguous slot tombstones (experimental).
+    #[arg(long, env = "SHRED_MAX_CONFLICTS", help_heading = "TVU", default_value_t = DEFAULT_SHRED_MAX_CONFLICTS)]
+    pub shred_max_conflicts: usize,
+
+    /// Payload element bound for the repair-to-decode channel. Its conservative
+    /// byte envelope is reserved inside `--shred-memory-bytes`.
+    #[arg(long, env = "REPAIR_CHANNEL_SHREDS", help_heading = "TVU", default_value_t = DEFAULT_REPAIR_CHANNEL_SHREDS)]
+    pub repair_channel_shreds: usize,
 
     /// Disable best-effort UDP repair (repair is on by default).
     #[arg(

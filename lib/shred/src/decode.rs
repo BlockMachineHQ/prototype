@@ -8,39 +8,35 @@ use std::{
 };
 
 use ::metrics::{counter, gauge};
-use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select};
 use solana_ledger::shred::layout;
 use solana_streamer::packet::PacketBatch;
 
 use crate::metrics::{
-    DECODE_COMPLETED, DECODE_COMPLETION_DEPTH, DECODE_COMPLETION_DROPPED, DECODE_DUPLICATE,
-    DECODE_HEARTBEAT, DECODE_IGNORED, DECODE_INSERTED, DECODE_PARSE_ERRORS, REPAIR_COMPLETED,
-    REPAIR_COMPLETION_DROPPED, REPAIR_INSERTED, REPAIR_WINDOW_ERRORS, WINDOW_BYTES,
-    WINDOW_COMPLETE_SLOTS, WINDOW_INCOMPLETE_SLOTS, WINDOW_PENDING_PROMOTIONS,
-    WINDOW_PREFETCH_FAULTS, WINDOW_PROMOTIONS, WINDOW_RECOVERED, WINDOW_RESIDENT_BYTES,
-    WINDOW_RESIDENT_SLOTS, WINDOW_SPAN_SLOTS,
+    DECODE_COMPLETED, DECODE_DUPLICATE, DECODE_HEARTBEAT, DECODE_IGNORED, DECODE_INSERTED,
+    DECODE_PARSE_ERRORS, REPAIR_COMPLETED, REPAIR_INSERTED, REPAIR_INVALIDATED,
+    REPAIR_WINDOW_ERRORS, WINDOW_CAPACITY_DROPPED, WINDOW_COMPLETE_SLOTS, WINDOW_CONFLICTED_SLOTS,
+    WINDOW_CONFLICTS, WINDOW_DECODE_WORKSPACE_RESERVED_BYTES, WINDOW_EVICTED, WINDOW_FEC_BYTES,
+    WINDOW_FEC_SETS, WINDOW_INCOMPLETE_SLOTS, WINDOW_MEMORY_BYTES, WINDOW_MEMORY_LIMIT_BYTES,
+    WINDOW_METADATA_BYTES, WINDOW_PAYLOAD_BYTES, WINDOW_READINESS_REVISION,
+    WINDOW_READY_CANDIDATES, WINDOW_RECOVERED, WINDOW_RECOVERY_RESERVED_BYTES, WINDOW_SHREDS,
+    WINDOW_SLOTS, WINDOW_SPAN_SLOTS, WINDOW_STALE_TOKEN, WINDOW_STRUCTURAL_REJECTED,
+    WINDOW_WAKEUP_COALESCED,
 };
-use crate::window::{InsertResult, ShredWindow, SlotComplete, WindowError};
+use crate::{
+    RepairInsert,
+    window::{EvictionCause, InsertResult, ShredWindow, WindowError, WindowWake},
+};
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const LOG_CADENCE: Duration = Duration::from_secs(5);
-/// Zone-H promotions drained per decode-loop iteration. Small so one pass never
-/// parks this thread on disk for long; the queue is lossless, so throughput
-/// comes from iteration frequency (per batch / per 500 ms tick), not batch size.
-const PROMOTE_PER_ITERATION: usize = 4;
-/// Bound on the repair->decode verified-shred hand-off. Sized like the socket
-/// EvictingSender (~1.2 KB/shred, ~80 MB worst-case): deep enough to absorb a
-/// response flood between decode iterations, bounded so a flood sheds at the
-/// channel (dropped shreds are re-requested after the repair cooldown) instead
-/// of growing without bound.
-const REPAIR_INSERT_CHANNEL_SIZE: usize = 64 * 1024;
 
 pub struct ShredDecode {
-    pub downstream: Receiver<SlotComplete>,
+    pub downstream: Receiver<WindowWake>,
     /// Producer half of the repair->decode hand-off: repair sigverifies its
     /// responses and forwards the payloads here, making decode the SINGLE
     /// window inserter (repair no longer contends the window mutex per shred).
-    pub repair_insert_tx: Sender<Vec<u8>>,
+    pub repair_insert_tx: Sender<RepairInsert>,
     pub thread: JoinHandle<()>,
 }
 
@@ -49,12 +45,11 @@ pub fn spawn(
     window: ShredWindow,
     exit: Arc<AtomicBool>,
 ) -> ShredDecode {
-    // Unbounded: a `SlotComplete` is 16 bytes and losing one is fatal under fork
-    // choice (the feed would never harvest votes for or select that slot), so the
-    // completion stream must never drop. The window itself is disk-capped, so this
-    // queue can't grow the on-disk footprint; only tiny tuples buffer here.
-    let (downstream_tx, downstream) = unbounded::<SlotComplete>();
-    let (repair_insert_tx, repair_insert_rx) = bounded::<Vec<u8>>(REPAIR_INSERT_CHANNEL_SIZE);
+    // Readiness lives in ShredWindow. This capacity-1 channel only wakes consumers;
+    // a full channel coalesces revisions without losing authoritative truth.
+    let (downstream_tx, downstream) = bounded::<WindowWake>(1);
+    let (repair_insert_tx, repair_insert_rx) =
+        bounded::<RepairInsert>(window.repair_channel_shreds());
     let thread = Builder::new()
         .name("solBlockMShredDec".into())
         .spawn(move || run(inbox, repair_insert_rx, window, downstream_tx, exit))
@@ -68,9 +63,9 @@ pub fn spawn(
 
 fn run(
     inbox: Receiver<PacketBatch>,
-    repair_inbox: Receiver<Vec<u8>>,
+    repair_inbox: Receiver<RepairInsert>,
     window: ShredWindow,
-    downstream: Sender<SlotComplete>,
+    downstream: Sender<WindowWake>,
     exit: Arc<AtomicBool>,
 ) {
     // Resolve every metric handle ONCE here. The expensive part of the `metrics`
@@ -88,22 +83,55 @@ fn run(
     let m_ignored = counter!(DECODE_IGNORED);
     let m_parse_errors = counter!(DECODE_PARSE_ERRORS);
     let m_duplicate = counter!(DECODE_DUPLICATE);
-    let m_completion_dropped = counter!(DECODE_COMPLETION_DROPPED);
-    let g_completion_depth = gauge!(DECODE_COMPLETION_DEPTH);
-    let g_window_bytes = gauge!(WINDOW_BYTES);
+    let m_wakeup_coalesced = counter!(WINDOW_WAKEUP_COALESCED);
+    let m_stale_token = counter!(WINDOW_STALE_TOKEN);
+    let g_ready_candidates = gauge!(WINDOW_READY_CANDIDATES);
+    let g_readiness_revision = gauge!(WINDOW_READINESS_REVISION);
+    let g_memory = gauge!(WINDOW_MEMORY_BYTES);
+    let g_memory_limit = gauge!(WINDOW_MEMORY_LIMIT_BYTES);
+    let g_payload = gauge!(WINDOW_PAYLOAD_BYTES);
+    let g_fec_bytes = gauge!(WINDOW_FEC_BYTES);
+    let g_metadata = gauge!(WINDOW_METADATA_BYTES);
+    let g_recovery_reserved = gauge!(WINDOW_RECOVERY_RESERVED_BYTES);
+    let g_decode_workspace_reserved = gauge!(WINDOW_DECODE_WORKSPACE_RESERVED_BYTES);
+    let g_slots = gauge!(WINDOW_SLOTS);
+    let g_fec_sets = gauge!(WINDOW_FEC_SETS);
+    let g_shreds = gauge!(WINDOW_SHREDS);
+    let g_conflicts = gauge!(WINDOW_CONFLICTED_SLOTS);
+    let m_evicted = [
+        (
+            EvictionCause::Memory,
+            counter!(WINDOW_EVICTED, "unit" => "slot", "cause" => "memory"),
+        ),
+        (
+            EvictionCause::SlotLimit,
+            counter!(WINDOW_EVICTED, "unit" => "slot", "cause" => "slots"),
+        ),
+        (
+            EvictionCause::FecSetLimit,
+            counter!(WINDOW_EVICTED, "unit" => "slot", "cause" => "fec_sets"),
+        ),
+        (
+            EvictionCause::ShredLimit,
+            counter!(WINDOW_EVICTED, "unit" => "slot", "cause" => "shreds"),
+        ),
+        (
+            EvictionCause::ConflictLimit,
+            counter!(WINDOW_EVICTED, "unit" => "slot", "cause" => "conflicts"),
+        ),
+    ];
+    let m_push_capacity_dropped = counter!(WINDOW_CAPACITY_DROPPED, "source" => "push");
+    let m_repair_capacity_dropped = counter!(WINDOW_CAPACITY_DROPPED, "source" => "repair");
+    let m_conflicts = counter!(WINDOW_CONFLICTS, "reason" => "candidate");
+    let m_structural = counter!(WINDOW_STRUCTURAL_REJECTED, "reason" => "validation");
     let m_window_recovered = counter!(WINDOW_RECOVERED);
     let g_window_incomplete = gauge!(WINDOW_INCOMPLETE_SLOTS);
     let g_window_complete = gauge!(WINDOW_COMPLETE_SLOTS);
     let g_window_span = gauge!(WINDOW_SPAN_SLOTS);
-    let g_window_resident_bytes = gauge!(WINDOW_RESIDENT_BYTES);
-    let g_window_resident_slots = gauge!(WINDOW_RESIDENT_SLOTS);
-    let m_window_promotions = counter!(WINDOW_PROMOTIONS);
-    let m_window_prefetch_faults = counter!(WINDOW_PREFETCH_FAULTS);
-    let g_window_pending_promotions = gauge!(WINDOW_PENDING_PROMOTIONS);
     let m_repair_inserted = counter!(REPAIR_INSERTED);
     let m_repair_completed = counter!(REPAIR_COMPLETED);
     let m_repair_window_errors = counter!(REPAIR_WINDOW_ERRORS);
-    let m_repair_completion_dropped = counter!(REPAIR_COMPLETION_DROPPED);
+    let m_stale_repair = counter!(REPAIR_INVALIDATED, "cause" => "stale_response");
 
     let mut last_log = Instant::now();
 
@@ -117,36 +145,46 @@ fn run(
             // Read each accessor once (one lock acquisition each) and feed both
             // the gauges and the log line from the locals — the log previously
             // re-locked the window mutex for every field.
-            let disk_bytes = window.disk_bytes();
+            let memory = window.memory_bytes();
             let recovered = window.recovered_total();
             let incomplete = window.incomplete_slots();
             let complete = window.complete_slots_above_root();
             let span = window.span_slots();
-            let resident_bytes = window.resident_bytes();
-            let resident_slots = window.resident_slots();
-            let promotions = window.promotions_total();
-            let prefetch_faults = window.prefetch_faults_total();
-            g_completion_depth.set(downstream.len() as f64);
-            g_window_bytes.set(disk_bytes as f64);
+            g_memory.set(memory as f64);
+            g_memory_limit.set(window.memory_limit_bytes() as f64);
+            g_payload.set(window.payload_bytes() as f64);
+            g_fec_bytes.set(window.fec_bytes() as f64);
+            g_metadata.set(window.metadata_bytes_estimate() as f64);
+            g_recovery_reserved.set(window.recovery_reserved_bytes() as f64);
+            g_decode_workspace_reserved.set(window.decode_workspace_reserved_bytes() as f64);
+            g_slots.set(window.slot_count() as f64);
+            g_fec_sets.set(window.fec_set_count() as f64);
+            g_shreds.set(window.shred_count() as f64);
+            g_conflicts.set(window.conflict_count() as f64);
+            for (cause, metric) in &m_evicted {
+                metric.absolute(window.evicted_total_for(*cause));
+            }
             m_window_recovered.absolute(recovered);
             g_window_incomplete.set(incomplete as f64);
             g_window_complete.set(complete as f64);
             g_window_span.set(span as f64);
-            g_window_resident_bytes.set(resident_bytes as f64);
-            g_window_resident_slots.set(resident_slots as f64);
-            m_window_promotions.absolute(promotions);
-            m_window_prefetch_faults.absolute(prefetch_faults);
-            g_window_pending_promotions.set(window.pending_promotions() as f64);
+            m_stale_token.absolute(window.stale_tokens_total());
+            g_ready_candidates.set(complete as f64);
+            g_readiness_revision.set(window.readiness_revision() as f64);
             tracing::info!(
-                window_bytes = disk_bytes,
-                resident_bytes,
-                resident_slots,
+                memory_bytes = memory,
+                memory_limit_bytes = window.memory_limit_bytes(),
+                payload_bytes = window.payload_bytes(),
+                fec_bytes = window.fec_bytes(),
+                slots = window.slot_count(),
+                fec_sets = window.fec_set_count(),
+                shreds = window.shred_count(),
                 incomplete_slots = incomplete,
                 complete_slots = complete,
                 span_slots = span,
-                promotions,
-                prefetch_faults,
-                "shred window"
+                evicted = window.evicted_total(),
+                capacity_dropped = window.capacity_dropped_total(),
+                "RAM-only shred window"
             );
             last_log = Instant::now();
         }
@@ -169,57 +207,92 @@ fn run(
                         continue;
                     };
 
+                    let revision = window.readiness_revision();
                     match window.insert_payload(payload) {
                         Ok(InsertResult::Ignored) => m_ignored.increment(1),
                         Ok(InsertResult::Duplicate) => m_duplicate.increment(1),
                         Ok(InsertResult::Inserted) => m_inserted.increment(1),
-                        Ok(InsertResult::Completed(complete)) => {
+                        Ok(InsertResult::Ready(_)) => {
                             m_inserted.increment(1);
                             m_completed.increment(1);
-                            // Unbounded send: only errors once every receiver has
-                            // dropped (process shutdown). Counted so the metric
-                            // still surfaces a genuinely disconnected feed.
-                            if downstream.send(complete).is_err() {
-                                m_completion_dropped.increment(1);
+                        }
+                        Ok(InsertResult::Evicted { ready, .. }) => {
+                            m_inserted.increment(1);
+                            if ready.is_some() {
+                                m_completed.increment(1);
                             }
                         }
+                        Ok(InsertResult::CapacityDropped) => m_push_capacity_dropped.increment(1),
+                        Err(WindowError::AmbiguousSlot { .. }) => {
+                            m_conflicts.increment(1);
+                            m_parse_errors.increment(1);
+                        }
                         Err(error) => {
+                            m_structural.increment(1);
                             m_parse_errors.increment(1);
                             tracing::debug!(%error, "shred window insert failed");
                         }
                     }
+                    if window.readiness_revision() != revision {
+                        send_wake(&downstream, &window, &m_wakeup_coalesced);
+                    }
                 }
             }
             recv(repair_inbox) -> msg => {
-                let Ok(payload) = msg else { break };
-                match window.insert_payload(&payload) {
+                let Ok(repair) = msg else { break };
+                let Some(expected_generation) = repair.expected_generation else {
+                    m_stale_repair.increment(1);
+                    continue;
+                };
+                let revision = window.readiness_revision();
+                match window.insert_repair_payload(
+                    &repair.payload,
+                    expected_generation,
+                ) {
                     Ok(InsertResult::Inserted) => m_repair_inserted.increment(1),
-                    Ok(InsertResult::Completed(complete)) => {
+                    Ok(InsertResult::Ready(_)) => {
                         m_repair_inserted.increment(1);
                         m_repair_completed.increment(1);
-                        if downstream.send(complete).is_err() {
-                            m_repair_completion_dropped.increment(1);
+                    }
+                    Ok(InsertResult::Evicted { ready, .. }) => {
+                        m_repair_inserted.increment(1);
+                        if ready.is_some() {
+                            m_repair_completed.increment(1);
                         }
                     }
+                    Ok(InsertResult::CapacityDropped) => m_repair_capacity_dropped.increment(1),
                     Ok(InsertResult::Duplicate | InsertResult::Ignored) => {}
-                    Err(WindowError::Io(error)) => {
+                    Err(WindowError::StaleRepairGeneration { .. }) => {
+                        m_stale_repair.increment(1);
+                    }
+                    Err(WindowError::AmbiguousSlot { .. }) => {
+                        m_conflicts.increment(1);
                         m_repair_window_errors.increment(1);
-                        tracing::warn!(%error, "repair shred disk insert failed");
                     }
                     Err(error) => {
+                        m_structural.increment(1);
                         m_repair_window_errors.increment(1);
                         tracing::debug!(%error, "repair shred insert failed");
                     }
                 }
+                if window.readiness_revision() != revision {
+                    send_wake(&downstream, &window, &m_wakeup_coalesced);
+                }
             }
             default(RECV_TIMEOUT) => {}
         }
+    }
+}
 
-        // Drain queued Zone-H promotions (disk→RAM prefetch) here — off the
-        // feed's critical path (prune_below only queues candidates now). Cheap
-        // when the queue is empty (one brief lock); active only in spill regimes.
-        if let Err(error) = window.promote_pending(PROMOTE_PER_ITERATION) {
-            tracing::warn!(%error, "zone-H promotion failed");
-        }
+fn send_wake(
+    downstream: &Sender<WindowWake>,
+    window: &ShredWindow,
+    coalesced: &::metrics::Counter,
+) {
+    let wake = WindowWake {
+        revision: window.readiness_revision(),
+    };
+    if matches!(downstream.try_send(wake), Err(TrySendError::Full(_))) {
+        coalesced.increment(1);
     }
 }

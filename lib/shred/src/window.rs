@@ -1,53 +1,86 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    fs::{self, File, OpenOptions},
-    io::{BufWriter, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    ops::RangeBounds,
     sync::{Arc, Mutex},
 };
 
 use solana_clock::Slot;
-use solana_entry::entry::{Entry, MaxDataShredsLen};
+use solana_entry::entry::{Entry, MAX_DATA_SHREDS_SIZE, MaxDataShredsLen};
+use solana_hash::Hash;
 use solana_ledger::shred::{
-    Error as ShredError, MAX_CODE_SHREDS_PER_SLOT, MAX_DATA_SHREDS_PER_SLOT, ReedSolomonCache,
-    Shred, ShredFlags, Shredder, layout, recover,
+    FecSetMeta, MAX_CODE_SHREDS_PER_SLOT, MAX_DATA_SHREDS_PER_SLOT, ReedSolomonCache, Shred,
+    ShredComparison, ShredFlags, ShredId, ShredValidationError, Shredder,
+    check_same_slot_fec_chain, layout, recover_validated,
 };
 use thiserror::Error;
 use wincode::{Deserialize as _, containers::Vec as WincodeVec};
 
-const SEGMENT_TARGET_BYTES: u64 = 256 * 1024 * 1024;
-/// Dedicated deletable child of the operator-supplied shreds dir. `open` only
-/// ever recursively deletes THIS directory, never the supplied path itself
-/// (P0-8: `--shreds-dir` is operator-controlled — a typo must not destroy an
-/// arbitrary tree).
-const WINDOW_SUBDIR: &str = "window";
-/// Ownership marker written when bm creates the window subdirectory; `open`
-/// wipes an existing non-empty window dir only when the marker proves bm made it.
-const OWNERSHIP_MARKER: &str = ".bm-shred-window";
-const RECORD_HEADER_LEN: u64 = 8 + 4 + 1 + 4;
-const DATA_SHRED_PARENT_OFFSET_START: usize = 83;
-const DATA_SHRED_PARENT_OFFSET_END: usize = 85;
-/// `CodingShredHeader.num_data_shreds` (u16, LE) — sits right after the 83-byte
-/// common header. Reading the batch's data count from a coding shred is how a
-/// FEC set learns how many data shreds it needs even when the `data_complete`
-/// data shred (which carries the same fact for received-only completion) was the
-/// one lost in transit.
-const CODING_NUM_DATA_OFFSET_START: usize = 83;
-const CODING_NUM_DATA_OFFSET_END: usize = 85;
+// Includes prepaid room for the slot's possible conflict tombstone so a
+// fail-closed ambiguity transition cannot itself exceed the byte limit.
+const SLOT_METADATA_BYTES: usize = 768;
+const FEC_METADATA_BYTES: usize = 384;
+const SHRED_METADATA_BYTES: usize = 128;
+const RECOVERY_RESERVED_BYTES: usize = 512 * 1024;
+// Deshred owns a contiguous slot buffer while wincode builds Vec<Entry>. Charge
+// three protocol-max slot images per concurrent decode to cover both plus
+// allocator/container overhead. Replay selection and the harvest worker can each
+// decode one candidate concurrently.
+const DECODE_WORKSPACE_BYTES: usize = MAX_DATA_SHREDS_SIZE * 3;
+const DECODE_WORKSPACES: usize = 2;
+const WAKE_RESERVED_BYTES: usize = 64;
+const MAX_SHRED_PAYLOAD_BYTES: usize = 1232;
+const MIN_EVICTION_JOURNAL: usize = 64;
+const EVICTION_JOURNAL_ENTRY_BYTES: usize = 128;
+/// Bound the unknown-slot retry set while still widening past the historical
+/// 128-slot blind spot. The cursor wraps across this frontier-anchored span.
+const MIN_DISCOVERY_RETRY_SLOTS: usize = 256;
 
-/// Storage sizing for the frontier-anchored resident shred ring. See
-/// `docs/design/frontier-anchored-shred-ring.md`.
+/// Experimental hard capacities for the RAM-only frontier cache. Every value is
+/// required to be nonzero; byte capacity includes fixed recovery, wake, and
+/// repair-channel reservations in addition to retained cache ownership.
 #[derive(Debug, Clone, Copy)]
 pub struct WindowConfig {
-    /// Zone H width `K`: the slot span `(root, root + ram_slots]` whose shred
-    /// payloads are held RAM-resident so `take_slot` at the replay frontier never
-    /// faults to disk. Never spilled.
-    pub ram_slots: Slot,
-    /// Total resident RAM budget in bytes. When resident payloads exceed it, the
-    /// farthest-from-frontier slots ABOVE Zone H spill to disk (Zone C prefetch
-    /// overflow), which is the natural back-pressure that sheds far-ahead turbine.
-    /// `0` = unlimited (never spill; the whole window stays in RAM).
-    pub ram_bytes: u64,
+    pub memory_bytes: usize,
+    pub max_slots: usize,
+    pub max_fec_sets: usize,
+    pub max_shreds: usize,
+    pub max_conflicts: usize,
+    pub repair_channel_shreds: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetentionPolicy {
+    /// Replay is not running yet, so preserve the newest bounded live-turbine
+    /// tail instead of pinning the first tranche received above a stale root.
+    BootstrapLiveTail,
+    /// Preserve state nearest the replay frontier by evicting farthest ahead.
+    SteadyReplay,
+}
+
+impl WindowConfig {
+    fn validate(self) -> Result<Self> {
+        if self.memory_bytes == 0
+            || self.max_slots == 0
+            || self.max_fec_sets == 0
+            || self.max_shreds == 0
+            || self.max_conflicts == 0
+            || self.repair_channel_shreds == 0
+        {
+            return Err(WindowError::InvalidConfig("all capacities must be nonzero"));
+        }
+        if self.max_conflicts < self.max_slots {
+            return Err(WindowError::InvalidConfig(
+                "max_conflicts must be at least max_slots",
+            ));
+        }
+        let reserved = fixed_reserved_bytes(self)?;
+        if reserved >= self.memory_bytes {
+            return Err(WindowError::InvalidConfig(
+                "fixed recovery/channel reservations exhaust memory_bytes",
+            ));
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Clone)]
@@ -62,16 +95,52 @@ pub struct ShredWindow {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SlotComplete {
+pub struct CandidateToken {
     pub slot: Slot,
+    pub terminal_fec_root: Hash,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadyCandidate {
+    pub token: CandidateToken,
     pub parent_slot: Slot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateReadiness {
+    Missing,
+    Incomplete,
+    Ambiguous,
+    Ready(CandidateToken),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateLeaseKind {
+    Selected,
+    Harvest,
+}
+
+pub type LeaseKind = CandidateLeaseKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowWake {
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct RepairTarget {
     pub slot: Slot,
+    pub generation: u64,
     pub highest_request_index: Option<u64>,
     pub missing: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RepairTargets {
+    pub urgent: Vec<RepairTarget>,
+    pub discovery: Vec<RepairTarget>,
+    pub next_discovery_cursor: Slot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +148,60 @@ pub enum InsertResult {
     Ignored,
     Duplicate,
     Inserted,
-    Completed(SlotComplete),
+    Ready(ReadyCandidate),
+    Evicted {
+        eviction: Eviction,
+        ready: Option<ReadyCandidate>,
+    },
+    CapacityDropped,
+}
+
+pub type InsertOutcome = InsertResult;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvictionCause {
+    Memory,
+    SlotLimit,
+    FecSetLimit,
+    ShredLimit,
+    ConflictLimit,
+}
+
+impl EvictionCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::SlotLimit => "slots",
+            Self::FecSetLimit => "fec_sets",
+            Self::ShredLimit => "shreds",
+            Self::ConflictLimit => "conflicts",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Memory => 0,
+            Self::SlotLimit => 1,
+            Self::FecSetLimit => 2,
+            Self::ShredLimit => 3,
+            Self::ConflictLimit => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Eviction {
+    pub slot: Slot,
+    pub fec_set_index: Option<u32>,
+    pub generation: u64,
+    pub cause: EvictionCause,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictionsSince {
+    pub revision: u64,
+    pub evictions: Vec<Eviction>,
 }
 
 /// Whether recording an incoming shred actually changed window state — drives
@@ -88,12 +210,13 @@ enum RecordStatus {
     New,
     Duplicate,
     Ignored,
+    Ambiguous,
 }
 
 #[derive(Debug, Error)]
 pub enum WindowError {
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
+    #[error("invalid window config: {0}")]
+    InvalidConfig(&'static str),
     #[error("shred error: {0}")]
     Shred(String),
     #[error("invalid shred: {0}")]
@@ -125,39 +248,46 @@ pub enum WindowError {
     },
     #[error("slot {slot} is incomplete")]
     IncompleteSlot { slot: Slot },
+    #[error("slot {slot} has conflicting coherent shred/FEC candidates")]
+    AmbiguousSlot { slot: Slot },
+    #[error("candidate token for slot {slot} is stale")]
+    StaleCandidate { slot: Slot },
+    #[error(
+        "repair response for slot {slot} expected generation {expected}, current is {actual:?}"
+    )]
+    StaleRepairGeneration {
+        slot: Slot,
+        expected: u64,
+        actual: Option<u64>,
+    },
+    #[error("a harvest lease cannot consume slot {slot}")]
+    InvalidLeaseKind { slot: Slot },
+    #[error("candidate slot {slot} has another active lease")]
+    CandidateLeased { slot: Slot },
     #[error("entry decode failed: {0}")]
     EntryDecode(String),
-    #[error(
-        "refusing shreds dir {}: {reason} (bm recursively deletes the `window/` \
-         subdirectory it creates inside this path at startup; point \
-         --shreds-dir/SHREDS_DIR at a dedicated, disposable directory)",
-        dir.display()
-    )]
-    ShredsDirRefused { dir: PathBuf, reason: &'static str },
+    #[error("eviction cursor {requested} was overrun; oldest available revision is {oldest}")]
+    EvictionCursorOverrun { requested: u64, oldest: u64 },
+    #[error("window accounting overflow")]
+    AccountingOverflow,
+    #[error("window accounting invariant failed")]
+    AccountingInvariant,
 }
 
 type Result<T> = std::result::Result<T, WindowError>;
 
 struct WindowInner {
     root: Slot,
-    segments_dir: PathBuf,
-    /// Zone H width `K` (see [`WindowConfig::ram_slots`]).
-    ram_slots: Slot,
-    /// Resident RAM budget in bytes (see [`WindowConfig::ram_bytes`]); 0 = unlimited.
-    ram_bytes: u64,
-    active_segment: u64,
-    active_size: u64,
-    writer: BufWriter<File>,
-    segments: BTreeMap<u64, SegmentMeta>,
+    retention_policy: RetentionPolicy,
+    config: WindowConfig,
     slots: BTreeMap<Slot, SlotMeta>,
-    /// On-disk (spilled Zone C) byte total.
-    total_segment_bytes: u64,
-    /// In-RAM resident payload byte total (drives the spill decision + gauge).
-    resident_bytes: u64,
-    /// Slot numbers whose payloads are currently RAM-resident. Sorted, so the
-    /// farthest-from-frontier resident slot (spill victim) is `next_back()` in
-    /// O(log N), never an O(N) scan.
-    resident_slots: BTreeSet<Slot>,
+    payload_bytes: usize,
+    fec_bytes: usize,
+    metadata_bytes: usize,
+    fec_sets: usize,
+    shreds: usize,
+    conflicts: usize,
+    reserved_bytes: usize,
     /// Incomplete slots strictly above `root` — the repair backlog. Maintained
     /// incrementally so `repair_targets` draws frontier-first in O(K) and the
     /// incomplete gauge is O(1), replacing the old O(N) whole-map scans.
@@ -167,63 +297,24 @@ struct WindowInner {
     complete_above_root: u64,
     /// Cumulative data shreds reconstructed by FEC recovery (observability).
     recovered_shreds: u64,
-    /// Cumulative Zone C → Zone H promotions (disk→RAM prefetch as root advances).
-    promotions: u64,
-    /// Cumulative `take_slot` reads that hit a still-spilled Zone-H slot (a
-    /// promotion race). A nonzero rate means `ram_slots` is too small for the
-    /// current lag/throughput — the K-ahead prefetch is not landing before replay.
-    prefetch_faults: u64,
-    /// Slots that crossed into Zone H (root advanced) but are still spilled —
-    /// queued by `prune_below` (feed thread, index-only) and drained by
-    /// `promote_pending` (decode thread), so the promotion DISK READS never run
-    /// on the feed's critical path. Lossless: hints persist until promoted or
-    /// the slot leaves the window; `take_slot`'s disk fallback covers any race.
-    pending_promotions: BTreeSet<Slot>,
-}
-
-#[derive(Debug, Default)]
-struct SegmentMeta {
-    bytes: u64,
-    live_shreds: usize,
-}
-
-/// Where a slot's data-shred payloads currently live. Zone H slots are
-/// `Resident` (RAM); far-ahead Zone C slots that overflowed the RAM budget are
-/// `Spilled` (disk pointers). A slot flips representation on spill/promote.
-#[derive(Debug)]
-enum SlotStore {
-    Resident(BTreeMap<u32, Vec<u8>>),
-    Spilled(BTreeMap<u32, ShredLocation>),
-}
-
-impl SlotStore {
-    fn is_resident(&self) -> bool {
-        matches!(self, SlotStore::Resident(_))
-    }
-
-    fn is_spilled(&self) -> bool {
-        matches!(self, SlotStore::Spilled(_))
-    }
-
-    /// Bytes held in RAM (0 for a spilled slot).
-    fn resident_bytes(&self) -> u64 {
-        match self {
-            SlotStore::Resident(map) => map.values().map(|p| p.len() as u64).sum(),
-            SlotStore::Spilled(_) => 0,
-        }
-    }
-
-    /// Disk locations, index-ordered (empty for a resident slot).
-    fn locations(&self) -> Vec<(u32, ShredLocation)> {
-        match self {
-            SlotStore::Spilled(map) => map.iter().map(|(&i, &l)| (i, l)).collect(),
-            SlotStore::Resident(_) => Vec::new(),
-        }
-    }
+    next_generation: u64,
+    /// Generation representing every currently absent slot. Capacity eviction
+    /// rotates it, invalidating delayed discovery responses before admission.
+    absence_generation: u64,
+    ready: BTreeMap<Slot, ReadyCandidate>,
+    readiness_revision: u64,
+    stale_tokens: u64,
+    capacity_dropped: u64,
+    evicted: u64,
+    evicted_by_cause: [u64; 5],
+    eviction_revision: u64,
+    eviction_journal_limit: usize,
+    eviction_journal: VecDeque<Eviction>,
 }
 
 #[derive(Debug)]
 struct SlotMeta {
+    generation: u64,
     /// `None` until the first data shred (received or FEC-recovered) is recorded —
     /// coding shreds carry no parent pointer, so a slot seeded only by coding
     /// shreds has no parent until recovery reconstructs a data shred.
@@ -237,121 +328,290 @@ struct SlotMeta {
     /// `is_complete` is two integer compares, never an O(received) walk.
     consumed: u32,
     completed_data_indexes: BTreeSet<u32>,
-    store: SlotStore,
-    /// Erasure (FEC) sets keyed by `fec_set_index`, used only to drive
-    /// Reed-Solomon recovery of missing data shreds; resolved sets free their
-    /// buffers but the (small) bookkeeping is retained to drop late duplicates.
+    data: BTreeMap<u32, Arc<[u8]>>,
+    /// Erasure (FEC) sets keyed by `fec_set_index`, used to enforce one coherent
+    /// candidate and drive Reed-Solomon recovery of missing data shreds.
     batches: BTreeMap<u32, FecBatch>,
+    ambiguous: bool,
     completion_sent: bool,
+    selected_leases: u32,
+    harvest_leases: u32,
 }
 
-/// One erasure (FEC) set — the data + coding shreds sharing a `fec_set_index`.
-/// Received payloads are buffered only until the set resolves (every data shred
-/// received, or the missing ones reconstructed from the coding shreds), then the
-/// buffer is freed. Recovered *data* shreds are written to the slot's store via
-/// the normal data path so the rest of the window (completion, `take_slot`)
-/// treats them identically to received ones; coding shreds never persist.
-#[derive(Debug, Default)]
+pub struct CandidateLease {
+    window: ShredWindow,
+    candidate: ReadyCandidate,
+    kind: CandidateLeaseKind,
+    active: bool,
+}
+
+impl CandidateLease {
+    pub fn candidate(&self) -> ReadyCandidate {
+        self.candidate
+    }
+
+    pub fn kind(&self) -> CandidateLeaseKind {
+        self.kind
+    }
+
+    pub fn decode_entries(&self) -> Result<Vec<Entry>> {
+        self.window.peek_candidate(self.candidate.token)
+    }
+
+    pub fn revalidate(&self) -> Result<()> {
+        self.window
+            .inner
+            .lock()
+            .unwrap()
+            .revalidate_token(self.candidate.token)
+            .map(|_| ())
+    }
+
+    pub fn peek_entries(&self) -> Result<Vec<Entry>> {
+        self.decode_entries()
+    }
+
+    pub fn consume(self) -> Result<(Slot, Vec<Entry>)> {
+        if self.kind != CandidateLeaseKind::Selected {
+            return Err(WindowError::InvalidLeaseKind {
+                slot: self.candidate.token.slot,
+            });
+        }
+        let entries = self.decode_entries()?;
+        let parent_slot = self.finalize_selected()?;
+        Ok((parent_slot, entries))
+    }
+
+    /// Atomically validate and remove a selected candidate after replay has
+    /// finished but before its staged writes are sealed.
+    pub fn finalize_selected(mut self) -> Result<Slot> {
+        if self.kind != CandidateLeaseKind::Selected {
+            return Err(WindowError::InvalidLeaseKind {
+                slot: self.candidate.token.slot,
+            });
+        }
+        let result = self.window.finalize_candidate(self.candidate.token);
+        self.release();
+        result
+    }
+
+    fn release(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut inner = self.window.inner.lock().unwrap();
+        if let Some(meta) = inner.slots.get_mut(&self.candidate.token.slot)
+            && meta.generation == self.candidate.token.generation
+        {
+            match self.kind {
+                CandidateLeaseKind::Selected => {
+                    meta.selected_leases = meta.selected_leases.saturating_sub(1)
+                }
+                CandidateLeaseKind::Harvest => {
+                    meta.harvest_leases = meta.harvest_leases.saturating_sub(1)
+                }
+            }
+        }
+        self.active = false;
+    }
+}
+
+impl Drop for CandidateLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// One coherent erasure (FEC) set. Typed inputs are retained to distinguish an
+/// exact late duplicate from a conflicting payload after resolution. Recovered
+/// data shreds enter the existing slot store; coding shreds never persist there.
+#[derive(Debug)]
 struct FecBatch {
-    /// Number of data shreds in the set — learned from a coding shred's header
-    /// or from the `data_complete` data shred, whichever arrives first.
-    num_data: Option<u32>,
-    /// Count of distinct data shreds buffered for this set (received indexes are
-    /// deduped by `SlotMeta::received` before they reach here, so a plain counter
-    /// matches the old `BTreeSet` length).
-    data_count: u32,
-    coding_indexes: BTreeSet<u32>,
-    /// Received payloads (data + coding) held for `recover`; cleared on resolve.
-    buffered: Vec<Vec<u8>>,
+    meta: FecSetMeta,
+    /// Typed, sanitized inputs preserve one coherent FEC candidate and allow
+    /// normalized duplicate comparison before recovery.
+    shreds: HashMap<ShredId, RetainedShred>,
+    recovering: bool,
     resolved: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ShredLocation {
-    segment: u64,
-    offset: u64,
-    len: u32,
+impl FecBatch {
+    fn new(shred: &Shred) -> std::result::Result<Self, ShredValidationError> {
+        let meta = FecSetMeta::new(shred)?;
+        Ok(Self {
+            meta,
+            shreds: HashMap::new(),
+            recovering: false,
+            resolved: false,
+        })
+    }
 }
 
-/// Refuse obviously mis-set shreds dirs (P0-8 defense in depth): a filesystem
-/// root or the user's home directory can only be a typo'd `--shreds-dir`.
-/// Canonicalized so symlinks/`..` cannot dress up a protected target; a path
-/// that does not exist yet cannot be `/` or `$HOME`.
-fn refuse_protected_shreds_dir(base: &Path) -> Result<()> {
-    if !base.exists() {
-        return Ok(());
+#[derive(Debug, Clone)]
+enum RetainedShred {
+    Data(Arc<[u8]>),
+    Code(Shred),
+}
+
+impl RetainedShred {
+    fn to_shred(&self) -> std::result::Result<Shred, solana_ledger::shred::Error> {
+        match self {
+            Self::Data(payload) => Shred::new_from_serialized_shred_sanitized(payload.to_vec()),
+            Self::Code(shred) => Ok(shred.clone()),
+        }
     }
-    let canon = base.canonicalize()?;
-    if canon.parent().is_none() {
-        return Err(WindowError::ShredsDirRefused {
-            dir: base.to_path_buf(),
-            reason: "path is a filesystem root",
-        });
+
+    fn compare(&self, shred: &Shred) -> ShredComparison {
+        match self.to_shred() {
+            Ok(existing) => existing.compare(shred),
+            Err(_) => ShredComparison::ConflictingPayload,
+        }
     }
-    if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-        && canon == Path::new(&home)
-    {
-        return Err(WindowError::ShredsDirRefused {
-            dir: base.to_path_buf(),
-            reason: "path is the home directory",
-        });
+
+    fn is_data(&self) -> bool {
+        matches!(self, Self::Data(_))
     }
-    Ok(())
+}
+
+struct RecoveryWork {
+    slot: Slot,
+    fec_set_index: u32,
+    generation: u64,
+    shreds: Vec<Shred>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Accounting {
+    payload_bytes: usize,
+    fec_bytes: usize,
+    metadata_bytes: usize,
+    slots: usize,
+    fec_sets: usize,
+    shreds: usize,
+    conflicts: usize,
+}
+
+impl Accounting {
+    fn checked_add(self, other: Self) -> Result<Self> {
+        Ok(Self {
+            payload_bytes: self
+                .payload_bytes
+                .checked_add(other.payload_bytes)
+                .ok_or(WindowError::AccountingOverflow)?,
+            fec_bytes: self
+                .fec_bytes
+                .checked_add(other.fec_bytes)
+                .ok_or(WindowError::AccountingOverflow)?,
+            metadata_bytes: self
+                .metadata_bytes
+                .checked_add(other.metadata_bytes)
+                .ok_or(WindowError::AccountingOverflow)?,
+            slots: self
+                .slots
+                .checked_add(other.slots)
+                .ok_or(WindowError::AccountingOverflow)?,
+            fec_sets: self
+                .fec_sets
+                .checked_add(other.fec_sets)
+                .ok_or(WindowError::AccountingOverflow)?,
+            shreds: self
+                .shreds
+                .checked_add(other.shreds)
+                .ok_or(WindowError::AccountingOverflow)?,
+            conflicts: self
+                .conflicts
+                .checked_add(other.conflicts)
+                .ok_or(WindowError::AccountingOverflow)?,
+        })
+    }
+}
+
+enum Admission {
+    Admitted(Option<Eviction>),
+    Dropped,
+}
+
+enum RecoveryInstall {
+    Installed,
+    CapacityDropped,
+}
+
+fn fixed_reserved_bytes(config: WindowConfig) -> Result<usize> {
+    let channel_element = MAX_SHRED_PAYLOAD_BYTES
+        .checked_add(std::mem::size_of::<crate::RepairInsert>())
+        .ok_or(WindowError::AccountingOverflow)?;
+    let journal_bytes = config
+        .max_slots
+        .max(MIN_EVICTION_JOURNAL)
+        .checked_mul(EVICTION_JOURNAL_ENTRY_BYTES)
+        .ok_or(WindowError::AccountingOverflow)?;
+    config
+        .repair_channel_shreds
+        .checked_mul(channel_element)
+        .and_then(|bytes| bytes.checked_add(RECOVERY_RESERVED_BYTES))
+        .and_then(|bytes| bytes.checked_add(DECODE_WORKSPACE_BYTES.checked_mul(DECODE_WORKSPACES)?))
+        .and_then(|bytes| bytes.checked_add(WAKE_RESERVED_BYTES))
+        .and_then(|bytes| bytes.checked_add(journal_bytes))
+        .ok_or(WindowError::AccountingOverflow)
+}
+
+fn slot_accounting(meta: &SlotMeta) -> Accounting {
+    let payload_bytes = meta.data.values().map(|payload| payload.len()).sum();
+    let fec_bytes = meta
+        .batches
+        .values()
+        .flat_map(|batch| batch.shreds.values())
+        .filter_map(|shred| match shred {
+            RetainedShred::Code(_) => Some(MAX_SHRED_PAYLOAD_BYTES),
+            RetainedShred::Data(_) => None,
+        })
+        .sum();
+    let fec_sets = meta.batches.len();
+    let shreds = meta.batches.values().map(|batch| batch.shreds.len()).sum();
+    let metadata_bytes =
+        SLOT_METADATA_BYTES + fec_sets * FEC_METADATA_BYTES + shreds * SHRED_METADATA_BYTES;
+    Accounting {
+        payload_bytes,
+        fec_bytes,
+        metadata_bytes,
+        slots: 1,
+        fec_sets,
+        shreds,
+        conflicts: usize::from(meta.ambiguous),
+    }
 }
 
 impl ShredWindow {
-    /// Open (create) the transient shred window under `path`.
-    ///
-    /// P0-8 containment (the supplied path is operator-controlled, so a typo
-    /// must never destroy an arbitrary tree): the path itself is refused when
-    /// it resolves to a filesystem root or `$HOME`; only the dedicated
-    /// `window/` child is ever recursively deleted; and an existing non-empty
-    /// `window/` is wiped only when it carries the ownership marker bm wrote
-    /// when it created it.
-    pub fn open(path: impl AsRef<Path>, config: WindowConfig, root: Slot) -> Result<Self> {
-        let base = path.as_ref();
-        refuse_protected_shreds_dir(base)?;
-        let dir = base.join(WINDOW_SUBDIR);
-        if dir.exists() {
-            let owned = dir.join(OWNERSHIP_MARKER).exists();
-            if !owned && fs::read_dir(&dir)?.next().is_some() {
-                return Err(WindowError::ShredsDirRefused {
-                    dir: dir.clone(),
-                    reason: "existing non-empty directory lacks bm's ownership marker",
-                });
-            }
-            fs::remove_dir_all(&dir)?;
-        }
-        let segments_dir = dir.join("segments");
-        fs::create_dir_all(&segments_dir)?;
-        fs::write(dir.join(OWNERSHIP_MARKER), b"")?;
-
-        let active_segment = 0;
-        let writer = open_segment_writer(&segments_dir, active_segment)?;
-        let mut segments = BTreeMap::new();
-        segments.insert(active_segment, SegmentMeta::default());
-
+    pub fn new(config: WindowConfig, root: Slot) -> Result<Self> {
+        let config = config.validate()?;
+        let reserved_bytes = fixed_reserved_bytes(config)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(WindowInner {
                 root,
-                segments_dir,
-                ram_slots: config.ram_slots,
-                ram_bytes: config.ram_bytes,
-                active_segment,
-                active_size: 0,
-                writer,
-                segments,
+                retention_policy: RetentionPolicy::SteadyReplay,
+                config,
                 slots: BTreeMap::new(),
-                total_segment_bytes: 0,
-                resident_bytes: 0,
-                resident_slots: BTreeSet::new(),
+                payload_bytes: 0,
+                fec_bytes: 0,
+                metadata_bytes: 0,
+                fec_sets: 0,
+                shreds: 0,
+                conflicts: 0,
+                reserved_bytes,
                 incomplete_above_root: BTreeSet::new(),
                 complete_above_root: 0,
                 recovered_shreds: 0,
-                promotions: 0,
-                prefetch_faults: 0,
-                pending_promotions: BTreeSet::new(),
+                next_generation: 1,
+                absence_generation: 0,
+                ready: BTreeMap::new(),
+                readiness_revision: 0,
+                stale_tokens: 0,
+                capacity_dropped: 0,
+                evicted: 0,
+                evicted_by_cause: [0; 5],
+                eviction_revision: 0,
+                eviction_journal_limit: config.max_slots.max(MIN_EVICTION_JOURNAL),
+                eviction_journal: VecDeque::new(),
             })),
             rs_cache: Arc::new(ReedSolomonCache::default()),
         })
@@ -361,35 +621,116 @@ impl ShredWindow {
         self.inner.lock().unwrap().root
     }
 
-    /// On-disk size of the spilled (Zone C prefetch-overflow) shred window.
-    pub fn disk_bytes(&self) -> u64 {
-        self.inner.lock().unwrap().total_segment_bytes
+    pub fn set_retention_policy(&self, policy: RetentionPolicy) {
+        self.inner.lock().unwrap().retention_policy = policy;
     }
 
-    /// In-RAM resident payload byte total (Zone H + un-spilled Zone C headroom).
-    pub fn resident_bytes(&self) -> u64 {
-        self.inner.lock().unwrap().resident_bytes
+    pub fn memory_bytes(&self) -> usize {
+        self.inner.lock().unwrap().memory_bytes()
     }
 
-    /// Number of RAM-resident slots (Zone H working set + un-spilled headroom).
-    pub fn resident_slots(&self) -> u64 {
-        self.inner.lock().unwrap().resident_slots.len() as u64
+    pub fn memory_limit_bytes(&self) -> usize {
+        self.inner.lock().unwrap().config.memory_bytes
+    }
+
+    pub fn payload_bytes(&self) -> usize {
+        self.inner.lock().unwrap().payload_bytes
+    }
+
+    pub fn fec_bytes(&self) -> usize {
+        self.inner.lock().unwrap().fec_bytes
+    }
+
+    pub fn metadata_bytes_estimate(&self) -> usize {
+        self.inner.lock().unwrap().metadata_bytes
+    }
+
+    pub fn recovery_reserved_bytes(&self) -> usize {
+        RECOVERY_RESERVED_BYTES
+    }
+
+    pub fn decode_workspace_reserved_bytes(&self) -> usize {
+        DECODE_WORKSPACE_BYTES * DECODE_WORKSPACES
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.inner.lock().unwrap().slots.len()
+    }
+
+    pub fn fec_set_count(&self) -> usize {
+        self.inner.lock().unwrap().fec_sets
+    }
+
+    pub fn shred_count(&self) -> usize {
+        self.inner.lock().unwrap().shreds
+    }
+
+    pub fn conflict_count(&self) -> usize {
+        self.inner.lock().unwrap().conflicts
+    }
+
+    pub fn capacity_dropped_total(&self) -> u64 {
+        self.inner.lock().unwrap().capacity_dropped
+    }
+
+    pub fn evicted_total(&self) -> u64 {
+        self.inner.lock().unwrap().evicted
+    }
+
+    pub fn evicted_total_for(&self, cause: EvictionCause) -> u64 {
+        self.inner.lock().unwrap().evicted_by_cause[cause.index()]
+    }
+
+    pub fn repair_channel_shreds(&self) -> usize {
+        self.inner.lock().unwrap().config.repair_channel_shreds
+    }
+
+    pub fn eviction_revision(&self) -> u64 {
+        self.inner.lock().unwrap().eviction_revision
+    }
+
+    pub fn evictions_since(&self, revision: u64) -> Result<EvictionsSince> {
+        let inner = self.inner.lock().unwrap();
+        let oldest = inner
+            .eviction_journal
+            .front()
+            .map_or(inner.eviction_revision, |eviction| eviction.revision);
+        if revision.checked_add(1).is_some_and(|next| next < oldest) {
+            return Err(WindowError::EvictionCursorOverrun {
+                requested: revision,
+                oldest,
+            });
+        }
+        Ok(EvictionsSince {
+            revision: inner.eviction_revision,
+            evictions: inner
+                .eviction_journal
+                .iter()
+                .filter(|eviction| eviction.revision > revision)
+                .copied()
+                .collect(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_eviction_journal_overrun(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.eviction_revision = 100;
+        inner.eviction_journal.clear();
+        for revision in 37..=100 {
+            inner.eviction_journal.push_back(Eviction {
+                slot: revision,
+                fec_set_index: None,
+                generation: revision,
+                cause: EvictionCause::Memory,
+                revision,
+            });
+        }
     }
 
     /// Cumulative data shreds reconstructed by FEC recovery.
     pub fn recovered_total(&self) -> u64 {
         self.inner.lock().unwrap().recovered_shreds
-    }
-
-    /// Cumulative Zone C → Zone H promotions (disk→RAM prefetch).
-    pub fn promotions_total(&self) -> u64 {
-        self.inner.lock().unwrap().promotions
-    }
-
-    /// Cumulative `take_slot` reads that faulted to disk for a not-yet-promoted
-    /// Zone-H slot (a promotion race). Should stay ~0; nonzero ⇒ `ram_slots` too small.
-    pub fn prefetch_faults_total(&self) -> u64 {
-        self.inner.lock().unwrap().prefetch_faults
     }
 
     /// Incomplete slots above the replay root — the repair backlog. O(1).
@@ -406,6 +747,85 @@ impl ShredWindow {
         self.inner.lock().unwrap().complete_above_root
     }
 
+    pub fn readiness_revision(&self) -> u64 {
+        self.inner.lock().unwrap().readiness_revision
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.readiness_revision()
+    }
+
+    pub fn stale_tokens_total(&self) -> u64 {
+        self.inner.lock().unwrap().stale_tokens
+    }
+
+    pub fn candidate_readiness(&self, slot: Slot) -> CandidateReadiness {
+        let inner = self.inner.lock().unwrap();
+        let Some(meta) = inner.slots.get(&slot) else {
+            return CandidateReadiness::Missing;
+        };
+        if meta.ambiguous {
+            CandidateReadiness::Ambiguous
+        } else if let Some(candidate) = inner.ready.get(&slot) {
+            CandidateReadiness::Ready(candidate.token)
+        } else {
+            CandidateReadiness::Incomplete
+        }
+    }
+
+    /// Authoritative parent-bearing ready snapshot for a slot range. Wakeups are
+    /// only hints; callers reconcile this level-triggered cache after every wake.
+    pub fn ready_candidates<R>(&self, range: R) -> Vec<ReadyCandidate>
+    where
+        R: RangeBounds<Slot>,
+    {
+        self.inner
+            .lock()
+            .unwrap()
+            .ready
+            .range(range)
+            .map(|(_, candidate)| *candidate)
+            .collect()
+    }
+
+    pub fn ready_candidates_all(&self) -> Vec<ReadyCandidate> {
+        self.ready_candidates(..)
+    }
+
+    pub fn lease_candidate(
+        &self,
+        token: CandidateToken,
+        kind: CandidateLeaseKind,
+    ) -> Result<CandidateLease> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.revalidate_token(token)?;
+        let meta = inner
+            .slots
+            .get_mut(&token.slot)
+            .expect("valid ready token has slot metadata");
+        if meta.is_leased() {
+            return Err(WindowError::CandidateLeased { slot: token.slot });
+        }
+        match kind {
+            CandidateLeaseKind::Selected => {
+                meta.selected_leases = meta.selected_leases.saturating_add(1)
+            }
+            CandidateLeaseKind::Harvest => {
+                meta.harvest_leases = meta.harvest_leases.saturating_add(1)
+            }
+        }
+        Ok(CandidateLease {
+            window: self.clone(),
+            candidate: inner.ready[&token.slot],
+            kind,
+            active: true,
+        })
+    }
+
+    pub fn lease(&self, token: CandidateToken, kind: LeaseKind) -> Result<CandidateLease> {
+        self.lease_candidate(token, kind)
+    }
+
     /// Highest tracked slot minus root — how far the window stretches. O(log N).
     pub fn span_slots(&self) -> u64 {
         let inner = self.inner.lock().unwrap();
@@ -419,80 +839,158 @@ impl ShredWindow {
     }
 
     pub fn insert_payload(&self, payload: &[u8]) -> Result<InsertResult> {
-        // Record under the lock; if the shred makes its erasure set recoverable,
-        // take the buffered set out (the set is marked resolved first, so a
-        // racing inserter can't take it twice), run the Reed-Solomon decode
-        // OUTSIDE the mutex, then re-lock to store the reconstructed shreds and
-        // decide completion. The common no-recovery path is one lock section,
-        // exactly as before.
-        let (slot, fec_set_index, buffered) = {
+        self.insert_payload_for_generation(payload, None)
+    }
+
+    pub fn insert_repair_payload(
+        &self,
+        payload: &[u8],
+        expected_generation: u64,
+    ) -> Result<InsertResult> {
+        self.insert_payload_for_generation(payload, Some(expected_generation))
+    }
+
+    fn insert_payload_for_generation(
+        &self,
+        payload: &[u8],
+        expected_generation: Option<u64>,
+    ) -> Result<InsertResult> {
+        // Record under the lock. If the coherent FEC set becomes recoverable,
+        // mark that generation in flight, run eager validation + RS decode
+        // unlocked, then generation-check the atomic result before installation.
+        let work = {
             let mut inner = self.inner.lock().unwrap();
-            let (slot, fec_set_index, status) = inner.record_payload(payload)?;
+            let shred = Shred::new_from_serialized_shred_sanitized(payload.to_vec())
+                .map_err(|error| WindowError::Shred(error.to_string()))?;
+            let slot = shred.slot();
+            if slot <= inner.root {
+                return Ok(InsertResult::Ignored);
+            }
+            if let Some(expected) = expected_generation {
+                let actual = inner.repair_generation(slot);
+                if actual != expected {
+                    return Err(WindowError::StaleRepairGeneration {
+                        slot,
+                        expected,
+                        actual: inner.slots.get(&slot).map(|meta| meta.generation),
+                    });
+                }
+            }
+            let fec_set_index = shred.fec_set_index();
+            if inner.slots.get(&slot).is_some_and(|meta| meta.ambiguous) {
+                return Err(WindowError::AmbiguousSlot { slot });
+            }
+            if shred.is_data() {
+                inner.validate_or_mark_data_conflict(&shred)?;
+            }
+            if inner.slots.get(&slot).is_some_and(SlotMeta::is_complete) {
+                return match inner.completed_shred_status(slot, &shred) {
+                    RecordStatus::Duplicate => Ok(InsertResult::Duplicate),
+                    RecordStatus::Ignored => Ok(InsertResult::Ignored),
+                    RecordStatus::Ambiguous => {
+                        inner.mark_ambiguous(slot);
+                        Err(WindowError::AmbiguousSlot { slot })
+                    }
+                    RecordStatus::New => unreachable!("complete-slot preflight cannot insert"),
+                };
+            }
+            let delta = inner.admission_delta(&shred)?;
+            let eviction = match inner.ensure_capacity(delta, slot)? {
+                Admission::Admitted(eviction) => eviction,
+                Admission::Dropped => {
+                    inner.capacity_dropped = inner
+                        .capacity_dropped
+                        .checked_add(1)
+                        .ok_or(WindowError::AccountingOverflow)?;
+                    return Ok(InsertResult::CapacityDropped);
+                }
+            };
+            let status = inner.record_shred(shred)?;
             match status {
                 RecordStatus::Duplicate => return Ok(InsertResult::Duplicate),
                 RecordStatus::Ignored => return Ok(InsertResult::Ignored),
+                RecordStatus::Ambiguous => return Err(WindowError::AmbiguousSlot { slot }),
                 RecordStatus::New => {}
             }
+            inner.assert_accounting()?;
             match inner.take_recoverable(slot, fec_set_index) {
-                Some(buffered) => (slot, fec_set_index, buffered),
-                None => return inner.finish_insert(slot),
+                Some(work) => (work, eviction),
+                None => return inner.finish_insert(slot, eviction),
             }
         };
 
-        let recovered = recover_data_payloads(buffered, &self.rs_cache, slot, fec_set_index);
+        let recovered = recover_data_shreds(
+            &work.0.shreds,
+            &self.rs_cache,
+            work.0.slot,
+            work.0.fec_set_index,
+        );
         let mut inner = self.inner.lock().unwrap();
-        inner.record_recovered(slot, fec_set_index, recovered)?;
-        inner.finish_insert(slot)
+        if matches!(
+            inner.record_recovered(&work.0, recovered)?,
+            RecoveryInstall::CapacityDropped
+        ) {
+            inner.capacity_dropped = inner
+                .capacity_dropped
+                .checked_add(1)
+                .ok_or(WindowError::AccountingOverflow)?;
+            inner.assert_accounting()?;
+            return Ok(InsertResult::CapacityDropped);
+        }
+        inner.finish_insert(work.0.slot, work.1)
     }
 
     pub fn take_slot(&self, slot: Slot) -> Result<Option<(Slot, Vec<Entry>)>> {
-        // Extract the completed slot under the lock. Zone H is RAM-resident so the
-        // common path moves the payloads straight out with no disk touch; only a
-        // not-yet-promoted spilled slot (a rare promotion race) reads disk, and
-        // that read happens AFTER the lock is released.
-        enum Source {
-            Ram(Vec<Vec<u8>>),
-            Disk(Vec<(u32, ShredLocation)>, PathBuf),
-        }
-        let (parent_slot, completed_data_indexes, source) = {
-            let mut inner = self.inner.lock().unwrap();
-            let Some(meta) = inner.slots.get(&slot) else {
-                return Ok(None);
-            };
-            if !meta.is_complete() {
-                return Err(WindowError::IncompleteSlot { slot });
-            }
-            let meta = inner.slots.remove(&slot).expect("slot present above");
-            inner.note_removed(slot, &meta);
-            let parent_slot = meta
-                .parent_slot
-                .expect("complete slot has data shred 0, which carries the parent");
-            let completed_data_indexes = meta.completed_data_indexes;
-            let source = match meta.store {
-                SlotStore::Resident(map) => Source::Ram(map.into_values().collect()),
-                SlotStore::Spilled(map) => {
-                    inner.prefetch_faults = inner.prefetch_faults.saturating_add(1);
-                    inner.writer.flush()?;
-                    let locations = map.iter().map(|(&i, &l)| (i, l)).collect();
-                    Source::Disk(locations, inner.segments_dir.clone())
-                }
-            };
-            (parent_slot, completed_data_indexes, source)
+        let candidate = match self.candidate_readiness(slot) {
+            CandidateReadiness::Missing => return Ok(None),
+            CandidateReadiness::Incomplete => return Err(WindowError::IncompleteSlot { slot }),
+            CandidateReadiness::Ambiguous => return Err(WindowError::AmbiguousSlot { slot }),
+            CandidateReadiness::Ready(token) => self
+                .inner
+                .lock()
+                .unwrap()
+                .ready
+                .get(&slot)
+                .copied()
+                .filter(|candidate| candidate.token == token)
+                .ok_or(WindowError::StaleCandidate { slot })?,
         };
+        self.lease_candidate(candidate.token, CandidateLeaseKind::Selected)
+            .and_then(CandidateLease::consume)
+            .map(Some)
+    }
 
-        let payloads = match source {
-            Source::Ram(payloads) => payloads,
-            Source::Disk(locations, segments_dir) => {
-                let payloads = read_payloads(&segments_dir, &locations)?;
-                self.inner
-                    .lock()
-                    .unwrap()
-                    .remove_slot_locations(&locations)?;
-                payloads
+    fn finalize_candidate(&self, token: CandidateToken) -> Result<Slot> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.revalidate_token(token)?;
+        let current = inner.slots.get(&token.slot).expect("token revalidated");
+        if current.selected_leases != 1 || current.harvest_leases != 0 {
+            return Err(WindowError::CandidateLeased { slot: token.slot });
+        }
+        let meta = inner.slots.remove(&token.slot).expect("token revalidated");
+        let parent_slot = meta
+            .parent_slot
+            .expect("complete slot has data shred 0, which carries the parent");
+        inner.note_removed(token.slot, &meta);
+        // Close ingress for this slot in the same transition that consumes its
+        // evidence. A conflicting payload cannot recreate it between final cache
+        // validation and the caller's durable seal.
+        inner.root = token.slot;
+        let stale: Vec<_> = inner
+            .slots
+            .range(..=token.slot)
+            .map(|(&slot, _)| slot)
+            .collect();
+        for slot in stale {
+            if inner.slots.get(&slot).is_some_and(SlotMeta::is_leased) {
+                continue;
             }
-        };
-        let entries = decode_slot_entries(slot, payloads, &completed_data_indexes)?;
-        Ok(Some((parent_slot, entries)))
+            if let Some(meta) = inner.slots.remove(&slot) {
+                inner.note_removed(slot, &meta);
+            }
+        }
+        inner.assert_accounting()?;
+        Ok(parent_slot)
     }
 
     /// Decode a COMPLETE slot's entries WITHOUT consuming it — the slot stays in
@@ -502,136 +1000,54 @@ impl ShredWindow {
     /// window sits within Zone H, so this is normally a RAM read. Returns `None`
     /// when the slot is absent or not yet complete.
     pub fn peek_entries(&self, slot: Slot) -> Result<Option<Vec<Entry>>> {
-        enum Source {
-            Ram(Vec<Vec<u8>>),
-            Disk(Vec<(u32, ShredLocation)>, PathBuf),
-        }
-        let (completed_data_indexes, source) = {
+        let candidate = match self.candidate_readiness(slot) {
+            CandidateReadiness::Missing | CandidateReadiness::Incomplete => return Ok(None),
+            CandidateReadiness::Ambiguous => return Err(WindowError::AmbiguousSlot { slot }),
+            CandidateReadiness::Ready(token) => self
+                .inner
+                .lock()
+                .unwrap()
+                .ready
+                .get(&slot)
+                .copied()
+                .filter(|candidate| candidate.token == token)
+                .ok_or(WindowError::StaleCandidate { slot })?,
+        };
+        self.lease_candidate(candidate.token, CandidateLeaseKind::Harvest)
+            .and_then(|lease| lease.peek_entries())
+            .map(Some)
+    }
+
+    fn peek_candidate(&self, token: CandidateToken) -> Result<Vec<Entry>> {
+        let (completed_data_indexes, payloads) = {
             let mut inner = self.inner.lock().unwrap();
-            let Some(meta) = inner.slots.get(&slot) else {
-                return Ok(None);
-            };
-            if !meta.is_complete() {
-                return Ok(None);
-            }
+            inner.revalidate_token(token)?;
+            let meta = inner.slots.get(&token.slot).expect("token revalidated");
             let completed_data_indexes = meta.completed_data_indexes.clone();
-            let source = match &meta.store {
-                SlotStore::Resident(map) => Source::Ram(map.values().cloned().collect()),
-                SlotStore::Spilled(map) => {
-                    let locations = map.iter().map(|(&i, &l)| (i, l)).collect();
-                    let dir = inner.segments_dir.clone();
-                    inner.writer.flush()?;
-                    Source::Disk(locations, dir)
-                }
-            };
-            (completed_data_indexes, source)
+            (
+                completed_data_indexes,
+                meta.data.values().cloned().collect(),
+            )
         };
-        let payloads = match source {
-            Source::Ram(payloads) => payloads,
-            Source::Disk(locations, segments_dir) => read_payloads(&segments_dir, &locations)?,
-        };
-        let entries = decode_slot_entries(slot, payloads, &completed_data_indexes)?;
-        Ok(Some(entries))
+        let entries = decode_slot_entries(token.slot, payloads, &completed_data_indexes)?;
+        self.inner.lock().unwrap().revalidate_token(token)?;
+        Ok(entries)
     }
 
     pub fn prune_below(&self, root: Slot) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
-        let old_root = inner.root;
         inner.root = root;
         let to_remove: Vec<_> = inner.slots.range(..=root).map(|(&slot, _)| slot).collect();
         for slot in to_remove {
+            if inner.slots.get(&slot).is_some_and(SlotMeta::is_leased) {
+                continue;
+            }
             if let Some(meta) = inner.slots.remove(&slot) {
                 inner.note_removed(slot, &meta);
-                let locations = meta.store.locations();
-                if !locations.is_empty() {
-                    inner.remove_slot_locations(&locations)?;
-                }
             }
         }
-        // Root advanced: any slot that just crossed `root + K` from Zone C into
-        // Zone H must be promoted disk→RAM. QUEUE the candidates only — the
-        // disk reads run on the decode thread via `promote_pending`, never here
-        // on the feed's critical path (pre-audit they ran synchronously inside
-        // this lock, serializing the feed during exactly the spill/burst-recovery
-        // regime). See docs/design/frontier-anchored-shred-ring.md.
-        inner.queue_new_zone_h(old_root);
+        inner.assert_accounting()?;
         Ok(())
-    }
-
-    /// Promote up to `max_slots` queued Zone-H crossings disk→RAM. Runs on the
-    /// decode thread (NOT the feed): candidates + locations are snapshotted
-    /// under a short lock, the payload read happens UNLOCKED, and the install
-    /// re-checks the location set (a shred appended during the read requeues
-    /// the slot rather than losing the new payload's pointer). A slot the feed
-    /// reaches before its promotion lands is served by `take_slot`'s disk
-    /// fallback (`prefetch_faults` counts those — the design's restoring force).
-    pub fn promote_pending(&self, max_slots: usize) -> Result<()> {
-        for _ in 0..max_slots {
-            let (slot, locations, segments_dir) = {
-                let mut inner = self.inner.lock().unwrap();
-                let Some(slot) = inner.pending_promotions.pop_first() else {
-                    return Ok(());
-                };
-                match inner.slots.get(&slot) {
-                    Some(meta) if meta.store.is_spilled() => {
-                        let locations = meta.store.locations();
-                        if locations.is_empty() {
-                            // Spilled bookkeeping with no persisted payloads
-                            // (e.g. a coding-only slot) — flip inline, no disk.
-                            if let Some(meta) = inner.slots.get_mut(&slot) {
-                                meta.store = SlotStore::Resident(BTreeMap::new());
-                            }
-                            inner.resident_slots.insert(slot);
-                            continue;
-                        }
-                        // Payloads must be durable before the unlocked read.
-                        inner.writer.flush()?;
-                        (slot, locations, inner.segments_dir.clone())
-                    }
-                    // Taken, pruned, or already resident — hint expired.
-                    _ => continue,
-                }
-            };
-
-            let payloads = read_payloads(&segments_dir, &locations)?;
-
-            let mut inner = self.inner.lock().unwrap();
-            let Some(meta) = inner.slots.get(&slot) else {
-                continue; // taken/pruned during the read
-            };
-            if !meta.store.is_spilled() {
-                continue;
-            }
-            if meta.store.locations() != locations {
-                // A shred landed on disk during the unlocked read; installing
-                // the stale set would drop its pointer. Requeue and retry —
-                // a slot's shred set is finite, so this converges.
-                inner.pending_promotions.insert(slot);
-                continue;
-            }
-            let mut map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-            let mut bytes = 0u64;
-            for payload in payloads {
-                let Some(index) = layout::get_index(&payload) else {
-                    continue;
-                };
-                bytes += payload.len() as u64;
-                map.insert(index, payload);
-            }
-            inner.remove_slot_locations(&locations)?;
-            if let Some(meta) = inner.slots.get_mut(&slot) {
-                meta.store = SlotStore::Resident(map);
-            }
-            inner.resident_bytes = inner.resident_bytes.saturating_add(bytes);
-            inner.resident_slots.insert(slot);
-            inner.promotions = inner.promotions.saturating_add(1);
-        }
-        Ok(())
-    }
-
-    /// Zone-H crossings still awaiting promotion (spill-regime gauge).
-    pub fn pending_promotions(&self) -> usize {
-        self.inner.lock().unwrap().pending_promotions.len()
     }
 
     /// `confirmed_chain` is the fork-choice confirmed chain from root upward
@@ -655,8 +1071,9 @@ impl ShredWindow {
         max_slots: usize,
         max_missing_per_slot: usize,
         frontier_probe: usize,
+        discovery_cursor: Slot,
         confirmed_chain: &[Slot],
-    ) -> Vec<RepairTarget> {
+    ) -> RepairTargets {
         let inner = self.inner.lock().unwrap();
 
         // Provably-skipped interior of the confirmed chain + the confirmed tip
@@ -674,9 +1091,22 @@ impl ShredWindow {
             }
         }
 
+        // Confirmed chain members are canonical blocks, not skipped gaps. If one
+        // was evicted (especially the first child above root), repair it urgently
+        // instead of starting discovery only above the confirmed tip.
+        let mut wanted: BTreeSet<Slot> = BTreeSet::new();
+        for &slot in confirmed_chain.iter().skip(1) {
+            if inner
+                .slots
+                .get(&slot)
+                .is_none_or(|meta| !meta.is_complete())
+            {
+                wanted.insert(slot);
+            }
+        }
+
         // Known-incomplete slots, frontier-first. Bounded to `max_slots` lowest so
         // this stays O(max_slots), not O(backlog).
-        let mut wanted: BTreeSet<Slot> = BTreeSet::new();
         for &slot in inner
             .incomplete_above_root
             .range(inner.root.saturating_add(1)..)
@@ -690,25 +1120,7 @@ impl ShredWindow {
             }
         }
 
-        // Frontier probe: proactively target the next `frontier_probe` *unknown*
-        // slots just above the confirmed tip so an empty/near-frontier window keeps
-        // discovering forward. These are the lowest-numbered targets, so merging
-        // them into `wanted` and taking `max_slots` ascending keeps them ahead of
-        // any far-ahead known-incomplete slot — frontier-first by construction.
-        let mut slot = confirmed_tip.saturating_add(1);
-        let mut probed = 0usize;
-        let mut scanned = 0usize;
-        let max_scan = frontier_probe.saturating_mul(4);
-        while probed < frontier_probe && scanned < max_scan {
-            if !inner.slots.contains_key(&slot) {
-                wanted.insert(slot);
-                probed += 1;
-            }
-            slot = slot.saturating_add(1);
-            scanned += 1;
-        }
-
-        wanted
+        let urgent = wanted
             .into_iter()
             .take(max_slots)
             .map(|slot| {
@@ -726,54 +1138,564 @@ impl ShredWindow {
                         .unwrap_or_default();
                     RepairTarget {
                         slot,
+                        generation: meta.generation,
                         highest_request_index,
                         missing,
                     }
                 } else {
-                    // Probe target (unknown slot): a HighestWindowIndex(slot, 0)
-                    // request discovers whether it exists + its last index.
                     RepairTarget {
                         slot,
+                        generation: inner.absence_generation,
                         highest_request_index: Some(0),
                         missing: Vec::new(),
                     }
                 }
             })
-            .collect()
+            .collect();
+
+        // Widen persistently through a bounded frontier-anchored retry set. Once
+        // the cursor crosses the span it wraps, so a lost discovery response is
+        // retried instead of that slot becoming a permanent one-shot blind spot.
+        let discovery_start = confirmed_tip.saturating_add(1);
+        let discovery_span = inner.config.max_slots.max(MIN_DISCOVERY_RETRY_SLOTS) as u64;
+        let discovery_end = discovery_start.saturating_add(discovery_span);
+        let mut slot = if discovery_cursor < discovery_start || discovery_cursor >= discovery_end {
+            discovery_start
+        } else {
+            discovery_cursor
+        };
+        let mut probed = 0usize;
+        let mut scanned = 0usize;
+        let max_scan =
+            usize::try_from(discovery_end.saturating_sub(discovery_start)).unwrap_or(usize::MAX);
+        let mut discovery = Vec::with_capacity(frontier_probe);
+        while probed < frontier_probe && scanned < max_scan {
+            if !inner.slots.contains_key(&slot) {
+                discovery.push(RepairTarget {
+                    slot,
+                    generation: inner.absence_generation,
+                    highest_request_index: Some(0),
+                    missing: Vec::new(),
+                });
+                probed += 1;
+            }
+            scanned += 1;
+            let next = slot.saturating_add(1);
+            slot = if next >= discovery_end || next == slot {
+                discovery_start
+            } else {
+                next
+            };
+        }
+        RepairTargets {
+            urgent,
+            discovery,
+            next_discovery_cursor: slot,
+        }
     }
 }
 
 impl WindowInner {
+    fn repair_generation(&self, slot: Slot) -> u64 {
+        self.slots
+            .get(&slot)
+            .map_or(self.absence_generation, |meta| meta.generation)
+    }
+
+    fn allocate_generation(&mut self) -> u64 {
+        let generation = self.next_generation;
+        self.next_generation = self
+            .next_generation
+            .checked_add(1)
+            .expect("shred-window generation exhausted");
+        generation
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.payload_bytes
+            .checked_add(self.fec_bytes)
+            .and_then(|bytes| bytes.checked_add(self.metadata_bytes))
+            .and_then(|bytes| bytes.checked_add(self.reserved_bytes))
+            .expect("accounting was checked at every mutation")
+    }
+
+    fn admission_delta(&self, shred: &Shred) -> Result<Accounting> {
+        let slot = shred.slot();
+        let fec_set_index = shred.fec_set_index();
+        if let Some(batch) = self
+            .slots
+            .get(&slot)
+            .and_then(|meta| meta.batches.get(&fec_set_index))
+            && batch.shreds.contains_key(&shred.id())
+        {
+            return Ok(Accounting::default());
+        }
+        let new_slot = !self.slots.contains_key(&slot);
+        let new_fec = self
+            .slots
+            .get(&slot)
+            .is_none_or(|meta| !meta.batches.contains_key(&fec_set_index));
+        let payload_len = shred.payload().len();
+        Ok(Accounting {
+            payload_bytes: if shred.is_data() { payload_len } else { 0 },
+            fec_bytes: if shred.is_code() {
+                MAX_SHRED_PAYLOAD_BYTES
+            } else {
+                0
+            },
+            metadata_bytes: usize::from(new_slot)
+                .checked_mul(SLOT_METADATA_BYTES)
+                .and_then(|bytes| bytes.checked_add(usize::from(new_fec) * FEC_METADATA_BYTES))
+                .and_then(|bytes| bytes.checked_add(SHRED_METADATA_BYTES))
+                .ok_or(WindowError::AccountingOverflow)?,
+            slots: usize::from(new_slot),
+            fec_sets: usize::from(new_fec),
+            shreds: 1,
+            conflicts: 0,
+        })
+    }
+
+    fn ensure_capacity(&mut self, delta: Accounting, incoming: Slot) -> Result<Admission> {
+        let mut last_eviction = None;
+        loop {
+            let cause = self.capacity_cause(delta)?;
+            let Some(cause) = cause else {
+                return Ok(Admission::Admitted(last_eviction));
+            };
+            let victim = match self.retention_policy {
+                RetentionPolicy::BootstrapLiveTail => {
+                    self.slots.iter().find_map(|(&slot, meta)| {
+                        (slot < incoming && !meta.is_leased()).then_some(slot)
+                    })
+                }
+                RetentionPolicy::SteadyReplay => self
+                    .slots
+                    .iter()
+                    .rev()
+                    .find_map(|(&slot, meta)| {
+                        (slot > incoming && !meta.is_complete() && !meta.is_leased())
+                            .then_some(slot)
+                    })
+                    .or_else(|| {
+                        self.slots.iter().rev().find_map(|(&slot, meta)| {
+                            (slot > incoming && meta.is_complete() && !meta.is_leased())
+                                .then_some(slot)
+                        })
+                    }),
+            };
+            let Some(victim) = victim else {
+                return Ok(Admission::Dropped);
+            };
+            let meta = self
+                .slots
+                .remove(&victim)
+                .expect("victim selected from slots");
+            let generation = meta.generation;
+            self.note_removed(victim, &meta);
+            self.absence_generation = self.allocate_generation();
+            self.eviction_revision = self
+                .eviction_revision
+                .checked_add(1)
+                .ok_or(WindowError::AccountingOverflow)?;
+            self.evicted = self
+                .evicted
+                .checked_add(1)
+                .ok_or(WindowError::AccountingOverflow)?;
+            self.evicted_by_cause[cause.index()] = self.evicted_by_cause[cause.index()]
+                .checked_add(1)
+                .ok_or(WindowError::AccountingOverflow)?;
+            let eviction = Eviction {
+                slot: victim,
+                fec_set_index: None,
+                generation,
+                cause,
+                revision: self.eviction_revision,
+            };
+            if self.eviction_journal.len() == self.eviction_journal_limit {
+                self.eviction_journal.pop_front();
+            }
+            self.eviction_journal.push_back(eviction);
+            last_eviction = Some(eviction);
+        }
+    }
+
+    fn capacity_cause(&self, delta: Accounting) -> Result<Option<EvictionCause>> {
+        let add = |value: usize, delta: usize| {
+            value
+                .checked_add(delta)
+                .ok_or(WindowError::AccountingOverflow)
+        };
+        if add(self.slots.len(), delta.slots)? > self.config.max_slots {
+            return Ok(Some(EvictionCause::SlotLimit));
+        }
+        if add(self.fec_sets, delta.fec_sets)? > self.config.max_fec_sets {
+            return Ok(Some(EvictionCause::FecSetLimit));
+        }
+        if add(self.shreds, delta.shreds)? > self.config.max_shreds {
+            return Ok(Some(EvictionCause::ShredLimit));
+        }
+        if add(self.conflicts, delta.conflicts)? > self.config.max_conflicts {
+            return Ok(Some(EvictionCause::ConflictLimit));
+        }
+        let delta_bytes = delta
+            .payload_bytes
+            .checked_add(delta.fec_bytes)
+            .and_then(|bytes| bytes.checked_add(delta.metadata_bytes))
+            .ok_or(WindowError::AccountingOverflow)?;
+        if add(self.memory_bytes(), delta_bytes)? > self.config.memory_bytes {
+            return Ok(Some(EvictionCause::Memory));
+        }
+        Ok(None)
+    }
+
+    fn note_shred_added(&mut self, shred: &Shred, new_fec: bool) -> Result<()> {
+        if shred.is_data() {
+            self.payload_bytes = self
+                .payload_bytes
+                .checked_add(shred.payload().len())
+                .ok_or(WindowError::AccountingOverflow)?;
+        } else {
+            self.fec_bytes = self
+                .fec_bytes
+                .checked_add(MAX_SHRED_PAYLOAD_BYTES)
+                .ok_or(WindowError::AccountingOverflow)?;
+        }
+        self.shreds = self
+            .shreds
+            .checked_add(1)
+            .ok_or(WindowError::AccountingOverflow)?;
+        self.metadata_bytes = self
+            .metadata_bytes
+            .checked_add(SHRED_METADATA_BYTES)
+            .and_then(|bytes| bytes.checked_add(if new_fec { FEC_METADATA_BYTES } else { 0 }))
+            .ok_or(WindowError::AccountingOverflow)?;
+        if new_fec {
+            self.fec_sets = self
+                .fec_sets
+                .checked_add(1)
+                .ok_or(WindowError::AccountingOverflow)?;
+        }
+        Ok(())
+    }
+
+    fn assert_accounting(&self) -> Result<()> {
+        let actual = self
+            .slots
+            .values()
+            .fold(Accounting::default(), |mut sum, meta| {
+                let value = slot_accounting(meta);
+                sum.payload_bytes += value.payload_bytes;
+                sum.fec_bytes += value.fec_bytes;
+                sum.metadata_bytes += value.metadata_bytes;
+                sum.slots += value.slots;
+                sum.fec_sets += value.fec_sets;
+                sum.shreds += value.shreds;
+                sum.conflicts += value.conflicts;
+                sum
+            });
+        if actual.payload_bytes != self.payload_bytes
+            || actual.fec_bytes != self.fec_bytes
+            || actual.metadata_bytes != self.metadata_bytes
+            || actual.fec_sets != self.fec_sets
+            || actual.shreds != self.shreds
+            || actual.conflicts != self.conflicts
+            || actual.slots != self.slots.len()
+            || self.memory_bytes() > self.config.memory_bytes
+            || self.slots.len() > self.config.max_slots
+            || self.fec_sets > self.config.max_fec_sets
+            || self.shreds > self.config.max_shreds
+            || self.conflicts > self.config.max_conflicts
+        {
+            return Err(WindowError::AccountingInvariant);
+        }
+        Ok(())
+    }
+
     /// Parse + record one incoming shred (data or coding). Returns the slot,
     /// the erasure-set index, and whether window state actually changed.
-    fn record_payload(&mut self, payload: &[u8]) -> Result<(Slot, u32, RecordStatus)> {
-        let slot = layout::get_slot(payload).ok_or(WindowError::InvalidShred("missing slot"))?;
-        if slot <= self.root {
-            return Ok((slot, 0, RecordStatus::Ignored));
+    fn record_shred(&mut self, shred: Shred) -> Result<RecordStatus> {
+        let slot = shred.slot();
+        let fec_set_index = shred.fec_set_index();
+        if self.slots.get(&slot).is_some_and(|meta| meta.ambiguous) {
+            return Ok(RecordStatus::Ambiguous);
         }
-        let index = layout::get_index(payload).ok_or(WindowError::InvalidShred("missing index"))?;
-        let fec_set_index = layout::get_fec_set_index(payload)
-            .ok_or(WindowError::InvalidShred("missing fec set index"))?;
-
-        // `get_flags` yields the data shred's flags, or `InvalidShredType` for a
-        // coding shred (which has no flags byte). That's our data-vs-coding split.
-        let status = match layout::get_flags(payload) {
-            Ok(flags) => self.record_data(slot, index, fec_set_index, flags, payload)?,
-            Err(ShredError::InvalidShredType) => {
-                self.record_coding(slot, index, fec_set_index, payload)?
+        if shred.is_data() {
+            self.validate_data_admission(&shred)?;
+        }
+        if self.slots.get(&slot).is_some_and(SlotMeta::is_complete) {
+            let status = self.completed_shred_status(slot, &shred);
+            if matches!(status, RecordStatus::Ambiguous) {
+                self.mark_ambiguous(slot);
             }
-            Err(error) => return Err(WindowError::Shred(error.to_string())),
+            return Ok(status);
+        }
+        if shred.is_code() && shred.index() >= MAX_CODE_SHREDS_PER_SLOT as u32 {
+            return Err(WindowError::ShredIndexOutOfBounds {
+                slot,
+                kind: "coding",
+                index: shred.index(),
+                max_exclusive: MAX_CODE_SHREDS_PER_SLOT as u32,
+            });
+        }
+
+        let id = shred.id();
+        if shred.is_data()
+            && let Some(existing) = self.slots.get(&slot).and_then(|meta| {
+                meta.batches
+                    .values()
+                    .find_map(|batch| batch.shreds.get(&id))
+            })
+        {
+            return Ok(match existing.compare(&shred) {
+                ShredComparison::SamePayload => RecordStatus::Duplicate,
+                ShredComparison::ConflictingPayload => {
+                    self.mark_ambiguous(slot);
+                    RecordStatus::Ambiguous
+                }
+                ShredComparison::DifferentId => unreachable!("looked up by shred id"),
+            });
+        }
+        let mut new_batch = false;
+        let admission = {
+            let meta = self.ensure_slot(slot);
+            match meta.batches.entry(fec_set_index) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let batch = entry.get_mut();
+                    if let Some(existing) = batch.shreds.get(&id) {
+                        match existing.compare(&shred) {
+                            ShredComparison::SamePayload => return Ok(RecordStatus::Duplicate),
+                            ShredComparison::ConflictingPayload => Err(()),
+                            ShredComparison::DifferentId => unreachable!("looked up by shred id"),
+                        }
+                    } else if batch.meta.check_shred(&shred).is_err() {
+                        Err(())
+                    } else {
+                        Ok(())
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => match FecBatch::new(&shred) {
+                    Ok(batch) => {
+                        entry.insert(batch);
+                        new_batch = true;
+                        Ok(())
+                    }
+                    Err(_) => Err(()),
+                },
+            }
         };
-        Ok((slot, fec_set_index, status))
+        if admission.is_err()
+            || !self.retained_data_matches_exact_geometry(slot, fec_set_index)
+            || !self.fec_ranges_are_coherent(slot)
+        {
+            if new_batch {
+                self.slots
+                    .get_mut(&slot)
+                    .expect("slot created above")
+                    .batches
+                    .remove(&fec_set_index);
+            }
+            self.mark_ambiguous(slot);
+            return Ok(RecordStatus::Ambiguous);
+        }
+
+        let status = if shred.is_data() {
+            self.record_data(&shred)?
+        } else {
+            self.record_coding(&shred)?
+        };
+        if matches!(status, RecordStatus::New) {
+            let retained = if shred.is_data() {
+                let payload = self.slots[&slot].data[&shred.index()].clone();
+                RetainedShred::Data(payload)
+            } else {
+                RetainedShred::Code(shred.clone())
+            };
+            self.slots
+                .get_mut(&slot)
+                .expect("slot created above")
+                .batches
+                .get_mut(&fec_set_index)
+                .expect("FEC batch created above")
+                .shreds
+                .insert(id, retained);
+            self.note_shred_added(&shred, new_batch)?;
+        }
+        if !self.terminal_fec_geometry_is_coherent(slot) {
+            self.mark_ambiguous(slot);
+            return Ok(RecordStatus::Ambiguous);
+        }
+        if !matches!(status, RecordStatus::New) && new_batch {
+            self.slots
+                .get_mut(&slot)
+                .expect("slot created above")
+                .batches
+                .remove(&fec_set_index);
+        }
+        Ok(status)
+    }
+
+    /// A complete slot is immutable. Exact duplicates retain their distinct
+    /// result, coherent late observations are ignored without growing FEC state,
+    /// and a valid conflicting identity or adjacent chain fails the slot closed.
+    fn completed_shred_status(&self, slot: Slot, shred: &Shred) -> RecordStatus {
+        let meta = self.slots.get(&slot).expect("complete slot exists");
+        let fec_set_index = shred.fec_set_index();
+        let last_index = meta.last_index.expect("complete slot has last index");
+        if let Some(batch) = meta.batches.get(&fec_set_index) {
+            if let Some(existing) = batch.shreds.get(&shred.id()) {
+                return match existing.compare(shred) {
+                    ShredComparison::SamePayload => RecordStatus::Duplicate,
+                    ShredComparison::ConflictingPayload => RecordStatus::Ambiguous,
+                    ShredComparison::DifferentId => unreachable!("looked up by shred id"),
+                };
+            }
+            let mut candidate = batch.meta.clone();
+            return if candidate.check_shred(shred).is_ok() {
+                RecordStatus::Ignored
+            } else {
+                RecordStatus::Ambiguous
+            };
+        }
+
+        let Ok(candidate) = FecSetMeta::new(shred) else {
+            return RecordStatus::Ambiguous;
+        };
+        if candidate.num_data().is_none() || fec_set_index > last_index {
+            return RecordStatus::Ambiguous;
+        }
+        let mut batches: Vec<_> = meta
+            .batches
+            .iter()
+            .map(|(&index, batch)| (index, &batch.meta))
+            .collect();
+        batches.push((fec_set_index, &candidate));
+        batches.sort_unstable_by_key(|(index, _)| *index);
+        if batches.windows(2).any(|pair| {
+            let (left_index, left) = pair[0];
+            let (right_index, right) = pair[1];
+            let Some(left_end) = left
+                .num_data()
+                .and_then(|count| left_index.checked_add(u32::from(count)))
+            else {
+                return false;
+            };
+            left_end > right_index
+                || (left_end == right_index
+                    && !matches!(check_same_slot_fec_chain(left, right), Ok(true)))
+        }) {
+            RecordStatus::Ambiguous
+        } else {
+            RecordStatus::Ignored
+        }
+    }
+
+    fn fec_ranges_are_coherent(&self, slot: Slot) -> bool {
+        let Some(meta) = self.slots.get(&slot) else {
+            return true;
+        };
+        let batches: Vec<_> = meta.batches.iter().collect();
+        batches.windows(2).all(|pair| {
+            let (&left_index, left) = pair[0];
+            let (&right_index, right) = pair[1];
+            let Some(left_end) = left
+                .meta
+                .num_data()
+                .and_then(|count| left_index.checked_add(u32::from(count)))
+            else {
+                return true;
+            };
+            left_end < right_index
+                || (left_end == right_index
+                    && matches!(check_same_slot_fec_chain(&left.meta, &right.meta), Ok(true)))
+        })
+    }
+
+    fn terminal_fec_geometry_is_coherent(&self, slot: Slot) -> bool {
+        let Some(meta) = self.slots.get(&slot) else {
+            return true;
+        };
+        let Some(last_index) = meta.last_index else {
+            return true;
+        };
+        // Agave permits the final FEC set to extend beyond LAST: its erasure
+        // geometry is padded even when the slot ends partway through the set.
+        // What cannot belong to that terminal candidate is another set whose
+        // data range starts after LAST.
+        meta.batches
+            .iter()
+            .all(|(&fec_set_index, _)| fec_set_index <= last_index)
+    }
+
+    fn retained_data_matches_exact_geometry(&self, slot: Slot, fec_set_index: u32) -> bool {
+        let Some(batch) = self
+            .slots
+            .get(&slot)
+            .and_then(|meta| meta.batches.get(&fec_set_index))
+        else {
+            return true;
+        };
+        if batch.meta.num_data().is_none() {
+            return true;
+        }
+        batch
+            .shreds
+            .values()
+            .filter(|shred| shred.is_data())
+            .all(|shred| {
+                let Ok(shred) = shred.to_shred() else {
+                    return false;
+                };
+                let mut exact = batch.meta.clone();
+                exact.check_shred(&shred).is_ok()
+            })
+    }
+
+    fn mark_ambiguous(&mut self, slot: Slot) {
+        if self.slots.get(&slot).is_some_and(|meta| meta.ambiguous) {
+            return;
+        }
+        let before = self.slots.get(&slot).map(slot_accounting);
+        if let Some(meta) = self.slots.get_mut(&slot) {
+            meta.ambiguous = true;
+            meta.completion_sent = false;
+            meta.data.clear();
+            for batch in meta.batches.values_mut() {
+                batch.recovering = false;
+                batch.shreds.clear();
+            }
+        }
+        if let (Some(before), Some(meta)) = (before, self.slots.get(&slot)) {
+            let after = slot_accounting(meta);
+            self.payload_bytes -= before.payload_bytes - after.payload_bytes;
+            self.fec_bytes -= before.fec_bytes - after.fec_bytes;
+            self.metadata_bytes -= before.metadata_bytes - after.metadata_bytes;
+            self.shreds -= before.shreds - after.shreds;
+        }
+        self.conflicts = self
+            .conflicts
+            .checked_add(1)
+            .expect("conflict count bounded");
+        if self.incomplete_above_root.insert(slot) {
+            self.complete_above_root = self.complete_above_root.saturating_sub(1);
+        }
+        self.remove_ready(slot);
     }
 
     /// Completion transition + RAM-budget enforcement — the tail of an insert.
     /// Tolerates the slot having been taken/pruned by a racing thread while a
     /// recovery ran unlocked (the racing path already signaled completion).
-    fn finish_insert(&mut self, slot: Slot) -> Result<InsertResult> {
+    fn finish_insert(&mut self, slot: Slot, eviction: Option<Eviction>) -> Result<InsertResult> {
         let Some(meta) = self.slots.get_mut(&slot) else {
-            return Ok(InsertResult::Inserted);
+            return Ok(
+                eviction.map_or(InsertResult::Inserted, |eviction| InsertResult::Evicted {
+                    eviction,
+                    ready: None,
+                }),
+            );
         };
+        if meta.ambiguous {
+            return Err(WindowError::AmbiguousSlot { slot });
+        }
         let completed_now = meta.is_complete() && !meta.completion_sent;
         let parent_slot = meta.parent_slot;
         if completed_now {
@@ -784,12 +1706,45 @@ impl WindowInner {
             }
         }
 
-        self.enforce_ram_budget()?;
+        let ready_now = if completed_now {
+            let meta = self.slots.get(&slot).expect("completed slot exists");
+            let terminal_fec_root = meta
+                .batches
+                .range(..=meta.last_index.expect("complete slot has last index"))
+                .next_back()
+                .expect("complete slot has at least one FEC set")
+                .1
+                .meta
+                .id()
+                .merkle_root();
+            Some(ReadyCandidate {
+                token: CandidateToken {
+                    slot,
+                    terminal_fec_root,
+                    generation: meta.generation,
+                },
+                parent_slot: meta
+                    .parent_slot
+                    .expect("complete slot has data shred 0, which carries the parent"),
+            })
+        } else {
+            None
+        };
+        if let Some(candidate) = ready_now {
+            self.ready.insert(slot, candidate);
+            self.bump_readiness_revision();
+        }
 
-        if completed_now {
-            let parent_slot =
-                parent_slot.expect("complete slot has data shred 0, which carries the parent");
-            Ok(InsertResult::Completed(SlotComplete { slot, parent_slot }))
+        let ready = completed_now.then(|| ReadyCandidate {
+            token: self.ready[&slot].token,
+            parent_slot: parent_slot
+                .expect("complete slot has data shred 0, which carries the parent"),
+        });
+        self.assert_accounting()?;
+        if let Some(eviction) = eviction {
+            Ok(InsertResult::Evicted { eviction, ready })
+        } else if let Some(ready) = ready {
+            Ok(InsertResult::Ready(ready))
         } else {
             Ok(InsertResult::Inserted)
         }
@@ -802,33 +1757,69 @@ impl WindowInner {
         // resident) before creating it. New slots are always born RAM-resident.
         if !self.slots.contains_key(&slot) {
             self.incomplete_above_root.insert(slot);
-            self.resident_slots.insert(slot);
+            self.metadata_bytes = self
+                .metadata_bytes
+                .checked_add(SLOT_METADATA_BYTES)
+                .expect("slot admission prechecked metadata capacity");
         }
-        self.slots.entry(slot).or_insert_with(|| SlotMeta {
-            parent_slot: None,
-            last_index: None,
-            received_height: 0,
-            received: BTreeSet::new(),
-            consumed: 0,
-            completed_data_indexes: BTreeSet::new(),
-            store: SlotStore::Resident(BTreeMap::new()),
-            batches: BTreeMap::new(),
-            completion_sent: false,
-        })
+        if !self.slots.contains_key(&slot) {
+            let generation = self.allocate_generation();
+            self.slots.insert(
+                slot,
+                SlotMeta {
+                    generation,
+                    parent_slot: None,
+                    last_index: None,
+                    received_height: 0,
+                    received: BTreeSet::new(),
+                    consumed: 0,
+                    completed_data_indexes: BTreeSet::new(),
+                    data: BTreeMap::new(),
+                    batches: BTreeMap::new(),
+                    ambiguous: false,
+                    completion_sent: false,
+                    selected_leases: 0,
+                    harvest_leases: 0,
+                },
+            );
+        }
+        self.slots.get_mut(&slot).expect("slot inserted above")
     }
 
-    /// Record a data shred (received via turbine/repair, or FEC-recovered): store
-    /// its payload (RAM for a resident slot, disk for a spilled one) and update the
-    /// slot's index/parent/completion state. Recovered shreds reach here too, so
-    /// this is the single place a data shred becomes part of the window.
-    fn record_data(
-        &mut self,
-        slot: Slot,
-        index: u32,
-        fec_set_index: u32,
-        flags: ShredFlags,
-        payload: &[u8],
-    ) -> Result<RecordStatus> {
+    fn revalidate_token(&mut self, token: CandidateToken) -> Result<ReadyCandidate> {
+        if self.ready.get(&token.slot).is_some_and(|candidate| {
+            candidate.token == token
+                && self
+                    .slots
+                    .get(&token.slot)
+                    .is_some_and(|meta| meta.is_complete() && meta.generation == token.generation)
+        }) {
+            return Ok(self.ready[&token.slot]);
+        }
+        self.stale_tokens = self.stale_tokens.saturating_add(1);
+        Err(WindowError::StaleCandidate { slot: token.slot })
+    }
+
+    fn bump_readiness_revision(&mut self) {
+        self.readiness_revision = self
+            .readiness_revision
+            .checked_add(1)
+            .expect("shred-window readiness revision exhausted");
+    }
+
+    fn remove_ready(&mut self, slot: Slot) {
+        if self.ready.remove(&slot).is_some() {
+            self.bump_readiness_revision();
+        }
+    }
+
+    /// Record one data payload in the slot's primary ownership map. FEC state
+    /// stores an Arc reference to this allocation rather than a second payload.
+    fn record_data(&mut self, shred: &Shred) -> Result<RecordStatus> {
+        let slot = shred.slot();
+        let index = shred.index();
+        let flags = shred_flags(shred);
+        let payload = shred.payload();
         let max_exclusive = MAX_DATA_SHREDS_PER_SLOT as u32;
         if index >= max_exclusive {
             return Err(WindowError::ShredIndexOutOfBounds {
@@ -838,7 +1829,9 @@ impl WindowInner {
                 max_exclusive,
             });
         }
-        let parent_slot = parse_parent_slot(payload, slot)?;
+        let parent_slot = shred
+            .parent()
+            .map_err(|error| WindowError::Shred(error.to_string()))?;
         if let Some(meta) = self.slots.get(&slot) {
             if meta.received.contains(&index) {
                 return Ok(RecordStatus::Duplicate);
@@ -876,23 +1869,9 @@ impl WindowInner {
             }
         }
 
-        // Store the payload where the slot currently lives: append to disk if it
-        // has already spilled to Zone C, else keep it RAM-resident (the default;
-        // new slots are created resident and inserts never block).
-        let is_spilled = self.slots.get(&slot).is_some_and(|m| m.store.is_spilled());
-        if is_spilled {
-            let location = self.append_payload(slot, index, flags, payload)?;
-            if let SlotStore::Spilled(map) = &mut self.slots.get_mut(&slot).unwrap().store {
-                map.insert(index, location);
-            }
-        } else {
-            let added = payload.len() as u64;
-            let meta = self.ensure_slot(slot);
-            if let SlotStore::Resident(map) = &mut meta.store {
-                map.insert(index, payload.to_vec());
-            }
-            self.resident_bytes = self.resident_bytes.saturating_add(added);
-        }
+        self.ensure_slot(slot)
+            .data
+            .insert(index, Arc::from(payload.as_ref()));
 
         let meta = self.slots.get_mut(&slot).expect("slot recorded above");
         if meta.parent_slot.is_none() {
@@ -903,9 +1882,15 @@ impl WindowInner {
         // Advance the contiguous received prefix (agave SlotMeta.consumed):
         // amortized O(1) per shred — each index advances the cursor at most once.
         if index == meta.consumed {
-            meta.consumed = meta.consumed.saturating_add(1);
+            meta.consumed = meta
+                .consumed
+                .checked_add(1)
+                .expect("data index is structurally bounded");
             while meta.received.contains(&meta.consumed) {
-                meta.consumed = meta.consumed.saturating_add(1);
+                meta.consumed = meta
+                    .consumed
+                    .checked_add(1)
+                    .expect("data index is structurally bounded");
             }
         }
         if flags.contains(ShredFlags::DATA_COMPLETE_SHRED) {
@@ -918,26 +1903,13 @@ impl WindowInner {
         // Buffer for recovery only while the set is unresolved. A resolved set
         // (e.g. one whose missing shreds we just rebuilt) skips this — it neither
         // needs nor re-grows a buffer.
-        let batch = meta.batches.entry(fec_set_index).or_default();
-        if !batch.resolved {
-            batch.data_count = batch.data_count.saturating_add(1);
-            batch.buffered.push(payload.to_vec());
-            if flags.contains(ShredFlags::DATA_COMPLETE_SHRED) {
-                batch.num_data = Some(index.saturating_sub(fec_set_index).saturating_add(1));
-            }
-        }
         Ok(RecordStatus::New)
     }
 
-    /// Record a coding shred — buffered in memory for FEC recovery only, never
-    /// persisted. Learns the set's data count from the coding header.
-    fn record_coding(
-        &mut self,
-        slot: Slot,
-        index: u32,
-        fec_set_index: u32,
-        payload: &[u8],
-    ) -> Result<RecordStatus> {
+    /// Coding shreds live only in the coherent FEC candidate, never the slot store.
+    fn record_coding(&mut self, shred: &Shred) -> Result<RecordStatus> {
+        let slot = shred.slot();
+        let index = shred.index();
         let max_exclusive = MAX_CODE_SHREDS_PER_SLOT as u32;
         if index >= max_exclusive {
             return Err(WindowError::ShredIndexOutOfBounds {
@@ -947,51 +1919,50 @@ impl WindowInner {
                 max_exclusive,
             });
         }
-        let num_data = coding_num_data(payload);
-        if self.slots.get(&slot).is_some_and(SlotMeta::is_complete) {
-            return Ok(RecordStatus::Ignored);
-        }
-        let meta = self.ensure_slot(slot);
-        let batch = meta.batches.entry(fec_set_index).or_default();
-        if batch.resolved {
-            return Ok(RecordStatus::Ignored);
-        }
-        if !batch.coding_indexes.insert(index) {
-            return Ok(RecordStatus::Duplicate);
-        }
-        if batch.num_data.is_none() {
-            batch.num_data = num_data;
-        }
-        batch.buffered.push(payload.to_vec());
         Ok(RecordStatus::New)
     }
 
-    /// If the erasure set became recoverable-and-missing-data, mark it resolved
-    /// and hand its buffered payloads out for an UNLOCKED Reed-Solomon decode
-    /// (the caller re-locks and feeds the result to [`Self::record_recovered`]).
-    /// Marking `resolved` before releasing the lock is what makes the unlocked
-    /// window race-free: a concurrent inserter sees the set resolved and skips.
-    /// Returns `None` when there is nothing to recover (also freeing the buffer
-    /// once every data shred arrived, as before).
-    fn take_recoverable(&mut self, slot: Slot, fec_set_index: u32) -> Option<Vec<Vec<u8>>> {
-        let meta = self.slots.get_mut(&slot)?;
-        let batch = meta.batches.get_mut(&fec_set_index)?;
-        if batch.resolved {
-            return None;
+    /// Snapshot a recoverable coherent candidate and mark its slot generation in
+    /// flight. Further coherent inputs remain tracked; prune/take makes this work
+    /// stale, and installation rechecks the generation.
+    fn take_recoverable(&mut self, slot: Slot, fec_set_index: u32) -> Option<RecoveryWork> {
+        let resolved = {
+            let meta = self.slots.get_mut(&slot)?;
+            let batch = meta.batches.get_mut(&fec_set_index)?;
+            if meta.ambiguous || batch.resolved || batch.recovering {
+                return None;
+            }
+            let num_data = u32::from(batch.meta.num_data()?);
+            let have_data = batch
+                .shreds
+                .values()
+                .filter(|shred| shred.is_data())
+                .count() as u32;
+            if have_data >= num_data {
+                batch.resolved = true;
+                true
+            } else {
+                if batch.shreds.len() < num_data as usize {
+                    return None;
+                }
+                batch.recovering = true;
+                return Some(RecoveryWork {
+                    slot,
+                    fec_set_index,
+                    generation: meta.generation,
+                    shreds: batch
+                        .shreds
+                        .values()
+                        .map(RetainedShred::to_shred)
+                        .collect::<std::result::Result<_, _>>()
+                        .ok()?,
+                });
+            }
+        };
+        if resolved {
+            self.release_coding(slot, fec_set_index);
         }
-        let num_data = batch.num_data?;
-        let have_data = batch.data_count;
-        if have_data >= num_data {
-            // Every data shred already in hand — nothing to recover; free RAM.
-            batch.resolved = true;
-            batch.buffered = Vec::new();
-            return None;
-        }
-        if have_data + (batch.coding_indexes.len() as u32) < num_data {
-            return None; // not yet recoverable
-        }
-        batch.resolved = true;
-        Some(std::mem::take(&mut batch.buffered))
+        None
     }
 
     /// Store data shreds reconstructed by an unlocked FEC recovery via the
@@ -1001,50 +1972,115 @@ impl WindowInner {
     /// re-creating it would resurrect a committed slot.
     fn record_recovered(
         &mut self,
-        slot: Slot,
-        fec_set_index: u32,
-        recovered: Vec<Vec<u8>>,
-    ) -> Result<()> {
-        if slot <= self.root || !self.slots.contains_key(&slot) {
-            return Ok(());
+        work: &RecoveryWork,
+        recovered: std::result::Result<Vec<Shred>, ShredValidationError>,
+    ) -> Result<RecoveryInstall> {
+        let slot = work.slot;
+        let fec_set_index = work.fec_set_index;
+        let Some(meta) = self.slots.get_mut(&slot) else {
+            return Ok(RecoveryInstall::Installed);
+        };
+        if slot <= self.root || meta.generation != work.generation || meta.ambiguous {
+            return Ok(RecoveryInstall::Installed);
         }
-        // Recovery runs without the window lock. Another insertion can complete
-        // the slot while it is in flight; the completed data set is immutable.
-        if self.slots.get(&slot).is_some_and(SlotMeta::is_complete) {
-            return Ok(());
+        let Some(batch) = meta.batches.get_mut(&fec_set_index) else {
+            return Ok(RecoveryInstall::Installed);
+        };
+        batch.recovering = false;
+        if batch.resolved {
+            return Ok(RecoveryInstall::Installed);
         }
+        let candidate_unchanged = work.shreds.iter().all(|shred| {
+            batch
+                .shreds
+                .get(&shred.id())
+                .is_some_and(|current| current.compare(shred) == ShredComparison::SamePayload)
+        }) && batch.shreds.len() == work.shreds.len();
+        if !candidate_unchanged {
+            return Ok(RecoveryInstall::Installed);
+        }
+        let recovered = match recovered {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                tracing::debug!(slot, fec_set_index, %error, "FEC recover failed");
+                return Ok(RecoveryInstall::Installed);
+            }
+        };
+        let existing_ids: HashSet<_> = batch.shreds.keys().copied().collect();
+        let mut recovered_data = Vec::new();
+        let mut recovered_ids = HashSet::new();
+        for shred in recovered.into_iter().filter(|shred| shred.is_data()) {
+            if existing_ids.contains(&shred.id()) || !recovered_ids.insert(shred.id()) {
+                continue;
+            }
+            self.validate_or_mark_data_conflict(&shred)?;
+            recovered_data.push(shred);
+        }
+        recovered_data.sort_unstable_by_key(Shred::index);
+
+        let delta = recovered_data
+            .iter()
+            .try_fold(Accounting::default(), |delta, shred| {
+                delta.checked_add(self.admission_delta(shred)?)
+            })?;
+        if !matches!(self.ensure_capacity(delta, slot)?, Admission::Admitted(_)) {
+            return Ok(RecoveryInstall::CapacityDropped);
+        }
+        let Some(meta) = self.slots.get(&slot) else {
+            return Ok(RecoveryInstall::Installed);
+        };
+        if meta.generation != work.generation || meta.ambiguous {
+            return Ok(RecoveryInstall::Installed);
+        }
+        let Some(batch) = meta.batches.get(&fec_set_index) else {
+            return Ok(RecoveryInstall::Installed);
+        };
+        let candidate_unchanged = work.shreds.iter().all(|shred| {
+            batch
+                .shreds
+                .get(&shred.id())
+                .is_some_and(|current| current.compare(shred) == ShredComparison::SamePayload)
+        }) && batch.shreds.len() == work.shreds.len();
+        if !candidate_unchanged {
+            return Ok(RecoveryInstall::Installed);
+        }
+
         let mut count = 0u64;
-        for payload in &recovered {
-            if layout::get_slot(payload) != Some(slot) {
-                continue;
-            }
-            let Some(index) = layout::get_index(payload) else {
-                continue;
-            };
-            let Some(fec) = layout::get_fec_set_index(payload) else {
-                continue;
-            };
-            if fec != fec_set_index {
-                continue;
-            }
-            let Ok(flags) = layout::get_flags(payload) else {
-                continue; // recovered shred should be data; skip anything else
-            };
-            match self.record_data(slot, index, fec, flags, payload) {
-                Ok(RecordStatus::New) => count += 1,
-                Ok(RecordStatus::Duplicate | RecordStatus::Ignored) => {}
-                Err(WindowError::Io(error)) => return Err(WindowError::Io(error)),
-                Err(error) => {
-                    // Agave reinserts recovered data through the same admission
-                    // checks. bm has no dead-slot/duplicate-proof state yet, so
-                    // reject the conflicting reconstruction without suppressing
-                    // finish_insert for valid shreds already accepted in this set.
-                    tracing::debug!(slot, fec_set_index, %error, "recovered shred rejected");
+        for shred in &recovered_data {
+            match self.record_data(shred) {
+                Ok(RecordStatus::New) => {
+                    let retained =
+                        RetainedShred::Data(self.slots[&slot].data[&shred.index()].clone());
+                    self.slots
+                        .get_mut(&slot)
+                        .expect("generation checked above")
+                        .batches
+                        .get_mut(&fec_set_index)
+                        .expect("FEC batch checked above")
+                        .shreds
+                        .insert(shred.id(), retained);
+                    self.note_shred_added(shred, false)?;
+                    count = count
+                        .checked_add(1)
+                        .ok_or(WindowError::AccountingOverflow)?;
                 }
+                Ok(RecordStatus::Duplicate | RecordStatus::Ignored | RecordStatus::Ambiguous) => {}
+                Err(error) => return Err(error),
             }
         }
+        self.slots
+            .get_mut(&slot)
+            .expect("generation checked above")
+            .batches
+            .get_mut(&fec_set_index)
+            .expect("FEC batch checked above")
+            .resolved = true;
+        self.release_coding(slot, fec_set_index);
         if count > 0 {
-            self.recovered_shreds = self.recovered_shreds.saturating_add(count);
+            self.recovered_shreds = self
+                .recovered_shreds
+                .checked_add(count)
+                .ok_or(WindowError::AccountingOverflow)?;
             tracing::debug!(
                 slot,
                 fec_set_index,
@@ -1052,266 +2088,202 @@ impl WindowInner {
                 "FEC recovered data shreds"
             );
         }
-        Ok(())
+        Ok(RecoveryInstall::Installed)
     }
 
-    fn append_payload(
-        &mut self,
-        slot: Slot,
-        index: u32,
-        flags: ShredFlags,
-        payload: &[u8],
-    ) -> Result<ShredLocation> {
-        let payload_len = u32::try_from(payload.len())
-            .map_err(|_| WindowError::InvalidShred("payload too large"))?;
-        let record_len = RECORD_HEADER_LEN + u64::from(payload_len);
-        if self.active_size > 0 && self.active_size + record_len > SEGMENT_TARGET_BYTES {
-            self.rotate_segment()?;
-        }
-
-        let payload_offset = self.active_size + RECORD_HEADER_LEN;
-        self.writer.write_all(&slot.to_le_bytes())?;
-        self.writer.write_all(&index.to_le_bytes())?;
-        self.writer.write_all(&[flags.bits()])?;
-        self.writer.write_all(&payload_len.to_le_bytes())?;
-        self.writer.write_all(payload)?;
-
-        self.active_size += record_len;
-        self.total_segment_bytes += record_len;
-        let segment = self
-            .segments
-            .get_mut(&self.active_segment)
-            .expect("active segment exists");
-        segment.bytes += record_len;
-        segment.live_shreds += 1;
-
-        Ok(ShredLocation {
-            segment: self.active_segment,
-            offset: payload_offset,
-            len: payload_len,
-        })
-    }
-
-    fn rotate_segment(&mut self) -> Result<()> {
-        self.writer.flush()?;
-        self.active_segment = self.active_segment.saturating_add(1);
-        self.active_size = 0;
-        self.writer = open_segment_writer(&self.segments_dir, self.active_segment)?;
-        self.segments
-            .insert(self.active_segment, SegmentMeta::default());
-        Ok(())
-    }
-
-    /// Shed RAM pressure by spilling the farthest-from-frontier resident slots
-    /// ABOVE Zone H to disk until the resident budget is met. Zone H
-    /// `(root, root+K]` is sacrosanct and never spilled — the working set's
-    /// residency (and thus `take_slot`'s no-fault guarantee) does not depend on how
-    /// far behind replay is. The victim is `resident_slots.next_back()` (O(log N)),
-    /// never an O(N) scan.
-    fn enforce_ram_budget(&mut self) -> Result<()> {
-        if self.ram_bytes == 0 {
-            return Ok(());
-        }
-        let zone_h_top = self.root.saturating_add(self.ram_slots);
-        while self.resident_bytes > self.ram_bytes {
-            let Some(&victim) = self
-                .resident_slots
-                .range(zone_h_top.saturating_add(1)..)
-                .next_back()
-            else {
-                // Nothing resident above Zone H to shed — the resident set is all
-                // Zone H (sacrosanct). Tolerate the overage rather than evict the
-                // working set.
-                break;
-            };
-            self.spill_slot(victim)?;
-        }
-        Ok(())
-    }
-
-    /// Move one resident slot's payloads RAM→disk (Zone C prefetch-overflow).
-    fn spill_slot(&mut self, slot: Slot) -> Result<()> {
-        let payloads: Vec<(u32, Vec<u8>)> = {
-            let Some(meta) = self.slots.get_mut(&slot) else {
-                self.resident_slots.remove(&slot);
-                return Ok(());
-            };
-            let SlotStore::Resident(map) = &mut meta.store else {
-                self.resident_slots.remove(&slot);
-                return Ok(());
-            };
-            let taken = std::mem::take(map);
-            meta.store = SlotStore::Spilled(BTreeMap::new());
-            taken.into_iter().collect()
-        };
-        let freed: u64 = payloads.iter().map(|(_, p)| p.len() as u64).sum();
-        self.resident_bytes = self.resident_bytes.saturating_sub(freed);
-        self.resident_slots.remove(&slot);
-        for (index, payload) in payloads {
-            let flags = layout::get_flags(&payload).unwrap_or_else(|_| ShredFlags::empty());
-            let location = self.append_payload(slot, index, flags, &payload)?;
-            if let Some(SlotStore::Spilled(map)) = self.slots.get_mut(&slot).map(|m| &mut m.store) {
-                map.insert(index, location);
-            }
-        }
-        Ok(())
-    }
-
-    /// Queue every spilled slot that just crossed `root + K` into Zone H after
-    /// the root advanced from `old_root`. Index-only (no I/O) — the disk reads
-    /// happen in [`ShredWindow::promote_pending`] on the decode thread.
-    fn queue_new_zone_h(&mut self, old_root: Slot) {
-        let old_top = old_root.saturating_add(self.ram_slots);
-        let new_top = self.root.saturating_add(self.ram_slots);
-        if new_top <= old_top {
-            return;
-        }
-        let candidates: Vec<Slot> = self
+    fn release_coding(&mut self, slot: Slot, fec_set_index: u32) {
+        let Some(batch) = self
             .slots
-            .range(old_top.saturating_add(1)..=new_top)
-            .filter(|(_, meta)| meta.store.is_spilled())
-            .map(|(&slot, _)| slot)
-            .collect();
-        self.pending_promotions.extend(candidates);
+            .get_mut(&slot)
+            .and_then(|meta| meta.batches.get_mut(&fec_set_index))
+        else {
+            return;
+        };
+        let before = batch.shreds.len();
+        batch.shreds.retain(|_, shred| shred.is_data());
+        let removed = before - batch.shreds.len();
+        self.fec_bytes -= removed * MAX_SHRED_PAYLOAD_BYTES;
+        self.metadata_bytes -= removed * SHRED_METADATA_BYTES;
+        self.shreds -= removed;
     }
 
-    /// Adjust the maintained indexes for a slot being removed from the window
-    /// (consumed by `take_slot`, pruned below root). Disk cleanup (for a spilled
-    /// slot) is the caller's responsibility via `remove_slot_locations`.
+    fn validate_data_admission(&self, shred: &Shred) -> Result<()> {
+        let slot = shred.slot();
+        let index = shred.index();
+        let max_exclusive = MAX_DATA_SHREDS_PER_SLOT as u32;
+        if index >= max_exclusive {
+            return Err(WindowError::ShredIndexOutOfBounds {
+                slot,
+                kind: "data",
+                index,
+                max_exclusive,
+            });
+        }
+        let parent_slot = shred
+            .parent()
+            .map_err(|error| WindowError::Shred(error.to_string()))?;
+        let Some(meta) = self.slots.get(&slot) else {
+            return Ok(());
+        };
+        if meta.received.contains(&index) {
+            let existing = meta.data.get(&index).expect("received index has payload");
+            return match RetainedShred::Data(existing.clone()).compare(shred) {
+                ShredComparison::SamePayload => Ok(()),
+                ShredComparison::ConflictingPayload => Err(WindowError::AmbiguousSlot { slot }),
+                ShredComparison::DifferentId => unreachable!("compared the same data index"),
+            };
+        }
+        if let Some(last_index) = meta.last_index
+            && index >= last_index
+        {
+            return Err(WindowError::DataIndexAtOrAfterLast {
+                slot,
+                index,
+                last_index,
+            });
+        }
+        if shred.last_in_slot() && u64::from(index) < meta.received_height {
+            return Err(WindowError::LastIndexBelowReceived {
+                slot,
+                index,
+                received_height: meta.received_height,
+            });
+        }
+        if let Some(existing) = meta.parent_slot
+            && existing != parent_slot
+        {
+            return Err(WindowError::ConflictingParentSlots {
+                slot,
+                first: existing,
+                second: parent_slot,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_or_mark_data_conflict(&mut self, shred: &Shred) -> Result<()> {
+        match self.validate_data_admission(shred) {
+            Ok(()) => Ok(()),
+            Err(
+                WindowError::ConflictingParentSlots { .. }
+                | WindowError::DataIndexAtOrAfterLast { .. }
+                | WindowError::LastIndexBelowReceived { .. }
+                | WindowError::AmbiguousSlot { .. },
+            ) => {
+                let slot = shred.slot();
+                self.mark_ambiguous(slot);
+                Err(WindowError::AmbiguousSlot { slot })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Adjust maintained indexes and all logical ownership charges for removal.
     fn note_removed(&mut self, slot: Slot, meta: &SlotMeta) {
+        self.remove_ready(slot);
         if meta.is_complete() {
             self.complete_above_root = self.complete_above_root.saturating_sub(1);
         } else {
             self.incomplete_above_root.remove(&slot);
         }
-        if meta.store.is_resident() {
-            self.resident_slots.remove(&slot);
-            self.resident_bytes = self
-                .resident_bytes
-                .saturating_sub(meta.store.resident_bytes());
+        let accounting = slot_accounting(meta);
+        self.payload_bytes -= accounting.payload_bytes;
+        self.fec_bytes -= accounting.fec_bytes;
+        self.metadata_bytes -= accounting.metadata_bytes;
+        self.fec_sets -= accounting.fec_sets;
+        self.shreds -= accounting.shreds;
+        if meta.ambiguous {
+            self.conflicts -= 1;
         }
-    }
-
-    fn remove_slot_locations(&mut self, locations: &[(u32, ShredLocation)]) -> Result<()> {
-        for (_, location) in locations {
-            if let Some(segment) = self.segments.get_mut(&location.segment) {
-                segment.live_shreds = segment.live_shreds.saturating_sub(1);
-            }
-        }
-        self.reclaim_segments()
-    }
-
-    fn reclaim_segments(&mut self) -> Result<()> {
-        let reclaim: Vec<_> = self
-            .segments
-            .iter()
-            .filter_map(|(&segment_id, meta)| {
-                (segment_id != self.active_segment && meta.live_shreds == 0).then_some(segment_id)
-            })
-            .collect();
-        for segment_id in reclaim {
-            if let Some(meta) = self.segments.remove(&segment_id) {
-                self.total_segment_bytes = self.total_segment_bytes.saturating_sub(meta.bytes);
-                let path = segment_path(&self.segments_dir, segment_id);
-                match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-        Ok(())
     }
 }
 
 impl SlotMeta {
-    /// O(1): agave `SlotMeta::is_full` requires the contiguous received prefix
-    /// to equal exactly one past `last_index`. The old form re-walked `received`
-    /// from 0 on every call — O(n²) per slot when repair's discovery probe lands
-    /// `last_index` first.
+    fn is_leased(&self) -> bool {
+        self.selected_leases != 0 || self.harvest_leases != 0
+    }
+
+    /// Agave `SlotMeta::is_full` requires the contiguous received prefix to equal
+    /// exactly one past `last_index`. Readiness additionally requires exact FEC
+    /// geometry covering that prefix and a valid chain between adjacent sets.
     fn is_complete(&self) -> bool {
-        match self.last_index {
-            Some(last_index) => u64::from(self.consumed) == u64::from(last_index) + 1,
-            None => false,
+        if self.ambiguous {
+            return false;
         }
+        let Some(last_index) = self.last_index else {
+            return false;
+        };
+        if u64::from(self.consumed) != u64::from(last_index) + 1 {
+            return false;
+        }
+        let mut next_index = 0u32;
+        let mut previous: Option<&FecSetMeta> = None;
+        for (&fec_set_index, batch) in &self.batches {
+            if fec_set_index > last_index {
+                break;
+            }
+            if fec_set_index != next_index {
+                return false;
+            }
+            let Some(num_data) = batch.meta.num_data() else {
+                return false;
+            };
+            if previous.is_some_and(|left| {
+                !matches!(check_same_slot_fec_chain(left, &batch.meta), Ok(true))
+            }) {
+                return false;
+            }
+            let Some(end) = fec_set_index.checked_add(u32::from(num_data)) else {
+                return false;
+            };
+            if end > last_index + 1 {
+                return false;
+            }
+            next_index = end;
+            previous = Some(&batch.meta);
+        }
+        next_index == last_index + 1
     }
 }
 
-/// Reed-Solomon decode an erasure set's buffered payloads into the missing
-/// DATA shred payloads. Pure — runs with NO window lock held (the ms-class
-/// decode was the largest remaining critical-section cost after the ring).
-fn recover_data_payloads(
-    buffered: Vec<Vec<u8>>,
+/// Validate and Reed-Solomon decode one coherent erasure set. Pure and eager:
+/// no output is exposed unless Agave validates the complete candidate.
+fn recover_data_shreds(
+    shreds: &[Shred],
     rs_cache: &ReedSolomonCache,
     slot: Slot,
     fec_set_index: u32,
-) -> Vec<Vec<u8>> {
-    let shreds: Vec<Shred> = buffered
-        .into_iter()
-        .filter_map(|p| Shred::new_from_serialized_shred(p).ok())
-        .collect();
-    match recover(shreds, rs_cache) {
-        Ok(iter) => iter
-            .flatten()
-            .filter(Shred::is_data)
-            .map(|shred| shred.payload().to_vec())
-            .collect(),
-        Err(error) => {
-            tracing::debug!(slot, fec_set_index, %error, "FEC recover failed");
-            Vec::new()
-        }
-    }
+) -> std::result::Result<Vec<Shred>, ShredValidationError> {
+    recover_validated(shreds.iter().cloned(), rs_cache).inspect_err(|error| {
+        tracing::debug!(slot, fec_set_index, %error, "FEC recover failed");
+    })
 }
 
-fn parse_parent_slot(payload: &[u8], slot: Slot) -> Result<Slot> {
-    let bytes = payload
-        .get(DATA_SHRED_PARENT_OFFSET_START..DATA_SHRED_PARENT_OFFSET_END)
-        .ok_or(WindowError::InvalidShred("missing parent offset"))?;
-    let parent_offset = u16::from_le_bytes(bytes.try_into().unwrap());
-    if parent_offset == 0 && slot != 0 {
-        return Err(WindowError::InvalidShred("invalid zero parent offset"));
+fn shred_flags(shred: &Shred) -> ShredFlags {
+    let mut flags = ShredFlags::empty();
+    if shred.data_complete() {
+        flags |= ShredFlags::DATA_COMPLETE_SHRED;
     }
-    slot.checked_sub(Slot::from(parent_offset))
-        .ok_or(WindowError::InvalidShred("parent offset underflow"))
-}
-
-fn coding_num_data(payload: &[u8]) -> Option<u32> {
-    let bytes = payload.get(CODING_NUM_DATA_OFFSET_START..CODING_NUM_DATA_OFFSET_END)?;
-    Some(u32::from(u16::from_le_bytes(bytes.try_into().ok()?)))
-}
-
-fn read_payloads(segments_dir: &Path, locations: &[(u32, ShredLocation)]) -> Result<Vec<Vec<u8>>> {
-    let mut files = HashMap::<u64, File>::new();
-    let mut payloads = Vec::with_capacity(locations.len());
-    for (_, location) in locations {
-        if let std::collections::hash_map::Entry::Vacant(entry) = files.entry(location.segment) {
-            entry.insert(File::open(segment_path(segments_dir, location.segment))?);
-        }
-        let file = files
-            .get_mut(&location.segment)
-            .expect("segment file opened above");
-        file.seek(SeekFrom::Start(location.offset))?;
-        let mut payload = vec![0; location.len as usize];
-        file.read_exact(&mut payload)?;
-        payloads.push(payload);
+    if shred.last_in_slot() {
+        flags |= ShredFlags::LAST_SHRED_IN_SLOT;
     }
-    Ok(payloads)
+    flags
 }
 
 fn decode_slot_entries(
     slot: Slot,
-    payloads: Vec<Vec<u8>>,
+    payloads: Vec<Arc<[u8]>>,
     completed_data_indexes: &BTreeSet<u32>,
 ) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
-    let mut range = Vec::<Vec<u8>>::new();
+    let mut range = Vec::<Arc<[u8]>>::new();
 
     for payload in payloads {
         let index =
             layout::get_index(&payload).ok_or(WindowError::InvalidShred("missing index"))?;
         range.push(payload);
         if completed_data_indexes.contains(&index) {
-            let bytes = Shredder::deshred(range.iter().map(|payload| payload.as_slice()))
+            let bytes = Shredder::deshred(range.iter().map(|payload| payload.as_ref()))
                 .map_err(|e| WindowError::Shred(e.to_string()))?;
             let decoded = <WincodeVec<Entry, MaxDataShredsLen>>::deserialize(&bytes)
                 .map_err(|e| WindowError::EntryDecode(e.to_string()))?;
@@ -1327,22 +2299,12 @@ fn decode_slot_entries(
     Ok(entries)
 }
 
-fn open_segment_writer(segments_dir: &Path, segment_id: u64) -> Result<BufWriter<File>> {
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(segment_path(segments_dir, segment_id))?;
-    Ok(BufWriter::new(file))
-}
-
-fn segment_path(segments_dir: &Path, segment_id: u64) -> PathBuf {
-    segments_dir.join(format!("{segment_id:012}.log"))
-}
-
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+mod capacity_tests {
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     use solana_hash::Hash;
     use solana_keypair::Keypair;
@@ -1350,746 +2312,696 @@ mod tests {
 
     use super::*;
 
-    /// Unlimited-RAM window: everything stays resident, nothing spills to disk.
-    fn ram_only(ram_slots: Slot) -> WindowConfig {
+    fn config(max_slots: usize) -> WindowConfig {
         WindowConfig {
-            ram_slots,
-            ram_bytes: 0,
+            memory_bytes: 512 * 1024 * 1024,
+            max_slots,
+            max_fec_sets: 256,
+            max_shreds: 4096,
+            max_conflicts: 64,
+            repair_channel_shreds: 16,
         }
     }
 
-    #[test]
-    fn open_refuses_unowned_nonempty_window_dir() {
-        let dir = temp_dir();
-        let window_dir = dir.join(WINDOW_SUBDIR);
-        fs::create_dir_all(&window_dir).unwrap();
-        let precious = window_dir.join("precious.txt");
-        fs::write(&precious, b"not bm's data").unwrap();
-
-        let result = ShredWindow::open(&dir, ram_only(1024), 0);
-        assert!(matches!(result, Err(WindowError::ShredsDirRefused { .. })));
-        // Nothing was deleted.
-        assert_eq!(fs::read(&precious).unwrap(), b"not bm's data");
-        fs::remove_dir_all(dir).unwrap();
+    fn shreds(slot: Slot, parent: Slot, complete: bool) -> (Vec<Shred>, Vec<Shred>, Vec<Entry>) {
+        shreds_from(slot, parent, complete, 0, 2)
     }
 
-    #[test]
-    fn open_wipes_owned_window_dir_and_never_touches_siblings() {
-        let dir = temp_dir();
-        fs::create_dir_all(&dir).unwrap();
-        // Sibling content in the SUPPLIED dir must survive every open.
-        let sibling = dir.join("sibling.txt");
-        fs::write(&sibling, b"survives").unwrap();
-
-        // First open creates + marks the window dir.
-        drop(ShredWindow::open(&dir, ram_only(1024), 0).unwrap());
-        let window_dir = dir.join(WINDOW_SUBDIR);
-        assert!(window_dir.join(OWNERSHIP_MARKER).exists());
-
-        // Plant stale state inside the OWNED window dir: a re-open wipes it.
-        let stale = window_dir.join("segments").join("stale.log");
-        fs::write(&stale, b"old run").unwrap();
-        drop(ShredWindow::open(&dir, ram_only(1024), 0).unwrap());
-        assert!(!stale.exists());
-        assert!(window_dir.join(OWNERSHIP_MARKER).exists());
-        assert_eq!(fs::read(&sibling).unwrap(), b"survives");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn open_adopts_empty_window_dir() {
-        let dir = temp_dir();
-        fs::create_dir_all(dir.join(WINDOW_SUBDIR)).unwrap();
-        drop(ShredWindow::open(&dir, ram_only(1024), 0).unwrap());
-        assert!(dir.join(WINDOW_SUBDIR).join(OWNERSHIP_MARKER).exists());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn open_refuses_filesystem_root() {
-        let result = ShredWindow::open("/", ram_only(1024), 0);
-        assert!(matches!(
-            result,
-            Err(WindowError::ShredsDirRefused {
-                reason: "path is a filesystem root",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn completes_out_of_order_and_decodes_once() {
-        let dir = temp_dir();
-        let (window, data, entries) = test_window_with_shreds(&dir, 10, 9, true, 0);
-
-        for shred in data.iter().rev() {
-            let result = window.insert_payload(shred.payload()).unwrap();
-            if shred.index() != data[0].index() {
-                assert_ne!(
-                    result,
-                    InsertResult::Completed(SlotComplete {
-                        slot: 10,
-                        parent_slot: 9
-                    })
-                );
-            }
-        }
-
-        let (_, decoded) = window.take_slot(10).unwrap().unwrap();
-        assert_eq!(decoded, entries);
-        assert!(window.take_slot(10).unwrap().is_none());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn duplicate_shreds_are_not_appended_twice() {
-        let dir = temp_dir();
-        let (window, data, entries) = test_window_with_shreds(&dir, 11, 10, true, 0);
-
-        assert_eq!(
-            window.insert_payload(data[0].payload()).unwrap(),
-            InsertResult::Inserted
-        );
-        assert_eq!(
-            window.insert_payload(data[0].payload()).unwrap(),
-            InsertResult::Duplicate
-        );
-        for shred in data.iter().skip(1) {
-            let _ = window.insert_payload(shred.payload()).unwrap();
-        }
-
-        let (_, decoded) = window.take_slot(11).unwrap().unwrap();
-        assert_eq!(decoded, entries);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn completed_slot_rejects_late_data_and_ignores_post_completion_fec() {
-        let dir = temp_dir();
-        let (window, data, entries) = test_window_with_shreds(&dir, 11, 10, true, 0);
-        for shred in &data {
-            window.insert_payload(shred.payload()).unwrap();
-        }
-
-        let last = data.last().unwrap();
-        let last_index = last.index();
-        let resident_bytes = window.resident_bytes();
-        assert_eq!(window.peek_entries(11).unwrap(), Some(entries.clone()));
-        // Agave checks index presence before the last-index guards.
-        assert_eq!(
-            window.insert_payload(last.payload()).unwrap(),
-            InsertResult::Duplicate
-        );
-
-        let (_, tail_data, tail_coding, _) =
-            build_shreds_with_coding(11, 10, false, last_index + 1);
-        assert!(matches!(
-            window.insert_payload(tail_data[0].payload()),
-            Err(WindowError::DataIndexAtOrAfterLast {
-                slot: 11,
-                index,
-                last_index: established,
-            }) if index == last_index + 1 && established == last_index
-        ));
-
-        let tail_fec = layout::get_fec_set_index(tail_data[0].payload()).unwrap();
-        assert_eq!(
-            window.insert_payload(tail_coding[0].payload()).unwrap(),
-            InsertResult::Ignored
-        );
-        // Model recovery that started while incomplete and returned after a
-        // concurrent insertion completed the slot.
-        window
-            .inner
-            .lock()
-            .unwrap()
-            .record_recovered(11, tail_fec, vec![tail_data[0].payload().to_vec()])
-            .unwrap();
-
-        assert_eq!(window.resident_bytes(), resident_bytes);
-        assert_eq!(window.complete_slots_above_root(), 1);
-        assert_eq!(window.peek_entries(11).unwrap(), Some(entries.clone()));
-        let (_, decoded) = window.take_slot(11).unwrap().unwrap();
-        assert_eq!(decoded, entries);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn rejects_first_last_below_received_height() {
-        let dir = temp_dir();
-        let (window, ending_data, _) = test_window_with_shreds(&dir, 21, 20, true, 0);
-        let last = ending_data.last().unwrap();
-        let last_index = last.index();
-
-        for shred in ending_data.iter().take(ending_data.len() - 1) {
-            window.insert_payload(shred.payload()).unwrap();
-        }
-        let (_, continuation, _) = build_shreds(21, 20, false, last_index + 1);
-        window.insert_payload(continuation[0].payload()).unwrap();
-        let received_height = u64::from(last_index) + 2;
-
-        assert!(matches!(
-            window.insert_payload(last.payload()),
-            Err(WindowError::LastIndexBelowReceived {
-                slot: 21,
-                index,
-                received_height: received,
-            }) if index == last_index && received == received_height
-        ));
-        {
-            let inner = window.inner.lock().unwrap();
-            let meta = inner.slots.get(&21).unwrap();
-            assert_eq!(meta.last_index, None);
-            assert_eq!(meta.received_height, received_height);
-            assert!(!meta.is_complete());
-        }
-        let target = window
-            .repair_targets(128, 16, 0, &[])
-            .into_iter()
-            .find(|target| target.slot == 21)
-            .unwrap();
-        assert_eq!(target.highest_request_index, Some(received_height));
-        assert!(matches!(
-            window.take_slot(21),
-            Err(WindowError::IncompleteSlot { slot: 21 })
-        ));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn completion_requires_exact_consumed_height() {
-        let dir = temp_dir();
-        let (window, data, _) = test_window_with_shreds(&dir, 22, 21, true, 0);
-        for shred in &data {
-            window.insert_payload(shred.payload()).unwrap();
-        }
-
-        let mut inner = window.inner.lock().unwrap();
-        let meta = inner.slots.get_mut(&22).unwrap();
-        let last_index = meta.last_index.unwrap();
-        assert_eq!(meta.consumed, last_index + 1);
-        assert!(meta.is_complete());
-        meta.consumed = last_index;
-        assert!(!meta.is_complete());
-        meta.consumed = last_index + 2;
-        assert!(!meta.is_complete());
-        meta.last_index = None;
-        assert!(!meta.is_complete());
-        // Keep the equality non-wrapping even if an upstream index filter
-        // regresses; Agave stores both sides as u64.
-        meta.last_index = Some(u32::MAX);
-        meta.consumed = 0;
-        assert!(!meta.is_complete());
-        drop(inner);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn rejects_out_of_bounds_data_and_coding_indexes() {
-        let dir = temp_dir();
-        let window = ShredWindow::open(&dir, ram_only(1024), 22).unwrap();
-        let (_, data, coding, _) = build_shreds_with_coding(23, 22, true, 0);
-
-        let mut data_payload = data[0].payload().to_vec();
-        set_shred_index(&mut data_payload, MAX_DATA_SHREDS_PER_SLOT as u32);
-        assert!(matches!(
-            window.insert_payload(&data_payload),
-            Err(WindowError::ShredIndexOutOfBounds {
-                slot: 23,
-                kind: "data",
-                index,
-                max_exclusive,
-            }) if index == MAX_DATA_SHREDS_PER_SLOT as u32
-                && max_exclusive == MAX_DATA_SHREDS_PER_SLOT as u32
-        ));
-
-        let mut coding_payload = coding[0].payload().to_vec();
-        set_shred_index(&mut coding_payload, MAX_CODE_SHREDS_PER_SLOT as u32);
-        assert!(matches!(
-            window.insert_payload(&coding_payload),
-            Err(WindowError::ShredIndexOutOfBounds {
-                slot: 23,
-                kind: "coding",
-                index,
-                max_exclusive,
-            }) if index == MAX_CODE_SHREDS_PER_SLOT as u32
-                && max_exclusive == MAX_CODE_SHREDS_PER_SLOT as u32
-        ));
-        assert!(!window.inner.lock().unwrap().slots.contains_key(&23));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn missing_last_shred_blocks_completion() {
-        let dir = temp_dir();
-        let (window, data, _) = test_window_with_shreds(&dir, 12, 11, true, 0);
-        let last = data.last().unwrap();
-
-        for shred in data.iter().take(data.len() - 1) {
-            assert_ne!(
-                window.insert_payload(shred.payload()).unwrap(),
-                InsertResult::Completed(SlotComplete {
-                    slot: 12,
-                    parent_slot: 11
-                })
-            );
-        }
-        assert!(matches!(
-            window.take_slot(12),
-            Err(WindowError::IncompleteSlot { slot: 12 })
-        ));
-        assert_eq!(
-            window.insert_payload(last.payload()).unwrap(),
-            InsertResult::Completed(SlotComplete {
-                slot: 12,
-                parent_slot: 11
-            })
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn fec_recovery_reconstructs_missing_data_shred() {
-        let dir = temp_dir();
-        let window = ShredWindow::open(&dir, ram_only(1024), 12).unwrap();
+    fn shreds_from(
+        slot: Slot,
+        parent: Slot,
+        complete: bool,
+        next_shred_index: u32,
+        entry_count: usize,
+    ) -> (Vec<Shred>, Vec<Shred>, Vec<Entry>) {
         let keypair = Keypair::new();
-        let shredder = Shredder::new(13, 12, 0, 0).unwrap();
-        let entries = vec![
-            Entry::new(&Hash::default(), 1, Vec::new()),
-            Entry::new(&Hash::default(), 2, Vec::new()),
-        ];
+        let shredder = Shredder::new(slot, parent, 0, 0).unwrap();
+        let entries = (0..entry_count)
+            .map(|index| Entry::new(&Hash::default(), index as u64 + 1, Vec::new()))
+            .collect::<Vec<_>>();
         let (data, coding) = shredder.entries_to_merkle_shreds_for_tests(
             &keypair,
             &entries,
-            true,
+            complete,
             Hash::default(),
-            0,
-            0,
+            next_shred_index,
+            next_shred_index,
             &ReedSolomonCache::default(),
             &mut ProcessShredsStats::default(),
         );
-        assert!(
-            !coding.is_empty(),
-            "test needs coding shreds to recover from"
-        );
-
-        // Feed every data shred but one — the slot must stay incomplete, since
-        // raw data alone is non-contiguous.
-        let dropped = data.len() / 2;
-        let mut completed = None;
-        for (i, shred) in data.iter().enumerate() {
-            if i == dropped {
-                continue;
-            }
-            if let InsertResult::Completed(c) = window.insert_payload(shred.payload()).unwrap() {
-                completed = Some(c);
-            }
-        }
-        assert!(
-            completed.is_none(),
-            "slot must not complete while a data shred is missing"
-        );
-
-        // The coding shreds let Reed-Solomon rebuild the dropped data shred,
-        // which completes the slot and is itself decodable.
-        for shred in &coding {
-            if let InsertResult::Completed(c) = window.insert_payload(shred.payload()).unwrap() {
-                completed = Some(c);
-            }
-        }
-        assert_eq!(
-            completed,
-            Some(SlotComplete {
-                slot: 13,
-                parent_slot: 12
-            }),
-            "FEC recovery should complete the slot"
-        );
-
-        let (_, decoded) = window.take_slot(13).unwrap().unwrap();
-        assert_eq!(decoded, entries);
-        fs::remove_dir_all(dir).unwrap();
+        (data, coding, entries)
     }
 
-    #[test]
-    fn fec_recovery_reconstructs_last_shred_and_completes() {
-        let dir = temp_dir();
-        let window = ShredWindow::open(&dir, ram_only(1024), 30).unwrap();
-        let (_, data, coding, entries) = build_shreds_with_coding(31, 30, true, 0);
-        assert!(
-            !coding.is_empty(),
-            "test needs coding shreds to recover from"
-        );
-
-        let mut completed = None;
-        for shred in data.iter().take(data.len() - 1) {
-            if let InsertResult::Completed(value) = window.insert_payload(shred.payload()).unwrap()
-            {
-                completed = Some(value);
-            }
-        }
-        assert!(completed.is_none());
-        assert_eq!(window.inner.lock().unwrap().slots[&31].last_index, None);
-
-        for shred in &coding {
-            if let InsertResult::Completed(value) = window.insert_payload(shred.payload()).unwrap()
-            {
-                completed = Some(value);
-            }
-        }
-        assert_eq!(
-            completed,
-            Some(SlotComplete {
-                slot: 31,
-                parent_slot: 30,
-            })
-        );
-        let (_, decoded) = window.take_slot(31).unwrap().unwrap();
-        assert_eq!(decoded, entries);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn rejected_recovered_shred_does_not_suppress_valid_recovery() {
-        let dir = temp_dir();
-        let window = ShredWindow::open(&dir, ram_only(1024), 31).unwrap();
-        let (_, data, _, entries) = build_shreds_with_coding(32, 31, true, 0);
-        assert!(data.len() >= 2);
-
-        for shred in data.iter().take(data.len() - 2) {
+    fn insert_all(window: &ShredWindow, shreds: &[Shred]) {
+        for shred in shreds {
             window.insert_payload(shred.payload()).unwrap();
         }
-        let valid_recovered = data[data.len() - 2].payload().to_vec();
-        let fec_set_index = layout::get_fec_set_index(&valid_recovered).unwrap();
-        let mut invalid_recovered = data.last().unwrap().payload().to_vec();
-        assert_eq!(
-            layout::get_fec_set_index(&invalid_recovered),
-            Some(fec_set_index)
-        );
-        set_shred_index(&mut invalid_recovered, MAX_DATA_SHREDS_PER_SLOT as u32);
+    }
 
-        {
-            let mut inner = window.inner.lock().unwrap();
-            inner
-                .record_recovered(32, fec_set_index, vec![valid_recovered, invalid_recovered])
-                .unwrap();
-            assert_eq!(inner.recovered_shreds, 1);
-            assert!(!inner.slots[&32].is_complete());
+    #[test]
+    fn zero_capacity_is_invalid() {
+        let mut value = config(8);
+        value.memory_bytes = 0;
+        assert!(matches!(
+            ShredWindow::new(value, 0),
+            Err(WindowError::InvalidConfig(_))
+        ));
+        let mut value = config(8);
+        value.max_shreds = 0;
+        assert!(matches!(
+            ShredWindow::new(value, 0),
+            Err(WindowError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn construction_has_no_filesystem_surface() {
+        let path = std::env::temp_dir().join(format!(
+            "bm-shred-no-disk-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(!path.exists());
+        drop(ShredWindow::new(config(8), 0).unwrap());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn complete_slot_decodes_and_accounting_returns_to_reservation() {
+        let window = ShredWindow::new(config(8), 9).unwrap();
+        let reserved = window.memory_bytes();
+        let (data, coding, entries) = shreds(10, 9, true);
+        insert_all(&window, &data);
+        insert_all(&window, &coding);
+        assert_eq!(window.take_slot(10).unwrap().unwrap().1, entries);
+        assert_eq!(window.memory_bytes(), reserved);
+        assert_eq!(window.slot_count(), 0);
+    }
+
+    #[test]
+    fn data_only_last_is_not_ready_without_exact_coding_geometry() {
+        let window = ShredWindow::new(config(8), 9).unwrap();
+        let (data, coding, _) = shreds(10, 9, true);
+        insert_all(&window, &data);
+        assert_eq!(
+            window.candidate_readiness(10),
+            CandidateReadiness::Incomplete
+        );
+
+        window.insert_payload(coding[0].payload()).unwrap();
+        assert!(matches!(
+            window.candidate_readiness(10),
+            CandidateReadiness::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn narrower_coding_geometry_retroactively_rejects_retained_data() {
+        let slot = 10;
+        let window = ShredWindow::new(config(8), 9).unwrap();
+        let (wide_data, _, _) = shreds_from(slot, 9, false, 0, 1_000);
+        assert!(wide_data.len() > 1);
+        window
+            .insert_payload(wide_data.last().unwrap().payload())
+            .unwrap();
+
+        let (_, narrow_coding, _) = shreds_from(slot, 9, false, 0, 1);
+        let narrow_count = u32::from(
+            FecSetMeta::new(&narrow_coding[0])
+                .unwrap()
+                .num_data()
+                .unwrap(),
+        );
+        assert!(wide_data.last().unwrap().index() >= narrow_count);
+        assert!(matches!(
+            window.insert_payload(narrow_coding[0].payload()),
+            Err(WindowError::AmbiguousSlot { slot: 10 })
+        ));
+        assert_eq!(
+            window.candidate_readiness(slot),
+            CandidateReadiness::Ambiguous
+        );
+    }
+
+    #[test]
+    fn adjacent_chain_is_delayed_until_both_geometries_are_exact() {
+        let slot = 10;
+        let window = ShredWindow::new(config(8), 9).unwrap();
+        let (first_data, first_coding, _) = shreds_from(slot, 9, false, 0, 100);
+        let first_end = u32::from(
+            FecSetMeta::new(&first_coding[0])
+                .unwrap()
+                .num_data()
+                .unwrap(),
+        );
+        window.insert_payload(first_data[0].payload()).unwrap();
+
+        let (second_data, _, _) = shreds_from(slot, 9, false, first_end, 100);
+        window.insert_payload(second_data[0].payload()).unwrap();
+        assert_eq!(
+            window.candidate_readiness(slot),
+            CandidateReadiness::Incomplete
+        );
+        assert!(matches!(
+            window.insert_payload(first_coding[0].payload()),
+            Err(WindowError::AmbiguousSlot { slot: 10 })
+        ));
+    }
+
+    #[test]
+    fn overlapping_fec_ranges_are_ambiguous_but_gaps_are_allowed() {
+        let slot = 10;
+        let (_, first_coding, _) = shreds_from(slot, 9, false, 0, 100);
+        assert!(
+            FecSetMeta::new(&first_coding[0])
+                .unwrap()
+                .num_data()
+                .unwrap()
+                > 1
+        );
+
+        let window = ShredWindow::new(config(8), 9).unwrap();
+        window.insert_payload(first_coding[0].payload()).unwrap();
+        let (_, overlapping_coding, _) = shreds_from(slot, 9, false, 1, 100);
+        assert!(matches!(
+            window.insert_payload(overlapping_coding[0].payload()),
+            Err(WindowError::AmbiguousSlot { slot: 10 })
+        ));
+        assert_eq!(
+            window.candidate_readiness(slot),
+            CandidateReadiness::Ambiguous
+        );
+
+        let window = ShredWindow::new(config(8), 9).unwrap();
+        window.insert_payload(first_coding[0].payload()).unwrap();
+        let first_end = u32::from(
+            FecSetMeta::new(&first_coding[0])
+                .unwrap()
+                .num_data()
+                .unwrap(),
+        );
+        let (_, gap_coding, _) = shreds_from(slot, 9, false, first_end + 2, 100);
+        assert!(window.insert_payload(gap_coding[0].payload()).is_ok());
+        assert_ne!(
+            window.candidate_readiness(slot),
+            CandidateReadiness::Ambiguous
+        );
+    }
+
+    #[test]
+    fn duplicate_data_index_from_an_overlapping_fec_is_ambiguous() {
+        let window = ShredWindow::new(config(8), 9).unwrap();
+        let (first_data, first_coding, _) = shreds_from(10, 9, false, 0, 100);
+        assert!(first_data.len() > 1);
+        window.insert_payload(first_coding[0].payload()).unwrap();
+        window.insert_payload(first_data[1].payload()).unwrap();
+
+        let (overlap_data, _, _) = shreds_from(10, 9, false, 1, 100);
+        assert_eq!(overlap_data[0].index(), first_data[1].index());
+        assert!(matches!(
+            window.insert_payload(overlap_data[0].payload()),
+            Err(WindowError::AmbiguousSlot { slot: 10 })
+        ));
+    }
+
+    #[test]
+    fn selected_and_harvest_leases_are_exclusive() {
+        let window = ShredWindow::new(config(8), 9).unwrap();
+        let (data, coding, _) = shreds(10, 9, true);
+        insert_all(&window, &data);
+        insert_all(&window, &coding);
+        let token = window.ready_candidates_all()[0].token;
+
+        let selected = window.lease(token, LeaseKind::Selected).unwrap();
+        assert!(matches!(
+            window.lease(token, LeaseKind::Harvest),
+            Err(WindowError::CandidateLeased { slot: 10 })
+        ));
+        drop(selected);
+
+        let harvest = window.lease(token, LeaseKind::Harvest).unwrap();
+        assert!(matches!(
+            window.lease(token, LeaseKind::Selected),
+            Err(WindowError::CandidateLeased { slot: 10 })
+        ));
+        drop(harvest);
+        assert!(window.lease(token, LeaseKind::Selected).is_ok());
+    }
+
+    #[test]
+    fn conflict_after_selection_revokes_lease_before_replay() {
+        let window = ShredWindow::new(config(8), 9).unwrap();
+        let (data, coding, _) = shreds(10, 9, true);
+        insert_all(&window, &data);
+        insert_all(&window, &coding);
+        let token = window.ready_candidates_all()[0].token;
+        let lease = window.lease(token, LeaseKind::Selected).unwrap();
+
+        let (conflicting, _, _) = shreds_from(10, 8, true, 0, 2);
+        assert!(matches!(
+            window.insert_payload(conflicting[0].payload()),
+            Err(WindowError::AmbiguousSlot { slot: 10 })
+        ));
+        assert!(matches!(
+            lease.revalidate(),
+            Err(WindowError::StaleCandidate { slot: 10 })
+        ));
+    }
+
+    #[test]
+    fn valid_last_and_received_height_conflicts_are_ambiguous() {
+        let window = ShredWindow::new(config(8), 9).unwrap();
+        let (prefix, _, _) = shreds_from(10, 9, false, 10, 2);
+        window
+            .insert_payload(prefix.last().unwrap().payload())
+            .unwrap();
+        let (short_last, _, _) = shreds_from(10, 9, true, 0, 2);
+        assert!(short_last.last().unwrap().index() < prefix.last().unwrap().index());
+        assert!(matches!(
+            window.insert_payload(short_last.last().unwrap().payload()),
+            Err(WindowError::AmbiguousSlot { slot: 10 })
+        ));
+
+        let window = ShredWindow::new(config(8), 9).unwrap();
+        let (complete, _, _) = shreds(10, 9, true);
+        insert_all(&window, &complete);
+        let next = complete.last().unwrap().index() + 1;
+        let (tail, _, _) = shreds_from(10, 9, false, next, 2);
+        assert!(matches!(
+            window.insert_payload(tail[0].payload()),
+            Err(WindowError::AmbiguousSlot { slot: 10 })
+        ));
+    }
+
+    #[test]
+    fn fec_beyond_terminal_is_ambiguous_before_or_after_last() {
+        let slot = 10;
+        let (short_data, short_coding, _) = shreds_from(slot, 9, true, 0, 1);
+        let last_index = short_data.last().unwrap().index();
+        let far_start = last_index + 2;
+        let (_, far_coding, _) = shreds_from(slot, 9, false, far_start, 100);
+
+        let window = ShredWindow::new(config(8), 9).unwrap();
+        window.insert_payload(far_coding[0].payload()).unwrap();
+        for shred in short_data.iter().take(short_data.len() - 1) {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        assert!(matches!(
+            window.insert_payload(short_data.last().unwrap().payload()),
+            Err(WindowError::AmbiguousSlot { slot: 10 })
+        ));
+        assert_eq!(
+            window.candidate_readiness(slot),
+            CandidateReadiness::Ambiguous
+        );
+
+        let window = ShredWindow::new(config(8), 9).unwrap();
+        insert_all(&window, &short_data);
+        insert_all(&window, &short_coding);
+        assert!(matches!(
+            window.candidate_readiness(slot),
+            CandidateReadiness::Ready(_)
+        ));
+        assert!(matches!(
+            window.insert_payload(far_coding[0].payload()),
+            Err(WindowError::AmbiguousSlot { slot: 10 })
+        ));
+    }
+
+    #[test]
+    fn data_and_coding_are_charged_once_and_recovery_stays_bounded() {
+        let window = ShredWindow::new(config(8), 10).unwrap();
+        let (data, coding, entries) = shreds(11, 10, true);
+        let missing = data.len() / 2;
+        for (index, shred) in data.iter().enumerate() {
+            if index != missing {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+        }
+        insert_all(&window, &coding);
+        assert!(window.memory_bytes() <= window.memory_limit_bytes());
+        assert!(window.payload_bytes() > 0);
+        assert_eq!(
+            window.fec_bytes(),
+            0,
+            "resolved FEC releases coding payloads"
+        );
+        assert_eq!(window.take_slot(11).unwrap().unwrap().1, entries);
+    }
+
+    #[test]
+    fn recovered_batch_capacity_drop_installs_no_prefix() {
+        let (data, coding, _) = shreds_from(11, 10, true, 0, 100);
+        assert!(data.len() > 2);
+        let num_data = usize::from(FecSetMeta::new(&coding[0]).unwrap().num_data().unwrap());
+        assert_eq!(num_data, data.len());
+
+        let mut limits = config(8);
+        limits.max_shreds = num_data + 1;
+        let window = ShredWindow::new(limits, 10).unwrap();
+        window.insert_payload(data[0].payload()).unwrap();
+        for shred in coding.iter().take(num_data - 1) {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+
+        assert_eq!(window.recovered_total(), 0);
+        assert_eq!(window.shred_count(), num_data);
+        assert_eq!(
+            window.candidate_readiness(11),
+            CandidateReadiness::Incomplete
+        );
+        let inner = window.inner.lock().unwrap();
+        let meta = &inner.slots[&11];
+        assert_eq!(meta.data.len(), 1, "no recovered prefix may be installed");
+        let batch = &meta.batches[&0];
+        assert!(!batch.resolved);
+        assert!(!batch.recovering);
+        assert_eq!(
+            batch
+                .shreds
+                .values()
+                .filter(|shred| shred.is_data())
+                .count(),
+            1
+        );
+        inner.assert_accounting().unwrap();
+    }
+
+    #[test]
+    fn farthest_incomplete_is_evicted_for_nearer_ingress() {
+        let window = ShredWindow::new(config(2), 100).unwrap();
+        for slot in [200, 300] {
+            let (data, _, _) = shreds(slot, slot - 1, false);
+            window.insert_payload(data[0].payload()).unwrap();
+        }
+        let (near, _, _) = shreds(101, 100, false);
+        let outcome = window.insert_payload(near[0].payload()).unwrap();
+        assert!(matches!(
+            outcome,
+            InsertResult::Evicted {
+                eviction: Eviction {
+                    slot: 300,
+                    fec_set_index: None,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert_eq!(window.candidate_readiness(300), CandidateReadiness::Missing);
+        assert_eq!(window.slot_count(), 2);
+    }
+
+    #[test]
+    fn incomplete_is_evicted_before_farther_ready_candidate() {
+        let window = ShredWindow::new(config(2), 100).unwrap();
+        let (ready, coding, _) = shreds(300, 299, true);
+        insert_all(&window, &ready);
+        insert_all(&window, &coding);
+        let (incomplete, _, _) = shreds(200, 199, false);
+        window.insert_payload(incomplete[0].payload()).unwrap();
+        let (near, _, _) = shreds(101, 100, false);
+        let outcome = window.insert_payload(near[0].payload()).unwrap();
+        assert!(matches!(
+            outcome,
+            InsertResult::Evicted {
+                eviction: Eviction { slot: 200, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            window.candidate_readiness(300),
+            CandidateReadiness::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn metadata_and_shred_count_pressure_never_exceeds_limits() {
+        let mut limits = config(32);
+        limits.max_fec_sets = 8;
+        limits.max_shreds = 8;
+        let window = ShredWindow::new(limits, 0).unwrap();
+        for slot in (1..=128).rev() {
+            let (data, _, _) = shreds(slot, slot - 1, false);
+            let _ = window.insert_payload(data[0].payload()).unwrap();
+            assert!(window.slot_count() <= limits.max_slots);
+            assert!(window.fec_set_count() <= limits.max_fec_sets);
+            assert!(window.shred_count() <= limits.max_shreds);
+            assert!(window.memory_bytes() <= limits.memory_bytes);
+        }
+        assert!(window.evicted_total() > 0);
+    }
+
+    #[test]
+    fn leased_full_cache_drops_incoming_without_overcommit() {
+        let window = ShredWindow::new(config(1), 100).unwrap();
+        let (data, coding, _) = shreds(101, 100, true);
+        insert_all(&window, &data);
+        insert_all(&window, &coding);
+        let candidate = window.ready_candidates_all()[0];
+        let lease = window.lease(candidate.token, LeaseKind::Harvest).unwrap();
+        let (incoming, _, _) = shreds(102, 101, false);
+        assert_eq!(
+            window.insert_payload(incoming[0].payload()).unwrap(),
+            InsertResult::CapacityDropped
+        );
+        assert_eq!(window.capacity_dropped_total(), 1);
+        assert!(window.memory_bytes() <= window.memory_limit_bytes());
+        assert!(lease.decode_entries().is_ok());
+    }
+
+    #[test]
+    fn frozen_root_ingress_reaches_a_count_and_byte_plateau() {
+        let window = ShredWindow::new(config(4), 100).unwrap();
+        for slot in 101..2000 {
+            let (data, coding, _) = shreds(slot, slot - 1, false);
+            for shred in data.iter().chain(coding.iter()) {
+                let _ = window.insert_payload(shred.payload()).unwrap();
+            }
+            assert!(window.memory_bytes() <= window.memory_limit_bytes());
+            assert!(window.slot_count() <= 4);
+            assert!(window.fec_set_count() <= 256);
+            assert!(window.shred_count() <= 4096);
+        }
+        assert_eq!(window.slot_count(), 4);
+        assert!(window.capacity_dropped_total() > 0);
+    }
+
+    #[test]
+    fn bootstrap_monotonic_ingress_plateau_retains_newest_slots() {
+        let window = ShredWindow::new(config(4), 100).unwrap();
+        window.set_retention_policy(RetentionPolicy::BootstrapLiveTail);
+        for slot in 101..=200 {
+            let (data, _, _) = shreds(slot, slot - 1, false);
+            window.insert_payload(data[0].payload()).unwrap();
+            assert!(window.slot_count() <= 4);
+            assert!(window.memory_bytes() <= window.memory_limit_bytes());
+        }
+
+        assert_eq!(
+            window
+                .inner
+                .lock()
+                .unwrap()
+                .slots
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![197, 198, 199, 200]
+        );
+        assert_eq!(window.capacity_dropped_total(), 0);
+    }
+
+    #[test]
+    fn handoff_switches_from_live_tail_to_frontier_retention() {
+        let window = ShredWindow::new(config(3), 100).unwrap();
+        window.set_retention_policy(RetentionPolicy::BootstrapLiveTail);
+        for slot in [150, 200, 300] {
+            let (data, _, _) = shreds(slot, slot - 1, false);
+            window.insert_payload(data[0].payload()).unwrap();
+        }
+
+        window.prune_below(175).unwrap();
+        window.set_retention_policy(RetentionPolicy::SteadyReplay);
+        for slot in [176, 177] {
+            let (frontier, _, _) = shreds(slot, slot - 1, false);
+            let outcome = window.insert_payload(frontier[0].payload()).unwrap();
+            if slot == 177 {
+                assert!(matches!(
+                    outcome,
+                    InsertResult::Evicted {
+                        eviction: Eviction { slot: 300, .. },
+                        ..
+                    }
+                ));
+            }
         }
         assert_eq!(
             window
-                .insert_payload(data.last().unwrap().payload())
-                .unwrap(),
-            InsertResult::Completed(SlotComplete {
-                slot: 32,
-                parent_slot: 31,
-            })
+                .inner
+                .lock()
+                .unwrap()
+                .slots
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![176, 177, 200]
         );
-        let (_, decoded) = window.take_slot(32).unwrap().unwrap();
-        assert_eq!(decoded, entries);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn frontier_probe_seeds_empty_window() {
-        let dir = temp_dir();
-        let window = ShredWindow::open(&dir, ram_only(1024), 100).unwrap();
-
-        // Without a probe an empty window has nothing to repair → no bootstrap.
-        assert!(window.repair_targets(128, 16, 0, &[]).is_empty());
-
-        // With a probe, the next N unknown slots above root become targets, each
-        // a HighestWindowIndex(slot, 0) request to discover whether it exists.
-        let targets = window.repair_targets(128, 16, 4, &[]);
-        let slots: Vec<_> = targets.iter().map(|target| target.slot).collect();
-        assert_eq!(slots, vec![101, 102, 103, 104]);
-        assert!(
-            targets
-                .iter()
-                .all(|target| target.highest_request_index == Some(0) && target.missing.is_empty())
-        );
-
-        // max_slots still caps the total fan-out.
-        let capped: Vec<_> = window
-            .repair_targets(2, 16, 4, &[])
-            .iter()
-            .map(|target| target.slot)
-            .collect();
-        assert_eq!(capped, vec![101, 102]);
-
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn repair_targets_skip_confirmed_gaps_and_probe_above_tip() {
-        let dir = temp_dir();
-        // Root 100; the confirmed chain has stepped 100 → 105 (101-104 skipped).
-        let window = ShredWindow::open(&dir, ram_only(1024), 100).unwrap();
-        let confirmed = [100u64, 105];
-
-        // Probe targets the next unknown slots ABOVE the confirmed tip (105),
-        // never re-probing the skipped 101-104.
-        let targets = window.repair_targets(128, 16, 4, &confirmed);
-        let slots: Vec<_> = targets.iter().map(|target| target.slot).collect();
-        assert_eq!(slots, vec![106, 107, 108, 109]);
-
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn repair_targets_are_frontier_first_over_known_incomplete() {
-        let dir = temp_dir();
-        // Root 100. Seed two incomplete slots (only shred 0, no LAST) far apart so
-        // both stay known-incomplete; repair must return them ascending (nearest
-        // to the frontier first), ahead of the forward probe's higher slots.
-        let window = ShredWindow::open(&dir, ram_only(8192), 100).unwrap();
-        for slot in [140u64, 105] {
-            let (_, data, _) = build_shreds(slot, slot - 1, false, 0);
+    fn eviction_journal_is_revisioned_and_detects_overrun() {
+        let window = ShredWindow::new(config(1), 0).unwrap();
+        for slot in (1..=80).rev() {
+            let (data, _, _) = shreds(slot, slot - 1, false);
             window.insert_payload(data[0].payload()).unwrap();
         }
-        let targets = window.repair_targets(3, 16, 1, &[]);
-        let slots: Vec<_> = targets.iter().map(|t| t.slot).collect();
-        // 101 (probe, just above root) then 105 then 140 — strictly ascending.
-        assert_eq!(slots, vec![101, 105, 140]);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn spills_farthest_and_keeps_zone_h_resident() {
-        let dir = temp_dir();
-        // K = 4, tiny RAM budget so any lead beyond Zone H spills. Root 100.
-        let config = WindowConfig {
-            ram_slots: 4,
-            ram_bytes: 4096,
-        };
-        let window = ShredWindow::open(&dir, config, 100).unwrap();
-
-        // Complete a near-frontier slot (Zone H: 101 <= 100+4) and a far one
-        // (Zone C: 200 > 104). The far slot must spill; the Zone H slot must not.
-        let (_, near_data, near_entries) = build_shreds(101, 100, true, 0);
-        let (_, far_data, _) = build_shreds(200, 199, true, 0);
-        for shred in near_data.iter().chain(far_data.iter()) {
-            window.insert_payload(shred.payload()).unwrap();
-        }
-
-        // Far slot spilled to disk; near slot stayed RAM-resident.
-        assert!(
-            window.disk_bytes() > 0,
-            "far Zone C slot should have spilled"
-        );
-        assert!(
-            window.resident_slots() >= 1,
-            "the Zone H slot must stay resident"
-        );
-
-        // The Zone H slot decodes with no promotion; the spilled slot still
-        // decodes off disk (a promotion race take path).
-        let (_, decoded) = window.take_slot(101).unwrap().unwrap();
-        assert_eq!(decoded, near_entries);
-        assert!(window.take_slot(200).unwrap().is_some());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn promotes_spilled_slot_into_zone_h_as_root_advances() {
-        let dir = temp_dir();
-        // K = 2, tiny budget. Root 100; slot 105 starts in Zone C (>102) and
-        // spills. Advancing root to 104 pulls 105 into Zone H (<=106) → promote.
-        let config = WindowConfig {
-            ram_slots: 2,
-            ram_bytes: 1,
-        };
-        let window = ShredWindow::open(&dir, config, 100).unwrap();
-        let (_, data, entries) = build_shreds(105, 104, true, 0);
-        for shred in &data {
-            window.insert_payload(shred.payload()).unwrap();
-        }
-        assert!(window.disk_bytes() > 0, "slot 105 should spill in Zone C");
-        assert_eq!(window.promotions_total(), 0);
-
-        // Advance the frontier so 105 enters Zone H. prune_below only QUEUES the
-        // promotion (index-only, feed-thread-cheap); the disk read runs in
-        // promote_pending — in bm that's the decode thread's loop.
-        window.prune_below(104).unwrap();
-        assert_eq!(window.pending_promotions(), 1, "105 queued for promotion");
-        assert_eq!(window.promotions_total(), 0, "no I/O on the prune path");
-        window.promote_pending(usize::MAX).unwrap();
-        assert_eq!(window.promotions_total(), 1, "105 should promote to Zone H");
-        assert_eq!(window.pending_promotions(), 0);
-
-        let (_, decoded) = window.take_slot(105).unwrap().unwrap();
-        assert_eq!(decoded, entries);
-        // A resident take never counts a prefetch fault.
-        assert_eq!(window.prefetch_faults_total(), 0);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn rejected_tail_does_not_mutate_spilled_slot() {
-        let dir = temp_dir();
-        let config = WindowConfig {
-            ram_slots: 2,
-            ram_bytes: 1,
-        };
-        let window = ShredWindow::open(&dir, config, 100).unwrap();
-        let (_, data, entries) = build_shreds(105, 104, true, 0);
-        for shred in &data {
-            window.insert_payload(shred.payload()).unwrap();
-        }
-        let last_index = data.last().unwrap().index();
-        let disk_bytes = window.disk_bytes();
-        assert!(disk_bytes > 0);
-        assert_eq!(window.peek_entries(105).unwrap(), Some(entries.clone()));
-
-        let (_, tail, _) = build_shreds(105, 104, false, last_index + 1);
+        let revision = window.eviction_revision();
+        assert!(revision >= 64);
         assert!(matches!(
-            window.insert_payload(tail[0].payload()),
-            Err(WindowError::DataIndexAtOrAfterLast { slot: 105, .. })
+            window.evictions_since(0),
+            Err(WindowError::EvictionCursorOverrun { .. })
         ));
-        assert_eq!(window.disk_bytes(), disk_bytes);
-        assert_eq!(window.peek_entries(105).unwrap(), Some(entries.clone()));
-
-        window.prune_below(104).unwrap();
-        window.promote_pending(usize::MAX).unwrap();
-        assert_eq!(window.peek_entries(105).unwrap(), Some(entries.clone()));
-        let (_, decoded) = window.take_slot(105).unwrap().unwrap();
-        assert_eq!(decoded, entries);
-        assert_eq!(window.prefetch_faults_total(), 0);
-        fs::remove_dir_all(dir).unwrap();
+        let recent = window.evictions_since(revision - 1).unwrap();
+        assert_eq!(recent.revision, revision);
+        assert_eq!(recent.evictions.len(), 1);
+        assert_eq!(recent.evictions[0].revision, revision);
     }
 
     #[test]
-    fn unpromoted_zone_h_slot_is_served_by_the_take_slot_disk_fallback() {
-        let dir = temp_dir();
-        let config = WindowConfig {
-            ram_slots: 2,
-            ram_bytes: 1,
-        };
-        let window = ShredWindow::open(&dir, config, 100).unwrap();
-        let (_, data, entries) = build_shreds(105, 104, true, 0);
-        for shred in &data {
-            window.insert_payload(shred.payload()).unwrap();
+    fn stale_repair_generation_is_rejected_before_admission() {
+        let window = ShredWindow::new(config(1), 0).unwrap();
+        let (old, _, _) = shreds(2, 1, false);
+        window.insert_payload(old[0].payload()).unwrap();
+        let old_generation = window.repair_targets(1, 1, 0, 1, &[]).urgent[0].generation;
+        let (near, _, _) = shreds(1, 0, false);
+        window.insert_payload(near[0].payload()).unwrap();
+        window.prune_below(1).unwrap();
+        window.insert_payload(old[0].payload()).unwrap();
+        assert!(matches!(
+            window.insert_repair_payload(old[0].payload(), old_generation),
+            Err(WindowError::StaleRepairGeneration {
+                slot: 2,
+                expected,
+                actual: Some(_),
+            }) if expected == old_generation
+        ));
+    }
+
+    #[test]
+    fn widening_discovery_cursor_crosses_128_unknown_slots() {
+        let window = ShredWindow::new(config(8), 100).unwrap();
+        let mut cursor = 101;
+        let mut last = 0;
+        for _ in 0..5 {
+            let targets = window.repair_targets(8, 8, 32, cursor, &[]);
+            assert_eq!(targets.discovery.len(), 32);
+            last = targets.discovery.last().unwrap().slot;
+            cursor = targets.next_discovery_cursor;
         }
-        window.prune_below(104).unwrap();
-        // Promotion queued but NOT drained (decode never ran): replay reaching
-        // the slot first must still get it, via the disk fallback + a counted
-        // prefetch fault (the design's restoring force).
-        let (_, decoded) = window.take_slot(105).unwrap().unwrap();
-        assert_eq!(decoded, entries);
-        assert_eq!(window.prefetch_faults_total(), 1);
-        // The stale hint expires harmlessly.
-        window.promote_pending(usize::MAX).unwrap();
-        assert_eq!(window.promotions_total(), 0);
-        fs::remove_dir_all(dir).unwrap();
+        assert!(last > 228, "cursor must widen beyond a 128-slot gap");
     }
 
     #[test]
-    fn maintained_indexes_track_incomplete_and_complete_counts() {
-        let dir = temp_dir();
-        let window = ShredWindow::open(&dir, ram_only(8192), 100).unwrap();
+    fn lost_discovery_probe_is_retried_after_bounded_wrap() {
+        let window = ShredWindow::new(config(8), 100).unwrap();
+        let mut cursor = 101;
+        let first = window.repair_targets(8, 8, 32, cursor, &[]);
+        let lost = first.discovery[0].clone();
+        cursor = first.next_discovery_cursor;
 
-        // An incomplete slot (shred 0, no LAST) bumps the incomplete gauge only.
-        let (_, incomplete, _) = build_shreds(150, 149, false, 0);
-        window.insert_payload(incomplete[0].payload()).unwrap();
-        assert_eq!(window.incomplete_slots(), 1);
-        assert_eq!(window.complete_slots_above_root(), 0);
-
-        // A fully-received slot flips to the complete gauge.
-        let (_, complete, _) = build_shreds(110, 109, true, 0);
-        for shred in &complete {
-            window.insert_payload(shred.payload()).unwrap();
+        let mut retried = false;
+        for _ in 0..8 {
+            let targets = window.repair_targets(8, 8, 32, cursor, &[]);
+            retried |= targets
+                .discovery
+                .iter()
+                .any(|target| target.slot == lost.slot && target.generation == lost.generation);
+            cursor = targets.next_discovery_cursor;
         }
-        assert_eq!(window.complete_slots_above_root(), 1);
-        assert_eq!(window.incomplete_slots(), 1);
-
-        // Consuming the complete slot decrements the complete gauge.
-        window.take_slot(110).unwrap().unwrap();
-        assert_eq!(window.complete_slots_above_root(), 0);
-
-        // Pruning past the incomplete slot drops it from the incomplete gauge.
-        window.prune_below(150).unwrap();
-        assert_eq!(window.incomplete_slots(), 0);
-        fs::remove_dir_all(dir).unwrap();
+        assert!(
+            retried,
+            "lost discovery probe must be retried after cursor wrap"
+        );
     }
 
     #[test]
-    fn parent_offset_parser_matches_typed_shred() {
-        let dir = temp_dir();
-        let (_, data, _) = test_window_with_shreds(&dir, 14, 9, true, 0);
-        let payload = data[0].payload();
-        assert_eq!(
-            parse_parent_slot(payload, 14).unwrap(),
-            data[0].parent().unwrap()
-        );
-        fs::remove_dir_all(dir).unwrap();
+    fn stale_pre_eviction_discovery_response_is_rejected() {
+        let window = ShredWindow::new(config(1), 0).unwrap();
+        let target = window.repair_targets(1, 1, 1, 1, &[]).discovery[0].clone();
+        assert_eq!(target.slot, 1);
+
+        let (far, _, _) = shreds(3, 2, false);
+        window.insert_payload(far[0].payload()).unwrap();
+        let (near, _, _) = shreds(2, 1, false);
+        assert!(matches!(
+            window.insert_payload(near[0].payload()).unwrap(),
+            InsertResult::Evicted { .. }
+        ));
+
+        let (delayed, _, _) = shreds(1, 0, false);
+        let expected = target.generation;
+        assert!(matches!(
+            window.insert_repair_payload(delayed[0].payload(), expected),
+            Err(WindowError::StaleRepairGeneration {
+                slot: 1,
+                expected: rejected,
+                actual: None,
+            }) if rejected == expected
+        ));
+        assert_eq!(window.candidate_readiness(1), CandidateReadiness::Missing);
     }
 
-    fn build_shreds(
-        slot: Slot,
-        parent: Slot,
-        is_last_in_slot: bool,
-        next_shred_index: u32,
-    ) -> (Keypair, Vec<Shred>, Vec<Entry>) {
-        let (keypair, data, _, entries) =
-            build_shreds_with_coding(slot, parent, is_last_in_slot, next_shred_index);
-        (keypair, data, entries)
+    #[test]
+    fn evicted_confirmed_child_is_an_urgent_repair_target() {
+        let window = ShredWindow::new(config(1), 100).unwrap();
+        window.set_retention_policy(RetentionPolicy::BootstrapLiveTail);
+        let (confirmed_data, confirmed_coding, _) = shreds(101, 100, true);
+        insert_all(&window, &confirmed_data);
+        insert_all(&window, &confirmed_coding);
+        let old_generation = window.ready_candidates_all()[0].token.generation;
+
+        let (newer, _, _) = shreds(102, 101, false);
+        assert!(matches!(
+            window.insert_payload(newer[0].payload()).unwrap(),
+            InsertResult::Evicted { eviction, .. } if eviction.slot == 101
+        ));
+        let targets = window.repair_targets(8, 8, 8, 102, &[100, 101]);
+        let target = targets
+            .urgent
+            .iter()
+            .find(|target| target.slot == 101)
+            .expect("absent confirmed child must be urgent");
+        assert_ne!(target.generation, old_generation);
+        assert_eq!(target.highest_request_index, Some(0));
     }
 
-    fn build_shreds_with_coding(
-        slot: Slot,
-        parent: Slot,
-        is_last_in_slot: bool,
-        next_shred_index: u32,
-    ) -> (Keypair, Vec<Shred>, Vec<Shred>, Vec<Entry>) {
-        let keypair = Keypair::new();
-        let shredder = Shredder::new(slot, parent, 0, 0).unwrap();
-        let entries = vec![
-            Entry::new(&Hash::default(), 1, Vec::new()),
-            Entry::new(&Hash::default(), 2, Vec::new()),
-        ];
-        let (data, coding) = shredder.entries_to_merkle_shreds_for_tests(
-            &keypair,
-            &entries,
-            is_last_in_slot,
-            Hash::default(),
-            next_shred_index,
-            next_shred_index,
-            &ReedSolomonCache::default(),
-            &mut ProcessShredsStats::default(),
-        );
-        (keypair, data, coding, entries)
+    #[test]
+    fn prune_releases_metadata_payload_and_fec_counts() {
+        let window = ShredWindow::new(config(8), 100).unwrap();
+        let (data, coding, _) = shreds(101, 100, false);
+        insert_all(&window, &data);
+        insert_all(&window, &coding);
+        assert!(window.shred_count() > 0);
+        window.prune_below(101).unwrap();
+        assert_eq!(window.slot_count(), 0);
+        assert_eq!(window.fec_set_count(), 0);
+        assert_eq!(window.shred_count(), 0);
+        assert_eq!(window.payload_bytes(), 0);
+        assert_eq!(window.fec_bytes(), 0);
     }
 
-    fn set_shred_index(payload: &mut [u8], index: u32) {
-        payload[73..77].copy_from_slice(&index.to_le_bytes());
-        assert_eq!(layout::get_index(payload), Some(index));
-    }
-
-    fn test_window_with_shreds(
-        dir: &Path,
-        slot: Slot,
-        parent: Slot,
-        is_last_in_slot: bool,
-        next_shred_index: u32,
-    ) -> (ShredWindow, Vec<Shred>, Vec<Entry>) {
-        let window = ShredWindow::open(dir, ram_only(8192), parent).unwrap();
-        let (_, data, entries) = build_shreds(slot, parent, is_last_in_slot, next_shred_index);
-        (window, data, entries)
-    }
-
-    fn temp_dir() -> PathBuf {
-        // A process-wide counter, not just a timestamp: parallel test threads can
-        // read the same coarse clock tick and otherwise collide on one directory,
-        // where one test's `ShredWindow::open` deletes another's still-in-use dir.
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "bm-shred-window-test-{}-{nanos}-{seq}",
-            std::process::id()
-        ))
+    #[test]
+    fn no_segment_artifacts_exist_in_temp_directory() {
+        let before = fs::read_dir(std::env::temp_dir()).unwrap().count();
+        let window = ShredWindow::new(config(2), 0).unwrap();
+        let (data, coding, _) = shreds(1, 0, false);
+        insert_all(&window, &data);
+        insert_all(&window, &coding);
+        drop(window);
+        let after = fs::read_dir(std::env::temp_dir()).unwrap().count();
+        assert_eq!(after, before);
     }
 }

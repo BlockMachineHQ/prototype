@@ -15,7 +15,7 @@
    }
   ]
  },
- "description": "BlockMachine bm readable graph-first operator console: catch-up, replay workload and cost, bottlenecks, spill, repair, pressure, exact-hash fidelity, and durability.",
+ "description": "BlockMachine bm readable graph-first operator console: catch-up, replay workload and cost, bounded shred-cache pressure, repair, exact-hash fidelity, and durability.",
  "editable": true,
  "fiscalYearStartMonth": 0,
  "graphTooltip": 1,
@@ -721,8 +721,8 @@
   },
   {
    "type": "stat",
-   "title": "Prefetch faults",
-   "description": "take_slot reads that faulted to disk for a not-yet-promoted Zone-H slot (frontier-anchored shred ring). MUST stay 0 — sustained nonzero means --shred-ram-slots (K) is too small for the current lag and the resident working set is starving, the leading indicator of the shred-window death-spiral. See docs/design/frontier-anchored-shred-ring.md.",
+    "title": "Shred cache used",
+    "description": "Logically charged bytes as a fraction of the configured hard shred-cache limit. Near 100% the cache must evict less valuable slots or reject incoming shreds.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -753,7 +753,7 @@
        }
       ]
      },
-     "unit": "none"
+      "unit": "percentunit"
     },
     "overrides": []
    },
@@ -778,8 +778,8 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "sum(bm_shred_prefetch_faults_total{instance=\"$instance\"})",
-     "legendFormat": "prefetch_faults",
+      "expr": "max(bm_shred_memory_bytes{instance=\"$instance\"}) / (max(bm_shred_memory_limit_bytes{instance=\"$instance\"}) > 0)",
+      "legendFormat": "used",
      "refId": "A"
     }
    ]
@@ -1772,8 +1772,8 @@
   },
   {
    "type": "timeseries",
-   "title": "Shred window & spill state",
-   "description": "Complete/incomplete slots, pending promotions, and fault rate on the left; resident and spilled payload bytes on the right.",
+    "title": "Bounded shred cache — pressure & admission",
+    "description": "Current logically charged memory against its hard limit on the right; whole-slot evictions, capacity drops, coherent-candidate conflicts, and structural rejects per second on the left.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -1813,7 +1813,7 @@
      {
       "matcher": {
        "id": "byRegexp",
-       "options": "/spill bytes|resident bytes/"
+         "options": "/memory bytes|limit bytes/"
       },
       "properties": [
        {
@@ -1832,8 +1832,8 @@
      },
      {
       "matcher": {
-       "id": "byName",
-       "options": "prefetch faults/s"
+         "id": "byRegexp",
+         "options": "/capacity drops\/s|conflicts\/s|structural rejects\/s/"
       },
       "properties": [
        {
@@ -1873,8 +1873,8 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "max(bm_shred_window_bytes{instance=\"$instance\"})",
-     "legendFormat": "spill bytes",
+      "expr": "max(bm_shred_memory_bytes{instance=\"$instance\"})",
+      "legendFormat": "memory bytes",
      "refId": "A"
     },
     {
@@ -1883,8 +1883,8 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "max(bm_shred_resident_bytes{instance=\"$instance\"})",
-     "legendFormat": "resident bytes",
+      "expr": "max(bm_shred_memory_limit_bytes{instance=\"$instance\"})",
+      "legendFormat": "limit bytes",
      "refId": "B"
     },
     {
@@ -1893,8 +1893,8 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "max(bm_shred_window_complete_slots{instance=\"$instance\"})",
-     "legendFormat": "complete slots",
+      "expr": "sum(rate(bm_shred_evicted_total{instance=\"$instance\"}[$__rate_interval]))",
+      "legendFormat": "evictions/s",
      "refId": "C"
     },
     {
@@ -1903,8 +1903,8 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "max(bm_shred_window_incomplete_slots{instance=\"$instance\"})",
-     "legendFormat": "incomplete slots",
+      "expr": "sum(rate(bm_shred_capacity_dropped_total{instance=\"$instance\"}[$__rate_interval]))",
+      "legendFormat": "capacity drops/s",
      "refId": "D"
     },
     {
@@ -1913,8 +1913,8 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "max(bm_shred_pending_promotions{instance=\"$instance\"})",
-     "legendFormat": "pending promotions",
+      "expr": "sum(rate(bm_shred_conflicts_total{instance=\"$instance\"}[$__rate_interval]))",
+      "legendFormat": "conflicts/s",
      "refId": "F"
     },
     {
@@ -1923,8 +1923,8 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "sum(rate(bm_shred_prefetch_faults_total{instance=\"$instance\"}[$__rate_interval]))",
-     "legendFormat": "prefetch faults/s",
+      "expr": "sum(rate(bm_shred_structural_rejected_total{instance=\"$instance\"}[$__rate_interval]))",
+      "legendFormat": "structural rejects/s",
      "refId": "H"
     }
    ]
@@ -2098,8 +2098,8 @@
   },
   {
    "type": "timeseries",
-   "title": "Pipeline back-pressure & loss",
-   "description": "Queue depths across every ingest hand-off and aggregate ingest shedding. A queue that rises without draining identifies the blocked downstream stage.",
+    "title": "Pipeline back-pressure & readiness",
+    "description": "Queue depths across ingest hand-offs, authoritative ready-candidate state and its monotone revision, plus aggregate ingest shedding. A queue that rises without draining identifies the blocked downstream stage.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -2209,20 +2209,30 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "max(bm_decode_completion_depth{instance=\"$instance\"})",
-     "legendFormat": "decode → replay",
+      "expr": "max(bm_shred_ready_candidates{instance=\"$instance\"})",
+      "legendFormat": "ready candidates",
      "refId": "D"
     },
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
+     {
+      "datasource": {
+       "type": "prometheus",
+       "uid": "${DS_PROMETHEUS}"
+      },
+      "editorMode": "code",
+      "expr": "max(bm_repair_insert_channel_depth{instance=\"$instance\"})",
+      "legendFormat": "repair → decode",
+      "refId": "E"
      },
-     "editorMode": "code",
-     "expr": "max(bm_repair_insert_channel_depth{instance=\"$instance\"})",
-     "legendFormat": "repair → decode",
-     "refId": "E"
-    },
+     {
+      "datasource": {
+       "type": "prometheus",
+       "uid": "${DS_PROMETHEUS}"
+      },
+      "editorMode": "code",
+      "expr": "max(bm_shred_readiness_revision{instance=\"$instance\"})",
+      "legendFormat": "readiness revision",
+      "refId": "F"
+     },
     {
      "datasource": {
       "type": "prometheus",
@@ -2942,7 +2952,7 @@
     {
      "type": "timeseries",
      "title": "Spool / window fill over time",
-     "description": "Resident-ring state during spool and steady state: complete replay-ready slots, incomplete repair backlog, and total tracked span. Disk is used only for far-ahead prefetch overflow.",
+      "description": "Bounded frontier-cache state during spool and steady state: complete replay-ready slots, incomplete repair backlog, and total tracked span.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -3748,7 +3758,7 @@
     {
      "type": "timeseries",
      "title": "Repair backlog and blocking-gap distance",
-     "description": "Incomplete slots above root, distance from the executed frontier to the first missing slot in the harvest window, and buffered completion hints. Falling counts/distances mean gap closure is winning.",
+      "description": "Incomplete slots above root, distance from the executed frontier to the first missing slot in the harvest window, and ready slots buffered by replay. Falling counts/distances mean gap closure is winning.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -3866,8 +3876,8 @@
     },
     {
      "type": "timeseries",
-     "title": "Slot completion rate — aggregate (+ source breakdown)",
-     "description": "Slots completed/s by turbine and repair, their aggregate, and SlotComplete hints actually observed by the replay feed. A persistent completed-vs-feed_seen gap exposes completion-hint loss or feed starvation.",
+      "title": "Candidate readiness rate — aggregate (+ source breakdown)",
+      "description": "Candidates made ready/s by turbine and repair, their aggregate, and coalesced readiness wakes observed by the replay feed. Wakes are hints; replay reconciles authoritative ready-candidate state after each wake.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -4023,7 +4033,7 @@
        },
        "editorMode": "code",
        "expr": "sum(rate(bm_replay_completed_seen_total{instance=\"$instance\"}[$__rate_interval]))",
-       "legendFormat": "feed_seen/s",
+        "legendFormat": "feed_wakes/s",
        "refId": "D"
       }
      ]
@@ -4205,7 +4215,7 @@
        },
        "editorMode": "code",
        "expr": "sum(rate(bm_replay_stale_sets_total{instance=\"$instance\"}[$__rate_interval]))",
-       "legendFormat": "stale_completions/s",
+        "legendFormat": "stale_wakes/s",
        "refId": "D"
       },
       {
@@ -4225,7 +4235,7 @@
   {
    "type": "row",
    "collapsed": true,
-   "title": "Shred window — frontier-anchored resident ring",
+    "title": "Shred cache — bounded frontier state",
    "gridPos": {
     "h": 1,
     "w": 24,
@@ -4236,8 +4246,8 @@
    "panels": [
     {
      "type": "timeseries",
-     "title": "Resident ring — Zone H residency",
-     "description": "Frontier-anchored shred ring: RAM-resident slot count (bm_shred_zone_h_resident_slots, plateaus around --shred-ram-slots K) vs total window span. Under lag the span balloons while the resident working set stays bounded — the design's asymmetry that keeps take_slot fault-free. See docs/design/frontier-anchored-shred-ring.md.",
+      "title": "Cache memory — charge composition vs limit",
+      "description": "Total logically charged cache memory and its configured hard limit, with primary payload, retained FEC payload, conservative metadata, recovery reserve, and selected/harvest decode-workspace reserve composition.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -4271,13 +4281,13 @@
          }
         ]
        },
-       "unit": "none"
+        "unit": "bytes"
       },
       "overrides": [
        {
         "matcher": {
          "id": "byName",
-         "options": "resident_slots"
+          "options": "memory"
         },
         "properties": [
          {
@@ -4292,7 +4302,7 @@
        {
         "matcher": {
          "id": "byName",
-         "options": "span_slots"
+          "options": "limit"
         },
         "properties": [
          {
@@ -4327,8 +4337,8 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "max(bm_shred_zone_h_resident_slots{instance=\"$instance\"})",
-       "legendFormat": "resident_slots",
+        "expr": "max(bm_shred_memory_bytes{instance=\"$instance\"})",
+        "legendFormat": "memory",
        "refId": "A"
       },
       {
@@ -4337,16 +4347,66 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "max(bm_shred_window_span_slots{instance=\"$instance\"})",
-       "legendFormat": "span_slots",
-       "refId": "B"
-      }
+        "expr": "max(bm_shred_memory_limit_bytes{instance=\"$instance\"})",
+        "legendFormat": "limit",
+        "refId": "B"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "max(bm_shred_payload_bytes{instance=\"$instance\"})",
+        "legendFormat": "payload",
+        "refId": "C"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "max(bm_shred_fec_bytes{instance=\"$instance\"})",
+        "legendFormat": "FEC",
+        "refId": "D"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "max(bm_shred_metadata_bytes_estimate{instance=\"$instance\"})",
+        "legendFormat": "metadata",
+        "refId": "E"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "max(bm_shred_recovery_reserved_bytes{instance=\"$instance\"})",
+        "legendFormat": "recovery reserve",
+        "refId": "F"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "max(bm_shred_decode_workspace_reserved_bytes{instance=\"$instance\"})",
+        "legendFormat": "decode reserve",
+        "refId": "G"
+       }
      ]
     },
     {
      "type": "timeseries",
-     "title": "Ring memory — RAM vs spilled disk",
-     "description": "Resident payload bytes (bm_shred_resident_bytes, bounded by --shred-ram-bytes) vs on-disk Zone C prefetch-overflow (bm_shred_window_bytes). RAM stays capped; the far-ahead lead spills to disk as natural back-pressure — never the page-cache-eviction growth the old disk-backed window hit.",
+      "title": "Cache contents & authoritative readiness",
+      "description": "Tracked slots, FEC sets, shred records, conflicted-slot tombstones, and currently ready candidates. readiness_revision is the monotone authoritative-ready-set revision and uses the right axis.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -4380,13 +4440,13 @@
          }
         ]
        },
-       "unit": "bytes"
+        "unit": "none"
       },
       "overrides": [
        {
         "matcher": {
          "id": "byName",
-         "options": "resident_ram"
+          "options": "ready candidates"
         },
         "properties": [
          {
@@ -4401,11 +4461,15 @@
        {
         "matcher": {
          "id": "byName",
-         "options": "spilled_disk"
+          "options": "readiness revision"
         },
         "properties": [
-         {
-          "id": "color",
+          {
+           "id": "custom.axisPlacement",
+           "value": "right"
+          },
+          {
+           "id": "color",
           "value": {
            "mode": "fixed",
            "fixedColor": "orange"
@@ -4436,8 +4500,8 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "max(bm_shred_resident_bytes{instance=\"$instance\"})",
-       "legendFormat": "resident_ram",
+        "expr": "max(bm_shred_slots{instance=\"$instance\"})",
+        "legendFormat": "slots",
        "refId": "A"
       },
       {
@@ -4446,16 +4510,56 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "max(bm_shred_window_bytes{instance=\"$instance\"})",
-       "legendFormat": "spilled_disk",
-       "refId": "B"
-      }
+        "expr": "max(bm_shred_fec_sets{instance=\"$instance\"})",
+        "legendFormat": "FEC sets",
+        "refId": "B"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "max(bm_shred_shreds{instance=\"$instance\"})",
+        "legendFormat": "shreds",
+        "refId": "C"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "max(bm_shred_conflicted_slots{instance=\"$instance\"})",
+        "legendFormat": "conflicted slots",
+        "refId": "D"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "max(bm_shred_ready_candidates{instance=\"$instance\"})",
+        "legendFormat": "ready candidates",
+        "refId": "E"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "max(bm_shred_readiness_revision{instance=\"$instance\"})",
+        "legendFormat": "readiness revision",
+        "refId": "F"
+       }
      ]
     },
     {
      "type": "timeseries",
-     "title": "Promotions & prefetch faults",
-     "description": "Zone C -> Zone H promotion rate (disk->RAM prefetch as the frontier advances — healthy background activity) vs prefetch-fault rate (take_slot faulting to disk for a not-yet-promoted Zone-H slot). Any sustained prefetch-fault rate means --shred-ram-slots is too small for the lag. pending_queue (right axis) = promotions queued off the feed thread awaiting the decode drain; should stay near 0.",
+      "title": "Capacity, coherence & readiness events",
+      "description": "Whole-slot evictions and admission drops under hard capacity pressure; coherent-candidate conflicts and structural rejects; bounded-wakeup coalescing; and stale candidate tokens rejected after generation or readiness changed.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -4495,7 +4599,7 @@
        {
         "matcher": {
          "id": "byName",
-         "options": "prefetch_faults_per_sec"
+          "options": "capacity_drops/s"
         },
         "properties": [
          {
@@ -4510,7 +4614,7 @@
        {
         "matcher": {
          "id": "byName",
-         "options": "promotions_per_sec"
+          "options": "evictions/s"
         },
         "properties": [
          {
@@ -4525,7 +4629,7 @@
        {
         "matcher": {
          "id": "byName",
-         "options": "pending_queue"
+          "options": "stale_tokens/s"
         },
         "properties": [
          {
@@ -4564,8 +4668,8 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "sum(rate(bm_shred_promotions_total{instance=\"$instance\"}[$__rate_interval]))",
-       "legendFormat": "promotions_per_sec",
+        "expr": "sum(rate(bm_shred_evicted_total{instance=\"$instance\"}[$__rate_interval]))",
+        "legendFormat": "evictions/s",
        "refId": "A"
       },
       {
@@ -4574,8 +4678,8 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "sum(rate(bm_shred_prefetch_faults_total{instance=\"$instance\"}[$__rate_interval]))",
-       "legendFormat": "prefetch_faults_per_sec",
+        "expr": "sum(rate(bm_shred_capacity_dropped_total{instance=\"$instance\"}[$__rate_interval]))",
+        "legendFormat": "capacity_drops/s",
        "refId": "B"
       },
       {
@@ -4584,10 +4688,40 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "max(bm_shred_pending_promotions{instance=\"$instance\"})",
-       "legendFormat": "pending_queue",
-       "refId": "C"
-      }
+        "expr": "sum(rate(bm_shred_conflicts_total{instance=\"$instance\"}[$__rate_interval]))",
+        "legendFormat": "conflicts/s",
+        "refId": "C"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "sum(rate(bm_shred_structural_rejected_total{instance=\"$instance\"}[$__rate_interval]))",
+        "legendFormat": "structural_rejects/s",
+        "refId": "D"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "sum(rate(bm_shred_wakeup_coalesced_total{instance=\"$instance\"}[$__rate_interval]))",
+        "legendFormat": "wakeups_coalesced/s",
+        "refId": "E"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "sum(rate(bm_shred_stale_token_total{instance=\"$instance\"}[$__rate_interval]))",
+        "legendFormat": "stale_tokens/s",
+        "refId": "F"
+       }
      ]
     }
    ]
@@ -4858,7 +4992,7 @@
     {
      "type": "timeseries",
      "title": "Repair losses & errors /s",
-     "description": "Where repair round-trips die: send/serialize errors, ticks with no usable peer, responses with no matching in-flight nonce (answered late), nonce mismatches, response sigverify failures, and window insert errors (repair-sourced shreds, inserted by the decode thread).",
+      "description": "Where repair round-trips die: send/serialize and peer errors, nonce failures, response sigverify/window errors, plus generation-tagged request or cooldown state invalidated by cache eviction, journal overrun, or stale response.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -4970,7 +5104,17 @@
        "expr": "sum(rate(bm_repair_window_errors_total{instance=\"$instance\"}[$__rate_interval]))",
        "legendFormat": "window_errors/s",
        "refId": "F"
-      }
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "sum by (cause) (rate(bm_repair_invalidated_total{instance=\"$instance\"}[$__rate_interval]))",
+        "legendFormat": "invalidated {{cause}}/s",
+        "refId": "G"
+       }
      ]
     },
     {
@@ -5093,8 +5237,8 @@
     },
     {
      "type": "timeseries",
-     "title": "Latest repair target range & missing shreds",
-     "description": "Absolute lowest/highest target slots on the latest repair tick. missing_shreds is a count on the right axis; it is not a slot span.",
+      "title": "Repair target range & discovery cursor",
+      "description": "Absolute lowest/highest target slots on the latest repair tick and the persistent widening-discovery cursor. missing_shreds is a count on the right axis; it is not a slot span.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -5193,7 +5337,17 @@
        "expr": "max(bm_repair_last_target_missing_shreds{instance=\"$instance\"})",
        "legendFormat": "missing_shreds",
        "refId": "C"
-      }
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "max(bm_repair_discovery_cursor_slot{instance=\"$instance\"})",
+        "legendFormat": "discovery_cursor",
+        "refId": "D"
+       }
      ]
     }
    ]
@@ -6517,8 +6671,8 @@
    "panels": [
     {
      "type": "timeseries",
-     "title": "Ingest channel depths (back-pressure)",
-     "description": "Pending items at each hop: recv→prefilter→sigverify→decode→replay, plus the bounded repair→decode hand-off. Sustained growth = downstream back-pressure.",
+      "title": "Ingest channel depths & readiness",
+      "description": "Pending items through recv→prefilter→sigverify, the bounded repair→decode hand-off, and authoritative ready-candidate state with its monotone revision. Sustained queue growth means downstream back-pressure.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -6607,26 +6761,36 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "max(bm_decode_completion_depth{instance=\"$instance\"})",
-       "legendFormat": "decode→replay",
+        "expr": "max(bm_shred_ready_candidates{instance=\"$instance\"})",
+        "legendFormat": "ready candidates",
        "refId": "D"
       },
-      {
-       "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "max(bm_repair_insert_channel_depth{instance=\"$instance\"})",
+        "legendFormat": "repair→decode",
+        "refId": "E"
        },
-       "editorMode": "code",
-       "expr": "max(bm_repair_insert_channel_depth{instance=\"$instance\"})",
-       "legendFormat": "repair→decode",
-       "refId": "E"
-      }
-     ]
-    },
-    {
-     "type": "timeseries",
-     "title": "Pipeline loss & disconnect signals /s",
-     "description": "Receiver/prefilter/sigverify rates are channel-full eviction or drop signals. decode/repair completion-send failures mean the replay receiver disconnected (normally shutdown only). replay_buffered is a lossy completion-hint cap. Any nonzero value needs interpretation by class; repair hand-off shedding remains in the Repair row.",
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "max(bm_shred_readiness_revision{instance=\"$instance\"})",
+        "legendFormat": "readiness revision",
+        "refId": "F"
+       }
+      ]
+     },
+     {
+      "type": "timeseries",
+      "title": "Pipeline loss & bounded-cache signals /s",
+      "description": "Receiver/prefilter/sigverify and repair-insert rates expose channel-full shedding. Capacity drops reject admission under the hard cache limit; wake coalescing is expected under bursts because readiness is authoritative; stale tokens show generation/readiness races safely rejected.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -6715,8 +6879,8 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "sum(rate(bm_decode_completion_dropped_total{instance=\"$instance\"}[$__rate_interval]))",
-       "legendFormat": "decode",
+        "expr": "sum(rate(bm_shred_wakeup_coalesced_total{instance=\"$instance\"}[$__rate_interval]))",
+        "legendFormat": "wake_coalesced",
        "refId": "D"
       },
       {
@@ -6725,8 +6889,8 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "sum(rate(bm_repair_completion_dropped_total{instance=\"$instance\"}[$__rate_interval]))",
-       "legendFormat": "repair",
+        "expr": "sum(rate(bm_repair_insert_dropped_total{instance=\"$instance\"}[$__rate_interval]))",
+        "legendFormat": "repair_insert",
        "refId": "E"
       },
       {
@@ -6735,10 +6899,20 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "sum(rate(bm_replay_buffered_dropped_total{instance=\"$instance\"}[$__rate_interval]))",
-       "legendFormat": "replay_buffered",
-       "refId": "F"
-      }
+        "expr": "sum(rate(bm_shred_capacity_dropped_total{instance=\"$instance\"}[$__rate_interval]))",
+        "legendFormat": "capacity",
+        "refId": "F"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "sum(rate(bm_shred_stale_token_total{instance=\"$instance\"}[$__rate_interval]))",
+        "legendFormat": "stale_token",
+        "refId": "G"
+       }
      ]
     },
     {

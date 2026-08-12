@@ -5,7 +5,8 @@ mmap'd `AccountsStore` (an immutable snapshot append-vec **base** + a bounded
 slab/free-list **delta**, replacing the old rocksdb store — see
 `docs/design/bm-accounts-store.md` and `docs/design/bounded-slab-delta.md`),
 builds the leader schedule from the manifest's frozen epoch stakes, ingests shreds
-(gossip → receive → prefilter → sigverify → FEC decode → resident shred ring), pulls the
+(gossip → receive → prefilter → sigverify → FEC decode → bounded RAM-only
+frontier cache), pulls the
 chain forward with UDP **repair**, and **replays** the resulting blocks through
 `solana-svm` — all in one process.
 
@@ -84,13 +85,17 @@ per-branch commits + state live in the **PROGRESS.md branch table**.
 - **`wip-fast`** — temporary throughput-first cut from `wip`. It removes periodic
   crash generations in favor of one controlled-shutdown checkpoint; current
   implementation and validation state live in PROGRESS.md.
+- **`wip-frontier`** — local F0-F4 successor candidate from `wip-fast`: bounded
+  RAM-only shred cache plus coherent FEC/readiness/repair integration. F5 host
+  acceptance and the exact current status live in PROGRESS.md.
 
 `main` and `wip` remain the maintained lines. `wip-fast` must be integrated or
 explicitly archived when this throughput cut concludes. The retired modularization
 experiment is preserved as tag `archive/wip-mod`.
 
-The whole agave 4.1.2 stack builds from the `BlockMachineHQ/agave` fork
-(`bm-4.1.2-shred-exports`) via `[patch.crates-io]` — mechanism + runbook in
+The whole agave 4.1.2 stack builds from the `BlockMachineHQ/agave` fork via
+`[patch.crates-io]`; the `wip-frontier` protocol toolkit is pinned at
+`f64e58c039` — mechanism + runbook in
 "Verify before changing" and `docs/design/agave-4.1-migration.md`. Replay is
 bit-faithful **within** an epoch. The former `wip-epoch @ a6d0682` code is
 integrated in `wip`: it exact-matched live 1004→1005 and clean-reopened, then a
@@ -201,11 +206,11 @@ streaming-extract throughput, `base_accounts_kept`/`base_appendvecs`/`base_mmap_
 `bank_slot`, `spool_seed_slots`); **ingest** (`ingest_live_tip_slot` = highest raw
 shred slot seen, `prefilter_*`/`sigverify_*`/`decode_*` counters, silent channel-drop
 `*_dropped_total`, channel-depth gauges, `*_heartbeat_total`);
-**shred window (resident ring)** (`shred_window_bytes` disk-overflow bytes,
-`shred_resident_bytes`, `shred_zone_h_resident_slots`,
-`shred_promotions_total`/`shred_pending_promotions`, `shred_prefetch_faults_total`
-must stay 0, `shred_window_recovered_total`,
-`shred_window_incomplete_slots`/`_complete_slots`/`_span_slots`);
+**shred frontier cache** (`shred_memory_bytes`/`_limit_bytes`, payload/FEC/
+metadata/decode-workspace accounting, slots/FEC-sets/shreds/conflicted-slots,
+evictions/capacity-drops/conflicts/structural-rejections, authoritative
+ready-candidates/readiness-revision/stale-token/wakeup-coalescing, and retained
+`shred_window_recovered_total` plus incomplete/complete/span gauges);
 **repair** (`repair_*` effectiveness); **fork choice** (`forkchoice_confirmed_tip`/
 `_heaviest_tip`/`_tracked_slots`/`_threshold_stake`/`_heaviest_child_subtree_stake`/
 `_unknown_epoch_votes_total` (votes credited zero stake — slot's epoch not in the
@@ -316,7 +321,7 @@ lib/
                          canonical mutation fsyncs dirty before changing delta state. Dirty, mismatched, interrupted, or
                          old-schema stores are never resumed and force a fresh network snapshot.
     src/encode.rs        Lean bm delta record (64-byte header incl. modification slot + data, NO legacy AccountHash / write_version).
-  shred/               TVU substrate + repair + resident shred ring. bm_shred::spawn(...) → (ShredStage, Receiver<SlotComplete>).
+  shred/               TVU substrate + repair + bounded RAM-only frontier cache. bm_shred::spawn(...) → (ShredStage, Receiver<WindowWake>).
     src/socket.rs        bind_tvu: multi-bind UDP (SO_REUSEPORT, one socket per receiver thread).
     src/receiver.rs      solana_streamer receiver bridge: 1 ms coalesce → bounded EvictingSender (drop-oldest).
     src/prefilter.rs     Port of agave ShredFetchStage::modify_packets. agave 4.1 sealed should_discard_shred behind
@@ -324,24 +329,23 @@ lib/
                          reachable subset (version + (root,max_slot] slot window) via public layout getters; the deferred
                          structural checks are non-hash and covered downstream (docs/design/agave-4.1-migration.md).
     src/sigverify.rs     Rayon pool + LRU cache + shared SlotPubkeys; solana_ledger::sigverify_shreds per batch.
-    src/decode.rs        The SINGLE window inserter and sole SlotComplete sender: turbine-verified packets +
-                          repair-verified payloads (bounded repair->decode hand-off) → ShredWindow::insert_payload.
+    src/decode.rs        The SINGLE cache inserter and sole WindowWake sender: turbine-verified packets +
+                          repair-verified generation-bearing envelopes (bounded repair->decode hand-off) → ShredWindow admission.
+                          Repair generations are revalidated immediately before admission; stale responses drop.
                           An unexpected sender disconnect while replay runs is fatal; full stage supervision remains P0-9.
-    src/window.rs        ShredWindow — frontier-anchored RESIDENT RING (docs/design/frontier-anchored-shred-ring.md,
-                         landed 70fbede). RAM working set [frontier, frontier+K] so take_slot never faults, an
-                         incremental O(1) window index (no O(N)-under-lock scans), and disk as prefetch-OVERFLOW
-                         only for the far-ahead spool lead. FEC: shreds grouped by fec_set_index; >= num_data →
-                         solana_ledger::shred::recover (the public wrapper 4.1 removed, re-exposed by the agave fork —
-                         docs/design/agave-4.1-migration.md). take_slot → deshred + decode Vec<Entry>; repair_targets
-                         returns incomplete slots + frontier probe. This REPLACED the old disk-backed single-Mutex
-                         window whose O(N) scans + page-cache eviction death-spiralled when replay lagged
-                         (2026-07-04 RCA); the 2026-07-05 soak validated the ring (window_bytes=0, prefetch_faults=0,
-                         mismatched=0 under a 7.8k-slot excursion + repair-only ~103k-slot catch-up).
+    src/window.rs        ShredWindow — hard-capacity RAM-only frontier cache
+                          (docs/design/bounded-frontier-shred-cache.md). It keeps one coherent MR/CMR FEC candidate,
+                          derives readiness authoritatively from generation-checked state, uses bounded leases for
+                          take/harvest, and evicts farthest noncritical FEC/slot state without writing replay shreds
+                          to disk. Observed valid identity conflicts revoke readiness and fail closed if selected.
+                          The 2-GiB/1,024-slot defaults are experimental pending host A/B.
     src/repair.rs        UDP repair (single bmRepair thread). repair_targets = 52%-latch-chain-first (via fork
-                         choice; P0-2 caveat). Budget SCALES with the verified-peer pool; each missing shred fanned to
-                         REQUEST_REDUNDANCY peers (first wins). Verified responses are FORWARDED to decode
-                         over a bounded channel (repair never touches the window mutex per shred; overflow
-                         sheds + re-requests after cooldown — bm_repair_insert_dropped_total). Single
+                          choice; P0-2 caveat). Budget SCALES with the verified-peer pool; each missing shred fanned to
+                          REQUEST_REDUNDANCY peers (first wins). Repair consumes the revisioned eviction journal,
+                          invalidates matching generation-tagged requests/cooldowns, resets local belief on journal
+                          overrun, and forwards verified responses to decode over a bounded channel. Urgent fill and
+                          persistent widening discovery have separate quotas. Bounded orphan ancestry remains
+                          deferred/open because the legacy response seam accepts shred payloads only. Single
                          ::steady_state config, coexists with replay. (No bootstrap-phase repair: the [S, tip]
                          interior is un-repairable during the download — docs/design/continuous-spool-to-tip.md.)
     src/fork_choice.rs   ForkChoice — slot-keyed HeaviestSubtreeForkChoice minus Tower. Commit GATE is a monotone
@@ -547,8 +551,8 @@ links.
 Prose docs live under `docs/`:
 
 - **`docs/architecture/`** — `replay-index.md` (SUPERSEDED — described a retired
-  durable-index design; the current window is `lib/shred/src/window.rs`, see
-  `docs/design/frontier-anchored-shred-ring.md`).
+  durable-index design; the current cache is `lib/shred/src/window.rs`, see
+  `docs/design/bounded-frontier-shred-cache.md`).
 - **`docs/design/`** — proposals + reasoning:
   `vote-driven-fork-choice.md` (the landed subtree-weight confirmation gate + why
   the exact-slot 52% tally wedged mainnet), `bm-accounts-store.md` (the landed mmap
@@ -558,7 +562,8 @@ Prose docs live under `docs/`:
    path to 5 slots/s — W1–W5 + hardware envelope), `multicore-replay.md`,
    `resumable-replay-checkpoint.md`, `fast-catchup-bootstrap.md` (parallel-bootstrap
    spool), `continuous-spool-to-tip.md` (spool turbine to the tip, no bootstrap
-   repair), `frontier-anchored-shred-ring.md` (LANDED `70fbede`: RAM-resident
+   repair), `bounded-frontier-shred-cache.md` (current RAM-only cache mechanism
+   and open F5 acceptance), `frontier-anchored-shred-ring.md` (historical LANDED `70fbede`: RAM-resident
    near-frontier shred ring + disk prefetch-overflow + repair aligned to the working
     set — fixed the 2026-07-04 shred-window death-spiral so replay never starves,
     validated by the 2026-07-05 soak), `wip-replay-execute-path.md` (S1–S5
@@ -597,9 +602,9 @@ Prose docs live under `docs/`:
 Before re-implementing any pipeline stage, **read the agave source first**. The
 sole local agave checkout is `/Users/aniket/Projects/Solana/agave` (a full tree,
 incl. `unified-scheduler-logic`/`-pool`, `svm`, `accounts-db`, `runtime`) on fork
-branch `bm-4.1.2-shred-exports` @ `31086c97` (upstream `v4.1.2` plus the one
-shred-exports commit), tracking `bm-fork`. The crates bm actually builds come from
-that same `BlockMachineHQ/agave` fork branch — see
+branch `bm-4.1.2-shred-exports` @ `f64e58c039` (upstream `v4.1.2` plus the
+Bank-free shred protocol toolkit), tracking `bm-fork`. The crates bm actually
+builds come from that same `BlockMachineHQ/agave` fork branch — see
 `docs/design/agave-4.1-migration.md`. (The old standalone pipeline-map documents
 `gossip_to_accounts_pipeline.md` / `shred_ingestion_pipeline.md` are no longer on
 disk — 2026-07-09 audit; restore them or rely on the source + `docs/reference/`.)
@@ -620,8 +625,9 @@ The project-specific constraints below explain the current dependency mechanism:
   pipeline behind `Arc<Bank>` (both `should_discard_shred` and FEC `recover` became
   Bank-coupled; internals `pub(super)`). bm has no Bank, so the whole agave 4.1.2
   stack (75 crates) is built from the `BlockMachineHQ/agave` fork branch
-  `bm-4.1.2-shred-exports`, which re-exposes the public `shred::recover` wrapper
-  (a single +25-line additive commit). Rebase that one commit forward per 4.1.x and
+  `bm-4.1.2-shred-exports`, which exposes the compact Bank-free parsing,
+  FEC-identity/chaining, duplicate-comparison, and validated-recovery toolkit used
+  by the RAM-only cache. Rebase that additive fork change forward per 4.1.x and
   bump the `rev` (runbook in `docs/design/agave-4.1-migration.md`).
 - Don't bump `rocksdb` off `=0.24.0` — bm-store no longer uses rocksdb (it's the
   mmap base+delta now), but rocksdb still arrives **transitively** via solana-ledger

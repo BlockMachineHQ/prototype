@@ -417,7 +417,7 @@ fn pending_gate_ids() -> [Pubkey; 8] {
 
 /// The ELF the stake-v5 upgrade fixture deploys — the exact test ELF agave's
 /// own `core_bpf_migration` tests push through `deploy_program`
-/// (programs/bpf_loader/test_elfs/out/noop_aligned.so @ fork `31086c97`,
+/// (programs/bpf_loader/test_elfs/out/noop_aligned.so @ fork `f64e58c039`,
 /// referenced from core_bpf_migration/mod.rs:578-581).
 const MIGRATION_ELF: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),

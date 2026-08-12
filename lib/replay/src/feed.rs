@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 use ::metrics::{counter, gauge};
 // HARVEST_WINDOW — the vote-acceptance window above the frontier — is defined
 // once in `bm_shred::fork_choice`, shared with the gossip vote listener's gate.
-use bm_shred::fork_choice::HARVEST_WINDOW;
-use bm_shred::{ForkChoice, ShredFilterState, ShredWindow, SlotComplete};
-use crossbeam_channel::{
-    Receiver, RecvTimeoutError, Sender, TrySendError, bounded, never, unbounded,
+use bm_shred::fork_choice::{EdgeInsertResult, HARVEST_WINDOW};
+use bm_shred::{
+    CandidateReadiness, CandidateToken, ForkChoice, LeaseKind, ReadyCandidate, ShredFilterState,
+    ShredWindow, WindowWake,
 };
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, unbounded};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_clock::Slot;
@@ -37,20 +38,19 @@ use crate::metrics::{
     OVERLAY_DELTA_ALLOCATIONS, OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
     OVERLAY_DELTA_REUSED_ALLOCATIONS, OVERLAY_DELTA_SEGMENTS, OVERLAY_FLUSH_BACKLOG,
     OVERLAY_FLUSH_COMMIT_NS, OVERLAY_FLUSH_ERROR, OVERLAY_GET_BASE, OVERLAY_GET_HOT,
-    OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS, REPLAY_APPLY_WRITES_NS,
-    REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS, REPLAY_COMMIT_COLLECT_NS,
-    REPLAY_COMPLETED_SEEN, REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_DAG_CALC_NS, REPLAY_ENTRIES,
-    REPLAY_ENTRY_LOCKS_NS, REPLAY_EXEC_GROUPS, REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES,
-    REPLAY_EXECUTE_CHECK_NS, REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS,
-    REPLAY_EXECUTED_FRONTIER, REPLAY_FEED_DISPATCH_NS, REPLAY_FINALIZE_SLOT_NS,
-    REPLAY_FIRST_GAP_ABOVE_FRONTIER, REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING,
-    REPLAY_HARVEST_VOTES_NS, REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT,
-    REPLAY_HOUSEKEEPING_NS, REPLAY_LAG_SLOTS, REPLAY_ORACLE_RECONCILE_NS,
-    REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS,
-    REPLAY_SANITIZE_VERIFY_NS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES,
-    REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
-    REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, STORE_DISK_AVAILABLE_BYTES,
-    TIP_SLOTS_PER_SEC,
+    OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS, REPLAY_APPLY_WRITES_NS, REPLAY_BUFFERED_SLOTS,
+    REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN, REPLAY_CRITICAL_PATH_DAG_NS,
+    REPLAY_DAG_CALC_NS, REPLAY_ENTRIES, REPLAY_ENTRY_LOCKS_NS, REPLAY_EXEC_GROUPS,
+    REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS,
+    REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS, REPLAY_EXECUTED_FRONTIER,
+    REPLAY_FEED_DISPATCH_NS, REPLAY_FINALIZE_SLOT_NS, REPLAY_FIRST_GAP_ABOVE_FRONTIER,
+    REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING, REPLAY_HARVEST_VOTES_NS,
+    REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT, REPLAY_HOUSEKEEPING_NS, REPLAY_LAG_SLOTS,
+    REPLAY_ORACLE_RECONCILE_NS, REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL,
+    REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC,
+    REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS,
+    REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS,
+    STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -58,20 +58,12 @@ use crate::scheduler::Scheduler;
 
 /// Recv wait on the completion channel; also the gate-recheck cadence while the
 /// channel is idle. 100 ms (was 500) so a child confirmed by the gossip vote
-/// listener between SlotCompletes is committed within ~a tick instead of waiting
-/// for the next completion. Costless during catch-up (the channel is never idle
+/// listener between readiness wakes is committed within ~a tick instead of waiting
+/// for the next wake. Costless during catch-up (the channel is rarely idle
 /// there) and cheap at tip-hold (the Timeout pass re-peeks nothing — `harvested`
 /// guards — so it is one fork-choice lock + a window range scan).
 const RECV_TIMEOUT: Duration = Duration::from_millis(100);
 const LOG_CADENCE: Duration = Duration::from_secs(10);
-/// Max (slot → parent) reorder hints buffered ahead of the replay frontier.
-/// Sized to hold a full parallel-bootstrap spool: replay starts at the snapshot
-/// slot `S` and must buffer every completed slot up to the live tip
-/// (~download-window slots, a few thousand) while repair fills the `[S, T0]`
-/// seed gap that gates parent-contiguous progress. 8192 covers a long download
-/// with margin; only a replay that falls permanently behind real-time (a
-/// separate go/no-go failure) would exceed it.
-const MAX_BUFFERED_SLOTS: usize = 8192;
 const REPLAY_VERIFY_THREADS: usize = 4;
 /// Cores held back from the auto-sized `bmReplayExec` pool for gossip / shred
 /// ingest / repair / the verify pool, so parallel execution doesn't starve them.
@@ -102,11 +94,11 @@ const WEDGE_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
 struct HarvestRequest {
     frontier: Slot,
-    slots: Vec<Slot>,
+    candidates: Vec<ReadyCandidate>,
 }
 
 struct ParsedHarvest {
-    slot: Slot,
+    token: CandidateToken,
     votes: Vec<(Pubkey, Slot)>,
 }
 
@@ -139,14 +131,15 @@ impl HarvestWorker {
                 while let Ok(request) = request_rx.recv() {
                     let start = Instant::now();
                     let frontier = request.frontier;
-                    let mut parsed = Vec::with_capacity(request.slots.len());
+                    let mut parsed = Vec::with_capacity(request.candidates.len());
                     let mut retryable = false;
-                    for slot in request.slots {
+                    for candidate in request.candidates {
                         if worker_cancel.load(Ordering::Relaxed) {
                             return;
                         }
-                        match window.peek_entries(slot) {
-                            Ok(Some(entries)) => {
+                        match window.lease(candidate.token, LeaseKind::Harvest) {
+                            Ok(lease) => match lease.decode_entries() {
+                            Ok(entries) => {
                                 let votes: Vec<(Pubkey, Slot)> = entries
                                     .iter()
                                     .flat_map(|entry| entry.transactions.iter())
@@ -155,11 +148,18 @@ impl HarvestWorker {
                                             .map(|(voter, voted_slot, _)| (voter, voted_slot))
                                     })
                                     .collect();
-                                parsed.push(ParsedHarvest { slot, votes });
+                                parsed.push(ParsedHarvest {
+                                    token: candidate.token,
+                                    votes,
+                                });
                             }
-                            Ok(None) => retryable = true,
                             Err(error) => {
-                                tracing::debug!(slot, %error, "vote-harvest peek failed");
+                                tracing::debug!(slot = candidate.token.slot, %error, "vote-harvest decode failed");
+                                retryable = true;
+                            }
+                            },
+                            Err(error) => {
+                                tracing::debug!(slot = candidate.token.slot, %error, "vote-harvest lease failed");
                                 retryable = true;
                             }
                         }
@@ -209,7 +209,7 @@ impl Drop for HarvestWorker {
 
 struct HarvestState {
     worker: Option<HarvestWorker>,
-    harvested: HashSet<Slot>,
+    harvested: HashSet<(Slot, u64)>,
     in_flight: bool,
     retry_not_before: Option<Instant>,
 }
@@ -381,13 +381,13 @@ impl HarvestState {
         &mut self,
         frontier: Slot,
         window: &ShredWindow,
-        slots: &BTreeMap<Slot, Slot>,
+        ready: &BTreeMap<Slot, ReadyCandidate>,
         fork_choice: &Mutex<ForkChoice>,
     ) -> u64 {
         let hi = frontier.saturating_add(HARVEST_WINDOW);
-        let window_slots: Vec<(Slot, Slot)> = slots
+        let candidates: Vec<ReadyCandidate> = ready
             .range(frontier.saturating_add(1)..=hi)
-            .map(|(&slot, &parent)| (slot, parent))
+            .map(|(_, candidate)| *candidate)
             .collect();
 
         // Keep edge repair synchronous and atomic with selection. Parsing is the
@@ -396,8 +396,8 @@ impl HarvestState {
         // advance.
         {
             let mut fc = fork_choice.lock().unwrap();
-            for &(slot, parent) in &window_slots {
-                fc.insert(slot, parent);
+            for candidate in &candidates {
+                fc.insert(candidate.token.slot, candidate.parent_slot);
             }
         }
 
@@ -409,17 +409,21 @@ impl HarvestState {
             {
                 return 0;
             }
-            let candidates: Vec<Slot> = window_slots
+            let unharvested: Vec<ReadyCandidate> = candidates
                 .iter()
-                .map(|(slot, _)| *slot)
-                .filter(|slot| !self.harvested.contains(slot))
+                .copied()
+                .filter(|candidate| {
+                    !self
+                        .harvested
+                        .contains(&(candidate.token.slot, candidate.token.generation))
+                })
                 .collect();
-            if candidates.is_empty() {
+            if unharvested.is_empty() {
                 return 0;
             }
             match worker.request(HarvestRequest {
                 frontier,
-                slots: candidates,
+                candidates: unharvested,
             }) {
                 Ok(()) => {
                     self.in_flight = true;
@@ -433,7 +437,7 @@ impl HarvestState {
         harvest_votes_inline(
             frontier,
             window,
-            &window_slots,
+            &candidates,
             fork_choice,
             &mut self.harvested,
         );
@@ -444,6 +448,7 @@ impl HarvestState {
         &mut self,
         result: HarvestResult,
         frontier: Slot,
+        ready: &BTreeMap<Slot, ReadyCandidate>,
         fork_choice: &Mutex<ForkChoice>,
     ) -> u64 {
         self.in_flight = false;
@@ -452,6 +457,10 @@ impl HarvestState {
             return result.elapsed_ns;
         }
         for parsed in result.parsed {
+            let token = parsed.token;
+            if ready.get(&token.slot).map(|candidate| candidate.token) != Some(token) {
+                continue;
+            }
             let mut fc = fork_choice.lock().unwrap();
             if fc.root() != frontier {
                 return result.elapsed_ns;
@@ -460,7 +469,7 @@ impl HarvestState {
                 fc.add_vote(voter, voted_slot);
             }
             drop(fc);
-            self.harvested.insert(parsed.slot);
+            self.harvested.insert((token.slot, token.generation));
         }
         result.elapsed_ns
     }
@@ -471,7 +480,7 @@ impl HarvestState {
         // their votes; descendants that survived under the new root remain
         // deduplicated.
         self.harvested
-            .retain(|slot| *slot > frontier && fork_choice.contains_slot(*slot));
+            .retain(|(slot, _)| *slot > frontier && fork_choice.contains_slot(*slot));
         self.retry_not_before = None;
     }
 }
@@ -491,13 +500,19 @@ pub fn forward_prefilter_max(tip: Slot, frontier: Slot) -> Slot {
 
 #[derive(Debug, Error)]
 enum ReplayFeedError {
-    #[error("completed slot {slot} missing from shred window")]
-    MissingCompletedSlot { slot: Slot },
     /// The SVM panicked replaying a slot. `catch_unwind` converts the unwind into
     /// this fatal error rather than swallowing it — a slot that does not replay is
     /// a hard halt, not a skip (fidelity discipline).
     #[error("slot {slot} replay panicked")]
     SlotReplayPanicked { slot: Slot },
+    #[error(
+        "candidate slot {slot} has parent {candidate_parent}, but replay frontier is {frontier}"
+    )]
+    CandidateParentMismatch {
+        slot: Slot,
+        candidate_parent: Slot,
+        frontier: Slot,
+    },
     /// A SUPPORTED epoch boundary failed while mutating durable/published state
     /// (artifact publication, catalog/leader installation). Distinct from the
     /// clean `FeedControl::EpochBoundary` halt: an intentionally unsupported
@@ -650,12 +665,11 @@ impl SlotProfile {
 }
 
 struct FeedStats {
-    completed_slots_seen: u64,
-    stale_sets: u64,
+    readiness_wakes_seen: u64,
+    stale_wakes: u64,
     slots_replayed: u64,
     entries_replayed: u64,
     transactions_replayed: u64,
-    buffered_slots_dropped: u64,
     profile: SlotProfile,
     last_log: Instant,
     catchup: CatchupStats,
@@ -671,12 +685,11 @@ struct FeedStats {
 impl FeedStats {
     fn new(initial_slot: Slot, async_profiles: Receiver<SlotProfile>) -> Self {
         Self {
-            completed_slots_seen: 0,
-            stale_sets: 0,
+            readiness_wakes_seen: 0,
+            stale_wakes: 0,
             slots_replayed: 0,
             entries_replayed: 0,
             transactions_replayed: 0,
-            buffered_slots_dropped: 0,
             profile: SlotProfile::default(),
             last_log: Instant::now(),
             catchup: CatchupStats::new(initial_slot),
@@ -714,42 +727,6 @@ impl CatchupStats {
     }
 }
 
-/// Drain `SlotComplete`s into a (slot → parent) map until `stop` is set, then
-/// return the accumulated map. Used during the parallel bootstrap to collect
-/// every slot the window completes *while the snapshot is still downloading* —
-/// the replay driver doesn't exist yet, but the completion signals must not be
-/// dropped (the decode→feed completion channel is unbounded, but an undrained
-/// backlog would otherwise sit unseen until hand-off — the collector keeps the
-/// (slot → parent) seed current). At hand-off the caller joins this and feeds the map to
-/// [`spawn_feed`] as its `initial` seed, so replay knows about the whole spool.
-/// Takes a *clone* of the decode receiver; the original is handed to `spawn_feed`
-/// for live completions that arrive after the hand-off.
-pub fn spawn_spool_collector(
-    rx: Receiver<SlotComplete>,
-    stop: Arc<AtomicBool>,
-) -> JoinHandle<BTreeMap<Slot, Slot>> {
-    Builder::new()
-        .name("bmSpoolCollect".into())
-        .spawn(move || {
-            let mut slots: BTreeMap<Slot, Slot> = BTreeMap::new();
-            while !stop.load(Ordering::Relaxed) {
-                match rx.recv_timeout(RECV_TIMEOUT) {
-                    Ok(complete) => {
-                        slots.entry(complete.slot).or_insert(complete.parent_slot);
-                    }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            // Drain anything already queued so the hand-off loses nothing.
-            while let Ok(complete) = rx.try_recv() {
-                slots.entry(complete.slot).or_insert(complete.parent_slot);
-            }
-            slots
-        })
-        .expect("spawn spool collector")
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeedExit {
     /// The feed stopped between slots and queued the sole shutdown checkpoint
@@ -761,11 +738,10 @@ pub enum FeedExit {
 
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_feed(
-    rx: Receiver<SlotComplete>,
+    rx: Receiver<WindowWake>,
     window: ShredWindow,
     driver: ReplayDriver,
     filter: ShredFilterState,
-    initial: BTreeMap<Slot, Slot>,
     tip: Arc<AtomicU64>,
     fork_choice: Arc<Mutex<ForkChoice>>,
     exit: Arc<AtomicBool>,
@@ -781,7 +757,6 @@ pub fn spawn_feed(
                 window,
                 driver,
                 filter,
-                initial,
                 tip,
                 fork_choice,
                 exit,
@@ -795,11 +770,10 @@ pub fn spawn_feed(
 
 #[allow(clippy::too_many_arguments)]
 fn run(
-    rx: Receiver<SlotComplete>,
+    rx: Receiver<WindowWake>,
     window: ShredWindow,
     driver: ReplayDriver,
     filter: ShredFilterState,
-    initial: BTreeMap<Slot, Slot>,
     tip: Arc<AtomicU64>,
     fork_choice: Arc<Mutex<ForkChoice>>,
     exit: Arc<AtomicBool>,
@@ -831,10 +805,10 @@ fn run(
     // Emit once: a gauge persists in the registry, so a single set is enough.
     gauge!(REPLAY_EXEC_POOL_THREADS).set(exec_thread_count as f64);
     tracing::info!(exec_threads = exec_thread_count, "replay execution ready");
-    // Seeded from the spool collector at the parallel-bootstrap hand-off: every
-    // slot the window completed while the snapshot downloaded. Empty on a plain
-    // (serial) start.
-    let mut slots: BTreeMap<Slot, Slot> = initial;
+    // Wakeups are hints only. Reconcile authoritative readiness immediately so
+    // startup/handoff works even when every earlier wake was coalesced or lost.
+    let mut ready = reconcile_ready(&window, driver.current_slot(), &fork_choice);
+    let mut revision = window.revision();
     let (mut dag, async_profiles) = DagState::new();
     let mut stats = FeedStats::new(driver.current_slot(), async_profiles);
 
@@ -890,26 +864,11 @@ fn run(
         }
     };
 
-    // Vote-driven fork choice: replay only commits a child of the frontier once
-    // cluster votes duplicate-confirm it, so bm never follows a dead/abandoned
-    // branch. Seed it with the spool's (slot → parent) edges so the tree is whole
-    // before the first selection.
-    {
-        let mut guard = fork_choice.lock().unwrap();
-        for (&slot, &parent) in &slots {
-            guard.insert(slot, parent);
-        }
-    }
     let mut harvest = HarvestState::new(window.clone());
 
-    // Drop any seeded slots at/below the snapshot slot + cap the buffer, then
-    // replay whatever is already parent-contiguous from the snapshot slot before
-    // blocking on the live stream. With a spool seed nothing is usually ready yet
-    // (the `[S, T0]` seed gap gates progress until repair fills it), but a seed
-    // with no gap replays immediately rather than stalling until the next signal.
-    trim_slots(&mut slots, driver.current_slot(), &mut stats);
+    // Replay any candidates already retained at startup/handoff before blocking.
     match replay_ready_slots(
-        &mut slots,
+        &mut ready,
         &window,
         &driver,
         &filter,
@@ -930,7 +889,7 @@ fn run(
             let feed_exit = finish_clean_feed(&driver, &oracle, &exit, &fatal);
             flush_metrics(
                 &mut stats,
-                &slots,
+                &ready,
                 &driver,
                 &oracle,
                 &fork_choice,
@@ -944,7 +903,7 @@ fn run(
             fatal_halt(&exit, &fatal, fatal_reason(&error));
             flush_metrics(
                 &mut stats,
-                &slots,
+                &ready,
                 &driver,
                 &oracle,
                 &fork_choice,
@@ -969,55 +928,25 @@ fn run(
         counter!(REPLAY_HEARTBEAT).increment(1);
         let harvest_results = harvest.results();
         enum FeedEvent {
-            Complete(Result<SlotComplete, crossbeam_channel::RecvError>),
+            Wake(Result<WindowWake, crossbeam_channel::RecvError>),
             Harvest(Result<HarvestResult, crossbeam_channel::RecvError>),
             Timeout,
         }
         let event = crossbeam_channel::select! {
-            recv(rx) -> result => FeedEvent::Complete(result),
+            recv(rx) -> result => FeedEvent::Wake(result),
             recv(harvest_results) -> result => FeedEvent::Harvest(result),
             default(RECV_TIMEOUT) => FeedEvent::Timeout,
         };
         match event {
-            FeedEvent::Complete(Ok(complete)) => {
-                stats.completed_slots_seen += 1;
-                if complete.slot <= driver.current_slot() {
-                    stats.stale_sets += 1;
-                    continue;
+            FeedEvent::Wake(Ok(wake)) => {
+                stats.readiness_wakes_seen += 1;
+                if wake.revision <= revision {
+                    stats.stale_wakes += 1;
                 }
-
-                let slot = complete.slot;
-                if let Some(parent_slot) = slots.get(&slot) {
-                    if *parent_slot != complete.parent_slot {
-                        tracing::error!(
-                            slot,
-                            first = *parent_slot,
-                            second = complete.parent_slot,
-                            "replay feed halted — slot reported two parents (ambiguous chain)"
-                        );
-                        fatal_halt(&exit, &fatal, "ambiguous_parent");
-                        flush_metrics(
-                            &mut stats,
-                            &slots,
-                            &driver,
-                            &oracle,
-                            &fork_choice,
-                            &tip,
-                            &mut dag,
-                        );
-                        return FeedExit::Fatal;
-                    }
-                } else {
-                    slots.insert(slot, complete.parent_slot);
-                    fork_choice
-                        .lock()
-                        .unwrap()
-                        .insert(slot, complete.parent_slot);
-                }
-
-                trim_slots(&mut slots, driver.current_slot(), &mut stats);
+                revision = revision.max(wake.revision);
+                ready = reconcile_ready(&window, driver.current_slot(), &fork_choice);
                 match replay_ready_slots(
-                    &mut slots,
+                    &mut ready,
                     &window,
                     &driver,
                     &filter,
@@ -1038,7 +967,7 @@ fn run(
                         let feed_exit = finish_clean_feed(&driver, &oracle, &exit, &fatal);
                         flush_metrics(
                             &mut stats,
-                            &slots,
+                            &ready,
                             &driver,
                             &oracle,
                             &fork_choice,
@@ -1052,7 +981,7 @@ fn run(
                         fatal_halt(&exit, &fatal, fatal_reason(&error));
                         flush_metrics(
                             &mut stats,
-                            &slots,
+                            &ready,
                             &driver,
                             &oracle,
                             &fork_choice,
@@ -1063,12 +992,12 @@ fn run(
                     }
                 }
             }
-            FeedEvent::Complete(Err(_)) => {
-                handle_completion_disconnect(&exit, &fatal);
+            FeedEvent::Wake(Err(_)) => {
+                handle_wake_disconnect(&exit, &fatal);
                 if fatal.load(Ordering::Relaxed) {
                     flush_metrics(
                         &mut stats,
-                        &slots,
+                        &ready,
                         &driver,
                         &oracle,
                         &fork_choice,
@@ -1080,11 +1009,13 @@ fn run(
                 break;
             }
             FeedEvent::Harvest(Ok(result)) => {
-                let elapsed_ns = harvest.apply_result(result, driver.current_slot(), &fork_choice);
+                ready = reconcile_ready(&window, driver.current_slot(), &fork_choice);
+                let elapsed_ns =
+                    harvest.apply_result(result, driver.current_slot(), &ready, &fork_choice);
                 stats.profile.harvest_votes_ns =
                     stats.profile.harvest_votes_ns.saturating_add(elapsed_ns);
                 match replay_ready_slots(
-                    &mut slots,
+                    &mut ready,
                     &window,
                     &driver,
                     &filter,
@@ -1105,7 +1036,7 @@ fn run(
                         let feed_exit = finish_clean_feed(&driver, &oracle, &exit, &fatal);
                         flush_metrics(
                             &mut stats,
-                            &slots,
+                            &ready,
                             &driver,
                             &oracle,
                             &fork_choice,
@@ -1119,7 +1050,7 @@ fn run(
                         fatal_halt(&exit, &fatal, fatal_reason(&error));
                         flush_metrics(
                             &mut stats,
-                            &slots,
+                            &ready,
                             &driver,
                             &oracle,
                             &fork_choice,
@@ -1132,10 +1063,11 @@ fn run(
             }
             FeedEvent::Harvest(Err(_)) => {
                 harvest.disable_worker();
+                ready = reconcile_ready(&window, driver.current_slot(), &fork_choice);
                 // Run the retained inline path immediately so a worker failure
                 // cannot strand a child whose confirming votes are already on disk.
                 match replay_ready_slots(
-                    &mut slots,
+                    &mut ready,
                     &window,
                     &driver,
                     &filter,
@@ -1156,7 +1088,7 @@ fn run(
                         let feed_exit = finish_clean_feed(&driver, &oracle, &exit, &fatal);
                         flush_metrics(
                             &mut stats,
-                            &slots,
+                            &ready,
                             &driver,
                             &oracle,
                             &fork_choice,
@@ -1170,7 +1102,7 @@ fn run(
                         fatal_halt(&exit, &fatal, fatal_reason(&error));
                         flush_metrics(
                             &mut stats,
-                            &slots,
+                            &ready,
                             &driver,
                             &oracle,
                             &fork_choice,
@@ -1187,8 +1119,9 @@ fn run(
                 // listener mutates fork choice asynchronously at the same 100 ms
                 // cadence; `retry_not_before` keeps deterministic peek failures
                 // from spinning this loop.
+                ready = reconcile_ready(&window, driver.current_slot(), &fork_choice);
                 match replay_ready_slots(
-                    &mut slots,
+                    &mut ready,
                     &window,
                     &driver,
                     &filter,
@@ -1209,7 +1142,7 @@ fn run(
                         let feed_exit = finish_clean_feed(&driver, &oracle, &exit, &fatal);
                         flush_metrics(
                             &mut stats,
-                            &slots,
+                            &ready,
                             &driver,
                             &oracle,
                             &fork_choice,
@@ -1223,7 +1156,7 @@ fn run(
                         fatal_halt(&exit, &fatal, fatal_reason(&error));
                         flush_metrics(
                             &mut stats,
-                            &slots,
+                            &ready,
                             &driver,
                             &oracle,
                             &fork_choice,
@@ -1244,7 +1177,7 @@ fn run(
             driver.current_slot(),
         ));
 
-        maybe_log(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
+        maybe_log(&mut stats, &ready, &driver, &oracle, &fork_choice, &tip);
 
         // Wedge check. Reset the warn rate-limiter whenever the frontier advances;
         // otherwise, once it has been still past the timeout with a non-empty
@@ -1254,7 +1187,7 @@ fn run(
         if current != wedge_seen_slot {
             wedge_seen_slot = current;
             last_wedge_warn = None;
-        } else if !slots.is_empty()
+        } else if !ready.is_empty()
             && stats.last_advance_at.elapsed() >= STALL_WEDGE_TIMEOUT
             && last_wedge_warn.is_none_or(|t| t.elapsed() >= WEDGE_WARN_INTERVAL)
         {
@@ -1283,8 +1216,8 @@ fn run(
             // vote txs confirm the frontier's child) are buffered, and the first
             // still-missing one — i.e. what repair must still land for confirmation.
             let hi = current.saturating_add(HARVEST_WINDOW);
-            let buffered_in_window = slots.range(current.saturating_add(1)..=hi).count();
-            let first_gap = (current.saturating_add(1)..=hi).find(|s| !slots.contains_key(s));
+            let buffered_in_window = ready.range(current.saturating_add(1)..=hi).count();
+            let first_gap = (current.saturating_add(1)..=hi).find(|s| !ready.contains_key(s));
 
             // The two states the old log conflated:
             //   * a confirmed child whose BLOCK is not yet repaired (waiting on the
@@ -1293,7 +1226,7 @@ fn run(
             //     52% — confirming it needs its DESCENDANT vote-blocks, which are
             //     still being repaired (the dominant large-gap catch-up case).
             let reason = match confirmed_child {
-                Some(child) if slots.contains_key(&child) => format!(
+                Some(child) if ready.contains_key(&child) => format!(
                     "confirmed child {child} is on disk — execute backlog, should advance shortly"
                 ),
                 Some(child) => format!(
@@ -1305,7 +1238,7 @@ fn run(
                         "child {child} on_disk={} but UNCONFIRMED (subtree_stake {weight} / \
                          threshold {threshold}, {:.2}x): confirming it needs 52% of stake to vote \
                          in its subtree, and its descendant vote-blocks are still being repaired",
-                        slots.contains_key(&child),
+                        ready.contains_key(&child),
                         weight as f64 / threshold.max(1) as f64,
                     ),
                     None => "no child block of the frontier received yet — waiting on repair of \
@@ -1317,7 +1250,7 @@ fn run(
             tracing::warn!(
                 current_slot = current,
                 stalled_secs = stats.last_advance_at.elapsed().as_secs(),
-                buffered_slots = slots.len(),
+                buffered_slots = ready.len(),
                 confirmed_tip,
                 buffered_in_window,
                 first_gap_above_frontier = ?first_gap,
@@ -1335,7 +1268,7 @@ fn run(
     // die with the thread (Backlog #5).
     flush_metrics(
         &mut stats,
-        &slots,
+        &ready,
         &driver,
         &oracle,
         &fork_choice,
@@ -1364,12 +1297,12 @@ fn fatal_halt(exit: &Arc<AtomicBool>, fatal: &Arc<AtomicBool>, reason: &'static 
     exit.store(true, Ordering::Relaxed);
 }
 
-fn handle_completion_disconnect(exit: &Arc<AtomicBool>, fatal: &Arc<AtomicBool>) {
+fn handle_wake_disconnect(exit: &Arc<AtomicBool>, fatal: &Arc<AtomicBool>) {
     if exit.load(Ordering::Relaxed) {
         return;
     }
-    tracing::error!("replay feed halted — completion channel disconnected");
-    fatal_halt(exit, fatal, "completion_channel_disconnected");
+    tracing::error!("replay feed halted — readiness wake channel disconnected");
+    fatal_halt(exit, fatal, "readiness_channel_disconnected");
 }
 
 /// Stable, low-cardinality `bm_fatal{reason=…}` label for a feed error.
@@ -1377,13 +1310,14 @@ fn fatal_reason(error: &ReplayFeedError) -> &'static str {
     match error {
         ReplayFeedError::BankHashMismatch { .. } => "bank_hash_mismatch",
         ReplayFeedError::SlotReplayPanicked { .. } => "svm_panic",
+        ReplayFeedError::CandidateParentMismatch { .. } => "ambiguous_parent",
         ReplayFeedError::EpochAdvance { .. } => "epoch_advance",
         ReplayFeedError::EpochAdvancePanicked { .. } => "epoch_advance_panic",
-        ReplayFeedError::MissingCompletedSlot { .. } => "missing_completed_slot",
         ReplayFeedError::BlockVerify { .. } => "block_verify",
         ReplayFeedError::Transaction(_) => "transaction",
         ReplayFeedError::Locks(_) => "entry_locks",
         ReplayFeedError::Overlay(_) => "overlay",
+        ReplayFeedError::Window(bm_shred::WindowError::AmbiguousSlot { .. }) => "shred_conflict",
         ReplayFeedError::Window(_) => "window",
     }
 }
@@ -1400,33 +1334,6 @@ enum FeedControl {
         slot: Slot,
         epoch: u64,
     },
-}
-
-/// The feed's next move at frontier `parent`: replay the duplicate-confirmed
-/// buffered child, stop at an epoch boundary bm cannot cross, or wait.
-/// `beyond` is `ReplayDriver::epoch_beyond_support`, injected so the decision
-/// composition (gate first, THEN the P0-6 boundary guard on the selected slot)
-/// is unit-testable without a driver.
-#[derive(Debug, PartialEq, Eq)]
-enum NextAction {
-    Replay(Slot),
-    EpochBoundary { slot: Slot, epoch: u64 },
-    Wait,
-}
-
-fn next_action(
-    fork_choice: &Mutex<ForkChoice>,
-    slots: &BTreeMap<Slot, Slot>,
-    parent: Slot,
-    beyond: impl Fn(Slot) -> Option<u64>,
-) -> NextAction {
-    match select_next(fork_choice, slots, parent) {
-        Some(slot) => match beyond(slot) {
-            Some(epoch) => NextAction::EpochBoundary { slot, epoch },
-            None => NextAction::Replay(slot),
-        },
-        None => NextAction::Wait,
-    }
 }
 
 /// Clean halt when boundary preflight lacks required structural state or sees
@@ -1491,7 +1398,7 @@ fn finish_feed(
 
 #[allow(clippy::too_many_arguments)]
 fn replay_ready_slots(
-    slots: &mut BTreeMap<Slot, Slot>,
+    ready: &mut BTreeMap<Slot, ReadyCandidate>,
     window: &ShredWindow,
     driver: &ReplayDriver,
     filter: &ShredFilterState,
@@ -1516,40 +1423,77 @@ fn replay_ready_slots(
         // off the feed thread; the first pass may wait, then the worker's result
         // wakes the feed immediately. The inline path remains the fallback if the
         // worker is unavailable or exits.
-        let harvest_ns = harvest.run_or_request(parent, window, slots, fork_choice);
+        let harvest_ns = harvest.run_or_request(parent, window, ready, fork_choice);
         stats.profile.harvest_votes_ns = stats.profile.harvest_votes_ns.saturating_add(harvest_ns);
-        let slot = match next_action(fork_choice, slots, parent, |s| {
-            driver.epoch_beyond_support(s)
-        }) {
-            NextAction::Replay(slot) => slot,
-            NextAction::EpochBoundary { slot, epoch } => {
-                // The boundary path builds leader schedules, activates stakes,
-                // and installs sigverify state — all outside `replay_slot`'s
-                // catch_unwind. Catch here too, so a boundary panic becomes a
-                // supervised fatal halt instead of a silently dead feed thread
-                // (P0-9). `Ok(false)` is the intentional fail-closed preflight
-                // (clean halt); `Err` is a hard publication/integrity failure
-                // and is FATAL — never reported as a clean scope limit.
+        let Some(slot) = fork_choice.lock().unwrap().confirmed_child(parent) else {
+            return Ok(FeedControl::Continue);
+        };
+        let token = match window.candidate_readiness(slot) {
+            CandidateReadiness::Ready(token) => token,
+            CandidateReadiness::Ambiguous => {
+                return Err(ReplayFeedError::Window(
+                    bm_shred::WindowError::AmbiguousSlot { slot },
+                ));
+            }
+            CandidateReadiness::Missing | CandidateReadiness::Incomplete => {
+                return Ok(FeedControl::Continue);
+            }
+        };
+        let Some(candidate) = ready
+            .get(&slot)
+            .filter(|candidate| candidate.token == token)
+            .copied()
+        else {
+            *ready = reconcile_ready(window, parent, fork_choice);
+            return Ok(FeedControl::Continue);
+        };
+        let lease = match window.lease(candidate.token, LeaseKind::Selected) {
+            Ok(lease) => lease,
+            Err(error) => {
+                if matches!(
+                    window.candidate_readiness(slot),
+                    CandidateReadiness::Ambiguous
+                ) {
+                    return Err(ReplayFeedError::Window(
+                        bm_shred::WindowError::AmbiguousSlot { slot },
+                    ));
+                }
+                tracing::debug!(slot, %error, "selected candidate changed before lease; waiting for repair");
+                *ready = reconcile_ready(window, parent, fork_choice);
+                return Ok(FeedControl::Continue);
+            }
+        };
+
+        validate_candidate_parent(candidate, driver.current_slot())?;
+
+        if matches!(
+            window.candidate_readiness(slot),
+            CandidateReadiness::Ambiguous
+        ) {
+            return Err(ReplayFeedError::Window(
+                bm_shred::WindowError::AmbiguousSlot { slot },
+            ));
+        }
+
+        // Hold the exact selected generation through epoch preflight and decode.
+        // This prevents eviction/replacement between fork selection and take.
+        let slot = match driver.epoch_beyond_support(slot) {
+            Some(epoch) => {
                 let advanced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     driver.advance_epoch(slot)
                 }))
                 .map_err(|_| ReplayFeedError::EpochAdvancePanicked { slot })?
                 .map_err(|error| ReplayFeedError::EpochAdvance { slot, error })?;
-                if advanced {
-                    slot
-                } else {
+                if !advanced {
                     return Ok(FeedControl::EpochBoundary { slot, epoch });
                 }
+                slot
             }
-            NextAction::Wait => return Ok(FeedControl::Continue),
+            None => slot,
         };
-
-        slots.remove(&slot).expect("ready slot exists");
         let take_slot_start = Instant::now();
-        let entries = window
-            .take_slot(slot)?
-            .ok_or(ReplayFeedError::MissingCompletedSlot { slot })?
-            .1;
+        let entries = lease.decode_entries()?;
+        lease.revalidate()?;
         let take_slot_ns = elapsed_ns(take_slot_start);
         // Fidelity discipline (CLAUDE.md): a slot that does not replay to the
         // protocol-correct result is a HARD HALT, not a skip — pressing past it
@@ -1574,6 +1518,15 @@ fn replay_ready_slots(
             )
         }))
         .map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })??;
+
+        // Ingress remains live while replay executes. A conflicting observation
+        // revokes readiness even though this lease prevents eviction.
+        lease.revalidate()?;
+
+        // Atomically consume the selected evidence and advance the cache root.
+        // This closes ingress for the slot before any oracle or durable commit;
+        // no cache operation remains after seal.
+        lease.finalize_selected()?;
 
         stats.slots_replayed += 1;
         stats.entries_replayed += outcome.entry_count;
@@ -1600,6 +1553,7 @@ fn replay_ready_slots(
             .saturating_add(elapsed_ns(reconcile_start));
 
         driver.seal_slot(slot)?;
+        window.prune_below(slot)?;
 
         let housekeeping_start = Instant::now();
         driver.set_slot(slot);
@@ -1613,12 +1567,12 @@ fn replay_ready_slots(
         // whole `[frontier, tip]` gap instead of being clipped to `frontier + 1024`
         // — see docs/design/continuous-spool-to-tip.md.
         filter.set_root(slot);
-        window.prune_below(slot)?;
         {
             let mut fc = fork_choice.lock().unwrap();
             fc.set_root(slot);
             harvest.frontier_advanced(slot, &fc);
         }
+        *ready = reconcile_ready(window, slot, fork_choice);
         stats.profile.housekeeping_ns = stats
             .profile
             .housekeeping_ns
@@ -1633,7 +1587,8 @@ fn replay_ready_slots(
         // to LOG_CADENCE, so calling it per slot is cheap (an early return) yet
         // keeps the dashboard live throughout catch-up.
         counter!(REPLAY_HEARTBEAT).increment(1);
-        maybe_log(stats, slots, driver, oracle, fork_choice, tip);
+        filter.set_max_slot(forward_prefilter_max(tip.load(Ordering::Relaxed), slot));
+        maybe_log(stats, ready, driver, oracle, fork_choice, tip);
     }
 }
 
@@ -1642,14 +1597,59 @@ fn replay_ready_slots(
 /// back a commit, so it commits ONLY a confirmed child — even a lone, uncontested
 /// child waits for 52%, because "the dead child usually arrives first" and an
 /// unconfirmed lone child may be an abandoned branch. A child confirmed by votes
-/// but not yet received (not in `slots`) also waits — for repair to land its block.
+/// but not authoritatively ready also waits for repair to land its block.
+#[cfg(test)]
 fn select_next(
     fork_choice: &Mutex<ForkChoice>,
-    slots: &BTreeMap<Slot, Slot>,
+    ready: &BTreeMap<Slot, ReadyCandidate>,
     parent: Slot,
 ) -> Option<Slot> {
     let child = fork_choice.lock().unwrap().confirmed_child(parent)?;
-    slots.contains_key(&child).then_some(child)
+    ready.contains_key(&child).then_some(child)
+}
+
+fn validate_candidate_parent(
+    candidate: ReadyCandidate,
+    frontier: Slot,
+) -> Result<(), ReplayFeedError> {
+    if candidate.parent_slot == frontier {
+        Ok(())
+    } else {
+        Err(ReplayFeedError::CandidateParentMismatch {
+            slot: candidate.token.slot,
+            candidate_parent: candidate.parent_slot,
+            frontier,
+        })
+    }
+}
+
+fn reconcile_ready(
+    window: &ShredWindow,
+    frontier: Slot,
+    fork_choice: &Mutex<ForkChoice>,
+) -> BTreeMap<Slot, ReadyCandidate> {
+    let candidates = window
+        .ready_candidates(frontier.saturating_add(1)..)
+        .into_iter();
+    let mut fc = fork_choice.lock().unwrap();
+    let mut ready = BTreeMap::new();
+    for candidate in candidates {
+        match fc.insert(candidate.token.slot, candidate.parent_slot) {
+            EdgeInsertResult::Inserted | EdgeInsertResult::Existing => {
+                ready.insert(candidate.token.slot, candidate);
+            }
+            EdgeInsertResult::BelowRoot => {}
+            EdgeInsertResult::Conflicting { existing_parent } => {
+                tracing::error!(
+                    slot = candidate.token.slot,
+                    candidate_parent = candidate.parent_slot,
+                    existing_parent,
+                    "refusing ready candidate with conflicting fork-choice edge"
+                );
+            }
+        }
+    }
+    ready
 }
 
 /// Peek completed buffered blocks in `(frontier, frontier + HARVEST_WINDOW]` and
@@ -1670,9 +1670,9 @@ fn select_next(
 fn harvest_votes_inline(
     _frontier: Slot,
     window: &ShredWindow,
-    window_slots: &[(Slot, Slot)],
+    candidates: &[ReadyCandidate],
     fork_choice: &Mutex<ForkChoice>,
-    harvested: &mut HashSet<Slot>,
+    harvested: &mut HashSet<(Slot, u64)>,
 ) {
     // Re-link the window's buffered (slot → parent) edges into fork choice every
     // pass. `set_root` prunes the tree to the new root's subtree on each commit,
@@ -1684,17 +1684,21 @@ fn harvest_votes_inline(
     // each pass heals the tree as repair fills gaps, at negligible cost.
     {
         let mut fc = fork_choice.lock().unwrap();
-        for &(slot, parent) in window_slots {
-            fc.insert(slot, parent);
+        for candidate in candidates {
+            fc.insert(candidate.token.slot, candidate.parent_slot);
         }
     }
 
-    for &(slot, _) in window_slots {
-        if harvested.contains(&slot) {
+    for candidate in candidates {
+        let token = candidate.token;
+        if harvested.contains(&(token.slot, token.generation)) {
             continue;
         }
-        match window.peek_entries(slot) {
-            Ok(Some(entries)) => {
+        match window
+            .lease(token, LeaseKind::Harvest)
+            .and_then(|lease| lease.decode_entries())
+        {
+            Ok(entries) => {
                 // Parse first, lock last: vote-tx parsing deep-clones ~0.5-1 KB
                 // per candidate vote (oracle.rs's owned-Transaction bridge) and a
                 // block is majority votes — doing it under the fork-choice mutex
@@ -1713,12 +1717,10 @@ fn harvest_votes_inline(
                     fc.add_vote(voter, voted_slot);
                 }
                 drop(fc);
-                harvested.insert(slot);
+                harvested.insert((token.slot, token.generation));
             }
-            // Not complete yet (or just pruned) — retry on a later pass.
-            Ok(None) => {}
             Err(error) => {
-                tracing::debug!(slot, %error, "vote-harvest peek failed");
+                tracing::debug!(slot = token.slot, %error, "vote-harvest lease failed");
             }
         }
     }
@@ -2468,24 +2470,6 @@ fn verify_ticks(
     Ok(())
 }
 
-fn trim_slots(slots: &mut BTreeMap<Slot, Slot>, current_slot: Slot, stats: &mut FeedStats) {
-    // O(log n + kept) split instead of an O(n) retain — this runs per received
-    // completion against a buffer of up to MAX_BUFFERED_SLOTS entries.
-    *slots = slots.split_off(&(current_slot + 1));
-    // On overflow drop the HIGHEST (furthest-ahead) slots, never the lowest.
-    // Under confirmation gating the feed holds completed slots above the frontier
-    // longer while their child confirms; the lowest of those is exactly the next
-    // fork candidate replay is waiting on, so `pop_first` would strand the
-    // frontier. The highest buffered slots are the least urgent (replay reaches
-    // them last) and are cheaply re-obtained from turbine/repair if the backlog
-    // ever recovers. A buffer this deep means replay has fallen catastrophically
-    // behind real time — a separate go/no-go failure.
-    while slots.len() > MAX_BUFFERED_SLOTS {
-        slots.pop_last();
-        stats.buffered_slots_dropped += 1;
-    }
-}
-
 /// Force-emit the periodic metrics + log line, bypassing the cadence limiter.
 /// The feed's terminal flush (Backlog #5): counter deltas accumulated since the
 /// last cadence tick — and the terminal oracle counters — must reach the
@@ -2493,7 +2477,7 @@ fn trim_slots(slots: &mut BTreeMap<Slot, Slot>, current_slot: Slot, stats: &mut 
 /// external exit, channel disconnect).
 fn flush_metrics(
     stats: &mut FeedStats,
-    slots: &BTreeMap<Slot, Slot>,
+    ready: &BTreeMap<Slot, ReadyCandidate>,
     driver: &ReplayDriver,
     oracle: &Oracle,
     fork_choice: &Mutex<ForkChoice>,
@@ -2502,24 +2486,24 @@ fn flush_metrics(
 ) {
     dag.finish();
     stats.drain_async_profiles();
-    emit_log(stats, slots, driver, oracle, fork_choice, tip, true);
+    emit_log(stats, ready, driver, oracle, fork_choice, tip, true);
 }
 
 fn maybe_log(
     stats: &mut FeedStats,
-    slots: &BTreeMap<Slot, Slot>,
+    ready: &BTreeMap<Slot, ReadyCandidate>,
     driver: &ReplayDriver,
     oracle: &Oracle,
     fork_choice: &Mutex<ForkChoice>,
     tip: &AtomicU64,
 ) {
-    emit_log(stats, slots, driver, oracle, fork_choice, tip, false);
+    emit_log(stats, ready, driver, oracle, fork_choice, tip, false);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_log(
     stats: &mut FeedStats,
-    slots: &BTreeMap<Slot, Slot>,
+    ready: &BTreeMap<Slot, ReadyCandidate>,
     driver: &ReplayDriver,
     oracle: &Oracle,
     fork_choice: &Mutex<ForkChoice>,
@@ -2538,9 +2522,9 @@ fn emit_log(
     let interval_secs = interval.as_secs_f64().max(f64::EPSILON);
     let current_slot = driver.current_slot();
     let tip_slot = tip.load(Ordering::Relaxed);
-    let next_replayable = slots
+    let next_replayable = ready
         .iter()
-        .find_map(|(&slot, &parent_slot)| (parent_slot == current_slot).then_some(slot));
+        .find_map(|(&slot, candidate)| (candidate.parent_slot == current_slot).then_some(slot));
     let ostats = oracle.stats();
 
     // Fork-choice state: the confirmed canonical tip, tree size, and whether
@@ -2562,7 +2546,7 @@ fn emit_log(
         fc_unknown_epoch_votes,
     ) = {
         let guard = fork_choice.lock().unwrap();
-        let waiting = guard.confirmed_child(current_slot).is_none() && !slots.is_empty();
+        let waiting = guard.confirmed_child(current_slot).is_none() && !ready.is_empty();
         let heaviest_child_stake = guard
             .child_weights(current_slot)
             .into_iter()
@@ -2585,11 +2569,11 @@ fn emit_log(
     // buffered, and the first still-missing one — exactly what repair must land to
     // confirm the child (0 = no gap).
     let harvest_hi = current_slot.saturating_add(HARVEST_WINDOW);
-    let harvest_window_buffered = slots
+    let harvest_window_buffered = ready
         .range(current_slot.saturating_add(1)..=harvest_hi)
         .count();
     let first_gap_above_frontier = (current_slot.saturating_add(1)..=harvest_hi)
-        .find(|s| !slots.contains_key(s))
+        .find(|s| !ready.contains_key(s))
         .unwrap_or(0);
     let frontier_stall_seconds = stats.last_advance_at.elapsed().as_secs_f64();
 
@@ -2663,9 +2647,8 @@ fn emit_log(
     counter!(REPLAY_SLOTS).increment(stats.slots_replayed);
     counter!(REPLAY_ENTRIES).increment(stats.entries_replayed);
     counter!(REPLAY_TRANSACTIONS).increment(stats.transactions_replayed);
-    counter!(REPLAY_COMPLETED_SEEN).increment(stats.completed_slots_seen);
-    counter!(REPLAY_STALE_SETS).increment(stats.stale_sets);
-    counter!(REPLAY_BUFFERED_DROPPED).increment(stats.buffered_slots_dropped);
+    counter!(REPLAY_COMPLETED_SEEN).increment(stats.readiness_wakes_seen);
+    counter!(REPLAY_STALE_SETS).increment(stats.stale_wakes);
     counter!(REPLAY_TAKE_SLOT_NS).increment(stats.profile.take_slot_ns);
     counter!(REPLAY_PREPARE_SLOT_NS).increment(stats.profile.prepare_slot_ns);
     counter!(REPLAY_SANITIZE_VERIFY_NS).increment(stats.profile.sanitize_verify_ns);
@@ -2699,7 +2682,7 @@ fn emit_log(
     counter!(OVERLAY_BASE_CACHE_SEED).increment(read_stats.base_cache_seed);
     gauge!(REPLAY_EXECUTED_FRONTIER).set(current_slot as f64);
     gauge!(REPLAY_ORACLE_RECONCILED_FRONTIER).set(oracle.reconciled_frontier() as f64);
-    gauge!(REPLAY_BUFFERED_SLOTS).set(slots.len() as f64);
+    gauge!(REPLAY_BUFFERED_SLOTS).set(ready.len() as f64);
     gauge!(REPLAY_SLOTS_PER_SEC).set(replay_rate);
     gauge!(TIP_SLOTS_PER_SEC).set(tip_rate);
     // A genuine stall is *no forward progress over the whole interval*, not the
@@ -2711,7 +2694,7 @@ fn emit_log(
     // zero slots replayed since the last emission: the frontier slot the chain
     // waits on is genuinely not being delivered (repair wedged / no source).
     let parent_stalled =
-        next_replayable.is_none() && !slots.is_empty() && stats.slots_replayed == 0;
+        next_replayable.is_none() && !ready.is_empty() && stats.slots_replayed == 0;
     gauge!(REPLAY_PARENT_STALL).set(parent_stalled as u8 as f64);
     gauge!(REPLAY_GATE_WAITING).set(gate_waiting as u8 as f64);
     gauge!(FORKCHOICE_CONFIRMED_TIP).set(fc_confirmed_tip as f64);
@@ -2748,10 +2731,10 @@ fn emit_log(
 
     tracing::info!(
         current_slot,
-        buffered_slots = slots.len(),
+        buffered_slots = ready.len(),
         next_replayable,
-        completed_slots_seen = stats.completed_slots_seen,
-        stale_sets = stats.stale_sets,
+        readiness_wakes_seen = stats.readiness_wakes_seen,
+        stale_wakes = stats.stale_wakes,
         slots_replayed = stats.slots_replayed,
         entries_replayed = stats.entries_replayed,
         transactions_replayed = stats.transactions_replayed,
@@ -2783,7 +2766,6 @@ fn emit_log(
         commit_collect_ms = ns_to_ms(stats.profile.commit_collect_ns),
         apply_writes_ms = ns_to_ms(stats.profile.apply_writes_ns),
         finalize_slot_ms = ns_to_ms(stats.profile.finalize_slot_ns),
-        buffered_slots_dropped = stats.buffered_slots_dropped,
         tip_slot,
         forkchoice_confirmed_tip = fc_confirmed_tip,
         forkchoice_heaviest_tip = fc_heaviest_tip,
@@ -2810,12 +2792,11 @@ fn emit_log(
         "replay feed window",
     );
 
-    stats.completed_slots_seen = 0;
-    stats.stale_sets = 0;
+    stats.readiness_wakes_seen = 0;
+    stats.stale_wakes = 0;
     stats.slots_replayed = 0;
     stats.entries_replayed = 0;
     stats.transactions_replayed = 0;
-    stats.buffered_slots_dropped = 0;
     stats.profile = SlotProfile::default();
     stats.last_log = Instant::now();
 }
@@ -3010,6 +2991,17 @@ mod tests {
         }
     }
 
+    fn candidate(slot: Slot, parent_slot: Slot, generation: u64) -> ReadyCandidate {
+        ReadyCandidate {
+            token: CandidateToken {
+                slot,
+                terminal_fec_root: Hash::new_from_array([slot as u8; 32]),
+                generation,
+            },
+            parent_slot,
+        }
+    }
+
     #[test]
     fn empty_entry_block_fails_verification() {
         assert!(matches!(
@@ -3061,7 +3053,7 @@ mod tests {
         let (stakes, total) = stakes_10();
         let fc = Mutex::new(ForkChoice::new(100, stakes, total));
         let mut slots = BTreeMap::new();
-        slots.insert(101, 100);
+        slots.insert(101, candidate(101, 100, 1));
         fc.lock().unwrap().insert(101, 100);
         // Buffered but unconfirmed → the gate holds (a lone child is NOT enough).
         assert_eq!(select_next(&fc, &slots, 100), None);
@@ -3078,7 +3070,7 @@ mod tests {
         let fc = Mutex::new(ForkChoice::new(952, stakes, total));
         let mut slots = BTreeMap::new();
         for (slot, parent) in [(953u64, 952u64), (957, 952)] {
-            slots.insert(slot, parent);
+            slots.insert(slot, candidate(slot, parent, slot));
             fc.lock().unwrap().insert(slot, parent);
         }
         confirm(&fc, 957, 6);
@@ -3097,46 +3089,17 @@ mod tests {
         assert_eq!(select_next(&fc, &slots, 100), None);
     }
 
-    // --- P0-6 proactive epoch halt (next_action composition) ---
-
     #[test]
-    fn next_action_halts_before_a_beyond_support_slot_is_replayed() {
-        // The confirmed canonical child lies in the next epoch: the feed must
-        // report EpochBoundary — BEFORE take_slot/prepare, so no advance_epoch
-        // runs and no boundary bank hash is ever computed.
-        let (stakes, total) = stakes_10();
-        let fc = Mutex::new(ForkChoice::new(100, stakes, total));
-        let mut slots = BTreeMap::new();
-        slots.insert(101, 100);
-        fc.lock().unwrap().insert(101, 100);
-        confirm(&fc, 101, 6);
-        // Everything ≥ 101 is beyond the supported epoch.
-        let beyond = |s: Slot| (s >= 101).then_some(7u64);
-        assert_eq!(
-            next_action(&fc, &slots, 100, beyond),
-            NextAction::EpochBoundary {
+    fn replacement_candidate_with_different_parent_cannot_replay() {
+        let replacement = candidate(101, 99, 2);
+        assert!(matches!(
+            validate_candidate_parent(replacement, 100),
+            Err(ReplayFeedError::CandidateParentMismatch {
                 slot: 101,
-                epoch: 7
-            }
-        );
-    }
-
-    #[test]
-    fn next_action_replays_supported_slots_and_waits_unconfirmed() {
-        let (stakes, total) = stakes_10();
-        let fc = Mutex::new(ForkChoice::new(100, stakes, total));
-        let mut slots = BTreeMap::new();
-        slots.insert(101, 100);
-        fc.lock().unwrap().insert(101, 100);
-        let supported = |_: Slot| None;
-        // Unconfirmed → Wait (the gate holds; the boundary guard never fires
-        // on a slot that was not selected).
-        assert_eq!(next_action(&fc, &slots, 100, supported), NextAction::Wait);
-        confirm(&fc, 101, 6);
-        assert_eq!(
-            next_action(&fc, &slots, 100, supported),
-            NextAction::Replay(101)
-        );
+                candidate_parent: 99,
+                frontier: 100,
+            })
+        ));
     }
 
     #[test]
@@ -3154,12 +3117,12 @@ mod tests {
             frontier: 100,
             elapsed_ns: 7,
             parsed: vec![ParsedHarvest {
-                slot: 103,
+                token: candidate(103, 102, 3).token,
                 votes: vec![(Pubkey::new_from_array([0; 32]), 103)],
             }],
             retryable: false,
         };
-        assert_eq!(harvest.apply_result(result, 101, &fc), 7);
+        assert_eq!(harvest.apply_result(result, 101, &BTreeMap::new(), &fc), 7);
         assert_eq!(fc.lock().unwrap().subtree_stake(102), 0);
         assert!(harvest.harvested.is_empty());
     }
@@ -3170,6 +3133,8 @@ mod tests {
         let fc = Mutex::new(ForkChoice::new(100, stakes, total));
         fc.lock().unwrap().insert(101, 100);
         let voter = Pubkey::new_from_array([0; 32]);
+        let ready_candidate = candidate(101, 100, 1);
+        let ready = BTreeMap::from([(101, ready_candidate)]);
         let mut harvest = HarvestState {
             worker: None,
             harvested: HashSet::new(),
@@ -3181,16 +3146,17 @@ mod tests {
                 frontier: 100,
                 elapsed_ns: 1,
                 parsed: vec![ParsedHarvest {
-                    slot: 101,
+                    token: ready_candidate.token,
                     votes: vec![(voter, 101)],
                 }],
                 retryable: false,
             },
             100,
+            &ready,
             &fc,
         );
         assert_eq!(fc.lock().unwrap().subtree_stake(101), 10);
-        assert!(harvest.harvested.contains(&101));
+        assert!(harvest.harvested.contains(&(101, 1)));
     }
 
     #[test]
@@ -3208,7 +3174,7 @@ mod tests {
         }
         let mut harvest = HarvestState {
             worker: None,
-            harvested: HashSet::from([103, 104]),
+            harvested: HashSet::from([(103, 3), (104, 4)]),
             in_flight: true,
             retry_not_before: None,
         };
@@ -3220,8 +3186,8 @@ mod tests {
             assert_eq!(fc.subtree_stake(103), 0);
             harvest.frontier_advanced(101, &fc);
         }
-        assert!(!harvest.harvested.contains(&103));
-        assert!(harvest.harvested.contains(&104));
+        assert!(!harvest.harvested.contains(&(103, 3)));
+        assert!(harvest.harvested.contains(&(104, 4)));
 
         // Repair fills the missing edge. The pruned slot is reinserted and its
         // old vote block is now eligible for parsing under the current root.
@@ -3230,21 +3196,24 @@ mod tests {
             fc.insert(102, 101);
             fc.insert(103, 102);
         }
+        let ready_candidate = candidate(103, 102, 3);
+        let ready = BTreeMap::from([(103, ready_candidate)]);
         harvest.apply_result(
             HarvestResult {
                 frontier: 101,
                 elapsed_ns: 1,
                 parsed: vec![ParsedHarvest {
-                    slot: 103,
+                    token: ready_candidate.token,
                     votes: vec![(disconnected_voter, 103)],
                 }],
                 retryable: false,
             },
             101,
+            &ready,
             &fc,
         );
         assert_eq!(fc.lock().unwrap().subtree_stake(102), 10);
-        assert!(harvest.harvested.contains(&103));
+        assert!(harvest.harvested.contains(&(103, 3)));
     }
 
     // --- Backlog #5: fatal-path metrics truthfulness ---
@@ -3298,19 +3267,19 @@ mod tests {
     }
 
     #[test]
-    fn completion_disconnect_is_fatal_while_running() {
+    fn readiness_disconnect_is_fatal_while_running() {
         let exit = Arc::new(AtomicBool::new(false));
         let fatal = Arc::new(AtomicBool::new(false));
         let collector = bm_metrics::Collector::default();
         ::metrics::with_local_recorder(&collector, || {
-            handle_completion_disconnect(&exit, &fatal);
+            handle_wake_disconnect(&exit, &fatal);
         });
         assert!(exit.load(Ordering::Relaxed));
         assert!(fatal.load(Ordering::Relaxed));
         let out = collector.render();
         assert!(
-            out.contains("bm_fatal{reason=\"completion_channel_disconnected\"} 1"),
-            "completion disconnect must record its fatal reason, got:\n{out}"
+            out.contains("bm_fatal{reason=\"readiness_channel_disconnected\"} 1"),
+            "readiness disconnect must record its fatal reason, got:\n{out}"
         );
 
         let (driver, worker, dir, _) = replay_test_driver();
@@ -3330,12 +3299,12 @@ mod tests {
     }
 
     #[test]
-    fn completion_disconnect_is_nonfatal_after_shutdown_starts() {
+    fn readiness_disconnect_is_nonfatal_after_shutdown_starts() {
         let exit = Arc::new(AtomicBool::new(true));
         let fatal = Arc::new(AtomicBool::new(false));
         let collector = bm_metrics::Collector::default();
         ::metrics::with_local_recorder(&collector, || {
-            handle_completion_disconnect(&exit, &fatal);
+            handle_wake_disconnect(&exit, &fatal);
         });
         assert!(exit.load(Ordering::Relaxed));
         assert!(!fatal.load(Ordering::Relaxed));

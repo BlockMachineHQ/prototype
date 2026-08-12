@@ -23,8 +23,18 @@
     "/var/lib/blockmachine/ledger"
     "--snapshot-archives-dir"
     "/var/lib/blockmachine/snapshots"
-    "--shreds-dir"
-    "/var/lib/blockmachine/shreds"
+    "--shred-memory-bytes"
+    "2147483648"
+    "--shred-max-slots"
+    "1024"
+    "--shred-max-fec-sets"
+    "65536"
+    "--shred-max-shreds"
+    "1048576"
+    "--shred-max-conflicts"
+    "1024"
+    "--repair-channel-shreds"
+    "32768"
     "--repair-port"
     "9001"
     "--read-cache-bytes"
@@ -137,7 +147,6 @@ in {
       "d /var/lib/blockmachine 0750 bm-runtime bm-runtime -"
       "d /var/lib/blockmachine/ledger 0750 bm-runtime bm-runtime -"
       "d /var/lib/blockmachine/snapshots 0750 bm-runtime bm-runtime -"
-      "d /var/lib/blockmachine/shreds 0750 bm-runtime bm-runtime -"
     ];
 
     systemd.services.jito-shredstream-proxy = {

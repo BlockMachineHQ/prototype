@@ -20,7 +20,7 @@ mod metrics;
 mod tip;
 mod vote_listener;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -28,7 +28,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use bm_gossip::GossipTable;
-use bm_shred::{ForkChoice, ShredStage, ShredWindow, SlotComplete, WindowConfig};
+use bm_shred::{ForkChoice, RetentionPolicy, ShredStage, ShredWindow, WindowConfig, WindowWake};
 use bm_snapshot::{AccountView, AccountsStore, ManifestSeed};
 use clap::Parser;
 use crossbeam_channel::Receiver;
@@ -129,9 +129,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tvu_port_range,
         tvu_num_sockets,
         tvu_recv_buffer_bytes,
-        shreds_dir,
-        shred_ram_slots,
-        shred_ram_bytes,
+        shred_memory_bytes,
+        shred_max_slots,
+        shred_max_fec_sets,
+        shred_max_shreds,
+        shred_max_conflicts,
+        repair_channel_shreds,
         repair,
         repair_port,
         repair_validators,
@@ -171,7 +174,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     metrics::init_stages();
 
     let extract_dir = ledger_dir.join("extracted");
-    let shreds_dir = shreds_dir.unwrap_or_else(|| ledger_dir.join("shreds"));
+    let window_config = WindowConfig {
+        memory_bytes: shred_memory_bytes,
+        max_slots: shred_max_slots,
+        max_fec_sets: shred_max_fec_sets,
+        max_shreds: shred_max_shreds,
+        max_conflicts: shred_max_conflicts,
+        repair_channel_shreds,
+    };
     let repair_enabled = repair;
 
     // Held through probe, optional destructive bootstrap, and steady-state use.
@@ -296,11 +306,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     Some(start_spool(
                         gossip_table,
                         incremental_slot,
-                        &shreds_dir,
-                        WindowConfig {
-                            ram_slots: shred_ram_slots,
-                            ram_bytes: shred_ram_bytes,
-                        },
+                        window_config,
                         tvu_ingress,
                         tvu_recv_buffer_bytes,
                         &seed,
@@ -363,17 +369,16 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Network-fetch path: the spool is already running — gossip is alive and the
     // disk window is warm with the slots produced during the download. Retire the
     // window slider, re-install the phase-2 manifest schedule, re-anchor the
-    // prefilter at the snapshot slot, harvest the collector's seed, and ADOPT the
+    // prefilter at the snapshot slot, reconcile authoritative readiness, and ADOPT the
     // running gossip tip proxy.
     // Otherwise (reuse / local archive) nothing overlapped the (absent) download:
     // connect gossip + start TVU cold, with an empty seed and no proxy yet.
     #[allow(clippy::type_complexity)]
-    let (gossip_table, mut stage, shred_window, decoded_rx, seed, spool_tip_proxy): (
+    let (gossip_table, mut stage, shred_window, wake_rx, spool_tip_proxy): (
         GossipTable,
         ShredStage,
         ShredWindow,
-        Receiver<SlotComplete>,
-        BTreeMap<Slot, Slot>,
+        Receiver<WindowWake>,
         Option<(JoinHandle<()>, Arc<AtomicU64>)>,
     ) = match spool {
         Some(spool) => {
@@ -411,14 +416,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // replay feed owns the prefilter from here, tracking the tip via the
             // same adopted proxy (docs/design/continuous-spool-to-tip.md).
             spool.window_slider_stop.store(true, Ordering::Relaxed);
-            spool.collector_stop.store(true, Ordering::Relaxed);
             let window_slider_join = spool.window_slider.join();
-            let collector_join = spool.collector.join();
             window_slider_join.map_err(|error| {
                 format!("spool window slider panicked during handoff: {error:?}")
             })?;
-            let seed = collector_join
-                .map_err(|error| format!("spool collector panicked during handoff: {error:?}"))?;
 
             let stage = spool.stage;
             stage
@@ -426,21 +427,26 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .install(slot_pubkeys, None)
                 .map_err(|error| format!("install replay leader schedules at handoff: {error}"))?;
             stage.filter.set_root(bank_slot);
+            spool.window.prune_below(bank_slot)?;
+            spool
+                .window
+                .set_retention_policy(RetentionPolicy::SteadyReplay);
             stage
                 .filter
                 .set_max_slot(bm_replay::forward_prefilter_max(spool_tip, bank_slot));
 
-            // Hand the collector's seed (every slot the window completed during
-            // the download) to the replay feed.
-            metrics::set_seed_slots(seed.len() as u64);
-            tracing::info!(seeded_slots = seed.len(), "spool seed harvested");
+            let seeded_slots = spool
+                .window
+                .ready_candidates(bank_slot.saturating_add(1)..)
+                .len();
+            metrics::set_seed_slots(seeded_slots as u64);
+            tracing::info!(seeded_slots, "authoritative spool readiness reconciled");
 
             (
                 spool.gossip_table,
                 stage,
                 spool.window,
-                spool.decoded_rx,
-                seed,
+                spool.wake_rx,
                 Some((spool.tip_proxy, spool.tip_slot)),
             )
         }
@@ -451,15 +457,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             gossip_table.print_peers();
 
             tracing::info!("phase 5: starting TVU shred ingest");
-            let shred_window = ShredWindow::open(
-                &shreds_dir,
-                WindowConfig {
-                    ram_slots: shred_ram_slots,
-                    ram_bytes: shred_ram_bytes,
-                },
-                bank_slot,
-            )?;
-            let (stage, decoded_rx) = bm_shred::spawn(
+            let shred_window = ShredWindow::new(window_config, bank_slot)?;
+            let (stage, wake_rx) = bm_shred::spawn(
                 &gossip_table,
                 tvu_ingress,
                 tvu_recv_buffer_bytes,
@@ -476,21 +475,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .set_max_slot(bm_replay::forward_prefilter_max(0, bank_slot));
             // No spool on the reuse/local-archive path — the feed's per-iteration
             // tip tracking widens the window once the gossip tip proxy warms.
-            (
-                gossip_table,
-                stage,
-                shred_window,
-                decoded_rx,
-                BTreeMap::new(),
-                None,
-            )
+            (gossip_table, stage, shred_window, wake_rx, None)
         }
     };
 
     tracing::info!(
-        dir = %shreds_dir.display(),
-        shred_ram_slots,
-        shred_ram_bytes,
+        shred_memory_bytes,
+        shred_max_slots,
+        shred_max_fec_sets,
+        shred_max_shreds,
+        shred_max_conflicts,
+        repair_channel_shreds,
         repair_enabled,
         repair_validators = repair_validators.len(),
         advertised = %stage.advertised,
@@ -570,11 +565,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // the feed is the one thread whose silent death would otherwise leave the
     // whole process alive but inert.
     let feed_thread = bm_replay::spawn_feed(
-        decoded_rx,
+        wake_rx,
         shred_window.clone(),
         driver,
         stage.filter.clone(),
-        seed,
         tip_slot,
         fork_choice.clone(),
         exit.clone(),
@@ -736,18 +730,15 @@ fn may_persist_shutdown(
 /// advertised), the running shred stage + warm disk window, the decode receiver
 /// for the replay hand-off, the gossip vote-tip proxy (spawned here, ADOPTED by
 /// phase 5 — it runs on the global exit flag), and the two spool-phase-only
-/// threads — the window slider (prefilter tracks the gossip tip) and the
-/// completion collector — each with a dedicated stop flag so the hand-off
-/// retires them without touching the global exit.
+/// spool-phase window slider (prefilter tracks the gossip tip), with a dedicated
+/// stop flag so hand-off retires it without touching the global exit.
 struct Spool {
     gossip_table: GossipTable,
     stage: ShredStage,
     window: ShredWindow,
-    decoded_rx: Receiver<SlotComplete>,
+    wake_rx: Receiver<WindowWake>,
     window_slider: JoinHandle<()>,
     window_slider_stop: Arc<AtomicBool>,
-    collector: JoinHandle<BTreeMap<Slot, Slot>>,
-    collector_stop: Arc<AtomicBool>,
     /// The gossip vote-tip proxy + its live tip estimate. Handed to phase 5 at
     /// hand-off (same thread keeps publishing into the same atomic), so the
     /// feed's forward window opens wide immediately — no re-warm, no discard.
@@ -763,8 +754,8 @@ struct Spool {
 /// installed whole for bootstrap; phase 5 later extends the same schedule with
 /// generated epochs) AND the gossip vote-tip proxy's stake weights. No RPC. The
 /// window opens at the snapshot slot `S` so
-/// nothing below it is ignored; the far-ahead spool lead spills to disk as
-/// Zone C prefetch overflow (RAM budget in `window_config`), while the
+/// nothing below it is ignored; the bounded RAM-only cache retains the newest
+/// live tail under pressure, while the
 /// prefilter is anchored at the live gossip tip (not `S`) so live turbine
 /// actually passes. `gossip_table` is moved in and kept alive for the duration
 /// of the run.
@@ -772,7 +763,6 @@ struct Spool {
 fn start_spool(
     gossip_table: GossipTable,
     snapshot_slot: Slot,
-    shreds_dir: &std::path::Path,
     window_config: WindowConfig,
     tvu_ingress: bm_shred::TvuIngress,
     tvu_recv_buffer_bytes: Option<usize>,
@@ -781,8 +771,9 @@ fn start_spool(
     leader_window_ahead: u64,
     exit: Arc<AtomicBool>,
 ) -> Result<Spool, Box<dyn std::error::Error + Send + Sync>> {
-    let window = ShredWindow::open(shreds_dir, window_config, snapshot_slot)?;
-    let (stage, decoded_rx) = bm_shred::spawn(
+    let window = ShredWindow::new(window_config, snapshot_slot)?;
+    window.set_retention_policy(RetentionPolicy::BootstrapLiveTail);
+    let (stage, wake_rx) = bm_shred::spawn(
         &gossip_table,
         tvu_ingress,
         tvu_recv_buffer_bytes,
@@ -902,8 +893,8 @@ fn start_spool(
         epochs = ?epochs,
         slot_pubkeys = map_len,
         advertised = %stage.advertised,
-        ram_slots = window_config.ram_slots,
-        ram_bytes = window_config.ram_bytes,
+        memory_bytes = window_config.memory_bytes,
+        max_slots = window_config.max_slots,
         "spool: TVU bound + advertised, manifest leader map installed, \
          prefilter anchored at gossip tip",
     );
@@ -930,23 +921,13 @@ fn start_spool(
             })?
     };
 
-    // Collector drains decode completions into a (slot → parent) map while there
-    // is no replay driver yet (the completion channel is unbounded; the collector
-    // keeps the spool seed current rather than letting a backlog sit unseen).
-    // Takes a clone of the receiver; the original goes to the replay feed at
-    // hand-off for later completions.
-    let collector_stop = Arc::new(AtomicBool::new(false));
-    let collector = bm_replay::spawn_spool_collector(decoded_rx.clone(), collector_stop.clone());
-
     Ok(Spool {
         gossip_table,
         stage,
         window,
-        decoded_rx,
+        wake_rx,
         window_slider,
         window_slider_stop,
-        collector,
-        collector_stop,
         tip_proxy,
         tip_slot,
         epoch_stake_catalog,

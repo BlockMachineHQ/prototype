@@ -22,7 +22,18 @@ pub use fork_choice::ForkChoice;
 pub use prefilter::ShredFilterState;
 pub use sigverify::SharedSlotPubkeys;
 pub use socket::TvuIngress;
-pub use window::{ShredWindow, SlotComplete, WindowConfig, WindowError};
+pub use window::{
+    CandidateLease, CandidateLeaseKind, CandidateReadiness, CandidateToken, Eviction,
+    EvictionCause, EvictionsSince, InsertOutcome, InsertResult, LeaseKind, ReadyCandidate,
+    RepairTarget, RepairTargets, RetentionPolicy, ShredWindow, WindowConfig, WindowError,
+    WindowWake,
+};
+
+#[derive(Debug, Clone)]
+pub struct RepairInsert {
+    pub payload: Vec<u8>,
+    pub expected_generation: Option<u64>,
+}
 
 /// Re-export so binaries can construct `SlotPubkeys` without depending on
 /// `solana-ledger` directly. The map is keyed by absolute slot, valued by
@@ -36,23 +47,19 @@ pub struct ShredStage {
     /// Producer half of the repair->decode hand-off (decode is the single
     /// window inserter). Held here so the channel stays connected for the
     /// stage's lifetime whether or not repair runs.
-    repair_insert_tx: crossbeam_channel::Sender<Vec<u8>>,
+    repair_insert_tx: crossbeam_channel::Sender<RepairInsert>,
     threads: Vec<JoinHandle<()>>,
 }
 
-/// Spawn the shred substrate. Returns the stage handle and the decoded
-/// `SlotComplete` receiver — `main` decides what consumes it (the spool
-/// collector during the bootstrap download, the SVM-feed stage once the
-/// `ReplayDriver` exists). Splitting it out avoids holding a Receiver inside
-/// ShredStage when we know `crossbeam_channel::Receiver` is mpmc and wouldn't
-/// survive being cloned across both consumers.
+/// Spawn the shred substrate. The receiver carries bounded, coalesced readiness
+/// wakes; consumers reconcile authoritative candidates from `ShredWindow`.
 pub fn spawn(
     cluster_info: &ClusterInfo,
     ingress: TvuIngress,
     recv_buffer_size: Option<usize>,
     window: ShredWindow,
     exit: Arc<AtomicBool>,
-) -> std::io::Result<(ShredStage, crossbeam_channel::Receiver<SlotComplete>)> {
+) -> std::io::Result<(ShredStage, crossbeam_channel::Receiver<WindowWake>)> {
     let bound = socket::bind(cluster_info, ingress, recv_buffer_size)?;
     tracing::info!(
         bound = %bound.advertised,
@@ -104,7 +111,7 @@ impl ShredStage {
 
     /// Sender for repair's verified shreds into decode (the single window
     /// inserter) — hand this to `repair::spawn`.
-    pub fn repair_insert_sender(&self) -> crossbeam_channel::Sender<Vec<u8>> {
+    pub fn repair_insert_sender(&self) -> crossbeam_channel::Sender<RepairInsert> {
         self.repair_insert_tx.clone()
     }
 }

@@ -11,7 +11,8 @@ audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 **Last updated:** 2026-08-12.
 
 **`main` and `wip` remain maintained; `wip-fast` is the active temporary
-throughput cut.** Earlier feature and experiment branches were retired on
+throughput cut, and `wip-frontier` carries its locally implemented shred-memory
+successor candidate.** Earlier feature and experiment branches were retired on
 2026-08-08. The final modularization experiment is preserved only as tag
 `archive/wip-mod`; its work is not integrated into `wip`.
 Open stabilization gates (fresh cold start, catch-up, tip hold, repair-only
@@ -25,8 +26,39 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `62f0422` schema v9 | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Schema v9 is integrated under an explicit override; the 32-GiB envelope and wip→main gates remain open.** It preserves account modification slots, removes base-absent tombstones, and streams checksummed generations without index/payload/envelope-sized checkpoint copies; v8 stores are rejected and rebuilt. The exact cold run published 442 generations and clean-stopped with exact terminal accounting, but natural lag drove resident shreds and memory to the authorized guard → [terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md), Backlog #34/#36. |
 | `wip-fast` | `54aea8b`, schema v10 | 4.1.2 (same fork) | **Temporary throughput-first storage cut, locally test-green but terminally failed on both cold hosts: P1 OOMed under a confirmation-gate stall and D1 failed closed on an undecodable repaired-region slot; replay promotion and memory gates remain open.** Periodic generations, per-slot resume serialization, generation pins, epoch reclamation, poison/store-id protocols, and the durable million-account hot cache are removed. One controlled-shutdown checkpoint remains; dirty/incompatible/mismatched state forces a fresh network snapshot. |
+| `wip-frontier` | local F0-F4 candidate, based on `wip-fast` | 4.1.2 fork `f64e58c039` | **RAM-only frontier-cache and repair-integration candidate; local tests/gates only, no host acceptance claim.** The candidate replaces the ring/disk overflow with hard capacities, coherent MR/CMR FEC state, authoritative generation-checked readiness, eviction-journal-driven repair invalidation, generation-checked repair admission, and persistent quota-isolated widening discovery. Bounded orphan ancestry remains deferred/open because the legacy response seam accepts shred payloads only. The experimental defaults are 2 GiB and 1,024 slots pending host A/B. F5, P0-2, P0-10, the 32-GiB envelope, and all promotion gates remain open -> [plan](docs/design/bounded-frontier-shred-cache.md). |
 
 ## NOW
+
+**`wip-frontier` now has a locally tested F0-F4 candidate, not host acceptance
+evidence.** The implementation follows Firedancer's fixed-footprint/evict-and-repair
+principle without copying its large-host capacities or alternate-block
+architecture: bm uses a hard-bounded RAM-only cache, evicts farthest
+noncritical FEC/slot state, writes no replay shreds to disk, derives readiness from
+authoritative generation-checked candidate state, and rejects observed mixed
+Merkle/FEC chains. F4 consumes the revisioned eviction journal before response
+processing and again before targeting, invalidates matching generation-tagged
+requests/cooldowns, resets all local belief on journal overrun, and forwards
+known-candidate responses through a generation-bearing decode envelope. Decode
+revalidates immediately before admission, so late old-generation responses drop.
+Urgent fill and persistent widening discovery have separate quotas; deterministic
+coverage crosses a 128-slot unknown gap. Fixed selected plus harvest decode
+workspace is charged inside the configured shred-memory limit and an undersized
+configuration fails at construction. Bounded orphan ancestry remains deferred/open
+because the legacy repair response seam accepts shred payloads only; the slot/index
+wire remains unchanged. One coherent candidate is retained; a second valid conflicting
+identity is fail-closed until block-ID-aware repair and exact duplicate-version
+selection exist. A compact Bank-free Agave-fork toolkit owns sanitized parsing,
+duplicate comparison, FEC identity/config consistency, validated recovery, and
+MR/CMR helpers; bm owns resource and replay policy. This does not close P0-2,
+P0-10, Backlog #36, or any promotion gate ->
+[plan](docs/design/bounded-frontier-shred-cache.md). The Agave fork is
+`f64e58c039`; the 2-GiB/1,024-slot defaults are experimental pending host A/B.
+Local gates: 277 locked workspace tests (72 shred, 114 replay, 25 bm, and 66
+supporting-crate tests), locked all-target check, workspace clippy `-D warnings`,
+rustfmt, both release allocator builds, dashboard JSON parse, dependency-tree
+inspection, and diff hygiene pass. F5 host acceptance is not done, with no soak,
+memory-envelope, live-fidelity, or promotion claim.
 
 **Both exact `54aea8b` schema-v10 cold runs are terminal failures; neither store
 is resumable.** P1 was global-OOM-killed at 2026-08-10 23:08:39Z after a
@@ -879,7 +911,15 @@ non-blocking integration follow-ups; items 34–36 are active)**
   and reduce or otherwise bound Zone H during long gate stalls. Then prove >=2,400-slot lag
   recovery, an epoch crossing, clean restart, and >=48 h with a stable final-12-h
   memory slope. No watchdog or automatic restart without explicit operator
-  authorization → [v9 terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md),
+  authorization. The active successor design is now recorded on `wip-frontier`:
+  hard-bounded RAM-only shred retention, no replay shred disk, coherent FEC
+  identity, authoritative readiness, and eviction-driven repair invalidation.
+  F0-F4 are implemented locally on `wip-frontier` with Agave fork `f64e58c039`
+  and local tests/gates only; bounded orphan ancestry remains deferred/open at
+  the shred-payload-only legacy response seam. The experimental 2-GiB/1,024-slot
+  defaults await host A/B, and F5 host acceptance remains undone ->
+  [frontier plan](docs/design/bounded-frontier-shred-cache.md),
+  [v9 terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md),
   [schema-v10 terminal report](docs/reports/2026-08-09-s1-schema-v10-cold-terminal.md),
   [P1/D1 combined terminal report](docs/reports/2026-08-12-p1-d1-schema-v10-terminal.md),
   [P1/D1 live checkpoint](docs/reports/2026-08-10-p1-d1-schema-v10-live-check.md),

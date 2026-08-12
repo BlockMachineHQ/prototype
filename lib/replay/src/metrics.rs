@@ -25,7 +25,6 @@ pub const REPLAY_ENTRIES: &str = "bm_replay_entries_total";
 pub const REPLAY_TRANSACTIONS: &str = "bm_replay_transactions_total";
 pub const REPLAY_COMPLETED_SEEN: &str = "bm_replay_completed_seen_total";
 pub const REPLAY_STALE_SETS: &str = "bm_replay_stale_sets_total";
-pub const REPLAY_BUFFERED_DROPPED: &str = "bm_replay_buffered_dropped_total";
 pub const REPLAY_HEARTBEAT: &str = "bm_replay_heartbeat_total";
 pub const REPLAY_TAKE_SLOT_NS: &str = "bm_replay_take_slot_ns_total";
 pub const REPLAY_PREPARE_SLOT_NS: &str = "bm_replay_prepare_slot_ns_total";
@@ -147,7 +146,7 @@ pub fn describe() {
     );
     describe_gauge!(
         REPLAY_BUFFERED_SLOTS,
-        "Slots received but waiting for parent-contiguous replay"
+        "Authoritative ready shred candidates waiting for confirmation-gated replay"
     );
     describe_gauge!(
         REPLAY_PARENT_STALL,
@@ -187,17 +186,16 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_COMPLETED_SEEN,
-        "SlotComplete signals the feed observed (ingest rate)"
+        "Coalesced shred-readiness wakeups observed by the feed"
     );
-    describe_counter!(REPLAY_STALE_SETS, "Completions for already-replayed slots");
     describe_counter!(
-        REPLAY_BUFFERED_DROPPED,
-        "Buffered reorder hints dropped past the cap (replay permanently behind)"
+        REPLAY_STALE_SETS,
+        "Readiness wakeups at or below the last reconciled revision"
     );
     describe_counter!(REPLAY_HEARTBEAT, "Replay feed loop iterations (liveness)");
     describe_counter!(
         REPLAY_TAKE_SLOT_NS,
-        "Nanoseconds spent taking and decoding completed slots from the shred window"
+        "Nanoseconds spent decoding selected candidate leases from the shred window"
     );
     describe_counter!(
         REPLAY_PREPARE_SLOT_NS,

@@ -34,10 +34,12 @@ use solana_signature::{SIGNATURE_BYTES, Signature};
 use solana_signer::Signer;
 
 use crate::{
+    RepairInsert,
     fork_choice::ForkChoice,
     metrics::{
-        REPAIR_CANDIDATE_PEERS, REPAIR_HEARTBEAT, REPAIR_IN_FLIGHT, REPAIR_INSERT_DEPTH,
-        REPAIR_INSERT_DROPPED, REPAIR_LAST_TARGET_FIRST_SLOT, REPAIR_LAST_TARGET_LAST_SLOT,
+        REPAIR_CANDIDATE_PEERS, REPAIR_DISCOVERY_CURSOR, REPAIR_HEARTBEAT, REPAIR_IN_FLIGHT,
+        REPAIR_INSERT_DEPTH, REPAIR_INSERT_DROPPED, REPAIR_INVALIDATED,
+        REPAIR_LAST_TARGET_FIRST_SLOT, REPAIR_LAST_TARGET_LAST_SLOT,
         REPAIR_LAST_TARGET_MISSING_SHREDS, REPAIR_LAST_TARGET_SLOTS,
         REPAIR_LAST_TARGET_UNKNOWN_SLOTS, REPAIR_NO_PEERS, REPAIR_NONCE_MISMATCHES,
         REPAIR_NONCE_MISSES, REPAIR_PINGS, REPAIR_PONGS, REPAIR_REQUEST_ERRORS, REPAIR_REQUESTS,
@@ -47,7 +49,7 @@ use crate::{
         REPAIR_UNVERIFIED_PEERS, REPAIR_VERIFIED_PEERS,
     },
     sigverify::SharedSlotPubkeys,
-    window::{RepairTarget, ShredWindow},
+    window::{Eviction, RepairTargets, ShredWindow, WindowError},
 };
 
 const REPAIR_TICK: Duration = Duration::from_millis(100);
@@ -118,6 +120,7 @@ const REPAIR_SIGVERIFY_THREADS: usize = 4;
 /// the send tick — keeps tick cadence tight under a response flood while still
 /// amortizing the rayon dispatch over a worthwhile batch.
 const MAX_VERIFY_BATCH: usize = 256;
+const DISCOVERY_BUDGET_DIVISOR: usize = 8;
 const REPAIR_PING_TOKEN_SIZE: usize = 32;
 const REPAIR_RESPONSE_SERIALIZED_PING_BYTES: usize = 4 + 32 + REPAIR_PING_TOKEN_SIZE + 64;
 const SIGVERIFY_CACHE_CAPACITY: usize = 8 * 1024;
@@ -153,7 +156,7 @@ pub fn spawn(
     identity: Arc<Keypair>,
     window: ShredWindow,
     slot_pubkeys: SharedSlotPubkeys,
-    insert_tx: Sender<Vec<u8>>,
+    insert_tx: Sender<RepairInsert>,
     fork_choice: Arc<Mutex<ForkChoice>>,
     exit: Arc<AtomicBool>,
 ) -> std::io::Result<JoinHandle<()>> {
@@ -244,12 +247,18 @@ struct RequestKey {
     kind: RequestKind,
     slot: Slot,
     index: u64,
+    generation: u64,
 }
 
 struct InflightRequest {
     key: RequestKey,
     peer: SocketAddr,
     expires: Instant,
+}
+
+struct PendingResponse {
+    packet: Packet,
+    expected_generation: u64,
 }
 
 #[derive(Default)]
@@ -279,6 +288,8 @@ struct RepairStats {
     last_requests_sent: u64,
     last_unverified_peers: u64,
     last_candidate_peers: u64,
+    invalidated_eviction: u64,
+    invalidated_overrun: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -289,7 +300,7 @@ fn run(
     identity: Arc<Keypair>,
     window: ShredWindow,
     slot_pubkeys: SharedSlotPubkeys,
-    insert_tx: Sender<Vec<u8>>,
+    insert_tx: Sender<RepairInsert>,
     fork_choice: Arc<Mutex<ForkChoice>>,
     cache: RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
     exit: Arc<AtomicBool>,
@@ -298,6 +309,8 @@ fn run(
     let mut cooldowns = HashMap::<RequestKey, Instant>::new();
     let mut verified = HashMap::<SocketAddr, Instant>::new();
     let mut peer_cursor = 0usize;
+    let mut eviction_cursor = window.eviction_revision();
+    let mut discovery_cursor = window.root().saturating_add(1);
     let mut last_tick = Instant::now();
     let mut last_log = Instant::now();
     let mut stats = RepairStats::default();
@@ -316,7 +329,14 @@ fn run(
         // batching it onto the rayon pool keeps response processing from
         // bottlenecking the higher request rates the per-tick peer caching
         // unlocked.
-        let mut pending: Vec<Packet> = Vec::new();
+        drain_evictions(
+            &window,
+            &mut eviction_cursor,
+            &mut in_flight,
+            &mut cooldowns,
+            &mut stats,
+        );
+        let mut pending: Vec<PendingResponse> = Vec::new();
         loop {
             match socket.recv_from(&mut buf) {
                 Ok((size, from_addr)) => {
@@ -360,6 +380,16 @@ fn run(
 
         let now = Instant::now();
         if now.duration_since(last_tick) >= REPAIR_TICK {
+            // Decode may have admitted a response and evicted a generation while
+            // this thread drained/sigverified the socket batch. Reconcile again
+            // immediately before deriving authoritative targets.
+            drain_evictions(
+                &window,
+                &mut eviction_cursor,
+                &mut in_flight,
+                &mut cooldowns,
+                &mut stats,
+            );
             expire_requests(&mut in_flight, &mut stats, now);
             // GC expired cooldowns per tick, not per log cadence: at full tilt
             // (2048 req/tick) the map otherwise accumulates ~200k stale entries
@@ -376,6 +406,7 @@ fn run(
                 &mut cooldowns,
                 &verified,
                 &mut peer_cursor,
+                &mut discovery_cursor,
                 &mut stats,
                 now,
             );
@@ -411,6 +442,11 @@ fn run(
             gauge!(REPAIR_REQUESTS_SENT_PER_TICK).set(stats.last_requests_sent as f64);
             gauge!(REPAIR_UNVERIFIED_PEERS).set(stats.last_unverified_peers as f64);
             gauge!(REPAIR_CANDIDATE_PEERS).set(stats.last_candidate_peers as f64);
+            counter!(REPAIR_INVALIDATED, "cause" => "eviction")
+                .increment(stats.invalidated_eviction);
+            counter!(REPAIR_INVALIDATED, "cause" => "journal_overrun")
+                .increment(stats.invalidated_overrun);
+            gauge!(REPAIR_DISCOVERY_CURSOR).set(discovery_cursor as f64);
             tracing::info!(
                 requests_sent = stats.requests_sent,
                 request_errors = stats.request_errors,
@@ -440,6 +476,9 @@ fn run(
                 requests_sent_tick = stats.last_requests_sent,
                 unverified_peers = stats.last_unverified_peers,
                 candidate_peers = stats.last_candidate_peers,
+                invalidated_eviction = stats.invalidated_eviction,
+                invalidated_overrun = stats.invalidated_overrun,
+                discovery_cursor,
                 "repair window"
             );
             stats = RepairStats::default();
@@ -463,7 +502,7 @@ fn prepare_response(
     stats: &mut RepairStats,
     bytes: &[u8],
     from_addr: SocketAddr,
-) -> Option<Packet> {
+) -> Option<PendingResponse> {
     if bytes.len() == REPAIR_RESPONSE_SERIALIZED_PING_BYTES
         && let Ok(RepairResponse::Ping(ping)) = bincode::options()
             .with_limit(bytes.len() as u64)
@@ -522,7 +561,10 @@ fn prepare_response(
         stats.nonce_mismatches += 1;
         return None;
     }
-    Some(packet)
+    Some(PendingResponse {
+        packet,
+        expected_generation: inflight.key.generation,
+    })
 }
 
 /// Sigverify a drained batch of nonce-matched responses in parallel, then
@@ -532,11 +574,11 @@ fn prepare_response(
 /// a dropped shred is re-requested after the cooldown) instead of the critical
 /// section the feed's take_slot needs. Completion signals now come from decode.
 fn verify_and_forward_batch(
-    pending: Vec<Packet>,
+    pending: Vec<PendingResponse>,
     pool: &ThreadPool,
     slot_pubkeys: &SharedSlotPubkeys,
     cache: &RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
-    insert_tx: &Sender<Vec<u8>>,
+    insert_tx: &Sender<RepairInsert>,
     stats: &mut RepairStats,
 ) {
     if pending.is_empty() {
@@ -546,21 +588,24 @@ fn verify_and_forward_batch(
     let verdicts: Vec<bool> = pool.install(|| {
         pending
             .par_iter()
-            .map(|packet| verify_shred_cpu(packet.into(), &leaders, cache))
+            .map(|response| verify_shred_cpu((&response.packet).into(), &leaders, cache))
             .collect()
     });
 
-    for (packet, ok) in pending.iter().zip(verdicts) {
+    for (response, ok) in pending.iter().zip(verdicts) {
         if !ok {
             stats.sigverify_failed += 1;
             continue;
         }
-        let Some(shred) = layout::get_shred(packet) else {
+        let Some(shred) = layout::get_shred(&response.packet) else {
             continue;
         };
         stats.responses += 1;
         // Ownership moves with the message (the payload borrows the packet).
-        match insert_tx.try_send(shred.to_vec()) {
+        match insert_tx.try_send(RepairInsert {
+            payload: shred.to_vec(),
+            expected_generation: Some(response.expected_generation),
+        }) {
             Ok(()) => stats.forwarded += 1,
             // Full or disconnected: shed. Best-effort transport by design —
             // the window's missing-index tracking re-requests after cooldown.
@@ -581,6 +626,7 @@ fn send_repair_requests(
     cooldowns: &mut HashMap<RequestKey, Instant>,
     verified: &HashMap<SocketAddr, Instant>,
     peer_cursor: &mut usize,
+    discovery_cursor: &mut Slot,
     stats: &mut RepairStats,
     now: Instant,
 ) {
@@ -597,10 +643,12 @@ fn send_repair_requests(
         config.max_target_slots,
         MAX_MISSING_PER_SLOT,
         config.frontier_probe_slots,
+        *discovery_cursor,
         &confirmed_chain,
     );
+    *discovery_cursor = targets.next_discovery_cursor;
     record_repair_targets(&targets, stats);
-    let Some(first) = targets.first() else {
+    let Some(first) = targets.urgent.first().or_else(|| targets.discovery.first()) else {
         return;
     };
 
@@ -622,7 +670,12 @@ fn send_repair_requests(
     let requests_per_tick = ((pools.verified.len() as f64 * PER_PEER_REQUESTS_PER_TICK) as usize)
         .clamp(MIN_REQUESTS_PER_TICK, MAX_REQUESTS_PER_TICK);
 
-    let mut sent = 0usize;
+    let (urgent_budget, discovery_budget) = split_request_budget(
+        requests_per_tick,
+        !targets.urgent.is_empty(),
+        !targets.discovery.is_empty(),
+    );
+    let mut discovery_sent = 0usize;
 
     // Pass 1 — discovery probes FIRST. A `HighestWindowIndex` probe is one cheap
     // request that reveals a slot's `last_index`, promoting it from "unknown" to
@@ -630,8 +683,8 @@ fn send_repair_requests(
     // these before the (greedy, lowest-first) data requests guarantees the
     // known-incomplete backlog keeps growing deep enough to saturate the budget;
     // otherwise the budget drains on the bottom few slots and discovery stalls.
-    for target in &targets {
-        if sent >= requests_per_tick {
+    for target in &targets.discovery {
+        if discovery_sent >= discovery_budget {
             break;
         }
         if let Some(index) = target.highest_request_index {
@@ -639,8 +692,9 @@ fn send_repair_requests(
                 kind: RequestKind::Highest,
                 slot: target.slot,
                 index,
+                generation: target.generation,
             };
-            sent += try_send_request(
+            discovery_sent += try_send_request(
                 socket,
                 identity,
                 in_flight,
@@ -659,17 +713,44 @@ fn send_repair_requests(
     // the remaining budget concentrates on completing the slots closest to the
     // replay frontier and root advances as fast as possible. Each shred goes to
     // REQUEST_REDUNDANCY peers to beat tail-shred latency (we have idle budget).
-    'data: for target in &targets {
+    let mut urgent_sent = 0usize;
+    for target in &targets.urgent {
+        if urgent_sent >= urgent_budget {
+            break;
+        }
+        if let Some(index) = target.highest_request_index {
+            let key = RequestKey {
+                kind: RequestKind::Highest,
+                slot: target.slot,
+                index,
+                generation: target.generation,
+            };
+            urgent_sent += try_send_request(
+                socket,
+                identity,
+                in_flight,
+                cooldowns,
+                &pools,
+                peer_cursor,
+                stats,
+                now,
+                key,
+                NonZeroUsize::MIN,
+            );
+        }
+    }
+    'data: for target in &targets.urgent {
         for &index in &target.missing {
-            if sent >= requests_per_tick {
+            if urgent_sent >= urgent_budget {
                 break 'data;
             }
             let key = RequestKey {
                 kind: RequestKind::Window,
                 slot: target.slot,
                 index: u64::from(index),
+                generation: target.generation,
             };
-            sent += try_send_request(
+            urgent_sent += try_send_request(
                 socket,
                 identity,
                 in_flight,
@@ -687,7 +768,7 @@ fn send_repair_requests(
     // Per-tick budget/effort + peer-pool composition, so the dashboard can tell
     // whether gap-fill is budget-, peer-, or cooldown-bound.
     stats.last_requests_budget = requests_per_tick as u64;
-    stats.last_requests_sent = sent as u64;
+    stats.last_requests_sent = (urgent_sent + discovery_sent) as u64;
     stats.last_unverified_peers = pools.unverified.len() as u64;
     stats.last_candidate_peers = (pools.verified.len() + pools.unverified.len()) as u64;
 }
@@ -761,17 +842,19 @@ fn try_send_request(
     sent
 }
 
-fn record_repair_targets(targets: &[RepairTarget], stats: &mut RepairStats) {
-    let target_slots = targets.len() as u64;
-    let target_unknown_slots = targets
+fn record_repair_targets(targets: &RepairTargets, stats: &mut RepairStats) {
+    let all = targets.urgent.iter().chain(&targets.discovery);
+    let collected: Vec<_> = all.collect();
+    let target_slots = collected.len() as u64;
+    let target_unknown_slots = collected
         .iter()
         .filter(|target| target.highest_request_index == Some(0) && target.missing.is_empty())
         .count() as u64;
-    let target_missing_shreds = targets
+    let target_missing_shreds = collected
         .iter()
         .map(|target| target.missing.len() as u64)
         .sum::<u64>();
-    let target_highest_requests = targets
+    let target_highest_requests = collected
         .iter()
         .filter(|target| target.highest_request_index.is_some())
         .count() as u64;
@@ -789,8 +872,70 @@ fn record_repair_targets(targets: &[RepairTarget], stats: &mut RepairStats) {
     stats.last_target_slots = target_slots;
     stats.last_target_unknown_slots = target_unknown_slots;
     stats.last_target_missing_shreds = target_missing_shreds;
-    stats.last_target_first_slot = targets.first().map(|target| target.slot).unwrap_or(0);
-    stats.last_target_last_slot = targets.last().map(|target| target.slot).unwrap_or(0);
+    stats.last_target_first_slot = collected
+        .iter()
+        .map(|target| target.slot)
+        .min()
+        .unwrap_or(0);
+    stats.last_target_last_slot = collected
+        .iter()
+        .map(|target| target.slot)
+        .max()
+        .unwrap_or(0);
+}
+
+fn split_request_budget(total: usize, urgent: bool, discovery: bool) -> (usize, usize) {
+    match (urgent, discovery) {
+        (true, true) => {
+            let discovery = (total / DISCOVERY_BUDGET_DIVISOR).max(1);
+            (total - discovery, discovery)
+        }
+        (true, false) => (total, 0),
+        (false, true) => (0, total),
+        (false, false) => (0, 0),
+    }
+}
+
+fn drain_evictions(
+    window: &ShredWindow,
+    cursor: &mut u64,
+    in_flight: &mut HashMap<Nonce, InflightRequest>,
+    cooldowns: &mut HashMap<RequestKey, Instant>,
+    stats: &mut RepairStats,
+) {
+    match window.evictions_since(*cursor) {
+        Ok(batch) => {
+            for eviction in &batch.evictions {
+                invalidate_eviction(*eviction, in_flight, cooldowns, stats);
+            }
+            *cursor = batch.revision;
+        }
+        Err(WindowError::EvictionCursorOverrun { .. }) => {
+            stats.invalidated_overrun = stats
+                .invalidated_overrun
+                .saturating_add((in_flight.len() + cooldowns.len()).max(1) as u64);
+            in_flight.clear();
+            cooldowns.clear();
+            *cursor = window.eviction_revision();
+        }
+        Err(error) => tracing::error!(%error, "repair eviction journal read failed"),
+    }
+}
+
+fn invalidate_eviction(
+    eviction: Eviction,
+    in_flight: &mut HashMap<Nonce, InflightRequest>,
+    cooldowns: &mut HashMap<RequestKey, Instant>,
+    stats: &mut RepairStats,
+) {
+    let matches =
+        |key: &RequestKey| key.slot == eviction.slot && key.generation == eviction.generation;
+    let before = in_flight.len() + cooldowns.len();
+    in_flight.retain(|_, request| !matches(&request.key));
+    cooldowns.retain(|key, _| !matches(key));
+    stats.invalidated_eviction = stats
+        .invalidated_eviction
+        .saturating_add((before - in_flight.len() - cooldowns.len()) as u64);
 }
 
 /// Per-tick snapshot of the repair peer set, partitioned by pong-verification so
@@ -980,6 +1125,7 @@ mod tests {
                     kind: RequestKind::Window,
                     slot: 1,
                     index: 0,
+                    generation: 1,
                 },
                 peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                 expires: Instant::now(),
@@ -1005,6 +1151,7 @@ mod tests {
                 kind: RequestKind::Window,
                 slot: 42,
                 index: 7,
+                generation: 9,
             },
             &keypair,
             recipient,
@@ -1032,6 +1179,7 @@ mod tests {
                 kind: RequestKind::Highest,
                 slot: 42,
                 index: 7,
+                generation: 9,
             },
             &keypair,
             Pubkey::new_unique(),
@@ -1058,6 +1206,7 @@ mod tests {
                 kind: RequestKind::Highest,
                 slot: 10,
                 index: 4,
+                generation: 3,
             },
             peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             expires: Instant::now(),
@@ -1066,5 +1215,109 @@ mod tests {
         assert!(request.matches(10, 9));
         assert!(!request.matches(10, 3));
         assert!(!request.matches(11, 9));
+    }
+
+    #[test]
+    fn quotas_reserve_progress_for_urgent_and_discovery() {
+        assert_eq!(split_request_budget(64, true, true), (56, 8));
+        assert_eq!(split_request_budget(64, true, false), (64, 0));
+        assert_eq!(split_request_budget(64, false, true), (0, 64));
+    }
+
+    #[test]
+    fn eviction_invalidates_matching_generation_only() {
+        let now = Instant::now();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+        let old = RequestKey {
+            kind: RequestKind::Window,
+            slot: 42,
+            index: 7,
+            generation: 3,
+        };
+        let current = RequestKey {
+            generation: 4,
+            ..old
+        };
+        let mut in_flight = HashMap::from([
+            (
+                1,
+                InflightRequest {
+                    key: old,
+                    peer: addr,
+                    expires: now,
+                },
+            ),
+            (
+                2,
+                InflightRequest {
+                    key: current,
+                    peer: addr,
+                    expires: now,
+                },
+            ),
+        ]);
+        let mut cooldowns = HashMap::from([(old, now), (current, now)]);
+        let mut stats = RepairStats::default();
+        invalidate_eviction(
+            Eviction {
+                slot: 42,
+                fec_set_index: None,
+                generation: 3,
+                cause: crate::window::EvictionCause::Memory,
+                revision: 1,
+            },
+            &mut in_flight,
+            &mut cooldowns,
+            &mut stats,
+        );
+        assert_eq!(in_flight.len(), 1);
+        assert_eq!(cooldowns.len(), 1);
+        assert_eq!(in_flight[&2].key.generation, 4);
+        assert_eq!(stats.invalidated_eviction, 2);
+    }
+
+    #[test]
+    fn journal_overrun_clears_all_local_belief() {
+        let config = crate::window::WindowConfig {
+            memory_bytes: 512 * 1024 * 1024,
+            max_slots: 1,
+            max_fec_sets: 8,
+            max_shreds: 64,
+            max_conflicts: 1,
+            repair_channel_shreds: 1,
+        };
+        let window = ShredWindow::new(config, 0).unwrap();
+        // Directly seed a stale cursor older than the journal. The window test
+        // covers generation of the overrun; this test pins repair's reset action.
+        let mut cursor = 0;
+        let key = RequestKey {
+            kind: RequestKind::Window,
+            slot: 1,
+            index: 0,
+            generation: 0,
+        };
+        let now = Instant::now();
+        let mut in_flight = HashMap::from([(
+            1,
+            InflightRequest {
+                key,
+                peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+                expires: now,
+            },
+        )]);
+        let mut cooldowns = HashMap::from([(key, now)]);
+        let mut stats = RepairStats::default();
+        window.force_eviction_journal_overrun();
+        drain_evictions(
+            &window,
+            &mut cursor,
+            &mut in_flight,
+            &mut cooldowns,
+            &mut stats,
+        );
+        assert!(in_flight.is_empty());
+        assert!(cooldowns.is_empty());
+        assert_eq!(cursor, 100);
+        assert_eq!(stats.invalidated_overrun, 2);
     }
 }

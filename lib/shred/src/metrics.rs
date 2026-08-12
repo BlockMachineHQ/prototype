@@ -1,5 +1,5 @@
 //! TVU-substrate metric names + descriptions for the shred pipeline (receiver
-//! channel, prefilter, sigverify, decode, disk window, repair). The backend +
+//! channel, prefilter, sigverify, decode, RAM window, repair). The backend +
 //! `/metrics` server live in `bm-metrics`; emission happens via the `metrics`
 //! facade at each stage's existing periodic-log cadence.
 //!
@@ -49,27 +49,32 @@ pub const DECODE_COMPLETED: &str = "bm_decode_completed_total";
 pub const DECODE_IGNORED: &str = "bm_decode_ignored_total";
 pub const DECODE_PARSE_ERRORS: &str = "bm_decode_parse_errors_total";
 pub const DECODE_DUPLICATE: &str = "bm_decode_duplicate_total";
-pub const DECODE_COMPLETION_DROPPED: &str = "bm_decode_completion_dropped_total";
-pub const DECODE_COMPLETION_DEPTH: &str = "bm_decode_completion_depth";
 pub const DECODE_HEARTBEAT: &str = "bm_decode_heartbeat_total";
+pub const WINDOW_WAKEUP_COALESCED: &str = "bm_shred_wakeup_coalesced_total";
+pub const WINDOW_STALE_TOKEN: &str = "bm_shred_stale_token_total";
+pub const WINDOW_READY_CANDIDATES: &str = "bm_shred_ready_candidates";
+pub const WINDOW_READINESS_REVISION: &str = "bm_shred_readiness_revision";
 
 // ---- shred window (emitted from decode's log cadence via accessors) ----
-/// On-disk (spilled Zone C prefetch-overflow) bytes.
-pub const WINDOW_BYTES: &str = "bm_shred_window_bytes";
 pub const WINDOW_RECOVERED: &str = "bm_shred_window_recovered_total";
 pub const WINDOW_INCOMPLETE_SLOTS: &str = "bm_shred_window_incomplete_slots";
 pub const WINDOW_COMPLETE_SLOTS: &str = "bm_shred_window_complete_slots";
 pub const WINDOW_SPAN_SLOTS: &str = "bm_shred_window_span_slots";
-// ---- frontier-anchored resident ring (Zone H / Zone C) ----
-/// RAM-resident payload bytes (Zone H working set + un-spilled Zone C headroom).
-pub const WINDOW_RESIDENT_BYTES: &str = "bm_shred_resident_bytes";
-/// Count of RAM-resident slots.
-pub const WINDOW_RESIDENT_SLOTS: &str = "bm_shred_zone_h_resident_slots";
-/// Zone C → Zone H promotions (disk→RAM prefetch as the frontier advances).
-pub const WINDOW_PROMOTIONS: &str = "bm_shred_promotions_total";
-/// `take_slot` reads that faulted to disk for a not-yet-promoted Zone-H slot
-/// (a promotion race). Nonzero ⇒ `--shred-ram-slots` too small for the lag.
-pub const WINDOW_PREFETCH_FAULTS: &str = "bm_shred_prefetch_faults_total";
+pub const WINDOW_MEMORY_BYTES: &str = "bm_shred_memory_bytes";
+pub const WINDOW_MEMORY_LIMIT_BYTES: &str = "bm_shred_memory_limit_bytes";
+pub const WINDOW_PAYLOAD_BYTES: &str = "bm_shred_payload_bytes";
+pub const WINDOW_FEC_BYTES: &str = "bm_shred_fec_bytes";
+pub const WINDOW_METADATA_BYTES: &str = "bm_shred_metadata_bytes_estimate";
+pub const WINDOW_RECOVERY_RESERVED_BYTES: &str = "bm_shred_recovery_reserved_bytes";
+pub const WINDOW_DECODE_WORKSPACE_RESERVED_BYTES: &str = "bm_shred_decode_workspace_reserved_bytes";
+pub const WINDOW_SLOTS: &str = "bm_shred_slots";
+pub const WINDOW_FEC_SETS: &str = "bm_shred_fec_sets";
+pub const WINDOW_SHREDS: &str = "bm_shred_shreds";
+pub const WINDOW_CONFLICTED_SLOTS: &str = "bm_shred_conflicted_slots";
+pub const WINDOW_EVICTED: &str = "bm_shred_evicted_total";
+pub const WINDOW_CAPACITY_DROPPED: &str = "bm_shred_capacity_dropped_total";
+pub const WINDOW_CONFLICTS: &str = "bm_shred_conflicts_total";
+pub const WINDOW_STRUCTURAL_REJECTED: &str = "bm_shred_structural_rejected_total";
 
 // ---- repair ----
 pub const REPAIR_REQUESTS: &str = "bm_repair_requests_total";
@@ -84,14 +89,10 @@ pub const REPAIR_SIGVERIFY_FAILED: &str = "bm_repair_sigverify_failed_total";
 pub const REPAIR_INSERTED: &str = "bm_repair_inserted_total";
 pub const REPAIR_COMPLETED: &str = "bm_repair_completed_total";
 pub const REPAIR_WINDOW_ERRORS: &str = "bm_repair_window_errors_total";
-pub const REPAIR_COMPLETION_DROPPED: &str = "bm_repair_completion_dropped_total";
 /// Verified repair shreds dropped at the repair->decode hand-off channel
 /// (bounded; full = shed — the shred is re-requested after the cooldown).
 pub const REPAIR_INSERT_DROPPED: &str = "bm_repair_insert_dropped_total";
 pub const REPAIR_INSERT_DEPTH: &str = "bm_repair_insert_channel_depth";
-/// Zone-H crossings queued by the feed's prune, awaiting the decode thread's
-/// disk->RAM promotion (spill-regime backlog; 0 in the soaked steady state).
-pub const WINDOW_PENDING_PROMOTIONS: &str = "bm_shred_pending_promotions";
 pub const REPAIR_IN_FLIGHT: &str = "bm_repair_in_flight";
 pub const REPAIR_VERIFIED_PEERS: &str = "bm_repair_verified_peers";
 pub const REPAIR_HEARTBEAT: &str = "bm_repair_heartbeat_total";
@@ -114,6 +115,8 @@ pub const REPAIR_REQUESTS_SENT_PER_TICK: &str = "bm_repair_requests_sent_per_tic
 /// Per-tick repair peer pool composition (verified count is `bm_repair_verified_peers`).
 pub const REPAIR_UNVERIFIED_PEERS: &str = "bm_repair_unverified_peers";
 pub const REPAIR_CANDIDATE_PEERS: &str = "bm_repair_candidate_peers";
+pub const REPAIR_INVALIDATED: &str = "bm_repair_invalidated_total";
+pub const REPAIR_DISCOVERY_CURSOR: &str = "bm_repair_discovery_cursor_slot";
 
 /// Register HELP/TYPE metadata for every shred metric. Call once, after the
 /// global recorder is installed.
@@ -170,7 +173,7 @@ pub fn describe() {
 
     describe_counter!(
         DECODE_INSERTED,
-        "Shreds inserted into the disk window via turbine decode"
+        "Shreds inserted into the RAM-only frontier cache via turbine decode"
     );
     describe_counter!(DECODE_COMPLETED, "Slots completed via turbine decode");
     describe_counter!(
@@ -179,20 +182,24 @@ pub fn describe() {
     );
     describe_counter!(DECODE_PARSE_ERRORS, "Decode parse/window-insert errors");
     describe_counter!(DECODE_DUPLICATE, "Duplicate shreds seen by decode");
-    describe_counter!(
-        DECODE_COMPLETION_DROPPED,
-        "SlotComplete send failed decode->replay (receiver disconnected, shutdown only; channel is unbounded)"
-    );
-    describe_gauge!(
-        DECODE_COMPLETION_DEPTH,
-        "Pending SlotComplete in the decode->replay channel"
-    );
     describe_counter!(DECODE_HEARTBEAT, "Decode loop iterations (liveness)");
-
-    describe_gauge!(
-        WINDOW_BYTES,
-        "On-disk spilled (Zone C prefetch-overflow) shred window size in bytes"
+    describe_counter!(
+        WINDOW_WAKEUP_COALESCED,
+        "Readiness revisions coalesced into an already-pending bounded window wake"
     );
+    describe_counter!(
+        WINDOW_STALE_TOKEN,
+        "Candidate tokens rejected after generation or readiness changed"
+    );
+    describe_gauge!(
+        WINDOW_READY_CANDIDATES,
+        "Candidates currently present in authoritative ready state"
+    );
+    describe_gauge!(
+        WINDOW_READINESS_REVISION,
+        "Monotone revision of the authoritative candidate readiness set"
+    );
+
     describe_counter!(
         WINDOW_RECOVERED,
         "Data shreds reconstructed by FEC recovery"
@@ -210,24 +217,46 @@ pub fn describe() {
         "Highest tracked slot minus root (window span)"
     );
     describe_gauge!(
-        WINDOW_RESIDENT_BYTES,
-        "RAM-resident shred payload bytes (Zone H + un-spilled Zone C headroom)"
+        WINDOW_MEMORY_BYTES,
+        "Total logically charged shred-cache bytes"
     );
     describe_gauge!(
-        WINDOW_RESIDENT_SLOTS,
-        "RAM-resident slot count (frontier working set)"
+        WINDOW_MEMORY_LIMIT_BYTES,
+        "Configured hard shred-cache byte limit"
     );
-    describe_counter!(
-        WINDOW_PROMOTIONS,
-        "Zone C -> Zone H promotions (disk->RAM prefetch as the frontier advances)"
-    );
-    describe_counter!(
-        WINDOW_PREFETCH_FAULTS,
-        "take_slot disk faults for a not-yet-promoted Zone-H slot (should stay ~0)"
+    describe_gauge!(WINDOW_PAYLOAD_BYTES, "Primary data payload capacities");
+    describe_gauge!(WINDOW_FEC_BYTES, "Retained coding-shred payload capacities");
+    describe_gauge!(
+        WINDOW_METADATA_BYTES,
+        "Conservative tracked metadata estimate"
     );
     describe_gauge!(
-        WINDOW_PENDING_PROMOTIONS,
-        "Zone-H crossings queued for the decode thread's disk->RAM promotion (spill-regime backlog)"
+        WINDOW_RECOVERY_RESERVED_BYTES,
+        "Fixed recovery workspace reservation"
+    );
+    describe_gauge!(
+        WINDOW_DECODE_WORKSPACE_RESERVED_BYTES,
+        "Fixed selected plus harvest deshred/entry-decode workspace reservation"
+    );
+    describe_gauge!(WINDOW_SLOTS, "Tracked shred-cache slots");
+    describe_gauge!(WINDOW_FEC_SETS, "Tracked shred-cache FEC sets");
+    describe_gauge!(WINDOW_SHREDS, "Retained shred records");
+    describe_gauge!(
+        WINDOW_CONFLICTED_SLOTS,
+        "Retained ambiguous slot tombstones"
+    );
+    describe_counter!(
+        WINDOW_EVICTED,
+        "Whole slots evicted under hard capacity pressure"
+    );
+    describe_counter!(
+        WINDOW_CAPACITY_DROPPED,
+        "Incoming shreds dropped because no less valuable victim was available"
+    );
+    describe_counter!(WINDOW_CONFLICTS, "Coherent-candidate conflicts detected");
+    describe_counter!(
+        WINDOW_STRUCTURAL_REJECTED,
+        "Structurally invalid shreds rejected before mutation"
     );
 
     describe_counter!(REPAIR_REQUESTS, "Repair requests sent");
@@ -264,10 +293,6 @@ pub fn describe() {
         "Window insert errors for repair-sourced shreds"
     );
     describe_counter!(
-        REPAIR_COMPLETION_DROPPED,
-        "SlotComplete send failed for a repair-completed slot (receiver disconnected, shutdown only; channel is unbounded)"
-    );
-    describe_counter!(
         REPAIR_INSERT_DROPPED,
         "Verified repair shreds dropped at the bounded repair->decode channel (shed under flood; re-requested after cooldown)"
     );
@@ -277,6 +302,14 @@ pub fn describe() {
     );
     describe_gauge!(REPAIR_IN_FLIGHT, "In-flight repair requests");
     describe_gauge!(REPAIR_VERIFIED_PEERS, "Pong-verified repair peers");
+    describe_counter!(
+        REPAIR_INVALIDATED,
+        "Repair request/cooldown state invalidated by eviction, journal overrun, or stale response"
+    );
+    describe_gauge!(
+        REPAIR_DISCOVERY_CURSOR,
+        "Persistent widening repair discovery cursor"
+    );
     describe_counter!(REPAIR_HEARTBEAT, "Repair loop iterations (liveness)");
     describe_counter!(
         REPAIR_TARGET_SLOTS,

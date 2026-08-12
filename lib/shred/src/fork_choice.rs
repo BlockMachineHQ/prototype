@@ -71,6 +71,14 @@ use crate::{
 pub const HARVEST_WINDOW: Slot = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EdgeInsertResult {
+    Inserted,
+    Existing,
+    BelowRoot,
+    Conflicting { existing_parent: Slot },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LatestVote {
     slot: Slot,
     stake: u64,
@@ -191,21 +199,33 @@ impl ForkChoice {
         self.children.contains_key(&slot)
     }
 
+    pub fn parent_slot(&self, slot: Slot) -> Option<Slot> {
+        self.parents.get(&slot).copied()
+    }
+
     /// Add a completed block's `(slot → parent)` edge. Idempotent; a conflicting
-    /// re-insert is ignored (the feed already halts on a slot reporting two
-    /// parents, so the first edge is authoritative here). Votes for `slot` may
+    /// re-insert is reported so an authoritative window refresh cannot silently
+    /// replay a replacement generation under a stale edge. Votes for `slot` may
     /// have arrived before its block did — they accumulated in `stake_at` keyed
     /// by slot, and this links `slot` into the tree and propagates its
     /// accumulated weight up the now-known parent chain (latching confirmation
     /// along the way).
-    pub fn insert(&mut self, slot: Slot, parent: Slot) {
-        if slot <= self.root || self.parents.contains_key(&slot) {
-            return;
+    pub fn insert(&mut self, slot: Slot, parent: Slot) -> EdgeInsertResult {
+        if slot <= self.root {
+            return EdgeInsertResult::BelowRoot;
+        }
+        if let Some(&existing_parent) = self.parents.get(&slot) {
+            return if existing_parent == parent {
+                EdgeInsertResult::Existing
+            } else {
+                EdgeInsertResult::Conflicting { existing_parent }
+            };
         }
         self.parents.insert(slot, parent);
         self.children.entry(parent).or_default().insert(slot);
         self.children.entry(slot).or_default();
         self.aggregate_up(slot);
+        EdgeInsertResult::Inserted
     }
 
     /// Fold one `(voter, voted_slot)` harvested from a replayed or peeked block
@@ -708,6 +728,21 @@ mod tests {
         assert_eq!(fc.confirmed_child(100), Some(101));
         // Subtree weight propagated up on insert.
         assert_eq!(fc.subtree.get(&100).copied(), Some(60));
+    }
+
+    #[test]
+    fn reinsert_same_slot_with_different_parent_reports_conflict() {
+        let (stakes, total) = stakes_10();
+        let mut fc = ForkChoice::new(100, stakes, total);
+        assert_eq!(fc.insert(102, 100), EdgeInsertResult::Inserted);
+        assert_eq!(fc.insert(102, 100), EdgeInsertResult::Existing);
+        assert_eq!(
+            fc.insert(102, 101),
+            EdgeInsertResult::Conflicting {
+                existing_parent: 100
+            }
+        );
+        assert_eq!(fc.parent_slot(102), Some(100));
     }
 
     #[test]
