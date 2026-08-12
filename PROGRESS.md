@@ -26,7 +26,7 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `62f0422` schema v9 | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Schema v9 is integrated under an explicit override; the 32-GiB envelope and wip→main gates remain open.** It preserves account modification slots, removes base-absent tombstones, and streams checksummed generations without index/payload/envelope-sized checkpoint copies; v8 stores are rejected and rebuilt. The exact cold run published 442 generations and clean-stopped with exact terminal accounting, but natural lag drove resident shreds and memory to the authorized guard → [terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md), Backlog #34/#36. |
 | `wip-fast` | `54aea8b`, schema v10 | 4.1.2 (same fork) | **Temporary throughput-first storage cut, locally test-green but terminally failed on both cold hosts: P1 OOMed under a confirmation-gate stall and D1 failed closed on an undecodable repaired-region slot; replay promotion and memory gates remain open.** Periodic generations, per-slot resume serialization, generation pins, epoch reclamation, poison/store-id protocols, and the durable million-account hot cache are removed. One controlled-shutdown checkpoint remains; dirty/incompatible/mismatched state forces a fresh network snapshot. |
-| `wip-frontier` | `29ea1c4` host baseline + local repair-pacing correction, based on `wip-fast` | 4.1.2 fork `f64e58c039` | **RAM-only frontier-cache and repair-integration candidate; P1 fresh bootstrap continues, while the first D1 arm was clean-stopped as an invalid coupled-configuration failure before replay advanced.** The candidate replaces the ring/disk overflow with hard capacities, coherent MR/CMR FEC state, authoritative generation-checked readiness, eviction-journal-driven repair invalidation, generation-checked repair admission, and persistent quota-isolated widening discovery. D1's halved slot/count/channel limits produced an empty spool seed and saturated repair handoff; a locally test-green correction caps request debt by decode-channel headroom. Bounded orphan ancestry, F5, P0-2, P0-10, the 32-GiB envelope, and all promotion gates remain open -> [plan](docs/design/bounded-frontier-shred-cache.md), [launch/first-arm failure](docs/reports/2026-08-13-wip-frontier-ab-launch.md). |
+| `wip-frontier` | `f5cc2fd` + local decode-fairness correction, based on `wip-fast` | 4.1.2 fork `f64e58c039` | **RAM-only frontier-cache and repair-integration candidate; P1 fresh bootstrap continues, while D1 empty-seed recovery is under active correction before replay has advanced.** D1's first arm coupled halved limits and saturated repair handoff; `f5cc2fd` eliminated pre-decode response loss by bounding request debt, then exposed live Jito starving repair insertion. A locally test-green bounded repair burst restores single-inserter fairness. Bounded orphan ancestry, F5, P0-2, P0-10, the 32-GiB envelope, and all promotion gates remain open -> [plan](docs/design/bounded-frontier-shred-cache.md), [iteration evidence](docs/reports/2026-08-13-wip-frontier-ab-launch.md). |
 
 ## NOW
 
@@ -43,8 +43,13 @@ its metrics and log remain on-host. This does not compare memory alone because
 slot/count/channel limits also changed. A local correction now caps new repair
 requests to `channel capacity - queued inserts - in-flight nonces`; the complete
 278-test workspace, all-target check, clippy `-D warnings`, rustfmt, and release
-build pass. The corrected D1 arm will retain P1's 1,024-slot/count/32K-channel
-configuration and differ only in the 1-GiB shred-memory limit ->
+build pass. Its D1 resume eliminated handoff drops, but the queue remained near
+full because continuous Jito batches received far more insertion service than
+one-at-a-time repair. A bounded 256-payload repair burst per decode loop now
+restores repair fairness while retaining the single writer and returning to mixed
+selection after every burst; focused tests, clippy, rustfmt, and release build
+pass. The corrected D1 arm retains P1's 1,024-slot/count/32K-channel configuration
+and differs only in the 1-GiB shred-memory limit ->
 [evidence](docs/reports/2026-08-13-wip-frontier-ab-launch.md).
 
 The implementation follows Firedancer's fixed-footprint/evict-and-repair

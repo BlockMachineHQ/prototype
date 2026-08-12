@@ -107,3 +107,14 @@ workspace clippy with warnings denied, rustfmt, and release build pass locally.
 The corrected D1 run will reuse the clean root checkpoint and keep P1's 1,024
 slots, count limits, and 32,768-shred repair channel, changing only shred memory
 to 1 GiB. No F5 item is accepted from this failure or local correction.
+
+The first corrected resume on `f5cc2fd` proved request-debt pacing: after 56,082
+verified responses, pre-decode repair drops remained zero and request budget
+automatically fell to 19 while queued inserts plus in-flight nonces approached
+32,768. It also exposed decode scheduling unfairness. Continuous Jito batches
+received batch-sized service while repair received one payload per channel
+selection; the repair queue remained near 32.5K and no root-linked block
+completed. The next correction drains at most 256 repair payloads before each
+mixed channel selection. This retains one cache writer, bounds each burst, and
+guarantees recurring opportunities for live ingest. Focused shred tests, clippy,
+rustfmt, and release build pass; host proof remains pending.

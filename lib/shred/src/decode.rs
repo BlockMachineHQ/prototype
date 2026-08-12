@@ -30,6 +30,18 @@ use crate::{
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const LOG_CADENCE: Duration = Duration::from_secs(5);
+const REPAIR_DRAIN_BURST: usize = 256;
+
+struct RepairMetrics {
+    inserted: ::metrics::Counter,
+    completed: ::metrics::Counter,
+    capacity_dropped: ::metrics::Counter,
+    window_errors: ::metrics::Counter,
+    stale: ::metrics::Counter,
+    conflicts: ::metrics::Counter,
+    structural: ::metrics::Counter,
+    wakeup_coalesced: ::metrics::Counter,
+}
 
 pub struct ShredDecode {
     pub downstream: Receiver<WindowWake>,
@@ -128,10 +140,16 @@ fn run(
     let g_window_incomplete = gauge!(WINDOW_INCOMPLETE_SLOTS);
     let g_window_complete = gauge!(WINDOW_COMPLETE_SLOTS);
     let g_window_span = gauge!(WINDOW_SPAN_SLOTS);
-    let m_repair_inserted = counter!(REPAIR_INSERTED);
-    let m_repair_completed = counter!(REPAIR_COMPLETED);
-    let m_repair_window_errors = counter!(REPAIR_WINDOW_ERRORS);
-    let m_stale_repair = counter!(REPAIR_INVALIDATED, "cause" => "stale_response");
+    let repair_metrics = RepairMetrics {
+        inserted: counter!(REPAIR_INSERTED),
+        completed: counter!(REPAIR_COMPLETED),
+        capacity_dropped: m_repair_capacity_dropped.clone(),
+        window_errors: counter!(REPAIR_WINDOW_ERRORS),
+        stale: counter!(REPAIR_INVALIDATED, "cause" => "stale_response"),
+        conflicts: m_conflicts.clone(),
+        structural: m_structural.clone(),
+        wakeup_coalesced: m_wakeup_coalesced.clone(),
+    };
 
     let mut last_log = Instant::now();
 
@@ -189,6 +207,16 @@ fn run(
             last_log = Instant::now();
         }
 
+        // Frontier repair must not be starved by a continuous stream of turbine
+        // batches. Drain a bounded burst before returning to mixed selection;
+        // the bound keeps live ingest responsive and preserves one cache writer.
+        for _ in 0..REPAIR_DRAIN_BURST {
+            let Ok(repair) = repair_inbox.try_recv() else {
+                break;
+            };
+            insert_repair(&window, &downstream, repair, &repair_metrics);
+        }
+
         // Single-inserter select: turbine batches (sigverify) and repair-verified
         // payloads both land here, so only this thread ever inserts into the
         // window — repair floods queue in their bounded channel instead of
@@ -240,47 +268,51 @@ fn run(
             }
             recv(repair_inbox) -> msg => {
                 let Ok(repair) = msg else { break };
-                let Some(expected_generation) = repair.expected_generation else {
-                    m_stale_repair.increment(1);
-                    continue;
-                };
-                let revision = window.readiness_revision();
-                match window.insert_repair_payload(
-                    &repair.payload,
-                    expected_generation,
-                ) {
-                    Ok(InsertResult::Inserted) => m_repair_inserted.increment(1),
-                    Ok(InsertResult::Ready(_)) => {
-                        m_repair_inserted.increment(1);
-                        m_repair_completed.increment(1);
-                    }
-                    Ok(InsertResult::Evicted { ready, .. }) => {
-                        m_repair_inserted.increment(1);
-                        if ready.is_some() {
-                            m_repair_completed.increment(1);
-                        }
-                    }
-                    Ok(InsertResult::CapacityDropped) => m_repair_capacity_dropped.increment(1),
-                    Ok(InsertResult::Duplicate | InsertResult::Ignored) => {}
-                    Err(WindowError::StaleRepairGeneration { .. }) => {
-                        m_stale_repair.increment(1);
-                    }
-                    Err(WindowError::AmbiguousSlot { .. }) => {
-                        m_conflicts.increment(1);
-                        m_repair_window_errors.increment(1);
-                    }
-                    Err(error) => {
-                        m_structural.increment(1);
-                        m_repair_window_errors.increment(1);
-                        tracing::debug!(%error, "repair shred insert failed");
-                    }
-                }
-                if window.readiness_revision() != revision {
-                    send_wake(&downstream, &window, &m_wakeup_coalesced);
-                }
+                insert_repair(&window, &downstream, repair, &repair_metrics);
             }
             default(RECV_TIMEOUT) => {}
         }
+    }
+}
+
+fn insert_repair(
+    window: &ShredWindow,
+    downstream: &Sender<WindowWake>,
+    repair: RepairInsert,
+    metrics: &RepairMetrics,
+) {
+    let Some(expected_generation) = repair.expected_generation else {
+        metrics.stale.increment(1);
+        return;
+    };
+    let revision = window.readiness_revision();
+    match window.insert_repair_payload(&repair.payload, expected_generation) {
+        Ok(InsertResult::Inserted) => metrics.inserted.increment(1),
+        Ok(InsertResult::Ready(_)) => {
+            metrics.inserted.increment(1);
+            metrics.completed.increment(1);
+        }
+        Ok(InsertResult::Evicted { ready, .. }) => {
+            metrics.inserted.increment(1);
+            if ready.is_some() {
+                metrics.completed.increment(1);
+            }
+        }
+        Ok(InsertResult::CapacityDropped) => metrics.capacity_dropped.increment(1),
+        Ok(InsertResult::Duplicate | InsertResult::Ignored) => {}
+        Err(WindowError::StaleRepairGeneration { .. }) => metrics.stale.increment(1),
+        Err(WindowError::AmbiguousSlot { .. }) => {
+            metrics.conflicts.increment(1);
+            metrics.window_errors.increment(1);
+        }
+        Err(error) => {
+            metrics.structural.increment(1);
+            metrics.window_errors.increment(1);
+            tracing::debug!(%error, "repair shred insert failed");
+        }
+    }
+    if window.readiness_revision() != revision {
+        send_wake(downstream, window, &metrics.wakeup_coalesced);
     }
 }
 
