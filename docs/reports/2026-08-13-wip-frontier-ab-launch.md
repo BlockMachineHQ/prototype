@@ -1,0 +1,69 @@
+# `wip-frontier` P1/D1 A/B launch
+
+**Recorded:** 2026-08-13.
+**Runtime revision:** `29ea1c498879c5812a5af0c50b12edc511920e7b`.
+**Agave revision:** `f64e58c0396898a2d972ff49f89d0a0d05a20328`.
+**Claim:** launch provenance only; no F5 or host-acceptance item is closed.
+
+## Deployment
+
+The final local gate passed before deployment: 277 locked workspace tests,
+locked all-target check, workspace clippy with warnings denied, rustfmt, both
+release allocator builds, dependency-tree inspection, dashboard JSON parse, and
+diff hygiene. Commit `29ea1c4` consists of implementation commit `d0b3939` plus
+the deterministic Nix vendor-hash update required by the Agave repin. Both
+commits were pushed to `origin/wip-frontier` before host use.
+
+Both prior schema-v10 stores were already recorded as terminal and non-resumable.
+Under the operator's destructive-run authorization, P1's 527-GiB ledger and
+41-GiB retired shred spill and D1's 529-GiB ledger were removed. Identities,
+secrets, Jito, Alloy, and unrelated host state were left intact.
+
+P1 was built and activated from the exact committed flake. Its active Nix system
+is `/nix/store/sr6clapjdq1f4nmabv9s81v0vzwiprgg-nixos-system-bm-eu-p1-26.05.20260806.445d861`;
+the bm binary is
+`/nix/store/izg5298m0m59sq3k20c32k354rlxd6m2-bm-0.1.0/bin/bm`, SHA-256
+`ffc904320e7253cd6aea8a1ed7e310cc8ae9320d6a6d5bb4a80c06186dc1dce4`.
+
+D1 received only `git archive` output for exact `29ea1c4`, excluding `secrets/`,
+and built `cargo build -p bm --release --locked` with Rust 1.97.1. Its recorded
+source revision is `29ea1c498879c5812a5af0c50b12edc511920e7b`; local and D1 hashes match for
+`Cargo.toml` (`e4fe126a...8731eb5`) and `Cargo.lock`
+(`5069ceb0...aef13a6`). The D1 binary SHA-256 is
+`3184744911703cde5afb559525962cb22ae0a2a417ea5a05677fa100fc68522a`.
+
+## A/B arms
+
+P1 started under systemd at 2026-08-12 20:00:33Z with:
+
+- shred memory: 2,147,483,648 bytes;
+- slots/FEC sets/shreds/conflicts: 1,024 / 65,536 / 1,048,576 / 1,024;
+- repair-to-decode channel: 32,768 shreds;
+- account read cache: 4,294,967,296 bytes.
+
+D1 started in attended tmux at 2026-08-12 20:01:06Z with:
+
+- shred memory: 1,073,741,824 bytes;
+- slots/FEC sets/shreds/conflicts: 512 / 32,768 / 524,288 / 512;
+- repair-to-decode channel: 16,384 shreds;
+- account read cache: 4,294,967,296 bytes.
+
+Ingress, gossip, repair, account-cache, and metrics topology otherwise match the
+documented host runbook. Neither process has an automatic bm restart policy.
+
+## Initial checkpoint
+
+Both hosts independently reached gossip discovery and selected the same
+mainnet snapshot pair: full slot `438847900`, incremental slot `438876312`.
+Both entered pure-pipe streaming download/extract. At the synchronized
+2026-08-12 20:01:43Z checkpoint, P1 had 30 GiB available memory and D1 had
+approximately 29.7 GiB available; no early fatal/error was observed. The shred
+memory limit gauges correctly remained zero because the phase-5 cache had not
+yet been constructed.
+
+This checkpoint does not establish bounded occupancy, allocator stability,
+repair effectiveness, replay fidelity, or any F5 operational gate. Required
+follow-up remains fresh bootstrap completion, catch-up, tip hold, an attended
+Jito cut/reconnect and repair burst, at least 2,400 repair-only slots, a stall
+longer than 12,040 seconds with flat occupancy, controlled shutdown, clean
+restart, and generated/restored epoch-boundary acceptance.

@@ -8,7 +8,7 @@ first). Facts live once: *status* here, *mechanisms/how-to-operate* in
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
-**Last updated:** 2026-08-12.
+**Last updated:** 2026-08-13.
 
 **`main` and `wip` remain maintained; `wip-fast` is the active temporary
 throughput cut, and `wip-frontier` carries its locally implemented shred-memory
@@ -26,12 +26,22 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `62f0422` schema v9 | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Schema v9 is integrated under an explicit override; the 32-GiB envelope and wip→main gates remain open.** It preserves account modification slots, removes base-absent tombstones, and streams checksummed generations without index/payload/envelope-sized checkpoint copies; v8 stores are rejected and rebuilt. The exact cold run published 442 generations and clean-stopped with exact terminal accounting, but natural lag drove resident shreds and memory to the authorized guard → [terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md), Backlog #34/#36. |
 | `wip-fast` | `54aea8b`, schema v10 | 4.1.2 (same fork) | **Temporary throughput-first storage cut, locally test-green but terminally failed on both cold hosts: P1 OOMed under a confirmation-gate stall and D1 failed closed on an undecodable repaired-region slot; replay promotion and memory gates remain open.** Periodic generations, per-slot resume serialization, generation pins, epoch reclamation, poison/store-id protocols, and the durable million-account hot cache are removed. One controlled-shutdown checkpoint remains; dirty/incompatible/mismatched state forces a fresh network snapshot. |
-| `wip-frontier` | local F0-F4 candidate, based on `wip-fast` | 4.1.2 fork `f64e58c039` | **RAM-only frontier-cache and repair-integration candidate; local tests/gates only, no host acceptance claim.** The candidate replaces the ring/disk overflow with hard capacities, coherent MR/CMR FEC state, authoritative generation-checked readiness, eviction-journal-driven repair invalidation, generation-checked repair admission, and persistent quota-isolated widening discovery. Bounded orphan ancestry remains deferred/open because the legacy response seam accepts shred payloads only. The experimental defaults are 2 GiB and 1,024 slots pending host A/B. F5, P0-2, P0-10, the 32-GiB envelope, and all promotion gates remain open -> [plan](docs/design/bounded-frontier-shred-cache.md). |
+| `wip-frontier` | `29ea1c4`, based on `wip-fast` | 4.1.2 fork `f64e58c039` | **RAM-only frontier-cache and repair-integration candidate; local gate passes and fresh P1/D1 A/B is running, with no host acceptance claim yet.** The candidate replaces the ring/disk overflow with hard capacities, coherent MR/CMR FEC state, authoritative generation-checked readiness, eviction-journal-driven repair invalidation, generation-checked repair admission, and persistent quota-isolated widening discovery. Bounded orphan ancestry remains deferred/open because the legacy response seam accepts shred payloads only. P1 runs the experimental 2-GiB/1,024-slot arm and D1 the tighter 1-GiB/512-slot arm. F5, P0-2, P0-10, the 32-GiB envelope, and all promotion gates remain open -> [plan](docs/design/bounded-frontier-shred-cache.md), [launch](docs/reports/2026-08-13-wip-frontier-ab-launch.md). |
 
 ## NOW
 
-**`wip-frontier` now has a locally tested F0-F4 candidate, not host acceptance
-evidence.** The implementation follows Firedancer's fixed-footprint/evict-and-repair
+**Exact `29ea1c4` is now running a fresh P1/D1 A/B, but has no host acceptance
+evidence yet.** P1 started at 2026-08-12 20:00:33Z with the experimental 2-GiB,
+1,024-slot limits; D1 started at 20:01:06Z with tighter 1-GiB, 512-slot limits
+and proportionally halved count/channel limits. Both terminal schema-v10 stores
+were wiped under operator authorization, both hosts independently selected the
+same `438847900 -> 438876312` snapshot pair, and both entered streaming extract
+without an early fatal/error. This is launch provenance only: shred capacity is
+not constructed until after bootstrap, and no catch-up, tip hold, stall plateau,
+repair-only recovery, clean restart, epoch boundary, memory envelope, or F5 item
+is accepted -> [launch](docs/reports/2026-08-13-wip-frontier-ab-launch.md).
+
+The implementation follows Firedancer's fixed-footprint/evict-and-repair
 principle without copying its large-host capacities or alternate-block
 architecture: bm uses a hard-bounded RAM-only cache, evicts farthest
 noncritical FEC/slot state, writes no replay shreds to disk, derives readiness from

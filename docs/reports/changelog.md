@@ -8,6 +8,10 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-08-13
+
+- **Launched the exact `29ea1c4` `wip-frontier` fresh P1/D1 A/B without advancing F5** — after wiping both documented terminal schema-v10 stores, P1 started the 2-GiB/1,024-slot arm at 2026-08-12 20:00:33Z and D1 started a proportionally tighter 1-GiB/512-slot arm at 20:01:06Z; both independently selected snapshot pair `438847900 -> 438876312` and entered streaming extract without an early fatal/error. This records provenance only: cache construction, catch-up, tip hold, repair recovery, stall plateau, clean restart, epoch boundary, and memory acceptance remain unproven -> [launch](2026-08-13-wip-frontier-ab-launch.md), [current status](../../PROGRESS.md)
+
 ## 2026-08-12
 
 - **Implemented and locally gated the F0-F4 `wip-frontier` candidate without host claims** — exact Agave fork `f64e58c039` backs the hard-bounded RAM-only cache, exact-geometry MR/CMR-coherent assembly, authoritative leased readiness, atomic validated recovery, bootstrap live-tail retention, and generation-safe eviction/repair integration. The final local gate passes 277 locked workspace tests, all-target check, workspace clippy `-D warnings`, rustfmt, both release allocator builds, dependency-tree inspection, dashboard JSON parse, and diff hygiene. Bounded orphan ancestry remains deferred at the legacy shred-payload-only response seam; the experimental 2-GiB/1,024-slot defaults, F5 host acceptance, P0-2, P0-10, memory/soak, and promotion gates remain open -> [plan](../design/bounded-frontier-shred-cache.md), [current status](../../PROGRESS.md)
