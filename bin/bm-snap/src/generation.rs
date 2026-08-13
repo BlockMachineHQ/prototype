@@ -414,6 +414,9 @@ pub fn remove_generation(path: &Path) -> anyhow::Result<()> {
 pub fn clear_mount(path: &Path) -> anyhow::Result<()> {
     for entry in fs::read_dir(path).with_context(|| format!("read {}", path.display()))? {
         let entry = entry?;
+        if entry.file_name() == "lost+found" {
+            continue;
+        }
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
             fs::remove_dir_all(entry.path())?;
@@ -543,5 +546,20 @@ mod tests {
         layout.publish_generation(&generation, None).unwrap();
         fs::write(generation.dir.join(&generation.full_name), b"fail").unwrap();
         assert!(layout.recover().is_err());
+    }
+
+    #[test]
+    fn clear_mount_preserves_filesystem_lost_and_found() {
+        let temp = tempfile::tempdir().unwrap();
+        let mount = temp.path();
+        fs::create_dir(mount.join("lost+found")).unwrap();
+        fs::create_dir(mount.join("stale-generation")).unwrap();
+        fs::write(mount.join("stale-file"), b"stale").unwrap();
+
+        clear_mount(mount).unwrap();
+
+        assert!(mount.join("lost+found").is_dir());
+        assert!(!mount.join("stale-generation").exists());
+        assert!(!mount.join("stale-file").exists());
     }
 }

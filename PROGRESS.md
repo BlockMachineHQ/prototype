@@ -30,6 +30,19 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 
 ## NOW
 
+**The first live F1 activation exposed and locally fixes ext4 mount-root cleanup;
+publication acceptance remains open.** Exact `ab4b12f` activated closure
+`/nix/store/0wmbwmy6hhy65pxy63yp5qycns5ryw34` with Jito and Alloy uninterrupted
+at zero restarts, bm-snap identity mode `0600`, `/health=200`, initial
+`/ready=503`, local metrics, source-restricted HTTP, and CRDS growth to 71 peers
+and 26 compatible matches. On each qualified acquisition attempt the unprivileged
+daemon tried to remove ext4's root-owned `lost+found`, exited with `EACCES`, and
+systemd restarted it; no archive was written or published. `clear_mount` now
+preserves only that filesystem-reserved entry while deleting ordinary stale files
+and directories, with a regression test, rustfmt, and diff hygiene passing. The
+corrected closure still requires activation and the complete acquisition,
+rotation, reboot, isolation, and D1 sequence.
+
 **A standalone bm-snap Grafana operator dashboard is locally complete, with no
 deployment or live-acceptance claim.** It uses only the daemon's current metric
 surface to show scrape reachability, inferred publication readiness, active
