@@ -35,11 +35,13 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 pending.** The flake declares NixOS P1 and F1 only; D1 remains manual Debian.
 F1's inventoried UEFI two-disk layout, sole Jito proxy, network-denied
 mount-gated bm-fanout placeholder, source-restricted firewall, isolated SOPS
-consumers, and centralized P1/D1 bm Alloy targets evaluate and build. P1's final
+consumers, and centralized P1/D1 bm Alloy targets evaluate and build. Initial
+F1 boot exposed invalid JSON target rendering in Alloy; Jito was stopped before
+fleet cutover and native Alloy target syntax is being deployed. P1's final
 closure is bm-only with F1-only UDP 8001/TCP 9100 ingress; D1's manual Alloy and
 nftables intended state is tracked without making it NixOS. Local evaluation and
 formatting pass; P1 built host-policy plus exact F1/P1 closures. No host has been
-mutated and no installation or cutover result is claimed yet.
+cutover has not started and no metrics migration result is claimed yet.
 
 
 **The first D1 arm is closed as an invalid coupled-configuration failure; P1's

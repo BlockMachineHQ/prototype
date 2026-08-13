@@ -4,6 +4,15 @@
   ...
 }: let
   cfg = config.blockmachine.alloy;
+  renderTarget = target: ''
+    {
+      __address__ = "${target.address}",
+      instance    = "${target.instance}",
+      environment = "${target.environment}",
+      region      = "${cfg.region}",
+      provider    = "netcup",
+    },
+  '';
 in {
   options.blockmachine.alloy = {
     enable = lib.mkEnableOption "BlockMachine Grafana Alloy telemetry";
@@ -110,13 +119,9 @@ in {
 
       ${lib.optionalString (cfg.scrapeTargets != []) ''
         prometheus.scrape "bm" {
-          targets = ${builtins.toJSON (map (target: {
-            __address__ = target.address;
-            inherit (target) instance environment;
-            region = cfg.region;
-            provider = "netcup";
-          })
-          cfg.scrapeTargets)}
+          targets = [
+            ${lib.concatMapStrings renderTarget cfg.scrapeTargets}
+          ]
           metrics_path    = "/metrics"
           scrape_interval = "5s"
           scrape_timeout  = "4s"
