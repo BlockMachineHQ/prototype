@@ -45,6 +45,24 @@ pub fn short_probe_sources(
     filename: &str,
     policy: &SnapshotPolicy,
 ) -> Vec<ShortProbe> {
+    short_probe_sources_inner(peers, filename, policy, None)
+}
+
+pub fn short_probe_sources_interruptible(
+    peers: &[SnapshotPeer],
+    filename: &str,
+    policy: &SnapshotPolicy,
+    exit: &AtomicBool,
+) -> Vec<ShortProbe> {
+    short_probe_sources_inner(peers, filename, policy, Some(exit))
+}
+
+fn short_probe_sources_inner(
+    peers: &[SnapshotPeer],
+    filename: &str,
+    policy: &SnapshotPolicy,
+    exit: Option<&AtomicBool>,
+) -> Vec<ShortProbe> {
     let agent = policy.probe_agent();
     let (job_tx, job_rx) = crossbeam_channel::unbounded::<SnapshotPeer>();
     let (res_tx, res_rx) = crossbeam_channel::unbounded::<ShortProbe>();
@@ -57,7 +75,10 @@ pub fn short_probe_sources(
                 .name(format!("bm-snap-short-{i}"))
                 .spawn_scoped(scope, move || {
                     while let Ok(peer) = job_rx.recv() {
-                        match short_probe(agent, &peer, filename, policy) {
+                        if exit.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                            break;
+                        }
+                        match short_probe(agent, &peer, filename, policy, exit) {
                             Ok(probe) => {
                                 let _ = res_tx.send(probe);
                             }
@@ -71,6 +92,9 @@ pub fn short_probe_sources(
         }
         drop(res_tx);
         for peer in peers {
+            if exit.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                break;
+            }
             let _ = job_tx.send(peer.clone());
         }
         drop(job_tx);
@@ -85,12 +109,14 @@ fn short_probe(
     peer: &SnapshotPeer,
     filename: &str,
     policy: &SnapshotPolicy,
+    exit: Option<&AtomicBool>,
 ) -> anyhow::Result<ShortProbe> {
     let (mut reader, content_length) = open_probe(agent, peer, filename)?;
     let (bytes, elapsed) = read_for(
         &mut reader,
         policy.short_probe_duration,
         Some(SHORT_PROBE_BYTES_CAP),
+        exit,
     )?;
     let rate = measured_rate(bytes, elapsed)
         .ok_or_else(|| anyhow::anyhow!("short probe returned no useful sample"))?;
@@ -109,6 +135,22 @@ fn short_probe(
 pub fn sustain_qualify(
     finalist: &ShortProbe,
     policy: &SnapshotPolicy,
+) -> anyhow::Result<QualifiedSource> {
+    sustain_qualify_inner(finalist, policy, None)
+}
+
+pub fn sustain_qualify_interruptible(
+    finalist: &ShortProbe,
+    policy: &SnapshotPolicy,
+    exit: &AtomicBool,
+) -> anyhow::Result<QualifiedSource> {
+    sustain_qualify_inner(finalist, policy, Some(exit))
+}
+
+fn sustain_qualify_inner(
+    finalist: &ShortProbe,
+    policy: &SnapshotPolicy,
+    exit: Option<&AtomicBool>,
 ) -> anyhow::Result<QualifiedSource> {
     anyhow::ensure!(
         !policy.max_download_duration.is_zero(),
@@ -133,6 +175,10 @@ pub fn sustain_qualify(
     let mut window_started = Instant::now();
     let mut window_bytes = 0u64;
     while started.elapsed() < policy.sustained_probe_duration {
+        anyhow::ensure!(
+            !exit.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+            "snapshot qualification interrupted"
+        );
         let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -189,11 +235,18 @@ fn read_for(
     reader: &mut dyn Read,
     duration: Duration,
     byte_cap: Option<u64>,
+    exit: Option<&AtomicBool>,
 ) -> io::Result<(u64, Duration)> {
     let started = Instant::now();
     let mut bytes = 0u64;
     let mut buffer = vec![0u8; READ_BUF];
     while started.elapsed() < duration && byte_cap.is_none_or(|cap| bytes < cap) {
+        if exit.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "snapshot qualification interrupted",
+            ));
+        }
         let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;

@@ -83,11 +83,11 @@ fn main() -> anyhow::Result<()> {
     let mut inventory = SnapshotInventory::new();
     while !exit.load(Ordering::Relaxed) {
         let peers = current_peers(&gossip, &args.snapshot_peers);
-        let snapshot = inventory.scan(peers, &policy);
+        let snapshot = inventory.scan_interruptible(peers, &policy, &exit);
         ::metrics::gauge!(PEERS).set(snapshot.observed_peers as f64);
         ::metrics::gauge!(MATCHES).set(snapshot.matches.len() as f64);
 
-        let Some(qualified) = inventory.qualify_current(&policy) else {
+        let Some(qualified) = inventory.qualify_current_interruptible(&policy, &exit) else {
             ::metrics::gauge!(WAITING_FAST).set(1.0);
             sleep_interruptible(&exit, args.scan_interval);
             continue;

@@ -6,6 +6,7 @@ use bm_gossip::GossipTable;
 use solana_clock::Slot;
 use solana_hash::Hash;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -72,6 +73,24 @@ impl SnapshotInventory {
         peers: impl IntoIterator<Item = SnapshotPeer>,
         policy: &SnapshotPolicy,
     ) -> InventorySnapshot {
+        self.scan_inner(peers, policy, None)
+    }
+
+    pub fn scan_interruptible(
+        &mut self,
+        peers: impl IntoIterator<Item = SnapshotPeer>,
+        policy: &SnapshotPolicy,
+        exit: &AtomicBool,
+    ) -> InventorySnapshot {
+        self.scan_inner(peers, policy, Some(exit))
+    }
+
+    fn scan_inner(
+        &mut self,
+        peers: impl IntoIterator<Item = SnapshotPeer>,
+        policy: &SnapshotPolicy,
+        exit: Option<&AtomicBool>,
+    ) -> InventorySnapshot {
         let now = Instant::now();
         let mut due = Vec::new();
         for peer in peers {
@@ -93,7 +112,7 @@ impl SnapshotInventory {
             .retain(|_, state| !cooldown_elapsed(state.last_observed, now, policy.peer_retention));
         due.truncate(DISCOVERY_BATCH);
         let agent = policy.agent();
-        let results = probe_sources(&agent, due.clone());
+        let results = probe_sources(&agent, due.clone(), exit);
         let mut by_peer: HashMap<_, _> = results
             .into_iter()
             .map(|result| (result.peer.clone(), result))
@@ -146,10 +165,22 @@ impl SnapshotInventory {
     /// participates, then speed is primary. This bounds staleness preference
     /// without imposing any cluster-tip or absolute slot-gap eligibility gate.
     pub fn qualify_current(&mut self, policy: &SnapshotPolicy) -> Option<QualifiedSnapshot> {
-        self.qualify_round(policy).result
+        self.qualify_round(policy, None).result
     }
 
-    fn qualify_round(&mut self, policy: &SnapshotPolicy) -> QualificationRound {
+    pub fn qualify_current_interruptible(
+        &mut self,
+        policy: &SnapshotPolicy,
+        exit: &AtomicBool,
+    ) -> Option<QualifiedSnapshot> {
+        self.qualify_round(policy, Some(exit)).result
+    }
+
+    fn qualify_round(
+        &mut self,
+        policy: &SnapshotPolicy,
+        exit: Option<&AtomicBool>,
+    ) -> QualificationRound {
         let inventory = self.snapshot();
         let now = Instant::now();
         let mut measured = Vec::<(SnapshotPair, ShortProbe)>::new();
@@ -172,12 +203,15 @@ impl SnapshotInventory {
                     .insert((peer.clone(), filename.clone()), now);
             }
             measured.extend(
-                fetch::short_probe_sources(&due, &filename, policy)
-                    .into_iter()
-                    .map(|probe| (pair.clone(), probe)),
+                exit.map_or_else(
+                    || fetch::short_probe_sources(&due, &filename, policy),
+                    |exit| fetch::short_probe_sources_interruptible(&due, &filename, policy, exit),
+                )
+                .into_iter()
+                .map(|probe| (pair.clone(), probe)),
             );
         }
-        qualify_measurements(measured, policy)
+        qualify_measurements(measured, policy, exit)
     }
 
     pub fn seek(
@@ -200,7 +234,7 @@ impl SnapshotInventory {
                 }));
             }
             let inventory = self.scan(peers, policy);
-            let round = self.qualify_round(policy);
+            let round = self.qualify_round(policy, None);
             stats.short_probed += round.short_probed;
             stats.sustained_probed += round.sustained_probed;
             stats.qualified += round.qualified;
@@ -272,6 +306,7 @@ fn cooldown_elapsed(last: Instant, now: Instant, cooldown: Duration) -> bool {
 fn qualify_measurements(
     mut measured: Vec<(SnapshotPair, ShortProbe)>,
     policy: &SnapshotPolicy,
+    exit: Option<&AtomicBool>,
 ) -> QualificationRound {
     let short_probed = measured.len();
     let fastest_kbps = measured
@@ -309,7 +344,11 @@ fn qualify_measurements(
     let finalists: Vec<_> = measured.into_iter().take(policy.finalist_count).collect();
     let sustained_probed = finalists.len();
     for (pair, probe) in finalists {
-        match fetch::sustain_qualify(&probe, policy) {
+        let result = exit.map_or_else(
+            || fetch::sustain_qualify(&probe, policy),
+            |exit| fetch::sustain_qualify_interruptible(&probe, policy, exit),
+        );
+        match result {
             Ok(source) => qualified.push((pair, source)),
             Err(error) => {
                 tracing::info!(source = %probe.peer, %error, "sustained snapshot finalist rejected")
@@ -345,7 +384,11 @@ fn qualify_measurements(
     }
 }
 
-fn probe_sources(agent: &ureq::Agent, candidates: Vec<SnapshotPeer>) -> Vec<InventoryMatch> {
+fn probe_sources(
+    agent: &ureq::Agent,
+    candidates: Vec<SnapshotPeer>,
+    exit: Option<&AtomicBool>,
+) -> Vec<InventoryMatch> {
     let (job_tx, job_rx) = crossbeam_channel::unbounded::<SnapshotPeer>();
     let (res_tx, res_rx) = crossbeam_channel::unbounded::<InventoryMatch>();
     thread::scope(|scope| {
@@ -357,6 +400,10 @@ fn probe_sources(agent: &ureq::Agent, candidates: Vec<SnapshotPeer>) -> Vec<Inve
                 .name(format!("bm-snap-alias-{i:02}"))
                 .spawn_scoped(scope, move || {
                     while let Ok(peer) = job_rx.recv() {
+                        if exit.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                        {
+                            break;
+                        }
                         if let Some(result) = probe_peer(agent, peer) {
                             let _ = res_tx.send(result);
                         }
@@ -366,6 +413,9 @@ fn probe_sources(agent: &ureq::Agent, candidates: Vec<SnapshotPeer>) -> Vec<Inve
         }
         drop(res_tx);
         for candidate in candidates {
+            if exit.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                break;
+            }
             let _ = job_tx.send(candidate);
         }
         drop(job_tx);
