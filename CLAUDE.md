@@ -10,9 +10,12 @@ frontier cache), pulls the
 chain forward with UDP **repair**, and **replays** the resulting blocks through
 `solana-svm` — all in one process.
 
-The only binary is `bm`. (The retired snapshot-free diagnostics `shred-probe`
-and `fork-probe` were deleted with `lib/rpc` on the zero-RPC line — their
-design/results survive in `docs/design/reception-probe.md`.)
+The replay binary is `bm`. F1 also runs the standalone `bm-snap` cache daemon;
+both share snapshot discovery, fast-source qualification, transfer watchdog,
+and archive parsing in `lib/snapshot`, while each binary owns its lifecycle and
+policy. (The retired snapshot-free diagnostics `shred-probe` and `fork-probe`
+were deleted with `lib/rpc` on the zero-RPC line — their design/results survive
+in `docs/design/reception-probe.md`.)
 
 This is **not a validator**: no voting, no turbine retransmit, no RocksDB
 account or shred blockstore (rocksdb remains only as a transitive
@@ -130,13 +133,13 @@ ContactInfo lack a gossip addr → phase 5 errors. Pass a real public `ip:port`
 The current Nuremberg Netcup topology is:
 
 - `bm-eu-p1` (`159.195.75.212`, user `bm`) — production, declarative NixOS.
-- `bm-eu-f1` (`159.195.49.63`, user `bm`) — regional fanout, snapshot-cache
-  placeholder, and centralized bm-metrics scraper, declarative NixOS.
+- `bm-eu-f1` (`159.195.49.63`, user `bm`) — regional fanout, snapshot cache,
+  and centralized bm-metrics scraper, declarative NixOS.
 - `bm-eu-d1` (`152.53.86.48`, user `bm`) — development, manual Debian.
 
 The repository-root flake declares P1 and F1 only. Every install and activation
 uses an exact Git revision and committed `flake.lock`, never a moving branch.
-P1 runs bm and Alloy; F1 runs Jito, bm-fanout, and Alloy under systemd.
+P1 runs bm and Alloy; F1 runs Jito, bm-snap, and Alloy under systemd.
 
 D1 deliberately has no NixOS output, repository-managed bm service, local Jito
 proxy, or access to P1's Solana identity. It builds an exact tracked source set
@@ -145,6 +148,25 @@ persistent identity so P1 and D1 may run concurrently. D1's manually installed
 Alloy has been removed; F1 owns fleet application scraping. Send Ctrl-C and wait
 for bm's final checkpoint before rebooting or terminating D1. The complete runbook
 is [`docs/development/nixos-hosts.md`](docs/development/nixos-hosts.md).
+
+F1's `bm-snap` keeps gossip alive and continuously expands its CRDS-derived RPC
+inventory. Parallel short probes only shortlist sources; finalists qualify over
+serial sustained windows, and neither bm nor bm-snap commits when the conservative
+projected archive transfer exceeds 30 minutes. Active transfer permits two slow
+windows but has a 35-minute total ceiling under the default policy. Reaching bm's 30-minute seek
+deadline fails instead of relaxing that standard. F1 downloads to the inactive
+A/B filesystem, records inline BLAKE3 digests, fsyncs the complete pair and
+checksummed metadata, then atomically switches aliases. The retired generation
+remains available by immutable filename through the grace/connection-lease window
+before its disk can be wiped and reused. Freshness affects relative ranking and
+replacement urgency, but never deletes the only complete generation or imposes a
+hard tip-gap publication gate.
+
+P1 adds `http://159.195.49.63:8080` through repeatable `--snapshot-peer`; it is
+one native Agave-compatible source alongside independently discovered gossip RPC
+peers, not a control-plane dependency. bm still joins gossip, seeks across the
+expanding combined set, and preserves pure-pipe extract plus the early-manifest
+Jito spool. D1 may pass the same option manually.
 
 P1 and D1 are 32-GiB-class machines. The portable 4-GiB read-cache default remains in
 force; do not restore the historical host-specific 8-GiB override. Current `wip`
@@ -281,6 +303,8 @@ bin/
     src/metrics.rs       bm-binary metric names + the coarse bm_phase gauge.
                        (The snapshot-free shred-probe / fork-probe diagnostics were deleted with lib/rpc —
                        zero-RPC line; the old store-lt-check rocksdb-layout diagnostic was retired earlier.)
+  bm-snap/             F1 snapshot-cache daemon: continuous CRDS inventory, fast-only source qualification,
+                       durable A/B archive generations, and bounded blocking HTTP serving.
 
 lib/
   gossip/              Thin wrapper around solana_gossip ClusterInfo + GossipService.

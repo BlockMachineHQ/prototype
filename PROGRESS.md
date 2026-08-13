@@ -8,7 +8,7 @@ first). Facts live once: *status* here, *mechanisms/how-to-operate* in
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
-**Last updated:** 2026-08-13.
+**Last updated:** 2026-08-14.
 
 **`main` and `wip` remain maintained; `wip-fast` is the active temporary
 throughput cut, and `wip-frontier` carries its locally implemented shred-memory
@@ -29,6 +29,49 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 | `wip-frontier` | `937bf3b` + local data-only readiness correction, based on `wip-fast` | 4.1.2 fork `f64e58c039` | **RAM-only frontier-cache and repair-integration candidate; P1 fresh bootstrap continues, while D1 empty-seed recovery is under active correction before replay has advanced.** Request-debt pacing eliminated handoff loss and bounded repair bursts restored decode fairness; the latest Agave-parity correction allows contiguous data-only legacy repair to become ready while retaining MR/CMR chain checks and exact geometry for recovery. Bounded orphan ancestry, F5, P0-2, P0-10, the 32-GiB envelope, and all promotion gates remain open -> [plan](docs/design/bounded-frontier-shred-cache.md), [iteration evidence](docs/reports/2026-08-13-wip-frontier-ab-launch.md). |
 
 ## NOW
+
+**The F1 snapshot-cache implementation is locally complete but not yet deployed
+or live-accepted.** A standalone thread-based `bm-snap` keeps gossip alive,
+continuously refreshes an expanding CRDS RPC inventory, performs parallel short
+probes followed by serial sustained qualification, and refuses any source whose
+conservative projected archive transfer exceeds 30 minutes. It downloads exact
+full plus freshly re-resolved compatible incremental archives to the inactive
+A/B filesystem, records inline BLAKE3 digests, fsyncs checksummed generation
+metadata, atomically switches the current pointer, and serves active plus retired
+immutable filenames through a bounded blocking HTTP server; aliases name only the
+active generation and retired reuse waits for a 45-minute grace plus connection
+leases. Freshness is a relative ranking/replacement input, not a hard tip-gap gate,
+so the last complete generation remains available. `bm` independently seeks over
+its growing gossip population plus repeatable native `--snapshot-peer` URLs;
+30-minute seek expiry fails rather than relaxing the fast-source limit; active
+transfers have a 35-minute absolute ceiling under the default policy. P1's Nix
+closure adds F1 as one peer, F1 replaces the network-disabled placeholder with
+`bm-snap`, and local Alloy scrapes port 9101. Local gates pass 76 focused tests
+(39 snapshot, 25 bm, 12 bm-snap), all-target clippy `-D warnings`, rustfmt, Nix
+evaluation/host-policy derivation, dependency inspection, and diff hygiene.
+Darwin cannot execute the x86_64-linux Nix derivations; exact F1 install,
+acquisition, A/B rotation/reboot, HTTP, P1/D1 bootstrap, repair catch-up, and
+failure-isolation acceptance remain open. This transport/durability work does not
+close snapshot-trust P0-5.
+
+**NEXT SESSION — deploy and accept F1 snapshot caching.** Start from this branch's
+exact pushed revision and committed `flake.lock`. Build/activate F1 first; require
+`bm-snap`, Jito, and Alloy healthy with both generation mounts present, the new
+persistent bm-snap identity mode `0600`, `/health=200`, `/ready=503` before the
+first publication, and local `127.0.0.1:9101/metrics` visible to Alloy. Observe
+CRDS inventory growth and fast-source qualification; a wait with no qualified
+peer is healthy, while committing to a projected >30-minute transfer is a failure.
+Record the selected peer/rate/projection, full and re-resolved incremental names,
+download duration, BLAKE3/checksummed metadata, fsync/pointer publication, disk
+runway, and `/ready=200`. Then prove active aliases plus exact immutable files,
+complete one A→B rotation while an old exact-file request remains serviceable,
+reboot/recover, and repeat the missing/corrupt-retired isolation check without
+touching the active generation. Only after F1 passes, deploy P1's closure and run
+a fresh bootstrap proving F1 is one ordinary qualified `--snapshot-peer`, the
+early-manifest Jito spool still starts, and steady repair advances catch-up. D1 is
+manual and may run the same attended test afterward. Preserve Jito/Alloy service
+continuity, do not claim P0-5 closure, and write immutable host evidence plus the
+status/changelog update in the deployment commit.
 
 **F1 regional infrastructure is commissioned and the sole Jito/application-
 metrics topology is live.** The flake declares NixOS P1 and F1 only; D1 remains

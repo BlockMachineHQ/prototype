@@ -116,14 +116,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         entrypoints,
         gossip_host,
         identity,
-        peer_discovery_timeout,
-        peer_discovery_target,
         snapshot_archives_dir,
         ledger_dir,
         fresh_snapshot,
+        snapshot_peers,
+        snapshot_seek_timeout,
         snapshot_connect_timeout,
-        snapshot_probe_timeout,
-        snapshot_min_peer_kbps,
+        snapshot_request_timeout,
+        snapshot_max_download_time,
         ingress,
         jito_bind,
         tvu_port_range,
@@ -242,18 +242,27 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             tracing::info!(?entrypoints, "joining gossip for snapshot discovery");
 
             let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host)?;
-            gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
-            gossip_table.print_peers();
 
             metrics::set_phase(metrics::Phase::Discover);
             metrics::set_stage(metrics::stage::DISCOVER, true);
-            let snapshot_pair = bm_snapshot::discover(&gossip_table, snapshot_probe_timeout)?;
+            let snapshot_policy = bm_snapshot::SnapshotPolicy {
+                seek_timeout: snapshot_seek_timeout,
+                request_timeout: snapshot_request_timeout,
+                connect_timeout: snapshot_connect_timeout,
+                max_download_duration: snapshot_max_download_time,
+                ..bm_snapshot::SnapshotPolicy::default()
+            };
+            let snapshot_pair = bm_snapshot::SnapshotInventory::new().seek(
+                Some(&gossip_table),
+                &snapshot_peers,
+                &snapshot_policy,
+            )?;
             metrics::set_stage(metrics::stage::DISCOVER, false);
 
-            let full_slot = snapshot_pair.full_slot;
-            let full_hash = snapshot_pair.full_hash;
-            let incremental_slot = snapshot_pair.incremental_slot;
-            let incremental_hash = snapshot_pair.incremental_hash;
+            let full_slot = snapshot_pair.pair.full_slot;
+            let full_hash = snapshot_pair.pair.full_hash;
+            let incremental_slot = snapshot_pair.pair.incremental_slot;
+            let incremental_hash = snapshot_pair.pair.incremental_hash;
 
             metrics::set_phase(metrics::Phase::Extract);
             tracing::info!(
@@ -277,8 +286,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         bm_snapshot::fetch_and_unpack(
                             snapshot_pair,
                             &extract_dir,
-                            snapshot_connect_timeout,
-                            snapshot_min_peer_kbps,
+                            &snapshot_policy,
                             Some(manifest_tx),
                         )
                     }
@@ -453,8 +461,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         None => {
             tracing::info!("phase 4: re-joining gossip for TVU ingest");
             let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host)?;
-            gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
-            gossip_table.print_peers();
 
             tracing::info!("phase 5: starting TVU shred ingest");
             let shred_window = ShredWindow::new(window_config, bank_slot)?;

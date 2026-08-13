@@ -9,6 +9,16 @@ mod stake_capture;
 mod unpack;
 
 pub use bm_store::{AccountView, AccountsStore};
+pub use discover::{
+    FullSnapshotName, IncrementalSnapshotName, InventoryMatch, InventorySnapshot,
+    QualifiedIncremental, SnapshotInventory, parse_full_snapshot_name,
+    parse_incremental_snapshot_name, qualify_exact_incremental, qualify_freshest_incremental,
+};
+pub use fetch::{
+    ShortProbe, TransferReceipt, WatchdogReader, qualified_stream, short_probe_sources,
+    sustain_qualify, transfer_to_file, transfer_to_file_interruptible,
+    transfer_to_file_interruptible_receipt, transfer_to_file_receipt,
+};
 pub use manifest::ManifestSeed;
 pub use stake_capture::{CaptureWriter, CapturedStakeAccount};
 
@@ -23,11 +33,11 @@ const STORE_LOCK_FILE: &str = ".store.lock";
 pub type CapturedManifest = (Slot, std::sync::Arc<Vec<u8>>);
 
 use anyhow::Context;
-use bm_gossip::GossipTable;
 use crossbeam_channel::bounded;
 use solana_clock::Slot;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
+use std::fmt;
 use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -60,55 +70,153 @@ pub fn lock_store_lifecycle(extract_dir: &Path) -> anyhow::Result<StoreLifecycle
     }
 }
 
+/// A native snapshot HTTP source. Gossip sources retain their validator identity;
+/// configured sources are base URLs serving Agave's `snapshot.tar.bz2` and
+/// `incremental-snapshot.tar.bz2` aliases plus the resolved archive names.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum SnapshotPeer {
+    Gossip { pubkey: Pubkey, addr: SocketAddr },
+    BaseUrl(String),
+}
+
+impl SnapshotPeer {
+    pub const FULL_ALIAS: &'static str = "snapshot.tar.bz2";
+    pub const INCREMENTAL_ALIAS: &'static str = "incremental-snapshot.tar.bz2";
+
+    pub fn base_url(value: impl Into<String>) -> anyhow::Result<Self> {
+        let value = value.into();
+        let value = value.trim_end_matches('/');
+        anyhow::ensure!(
+            value.starts_with("http://") || value.starts_with("https://"),
+            "snapshot peer must be an http(s) base URL"
+        );
+        anyhow::ensure!(
+            value.len() > "https://".len() && !value.contains(['?', '#']),
+            "snapshot peer must be a base URL without query or fragment"
+        );
+        Ok(Self::BaseUrl(value.to_owned()))
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        match self {
+            Self::Gossip { addr, .. } => format!("http://{addr}/{path}"),
+            Self::BaseUrl(base) => format!("{base}/{path}"),
+        }
+    }
+}
+
+impl fmt::Display for SnapshotPeer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Gossip { pubkey, addr } => write!(f, "{pubkey}@{addr}"),
+            Self::BaseUrl(url) => f.write_str(url),
+        }
+    }
+}
+
+/// Caller-owned policy for source discovery, HTTP deadlines, qualification,
+/// and sustained-transfer enforcement.
+#[derive(Clone, Debug)]
+pub struct SnapshotPolicy {
+    pub seek_timeout: Duration,
+    pub seek_poll_interval: Duration,
+    pub alias_refresh_interval: Duration,
+    pub peer_retention: Duration,
+    pub qualification_retry_interval: Duration,
+    pub request_timeout: Duration,
+    pub connect_timeout: Duration,
+    pub max_download_duration: Duration,
+    pub short_probe_duration: Duration,
+    pub sustained_probe_duration: Duration,
+    pub sustained_probe_warmup: Duration,
+    pub freshness_band_slots: Slot,
+    pub finalist_count: usize,
+}
+
+impl Default for SnapshotPolicy {
+    fn default() -> Self {
+        Self {
+            seek_timeout: Duration::from_secs(30 * 60),
+            seek_poll_interval: Duration::from_secs(5),
+            alias_refresh_interval: Duration::from_secs(60),
+            peer_retention: Duration::from_secs(10 * 60),
+            qualification_retry_interval: Duration::from_secs(60),
+            request_timeout: Duration::from_secs(8),
+            connect_timeout: Duration::from_secs(10),
+            max_download_duration: Duration::from_secs(30 * 60),
+            short_probe_duration: Duration::from_secs(3),
+            sustained_probe_duration: Duration::from_secs(25),
+            sustained_probe_warmup: Duration::from_secs(5),
+            freshness_band_slots: 2_000,
+            finalist_count: 2,
+        }
+    }
+}
+
+impl SnapshotPolicy {
+    fn agent(&self) -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout(self.request_timeout)
+            .timeout_connect(self.connect_timeout)
+            .timeout_read(self.request_timeout)
+            .timeout_write(Duration::from_secs(5))
+            .build()
+    }
+
+    fn transfer_agent(&self) -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout_connect(self.connect_timeout)
+            .timeout_read(Duration::from_secs(30))
+            .timeout_write(Duration::from_secs(5))
+            .build()
+    }
+
+    fn probe_agent(&self) -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout_connect(self.connect_timeout)
+            .timeout_read(self.request_timeout)
+            .timeout_write(Duration::from_secs(5))
+            .build()
+    }
+}
+
+/// An exact archive source proven to satisfy the supplied duration policy.
+#[derive(Clone, Debug)]
+pub struct QualifiedSource {
+    pub peer: SnapshotPeer,
+    pub filename: String,
+    pub content_length: u64,
+    pub kbps: u64,
+    pub projected_duration: Duration,
+}
+
 #[derive(Clone, Debug)]
 pub struct SnapshotPair {
     pub full_slot: Slot,
     pub full_hash: Hash,
     pub incremental_slot: Slot,
     pub incremental_hash: Hash,
-    pub peers: Vec<(Pubkey, SocketAddr)>,
+    pub peers: Vec<SnapshotPeer>,
 }
 
 impl SnapshotPair {
     pub fn full_filename(&self) -> String {
         format!("snapshot-{}-{}.tar.zst", self.full_slot, self.full_hash)
     }
+
+    pub fn incremental_filename(&self) -> String {
+        format!(
+            "incremental-snapshot-{}-{}-{}.tar.zst",
+            self.full_slot, self.incremental_slot, self.incremental_hash
+        )
+    }
 }
 
-/// Probe gossip-discovered RPC peers for the consensus snapshot. Holds
-/// only `&GossipTable`; once this returns, the caller is free to
-/// `gossip_table.shutdown()` while the download proceeds. CRDS keeps
-/// growing as long as gossip is alive (~140 MB/min on mainnet), so
-/// shutting it down before the long download phase is the right move
-/// for binaries that don't need shred ingest.
-pub fn discover(
-    gossip_table: &GossipTable,
-    probe_timeout: Duration,
-) -> anyhow::Result<SnapshotPair> {
-    // Overall per-request deadline (covers DNS, connect, write, all
-    // redirect hops). timeout_read alone is per-recv via SO_RCVTIMEO,
-    // so a probe that stalls in DNS resolution on a hostname redirect
-    // or in the write phase will park a worker indefinitely — observed
-    // as 54/55 stuck for tens of seconds with one straggler.
-    let agent = ureq::AgentBuilder::new()
-        .timeout(probe_timeout)
-        .timeout_connect(Duration::from_secs(3))
-        .timeout_read(probe_timeout)
-        .timeout_write(Duration::from_secs(5))
-        .build();
-
-    let pair = discover::run(gossip_table, &agent)?;
-
-    tracing::info!(
-        full_slot = pair.full_slot,
-        full_hash = %pair.full_hash,
-        incremental_slot = pair.incremental_slot,
-        incremental_hash = %pair.incremental_hash,
-        peers = pair.peers.len(),
-        "consensus snapshot pair",
-    );
-
-    Ok(pair)
+/// A snapshot pair whose exact full archive has passed speed qualification.
+#[derive(Clone, Debug)]
+pub struct QualifiedSnapshot {
+    pub pair: SnapshotPair,
+    pub full_sources: Vec<QualifiedSource>,
 }
 
 /// Highest-slot compatible local full + incremental archive pair in
@@ -240,60 +348,44 @@ pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<A
 /// (frozen epoch stakes are identical across same-epoch snapshots, and the
 /// hook consumer installs both epochs the manifest carries).
 pub fn fetch_and_unpack(
-    discovered: SnapshotPair,
+    discovered: QualifiedSnapshot,
     extract_dir: &Path,
-    connect_timeout: Duration,
-    min_kbps: u64,
+    policy: &SnapshotPolicy,
     manifest_tx: Option<crossbeam_channel::Sender<CapturedManifest>>,
 ) -> anyhow::Result<AccountsStore> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(connect_timeout)
-        .timeout_read(Duration::from_secs(30))
-        .timeout_write(Duration::from_secs(5))
-        .build();
-
-    let full_filename = discovered.full_filename();
-
-    let ranked = fetch::rank_peers(&agent, &discovered.peers, &full_filename, min_kbps, "full");
-    if ranked.is_empty() {
-        anyhow::bail!(
-            "no peers passed {min_kbps} KB/s probe floor for full snapshot (out of {})",
-            discovered.peers.len()
-        );
-    }
+    let agent = policy.transfer_agent();
+    let pair = &discovered.pair;
     tracing::info!(
-        kept = ranked.len(),
-        total = discovered.peers.len(),
-        "peers ranked; streaming extract",
+        qualified = discovered.full_sources.len(),
+        total = pair.peers.len(),
+        "qualified sources ranked; streaming extract",
     );
 
     let mut last_err: Option<anyhow::Error> = None;
-    for (i, (pubkey, addr, kbps)) in ranked.iter().enumerate() {
+    let mut full_index = 0;
+    let mut incremental_retry: Option<(QualifiedIncremental, usize)> = None;
+    while full_index < discovered.full_sources.len() {
+        let source = &discovered.full_sources[full_index];
         tracing::info!(
-            peer = %pubkey,
-            %addr,
-            probed_KBps = kbps,
-            attempt = i + 1,
-            of = ranked.len(),
-            "streaming snapshot from peer",
+            source = %source.peer,
+            probed_KBps = source.kbps,
+            projected_secs = source.projected_duration.as_secs(),
+            attempt = full_index + 1,
+            of = discovered.full_sources.len(),
+            "streaming snapshot from qualified source",
         );
+        let retry = incremental_retry.take();
         let attempt = extract_attempt(extract_dir, |tx| {
             // Full from this ranked peer; both archives feed one scatter
             // consumer, merge dedups max-slot across them.
-            let full = fetch::open_stream(&agent, *addr, &full_filename, min_kbps, "full")?;
+            let full = fetch::open_with_agent(&agent, source, policy, "full")?;
             let out_full = unpack::unpack_archive(full, tx, manifest_tx.as_ref())?;
             fetch::mark_download_complete("full");
             // Now that the full is in hand, re-resolve the FRESHEST incremental
             // (base_slot == full.slot) and stream that — not the file named at
             // discovery, which has typically rolled away ~17 min later. This
             // both dodges the 404 AND starts replay ~2500 slots closer to tip.
-            let out_incr = stream_latest_incremental(
-                &agent,
-                &discovered.peers,
-                discovered.full_slot,
-                min_kbps,
-                tx,
-            )?;
+            let out_incr = stream_latest_incremental(pair, policy, tx, retry)?;
 
             let bank_slot = out_full.bank_slot.max(out_incr.bank_slot);
             let manifest = higher_manifest(out_full.manifest, out_incr.manifest);
@@ -305,9 +397,23 @@ pub fn fetch_and_unpack(
             // next full peer would just re-download ~470 GB to the same dead
             // end. Bail immediately; a re-run re-discovers a fresh pair.
             Err(e) if e.downcast_ref::<BaseRolled>().is_some() => return Err(e),
+            Err(e) if e.downcast_ref::<IncrementalBodyFailed>().is_some() => {
+                let failure = e
+                    .downcast::<IncrementalBodyFailed>()
+                    .expect("downcast checked above");
+                tracing::warn!(
+                    incremental = %failure.qualified.name.filename(),
+                    next_source = failure.next_source + 1,
+                    error = %failure.error,
+                    "incremental body failed after extraction began; restarting the full extract before failover",
+                );
+                incremental_retry = Some((failure.qualified, failure.next_source));
+                last_err = Some(failure.error);
+            }
             Err(e) => {
-                tracing::warn!(peer = %pubkey, error = %e, "streaming attempt failed; trying next peer");
+                tracing::warn!(source = %source.peer, error = %e, "streaming attempt failed; trying next qualified source");
                 last_err = Some(e);
+                full_index += 1;
             }
         }
     }
@@ -337,57 +443,139 @@ impl std::fmt::Display for BaseRolled {
 
 impl std::error::Error for BaseRolled {}
 
-/// Re-resolve the freshest incremental extending `full_slot`, then stream it
-/// into `tx`. Tries buckets freshest-first and every peer within a bucket; a
-/// peer that 404s the exact file fails over to the next peer/bucket. Once a
-/// body opens we commit to it — a mid-stream decode failure aborts the whole
-/// attempt (rows are already scattered), but that is rare; the common miss is
-/// the 404 at open. Returns [`BaseRolled`] iff no compatible incremental exists.
-fn stream_latest_incremental(
-    agent: &ureq::Agent,
-    peers: &[(Pubkey, SocketAddr)],
-    full_slot: Slot,
-    min_kbps: u64,
-    tx: &crossbeam_channel::Sender<(Slot, u64, Vec<u8>)>,
-) -> anyhow::Result<unpack::UnpackOutput> {
-    let buckets = discover::resolve_latest_incremental(agent, peers, full_slot);
-    if buckets.is_empty() {
-        return Err(BaseRolled { full_slot }.into());
-    }
-    tracing::info!(
-        buckets = buckets.len(),
-        freshest_incremental_slot = buckets[0].0.slot,
-        "re-resolved freshest incremental after full extract",
-    );
+#[derive(Debug)]
+struct IncrementalBodyFailed {
+    qualified: QualifiedIncremental,
+    next_source: usize,
+    error: anyhow::Error,
+}
 
-    let mut last_err: Option<anyhow::Error> = None;
-    for (name, bucket_peers) in &buckets {
-        let filename = format!(
-            "incremental-snapshot-{}-{}-{}.tar.zst",
-            full_slot, name.slot, name.hash
+impl std::fmt::Display for IncrementalBodyFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "incremental {} failed after its body opened: {:#}",
+            self.qualified.name.filename(),
+            self.error
+        )
+    }
+}
+
+impl std::error::Error for IncrementalBodyFailed {}
+
+/// Re-resolve the freshest incremental extending `full_slot`, then stream it
+/// into `tx`. Opening failures try every sustained-qualified source for the
+/// selected exact identity without touching extraction state. A transport or
+/// decode failure after a body opens returns [`IncrementalBodyFailed`], causing
+/// the caller to wipe and restart the full extraction before trying the next
+/// source. Bytes or scattered rows are never mixed across sources.
+fn stream_latest_incremental(
+    pair: &SnapshotPair,
+    policy: &SnapshotPolicy,
+    tx: &crossbeam_channel::Sender<(Slot, u64, Vec<u8>)>,
+    retry: Option<(QualifiedIncremental, usize)>,
+) -> anyhow::Result<unpack::UnpackOutput> {
+    let (qualified, start) = match retry {
+        Some(value) => value,
+        None => (
+            resolve_incremental_with_fallback(pair, policy).map_err(|_| {
+                anyhow::Error::new(BaseRolled {
+                    full_slot: pair.full_slot,
+                })
+            })?,
+            0,
+        ),
+    };
+    let agent = policy.transfer_agent();
+    let mut last_open_error = None;
+    for (index, source) in incremental_source_attempts(&qualified.sources, start) {
+        tracing::info!(
+            source = %source.peer,
+            incremental_slot = qualified.name.slot,
+            source_attempt = index + 1,
+            sources = qualified.sources.len(),
+            "streaming selected qualified incremental",
         );
-        for (pubkey, addr) in bucket_peers {
-            match fetch::open_stream(agent, *addr, &filename, min_kbps, "incremental") {
-                Ok(reader) => {
-                    tracing::info!(
-                        peer = %pubkey,
-                        %addr,
-                        incremental_slot = name.slot,
-                        "streaming freshest incremental",
-                    );
-                    let out = unpack::unpack_archive(reader, tx, None)?;
-                    fetch::mark_download_complete("incremental");
-                    return Ok(out);
-                }
-                Err(e) => {
-                    tracing::warn!(peer = %pubkey, %addr, error = %e, "incremental not served here; trying next peer/bucket");
-                    last_err = Some(e);
-                }
+        let reader = match fetch::open_with_agent(&agent, source, policy, "incremental") {
+            Ok(reader) => reader,
+            Err(error) => {
+                tracing::warn!(source = %source.peer, %error, "incremental open failed; trying next qualified source");
+                last_open_error = Some(error);
+                continue;
             }
+        };
+        match unpack::unpack_archive(reader, tx, None) {
+            Ok(out) => {
+                fetch::mark_download_complete("incremental");
+                return Ok(out);
+            }
+            Err(error) if index + 1 < qualified.sources.len() => {
+                return Err(anyhow::Error::new(IncrementalBodyFailed {
+                    qualified: qualified.clone(),
+                    next_source: index + 1,
+                    error,
+                }));
+            }
+            Err(error) => return Err(error.context("last qualified incremental source failed")),
         }
     }
-    Err(last_err
-        .unwrap_or_else(|| anyhow::anyhow!("no peer served the freshest incremental snapshot")))
+    Err(last_open_error.unwrap_or_else(|| {
+        anyhow::anyhow!(
+            "all qualified sources exhausted for incremental {}",
+            qualified.name.filename()
+        )
+    }))
+}
+
+fn incremental_source_attempts<T>(
+    sources: &[T],
+    start: usize,
+) -> impl Iterator<Item = (usize, &T)> {
+    sources.iter().enumerate().skip(start)
+}
+
+fn resolve_incremental_with_fallback(
+    pair: &SnapshotPair,
+    policy: &SnapshotPolicy,
+) -> anyhow::Result<QualifiedIncremental> {
+    prefer_fresh_incremental(
+        pair,
+        qualify_freshest_incremental(&pair.peers, pair.full_slot, policy),
+        |fallback| qualify_exact_incremental(&pair.peers, fallback, policy),
+    )
+}
+
+fn prefer_fresh_incremental<F>(
+    pair: &SnapshotPair,
+    fresh: anyhow::Result<QualifiedIncremental>,
+    fallback_qualify: F,
+) -> anyhow::Result<QualifiedIncremental>
+where
+    F: FnOnce(IncrementalSnapshotName) -> anyhow::Result<QualifiedIncremental>,
+{
+    match fresh {
+        Ok(qualified) => {
+            anyhow::ensure!(
+                qualified.name.base_slot == pair.full_slot,
+                "fresh incremental does not extend downloaded full"
+            );
+            Ok(qualified)
+        }
+        Err(fresh_error) => {
+            let fallback = IncrementalSnapshotName {
+                base_slot: pair.full_slot,
+                slot: pair.incremental_slot,
+                hash: pair.incremental_hash,
+            };
+            tracing::info!(
+                full_slot = pair.full_slot,
+                incremental_slot = pair.incremental_slot,
+                error = %fresh_error,
+                "fresh compatible incremental unavailable; qualifying discovered exact fallback",
+            );
+            fallback_qualify(fallback)
+        }
+    }
 }
 
 /// One full extract attempt: wipe any prior partial build, run `feed` to push
@@ -549,6 +737,94 @@ pub fn open_store(extract_dir: &Path) -> anyhow::Result<Option<AccountsStore>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn qualified_incremental(name: IncrementalSnapshotName) -> QualifiedIncremental {
+        QualifiedIncremental {
+            name,
+            sources: Vec::new(),
+        }
+    }
+
+    fn pair() -> SnapshotPair {
+        SnapshotPair {
+            full_slot: 10,
+            full_hash: Hash::new_unique(),
+            incremental_slot: 20,
+            incremental_hash: Hash::new_unique(),
+            peers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn configured_peer_normalizes_base_and_exposes_agave_aliases() {
+        let peer = SnapshotPeer::base_url("https://snap.example/cache/").unwrap();
+        assert_eq!(
+            peer.url(SnapshotPeer::FULL_ALIAS),
+            "https://snap.example/cache/snapshot.tar.bz2"
+        );
+        assert_eq!(
+            peer.url(SnapshotPeer::INCREMENTAL_ALIAS),
+            "https://snap.example/cache/incremental-snapshot.tar.bz2"
+        );
+        assert!(SnapshotPeer::base_url("ftp://snap.example").is_err());
+        assert!(SnapshotPeer::base_url("https://snap.example?a=b").is_err());
+    }
+
+    #[test]
+    fn fresh_compatible_incremental_wins_without_fallback() {
+        let pair = pair();
+        let fresh = IncrementalSnapshotName {
+            base_slot: pair.full_slot,
+            slot: 30,
+            hash: Hash::new_unique(),
+        };
+        let selected = prefer_fresh_incremental(&pair, Ok(qualified_incremental(fresh)), |_| {
+            panic!("fallback must not run")
+        })
+        .unwrap();
+        assert_eq!(selected.name, fresh);
+    }
+
+    #[test]
+    fn alias_rollover_falls_back_to_discovered_exact_compatible_incremental() {
+        let pair = pair();
+        let selected =
+            prefer_fresh_incremental(&pair, Err(anyhow::anyhow!("alias rolled")), |name| {
+                assert_eq!(name.base_slot, pair.full_slot);
+                assert_eq!(name.slot, pair.incremental_slot);
+                assert_eq!(name.hash, pair.incremental_hash);
+                Ok(qualified_incremental(name))
+            })
+            .unwrap();
+        assert_eq!(selected.name.base_slot, pair.full_slot);
+    }
+
+    #[test]
+    fn fresh_incremental_with_mixed_base_is_rejected() {
+        let pair = pair();
+        let mixed = IncrementalSnapshotName {
+            base_slot: pair.full_slot + 1,
+            slot: 30,
+            hash: Hash::new_unique(),
+        };
+        assert!(
+            prefer_fresh_incremental(&pair, Ok(qualified_incremental(mixed)), |_| unreachable!())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn incremental_retry_attempts_every_remaining_source_in_order() {
+        let sources = ["first", "second", "third"];
+        assert_eq!(
+            incremental_source_attempts(&sources, 0).collect::<Vec<_>>(),
+            vec![(0, &"first"), (1, &"second"), (2, &"third")]
+        );
+        assert_eq!(
+            incremental_source_attempts(&sources, 1).collect::<Vec<_>>(),
+            vec![(1, &"second"), (2, &"third")]
+        );
+    }
 
     #[test]
     fn lifecycle_lock_covers_bootstrap_before_db_exists() {

@@ -1,234 +1,428 @@
-//! Single-source HTTP snapshot download with peer ranking, streamed straight
-//! into the extract pipeline ([`crate::fetch_and_unpack`]) — the compressed
-//! archive never lands on disk, so decode/land/scatter overlap the download.
-//!
-//! Mainnet RPC peers (agave 3.1.x) don't honor HTTP Range — confirmed via
-//! curl: every peer returns 200 with the full Content-Length regardless of
-//! the Range header, and `Accept-Ranges` is absent. So multi-source / chunked
-//! downloads aren't possible against the gossip-discovered population.
-//!
-//! Strategy: probe each peer for ~3s of real download throughput
-//! ([`rank_peers`]), sort by observed kbps, drop any below the floor, then
-//! [`open_stream`] the fastest and feed its body to the zstd decoder. On stall
-//! ([`WatchdogReader`]) or transport/decode failure the caller wipes the
-//! partial extract and retries the next-fastest peer from byte 0. We can't
-//! resume across peers because different peers serve different files at the
-//! same path (we observed two peers reporting different Content-Length for
-//! the same filename), so a Range-style resume would silently corrupt — and
-//! with no archive on disk there is nothing to resume from anyway.
-//!
-//! Sync on purpose. The earlier ~22 MB/s plateau on `reqwest::blocking` came
-//! from its hidden tokio runtime bridge (every read hops a channel from the
-//! runtime thread), not from a lack of read/write overlap. With ureq doing
-//! true blocking I/O on the TCP socket, the decoder's reads keep the link
-//! saturated: the kernel's TCP receive buffer absorbs bytes between reads.
+//! Shared two-stage HTTP qualification and exact transfer primitives.
 
-use std::{
-    io::{self, Read},
-    net::SocketAddr,
-    thread,
-    time::{Duration, Instant},
-};
-
-use solana_pubkey::Pubkey;
-
-// `::metrics` is the facade crate; `crate::metrics` is our own names module.
-use crate::metrics::DOWNLOAD_PCT;
+use crate::{QualifiedSource, SnapshotPeer, SnapshotPolicy};
 use ::metrics::gauge;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
-const PROBE_DURATION: Duration = Duration::from_secs(3);
-const PROBE_BYTES_CAP: u64 = 16 * 1024 * 1024;
+use crate::metrics::DOWNLOAD_PCT;
+
+const SHORT_PROBE_BYTES_CAP: u64 = 16 * 1024 * 1024;
 const PROBE_PARALLELISM: usize = 4;
-const SPEED_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const RATE_WINDOW: Duration = Duration::from_secs(5);
 const READ_BUF: usize = 1024 * 1024;
+const WATCHDOG_TOLERANCE_NUMERATOR: u32 = 7;
+const WATCHDOG_TOLERANCE_DENOMINATOR: u32 = 6;
+const WATCHDOG_SLOW_WINDOWS: u8 = 2;
 
-/// Publish terminal progress as soon as an archive has been consumed
-/// successfully. The periodic reader update can miss 100% when a small stream
-/// finishes between its two-second samples.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TransferReceipt {
+    pub bytes: u64,
+    pub blake3: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+pub struct ShortProbe {
+    pub peer: SnapshotPeer,
+    pub filename: String,
+    pub content_length: u64,
+    pub kbps: u64,
+    pub projected_duration: Duration,
+}
+
 pub(super) fn mark_download_complete(kind: &'static str) {
     gauge!(DOWNLOAD_PCT, "kind" => kind).set(100.0);
 }
 
-// PROBE_PARALLELISM caps concurrent probes so we don't drown the local
-// downlink. Under contention each probe under-reports absolute throughput,
-// but the relative ranking is preserved as long as contention is symmetric,
-// which is what we need for picking the fastest peer.
-/// Probe + rank the peers for `filename`, dropping any below `min_kbps`.
-/// Fastest first. The streaming download path then opens a live body per peer
-/// via [`open_stream`] instead of writing to disk.
-pub(super) fn rank_peers(
-    agent: &ureq::Agent,
-    peers: &[(Pubkey, SocketAddr)],
+/// Run bounded parallel short probes. Results are measurements, not qualified
+/// sources; callers shortlist them before uncontended sustained qualification.
+pub fn short_probe_sources(
+    peers: &[SnapshotPeer],
     filename: &str,
-    min_kbps: u64,
-    kind: &str,
-) -> Vec<(Pubkey, SocketAddr, u64)> {
-    let (job_tx, job_rx) = crossbeam_channel::unbounded::<(Pubkey, SocketAddr, String)>();
-    let (res_tx, res_rx) = crossbeam_channel::unbounded::<(Pubkey, SocketAddr, u64)>();
-
-    let mut results: Vec<(Pubkey, SocketAddr, u64)> = thread::scope(|s| {
+    policy: &SnapshotPolicy,
+) -> Vec<ShortProbe> {
+    let agent = policy.probe_agent();
+    let (job_tx, job_rx) = crossbeam_channel::unbounded::<SnapshotPeer>();
+    let (res_tx, res_rx) = crossbeam_channel::unbounded::<ShortProbe>();
+    let mut results = thread::scope(|scope| {
         for i in 0..PROBE_PARALLELISM {
+            let agent = &agent;
             let job_rx = job_rx.clone();
             let res_tx = res_tx.clone();
             thread::Builder::new()
-                .name(format!("bm-snap-thru-{i}"))
-                .spawn_scoped(s, move || {
-                    while let Ok((pubkey, addr, url)) = job_rx.recv() {
-                        if let Some(kbps) = probe_one(agent, &url) {
-                            tracing::info!(kind, peer = %pubkey, %addr, KBps = kbps, "probe ok");
-                            let _ = res_tx.send((pubkey, addr, kbps));
-                        } else {
-                            tracing::warn!(kind, peer = %pubkey, %addr, "probe failed");
+                .name(format!("bm-snap-short-{i}"))
+                .spawn_scoped(scope, move || {
+                    while let Ok(peer) = job_rx.recv() {
+                        match short_probe(agent, &peer, filename, policy) {
+                            Ok(probe) => {
+                                let _ = res_tx.send(probe);
+                            }
+                            Err(error) => {
+                                tracing::info!(source = %peer, %error, "short snapshot probe failed");
+                            }
                         }
                     }
                 })
-                .expect("spawn snap throughput probe");
+                .expect("spawn short snapshot probe");
         }
         drop(res_tx);
-
-        for (pubkey, addr) in peers {
-            let url = format!("http://{}/{}", addr, filename);
-            let _ = job_tx.send((*pubkey, *addr, url));
+        for peer in peers {
+            let _ = job_tx.send(peer.clone());
         }
         drop(job_tx);
-
-        res_rx.iter().collect()
+        res_rx.iter().collect::<Vec<_>>()
     });
-
-    results.retain(|&(pubkey, addr, kbps)| {
-        if kbps < min_kbps {
-            tracing::info!(kind, peer = %pubkey, %addr, KBps = kbps, floor_KBps = min_kbps, "below floor, dropping");
-            false
-        } else {
-            true
-        }
-    });
-    results.sort_by_key(|&(_, _, kbps)| std::cmp::Reverse(kbps));
+    results.sort_by_key(|probe| std::cmp::Reverse(probe.kbps));
     results
 }
 
-/// Open the response body for `filename` at `addr` and wrap it in a
-/// throughput watchdog that enforces `min_kbps` mid-stream and publishes the
-/// download-progress gauge. The returned reader feeds the zstd decoder
-/// directly (streaming extract — the compressed archive never lands).
-///
-/// A stall surfaces as an [`io::Error`] from `read`, which the decoder/tar
-/// walk propagates so the caller can fail over to the next-ranked peer.
-pub(super) fn open_stream(
+fn short_probe(
     agent: &ureq::Agent,
-    addr: SocketAddr,
+    peer: &SnapshotPeer,
     filename: &str,
-    min_kbps: u64,
+    policy: &SnapshotPolicy,
+) -> anyhow::Result<ShortProbe> {
+    let (mut reader, content_length) = open_probe(agent, peer, filename)?;
+    let (bytes, elapsed) = read_for(
+        &mut reader,
+        policy.short_probe_duration,
+        Some(SHORT_PROBE_BYTES_CAP),
+    )?;
+    let rate = measured_rate(bytes, elapsed)
+        .ok_or_else(|| anyhow::anyhow!("short probe returned no useful sample"))?;
+    Ok(ShortProbe {
+        peer: peer.clone(),
+        filename: filename.to_owned(),
+        content_length,
+        kbps: (rate / 1024.0) as u64,
+        projected_duration: projected_duration(content_length, rate),
+    })
+}
+
+/// Qualify one finalist in isolation. Warmup bytes are discarded, then complete
+/// five-second windows are measured and the slowest window is used. This makes
+/// acceptance conservative and avoids parallel-probe downlink contention.
+pub fn sustain_qualify(
+    finalist: &ShortProbe,
+    policy: &SnapshotPolicy,
+) -> anyhow::Result<QualifiedSource> {
+    anyhow::ensure!(
+        !policy.max_download_duration.is_zero(),
+        "maximum snapshot download duration must be greater than zero"
+    );
+    anyhow::ensure!(
+        policy.sustained_probe_duration > policy.sustained_probe_warmup,
+        "sustained probe duration must exceed warmup"
+    );
+    let agent = policy.probe_agent();
+    let (mut reader, content_length) = open_probe(&agent, &finalist.peer, &finalist.filename)?;
+    anyhow::ensure!(
+        content_length == finalist.content_length,
+        "archive size changed after short probe: expected {}, got {}",
+        finalist.content_length,
+        content_length
+    );
+
+    let started = Instant::now();
+    let mut buffer = vec![0u8; READ_BUF];
+    let mut windows = Vec::new();
+    let mut window_started = Instant::now();
+    let mut window_bytes = 0u64;
+    while started.elapsed() < policy.sustained_probe_duration {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        if started.elapsed() >= policy.sustained_probe_warmup {
+            window_bytes += read as u64;
+            if window_started.elapsed() >= RATE_WINDOW {
+                windows.push((window_bytes, window_started.elapsed()));
+                window_started = Instant::now();
+                window_bytes = 0;
+            }
+        } else {
+            window_started = Instant::now();
+        }
+    }
+    let conservative_rate = conservative_window_rate(&windows)
+        .ok_or_else(|| anyhow::anyhow!("sustained probe produced no complete rate window"))?;
+    let projected = projected_duration(content_length, conservative_rate);
+    anyhow::ensure!(
+        projected <= policy.max_download_duration,
+        "projected download {:?} exceeds limit {:?}",
+        projected,
+        policy.max_download_duration
+    );
+    Ok(QualifiedSource {
+        peer: finalist.peer.clone(),
+        filename: finalist.filename.clone(),
+        content_length,
+        kbps: (conservative_rate / 1024.0) as u64,
+        projected_duration: projected,
+    })
+}
+
+fn open_probe(
+    agent: &ureq::Agent,
+    peer: &SnapshotPeer,
+    filename: &str,
+) -> anyhow::Result<(Box<dyn Read + Send + Sync>, u64)> {
+    let url = peer.url(filename);
+    let response = agent.get(&url).call()?;
+    anyhow::ensure!(
+        response.status() == 200,
+        "HTTP {} from {url}",
+        response.status()
+    );
+    let content_length = response
+        .header("content-length")
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| anyhow::anyhow!("{url} has no valid Content-Length"))?;
+    Ok((response.into_reader(), content_length))
+}
+
+fn read_for(
+    reader: &mut dyn Read,
+    duration: Duration,
+    byte_cap: Option<u64>,
+) -> io::Result<(u64, Duration)> {
+    let started = Instant::now();
+    let mut bytes = 0u64;
+    let mut buffer = vec![0u8; READ_BUF];
+    while started.elapsed() < duration && byte_cap.is_none_or(|cap| bytes < cap) {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        bytes += read as u64;
+    }
+    Ok((bytes, started.elapsed()))
+}
+
+fn measured_rate(bytes: u64, elapsed: Duration) -> Option<f64> {
+    if bytes == 0 || elapsed.is_zero() {
+        None
+    } else {
+        Some(bytes as f64 / elapsed.as_secs_f64())
+    }
+}
+
+fn conservative_window_rate(windows: &[(u64, Duration)]) -> Option<f64> {
+    windows
+        .iter()
+        .filter_map(|&(bytes, elapsed)| measured_rate(bytes, elapsed))
+        .reduce(f64::min)
+}
+
+fn projected_duration(content_length: u64, bytes_per_second: f64) -> Duration {
+    Duration::from_secs_f64(content_length as f64 / bytes_per_second)
+}
+
+pub fn qualified_stream(
+    source: &QualifiedSource,
+    policy: &SnapshotPolicy,
     kind: &str,
 ) -> anyhow::Result<WatchdogReader> {
-    let url = format!("http://{addr}/{filename}");
-    let resp = agent.get(&url).call()?;
-    if resp.status() != 200 {
-        anyhow::bail!("HTTP {} from {url}", resp.status());
-    }
-    let content_len = resp
-        .header("content-length")
-        .and_then(|s| s.parse::<u64>().ok());
-    tracing::info!(kind, %addr, content_length = ?content_len, "streaming download started");
+    open_with_agent(&policy.transfer_agent(), source, policy, kind)
+}
 
+pub(super) fn open_with_agent(
+    agent: &ureq::Agent,
+    source: &QualifiedSource,
+    policy: &SnapshotPolicy,
+    kind: &str,
+) -> anyhow::Result<WatchdogReader> {
+    let (reader, content_length) = open_probe(agent, &source.peer, &source.filename)?;
+    anyhow::ensure!(
+        content_length == source.content_length,
+        "archive size changed after qualification: expected {}, got {}",
+        source.content_length,
+        content_length
+    );
     Ok(WatchdogReader {
-        inner: resp.into_reader(),
-        min_kbps,
-        kind: kind.to_string(),
-        content_len,
+        inner: reader,
+        max_download_duration: policy.max_download_duration,
+        kind: kind.to_owned(),
+        content_length,
         started: Instant::now(),
         last_log: Instant::now(),
         last_check: Instant::now(),
         bytes_at_last_check: 0,
         read_total: 0,
+        slow_windows: 0,
     })
 }
 
-/// A `Read` wrapper over an HTTP body that enforces the `min_kbps` floor every
-/// `SPEED_CHECK_INTERVAL`, and emits the periodic progress gauge/log. On a
-/// sub-floor interval it returns an `io::Error` so the streaming decoder aborts
-/// and the caller fails over to the next peer. (The old disk-download path and
-/// its `download_full` watchdog were retired by the streaming extract.)
-pub(super) struct WatchdogReader {
+/// Download one qualified archive exactly, verify Content-Length, and fsync the
+/// destination. Callers own temporary naming and atomic promotion policy.
+pub fn transfer_to_file(
+    source: &QualifiedSource,
+    destination: &Path,
+    policy: &SnapshotPolicy,
+) -> anyhow::Result<u64> {
+    Ok(transfer_to_file_receipt(source, destination, policy)?.bytes)
+}
+
+/// Download once while computing a BLAKE3 receipt over the bytes written.
+pub fn transfer_to_file_receipt(
+    source: &QualifiedSource,
+    destination: &Path,
+    policy: &SnapshotPolicy,
+) -> anyhow::Result<TransferReceipt> {
+    transfer_to_file_inner(source, destination, policy, None)
+}
+
+/// Cancellation-aware form of [`transfer_to_file`]. The destination is still
+/// fsynced only after an exact complete transfer; callers own partial cleanup.
+pub fn transfer_to_file_interruptible(
+    source: &QualifiedSource,
+    destination: &Path,
+    policy: &SnapshotPolicy,
+    exit: &AtomicBool,
+) -> anyhow::Result<u64> {
+    Ok(transfer_to_file_interruptible_receipt(source, destination, policy, exit)?.bytes)
+}
+
+/// Cancellation-aware transfer with an inline BLAKE3 receipt.
+pub fn transfer_to_file_interruptible_receipt(
+    source: &QualifiedSource,
+    destination: &Path,
+    policy: &SnapshotPolicy,
+    exit: &AtomicBool,
+) -> anyhow::Result<TransferReceipt> {
+    transfer_to_file_inner(source, destination, policy, Some(exit))
+}
+
+fn transfer_to_file_inner(
+    source: &QualifiedSource,
+    destination: &Path,
+    policy: &SnapshotPolicy,
+    exit: Option<&AtomicBool>,
+) -> anyhow::Result<TransferReceipt> {
+    let mut reader = qualified_stream(source, policy, "raw")?;
+    let mut file = File::create(destination)?;
+    let mut copied = 0u64;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0u8; READ_BUF];
+    loop {
+        if exit.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(
+                io::Error::new(io::ErrorKind::Interrupted, "snapshot transfer cancelled").into(),
+            );
+        }
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..read])?;
+        hasher.update(&buffer[..read]);
+        copied += read as u64;
+    }
+    anyhow::ensure!(
+        copied == source.content_length,
+        "short transfer: expected {} bytes, copied {}",
+        source.content_length,
+        copied
+    );
+    file.sync_all()?;
+    Ok(TransferReceipt {
+        bytes: copied,
+        blake3: *hasher.finalize().as_bytes(),
+    })
+}
+
+pub struct WatchdogReader {
     inner: Box<dyn Read + Send + Sync>,
-    min_kbps: u64,
+    max_download_duration: Duration,
     kind: String,
-    content_len: Option<u64>,
+    content_length: u64,
     started: Instant,
     last_log: Instant,
     last_check: Instant,
     bytes_at_last_check: u64,
     read_total: u64,
+    slow_windows: u8,
 }
 
 impl Read for WatchdogReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        if n == 0 {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if transfer_elapsed_exceeds_tolerance(self.started.elapsed(), self.max_download_duration) {
+            return Err(elapsed_timeout(self.max_download_duration));
+        }
+        let read = self.inner.read(buffer)?;
+        if transfer_elapsed_exceeds_tolerance(self.started.elapsed(), self.max_download_duration) {
+            return Err(elapsed_timeout(self.max_download_duration));
+        }
+        if read == 0 {
             return Ok(0);
         }
-        self.read_total += n as u64;
-
-        if self.last_check.elapsed() >= SPEED_CHECK_INTERVAL {
-            let delta = self.read_total - self.bytes_at_last_check;
-            let kbps = (delta as f64 / self.last_check.elapsed().as_secs_f64() / 1024.0) as u64;
-            if kbps < self.min_kbps {
+        self.read_total += read as u64;
+        if self.last_check.elapsed() >= RATE_WINDOW {
+            let elapsed = self.last_check.elapsed().as_secs_f64();
+            let rate = (self.read_total - self.bytes_at_last_check) as f64 / elapsed;
+            let remaining = self.content_length.saturating_sub(self.read_total);
+            if projected_remaining_exceeds_tolerance(remaining, rate, self.max_download_duration) {
+                self.slow_windows = self.slow_windows.saturating_add(1);
+            } else {
+                self.slow_windows = 0;
+            }
+            if self.slow_windows >= WATCHDOG_SLOW_WINDOWS {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("watchdog: {kbps} KB/s below floor {}", self.min_kbps),
+                    format!(
+                        "watchdog: projected remaining transfer exceeds {:?} after {} slow windows",
+                        tolerated_duration(self.max_download_duration),
+                        self.slow_windows,
+                    ),
                 ));
             }
             self.last_check = Instant::now();
             self.bytes_at_last_check = self.read_total;
         }
-
         if self.last_log.elapsed() >= Duration::from_secs(2) {
-            let mb_per_s =
-                (self.read_total as f64) / self.started.elapsed().as_secs_f64() / 1_000_000.0;
-            let pct_val = self
-                .content_len
-                .map(|len| (self.read_total as f64 / len as f64) * 100.0);
-            if let Some(p) = pct_val {
-                gauge!(DOWNLOAD_PCT, "kind" => self.kind.clone()).set(p);
-            }
-            let pct = pct_val.map(|p| format!("{p:.1}%"));
+            let percent = self.read_total as f64 / self.content_length as f64 * 100.0;
+            gauge!(DOWNLOAD_PCT, "kind" => self.kind.clone()).set(percent);
             tracing::info!(
                 kind = self.kind,
-                pct = ?pct,
-                MBps = format!("{mb_per_s:.2}"),
+                pct = format!("{percent:.1}%"),
                 read = self.read_total,
-                "streaming progress",
+                "streaming progress"
             );
             self.last_log = Instant::now();
         }
-
-        Ok(n)
+        Ok(read)
     }
 }
 
-fn probe_one(agent: &ureq::Agent, url: &str) -> Option<u64> {
-    let resp = agent.get(url).call().ok()?;
-    if resp.status() != 200 {
-        return None;
-    }
-    let mut reader = resp.into_reader();
-    let started = Instant::now();
-    let mut bytes: u64 = 0;
-    let mut buf = vec![0u8; READ_BUF];
+fn tolerated_duration(max: Duration) -> Duration {
+    max.mul_f64(WATCHDOG_TOLERANCE_NUMERATOR as f64 / WATCHDOG_TOLERANCE_DENOMINATOR as f64)
+}
 
-    while bytes < PROBE_BYTES_CAP && started.elapsed() < PROBE_DURATION {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => bytes += n as u64,
-            Err(_) => break,
-        }
-    }
+fn transfer_elapsed_exceeds_tolerance(elapsed: Duration, max: Duration) -> bool {
+    elapsed >= tolerated_duration(max)
+}
 
-    let secs = started.elapsed().as_secs_f64();
-    if secs <= 0.05 || bytes == 0 {
-        return None;
-    }
-    Some((bytes as f64 / secs / 1024.0) as u64)
+fn elapsed_timeout(max: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "watchdog: total transfer elapsed time reached {:?}",
+            tolerated_duration(max)
+        ),
+    )
+}
+
+fn projected_remaining_exceeds_tolerance(
+    remaining_bytes: u64,
+    bytes_per_second: f64,
+    max: Duration,
+) -> bool {
+    bytes_per_second <= 0.0
+        || projected_duration(remaining_bytes, bytes_per_second) > tolerated_duration(max)
 }
 
 #[cfg(test)]
@@ -239,11 +433,69 @@ mod tests {
     fn completed_download_is_reported_at_100_percent() {
         let collector = bm_metrics::Collector::default();
         ::metrics::with_local_recorder(&collector, || mark_download_complete("incremental"));
-
         assert!(
             collector
                 .render()
                 .contains("bm_download_pct{kind=\"incremental\"} 100\n")
         );
+    }
+
+    #[test]
+    fn sustained_rate_uses_slowest_complete_window() {
+        let windows = [
+            (20 * 1024 * 1024, Duration::from_secs(5)),
+            (10 * 1024 * 1024, Duration::from_secs(5)),
+            (30 * 1024 * 1024, Duration::from_secs(5)),
+        ];
+        assert_eq!(
+            conservative_window_rate(&windows).unwrap() as u64,
+            2 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn projected_duration_enforces_boundary() {
+        let size = 90 * 1024 * 1024u64;
+        assert_eq!(
+            projected_duration(size, size as f64 / 1800.0),
+            Duration::from_secs(1800)
+        );
+        assert!(projected_duration(size, size as f64 / 1801.0) > Duration::from_secs(1800));
+    }
+
+    #[test]
+    fn watchdog_uses_remaining_time_with_seven_sixths_tolerance() {
+        let max = Duration::from_secs(30 * 60);
+        let bytes = 2_100u64;
+        assert!(!projected_remaining_exceeds_tolerance(bytes, 1.0, max));
+        assert!(projected_remaining_exceeds_tolerance(bytes + 1, 1.0, max));
+    }
+
+    #[test]
+    fn watchdog_total_elapsed_deadline_is_35_minutes_by_default() {
+        let max = Duration::from_secs(30 * 60);
+        let tolerated = Duration::from_secs(35 * 60);
+        assert_eq!(tolerated_duration(max), tolerated);
+        assert!(!transfer_elapsed_exceeds_tolerance(
+            tolerated - Duration::from_nanos(1),
+            max
+        ));
+        assert!(transfer_elapsed_exceeds_tolerance(tolerated, max));
+    }
+
+    #[test]
+    fn watchdog_requires_two_consecutive_slow_windows() {
+        let mut slow_windows = 0u8;
+        for slow in [true, false, true, true] {
+            slow_windows = if slow {
+                slow_windows.saturating_add(1)
+            } else {
+                0
+            };
+            if slow_windows >= WATCHDOG_SLOW_WINDOWS {
+                break;
+            }
+        }
+        assert_eq!(slow_windows, 2);
     }
 }

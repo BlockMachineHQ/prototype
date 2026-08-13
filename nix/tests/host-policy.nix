@@ -20,8 +20,8 @@
       expr = builtins.hasAttr "jito-shredstream-proxy" f1Services && !(builtins.hasAttr "jito-shredstream-proxy" p1Services);
       expected = true;
     };
-    f1RunsPlaceholder = {
-      expr = builtins.hasAttr "bm-fanout" f1Services;
+    f1RunsSnapshotCache = {
+      expr = builtins.hasAttr "bm-snap" f1Services;
       expected = true;
     };
     f1UsesUefi = {
@@ -46,18 +46,17 @@
         != f1Config.fileSystems."/var/lib/bm-fanout/snapshots/b".device;
       expected = true;
     };
-    f1PlaceholderRequiresBothMounts = {
-      expr = f1Services.bm-fanout.unitConfig.RequiresMountsFor;
+    f1SnapshotCacheRequiresBothMounts = {
+      expr = f1Services.bm-snap.unitConfig.RequiresMountsFor;
       expected = [
         "/var/lib/bm-fanout/snapshots/a"
         "/var/lib/bm-fanout/snapshots/b"
       ];
     };
-    f1PlaceholderHasNoIpNetwork = {
+    f1SnapshotCacheHasIpNetwork = {
       expr =
-        f1Services.bm-fanout.serviceConfig.RestrictAddressFamilies
-        == ["AF_UNIX"]
-        && f1Services.bm-fanout.serviceConfig.IPAddressDeny == "any";
+        builtins.elem "AF_INET" f1Services.bm-snap.serviceConfig.RestrictAddressFamilies
+        && !(f1Services.bm-snap.serviceConfig ? IPAddressDeny);
       expected = true;
     };
     f1JitoOwnsOnlyIdentitySecret = {
@@ -87,6 +86,11 @@
       expr = f1Config.blockmachine.alloy.scrapeTargets;
       expected = [
         {
+          address = "127.0.0.1:9101";
+          instance = "bm-eu-f1-snap";
+          environment = "production";
+        }
+        {
           address = "159.195.75.212:9100";
           instance = "bm-eu-p1";
           environment = "production";
@@ -106,6 +110,10 @@
       expr =
         lib.hasInfix "--jito-bind 159.195.75.212:8001" p1Services.bm.serviceConfig.ExecStart
         && lib.hasInfix "--metrics-bind 159.195.75.212:9100" p1Services.bm.serviceConfig.ExecStart;
+      expected = true;
+    };
+    p1AddsF1AsSnapshotPeer = {
+      expr = lib.hasInfix "--snapshot-peer http://159.195.49.63:8080" p1Services.bm.serviceConfig.ExecStart;
       expected = true;
     };
     p1TrustsOnlyF1ForJitoAndMetrics = {

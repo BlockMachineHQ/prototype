@@ -1249,6 +1249,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "bm-snap"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "bm-gossip",
+ "bm-metrics",
+ "bm-snapshot",
+ "clap",
+ "crossbeam-channel",
+ "ctrlc",
+ "dotenvy",
+ "metrics",
+ "rustix",
+ "solana-hash",
+ "solana-keypair",
+ "solana-signer",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "bm-snapshot"
 version = "0.1.0"
 dependencies = [
@@ -9224,7 +9247,10 @@ dependencies = [
  "base64 0.22.1",
  "log",
  "once_cell",
+ "rustls",
+ "rustls-pki-types",
  "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

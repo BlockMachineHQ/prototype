@@ -219,9 +219,9 @@ socket2 = "0.6.3"
 # substrate threads-only. We tried reqwest::blocking and it bridges every
 # read through a hidden tokio runtime, costing ~2x throughput vs async
 # reqwest because the per-chunk channel hop blocks read/write overlap.
-# ureq is a real blocking client, no tokio. Snapshot URLs are plain HTTP
-# (RPC :8899/:18899), so TLS features are off.
-ureq = { version = "2", default-features = false }
+# ureq is a real blocking client, no tokio. TLS also supports configured
+# snapshot-cache base URLs; gossip-advertised RPC sockets remain plain HTTP.
+ureq = { version = "2", default-features = false, features = ["tls"] }
 
 # Transitive-only now: bm-store is the mmap base+delta and no longer uses
 # rocksdb directly, but solana-ledger 4.1.2 pulls rocksdb in for its

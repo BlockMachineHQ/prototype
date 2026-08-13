@@ -22,6 +22,11 @@
     secretFile = ../../../secrets/alloy.yaml;
     scrapeTargets = [
       {
+        address = "127.0.0.1:9101";
+        instance = "bm-eu-f1-snap";
+        environment = "production";
+      }
+      {
         address = "159.195.75.212:9100";
         instance = "bm-eu-p1";
         environment = "production";

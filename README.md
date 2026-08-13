@@ -10,7 +10,9 @@ account store instead of a RocksDB account database, has no tokio hot path, and
 stops on a reconciled bank-hash mismatch rather than continuing past divergence.
 
 This is a substrate prototype, **not a validator**: no voting, turbine
-retransmit, shred blockstore, snapshot production, or external serving API.
+retransmit, shred blockstore, Solana snapshot production, or replay-state serving
+API. The separate `bm-snap` binary caches upstream snapshot archives for fleet
+bootstrap; it does not produce snapshots.
 
 ## Mainnet numbers
 
@@ -124,6 +126,15 @@ cargo build
 # needs a gossip addr, else phase 5 errors).
 GOSSIP_HOST=<public_ip>:8001 RUST_LOG=info cargo run -p bm --release
 ```
+
+`bm` may add one or more Agave-compatible caches with `--snapshot-peer`; each is
+qualified exactly like a gossip-discovered RPC source. Bootstrap seeks for up to
+30 minutes by default and accepts only a source whose sustained conservative rate
+projects the archive transfer within 30 minutes. An active transfer may tolerate
+two modestly slow windows but has a 35-minute total elapsed ceiling at the default
+policy. The deadline fails rather than falling back to a multi-hour peer. F1's long-running cache daemon is built with
+`cargo build -p bm-snap --release` and is operated declaratively through the
+fleet flake.
 
 The default `bm` feature set selects jemalloc, matching Agave's production
 allocator. That remains the chosen default; historical host runs did not compare

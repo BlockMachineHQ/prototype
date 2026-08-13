@@ -71,25 +71,6 @@ pub struct CliArgs {
     )]
     pub identity: Arc<Keypair>,
 
-    /// How long to let the CRDS table populate before each phase proceeds.
-    #[arg(
-        long,
-        env = "GOSSIP_PEER_DISCOVERY_TIMEOUT",
-        help_heading = "Gossip",
-        default_value = "480",
-        value_parser = parse_secs,
-    )]
-    pub peer_discovery_timeout: Duration,
-
-    /// Minimum CRDS peer count before each phase proceeds.
-    #[arg(
-        long,
-        env = "GOSSIP_TARGET_PEER_COUNT",
-        help_heading = "Gossip",
-        default_value = "1000"
-    )]
-    pub peer_discovery_target: usize,
-
     // ---- Snapshot acquisition (Phase 1).
     /// Directory to download snapshot archives into.
     #[arg(
@@ -117,6 +98,27 @@ pub struct CliArgs {
     #[arg(long, env = "FRESH_SNAPSHOT", help_heading = "Snapshot")]
     pub fresh_snapshot: bool,
 
+    /// Additional snapshot HTTP base URL. Repeatable. Each source must expose
+    /// Agave's snapshot aliases and exact archive filenames.
+    #[arg(
+        long,
+        env = "SNAPSHOT_PEERS",
+        value_delimiter = ',',
+        help_heading = "Snapshot",
+        value_parser = parse_snapshot_peer,
+    )]
+    pub snapshot_peers: Vec<bm_snapshot::SnapshotPeer>,
+
+    /// Maximum time to seek over expanding CRDS and configured snapshot peers.
+    #[arg(
+        long,
+        env = "SNAPSHOT_SEEK_TIMEOUT",
+        help_heading = "Snapshot",
+        default_value = "1800",
+        value_parser = parse_secs,
+    )]
+    pub snapshot_seek_timeout: Duration,
+
     /// Per-request connect timeout for snapshot HTTP downloads.
     #[arg(
         long,
@@ -127,24 +129,27 @@ pub struct CliArgs {
     )]
     pub snapshot_connect_timeout: Duration,
 
-    /// Max time to wait for each peer's redirect response during discovery.
+    /// Max time for each snapshot metadata request and redirect chain.
     #[arg(
         long,
-        env = "SNAPSHOT_PROBE_TIMEOUT",
+        env = "SNAPSHOT_REQUEST_TIMEOUT",
         help_heading = "Snapshot",
         default_value = "8",
         value_parser = parse_secs,
     )]
-    pub snapshot_probe_timeout: Duration,
+    pub snapshot_request_timeout: Duration,
 
-    /// Drop peers below this KB/s during throughput probe + watchdog.
+    /// Maximum projected time for each full or incremental archive download.
+    /// Sources slower than this are never selected and seek expiry does not relax it.
     #[arg(
         long,
-        env = "SNAPSHOT_MIN_PEER_KBPS",
+        long = "snapshot-max-download-time",
+        env = "SNAPSHOT_MAX_DOWNLOAD_TIME",
         help_heading = "Snapshot",
-        default_value = "200"
+        default_value = "1800",
+        value_parser = parse_secs,
     )]
-    pub snapshot_min_peer_kbps: u64,
+    pub snapshot_max_download_time: Duration,
 
     // ---- TVU ingest (Phase 3).
     /// Shred ingest source. `turbine` (default) binds + advertises TVU. `jito`
@@ -370,6 +375,10 @@ pub fn parse_keypair(s: &str) -> Result<Arc<Keypair>, String> {
 pub fn parse_pubkey(s: &str) -> Result<Pubkey, String> {
     s.parse::<Pubkey>()
         .map_err(|e| format!("invalid pubkey {s:?}: {e}"))
+}
+
+pub fn parse_snapshot_peer(s: &str) -> Result<bm_snapshot::SnapshotPeer, String> {
+    bm_snapshot::SnapshotPeer::base_url(s).map_err(|error| error.to_string())
 }
 
 pub fn expand_tilde(s: &str) -> PathBuf {

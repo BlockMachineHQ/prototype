@@ -32,6 +32,8 @@ rustPlatform.buildRustPackage {
   cargoBuildFlags = [
     "-p"
     "bm"
+    "-p"
+    "bm-snap"
   ];
   doCheck = false;
 
@@ -56,7 +58,7 @@ rustPlatform.buildRustPackage {
   OPENSSL_NO_VENDOR = 1;
 
   meta = {
-    description = "BlockMachine Solana confirmation-gated replayer";
+    description = "BlockMachine Solana replayer and snapshot cache";
     mainProgram = "bm";
     platforms = lib.platforms.linux;
   };

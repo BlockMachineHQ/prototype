@@ -1,4 +1,5 @@
 {
+  bmPackage,
   config,
   jitoPackage,
   lib,
@@ -8,21 +9,23 @@
   cfg = config.blockmachine.fanout;
   identityPath = config.sops.secrets.jito_identity.path;
   jitoSourceIps = import ../lib/jito-source-ips.nix;
-  placeholder = pkgs.writeShellApplication {
-    name = "bm-fanout";
-    runtimeInputs = [pkgs.coreutils pkgs.util-linux];
-    text = ''
-      set -eu
-      a=/var/lib/bm-fanout/snapshots/a
-      b=/var/lib/bm-fanout/snapshots/b
-      mountpoint -q "$a"
-      mountpoint -q "$b"
-      test "$(findmnt -n -o SOURCE --target "$a")" != "$(findmnt -n -o SOURCE --target "$b")"
-      test -w "$a" -a -w "$b"
-      printf '%s\n' "bm-fanout placeholder: snapshot behavior is deferred"
-      exec sleep infinity
-    '';
-  };
+  snapCommand = lib.escapeShellArgs [
+    "${cfg.bmPackage}/bin/bm-snap"
+    "--identity"
+    "/var/lib/bm-fanout/identity.json"
+    "--gossip-host"
+    cfg.publicGossipAddress
+    "--generation-a"
+    "/var/lib/bm-fanout/snapshots/a"
+    "--generation-b"
+    "/var/lib/bm-fanout/snapshots/b"
+    "--state-dir"
+    "/var/lib/bm-fanout/state"
+    "--http-bind"
+    cfg.httpBindAddress
+    "--metrics-bind"
+    cfg.metricsBindAddress
+  ];
   jitoCommand = lib.escapeShellArgs [
     "${jitoPackage}/bin/jito-shredstream-proxy"
     "shredstream"
@@ -43,6 +46,24 @@ in {
   options.blockmachine.fanout = {
     enable = lib.mkEnableOption "regional Jito and snapshot fanout";
     identitySecretFile = lib.mkOption {type = lib.types.path;};
+    bmPackage = lib.mkOption {
+      type = lib.types.package;
+      default = bmPackage;
+      defaultText = lib.literalExpression "bmPackage";
+      description = "Exact package providing bm-snap.";
+    };
+    publicGossipAddress = lib.mkOption {
+      type = lib.types.str;
+      default = "159.195.49.63:8002";
+    };
+    httpBindAddress = lib.mkOption {
+      type = lib.types.str;
+      default = "159.195.49.63:8080";
+    };
+    metricsBindAddress = lib.mkOption {
+      type = lib.types.str;
+      default = "127.0.0.1:9101";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -70,12 +91,13 @@ in {
       restartUnits = ["jito-shredstream-proxy.service"];
     };
 
-    environment.systemPackages = [jitoPackage placeholder];
+    environment.systemPackages = [jitoPackage cfg.bmPackage];
     systemd.tmpfiles.rules = [
       "d /var/lib/bm-fanout 0750 bm-fanout bm-fanout -"
       "d /var/lib/bm-fanout/snapshots 0750 bm-fanout bm-fanout -"
       "d /var/lib/bm-fanout/snapshots/a 0750 bm-fanout bm-fanout -"
       "d /var/lib/bm-fanout/snapshots/b 0750 bm-fanout bm-fanout -"
+      "d /var/lib/bm-fanout/state 0750 bm-fanout bm-fanout -"
     ];
 
     systemd.services.jito-shredstream-proxy = {
@@ -102,9 +124,11 @@ in {
       };
     };
 
-    systemd.services.bm-fanout = {
-      description = "BlockMachine snapshot fanout placeholder";
+    systemd.services.bm-snap = {
+      description = "BlockMachine snapshot cache";
       wantedBy = ["multi-user.target"];
+      wants = ["network-online.target"];
+      after = ["network-online.target"];
       unitConfig.RequiresMountsFor = [
         "/var/lib/bm-fanout/snapshots/a"
         "/var/lib/bm-fanout/snapshots/b"
@@ -113,7 +137,7 @@ in {
         Type = "simple";
         User = "bm-fanout";
         Group = "bm-fanout";
-        ExecStart = "${placeholder}/bin/bm-fanout";
+        ExecStart = snapCommand;
         Restart = "on-failure";
         RestartSec = "5s";
         NoNewPrivileges = true;
@@ -122,8 +146,12 @@ in {
         ProtectHome = true;
         ProtectSystem = "strict";
         ReadWritePaths = ["/var/lib/bm-fanout"];
-        RestrictAddressFamilies = ["AF_UNIX"];
-        IPAddressDeny = "any";
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
+        LimitNOFILE = 1048576;
       };
     };
 
@@ -135,6 +163,7 @@ in {
       + ''
         ${pkgs.iptables}/bin/iptables -I nixos-fw 1 -p tcp -s 159.195.75.212 --dport 8080 -j nixos-fw-accept
         ${pkgs.iptables}/bin/iptables -I nixos-fw 1 -p tcp -s 152.53.86.48 --dport 8080 -j nixos-fw-accept
+        ${pkgs.iptables}/bin/iptables -I nixos-fw 1 -p udp --dport 8002 -j nixos-fw-accept
       '';
     networking.firewall.extraStopCommands =
       lib.concatMapStringsSep "\n" (ip: ''
@@ -144,6 +173,7 @@ in {
       + ''
         ${pkgs.iptables}/bin/iptables -D nixos-fw -p tcp -s 159.195.75.212 --dport 8080 -j nixos-fw-accept 2>/dev/null || true
         ${pkgs.iptables}/bin/iptables -D nixos-fw -p tcp -s 152.53.86.48 --dport 8080 -j nixos-fw-accept 2>/dev/null || true
+        ${pkgs.iptables}/bin/iptables -D nixos-fw -p udp --dport 8002 -j nixos-fw-accept 2>/dev/null || true
       '';
   };
 }
