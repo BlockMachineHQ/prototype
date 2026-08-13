@@ -101,6 +101,18 @@
       ];
     };
 
+    nixosConfigurations.bm-eu-f1 = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      specialArgs = {
+        inherit inputs bmPackage jitoPackage;
+      };
+      modules = [
+        disko.nixosModules.disko
+        sops-nix.nixosModules.sops
+        ./nix/hosts/bm-eu-f1
+      ];
+    };
+
     packages = forAllSystems (system:
       {
         nixos-anywhere = nixos-anywhere.packages.${system}.default;
@@ -125,8 +137,10 @@
       bm = bmPackage;
       jito-shredstream-proxy = jitoPackage;
       p1-system = self.nixosConfigurations.bm-eu-p1.config.system.build.toplevel;
+      f1-system = self.nixosConfigurations.bm-eu-f1.config.system.build.toplevel;
       host-policy = linuxPkgs.callPackage ./nix/tests/host-policy.nix {
         p1 = self.nixosConfigurations.bm-eu-p1;
+        f1 = self.nixosConfigurations.bm-eu-f1;
       };
     };
   };

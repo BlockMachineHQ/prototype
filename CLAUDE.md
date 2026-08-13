@@ -125,17 +125,18 @@ store, `bm` skips gossip + download + unpack and reopens it directly.
 ContactInfo lack a gossip addr → phase 5 errors. Pass a real public `ip:port`
 (env `GOSSIP_HOST`).
 
-## P1 and D1 hosts
+## Fleet hosts
 
 The current Nuremberg Netcup topology is:
 
 - `bm-eu-p1` (`159.195.75.212`, user `bm`) — production, declarative NixOS.
+- `bm-eu-f1` (`159.195.49.63`, user `bm`) — regional fanout, snapshot-cache
+  placeholder, and centralized bm-metrics scraper, declarative NixOS.
 - `bm-eu-d1` (`152.53.86.48`, user `bm`) — development, manual Debian.
 
-The repository-root flake declares only P1. Every P1 install and activation uses
-an exact Git revision and committed `flake.lock`, never a moving branch. P1 runs
-long-lived Jito, bm, and Alloy services under systemd and receives its secrets
-through sops-nix.
+The repository-root flake declares P1 and F1 only. Every install and activation
+uses an exact Git revision and committed `flake.lock`, never a moving branch.
+P1 runs bm and Alloy; F1 runs Jito, bm-fanout, and Alloy under systemd.
 
 D1 deliberately has no NixOS output, repository-managed bm service, local Jito
 proxy, or access to P1's Solana identity. It builds an exact tracked source set
@@ -145,7 +146,7 @@ Alloy uses its installer-created root-only credential drop-in. Send Ctrl-C and
 wait for bm's final checkpoint before rebooting or terminating D1. The complete
 runbook is [`docs/development/nixos-hosts.md`](docs/development/nixos-hosts.md).
 
-Both are 32-GiB-class machines. The portable 4-GiB read-cache default remains in
+P1 and D1 are 32-GiB-class machines. The portable 4-GiB read-cache default remains in
 force; do not restore the historical host-specific 8-GiB override. Current `wip`
 has not passed the 32-GiB memory-envelope gate, so provisioning or operating
 either host does not close that gate. Historical reports retain their original
@@ -153,20 +154,20 @@ host names, paths, and topology as evidence.
 
 ### Jito ShredStream ingress (the `--ingress jito` path)
 
-A Jito proxy managed as a separate P1 systemd service forwards raw mainnet
-shreds to P1 bm at **`127.0.0.1:8001`** and D1 at
-**`152.53.86.48:8001`**. P1 packages the public BlockMachine hardened fork at
-`7b897c2` with its exact submodule and Rust toolchain; sops-nix gives it the same
-approved Solana identity as P1 bm. Point P1 bm at the loopback:
+A Jito proxy managed as a separate F1 systemd service forwards raw mainnet
+shreds to P1 bm at **`159.195.75.212:8001`** and D1 at
+**`152.53.86.48:8001`**. F1 packages the public BlockMachine hardened fork at
+`7b897c2` with its exact submodule and Rust toolchain; sops-nix gives it the
+approved Solana identity.
 
-- `bm --ingress jito --jito-bind 127.0.0.1:8001` binds that loopback port and
-  does **not** advertise TVU; gossip stays up for repair peers + `shred_version`.
+- P1 uses `bm --ingress jito --jito-bind 159.195.75.212:8001`; only F1 may
+  reach that UDP port.
 - **Because the proxy uses `8001`, gossip must use a different public port**:
   `GOSSIP_HOST=<host-public-ip>:8002`.
 - D1 has no local proxy; its bm binds `--jito-bind 152.53.86.48:8001`, and its
-  firewall accepts that port only from P1.
+  firewall accepts that port only from F1.
 
-Jito has announced ShredStream shutdown for 2026-09-05. The P1 unit is a
+Jito has announced ShredStream shutdown for 2026-09-05. The F1 unit is a
 transitional ingress and must not be described as available after that date.
 
 ## Observability

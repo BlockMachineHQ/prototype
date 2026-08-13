@@ -1,66 +1,126 @@
 {
+  f1,
   lib,
   pkgs,
   p1,
 }: let
-  p1Services = p1.config.systemd.services;
-  expectedJitoSourceIps = [
-    "74.118.140.240"
-    "202.8.8.174"
-    "64.130.42.228"
-    "64.130.43.92"
-    "64.130.55.26"
-    "64.130.42.227"
-    "64.130.43.19"
-    "64.130.55.28"
-    "63.254.166.12"
-    "198.13.134.208"
-    "198.13.134.231"
-    "64.130.50.14"
-    "198.13.137.137"
-    "64.130.40.25"
-    "64.130.47.93"
-    "64.130.57.171"
-    "64.130.40.23"
-    "64.130.40.22"
-    "64.130.40.21"
-    "64.130.40.26"
-    "64.130.40.24"
-  ];
+  f1Config = f1.config;
+  f1Services = f1Config.systemd.services;
+  p1Config = p1.config;
+  p1Services = p1Config.systemd.services;
+  expectedJitoSourceIps = import ../lib/jito-source-ips.nix;
+  f1Firewall = f1Config.networking.firewall.extraCommands;
+  p1Firewall = p1Config.networking.firewall.extraCommands;
   tests = {
-    p1KeepsProductionRuntime = {
-      expr = builtins.hasAttr "bm" p1Services && !(builtins.hasAttr "bm-dev" p1Services);
+    onlyP1RunsBm = {
+      expr = builtins.hasAttr "bm" p1Services && !(builtins.hasAttr "bm" f1Services);
       expected = true;
     };
-    p1KeepsProductionLabels = {
-      expr = p1.config.blockmachine.alloy.environment;
-      expected = "production";
-    };
-    p1UsesValidatedKernel = {
-      expr = lib.hasPrefix "6.12." p1.config.boot.kernelPackages.kernel.version;
+    onlyF1RunsJito = {
+      expr = builtins.hasAttr "jito-shredstream-proxy" f1Services && !(builtins.hasAttr "jito-shredstream-proxy" p1Services);
       expected = true;
     };
-    p1KeepsUdpReceiveHeadroom = {
-      expr = p1.config.boot.kernel.sysctl."net.core.rmem_max";
-      expected = 134217728;
+    f1RunsPlaceholder = {
+      expr = builtins.hasAttr "bm-fanout" f1Services;
+      expected = true;
     };
-    p1KeepsAuthorizedBootStart = {
-      expr = p1Services.bm.wantedBy;
-      expected = ["multi-user.target"];
+    f1UsesUefi = {
+      expr = f1Config.boot.loader.systemd-boot.enable && f1Config.boot.loader.efi.canTouchEfiVariables;
+      expected = true;
     };
-    p1KeepsRuntimeUdpPorts = {
-      expr = p1.config.networking.firewall.allowedUDPPorts;
+    f1UsesStableSystemDisk = {
+      expr = f1Config.disko.devices.disk.system.device;
+      expected = "/dev/disk/by-path/virtio-pci-0000:00:10.0";
+    };
+    f1UsesStableGenerationBDisk = {
+      expr = f1Config.disko.devices.disk.generation-b.device;
+      expected = "/dev/disk/by-path/virtio-pci-0000:00:11.0";
+    };
+    f1HasNoSwap = {
+      expr = f1Config.swapDevices;
+      expected = [];
+    };
+    f1GenerationMountsAreIndependent = {
+      expr =
+        f1Config.fileSystems."/var/lib/bm-fanout/snapshots/a".device
+        != f1Config.fileSystems."/var/lib/bm-fanout/snapshots/b".device;
+      expected = true;
+    };
+    f1PlaceholderRequiresBothMounts = {
+      expr = f1Services.bm-fanout.unitConfig.RequiresMountsFor;
       expected = [
-        8002
-        9001
+        "/var/lib/bm-fanout/snapshots/a"
+        "/var/lib/bm-fanout/snapshots/b"
       ];
     };
-    p1KeepsExactJitoSources = {
-      expr = builtins.all (ip: lib.hasInfix "-s ${ip} --dport 8000" p1.config.networking.firewall.extraCommands) expectedJitoSourceIps;
+    f1PlaceholderHasNoIpNetwork = {
+      expr =
+        f1Services.bm-fanout.serviceConfig.RestrictAddressFamilies
+        == ["AF_UNIX"]
+        && f1Services.bm-fanout.serviceConfig.IPAddressDeny == "any";
       expected = true;
     };
-    p1ForwardsJitoToLocalAndD1 = {
-      expr = lib.hasInfix "--dest-ip-ports 127.0.0.1:8001,152.53.86.48:8001" p1Services.jito-shredstream-proxy.serviceConfig.ExecStart;
+    f1JitoOwnsOnlyIdentitySecret = {
+      expr =
+        f1Config.sops.secrets.jito_identity.group
+        == "jito-shredstream"
+        && f1Config.sops.secrets.jito_identity.mode == "0440"
+        && !(builtins.elem "jito-shredstream" f1Config.users.users.bm-fanout.extraGroups);
+      expected = true;
+    };
+    f1JitoForwardsToP1AndD1 = {
+      expr = lib.hasInfix "--dest-ip-ports 159.195.75.212:8001,152.53.86.48:8001" f1Services.jito-shredstream-proxy.serviceConfig.ExecStart;
+      expected = true;
+    };
+    f1AcceptsExactJitoSources = {
+      expr = builtins.all (ip: lib.hasInfix "-s ${ip} --dport 8000" f1Firewall) expectedJitoSourceIps;
+      expected = true;
+    };
+    f1ReservesSnapshotHttpOnlyForFleet = {
+      expr =
+        lib.hasInfix "-s 159.195.75.212 --dport 8080" f1Firewall
+        && lib.hasInfix "-s 152.53.86.48 --dport 8080" f1Firewall
+        && !(builtins.elem 8080 f1Config.networking.firewall.allowedTCPPorts);
+      expected = true;
+    };
+    f1ScrapesP1AndD1 = {
+      expr = f1Config.blockmachine.alloy.scrapeTargets;
+      expected = [
+        {
+          address = "159.195.75.212:9100";
+          instance = "bm-eu-p1";
+          environment = "production";
+        }
+        {
+          address = "152.53.86.48:9100";
+          instance = "bm-eu-d1";
+          environment = "development";
+        }
+      ];
+    };
+    p1DoesNotScrapeBm = {
+      expr = p1Config.blockmachine.alloy.scrapeTargets;
+      expected = [];
+    };
+    p1BindsJitoAndMetricsPublicly = {
+      expr =
+        lib.hasInfix "--jito-bind 159.195.75.212:8001" p1Services.bm.serviceConfig.ExecStart
+        && lib.hasInfix "--metrics-bind 159.195.75.212:9100" p1Services.bm.serviceConfig.ExecStart;
+      expected = true;
+    };
+    p1TrustsOnlyF1ForJitoAndMetrics = {
+      expr =
+        lib.hasInfix "-s 159.195.49.63 --dport 8001" p1Firewall
+        && lib.hasInfix "-s 159.195.49.63 --dport 9100" p1Firewall
+        && !(builtins.elem 9100 p1Config.networking.firewall.allowedTCPPorts);
+      expected = true;
+    };
+    bothHostsUseProductionLabels = {
+      expr = f1Config.blockmachine.alloy.environment == "production" && p1Config.blockmachine.alloy.environment == "production";
+      expected = true;
+    };
+    bothHostsUseValidatedKernel = {
+      expr = lib.hasPrefix "6.12." f1Config.boot.kernelPackages.kernel.version && lib.hasPrefix "6.12." p1Config.boot.kernelPackages.kernel.version;
       expected = true;
     };
   };

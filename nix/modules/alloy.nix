@@ -10,6 +10,7 @@ in {
 
     environment = lib.mkOption {
       type = lib.types.enum [
+        "development"
         "production"
         "staging"
       ];
@@ -28,10 +29,18 @@ in {
       description = "Deployment region attached to every metric.";
     };
 
-    scrapeBm = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = "Scrape bm's loopback Prometheus endpoint.";
+    scrapeTargets = lib.mkOption {
+      type = lib.types.listOf (lib.types.submodule {
+        options = {
+          address = lib.mkOption {type = lib.types.str;};
+          instance = lib.mkOption {type = lib.types.str;};
+          environment = lib.mkOption {
+            type = lib.types.enum ["development" "production" "staging"];
+          };
+        };
+      });
+      default = [];
+      description = "Explicit application Prometheus targets.";
     };
 
     secretFile = lib.mkOption {
@@ -93,24 +102,24 @@ in {
 
       prometheus.scrape "node" {
         targets         = discovery.relabel.node.output
-        scrape_interval = "15s"
-        scrape_timeout  = "10s"
-        job_name        = "node"
+        scrape_interval = "5s"
+        scrape_timeout  = "4s"
+        job_name        = "integrations/unix"
         forward_to      = [prometheus.remote_write.metrics_service.receiver]
       }
 
-      ${lib.optionalString cfg.scrapeBm ''
+      ${lib.optionalString (cfg.scrapeTargets != []) ''
         prometheus.scrape "bm" {
-          targets = [{
-            __address__ = "127.0.0.1:9100",
-            instance    = "${cfg.instance}",
-            environment = "${cfg.environment}",
-            region      = "${cfg.region}",
-            provider    = "netcup",
-          }]
+          targets = ${builtins.toJSON (map (target: {
+            __address__ = target.address;
+            inherit (target) instance environment;
+            region = cfg.region;
+            provider = "netcup";
+          })
+          cfg.scrapeTargets)}
           metrics_path    = "/metrics"
-          scrape_interval = "10s"
-          scrape_timeout  = "5s"
+          scrape_interval = "5s"
+          scrape_timeout  = "4s"
           job_name        = "bm"
           forward_to      = [prometheus.remote_write.metrics_service.receiver]
         }
