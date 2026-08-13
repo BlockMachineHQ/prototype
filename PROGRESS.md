@@ -30,6 +30,19 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 
 ## NOW
 
+**A standalone bm-snap Grafana operator dashboard is locally complete, with no
+deployment or live-acceptance claim.** It uses only the daemon's current metric
+surface to show scrape reachability, inferred publication readiness, active
+full/incremental slots, CRDS inventory and compatible matches, fast-source
+waiting, per-kind transfer activity/failures, publication events, and sampled
+inactive-mount runway. Panel descriptions explicitly preserve the distinctions
+that waiting is healthy policy enforcement, readiness is inferred from a durable
+active generation, and disk availability updates only at acquisition runway
+checks. Transfer throughput/ETA, HTTP serving load, generation leases, and
+publication age remain uninstrumented. Dashboard JSON parsing, metric-surface
+coverage, unique IDs, 24-column layout, and diff hygiene pass ->
+[dashboard](ops/grafana/bm-snap-dashboard.json).
+
 **F1 deployment preflight found and corrected a stale Nix cargo vendor hash
 before activation.** Exact `5296236` passed flake evaluation, but the first
 remote closure build failed closed before switching generations: the committed
