@@ -140,6 +140,7 @@ in {
         ExecStart = snapCommand;
         Restart = "on-failure";
         RestartSec = "5s";
+        KillSignal = "SIGINT";
         NoNewPrivileges = true;
         PrivateDevices = true;
         PrivateTmp = true;

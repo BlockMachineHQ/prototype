@@ -39,7 +39,10 @@ and 26 compatible matches. On each qualified acquisition attempt the unprivilege
 daemon tried to remove ext4's root-owned `lost+found`, exited with `EACCES`, and
 systemd restarted it; no archive was written or published. `clear_mount` now
 preserves only that filesystem-reserved entry while deleting ordinary stale files
-and directories, with a regression test, rustfmt, and diff hygiene passing. The
+and directories. The first operator stop also showed that the unit's default
+SIGTERM bypassed bm-snap's SIGINT handler and required systemd's 90-second kill;
+the unit now explicitly uses `KillSignal=SIGINT`. The complete 13-test bm-snap
+suite, rustfmt, and diff hygiene pass. The
 corrected closure still requires activation and the complete acquisition,
 rotation, reboot, isolation, and D1 sequence.
 
