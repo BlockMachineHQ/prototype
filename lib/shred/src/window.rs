@@ -2204,8 +2204,10 @@ impl SlotMeta {
     }
 
     /// Agave `SlotMeta::is_full` requires the contiguous received prefix to equal
-    /// exactly one past `last_index`. Readiness additionally requires exact FEC
-    /// geometry covering that prefix and a valid chain between adjacent sets.
+    /// exactly one past `last_index`. Every retained data shred already carries a
+    /// sanitized FEC identity, so data-only repair can become ready once those
+    /// identities form one valid MR/CMR chain. Exact coding geometry remains a
+    /// prerequisite for recovery, not for replaying a complete data prefix.
     fn is_complete(&self) -> bool {
         if self.ambiguous {
             return false;
@@ -2216,33 +2218,18 @@ impl SlotMeta {
         if u64::from(self.consumed) != u64::from(last_index) + 1 {
             return false;
         }
-        let mut next_index = 0u32;
-        let mut previous: Option<&FecSetMeta> = None;
-        for (&fec_set_index, batch) in &self.batches {
-            if fec_set_index > last_index {
-                break;
-            }
-            if fec_set_index != next_index {
-                return false;
-            }
-            let Some(num_data) = batch.meta.num_data() else {
-                return false;
-            };
-            if previous.is_some_and(|left| {
-                !matches!(check_same_slot_fec_chain(left, &batch.meta), Ok(true))
-            }) {
-                return false;
-            }
-            let Some(end) = fec_set_index.checked_add(u32::from(num_data)) else {
-                return false;
-            };
-            if end > last_index + 1 {
-                return false;
-            }
-            next_index = end;
-            previous = Some(&batch.meta);
-        }
-        next_index == last_index + 1
+        let mut batches = self
+            .batches
+            .range(..=last_index)
+            .map(|(&index, batch)| (index, &batch.meta));
+        let Some((0, first)) = batches.next() else {
+            return false;
+        };
+        batches
+            .try_fold(first, |previous, (_, current)| {
+                matches!(check_same_slot_fec_chain(previous, current), Ok(true)).then_some(current)
+            })
+            .is_some()
     }
 }
 
@@ -2402,20 +2389,15 @@ mod capacity_tests {
     }
 
     #[test]
-    fn data_only_last_is_not_ready_without_exact_coding_geometry() {
+    fn complete_data_prefix_is_ready_without_coding_geometry() {
         let window = ShredWindow::new(config(8), 9).unwrap();
-        let (data, coding, _) = shreds(10, 9, true);
+        let (data, _, entries) = shreds(10, 9, true);
         insert_all(&window, &data);
-        assert_eq!(
-            window.candidate_readiness(10),
-            CandidateReadiness::Incomplete
-        );
-
-        window.insert_payload(coding[0].payload()).unwrap();
         assert!(matches!(
             window.candidate_readiness(10),
             CandidateReadiness::Ready(_)
         ));
+        assert_eq!(window.take_slot(10).unwrap().unwrap().1, entries);
     }
 
     #[test]

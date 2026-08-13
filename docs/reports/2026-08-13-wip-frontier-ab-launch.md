@@ -118,3 +118,15 @@ completed. The next correction drains at most 256 repair payloads before each
 mixed channel selection. This retains one cache writer, bounds each burst, and
 guarantees recurring opportunities for live ingest. Focused shred tests, clippy,
 rustfmt, and release build pass; host proof remains pending.
+
+The decode-fairness host iteration drained and inserted repair payloads rapidly
+with zero handoff drops, but still completed no repaired slot. Agave source audit
+identified a protocol mismatch: legacy `WindowIndex` repair serves data shreds,
+and Agave `SlotMeta::is_full` requires only a contiguous data prefix through
+`last_index`; bm additionally required coding-shred geometry before readiness.
+That made data-only legacy repair unable to complete by construction. Readiness
+now follows Agave for a contiguous signed data prefix whose retained FEC
+identities form a valid MR/CMR chain. Exact coding geometry remains mandatory
+before Reed-Solomon recovery. The replacement deterministic test deshreds and
+takes a complete data-only slot; focused tests, clippy, rustfmt, and release build
+pass. Host proof remains pending.
