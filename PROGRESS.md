@@ -30,18 +30,20 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 
 ## NOW
 
-**F1 regional infrastructure is implemented and exact x86_64 build-green on
-`ops/f1-fanout-host`; destructive commissioning and fleet cutover remain
-pending.** The flake declares NixOS P1 and F1 only; D1 remains manual Debian.
-F1's inventoried UEFI two-disk layout, sole Jito proxy, network-denied
-mount-gated bm-fanout placeholder, source-restricted firewall, isolated SOPS
-consumers, and centralized P1/D1 bm Alloy targets evaluate and build. Initial
-F1 boot exposed invalid JSON target rendering in Alloy; Jito was stopped before
-fleet cutover and native Alloy target syntax is being deployed. P1's final
-closure is bm-only with F1-only UDP 8001/TCP 9100 ingress; D1's manual Alloy and
-nftables intended state is tracked without making it NixOS. Local evaluation and
-formatting pass; P1 built host-policy plus exact F1/P1 closures. No host has been
-cutover has not started and no metrics migration result is claimed yet.
+**F1 regional infrastructure is commissioned and the sole Jito/application-
+metrics topology is live.** The flake declares NixOS P1 and F1 only; D1 remains
+manual Debian. Exact `e1f1b69` installed F1's UEFI two-disk/no-swap layout with
+preserved SSH/SOPS identity. First boot exposed invalid JSON target rendering;
+F1 Jito was stopped before cutover, native Alloy syntax landed at `a732462`, and
+the corrected closure passed parser validation. F1 now owns the sole Jito
+connection and forwards to P1/D1 with zero failed forwards; source-correct D1
+capture and rising P1 F1-only firewall/ingest counters prove both paths. P1 is
+bm-only with F1-only UDP 8001/TCP 9100 and no local bm scrape. D1 remains manual,
+node-only Alloy, and F1-only nftables; its bm is intentionally stopped, so the
+central D1 bm target is down rather than accepted live. Missing-generation-B
+failure isolation and two F1 reboots pass with exact closure, mounts, zero swap,
+firewall, secrets, and all three services healthy at zero restarts ->
+[commissioning report](docs/reports/2026-08-13-bm-eu-f1-commissioning.md).
 
 
 **The first D1 arm is closed as an invalid coupled-configuration failure; P1's
