@@ -120,7 +120,8 @@ mount, BLAKE3-recorded and fsynced, then atomically published on fleet-only TCP
 is live; `/ready` requires a published pair. F1 Alloy scrapes daemon metrics from
 `127.0.0.1:9101`.
 
-For the first deployment, activate F1 before P1. Acceptance order is:
+For the first deployment, activate F1 before changing either replay host.
+Acceptance order is:
 
 1. Confirm both mounts, zero swap, and healthy Jito/Alloy before changing the
    snapshot service.
@@ -133,9 +134,12 @@ For the first deployment, activate F1 before P1. Acceptance order is:
    retired generation remains available through grace and an open connection.
 5. Reboot F1 and prove active recovery. Repeat retired-generation loss/corruption
    isolation only against the retired mount; never damage the sole active copy.
-6. Deploy P1 and perform a fresh bootstrap. Require selection evidence showing
-   F1 competed as a normal `--snapshot-peer`, plus early Jito spool startup,
-   handoff, and repair-driven replay advancement.
+6. Synchronize the exact tracked source set to manual Debian D1, build the locked
+   release binary, and perform the first attended fresh bootstrap there. Require
+   selection evidence showing F1 competed as a normal `--snapshot-peer`, plus
+   early Jito spool startup, handoff, and repair-driven replay advancement.
+7. Keep P1 on its current closure until D1 passes. Deploy P1 only as the
+   subsequent production acceptance step.
 
 Waiting for a qualified source is expected and preferable to a multi-hour
 download. A source projected above 30 minutes must not begin transferring; a

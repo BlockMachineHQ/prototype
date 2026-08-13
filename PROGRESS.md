@@ -66,12 +66,14 @@ download duration, BLAKE3/checksummed metadata, fsync/pointer publication, disk
 runway, and `/ready=200`. Then prove active aliases plus exact immutable files,
 complete one A→B rotation while an old exact-file request remains serviceable,
 reboot/recover, and repeat the missing/corrupt-retired isolation check without
-touching the active generation. Only after F1 passes, deploy P1's closure and run
-a fresh bootstrap proving F1 is one ordinary qualified `--snapshot-peer`, the
-early-manifest Jito spool still starts, and steady repair advances catch-up. D1 is
-manual and may run the same attended test afterward. Preserve Jito/Alloy service
-continuity, do not claim P0-5 closure, and write immutable host evidence plus the
-status/changelog update in the deployment commit.
+touching the active generation. Only after F1 passes, deploy the exact tracked
+source set to manual Debian D1 and run the first attended fresh bootstrap there,
+proving F1 is one ordinary qualified `--snapshot-peer`, the early-manifest Jito
+spool still starts, and steady repair advances catch-up. Keep P1 unchanged until
+D1 passes that sequence; P1 deployment is the subsequent production step.
+Preserve Jito/Alloy service continuity, do not claim P0-5 closure, and write
+immutable host evidence plus the status/changelog update in the deployment
+commit.
 
 **F1 regional infrastructure is commissioned and the sole Jito/application-
 metrics topology is live.** The flake declares NixOS P1 and F1 only; D1 remains

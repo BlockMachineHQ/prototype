@@ -10,6 +10,7 @@ compact live-status page.
 
 ## 2026-08-14
 
+- **Selected D1 as the first bm consumer for F1 snapshot-cache deployment** — F1 still activates and passes acquisition/rotation/recovery first, then manual Debian D1 performs the attended fresh cache bootstrap, Jito-spool handoff, and repair catch-up; P1 remains unchanged until that sequence passes -> [current status](../../PROGRESS.md), [runbook](../development/nixos-hosts.md)
 - **Closed the final snapshot transport and recovery review findings** — bm-snap now bounds post-full incremental seeking with fresh-then-exact identity fallback, tolerates and durably drops only invalid retired generations, bm retries every qualified source for one incremental identity with a clean full-extract restart after body consumption, and the 30-minute qualification policy now has a 35-minute active-transfer ceiling -> [current status](../../PROGRESS.md)
 - **Implemented and locally gated F1's fast-only `bm-snap` cache plus independent native-peer bm bootstrap** — shared snapshot code now continuously refreshes expanding inventories, shortlists in parallel, serially sustained-qualifies finalists, and refuses projected transfers over 30 minutes; the daemon durably rotates checksummed/BLAKE3 A/B generations while serving active and lease-safe retired immutable files, and bm adds F1 as one ordinary source without losing gossip independence. Nix evaluation and 76 focused tests pass; no live F1 acquisition, rotation, or client bootstrap is claimed -> [current status](../../PROGRESS.md), [runbook](../development/nixos-hosts.md)
 
