@@ -49,9 +49,8 @@ never copy the plaintext keypair onto P1.
 
 D1 is intentionally outside that secret domain. It has an independent Solana
 identity at `~/.config/solana/id.json`, mode `0600`, so P1 and D1 may run
-concurrently. D1's Grafana credential remains in its installer-created,
-root-owned mode-0600 Alloy systemd drop-in. Do not synchronize `secrets/` to D1
-or replace its identity with P1's identity.
+concurrently. D1 has no Alloy installation or Grafana credential. Do not
+synchronize `secrets/` to D1 or replace its identity with P1's identity.
 
 ## Build and deploy P1
 
@@ -195,41 +194,19 @@ rebooting D1, terminating the session, replacing the binary, or discarding the
 host. A crash or interrupted shutdown leaves a dirty store that must be rebuilt
 from a fresh network snapshot.
 
-## D1 Alloy
+## D1 metrics
 
-Alloy is installed manually on D1. Its HTTP endpoint is loopback-only at
-`127.0.0.1:12345`; F1 scrapes bm at `152.53.86.48:9100`. The active
-configuration is `/etc/alloy/config.alloy`, and the Grafana credential remains
-in the installer-created root-only systemd drop-in. Never print, move, or commit
-that credential.
-
-Alloy scrapes its self-check and Unix node metrics every five seconds with a
-four-second timeout. F1, not D1 Alloy, scrapes bm. Node series use:
-
-```text
-instance="bm-eu-d1"
-environment="development"
-region="eu-nuremberg"
-provider="netcup"
-```
-
-Validate before reload, then require readiness and both Grafana series:
-
-```sh
-sudo alloy fmt --test /etc/alloy/config.alloy
-sudo alloy validate /etc/alloy/config.alloy
-sudo systemctl reload alloy
-curl --fail http://127.0.0.1:12345/-/ready
-```
+D1 has no Alloy package, service, configuration, credential, process, or
+listener. F1 scrapes D1 bm at `152.53.86.48:9100` while an attended development
+run is active. D1's nftables policy permits that TCP port only from F1.
 
 ```promql
-up{job="integrations/unix",instance="bm-eu-d1",environment="development"} == 1
 up{job="bm",instance="bm-eu-d1",environment="development"} == 1
 ```
 
-The first series is written by D1 Alloy and the second by F1 Alloy. The manual
-intended state is `ops/d1/alloy-config.alloy` plus `ops/d1/nftables.conf`; D1 is
-never added to the flake or SOPS recipients.
+The series is written by F1 Alloy. The only repository-managed D1 host-policy
+artifact is `ops/d1/nftables.conf`; D1 is never added to the flake or SOPS
+recipients. There is no D1 node-metrics exporter after Alloy removal.
 
 Installing or operating either host does not close or override the 32-GiB
 production memory gate recorded in `PROGRESS.md`.

@@ -142,9 +142,9 @@ D1 deliberately has no NixOS output, repository-managed bm service, local Jito
 proxy, or access to P1's Solana identity. It builds an exact tracked source set
 under `~/prototype`, runs bm in an attended tmux session, and uses an independent
 persistent identity so P1 and D1 may run concurrently. D1's manually installed
-Alloy uses its installer-created root-only credential drop-in. Send Ctrl-C and
-wait for bm's final checkpoint before rebooting or terminating D1. The complete
-runbook is [`docs/development/nixos-hosts.md`](docs/development/nixos-hosts.md).
+Alloy has been removed; F1 owns fleet application scraping. Send Ctrl-C and wait
+for bm's final checkpoint before rebooting or terminating D1. The complete runbook
+is [`docs/development/nixos-hosts.md`](docs/development/nixos-hosts.md).
 
 P1 and D1 are 32-GiB-class machines. The portable 4-GiB read-cache default remains in
 force; do not restore the historical host-specific 8-GiB override. Current `wip`

@@ -1,5 +1,10 @@
 # bm-eu-f1 commissioning and fleet cutover
 
+> **Subsequent status (2026-08-13 14:16 UTC):** D1 Alloy was removed after this
+> capture. D1 now has no Alloy unit, binary, config, process, credential, or
+> listener. The statements below describing D1 Alloy remain unchanged as
+> capture-time evidence; current operations are in the runbook and PROGRESS.md.
+
 **Date:** 2026-08-13 UTC  
 **Implementation:** `e1f1b69`; Alloy correction `a732462`  
 **F1 closure:** `/nix/store/d8mlbi6nh6sbz4757m2jd344flm1kjsy-nixos-system-bm-eu-f1-26.05.20260806.445d861`  

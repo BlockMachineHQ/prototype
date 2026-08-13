@@ -14,6 +14,5 @@ group-readable by P1's bm user or F1's Jito user, never by bm-fanout. Never rend
 the Nix store or a persistent host path.
 
 D1 is intentionally independent: it is not a SOPS recipient, its persistent
-mode-0600 Solana identity must remain distinct from P1's, and its manually
-installed Alloy uses a separate root-only credential drop-in. Never synchronize
-this directory to D1.
+mode-0600 Solana identity must remain distinct from P1's, and it has no Alloy or
+Grafana credential. Never synchronize this directory to D1.

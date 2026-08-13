@@ -39,8 +39,8 @@ the corrected closure passed parser validation. F1 now owns the sole Jito
 connection and forwards to P1/D1 with zero failed forwards; source-correct D1
 capture and rising P1 F1-only firewall/ingest counters prove both paths. P1 is
 bm-only with F1-only UDP 8001/TCP 9100 and no local bm scrape. D1 remains manual,
-node-only Alloy, and F1-only nftables; its bm is intentionally stopped, so the
-central D1 bm target is down rather than accepted live. Missing-generation-B
+has no Alloy, and retains F1-only nftables; its bm is intentionally stopped, so
+the central D1 bm target is down rather than accepted live. Missing-generation-B
 failure isolation and two F1 reboots pass with exact closure, mounts, zero swap,
 firewall, secrets, and all three services healthy at zero restarts ->
 [commissioning report](docs/reports/2026-08-13-bm-eu-f1-commissioning.md).
