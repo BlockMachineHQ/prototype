@@ -30,6 +30,20 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 
 ## NOW
 
+**F1 completed its first durable A→B snapshot rotation; restart recovery remains
+under correction before acceptance.** Exact `10d8786` acquired and checksummed
+full `439048421` (`118930472097` bytes, BLAKE3 `4d15fdb4…cfae`) plus incremental
+`439112934` on A, then published incremental `439115134` on B while retaining A.
+The durable pointer names B active and A retired; both metadata checksums parse,
+Jito and Alloy remain on their original PIDs with zero restarts, and bm-snap has
+no transfer failures. A restart correctly withheld readiness while rehashing the
+112-GiB active generation, but SIGINT during that startup hash still reached
+systemd's 90-second kill because recovery used an uninterruptible copy loop.
+Recovery now retains full BLAKE3 verification while checking cancellation between
+1-MiB reads. The 52 snapshot/bm-snap tests, focused clippy `-D warnings`, rustfmt,
+and diff hygiene pass. Corrected restart recovery, HTTP, further rotations, lease,
+isolation, and D1 acceptance remain open.
+
 **The first live F1 activation exposed and locally fixes ext4 mount-root cleanup;
 publication acceptance remains open.** Exact `ab4b12f` activated closure
 `/nix/store/0wmbwmy6hhy65pxy63yp5qycns5ryw34` with Jito and Alloy uninterrupted

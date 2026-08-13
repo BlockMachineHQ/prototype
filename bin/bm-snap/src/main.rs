@@ -59,7 +59,11 @@ fn main() -> anyhow::Result<()> {
         args.http_threads,
         args.http_header_bytes,
     )?;
-    let (recovered, mut pointer) = layout.recover()?;
+    let (recovered, mut pointer) = match layout.recover_interruptible(&exit) {
+        Ok(recovered) => recovered,
+        Err(_) if exit.load(Ordering::Relaxed) => return Ok(()),
+        Err(error) => return Err(error),
+    };
     publish_active_metrics(recovered.active.as_deref());
     *publication.write().unwrap() = recovered;
     let identity = Arc::new(load_or_create_identity(&args.identity)?);

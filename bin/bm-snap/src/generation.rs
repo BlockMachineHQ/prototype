@@ -1,8 +1,9 @@
 use anyhow::{Context, bail};
 use bm_snapshot::{parse_full_snapshot_name, parse_incremental_snapshot_name};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -103,7 +104,22 @@ impl Layout {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn recover(&self) -> anyhow::Result<(Published, Option<Pointer>)> {
+        self.recover_inner(None)
+    }
+
+    pub fn recover_interruptible(
+        &self,
+        exit: &AtomicBool,
+    ) -> anyhow::Result<(Published, Option<Pointer>)> {
+        self.recover_inner(Some(exit))
+    }
+
+    fn recover_inner(
+        &self,
+        exit: Option<&AtomicBool>,
+    ) -> anyhow::Result<(Published, Option<Pointer>)> {
         let path = self.state.join(POINTER_FILE);
         if !path.exists() {
             return Ok((Published::default(), None));
@@ -111,11 +127,15 @@ impl Layout {
         let mut pointer =
             parse_pointer(&fs::read_to_string(&path).context("read current pointer")?)?;
         let dir = safe_child(self.mount(pointer.active_mount), &pointer.active_dir)?;
-        let active = Some(Arc::new(load_generation(pointer.active_mount, &dir)?));
+        let active = Some(Arc::new(load_generation_inner(
+            pointer.active_mount,
+            &dir,
+            exit,
+        )?));
         let retired = match (pointer.retired_mount, pointer.retired_dir.as_deref()) {
             (Some(mount), Some(name)) => {
                 let dir = safe_child(self.mount(mount), name)?;
-                match load_generation(mount, &dir) {
+                match load_generation_inner(mount, &dir, exit) {
                     Ok(generation) => Some(Arc::new(generation)),
                     Err(error) => {
                         tracing::warn!(dir = %dir.display(), %error, "retired snapshot generation is unavailable; dropping it");
@@ -191,7 +211,11 @@ impl Layout {
     }
 }
 
-pub fn load_generation(mount: Mount, dir: &Path) -> anyhow::Result<Generation> {
+fn load_generation_inner(
+    mount: Mount,
+    dir: &Path,
+    exit: Option<&AtomicBool>,
+) -> anyhow::Result<Generation> {
     let text = fs::read_to_string(dir.join(META_FILE)).context("read generation metadata")?;
     let body = verify(&text)?;
     let mut lines = body.lines();
@@ -218,8 +242,8 @@ pub fn load_generation(mount: Mount, dir: &Path) -> anyhow::Result<Generation> {
     );
     exact_len(&dir.join(&full_name), full_len)?;
     exact_len(&dir.join(&incremental_name), incremental_len)?;
-    exact_digest(&dir.join(&full_name), full_digest)?;
-    exact_digest(&dir.join(&incremental_name), incremental_digest)?;
+    exact_digest(&dir.join(&full_name), full_digest, exit)?;
+    exact_digest(&dir.join(&incremental_name), incremental_digest, exit)?;
     Ok(Generation {
         mount,
         dir: dir.to_owned(),
@@ -359,10 +383,23 @@ fn parse_digest(value: &str) -> anyhow::Result<[u8; 32]> {
         .context("invalid BLAKE3 digest")
 }
 
-fn exact_digest(path: &Path, expected: [u8; 32]) -> anyhow::Result<()> {
+fn exact_digest(path: &Path, expected: [u8; 32], exit: Option<&AtomicBool>) -> anyhow::Result<()> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut hasher = blake3::Hasher::new();
-    std::io::copy(&mut file, &mut hasher).with_context(|| format!("hash {}", path.display()))?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        anyhow::ensure!(
+            !exit.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+            "snapshot recovery interrupted"
+        );
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("hash {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
     anyhow::ensure!(
         hasher.finalize().as_bytes() == &expected,
         "{} digest mismatch",
