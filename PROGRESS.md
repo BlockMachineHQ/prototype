@@ -30,6 +30,15 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 
 ## NOW
 
+**F1 deployment preflight found and corrected a stale Nix cargo vendor hash
+before activation.** Exact `5296236` passed flake evaluation, but the first
+remote closure build failed closed before switching generations: the committed
+`cargoHash` did not match the dependency closure produced by `Cargo.lock`.
+`nix/packages/bm.nix` now pins the builder-reported hash; flake evaluation and
+diff hygiene pass. F1 remained on its prior closure with Jito and Alloy active
+at zero restarts, and `bm-snap` was not installed or started by the failed
+attempt. Live deployment acceptance remains open.
+
 **The F1 snapshot-cache implementation is locally complete but not yet deployed
 or live-accepted.** A standalone thread-based `bm-snap` keeps gossip alive,
 continuously refreshes an expanding CRDS RPC inventory, performs parallel short

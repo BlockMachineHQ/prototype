@@ -27,7 +27,7 @@ rustPlatform.buildRustPackage {
       ../../lib
     ];
   };
-  cargoHash = "sha256-wv+osNJOQHze++YT4c0E6NRF/m/K9trHIH5kJ2WhJAs=";
+  cargoHash = "sha256-Bt9SLZmTptiP9U1SVZixZ91w2YHZWrB/YPjmd46ZVWU=";
 
   cargoBuildFlags = [
     "-p"
