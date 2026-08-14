@@ -133,6 +133,7 @@ in {
         "/var/lib/bm-fanout/snapshots/a"
         "/var/lib/bm-fanout/snapshots/b"
       ];
+      environment.BM_SNAP_QUALIFICATION_RETRY = "1800";
       serviceConfig = {
         Type = "simple";
         User = "bm-fanout";

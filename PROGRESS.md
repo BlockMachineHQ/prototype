@@ -40,7 +40,10 @@ same short-rate leaders monopolized every subsequent round. Cooldown is now
 recorded only for finalists actually sustained-probed, so each failed round
 advances through alternatives. Success logs now record source, identity,
 conservative KB/s, projected seconds, actual duration, bytes, and BLAKE3. The
-30-minute qualification and 35-minute transfer ceilings are unchanged. The
+30-minute qualification and 35-minute transfer ceilings are unchanged. Live
+rounds take about four minutes, so F1 also retries a failed finalist after 30
+minutes; the former one-minute retry expired before the next round and still
+allowed recent failures to recur too early. The
 52-test snapshot/bm-snap suite, focused clippy `-D warnings`, rustfmt, and diff
 hygiene pass; live fast-peer and further-rotation proof remain open.
 
