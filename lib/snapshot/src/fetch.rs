@@ -203,6 +203,14 @@ fn sustain_qualify_inner(
         projected,
         policy.max_download_duration
     );
+    tracing::info!(
+        source = %finalist.peer,
+        filename = finalist.filename,
+        content_length,
+        kbps = (conservative_rate / 1024.0) as u64,
+        projected_secs = projected.as_secs(),
+        "sustained snapshot finalist qualified"
+    );
     Ok(QualifiedSource {
         peer: finalist.peer.clone(),
         filename: finalist.filename.clone(),

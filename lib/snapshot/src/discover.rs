@@ -44,6 +44,7 @@ struct SeekStats {
 
 struct QualificationRound {
     result: Option<QualifiedSnapshot>,
+    attempted: Vec<(SnapshotPeer, String)>,
     short_probed: usize,
     sustained_probed: usize,
     qualified: usize,
@@ -198,10 +199,6 @@ impl SnapshotInventory {
                 })
                 .cloned()
                 .collect();
-            for peer in &due {
-                self.qualification_attempts
-                    .insert((peer.clone(), filename.clone()), now);
-            }
             measured.extend(
                 exit.map_or_else(
                     || fetch::short_probe_sources(&due, &filename, policy),
@@ -211,7 +208,12 @@ impl SnapshotInventory {
                 .map(|probe| (pair.clone(), probe)),
             );
         }
-        qualify_measurements(measured, policy, exit)
+        let round = qualify_measurements(measured, policy, exit);
+        for attempted in &round.attempted {
+            self.qualification_attempts
+                .insert(attempted.clone(), Instant::now());
+        }
+        round
     }
 
     pub fn seek(
@@ -321,6 +323,7 @@ fn qualify_measurements(
     let Some(freshest) = measured.iter().map(|(pair, _)| pair.incremental_slot).max() else {
         return QualificationRound {
             result: None,
+            attempted: Vec::new(),
             short_probed,
             sustained_probed: 0,
             qualified: 0,
@@ -343,6 +346,10 @@ fn qualify_measurements(
     let mut qualified = Vec::new();
     let finalists: Vec<_> = measured.into_iter().take(policy.finalist_count).collect();
     let sustained_probed = finalists.len();
+    let attempted = finalists
+        .iter()
+        .map(|(_, probe)| (probe.peer.clone(), probe.filename.clone()))
+        .collect();
     for (pair, probe) in finalists {
         let result = exit.map_or_else(
             || fetch::sustain_qualify(&probe, policy),
@@ -360,6 +367,7 @@ fn qualify_measurements(
     let Some((pair, _)) = qualified.first().cloned() else {
         return QualificationRound {
             result: None,
+            attempted,
             short_probed,
             sustained_probed,
             qualified: 0,
@@ -376,6 +384,7 @@ fn qualify_measurements(
         .collect();
     QualificationRound {
         result: Some(QualifiedSnapshot { pair, full_sources }),
+        attempted,
         short_probed,
         sustained_probed,
         qualified: qualified_count,

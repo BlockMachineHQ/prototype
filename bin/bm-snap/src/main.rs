@@ -339,12 +339,33 @@ fn transfer_sources(
         if exit.load(Ordering::Relaxed) {
             return Ok(None);
         }
+        tracing::info!(
+            source = %source.peer,
+            filename = source.filename,
+            content_length = source.content_length,
+            qualified_kbps = source.kbps,
+            projected_secs = source.projected_duration.as_secs(),
+            kind,
+            "archive transfer starting"
+        );
         ::metrics::gauge!(DOWNLOAD_ACTIVE, "kind" => kind).set(1.0);
+        let started = Instant::now();
         let result =
             bm_snapshot::transfer_to_file_interruptible_receipt(source, destination, policy, exit);
         ::metrics::gauge!(DOWNLOAD_ACTIVE, "kind" => kind).set(0.0);
         match result {
-            Ok(receipt) => return Ok(Some(receipt)),
+            Ok(receipt) => {
+                tracing::info!(
+                    source = %source.peer,
+                    filename = source.filename,
+                    bytes = receipt.bytes,
+                    blake3 = %blake3::Hash::from_bytes(receipt.blake3),
+                    elapsed_secs = started.elapsed().as_secs(),
+                    kind,
+                    "archive transfer completed"
+                );
+                return Ok(Some(receipt));
+            }
             Err(error) => {
                 ::metrics::counter!(DOWNLOAD_FAILURES, "kind" => kind).increment(1);
                 tracing::warn!(source = %source.peer, %error, kind, "archive transfer failed");

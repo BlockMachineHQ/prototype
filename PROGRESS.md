@@ -30,6 +30,20 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 
 ## NOW
 
+**Live F1 qualification exposed a finalist-starvation bug; the local correction
+is gated and awaits deployment.** After corrected recovery reached `/ready=200`,
+F1 held 257 peers and 87 compatible matches but repeatedly sustained-tested the
+same two slow finalists, rejecting 3.1-to-12.5-hour projections without finding a
+new fast source. `qualification_attempts` had put every short-probed peer on
+cooldown before selection; because a round exceeded the 60-second cooldown, the
+same short-rate leaders monopolized every subsequent round. Cooldown is now
+recorded only for finalists actually sustained-probed, so each failed round
+advances through alternatives. Success logs now record source, identity,
+conservative KB/s, projected seconds, actual duration, bytes, and BLAKE3. The
+30-minute qualification and 35-minute transfer ceilings are unchanged. The
+52-test snapshot/bm-snap suite, focused clippy `-D warnings`, rustfmt, and diff
+hygiene pass; live fast-peer and further-rotation proof remain open.
+
 **F1 completed its first durable A→B snapshot rotation; restart recovery remains
 under correction before acceptance.** Exact `10d8786` acquired and checksummed
 full `439048421` (`118930472097` bytes, BLAKE3 `4d15fdb4…cfae`) plus incremental
