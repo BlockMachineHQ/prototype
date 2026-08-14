@@ -26,23 +26,30 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `62f0422` schema v9 | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Schema v9 is integrated under an explicit override; the 32-GiB envelope and wip→main gates remain open.** It preserves account modification slots, removes base-absent tombstones, and streams checksummed generations without index/payload/envelope-sized checkpoint copies; v8 stores are rejected and rebuilt. The exact cold run published 442 generations and clean-stopped with exact terminal accounting, but natural lag drove resident shreds and memory to the authorized guard → [terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md), Backlog #34/#36. |
 | `wip-fast` | `54aea8b`, schema v10 | 4.1.2 (same fork) | **Temporary throughput-first storage cut, locally test-green but terminally failed on both cold hosts: P1 OOMed under a confirmation-gate stall and D1 failed closed on an undecodable repaired-region slot; replay promotion and memory gates remain open.** Periodic generations, per-slot resume serialization, generation pins, epoch reclamation, poison/store-id protocols, and the durable million-account hot cache are removed. One controlled-shutdown checkpoint remains; dirty/incompatible/mismatched state forces a fresh network snapshot. |
-| `wip-frontier` | `937bf3b` + local data-only readiness correction, based on `wip-fast` | 4.1.2 fork `f64e58c039` | **RAM-only frontier-cache and repair-integration candidate; P1 fresh bootstrap continues, while D1 empty-seed recovery is under active correction before replay has advanced.** Request-debt pacing eliminated handoff loss and bounded repair bursts restored decode fairness; the latest Agave-parity correction allows contiguous data-only legacy repair to become ready while retaining MR/CMR chain checks and exact geometry for recovery. Bounded orphan ancestry, F5, P0-2, P0-10, the 32-GiB envelope, and all promotion gates remain open -> [plan](docs/design/bounded-frontier-shred-cache.md), [iteration evidence](docs/reports/2026-08-13-wip-frontier-ab-launch.md). |
+| `wip-frontier` | `5a175d2` + local multi-FEC readiness correction, based on `wip-fast` | 4.1.2 fork `f64e58c039` | **RAM-only frontier-cache and repair-integration candidate; P1 fresh bootstrap continues, while D1 empty-seed recovery is under active correction before replay has advanced.** Request-debt pacing eliminated handoff loss and bounded repair bursts restored decode fairness; the first data-only correction covered one FEC set only, while the latest local correction validates direct MR/CMR linkage when legacy repair has no coding-derived geometry. Bounded orphan ancestry, F5, P0-2, P0-10, the 32-GiB envelope, and all promotion gates remain open -> [plan](docs/design/bounded-frontier-shred-cache.md), [iteration evidence](docs/reports/2026-08-13-wip-frontier-ab-launch.md). |
 
 ## NOW
 
-**Two D1 cold attempts proved fast discovery and early spool but exposed
-single-shot post-full incremental qualification; the bounded retry correction is
-locally gated.** Exact `e46a7a4` rejected F1 at 9,802/11,453-second projections,
-then qualified gossip peers at 216-271 MiB/s-equivalent KB/s with 428-537-second
-full projections. Both attempts streamed/extracted full `439148565` in 651/676
-seconds and started the Jito spool from the inline manifest. On each completion a
-fresh compatible incremental existed, but its peers transiently returned HTTP
-429; the one-shot fresh probe fell back to an exact incremental already removed
-with 404s and failed closed. bm now retries fresh-then-exact qualification at the
-existing poll cadence for the existing 30-minute seek bound while retaining the
-completed full extract and running spool. No source threshold is relaxed. The 39
-snapshot and 26 bm tests, focused clippy `-D warnings`, rustfmt, and diff hygiene
-pass; D1 rebuild and third attempt remain open.
+**D1's third cold attempt validates bounded post-full incremental retry and
+exposes a multi-FEC data-only readiness defect; the second readiness correction
+is locally gated.** Exact `38cfbb1` again rejected F1's roughly 12-MB/s path under
+the unchanged 30-minute qualification ceiling, selected a fast gossip peer,
+streamed full `439148565`, started the inline-manifest Jito spool, retained the
+completed full through transient incremental errors, then qualified incremental
+`439167836` and reached phase 9. Repair inserted 110,941 new shreds with zero
+handoff drops, and the first 128 frontier targets reached zero missing/unknown
+data-index debt, but all 1,024 resident slots remained incomplete, readiness
+stayed empty at revision 96, and replay remained at root `439167836`. The prior
+data-only regression generated one FEC set; normal multi-FEC slots still called
+Agave's geometry-dependent chain helper, which rejects a data-only predecessor
+whose `num_data` is unknown. The local correction uses exact adjacency plus
+MR/CMR validation when coding geometry exists and Agave's fixed 32-shred
+adjacency plus direct authenticated MR/CMR linkage otherwise; a 2,000-entry
+multi-FEC data-only regression now proves the missing-geometry path, deshred, and
+take. Fixed assignment, fixed coding geometry, and LAST alignment are rejected
+before capacity mutation. All 75 bm-shred tests, focused clippy `-D warnings`,
+rustfmt, and diff hygiene pass. D1 remains running on the old
+binary for evidence; exact rebuild/restart and replay advancement remain open.
 
 **The first D1 cache-consumer launch found and locally fixes a public CLI/Nix
 flag mismatch.** Exact `284ef74` synchronized and built on D1 with Rust 1.97.1

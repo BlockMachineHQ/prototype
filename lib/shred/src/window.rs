@@ -8,8 +8,8 @@ use solana_clock::Slot;
 use solana_entry::entry::{Entry, MAX_DATA_SHREDS_SIZE, MaxDataShredsLen};
 use solana_hash::Hash;
 use solana_ledger::shred::{
-    FecSetMeta, MAX_CODE_SHREDS_PER_SLOT, MAX_DATA_SHREDS_PER_SLOT, ReedSolomonCache, Shred,
-    ShredComparison, ShredFlags, ShredId, ShredValidationError, Shredder,
+    DATA_SHREDS_PER_FEC_BLOCK, FecSetMeta, MAX_CODE_SHREDS_PER_SLOT, MAX_DATA_SHREDS_PER_SLOT,
+    ReedSolomonCache, Shred, ShredComparison, ShredFlags, ShredId, ShredValidationError, Shredder,
     check_same_slot_fec_chain, layout, recover_validated,
 };
 use thiserror::Error;
@@ -862,6 +862,7 @@ impl ShredWindow {
             let mut inner = self.inner.lock().unwrap();
             let shred = Shred::new_from_serialized_shred_sanitized(payload.to_vec())
                 .map_err(|error| WindowError::Shred(error.to_string()))?;
+            validate_fixed_fec_shred(&shred)?;
             let slot = shred.slot();
             if slot <= inner.root {
                 return Ok(InsertResult::Ignored);
@@ -2227,7 +2228,17 @@ impl SlotMeta {
         };
         batches
             .try_fold(first, |previous, (_, current)| {
-                matches!(check_same_slot_fec_chain(previous, current), Ok(true)).then_some(current)
+                let chained = if previous.num_data().is_some() {
+                    matches!(check_same_slot_fec_chain(previous, current), Ok(true))
+                } else {
+                    previous
+                        .id()
+                        .fec_set_index()
+                        .checked_add(DATA_SHREDS_PER_FEC_BLOCK as u32)
+                        == Some(current.id().fec_set_index())
+                        && previous.id().merkle_root() == current.chained_merkle_root()
+                };
+                chained.then_some(current)
             })
             .is_some()
     }
@@ -2255,6 +2266,40 @@ fn shred_flags(shred: &Shred) -> ShredFlags {
         flags |= ShredFlags::LAST_SHRED_IN_SLOT;
     }
     flags
+}
+
+fn is_fixed_fec_set(index: u32, fec_set_index: u32) -> bool {
+    fec_set_index
+        .checked_add(DATA_SHREDS_PER_FEC_BLOCK as u32)
+        .is_some_and(|end| {
+            index >= fec_set_index
+                && index < end
+                && fec_set_index.is_multiple_of(DATA_SHREDS_PER_FEC_BLOCK as u32)
+        })
+}
+
+fn validate_fixed_fec_shred(shred: &Shred) -> Result<()> {
+    if !is_fixed_fec_set(shred.index(), shred.fec_set_index()) {
+        return Err(WindowError::InvalidShred("misaligned fixed FEC set"));
+    }
+    if shred.is_code() {
+        let geometry = shred
+            .coding_geometry()
+            .map_err(|error| WindowError::Shred(error.to_string()))?
+            .ok_or(WindowError::InvalidShred("missing coding geometry"))?;
+        if usize::from(geometry.num_data()) != DATA_SHREDS_PER_FEC_BLOCK
+            || usize::from(geometry.num_coding()) != DATA_SHREDS_PER_FEC_BLOCK
+        {
+            return Err(WindowError::InvalidShred("non-fixed coding geometry"));
+        }
+    }
+    if shred.is_data()
+        && shred.last_in_slot()
+        && !(shred.index() + 1).is_multiple_of(DATA_SHREDS_PER_FEC_BLOCK as u32)
+    {
+        return Err(WindowError::InvalidShred("misaligned last data index"));
+    }
+    Ok(())
 }
 
 fn decode_slot_entries(
@@ -2362,6 +2407,53 @@ mod capacity_tests {
     }
 
     #[test]
+    fn fixed_fec_set_validation_matches_agave_filter() {
+        assert!(is_fixed_fec_set(0, 0));
+        assert!(is_fixed_fec_set(31, 0));
+        assert!(is_fixed_fec_set(32, 32));
+        assert!(!is_fixed_fec_set(32, 0));
+        assert!(!is_fixed_fec_set(31, 32));
+        assert!(!is_fixed_fec_set(32, 1));
+        assert!(!is_fixed_fec_set(u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    fn malformed_fixed_fec_shreds_are_rejected_before_window_mutation() {
+        const COMMON_HEADER_BYTES: usize = 64 + 1 + 8 + 4 + 2 + 4;
+        const DATA_FLAGS_OFFSET: usize = COMMON_HEADER_BYTES + 2;
+
+        let window = ShredWindow::new(config(8), 9).unwrap();
+        let (valid, _, _) = shreds(10, 9, true);
+        insert_all(&window, &valid);
+        let slots = window.slot_count();
+        let bytes = window.memory_bytes();
+
+        let (misaligned, _, _) = shreds_from(11, 10, false, 1, 2);
+        assert!(matches!(
+            window.insert_payload(misaligned[0].payload()),
+            Err(WindowError::InvalidShred("misaligned fixed FEC set"))
+        ));
+
+        let (data, coding, _) = shreds_from(11, 10, false, 0, 2);
+        let mut malformed_last = data[0].payload().to_vec();
+        malformed_last[DATA_FLAGS_OFFSET] |= ShredFlags::LAST_SHRED_IN_SLOT.bits();
+        assert!(matches!(
+            window.insert_payload(&malformed_last),
+            Err(WindowError::InvalidShred("misaligned last data index"))
+        ));
+
+        let mut malformed_coding = coding[0].payload().to_vec();
+        malformed_coding[COMMON_HEADER_BYTES..COMMON_HEADER_BYTES + 2]
+            .copy_from_slice(&31u16.to_le_bytes());
+        assert!(matches!(
+            window.insert_payload(&malformed_coding),
+            Err(WindowError::InvalidShred("non-fixed coding geometry"))
+        ));
+        assert_eq!(window.slot_count(), slots);
+        assert_eq!(window.memory_bytes(), bytes);
+    }
+
+    #[test]
     fn construction_has_no_filesystem_surface() {
         let path = std::env::temp_dir().join(format!(
             "bm-shred-no-disk-{}-{}",
@@ -2391,8 +2483,23 @@ mod capacity_tests {
     #[test]
     fn complete_data_prefix_is_ready_without_coding_geometry() {
         let window = ShredWindow::new(config(8), 9).unwrap();
-        let (data, _, entries) = shreds(10, 9, true);
+        let (data, _, entries) = shreds_from(10, 9, true, 0, 2_000);
+        assert!(
+            data.windows(2)
+                .any(|pair| pair[0].fec_set_index() != pair[1].fec_set_index())
+        );
         insert_all(&window, &data);
+        {
+            let inner = window.inner.lock().unwrap();
+            let meta = &inner.slots[&10];
+            assert!(meta.batches.len() > 1);
+            assert!(
+                meta.batches
+                    .values()
+                    .all(|batch| batch.meta.num_data().is_none())
+            );
+            assert_eq!(Some(meta.consumed - 1), meta.last_index);
+        }
         assert!(matches!(
             window.candidate_readiness(10),
             CandidateReadiness::Ready(_)
@@ -2454,7 +2561,7 @@ mod capacity_tests {
     }
 
     #[test]
-    fn overlapping_fec_ranges_are_ambiguous_but_gaps_are_allowed() {
+    fn misaligned_fec_ranges_are_rejected_but_aligned_gaps_are_allowed() {
         let slot = 10;
         let (_, first_coding, _) = shreds_from(slot, 9, false, 0, 100);
         assert!(
@@ -2470,9 +2577,9 @@ mod capacity_tests {
         let (_, overlapping_coding, _) = shreds_from(slot, 9, false, 1, 100);
         assert!(matches!(
             window.insert_payload(overlapping_coding[0].payload()),
-            Err(WindowError::AmbiguousSlot { slot: 10 })
+            Err(WindowError::InvalidShred("misaligned fixed FEC set"))
         ));
-        assert_eq!(
+        assert_ne!(
             window.candidate_readiness(slot),
             CandidateReadiness::Ambiguous
         );
@@ -2485,7 +2592,13 @@ mod capacity_tests {
                 .num_data()
                 .unwrap(),
         );
-        let (_, gap_coding, _) = shreds_from(slot, 9, false, first_end + 2, 100);
+        let (_, gap_coding, _) = shreds_from(
+            slot,
+            9,
+            false,
+            first_end + DATA_SHREDS_PER_FEC_BLOCK as u32,
+            100,
+        );
         assert!(window.insert_payload(gap_coding[0].payload()).is_ok());
         assert_ne!(
             window.candidate_readiness(slot),
@@ -2494,7 +2607,7 @@ mod capacity_tests {
     }
 
     #[test]
-    fn duplicate_data_index_from_an_overlapping_fec_is_ambiguous() {
+    fn duplicate_data_index_from_a_misaligned_fec_is_rejected() {
         let window = ShredWindow::new(config(8), 9).unwrap();
         let (first_data, first_coding, _) = shreds_from(10, 9, false, 0, 100);
         assert!(first_data.len() > 1);
@@ -2505,8 +2618,12 @@ mod capacity_tests {
         assert_eq!(overlap_data[0].index(), first_data[1].index());
         assert!(matches!(
             window.insert_payload(overlap_data[0].payload()),
-            Err(WindowError::AmbiguousSlot { slot: 10 })
+            Err(WindowError::InvalidShred("misaligned fixed FEC set"))
         ));
+        assert_ne!(
+            window.candidate_readiness(10),
+            CandidateReadiness::Ambiguous
+        );
     }
 
     #[test]
@@ -2556,7 +2673,7 @@ mod capacity_tests {
     #[test]
     fn valid_last_and_received_height_conflicts_are_ambiguous() {
         let window = ShredWindow::new(config(8), 9).unwrap();
-        let (prefix, _, _) = shreds_from(10, 9, false, 10, 2);
+        let (prefix, _, _) = shreds_from(10, 9, false, DATA_SHREDS_PER_FEC_BLOCK as u32, 2);
         window
             .insert_payload(prefix.last().unwrap().payload())
             .unwrap();
@@ -2583,7 +2700,7 @@ mod capacity_tests {
         let slot = 10;
         let (short_data, short_coding, _) = shreds_from(slot, 9, true, 0, 1);
         let last_index = short_data.last().unwrap().index();
-        let far_start = last_index + 2;
+        let far_start = last_index + 1 + DATA_SHREDS_PER_FEC_BLOCK as u32;
         let (_, far_coding, _) = shreds_from(slot, 9, false, far_start, 100);
 
         let window = ShredWindow::new(config(8), 9).unwrap();

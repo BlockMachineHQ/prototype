@@ -1,5 +1,19 @@
 # `wip-frontier` P1/D1 A/B launch
 
+> **Correction (2026-08-14):** The data-only readiness correction described at
+> lines 122-132 was locally proven only with a one-FEC slot. D1's later exact
+> `38cfbb1` cold attempt reached phase 9 at root `439167836`, inserted 110,941
+> repair shreds with zero handoff drops, and exhausted the first 128 targets'
+> missing/unknown data-index debt, but all 1,024 resident slots remained
+> incomplete. Multi-FEC data-only predecessors have no coding-derived `num_data`,
+> so Agave's exact-adjacency helper returned `NotAdjacent` before checking their
+> MR/CMR root link. The subsequent local correction retains the helper when exact
+> geometry exists and otherwise requires Agave's fixed 32-shred adjacency plus
+> the authenticated MR/CMR link. Misaligned fixed-FEC assignment, non-fixed coding
+> geometry, and misaligned LAST are rejected before capacity mutation. Its
+> multi-FEC data-only and structural-rejection regressions plus focused gates pass.
+> Host proof remains open. The original text is retained below as recorded.
+
 **Recorded:** 2026-08-13.
 **Runtime revision:** `29ea1c498879c5812a5af0c50b12edc511920e7b`.
 **Agave revision:** `f64e58c0396898a2d972ff49f89d0a0d05a20328`.
