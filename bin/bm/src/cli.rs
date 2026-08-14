@@ -101,7 +101,7 @@ pub struct CliArgs {
     /// Additional snapshot HTTP base URL. Repeatable. Each source must expose
     /// Agave's snapshot aliases and exact archive filenames.
     #[arg(
-        long,
+        long = "snapshot-peer",
         env = "SNAPSHOT_PEERS",
         value_delimiter = ',',
         help_heading = "Snapshot",
@@ -388,4 +388,21 @@ pub fn expand_tilde(s: &str) -> PathBuf {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn snapshot_peer_uses_singular_repeatable_flag() {
+        let command = CliArgs::command();
+        let argument = command
+            .get_arguments()
+            .find(|argument| argument.get_id() == "snapshot_peers")
+            .unwrap();
+
+        assert_eq!(argument.get_long(), Some("snapshot-peer"));
+    }
 }

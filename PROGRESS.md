@@ -30,6 +30,15 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 
 ## NOW
 
+**The first D1 cache-consumer launch found and locally fixes a public CLI/Nix
+flag mismatch.** Exact `284ef74` synchronized and built on D1 with Rust 1.97.1
+in 15.6 seconds (binary SHA-256 `0005bf4b…6528e`), but bm exited before network
+startup because Clap inferred `--snapshot-peers` from the field while the
+runbook, P1 unit, host-policy test, and intended repeatable interface all use
+`--snapshot-peer`. The CLI now explicitly names singular `--snapshot-peer` and
+pins it with a command-schema test. No replay process or store mutation occurred;
+F1 remained ready and unaffected. Rebuild and D1 launch acceptance remain open.
+
 **Live F1 qualification exposed a finalist-starvation bug; the local correction
 is gated and awaits deployment.** After corrected recovery reached `/ready=200`,
 F1 held 257 peers and 87 compatible matches but repeatedly sustained-tested the
