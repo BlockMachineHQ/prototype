@@ -26,13 +26,13 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `62f0422` schema v9 | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Schema v9 is integrated under an explicit override; the 32-GiB envelope and wip→main gates remain open.** It preserves account modification slots, removes base-absent tombstones, and streams checksummed generations without index/payload/envelope-sized checkpoint copies; v8 stores are rejected and rebuilt. The exact cold run published 442 generations and clean-stopped with exact terminal accounting, but natural lag drove resident shreds and memory to the authorized guard → [terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md), Backlog #34/#36. |
 | `wip-fast` | `54aea8b`, schema v10 | 4.1.2 (same fork) | **Temporary throughput-first storage cut, locally test-green but terminally failed on both cold hosts: P1 OOMed under a confirmation-gate stall and D1 failed closed on an undecodable repaired-region slot; replay promotion and memory gates remain open.** Periodic generations, per-slot resume serialization, generation pins, epoch reclamation, poison/store-id protocols, and the durable million-account hot cache are removed. One controlled-shutdown checkpoint remains; dirty/incompatible/mismatched state forces a fresh network snapshot. |
-| `wip-frontier` | `5a175d2` + local multi-FEC readiness correction, based on `wip-fast` | 4.1.2 fork `f64e58c039` | **RAM-only frontier-cache and repair-integration candidate; P1 fresh bootstrap continues, while D1 empty-seed recovery is under active correction before replay has advanced.** Request-debt pacing eliminated handoff loss and bounded repair bursts restored decode fairness; the first data-only correction covered one FEC set only, while the latest local correction validates direct MR/CMR linkage when legacy repair has no coding-derived geometry. Bounded orphan ancestry, F5, P0-2, P0-10, the 32-GiB envelope, and all promotion gates remain open -> [plan](docs/design/bounded-frontier-shred-cache.md), [iteration evidence](docs/reports/2026-08-13-wip-frontier-ab-launch.md). |
+| `wip-frontier` | `5a175d2`; D1 proof on ops descendant `00a3437`, based on `wip-fast` | 4.1.2 fork `f64e58c039` | **RAM-only frontier-cache and repair-integration candidate; D1 now live-proves multi-FEC data-only repair readiness and initial exact replay, while P1 fresh bootstrap and the broader host gates continue.** Request-debt pacing eliminated handoff loss, bounded repair bursts restored decode fairness, and fixed-adjacent direct MR/CMR linkage now covers legacy repair without coding-derived geometry. Bounded orphan ancestry, F5, P0-2, P0-10, the 32-GiB envelope, and all promotion gates remain open -> [plan](docs/design/bounded-frontier-shred-cache.md), [D1 proof](docs/reports/2026-08-14-d1-multifec-readiness-acceptance.md). |
 
 ## NOW
 
-**D1's third cold attempt validates bounded post-full incremental retry and
-exposes a multi-FEC data-only readiness defect; the second readiness correction
-is locally gated.** Exact `38cfbb1` again rejected F1's roughly 12-MB/s path under
+**D1 live-validates bounded post-full incremental retry and the corrected
+multi-FEC data-only readiness path; broader F5 acceptance remains open.** Exact
+`38cfbb1` rejected F1's roughly 12-MB/s path under
 the unchanged 30-minute qualification ceiling, selected a fast gossip peer,
 streamed full `439148565`, started the inline-manifest Jito spool, retained the
 completed full through transient incremental errors, then qualified incremental
@@ -48,8 +48,18 @@ adjacency plus direct authenticated MR/CMR linkage otherwise; a 2,000-entry
 multi-FEC data-only regression now proves the missing-geometry path, deshred, and
 take. Fixed assignment, fixed coding geometry, and LAST alignment are rejected
 before capacity mutation. All 75 bm-shred tests, focused clippy `-D warnings`,
-rustfmt, and diff hygiene pass. D1 remains running on the old
-binary for evidence; exact rebuild/restart and replay advancement remain open.
+rustfmt, release build, and diff hygiene pass. The old process's operator stop
+did not publish `state.bin`, so schema-v10 policy rejected reuse and exact pushed
+`00a3437` started fresh rather than bypassing the dirty marker. It again rejected
+F1 at a 10,639-second projection, qualified two gossip full sources at 425/476
+seconds, streamed full `439148565`, retried transient incremental 429/404
+failures, and qualified incremental `439188006`. From that root it reached
+frontier `439188034` with 28 replayed slots and 28 exact oracle matches among
+reconciled slots, one normal pending hash, live readiness, and zero mismatches,
+structural rejects, decode parse errors, or repair handoff drops. This closes only
+the multi-FEC readiness/initial-replay host proof; catch-up, tip hold, repair-only
+recovery, clean resume, memory, epoch, F5, and promotion gates remain open ->
+[evidence](docs/reports/2026-08-14-d1-multifec-readiness-acceptance.md).
 
 **The first D1 cache-consumer launch found and locally fixes a public CLI/Nix
 flag mismatch.** Exact `284ef74` synchronized and built on D1 with Rust 1.97.1
