@@ -42,7 +42,7 @@ use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Process-lifetime lock covering the whole extracted-store lifecycle, including
 /// the fresh-bootstrap window where `db/` is removed and rebuilt. The store's
@@ -538,11 +538,33 @@ fn resolve_incremental_with_fallback(
     pair: &SnapshotPair,
     policy: &SnapshotPolicy,
 ) -> anyhow::Result<QualifiedIncremental> {
-    prefer_fresh_incremental(
-        pair,
-        qualify_freshest_incremental(&pair.peers, pair.full_slot, policy),
-        |fallback| qualify_exact_incremental(&pair.peers, fallback, policy),
-    )
+    let deadline = Instant::now() + policy.seek_timeout;
+    loop {
+        let result = prefer_fresh_incremental(
+            pair,
+            qualify_freshest_incremental(&pair.peers, pair.full_slot, policy),
+            |fallback| qualify_exact_incremental(&pair.peers, fallback, policy),
+        );
+        match result {
+            Ok(qualified) => return Ok(qualified),
+            Err(error) if Instant::now() < deadline => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                tracing::info!(
+                    full_slot = pair.full_slot,
+                    %error,
+                    remaining_secs = remaining.as_secs(),
+                    "waiting for a qualified compatible incremental"
+                );
+                thread::sleep(policy.seek_poll_interval.min(remaining));
+            }
+            Err(error) => {
+                return Err(error.context(format!(
+                    "compatible incremental seek expired after {:?} for downloaded full {}",
+                    policy.seek_timeout, pair.full_slot
+                )));
+            }
+        }
+    }
 }
 
 fn prefer_fresh_incremental<F>(

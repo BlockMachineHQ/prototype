@@ -30,6 +30,20 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 
 ## NOW
 
+**Two D1 cold attempts proved fast discovery and early spool but exposed
+single-shot post-full incremental qualification; the bounded retry correction is
+locally gated.** Exact `e46a7a4` rejected F1 at 9,802/11,453-second projections,
+then qualified gossip peers at 216-271 MiB/s-equivalent KB/s with 428-537-second
+full projections. Both attempts streamed/extracted full `439148565` in 651/676
+seconds and started the Jito spool from the inline manifest. On each completion a
+fresh compatible incremental existed, but its peers transiently returned HTTP
+429; the one-shot fresh probe fell back to an exact incremental already removed
+with 404s and failed closed. bm now retries fresh-then-exact qualification at the
+existing poll cadence for the existing 30-minute seek bound while retaining the
+completed full extract and running spool. No source threshold is relaxed. The 39
+snapshot and 26 bm tests, focused clippy `-D warnings`, rustfmt, and diff hygiene
+pass; D1 rebuild and third attempt remain open.
+
 **The first D1 cache-consumer launch found and locally fixes a public CLI/Nix
 flag mismatch.** Exact `284ef74` synchronized and built on D1 with Rust 1.97.1
 in 15.6 seconds (binary SHA-256 `0005bf4b…6528e`), but bm exited before network
