@@ -2,10 +2,7 @@
 
 use crate::{QualifiedSource, SnapshotPeer, SnapshotPolicy};
 use ::metrics::gauge;
-use std::fs::File;
-use std::io::{self, Read, Write};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{self, Read};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,12 +15,6 @@ const READ_BUF: usize = 1024 * 1024;
 const WATCHDOG_TOLERANCE_NUMERATOR: u32 = 7;
 const WATCHDOG_TOLERANCE_DENOMINATOR: u32 = 6;
 const WATCHDOG_SLOW_WINDOWS: u8 = 2;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TransferReceipt {
-    pub bytes: u64,
-    pub blake3: [u8; 32],
-}
 
 #[derive(Clone, Debug)]
 pub struct ShortProbe {
@@ -45,24 +36,6 @@ pub fn short_probe_sources(
     filename: &str,
     policy: &SnapshotPolicy,
 ) -> Vec<ShortProbe> {
-    short_probe_sources_inner(peers, filename, policy, None)
-}
-
-pub fn short_probe_sources_interruptible(
-    peers: &[SnapshotPeer],
-    filename: &str,
-    policy: &SnapshotPolicy,
-    exit: &AtomicBool,
-) -> Vec<ShortProbe> {
-    short_probe_sources_inner(peers, filename, policy, Some(exit))
-}
-
-fn short_probe_sources_inner(
-    peers: &[SnapshotPeer],
-    filename: &str,
-    policy: &SnapshotPolicy,
-    exit: Option<&AtomicBool>,
-) -> Vec<ShortProbe> {
     let agent = policy.probe_agent();
     let (job_tx, job_rx) = crossbeam_channel::unbounded::<SnapshotPeer>();
     let (res_tx, res_rx) = crossbeam_channel::unbounded::<ShortProbe>();
@@ -72,13 +45,10 @@ fn short_probe_sources_inner(
             let job_rx = job_rx.clone();
             let res_tx = res_tx.clone();
             thread::Builder::new()
-                .name(format!("bm-snap-short-{i}"))
+                .name(format!("bm-snapshot-short-{i}"))
                 .spawn_scoped(scope, move || {
                     while let Ok(peer) = job_rx.recv() {
-                        if exit.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                            break;
-                        }
-                        match short_probe(agent, &peer, filename, policy, exit) {
+                        match short_probe(agent, &peer, filename, policy) {
                             Ok(probe) => {
                                 let _ = res_tx.send(probe);
                             }
@@ -92,9 +62,6 @@ fn short_probe_sources_inner(
         }
         drop(res_tx);
         for peer in peers {
-            if exit.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                break;
-            }
             let _ = job_tx.send(peer.clone());
         }
         drop(job_tx);
@@ -109,14 +76,12 @@ fn short_probe(
     peer: &SnapshotPeer,
     filename: &str,
     policy: &SnapshotPolicy,
-    exit: Option<&AtomicBool>,
 ) -> anyhow::Result<ShortProbe> {
     let (mut reader, content_length) = open_probe(agent, peer, filename)?;
     let (bytes, elapsed) = read_for(
         &mut reader,
         policy.short_probe_duration,
         Some(SHORT_PROBE_BYTES_CAP),
-        exit,
     )?;
     let rate = measured_rate(bytes, elapsed)
         .ok_or_else(|| anyhow::anyhow!("short probe returned no useful sample"))?;
@@ -135,22 +100,6 @@ fn short_probe(
 pub fn sustain_qualify(
     finalist: &ShortProbe,
     policy: &SnapshotPolicy,
-) -> anyhow::Result<QualifiedSource> {
-    sustain_qualify_inner(finalist, policy, None)
-}
-
-pub fn sustain_qualify_interruptible(
-    finalist: &ShortProbe,
-    policy: &SnapshotPolicy,
-    exit: &AtomicBool,
-) -> anyhow::Result<QualifiedSource> {
-    sustain_qualify_inner(finalist, policy, Some(exit))
-}
-
-fn sustain_qualify_inner(
-    finalist: &ShortProbe,
-    policy: &SnapshotPolicy,
-    exit: Option<&AtomicBool>,
 ) -> anyhow::Result<QualifiedSource> {
     anyhow::ensure!(
         !policy.max_download_duration.is_zero(),
@@ -175,10 +124,6 @@ fn sustain_qualify_inner(
     let mut window_started = Instant::now();
     let mut window_bytes = 0u64;
     while started.elapsed() < policy.sustained_probe_duration {
-        anyhow::ensure!(
-            !exit.is_some_and(|flag| flag.load(Ordering::Relaxed)),
-            "snapshot qualification interrupted"
-        );
         let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -243,18 +188,11 @@ fn read_for(
     reader: &mut dyn Read,
     duration: Duration,
     byte_cap: Option<u64>,
-    exit: Option<&AtomicBool>,
 ) -> io::Result<(u64, Duration)> {
     let started = Instant::now();
     let mut bytes = 0u64;
     let mut buffer = vec![0u8; READ_BUF];
     while started.elapsed() < duration && byte_cap.is_none_or(|cap| bytes < cap) {
-        if exit.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "snapshot qualification interrupted",
-            ));
-        }
         let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -315,84 +253,6 @@ pub(super) fn open_with_agent(
         bytes_at_last_check: 0,
         read_total: 0,
         slow_windows: 0,
-    })
-}
-
-/// Download one qualified archive exactly, verify Content-Length, and fsync the
-/// destination. Callers own temporary naming and atomic promotion policy.
-pub fn transfer_to_file(
-    source: &QualifiedSource,
-    destination: &Path,
-    policy: &SnapshotPolicy,
-) -> anyhow::Result<u64> {
-    Ok(transfer_to_file_receipt(source, destination, policy)?.bytes)
-}
-
-/// Download once while computing a BLAKE3 receipt over the bytes written.
-pub fn transfer_to_file_receipt(
-    source: &QualifiedSource,
-    destination: &Path,
-    policy: &SnapshotPolicy,
-) -> anyhow::Result<TransferReceipt> {
-    transfer_to_file_inner(source, destination, policy, None)
-}
-
-/// Cancellation-aware form of [`transfer_to_file`]. The destination is still
-/// fsynced only after an exact complete transfer; callers own partial cleanup.
-pub fn transfer_to_file_interruptible(
-    source: &QualifiedSource,
-    destination: &Path,
-    policy: &SnapshotPolicy,
-    exit: &AtomicBool,
-) -> anyhow::Result<u64> {
-    Ok(transfer_to_file_interruptible_receipt(source, destination, policy, exit)?.bytes)
-}
-
-/// Cancellation-aware transfer with an inline BLAKE3 receipt.
-pub fn transfer_to_file_interruptible_receipt(
-    source: &QualifiedSource,
-    destination: &Path,
-    policy: &SnapshotPolicy,
-    exit: &AtomicBool,
-) -> anyhow::Result<TransferReceipt> {
-    transfer_to_file_inner(source, destination, policy, Some(exit))
-}
-
-fn transfer_to_file_inner(
-    source: &QualifiedSource,
-    destination: &Path,
-    policy: &SnapshotPolicy,
-    exit: Option<&AtomicBool>,
-) -> anyhow::Result<TransferReceipt> {
-    let mut reader = qualified_stream(source, policy, "raw")?;
-    let mut file = File::create(destination)?;
-    let mut copied = 0u64;
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = vec![0u8; READ_BUF];
-    loop {
-        if exit.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return Err(
-                io::Error::new(io::ErrorKind::Interrupted, "snapshot transfer cancelled").into(),
-            );
-        }
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        file.write_all(&buffer[..read])?;
-        hasher.update(&buffer[..read]);
-        copied += read as u64;
-    }
-    anyhow::ensure!(
-        copied == source.content_length,
-        "short transfer: expected {} bytes, copied {}",
-        source.content_length,
-        copied
-    );
-    file.sync_all()?;
-    Ok(TransferReceipt {
-        bytes: copied,
-        blake3: *hasher.finalize().as_bytes(),
     })
 }
 

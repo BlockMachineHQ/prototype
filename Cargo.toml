@@ -220,7 +220,7 @@ socket2 = "0.6.3"
 # read through a hidden tokio runtime, costing ~2x throughput vs async
 # reqwest because the per-chunk channel hop blocks read/write overlap.
 # ureq is a real blocking client, no tokio. TLS also supports configured
-# snapshot-cache base URLs; gossip-advertised RPC sockets remain plain HTTP.
+# configured snapshot base URLs; gossip-advertised RPC sockets remain plain HTTP.
 ureq = { version = "2", default-features = false, features = ["tls"] }
 
 # Transitive-only now: bm-store is the mmap base+delta and no longer uses

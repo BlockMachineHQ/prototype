@@ -8,13 +8,14 @@ first). Facts live once: *status* here, *mechanisms/how-to-operate* in
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
-**Last updated:** 2026-08-14.
+**Last updated:** 2026-08-15.
 
-**`main` and `wip` remain maintained; `wip-fast` is the active temporary
-throughput cut, and `wip-frontier` carries its locally implemented shred-memory
-successor candidate.** Earlier feature and experiment branches were retired on
-2026-08-08. The final modularization experiment is preserved only as tag
-`archive/wip-mod`; its work is not integrated into `wip`.
+**`main` and `wip` remain maintained; `wip-next` is the active post-experiment
+design branch, based on the `wip-frontier` implementation through the F1/D1
+operations work.** `wip-fast`, `wip-frontier`, and the F1 snapshot-cache branch
+remain preserved inputs rather than active design lines. The final modularization
+experiment is preserved only as tag `archive/wip-mod`; its work is not integrated
+into `wip`.
 Open stabilization gates (fresh cold start, catch-up, tip hold, repair-only
 recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 **Promotion gates (wip → main)** matrix below.
@@ -27,8 +28,29 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 | `wip` | `62f0422` schema v9 | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Schema v9 is integrated under an explicit override; the 32-GiB envelope and wip→main gates remain open.** It preserves account modification slots, removes base-absent tombstones, and streams checksummed generations without index/payload/envelope-sized checkpoint copies; v8 stores are rejected and rebuilt. The exact cold run published 442 generations and clean-stopped with exact terminal accounting, but natural lag drove resident shreds and memory to the authorized guard → [terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md), Backlog #34/#36. |
 | `wip-fast` | `54aea8b`, schema v10 | 4.1.2 (same fork) | **Temporary throughput-first storage cut, locally test-green but terminally failed on both cold hosts: P1 OOMed under a confirmation-gate stall and D1 failed closed on an undecodable repaired-region slot; replay promotion and memory gates remain open.** Periodic generations, per-slot resume serialization, generation pins, epoch reclamation, poison/store-id protocols, and the durable million-account hot cache are removed. One controlled-shutdown checkpoint remains; dirty/incompatible/mismatched state forces a fresh network snapshot. |
 | `wip-frontier` | `5a175d2`; D1 proof on ops descendant `00a3437`, based on `wip-fast` | 4.1.2 fork `f64e58c039` | **RAM-only frontier-cache and repair-integration candidate; D1 now live-proves multi-FEC data-only repair readiness and initial exact replay, while P1 fresh bootstrap and the broader host gates continue.** Request-debt pacing eliminated handoff loss, bounded repair bursts restored decode fairness, and fixed-adjacent direct MR/CMR linkage now covers legacy repair without coding-derived geometry. Bounded orphan ancestry, F5, P0-2, P0-10, the 32-GiB envelope, and all promotion gates remain open -> [plan](docs/design/bounded-frontier-shred-cache.md), [D1 proof](docs/reports/2026-08-14-d1-multifec-readiness-acceptance.md). |
+| `wip-next` | branched from `ops/f1-fanout-host @ 02249d8` | 4.1.2 fork `f64e58c039` | **Active post-experiment design line.** It retains the bounded frontier and bm's live-proven fast-source snapshot acquisition, retires the failed standalone `bm-snap` cache, and returns F1 to Jito fanout plus centralized Alloy only. |
 
 ## NOW
+
+**The standalone F1 snapshot cache is retired as a failed experiment; bm's
+fast-source acquisition remains.** `bm-snap`, its A/B publication protocol, HTTP
+server, leases, daemon metrics/dashboard, F1 service, cache ports, local scrape,
+and P1/D1 default peer coupling are removed on `wip-next`. F1 remains the regional
+Jito ShredStream fanout and centralized Alloy scraper. Its declarative storage is
+again a simple single-system-disk UEFI layout; activating this source does not
+erase or resize the commissioned host's old cache partitions, which require a
+separate destructive operator action. `bm` still expands its CRDS inventory,
+rotates through sustained finalists, rejects projected transfers over 30 minutes,
+fails after a 30-minute seek rather than relaxing that limit, enforces the
+35-minute active-transfer watchdog, and re-resolves/retries the post-full
+incremental. D1's exact `38cfbb1` run already proved the useful boundary: it
+rejected slow F1, selected fast gossip peers, survived transient incremental
+429/404 responses, and reached replay. This retirement does not close snapshot
+trust P0-5 or any replay promotion gate. Local gates pass all 297 workspace
+tests, locked all-target check, workspace clippy `-D warnings`, rustfmt, release
+build, dependency inspection, Nix formatting plus all-system flake evaluation,
+and diff/reference hygiene. No F1 activation or destructive disk operation is
+claimed.
 
 **D1 live-validates bounded post-full incremental retry and the corrected
 multi-FEC data-only readiness path; broader F5 acceptance remains open.** Exact
@@ -61,133 +83,6 @@ the multi-FEC readiness/initial-replay host proof; catch-up, tip hold, repair-on
 recovery, clean resume, memory, epoch, F5, and promotion gates remain open ->
 [evidence](docs/reports/2026-08-14-d1-multifec-readiness-acceptance.md).
 
-**The first D1 cache-consumer launch found and locally fixes a public CLI/Nix
-flag mismatch.** Exact `284ef74` synchronized and built on D1 with Rust 1.97.1
-in 15.6 seconds (binary SHA-256 `0005bf4b…6528e`), but bm exited before network
-startup because Clap inferred `--snapshot-peers` from the field while the
-runbook, P1 unit, host-policy test, and intended repeatable interface all use
-`--snapshot-peer`. The CLI now explicitly names singular `--snapshot-peer` and
-pins it with a command-schema test. No replay process or store mutation occurred;
-F1 remained ready and unaffected. Rebuild and D1 launch acceptance remain open.
-
-**Live F1 qualification exposed a finalist-starvation bug; the local correction
-is gated and awaits deployment.** After corrected recovery reached `/ready=200`,
-F1 held 257 peers and 87 compatible matches but repeatedly sustained-tested the
-same two slow finalists, rejecting 3.1-to-12.5-hour projections without finding a
-new fast source. `qualification_attempts` had put every short-probed peer on
-cooldown before selection; because a round exceeded the 60-second cooldown, the
-same short-rate leaders monopolized every subsequent round. Cooldown is now
-recorded only for finalists actually sustained-probed, so each failed round
-advances through alternatives. Success logs now record source, identity,
-conservative KB/s, projected seconds, actual duration, bytes, and BLAKE3. The
-30-minute qualification and 35-minute transfer ceilings are unchanged. Live
-rounds take about four minutes, so F1 also retries a failed finalist after 30
-minutes; the former one-minute retry expired before the next round and still
-allowed recent failures to recur too early. The
-52-test snapshot/bm-snap suite, focused clippy `-D warnings`, rustfmt, and diff
-hygiene pass; live fast-peer and further-rotation proof remain open.
-
-**F1 completed its first durable A→B snapshot rotation; restart recovery remains
-under correction before acceptance.** Exact `10d8786` acquired and checksummed
-full `439048421` (`118930472097` bytes, BLAKE3 `4d15fdb4…cfae`) plus incremental
-`439112934` on A, then published incremental `439115134` on B while retaining A.
-The durable pointer names B active and A retired; both metadata checksums parse,
-Jito and Alloy remain on their original PIDs with zero restarts, and bm-snap has
-no transfer failures. A restart correctly withheld readiness while rehashing the
-112-GiB active generation, but SIGINT during that startup hash still reached
-systemd's 90-second kill because recovery used an uninterruptible copy loop.
-Recovery now retains full BLAKE3 verification while checking cancellation between
-1-MiB reads. The 52 snapshot/bm-snap tests, focused clippy `-D warnings`, rustfmt,
-and diff hygiene pass. Corrected restart recovery, HTTP, further rotations, lease,
-isolation, and D1 acceptance remain open.
-
-**The first live F1 activation exposed and locally fixes ext4 mount-root cleanup;
-publication acceptance remains open.** Exact `ab4b12f` activated closure
-`/nix/store/0wmbwmy6hhy65pxy63yp5qycns5ryw34` with Jito and Alloy uninterrupted
-at zero restarts, bm-snap identity mode `0600`, `/health=200`, initial
-`/ready=503`, local metrics, source-restricted HTTP, and CRDS growth to 71 peers
-and 26 compatible matches. On each qualified acquisition attempt the unprivileged
-daemon tried to remove ext4's root-owned `lost+found`, exited with `EACCES`, and
-systemd restarted it; no archive was written or published. `clear_mount` now
-preserves only that filesystem-reserved entry while deleting ordinary stale files
-and directories. The first operator stop also showed that the unit's default
-SIGTERM bypassed bm-snap's SIGINT handler; after switching the unit to SIGINT, a
-second stop proved synchronous alias and speed qualification still ignored the
-exit flag and required systemd's 90-second kill. The daemon now threads
-cancellation through alias scanning, parallel short probes, and serial sustained
-qualification without changing bm's existing discovery API. The complete 52-test
-snapshot plus bm-snap suite, focused clippy `-D warnings`, rustfmt, and diff
-hygiene pass. The
-corrected closure still requires activation and the complete acquisition,
-rotation, reboot, isolation, and D1 sequence.
-
-**A standalone bm-snap Grafana operator dashboard is locally complete, with no
-deployment or live-acceptance claim.** It uses only the daemon's current metric
-surface to show scrape reachability, inferred publication readiness, active
-full/incremental slots, CRDS inventory and compatible matches, fast-source
-waiting, per-kind transfer activity/failures, publication events, and sampled
-inactive-mount runway. Panel descriptions explicitly preserve the distinctions
-that waiting is healthy policy enforcement, readiness is inferred from a durable
-active generation, and disk availability updates only at acquisition runway
-checks. Transfer throughput/ETA, HTTP serving load, generation leases, and
-publication age remain uninstrumented. Dashboard JSON parsing, metric-surface
-coverage, unique IDs, 24-column layout, and diff hygiene pass ->
-[dashboard](ops/grafana/bm-snap-dashboard.json).
-
-**F1 deployment preflight found and corrected a stale Nix cargo vendor hash
-before activation.** Exact `5296236` passed flake evaluation, but the first
-remote closure build failed closed before switching generations: the committed
-`cargoHash` did not match the dependency closure produced by `Cargo.lock`.
-`nix/packages/bm.nix` now pins the builder-reported hash; flake evaluation and
-diff hygiene pass. F1 remained on its prior closure with Jito and Alloy active
-at zero restarts, and `bm-snap` was not installed or started by the failed
-attempt. Live deployment acceptance remains open.
-
-**The F1 snapshot-cache implementation is locally complete but not yet deployed
-or live-accepted.** A standalone thread-based `bm-snap` keeps gossip alive,
-continuously refreshes an expanding CRDS RPC inventory, performs parallel short
-probes followed by serial sustained qualification, and refuses any source whose
-conservative projected archive transfer exceeds 30 minutes. It downloads exact
-full plus freshly re-resolved compatible incremental archives to the inactive
-A/B filesystem, records inline BLAKE3 digests, fsyncs checksummed generation
-metadata, atomically switches the current pointer, and serves active plus retired
-immutable filenames through a bounded blocking HTTP server; aliases name only the
-active generation and retired reuse waits for a 45-minute grace plus connection
-leases. Freshness is a relative ranking/replacement input, not a hard tip-gap gate,
-so the last complete generation remains available. `bm` independently seeks over
-its growing gossip population plus repeatable native `--snapshot-peer` URLs;
-30-minute seek expiry fails rather than relaxing the fast-source limit; active
-transfers have a 35-minute absolute ceiling under the default policy. P1's Nix
-closure adds F1 as one peer, F1 replaces the network-disabled placeholder with
-`bm-snap`, and local Alloy scrapes port 9101. Local gates pass 76 focused tests
-(39 snapshot, 25 bm, 12 bm-snap), all-target clippy `-D warnings`, rustfmt, Nix
-evaluation/host-policy derivation, dependency inspection, and diff hygiene.
-Darwin cannot execute the x86_64-linux Nix derivations; exact F1 install,
-acquisition, A/B rotation/reboot, HTTP, P1/D1 bootstrap, repair catch-up, and
-failure-isolation acceptance remain open. This transport/durability work does not
-close snapshot-trust P0-5.
-
-**NEXT SESSION — deploy and accept F1 snapshot caching.** Start from this branch's
-exact pushed revision and committed `flake.lock`. Build/activate F1 first; require
-`bm-snap`, Jito, and Alloy healthy with both generation mounts present, the new
-persistent bm-snap identity mode `0600`, `/health=200`, `/ready=503` before the
-first publication, and local `127.0.0.1:9101/metrics` visible to Alloy. Observe
-CRDS inventory growth and fast-source qualification; a wait with no qualified
-peer is healthy, while committing to a projected >30-minute transfer is a failure.
-Record the selected peer/rate/projection, full and re-resolved incremental names,
-download duration, BLAKE3/checksummed metadata, fsync/pointer publication, disk
-runway, and `/ready=200`. Then prove active aliases plus exact immutable files,
-complete one A→B rotation while an old exact-file request remains serviceable,
-reboot/recover, and repeat the missing/corrupt-retired isolation check without
-touching the active generation. Only after F1 passes, deploy the exact tracked
-source set to manual Debian D1 and run the first attended fresh bootstrap there,
-proving F1 is one ordinary qualified `--snapshot-peer`, the early-manifest Jito
-spool still starts, and steady repair advances catch-up. Keep P1 unchanged until
-D1 passes that sequence; P1 deployment is the subsequent production step.
-Preserve Jito/Alloy service continuity, do not claim P0-5 closure, and write
-immutable host evidence plus the status/changelog update in the deployment
-commit.
-
 **F1 regional infrastructure is commissioned and the sole Jito/application-
 metrics topology is live.** The flake declares NixOS P1 and F1 only; D1 remains
 manual Debian. Exact `e1f1b69` installed F1's UEFI two-disk/no-swap layout with
@@ -199,8 +94,9 @@ capture and rising P1 F1-only firewall/ingest counters prove both paths. P1 is
 bm-only with F1-only UDP 8001/TCP 9100 and no local bm scrape. D1 remains manual,
 has no Alloy, and retains F1-only nftables; its bm is intentionally stopped, so
 the central D1 bm target is down rather than accepted live. Missing-generation-B
-failure isolation and two F1 reboots pass with exact closure, mounts, zero swap,
-firewall, secrets, and all three services healthy at zero restarts ->
+failure isolation is historical cache evidence only. Two F1 reboots passed with
+the exact closure, zero swap, firewall, secrets, Jito, and Alloy healthy at zero
+restarts ->
 [commissioning report](docs/reports/2026-08-13-bm-eu-f1-commissioning.md).
 
 

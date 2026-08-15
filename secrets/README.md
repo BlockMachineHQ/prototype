@@ -10,7 +10,7 @@ repository-managed secret domain.
 
 `solana-identity.yaml` contains the approved Jito/P1 bm Solana identity as the
 `identity_json` scalar. sops-nix renders it only under `/run/secrets`,
-group-readable by P1's bm user or F1's Jito user, never by bm-snap. Never render it into
+group-readable by P1's bm user or F1's Jito user. Never render it into
 the Nix store or a persistent host path.
 
 D1 is intentionally independent: it is not a SOPS recipient, its persistent

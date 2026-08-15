@@ -21,8 +21,6 @@
     "/var/lib/blockmachine/ledger"
     "--snapshot-archives-dir"
     "/var/lib/blockmachine/snapshots"
-    "--snapshot-peer"
-    cfg.snapshotPeer
     "--shred-memory-bytes"
     "2147483648"
     "--shred-max-slots"
@@ -65,12 +63,6 @@ in {
     metricsBindAddress = lib.mkOption {
       type = lib.types.str;
       description = "Address on which bm exposes Prometheus metrics.";
-    };
-
-    snapshotPeer = lib.mkOption {
-      type = lib.types.str;
-      default = "http://159.195.49.63:8080";
-      description = "Additional native snapshot HTTP peer; gossip discovery remains independent.";
     };
 
     identitySecretFile = lib.mkOption {

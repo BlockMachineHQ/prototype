@@ -10,10 +10,10 @@ frontier cache), pulls the
 chain forward with UDP **repair**, and **replays** the resulting blocks through
 `solana-svm` — all in one process.
 
-The replay binary is `bm`. F1 also runs the standalone `bm-snap` cache daemon;
-both share snapshot discovery, fast-source qualification, transfer watchdog,
-and archive parsing in `lib/snapshot`, while each binary owns its lifecycle and
-policy. (The retired snapshot-free diagnostics `shred-probe` and `fork-probe`
+The replay binary is `bm`. The failed standalone `bm-snap` cache experiment is
+retired; snapshot discovery, fast-source qualification, the transfer watchdog,
+and archive parsing remain in `lib/snapshot` on bm's direct bootstrap path. (The
+retired snapshot-free diagnostics `shred-probe` and `fork-probe`
 were deleted with `lib/rpc` on the zero-RPC line — their design/results survive
 in `docs/design/reception-probe.md`.)
 
@@ -91,10 +91,13 @@ per-branch commits + state live in the **PROGRESS.md branch table**.
 - **`wip-frontier`** — local F0-F4 successor candidate from `wip-fast`: bounded
   RAM-only shred cache plus coherent FEC/readiness/repair integration. F5 host
   acceptance and the exact current status live in PROGRESS.md.
+- **`wip-next`** — active post-experiment design line from the F1/D1 operations
+  descendant of `wip-frontier`; it carries new decisions while the experiment
+  branches remain preserved inputs.
 
-`main` and `wip` remain the maintained lines. `wip-fast` must be integrated or
-explicitly archived when this throughput cut concludes. The retired modularization
-experiment is preserved as tag `archive/wip-mod`.
+`main` and `wip` remain the maintained baselines; new design work lands on
+`wip-next`. The retired modularization experiment is preserved as tag
+`archive/wip-mod`.
 
 The whole agave 4.1.2 stack builds from the `BlockMachineHQ/agave` fork via
 `[patch.crates-io]`; the `wip-frontier` protocol toolkit is pinned at
@@ -133,13 +136,13 @@ ContactInfo lack a gossip addr → phase 5 errors. Pass a real public `ip:port`
 The current Nuremberg Netcup topology is:
 
 - `bm-eu-p1` (`159.195.75.212`, user `bm`) — production, declarative NixOS.
-- `bm-eu-f1` (`159.195.49.63`, user `bm`) — regional fanout, snapshot cache,
-  and centralized bm-metrics scraper, declarative NixOS.
+- `bm-eu-f1` (`159.195.49.63`, user `bm`) — regional Jito fanout and centralized
+  bm-metrics scraper, declarative NixOS.
 - `bm-eu-d1` (`152.53.86.48`, user `bm`) — development, manual Debian.
 
 The repository-root flake declares P1 and F1 only. Every install and activation
 uses an exact Git revision and committed `flake.lock`, never a moving branch.
-P1 runs bm and Alloy; F1 runs Jito, bm-snap, and Alloy under systemd.
+P1 runs bm and Alloy; F1 runs Jito and Alloy under systemd.
 
 D1 deliberately has no NixOS output, repository-managed bm service, local Jito
 proxy, or access to P1's Solana identity. It builds an exact tracked source set
@@ -149,24 +152,15 @@ Alloy has been removed; F1 owns fleet application scraping. Send Ctrl-C and wait
 for bm's final checkpoint before rebooting or terminating D1. The complete runbook
 is [`docs/development/nixos-hosts.md`](docs/development/nixos-hosts.md).
 
-F1's `bm-snap` keeps gossip alive and continuously expands its CRDS-derived RPC
-inventory. Parallel short probes only shortlist sources; finalists qualify over
-serial sustained windows, and neither bm nor bm-snap commits when the conservative
-projected archive transfer exceeds 30 minutes. Active transfer permits two slow
-windows but has a 35-minute total ceiling under the default policy. Reaching bm's 30-minute seek
-deadline fails instead of relaxing that standard. F1 downloads to the inactive
-A/B filesystem, records inline BLAKE3 digests, fsyncs the complete pair and
-checksummed metadata, then atomically switches aliases. The retired generation
-remains available by immutable filename through the grace/connection-lease window
-before its disk can be wiped and reused. Freshness affects relative ranking and
-replacement urgency, but never deletes the only complete generation or imposes a
-hard tip-gap publication gate.
-
-P1 adds `http://159.195.49.63:8080` through repeatable `--snapshot-peer`; it is
-one native Agave-compatible source alongside independently discovered gossip RPC
-peers, not a control-plane dependency. bm still joins gossip, seeks across the
-expanding combined set, and preserves pure-pipe extract plus the early-manifest
-Jito spool. D1 may pass the same option manually.
+bm continuously expands its CRDS-derived snapshot inventory. Parallel short
+probes only shortlist sources; finalists qualify over serial sustained windows,
+and bm rejects a conservative projected archive transfer over 30 minutes. Active
+transfer permits two slow windows but has a 35-minute total ceiling under the
+default policy. Reaching bm's 30-minute seek deadline fails instead of relaxing
+that standard. After the full archive, bm re-resolves and qualifies the freshest
+compatible incremental within the remaining seek bound. Repeatable
+`--snapshot-peer` URLs remain available as source-neutral additions, but the fleet
+configures none by default and discovers gossip RPC peers directly.
 
 P1 and D1 are 32-GiB-class machines. The portable 4-GiB read-cache default remains in
 force; do not restore the historical host-specific 8-GiB override. Current `wip`
@@ -303,9 +297,6 @@ bin/
     src/metrics.rs       bm-binary metric names + the coarse bm_phase gauge.
                        (The snapshot-free shred-probe / fork-probe diagnostics were deleted with lib/rpc —
                        zero-RPC line; the old store-lt-check rocksdb-layout diagnostic was retired earlier.)
-  bm-snap/             F1 snapshot-cache daemon: continuous CRDS inventory, fast-only source qualification,
-                       durable A/B archive generations, and bounded blocking HTTP serving.
-
 lib/
   gossip/              Thin wrapper around solana_gossip ClusterInfo + GossipService.
   metrics/             Metrics backend for the `metrics` facade (NO tokio): atomic-registry Recorder + std-only

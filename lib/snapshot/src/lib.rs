@@ -15,9 +15,7 @@ pub use discover::{
     parse_incremental_snapshot_name, qualify_exact_incremental, qualify_freshest_incremental,
 };
 pub use fetch::{
-    ShortProbe, TransferReceipt, WatchdogReader, qualified_stream, short_probe_sources,
-    sustain_qualify, transfer_to_file, transfer_to_file_interruptible,
-    transfer_to_file_interruptible_receipt, transfer_to_file_receipt,
+    ShortProbe, WatchdogReader, qualified_stream, short_probe_sources, sustain_qualify,
 };
 pub use manifest::ManifestSeed;
 pub use stake_capture::{CaptureWriter, CapturedStakeAccount};
@@ -627,7 +625,7 @@ where
 
     let scatter = av::Store::init(&rows_dir, &accounts_dir, &db_dir)?;
     let writer = thread::Builder::new()
-        .name("bm-snap-scatter".into())
+        .name("bm-snapshot-scatter".into())
         .spawn(move || scatter.run(rx))?;
 
     // Run the feeder; on error, close the channel and join the scatter thread
@@ -790,6 +788,13 @@ mod tests {
         );
         assert!(SnapshotPeer::base_url("ftp://snap.example").is_err());
         assert!(SnapshotPeer::base_url("https://snap.example?a=b").is_err());
+    }
+
+    #[test]
+    fn default_policy_keeps_fast_source_deadlines_at_thirty_minutes() {
+        let policy = SnapshotPolicy::default();
+        assert_eq!(policy.seek_timeout, Duration::from_secs(30 * 60));
+        assert_eq!(policy.max_download_duration, Duration::from_secs(30 * 60));
     }
 
     #[test]

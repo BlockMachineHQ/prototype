@@ -104,7 +104,7 @@
     nixosConfigurations.bm-eu-f1 = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
       specialArgs = {
-        inherit inputs bmPackage jitoPackage;
+        inherit inputs jitoPackage;
       };
       modules = [
         disko.nixosModules.disko

@@ -32,7 +32,7 @@ const SORT_PARALLELISM: usize = 8;
 pub(super) fn finalize(rows_dir: &Path, db_dir: &Path) -> anyhow::Result<u64> {
     let pool = ThreadPoolBuilder::new()
         .num_threads(SORT_PARALLELISM)
-        .thread_name(|i| format!("bm-snap-merge-{i:02}"))
+        .thread_name(|i| format!("bm-snapshot-merge-{i:02}"))
         .build()
         .context("build merge thread pool")?;
 

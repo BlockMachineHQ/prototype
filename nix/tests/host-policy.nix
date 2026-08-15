@@ -20,8 +20,8 @@
       expr = builtins.hasAttr "jito-shredstream-proxy" f1Services && !(builtins.hasAttr "jito-shredstream-proxy" p1Services);
       expected = true;
     };
-    f1RunsSnapshotCache = {
-      expr = builtins.hasAttr "bm-snap" f1Services;
+    f1DoesNotRunSnapshotCache = {
+      expr = !(builtins.hasAttr "bm-snap" f1Services);
       expected = true;
     };
     f1UsesUefi = {
@@ -32,31 +32,14 @@
       expr = f1Config.disko.devices.disk.system.device;
       expected = "/dev/disk/by-path/virtio-pci-0000:00:10.0";
     };
-    f1UsesStableGenerationBDisk = {
-      expr = f1Config.disko.devices.disk.generation-b.device;
-      expected = "/dev/disk/by-path/virtio-pci-0000:00:11.0";
-    };
     f1HasNoSwap = {
       expr = f1Config.swapDevices;
       expected = [];
     };
-    f1GenerationMountsAreIndependent = {
+    f1HasNoSnapshotMounts = {
       expr =
-        f1Config.fileSystems."/var/lib/bm-fanout/snapshots/a".device
-        != f1Config.fileSystems."/var/lib/bm-fanout/snapshots/b".device;
-      expected = true;
-    };
-    f1SnapshotCacheRequiresBothMounts = {
-      expr = f1Services.bm-snap.unitConfig.RequiresMountsFor;
-      expected = [
-        "/var/lib/bm-fanout/snapshots/a"
-        "/var/lib/bm-fanout/snapshots/b"
-      ];
-    };
-    f1SnapshotCacheHasIpNetwork = {
-      expr =
-        builtins.elem "AF_INET" f1Services.bm-snap.serviceConfig.RestrictAddressFamilies
-        && !(f1Services.bm-snap.serviceConfig ? IPAddressDeny);
+        !(f1Config.fileSystems ? "/var/lib/bm-fanout/snapshots/a")
+        && !(f1Config.fileSystems ? "/var/lib/bm-fanout/snapshots/b");
       expected = true;
     };
     f1JitoOwnsOnlyIdentitySecret = {
@@ -64,7 +47,7 @@
         f1Config.sops.secrets.jito_identity.group
         == "jito-shredstream"
         && f1Config.sops.secrets.jito_identity.mode == "0440"
-        && !(builtins.elem "jito-shredstream" f1Config.users.users.bm-fanout.extraGroups);
+        && !(builtins.hasAttr "bm-fanout" f1Config.users.users);
       expected = true;
     };
     f1JitoForwardsToP1AndD1 = {
@@ -75,21 +58,16 @@
       expr = builtins.all (ip: lib.hasInfix "-s ${ip} --dport 8000" f1Firewall) expectedJitoSourceIps;
       expected = true;
     };
-    f1ReservesSnapshotHttpOnlyForFleet = {
+    f1ExposesNoSnapshotPorts = {
       expr =
-        lib.hasInfix "-s 159.195.75.212 --dport 8080" f1Firewall
-        && lib.hasInfix "-s 152.53.86.48 --dport 8080" f1Firewall
+        !(lib.hasInfix "--dport 8080" f1Firewall)
+        && !(lib.hasInfix "--dport 8002" f1Firewall)
         && !(builtins.elem 8080 f1Config.networking.firewall.allowedTCPPorts);
       expected = true;
     };
     f1ScrapesP1AndD1 = {
       expr = f1Config.blockmachine.alloy.scrapeTargets;
       expected = [
-        {
-          address = "127.0.0.1:9101";
-          instance = "bm-eu-f1-snap";
-          environment = "production";
-        }
         {
           address = "159.195.75.212:9100";
           instance = "bm-eu-p1";
@@ -112,8 +90,8 @@
         && lib.hasInfix "--metrics-bind 159.195.75.212:9100" p1Services.bm.serviceConfig.ExecStart;
       expected = true;
     };
-    p1AddsF1AsSnapshotPeer = {
-      expr = lib.hasInfix "--snapshot-peer http://159.195.49.63:8080" p1Services.bm.serviceConfig.ExecStart;
+    p1UsesGossipSnapshotDiscoveryByDefault = {
+      expr = !(lib.hasInfix "--snapshot-peer" p1Services.bm.serviceConfig.ExecStart);
       expected = true;
     };
     p1TrustsOnlyF1ForJitoAndMetrics = {

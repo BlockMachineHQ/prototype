@@ -287,7 +287,7 @@ The whole reason `bm-desh` / future `bm-replay` lands in single-digit GB is that
 |---|---|---|
 | AccountsIndex (primary) | 50–60GB | **None.** `AccountStore` holds only watched-tx-touched accounts (<1GB). |
 | Secondary indexes | 30–60GB | **None.** Never built. |
-| AppendVec page cache | 30–80GB | **Offloaded to `bm-snap`** (separate process). Replay only holds resident copies of touched accounts. |
+| AppendVec page cache | 30–80GB | **Bounded by bm's mmap base access pattern and the host page cache.** The retired standalone cache did not own replay's extracted base. |
 | Accounts write cache | 5–20GB | **None.** No flush pipeline; in-memory writes are the durable form. |
 | BankForks + Bank caches | 5–10GB | **None.** No Bank, no fork tracking. `SingleForkGraph` returns `Unknown`. |
 | StatusCache (sig dedup) | 3–6GB | **None.** We sigverify shreds (small LRU) but don't dedup banked txs. |
@@ -314,6 +314,6 @@ In rough order of impact:
 1. **Keep or drop the dirty-write set.** Keep → safe Mode B, 3–7GB. Drop → closed-system Mode B with documented divergence cases, 1–2GB. This is the biggest single decision.
 2. **Re-snapshot cadence.** Every few hours holds the dirty set under 1GB; full-epoch runs reach 3GB. Cheap lever if reset is cheap.
 3. **Filter scope.** A 5-pool CLOB filter vs. a 50-program "watch all DEXes" filter changes the JIT cache (0.2GB → 1GB) and the `AccountStore` (0.05GB → 1GB+). Not the dominant cost but observable.
-4. **Whether `bm-snap` lives on the same box.** The 25GB snapshot pubkey index is the elephant. Co-locate → ~30GB combined. Split across two machines → replay box runs in 8GB.
+4. **Snapshot-base residency.** bm maps the extracted append-vec base directly; workload locality and kernel reclaim determine resident pages. The retired `bm-snap` experiment is not part of this memory boundary.
 
 The structural choice that wasn't a lever, just a decision: **no Bank, no AccountsDb, no blockstore**. That's where 80% of agave's RAM lives, and we don't pay any of it.

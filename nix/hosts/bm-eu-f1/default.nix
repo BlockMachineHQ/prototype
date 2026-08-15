@@ -4,28 +4,49 @@
     ../../modules/netcup-kvm.nix
     ../../modules/alloy.nix
     ../../modules/fanout-runtime.nix
-    ../../storage/two-disk-uefi-ext4.nix
     ../../roles/bm-production.nix
     ./networking.nix
   ];
 
   networking.hostName = "bm-eu-f1";
 
-  blockmachine.storage.twoDiskUefiExt4 = {
-    enable = true;
-    systemDevice = "/dev/disk/by-path/virtio-pci-0000:00:10.0";
-    generationBDevice = "/dev/disk/by-path/virtio-pci-0000:00:11.0";
+  boot.loader.systemd-boot.enable = true;
+  boot.loader.efi.canTouchEfiVariables = true;
+
+  disko.devices.disk.system = {
+    type = "disk";
+    device = "/dev/disk/by-path/virtio-pci-0000:00:10.0";
+    content = {
+      type = "gpt";
+      partitions = {
+        esp = {
+          size = "1G";
+          type = "EF00";
+          content = {
+            type = "filesystem";
+            format = "vfat";
+            mountpoint = "/boot";
+            mountOptions = ["umask=0077"];
+          };
+        };
+        root = {
+          size = "100%";
+          content = {
+            type = "filesystem";
+            format = "ext4";
+            extraArgs = ["-m" "1" "-L" "bm-f1-root"];
+            mountpoint = "/";
+            mountOptions = ["noatime"];
+          };
+        };
+      };
+    };
   };
 
   blockmachine.alloy = {
     enable = true;
     secretFile = ../../../secrets/alloy.yaml;
     scrapeTargets = [
-      {
-        address = "127.0.0.1:9101";
-        instance = "bm-eu-f1-snap";
-        environment = "production";
-      }
       {
         address = "159.195.75.212:9100";
         instance = "bm-eu-p1";

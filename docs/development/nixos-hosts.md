@@ -43,8 +43,7 @@ the operator recovery key and P1/F1's preserved SSH host keys. Never put plainte
 credentials in Git, Nix expressions, command arguments, or shell history.
 
 The NixOS modules materialize runtime-only files under `/run`. The Solana
-identity is group-readable only by P1 bm or F1 Jito; bm-snap generates and
-durably keeps its own independent identity under `/var/lib/bm-fanout`.
+identity is group-readable only by P1 bm or F1 Jito.
 Rotation is an encrypted secret update followed by an exact P1 deployment;
 never copy the plaintext keypair onto P1.
 
@@ -98,55 +97,26 @@ transitional and provides no ingress continuity beyond that date.
 
 ## Commission F1
 
-F1 is UEFI with two independent VirtIO disks. Netcup exposes no serial-backed
-`by-id` entries, so the declaration pins stable PCI paths and installation must
-verify their capacities immediately before erase:
+F1 is a UEFI NixOS host dedicated to Jito fanout and Alloy. Netcup exposes no
+serial-backed `by-id` entry for the system disk, so the declaration pins
+`/dev/disk/by-path/virtio-pci-0000:00:10.0`. A fresh install erases that disk and
+creates a 1-GiB ESP plus one ext4 root filesystem with no swap. No second disk or
+snapshot filesystem is declared.
 
-| Device | Capacity | Layout |
-|---|---:|---|
-| `/dev/disk/by-path/virtio-pci-0000:00:10.0` | 256 GiB | 1-GiB ESP, 32-GiB root, remainder generation A |
-| `/dev/disk/by-path/virtio-pci-0000:00:11.0` | 192 GiB | generation B |
+The retired snapshot-cache experiment was commissioned with a 32-GiB root and
+two additional cache partitions. Switching to the current closure stops
+declaring those cache mounts but does not repartition, erase, or enlarge the
+running host. Detaching the old second disk, deleting cache data, or expanding
+the existing root requires a separate explicit destructive operation. A future
+`nixos-anywhere` reinstall uses the current single-disk layout.
 
-Both generation filesystems are independent ext4 mounts under
-`/var/lib/bm-fanout/snapshots/{a,b}` with no RAID, LVM, or swap. Missing data
-does not block recovery boot, but `bm-snap.service` requires both mounts.
+Before activation require healthy Jito and Alloy. After activation verify that
+`bm-snap.service`, TCP `8080`, UDP `8002`, the local `9101` scrape target, and
+`/var/lib/bm-fanout/snapshots/{a,b}` mounts are absent while Jito still receives
+on source-restricted UDP `8000`, forwards to P1/D1, and Alloy still scrapes both
+bm targets.
 
-`bm-snap` continuously expands its gossip-derived snapshot inventory and waits
-for a sustained-fast source; it never degrades to a peer projected to exceed the
-30-minute archive limit. A complete generation is downloaded to the inactive
-mount, BLAKE3-recorded and fsynced, then atomically published on fleet-only TCP
-`8080`. The old generation remains available by immutable filename for at least
-45 minutes and while an HTTP handler still leases it. `/health` proves the daemon
-is live; `/ready` requires a published pair. F1 Alloy scrapes daemon metrics from
-`127.0.0.1:9101`.
-
-For the first deployment, activate F1 before changing either replay host.
-Acceptance order is:
-
-1. Confirm both mounts, zero swap, and healthy Jito/Alloy before changing the
-   snapshot service.
-2. Activate the exact revision and verify `bm-snap.service`, `/health`, the
-   initially not-ready `/ready`, identity mode `0600`, and local metrics.
-3. Observe expanding inventory and fast-only qualification through one complete
-   A publication; archive the selected source, projected/actual duration, names,
-   lengths, digests, generation metadata, pointer, and available disk bytes.
-4. Verify aliases and immutable GET/HEAD, then complete A→B rotation while the
-   retired generation remains available through grace and an open connection.
-5. Reboot F1 and prove active recovery. Repeat retired-generation loss/corruption
-   isolation only against the retired mount; never damage the sole active copy.
-6. Synchronize the exact tracked source set to manual Debian D1, build the locked
-   release binary, and perform the first attended fresh bootstrap there. Require
-   selection evidence showing F1 competed as a normal `--snapshot-peer`, plus
-   early Jito spool startup, handoff, and repair-driven replay advancement.
-7. Keep P1 on its current closure until D1 passes. Deploy P1 only as the
-   subsequent production acceptance step.
-
-Waiting for a qualified source is expected and preferable to a multi-hour
-download. A source projected above 30 minutes must not begin transferring; a
-committed transfer may survive brief slow windows but must stop at the default
-35-minute total ceiling.
-
-The install erases both disks. Verify SSH fingerprint
+The install erases the declared system disk. Verify SSH fingerprint
 `SHA256:opb+MEeMZusZuLP/LZvmqj6b6KLmx/d8LEbol6m7YtU`, then run:
 
 ```sh
@@ -219,7 +189,6 @@ RUST_LOG=info target/release/bm \
   --gossip-host 152.53.86.48:8002 \
   --ingress jito \
   --jito-bind 152.53.86.48:8001 \
-  --snapshot-peer http://159.195.49.63:8080 \
   --repair-port 9001 \
   --read-cache-bytes 4294967296 \
   --metrics-bind 152.53.86.48:9100
