@@ -85,6 +85,22 @@ fn init_tracing() {
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = dotenvy::dotenv();
     init_tracing();
+
+    // Install process signals before parsing or bootstrap so systemd stop and
+    // operator interrupts reach every lifecycle phase. Bootstrap workers share
+    // `exit`; the channel retains the signal until the replay join/persist path
+    // is ready to consume it.
+    let exit = Arc::new(AtomicBool::new(false));
+    let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+    let signal_exit = exit.clone();
+    ctrlc::set_handler(move || {
+        signal_exit.store(true, Ordering::Relaxed);
+        let _ = shutdown_tx.send(());
+    })
+    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+        format!("install process signal handler: {e}").into()
+    })?;
+
     tracing::info!(
         allocator = if cfg!(all(
             feature = "jemalloc",
@@ -163,11 +179,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // AccountsStore's inner db lock cannot cover the fresh-bootstrap gap because
     // extraction replaces db/ after dropping the empty probe.
     let _store_lifecycle_lock = bm_snapshot::lock_store_lifecycle(&extract_dir)?;
-
-    // Shared shutdown flag — created up front so the parallel-bootstrap spool
-    // threads (started during the snapshot download) and the post-store replay
-    // threads observe the same flag.
-    let exit = Arc::new(AtomicBool::new(false));
 
     // ---- Phase 1: snapshot acquisition (reuse / unpack / fetch+unpack).
     //
@@ -593,15 +604,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     drop(overlay_store);
 
-    // ---- Block until ctrl-c or an orderly/fatal replay halt.
-    let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
-    ctrlc::set_handler(move || {
-        let _ = shutdown_tx.send(());
-    })
-    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-        format!("install ctrl-c handler: {e}").into()
-    })?;
-    // Wake on ctrl-c OR the feed flipping `exit` on a fatal divergence — polling
+    // ---- Block until a process signal or an orderly/fatal replay halt.
+    // Wake on a signal OR the feed flipping `exit` on a fatal divergence — polling
     // `exit` so a fatal halt routes through THIS graceful shutdown (drain flush
     // worker + persist) instead of a raw process::exit that would discard the
     // run's replay progress.
@@ -609,7 +613,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     loop {
         match shutdown_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(()) => {
-                tracing::info!("ctrl-c received, shutting down");
+                tracing::info!("process signal received, shutting down");
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
