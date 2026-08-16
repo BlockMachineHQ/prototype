@@ -28,7 +28,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crossbeam_epoch as epoch;
 use memmap2::{MmapMut, MmapOptions};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Serialize, Serializer};
 use solana_pubkey::Pubkey;
 
 use crate::base::SHARD_COUNT;
@@ -518,6 +519,36 @@ pub(crate) struct DeltaSnapshot {
     extra_len: i64,
 }
 
+/// Borrowed write-side snapshot. Index entries are serialized directly from
+/// held shard guards, avoiding a second full copy of the in-memory index.
+#[derive(Serialize)]
+pub(crate) struct DeltaSnapshotRef<'a> {
+    segments: Vec<SegMeta>,
+    index: DeltaIndexRef<'a>,
+    next_id: u32,
+    extra_len: i64,
+}
+
+struct DeltaIndexRef<'a> {
+    guards: Vec<std::sync::RwLockReadGuard<'a, HashMap<[u8; 32], Loc>>>,
+    len: usize,
+}
+
+impl Serialize for DeltaIndexRef<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut sequence = serializer.serialize_seq(Some(self.len))?;
+        for guard in &self.guards {
+            for entry in guard.iter() {
+                sequence.serialize_element(&entry)?;
+            }
+        }
+        sequence.end()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct SegMeta {
     id: u32,
@@ -787,15 +818,6 @@ impl Delta {
         out
     }
 
-    /// `Some(true)` live, `Some(false)` tombstoned, `None` absent from the delta.
-    pub(crate) fn peek_present(&self, pubkey: &[u8; 32]) -> Option<bool> {
-        match self.index[pubkey[0] as usize].read().unwrap().get(pubkey) {
-            Some(Loc::Live { .. }) => Some(true),
-            Some(Loc::Tomb) => Some(false),
-            None => None,
-        }
-    }
-
     /// Free `old`'s slot after its index entry has been repointed/tombstoned.
     /// Slab slots are returned to the free-list only after reader quiescence
     /// (epoch-deferred); dedicated/drained segments are unlinked synchronously.
@@ -919,6 +941,7 @@ impl Delta {
 
     /// Tombstone `pubkey` (delete). The caller only calls this for a currently
     /// resolvable account.
+    #[cfg(test)]
     pub(crate) fn tombstone(&self, pubkey: &[u8; 32]) {
         let prev = self.index[pubkey[0] as usize]
             .write()
@@ -927,6 +950,26 @@ impl Delta {
         if let Some(prev) = prev {
             self.pin_old_generation(prev);
         }
+    }
+
+    /// Delete a key from the current index. A tombstone is retained only when
+    /// the immutable base contains the key and must remain shadowed. Returns the
+    /// prior delta state (`Some(true)` live, `Some(false)` tombstone, `None`
+    /// absent) for the caller's exact length bookkeeping.
+    pub(crate) fn delete(&self, pubkey: &[u8; 32], retain_tombstone: bool) -> Option<bool> {
+        let prev = {
+            let mut shard = self.index[pubkey[0] as usize].write().unwrap();
+            if retain_tombstone {
+                shard.insert(*pubkey, Loc::Tomb)
+            } else {
+                shard.remove(pubkey)
+            }
+        };
+        let was_live = prev.as_ref().map(|loc| matches!(loc, Loc::Live { .. }));
+        if let Some(prev) = prev {
+            self.pin_old_generation(prev);
+        }
+        was_live
     }
 
     pub(crate) fn get(&self, pubkey: &Pubkey) -> Result<Lookup> {
@@ -959,6 +1002,7 @@ impl Delta {
             })?;
             let view = AccountView {
                 pubkey: *pubkey,
+                modification_slot: rec.modification_slot,
                 lamports: rec.lamports,
                 rent_epoch: rec.rent_epoch,
                 owner: Pubkey::new_from_array(rec.owner),
@@ -1004,6 +1048,7 @@ impl Delta {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> DeltaSnapshot {
         let mut index = Vec::new();
         let mut referenced_segments = HashSet::new();
@@ -1042,6 +1087,45 @@ impl Delta {
             extra_len: self.extra_len.load(Ordering::Relaxed),
         }
     }
+
+    pub(crate) fn snapshot_ref(&self) -> DeltaSnapshotRef<'_> {
+        let guards: Vec<_> = self
+            .index
+            .iter()
+            .map(|shard| shard.read().unwrap())
+            .collect();
+        let len = guards.iter().map(|guard| guard.len()).sum();
+        let referenced_segments: HashSet<u32> = guards
+            .iter()
+            .flat_map(|guard| guard.values())
+            .filter_map(|loc| match loc {
+                Loc::Live { seg, .. } => Some(*seg),
+                Loc::Tomb => None,
+            })
+            .collect();
+        let (segments, next_id) = {
+            let state = self.alloc.lock().unwrap();
+            let segments = referenced_segments
+                .iter()
+                .map(|id| {
+                    let info = state.segs.get(id).expect("index segment present");
+                    SegMeta {
+                        id: *id,
+                        capacity: info.capacity,
+                        class: info.class,
+                        slot_size: info.slot_size,
+                    }
+                })
+                .collect();
+            (segments, state.next_id)
+        };
+        DeltaSnapshotRef {
+            segments,
+            index: DeltaIndexRef { guards, len },
+            next_id,
+            extra_len: self.extra_len.load(Ordering::Relaxed),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1055,7 +1139,15 @@ mod tests {
 
     fn record(byte: u8, len: usize) -> Vec<u8> {
         let mut out = Vec::new();
-        encode::write_record(&mut out, 1, 0, &[byte; 32], false, &vec![byte; len]);
+        encode::write_record(
+            &mut out,
+            byte as u64,
+            1,
+            0,
+            &[byte; 32],
+            false,
+            &vec![byte; len],
+        );
         out
     }
 

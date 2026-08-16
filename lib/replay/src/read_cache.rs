@@ -41,6 +41,7 @@ use rand::rngs::SmallRng;
 use rand::seq::IteratorRandom;
 use rand::{Rng, SeedableRng};
 use solana_account::{AccountSharedData, ReadableAccount};
+use solana_clock::Slot;
 use solana_pubkey::Pubkey;
 
 /// Number of cache shards (power of two). Far below agave's 65 536 because bm's
@@ -59,6 +60,7 @@ const EVICT_SAMPLE_SIZE: usize = 8;
 
 struct CacheEntry {
     account: AccountSharedData,
+    modification_slot: Slot,
     /// ns since cache start; the LRU key for sampled eviction.
     last_update_time: AtomicU64,
 }
@@ -138,7 +140,7 @@ impl ReadCache {
 
     /// Look up `pubkey`. On a hit, refresh its LRU timestamp and return an
     /// Arc-clone of the account (no re-deserialize); on a miss, return `None`.
-    pub fn load(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
+    pub fn load(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
         let shard = self.inner.shard(pubkey).lock().unwrap();
         match shard.get(pubkey) {
             Some(entry) => {
@@ -146,9 +148,10 @@ impl ReadCache {
                     .last_update_time
                     .store(self.inner.timestamp(), Ordering::Relaxed);
                 let account = entry.account.clone();
+                let modification_slot = entry.modification_slot;
                 drop(shard);
                 self.inner.hits.fetch_add(1, Ordering::Relaxed);
-                Some(account)
+                Some((account, modification_slot))
             }
             None => {
                 drop(shard);
@@ -159,7 +162,7 @@ impl ReadCache {
     }
 
     /// Populate (or refresh) `pubkey`'s cached value, updating the byte budget.
-    pub fn store(&self, pubkey: Pubkey, account: AccountSharedData) {
+    pub fn store(&self, pubkey: Pubkey, account: AccountSharedData, modification_slot: Slot) {
         let new_size = account_size(&account);
         let ts = self.inner.timestamp();
         let mut shard = self.inner.shard(&pubkey).lock().unwrap();
@@ -170,6 +173,7 @@ impl ReadCache {
             pubkey,
             CacheEntry {
                 account,
+                modification_slot,
                 last_update_time: AtomicU64::new(ts),
             },
         );
@@ -301,8 +305,9 @@ mod tests {
         let cache = ReadCache::new(1 << 20);
         let pk = Pubkey::new_unique();
         assert!(cache.load(&pk).is_none());
-        cache.store(pk, account(10, b"hello"));
-        let got = cache.load(&pk).expect("hit after store");
+        cache.store(pk, account(10, b"hello"), 42);
+        let (got, slot) = cache.load(&pk).expect("hit after store");
+        assert_eq!(slot, 42);
         assert_eq!(got.lamports(), 10);
         assert_eq!(got.data(), b"hello");
         cache.remove(&pk);
@@ -316,9 +321,9 @@ mod tests {
     fn store_overwrite_tracks_size_delta() {
         let cache = ReadCache::new(1 << 20);
         let pk = Pubkey::new_unique();
-        cache.store(pk, account(1, b"short"));
+        cache.store(pk, account(1, b"short"), 1);
         let size_short = cache.inner.data_size.load(Ordering::Relaxed);
-        cache.store(pk, account(1, b"a much longer payload"));
+        cache.store(pk, account(1, b"a much longer payload"), 2);
         let size_long = cache.inner.data_size.load(Ordering::Relaxed);
         assert!(size_long > size_short, "overwrite must grow the budget");
         cache.remove(&pk);
