@@ -69,20 +69,24 @@ archive counts/base alignment, expose temporary/directory bytes, and cover the
 exact 250-GB runway plus host pressure. Dashboard JSON/layout and live-compatible
 PromQL validation pass; all-system flake and host-policy evaluation pass. The
 dashboard is published from the matching 24-panel repository artifact. Exact
-`593cac4` built on P1 and activated on A1 without changing Agave PID `3481`, its
-12:34:20 UTC active timestamp, or zero restart count; the first collector run
-exposed that Agave retains the bootstrap full under `snapshots/remote/`, while
-the latest-file scan was root-only. The local correction makes archive discovery
-recursive to match the already-recursive retention accounting; its exact closure
-is not yet activated. This work deliberately does not promote an RPC
-advertisement into transfer or restart evidence ->
+`593cac4` first built on P1 and activated on A1 without changing Agave PID `3481`,
+its 12:34:20 UTC active timestamp, or zero restart count; that run exposed that
+Agave retains the bootstrap full under `snapshots/remote/`, while the latest-file
+scan was root-only. Exact corrective `58ecb65` then built as closure
+`/nix/store/mn8sqy8xi81hc9gjc4d1i3njfszhid4x-nixos-system-bm-eu-a1-26.05.20260806.445d861`
+and activated with the same unchanged Agave PID/timestamp/restart proof. All 11
+new series reached Grafana: RPC and snapshot-RPC availability/health are 1,
+slots-behind is 0, advertised and local archives agree, retention is one full plus
+two incrementals, the incremental base matches full `439649407`, and the
+fail-closed provider-readiness panel transitioned to 1. This closes metrics
+synchronization and initial local snapshot-job health only; it deliberately does
+not promote local/RPC evidence into transfer or restart-reuse acceptance ->
 [dashboard artifact](ops/grafana/a1-snapshot-provider-dashboard.json),
 [live dashboard](https://keenrocket2582.grafana.net/d/bm-a1-snapshot-provider).
-Catch-up, stable
-snapshot production/retention, restart reuse, memory/disk peaks, and qualified
-clean-host P1/D1 transfers remain open. The source-restricted P1/D1 RPC surface
-is now reachable without installing a watcher or starting bm; exact activation
-provenance and transfer evidence remain pending ->
+Caught-up health and initial production/retention are observed; sustained
+production, restart reuse, memory/disk peaks, and qualified clean-host P1/D1
+transfers remain open. The source-restricted P1/D1 RPC surface is reachable
+without installing a watcher or starting bm; transfer evidence remains pending ->
 [commissioning](docs/reports/2026-08-16-bm-eu-a1-commissioning.md),
 [initial start](docs/reports/2026-08-16-bm-eu-a1-initial-start.md).
 
