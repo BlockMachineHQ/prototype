@@ -55,11 +55,30 @@ activation exposed and then corrected `fs.nr_open=1,000,000` below Nix 2.34's
 `ebe5c68` then activated at 12:34 UTC: both preflights passed, gossip reached
 about 2,984 nodes, TVU bound exactly UDP 8002, F1-only counters advanced with
 zero Jito forward failures, and the service remained restart-free while its
-snapshot retry grew to 4.2 GiB. RPC remains unavailable during bootstrap. Full
-download/unpack, catch-up, snapshot production/retention, restart reuse,
-memory/disk peaks, and qualified clean-host P1/D1 transfers remain open. The next
-closure adds D1 to the source-restricted RPC clients without installing a watcher
-or starting bm; activation and transfer evidence remain pending ->
+snapshot retry grew to 4.2 GiB. The 109.8-GB full and 311-MB incremental bootstrap
+downloads later completed, account loading grew disk use, and private RPC 8897
+became reachable from both P1 and D1. At the recorded transition A1 returned slot
+`439669547`, `getHighestSnapshotSlot` advertised full `439649407` plus incremental
+`439667607`, and `getHealth` reported 6,583 slots behind with the latest minute
+closing 15 slots; this is operational RPC, not caught-up provider acceptance.
+
+A dedicated importable A1 provider-acceptance dashboard and an unactivated
+textfile-collector extension now separate endpoint availability from catch-up
+health, export slots-behind and RPC-advertised snapshots, cross-check retained
+archive counts/base alignment, expose temporary/directory bytes, and cover the
+exact 250-GB runway plus host pressure. Dashboard JSON/layout and live-compatible
+PromQL validation pass; all-system flake and host-policy evaluation pass. The
+dashboard is published from the matching 24-panel repository artifact, while the
+Linux closure was not built on the aarch64-darwin operator host and the new
+metrics are not deployed. It deliberately does not promote an RPC advertisement
+into transfer or restart evidence ->
+[dashboard artifact](ops/grafana/a1-snapshot-provider-dashboard.json),
+[live dashboard](https://keenrocket2582.grafana.net/d/bm-a1-snapshot-provider).
+Catch-up, stable
+snapshot production/retention, restart reuse, memory/disk peaks, and qualified
+clean-host P1/D1 transfers remain open. The source-restricted P1/D1 RPC surface
+is now reachable without installing a watcher or starting bm; exact activation
+provenance and transfer evidence remain pending ->
 [commissioning](docs/reports/2026-08-16-bm-eu-a1-commissioning.md),
 [initial start](docs/reports/2026-08-16-bm-eu-a1-initial-start.md).
 
