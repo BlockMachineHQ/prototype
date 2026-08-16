@@ -226,6 +226,7 @@
     a1RpcAndMetricsAreSourceRestricted = {
       expr =
         lib.hasInfix "-p tcp -s 159.195.75.212 --dport 8897" a1Firewall
+        && lib.hasInfix "-p tcp -s 152.53.86.48 --dport 8897" a1Firewall
         && lib.hasInfix "-p tcp -s 159.195.49.63 --dport 9100" a1Firewall
         && !(builtins.elem 8897 a1Config.networking.firewall.allowedTCPPorts)
         && !(builtins.elem 8898 a1Config.networking.firewall.allowedTCPPorts)

@@ -67,7 +67,10 @@
     identitySecretFile = ../../../secrets/agave-identity-a1.yaml;
     identityPubkey = "8vBnxc1L8wezQ2vs8V2tuZ1ZhZeLSiiHMNxD8ZQdfDUv";
     shredSourceIpv4 = "159.195.49.63";
-    rpcSourceIpv4 = "159.195.75.212";
+    rpcSourceIpv4s = [
+      "159.195.75.212"
+      "152.53.86.48"
+    ];
     metricsSourceIpv4 = "159.195.49.63";
   };
 }

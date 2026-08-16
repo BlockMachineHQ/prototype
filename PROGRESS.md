@@ -43,7 +43,7 @@ stock `agave-validator` binary from upstream `v4.2.1 @ c4b48df` with Rust 1.96.1
 and fixed source/vendor hashes. A1 is declared as UEFI, one stable 2-TB disk,
 1-GiB ESP, 32-GiB swap, ext4/noatime root, static dual-stack networking, an
 independent SOPS identity with a fail-closed decrypted-pubkey preflight, F1-only
-TVU UDP 8002, P1-only private RPC 8897, and F1-only node-exporter 9100. The first
+TVU UDP 8002, P1/D1-only private RPC 8897, and F1-only node-exporter 9100. The first
 closure had `allowStart=false` and `RefuseManualStart=true`. Exact `b0ea1b0`
 activated safe P1 and F1 closures, erased A1's verified sole 2-TB disk, preserved
 its host key, decrypted and exact-pubkey-checked its independent identity, and
@@ -57,7 +57,9 @@ about 2,984 nodes, TVU bound exactly UDP 8002, F1-only counters advanced with
 zero Jito forward failures, and the service remained restart-free while its
 snapshot retry grew to 4.2 GiB. RPC remains unavailable during bootstrap. Full
 download/unpack, catch-up, snapshot production/retention, restart reuse,
-memory/disk peaks, and a qualified P1 transfer remain open ->
+memory/disk peaks, and qualified clean-host P1/D1 transfers remain open. The next
+closure adds D1 to the source-restricted RPC clients without installing a watcher
+or starting bm; activation and transfer evidence remain pending ->
 [commissioning](docs/reports/2026-08-16-bm-eu-a1-commissioning.md),
 [initial start](docs/reports/2026-08-16-bm-eu-a1-initial-start.md).
 

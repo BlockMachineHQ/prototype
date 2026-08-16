@@ -213,7 +213,7 @@ A1's public/restricted surface is:
 | TCP 22 | key-only SSH |
 | UDP 8001 | public Agave gossip |
 | UDP 8002 | TVU receive, accepted only from F1 `159.195.49.63` |
-| TCP 8897 | private RPC/snapshot HTTP, accepted only from P1 `159.195.75.212` |
+| TCP 8897 | private RPC/snapshot HTTP, accepted only from P1 `159.195.75.212` and D1 `152.53.86.48` |
 | TCP 9100 | node-exporter, accepted only from F1 |
 | TCP 8898 and UDP 8003-8031 | bound internally as needed but not publicly accepted |
 
@@ -246,13 +246,14 @@ closure, IPv4/IPv6, firmware and filesystem state, swap, firewall/listeners,
 TVU source, tip distance, RPC health, memory/swap peaks, snapshot slots and
 retention, restart reuse, F1 scrape continuity, and P1 transfer performance.
 
-After A1 has produced a new full snapshot and passed provider acceptance, stage
-one attributed P1 qualification with the persistent explicit peer
-`http://152.53.162.73:8897` plus one-time `--snapshot-peer-only` and
-`--fresh-snapshot`. Require a projected full transfer below 30 minutes and actual
-completion below bm's 35-minute watchdog. Clean-stop P1, remove both one-time
-flags, retain only the explicit peer, restart, and prove the store is reused
-without another acquisition.
+After A1 has produced a new full and incremental snapshot, keep bm stopped and
+measure the provider independently from P1 and D1. Run serialized bounded HTTP
+transfers of `/snapshot.tar.bz2` and `/incremental-snapshot.tar.bz2` to
+`/dev/null`; record each archive size, sampled bytes, sustained rate, projected
+duration, and whether the full projection satisfies bm's 30-minute qualification
+ceiling and 35-minute active-transfer watchdog. This is a network-only bootstrap
+estimate: extraction, base-index construction, and store-open time remain
+unmeasured. Do not populate either host's bm ledger during provider acceptance.
 
 ## Commission P1
 

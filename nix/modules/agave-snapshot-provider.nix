@@ -28,6 +28,16 @@
     "CakcnaRDHka2gXyfbEd2d3xsvkJkqsLw2akB3zsN1D2S"
   ];
   repeatedArgs = flag: values: lib.concatMap (value: [flag value]) values;
+  rpcAcceptRules =
+    lib.concatMapStringsSep "\n" (source: ''
+      ${pkgs.iptables}/bin/iptables -I nixos-fw 1 -p tcp -s ${source} --dport 8897 -j nixos-fw-accept
+    '')
+    cfg.rpcSourceIpv4s;
+  rpcDeleteRules =
+    lib.concatMapStringsSep "\n" (source: ''
+      ${pkgs.iptables}/bin/iptables -D nixos-fw -p tcp -s ${source} --dport 8897 -j nixos-fw-accept 2>/dev/null || true
+    '')
+    cfg.rpcSourceIpv4s;
   agaveArgs =
     [
       "${cfg.package}/bin/agave-validator"
@@ -284,7 +294,7 @@ in {
       defaultText = lib.literalExpression "agaveValidatorPackage";
     };
     shredSourceIpv4 = lib.mkOption {type = lib.types.str;};
-    rpcSourceIpv4 = lib.mkOption {type = lib.types.str;};
+    rpcSourceIpv4s = lib.mkOption {type = lib.types.listOf lib.types.str;};
     metricsSourceIpv4 = lib.mkOption {type = lib.types.str;};
   };
 
@@ -410,12 +420,12 @@ in {
       allowedUDPPorts = [8001];
       extraCommands = ''
         ${pkgs.iptables}/bin/iptables -I nixos-fw 1 -p udp -s ${cfg.shredSourceIpv4} --dport 8002 -j nixos-fw-accept
-        ${pkgs.iptables}/bin/iptables -I nixos-fw 1 -p tcp -s ${cfg.rpcSourceIpv4} --dport 8897 -j nixos-fw-accept
+        ${rpcAcceptRules}
         ${pkgs.iptables}/bin/iptables -I nixos-fw 1 -p tcp -s ${cfg.metricsSourceIpv4} --dport 9100 -j nixos-fw-accept
       '';
       extraStopCommands = ''
         ${pkgs.iptables}/bin/iptables -D nixos-fw -p udp -s ${cfg.shredSourceIpv4} --dport 8002 -j nixos-fw-accept 2>/dev/null || true
-        ${pkgs.iptables}/bin/iptables -D nixos-fw -p tcp -s ${cfg.rpcSourceIpv4} --dport 8897 -j nixos-fw-accept 2>/dev/null || true
+        ${rpcDeleteRules}
         ${pkgs.iptables}/bin/iptables -D nixos-fw -p tcp -s ${cfg.metricsSourceIpv4} --dport 9100 -j nixos-fw-accept 2>/dev/null || true
       '';
     };

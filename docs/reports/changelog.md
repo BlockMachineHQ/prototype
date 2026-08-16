@@ -10,6 +10,8 @@ compact live-status page.
 
 ## 2026-08-16
 
+- **Prepared source-restricted P1 and D1 access for manual A1 provider acceptance** — the next A1 closure admits only the two clean consumer hosts to private RPC/snapshot HTTP 8897; acceptance uses serialized bounded transfers to `/dev/null`, installs no watchers, starts no bm process, and explicitly excludes extraction/index/open time from the network ETA. Activation and transfer evidence remain pending -> [current status](../../PROGRESS.md), [runbook](../development/nixos-hosts.md)
+
 - **Started A1's source-pinned non-voting Agave and entered snapshot bootstrap** — after `ebe5c68` corrected the Nix-daemon file-limit precondition, the exact closure activated with both preflights passing, zero restarts, TVU exactly on F1-only UDP 8002, roughly 2,984 gossip nodes, all four known validators advertising snapshot slot 439642207, and an active retry at 4.2 GiB after the first source failed Agave's 10-MiB/s floor. RPC/catch-up, produced snapshots, restart reuse, resource peaks, and P1 transfer acceptance remain open -> [evidence](2026-08-16-bm-eu-a1-initial-start.md), [current status](../../PROGRESS.md)
 
 - **Corrected A1's Nix-daemon file-limit precondition before the first Agave start** — the first start-authorized activation stopped before closure copy because declared `fs.nr_open=1,000,000` was below Nix 2.34's `LimitNOFILE=1,048,576`, causing systemd `status=205/LIMITS`; the declaration now meets that floor and host policy locks it while A1 remains on the closed generation and Agave remains never-started -> [current status](../../PROGRESS.md), [runbook](../development/nixos-hosts.md)
