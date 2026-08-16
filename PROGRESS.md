@@ -68,10 +68,14 @@ health, export slots-behind and RPC-advertised snapshots, cross-check retained
 archive counts/base alignment, expose temporary/directory bytes, and cover the
 exact 250-GB runway plus host pressure. Dashboard JSON/layout and live-compatible
 PromQL validation pass; all-system flake and host-policy evaluation pass. The
-dashboard is published from the matching 24-panel repository artifact, while the
-Linux closure was not built on the aarch64-darwin operator host and the new
-metrics are not deployed. It deliberately does not promote an RPC advertisement
-into transfer or restart evidence ->
+dashboard is published from the matching 24-panel repository artifact. Exact
+`593cac4` built on P1 and activated on A1 without changing Agave PID `3481`, its
+12:34:20 UTC active timestamp, or zero restart count; the first collector run
+exposed that Agave retains the bootstrap full under `snapshots/remote/`, while
+the latest-file scan was root-only. The local correction makes archive discovery
+recursive to match the already-recursive retention accounting; its exact closure
+is not yet activated. This work deliberately does not promote an RPC
+advertisement into transfer or restart evidence ->
 [dashboard artifact](ops/grafana/a1-snapshot-provider-dashboard.json),
 [live dashboard](https://keenrocket2582.grafana.net/d/bm-a1-snapshot-provider).
 Catch-up, stable

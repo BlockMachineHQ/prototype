@@ -231,7 +231,7 @@
               else
                 pattern='incremental-snapshot-*.tar.zst'
               fi
-              line=$(find "$snapshots_dir" -maxdepth 1 -type f -name "$pattern" \
+              line=$(find "$snapshots_dir" -type f -name "$pattern" \
                 -printf '%T@ %s %f\n' | sort -nr | sed -n '1p')
               if [[ -z "$line" ]]; then
                 printf '0 0 0 0\n'
@@ -337,10 +337,10 @@
       # HELP bm_agave_incremental_snapshot_count Number of retained incremental snapshot archives.
       # TYPE bm_agave_incremental_snapshot_count gauge
       bm_agave_incremental_snapshot_count $incremental_count
-      # HELP bm_agave_snapshot_temporary_files Regular snapshot-directory files that are not final snapshot archives.
+      # HELP bm_agave_snapshot_temporary_files Non-final regular files under the snapshot directory, including bank snapshot work.
       # TYPE bm_agave_snapshot_temporary_files gauge
       bm_agave_snapshot_temporary_files $temporary_files
-      # HELP bm_agave_snapshot_temporary_bytes Bytes in snapshot-directory files that are not final snapshot archives.
+      # HELP bm_agave_snapshot_temporary_bytes Bytes in non-final regular files under the snapshot directory, including bank snapshot work.
       # TYPE bm_agave_snapshot_temporary_bytes gauge
       bm_agave_snapshot_temporary_bytes $temporary_bytes
       # HELP bm_agave_snapshot_directory_bytes Bytes in all regular files under the snapshot directory.

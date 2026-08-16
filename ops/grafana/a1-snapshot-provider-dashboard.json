@@ -1210,7 +1210,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Total regular-file bytes under the snapshot directory, non-final temporary work, and newest final archive sizes. Temporary bytes make downloads and archive generation visible before final publication.",
+      "description": "Total regular-file bytes under the snapshot directory, non-final work (including bank snapshot files), and newest final archive sizes. Non-final bytes make downloads and archive generation visible before publication.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1268,7 +1268,7 @@
         {
           "editorMode": "code",
           "expr": "max(bm_agave_snapshot_temporary_bytes{instance=\"$instance\",job=\"integrations/unix\"})",
-          "legendFormat": "temporary work",
+          "legendFormat": "non-final work",
           "refId": "B"
         },
         {
