@@ -32,8 +32,8 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 
 ## NOW
 
-**A dedicated declarative Agave 4.2.1 snapshot provider is installed and running
-its first bootstrap on A1; provider acceptance remains open.** Branch
+**A dedicated declarative Agave 4.2.1 snapshot provider is installed, caught up,
+and serving snapshots on A1; sustained provider acceptance remains open.** Branch
 `ops/a1-snapshot-provider`
 starts exactly at clean `origin/wip-next @ ee3e779`; the eight unpublished
 external-source experiment commits, their clean temporary worktree, and both
@@ -83,10 +83,17 @@ synchronization and initial local snapshot-job health only; it deliberately does
 not promote local/RPC evidence into transfer or restart-reuse acceptance ->
 [dashboard artifact](ops/grafana/a1-snapshot-provider-dashboard.json),
 [live dashboard](https://keenrocket2582.grafana.net/d/bm-a1-snapshot-provider).
-Caught-up health and initial production/retention are observed; sustained
-production, restart reuse, memory/disk peaks, and qualified clean-host P1/D1
-transfers remain open. The source-restricted P1/D1 RPC surface is reachable
-without installing a watcher or starting bm; transfer evidence remains pending ->
+Caught-up health and initial production/retention are observed. Network-only
+P1/D1 transfer acceptance now passes against the same immutable 109.8-GB full:
+serialized 25-second `/dev/null` samples averaged 156,212,317 B/s from P1 and
+192,368,996 B/s from D1, projecting 703 and 571 seconds respectively against
+bm's 1,800-second qualification ceiling; the current 724-MB incremental
+completed in 5.20 and 3.60 seconds. Both paths remained healthy afterward, and
+A1 retained original PID `3481` with zero restarts. This did not run bm's
+internal conservative window sampler or measure extraction/index/open time.
+Sustained production, restart reuse, and the provider memory/disk envelope
+remain open ->
+[transfer evidence](docs/reports/2026-08-16-a1-p1-d1-transfer-acceptance.md),
 [commissioning](docs/reports/2026-08-16-bm-eu-a1-commissioning.md),
 [initial start](docs/reports/2026-08-16-bm-eu-a1-initial-start.md).
 
