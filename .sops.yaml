@@ -1,0 +1,19 @@
+creation_rules:
+  - path_regex: secrets/alloy\.yaml$
+    key_groups:
+      - age:
+          # Operator recovery key (~/.ssh/bm).
+          - age1exvffkmu074ym8udepgk0hzet9j7p6j2dcmraentcf7vrxhyepksfkx3lc
+          # bm-eu-p1's preserved SSH host key.
+          - age13lxw6pynxnzat4zlfqnk7nnqrfjf4h0vanvt4j58vrerz9lfps2qecvmmy
+          # bm-eu-f1's preserved SSH host key.
+          - age13mgesf4uyjjvjw3xu35ccv4lfmyjhk2pa8ezjsuhl83qmcjp05qszl4cy9
+  - path_regex: secrets/solana-identity\.yaml$
+    key_groups:
+      - age:
+          # Operator recovery key (~/.ssh/bm).
+          - age1exvffkmu074ym8udepgk0hzet9j7p6j2dcmraentcf7vrxhyepksfkx3lc
+          # bm-eu-p1's preserved SSH host key.
+          - age13lxw6pynxnzat4zlfqnk7nnqrfjf4h0vanvt4j58vrerz9lfps2qecvmmy
+          # bm-eu-f1's preserved SSH host key.
+          - age13mgesf4uyjjvjw3xu35ccv4lfmyjhk2pa8ezjsuhl83qmcjp05qszl4cy9
