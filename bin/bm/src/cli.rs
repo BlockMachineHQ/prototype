@@ -109,6 +109,16 @@ pub struct CliArgs {
     )]
     pub snapshot_peers: Vec<bm_snapshot::SnapshotPeer>,
 
+    /// Qualify only explicitly configured snapshot peers. Gossip remains live
+    /// for bootstrap spool, tip tracking, and steady-state repair.
+    #[arg(
+        long = "snapshot-peer-only",
+        env = "SNAPSHOT_PEER_ONLY",
+        help_heading = "Snapshot",
+        requires = "snapshot_peers"
+    )]
+    pub snapshot_peer_only: bool,
+
     /// Maximum time to seek over expanding CRDS and configured snapshot peers.
     #[arg(
         long,
@@ -404,5 +414,19 @@ mod tests {
             .unwrap();
 
         assert_eq!(argument.get_long(), Some("snapshot-peer"));
+    }
+
+    #[test]
+    fn snapshot_peer_only_requires_a_configured_peer() {
+        use clap::Parser;
+
+        let error = CliArgs::try_parse_from(["bm", "--snapshot-peer-only"])
+            .err()
+            .unwrap();
+
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
     }
 }

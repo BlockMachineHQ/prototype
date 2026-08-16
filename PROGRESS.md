@@ -8,7 +8,7 @@ first). Facts live once: *status* here, *mechanisms/how-to-operate* in
 in [`docs/reports/changelog.md`](docs/reports/changelog.md). This file absorbs the
 audit §7.3 roles of `docs/status/current.md` + `docs/status/branches.md`.
 
-**Last updated:** 2026-08-15.
+**Last updated:** 2026-08-16.
 
 **`main` and `wip` remain maintained; `wip-next` is the active post-experiment
 design branch, based on the `wip-frontier` implementation through the F1/D1
@@ -32,14 +32,35 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 
 ## NOW
 
+**A dedicated declarative Agave 4.2.1 snapshot provider is staged for A1; no
+install or start is authorized yet.** Fresh branch `ops/a1-snapshot-provider`
+starts exactly at clean `origin/wip-next @ ee3e779`; the eight unpublished
+external-source experiment commits, their clean temporary worktree, and both
+local experiment branches were removed without a backup ref, and all reachable
+branch/tag trees are free of the retired name. The flake now builds only the
+stock `agave-validator` binary from upstream `v4.2.1 @ c4b48df` with Rust 1.96.1
+and fixed source/vendor hashes. A1 is declared as UEFI, one stable 2-TB disk,
+1-GiB ESP, 32-GiB swap, ext4/noatime root, static dual-stack networking, an
+independent SOPS identity with a fail-closed decrypted-pubkey preflight, F1-only
+TVU UDP 8002, P1-only private RPC 8897, and F1-only node-exporter 9100. The first
+closure has `allowStart=false` and `RefuseManualStart=true`; Agave has not touched
+A1. The package, exact configured CLI, host closures, Alloy config, service runner,
+host policy, Rust target tests/clippy, formatting, diff, and reference/secret
+hygiene gates pass; the realized A1 closure is 1.2 GiB. Live inspection found P1
+still running the retired temporary peer configuration; it clean-stopped, its
+three SSH forwards were removed, and a runtime mask now keeps it stopped until
+the safe declarative closure lands. The pre-install evidence packet is ready, but
+P1/F1 activation, A1 installation, and Agave start remain unauthorized. No A1
+commissioning or snapshot acceptance is claimed.
+
 **The standalone F1 snapshot cache is retired as a failed experiment; bm's
 fast-source acquisition remains.** `bm-snap`, its A/B publication protocol, HTTP
 server, leases, daemon metrics/dashboard, F1 service, cache ports, local scrape,
 and P1/D1 default peer coupling are removed on `wip-next`. F1 remains the regional
-Jito ShredStream fanout and centralized Alloy scraper. Its declarative storage is
-again a simple single-system-disk UEFI layout; activating this source does not
-erase or resize the commissioned host's old cache partitions, which require a
-separate destructive operator action. `bm` still expands its CRDS inventory,
+Jito ShredStream fanout and centralized Alloy scraper. F1 now physically has
+only its system disk, and the declaration correctly contains only
+`/dev/disk/by-path/virtio-pci-0000:00:10.0`; there is no `/dev/vdb`, snapshot
+mount, or swap. `bm` still expands its CRDS inventory,
 rotates through sustained finalists, rejects projected transfers over 30 minutes,
 fails after a 30-minute seek rather than relaxing that limit, enforces the
 35-minute active-transfer watchdog, and re-resolves/retries the post-full
@@ -84,7 +105,8 @@ recovery, clean resume, memory, epoch, F5, and promotion gates remain open ->
 [evidence](docs/reports/2026-08-14-d1-multifec-readiness-acceptance.md).
 
 **F1 regional infrastructure is commissioned and the sole Jito/application-
-metrics topology is live.** The flake declares NixOS P1 and F1 only; D1 remains
+metrics topology is live.** The historical commissioning closure declared P1
+and F1 while D1 remained
 manual Debian. Exact `e1f1b69` installed F1's UEFI two-disk/no-swap layout with
 preserved SSH/SOPS identity. First boot exposed invalid JSON target rendering;
 F1 Jito was stopped before cutover, native Alloy syntax landed at `a732462`, and

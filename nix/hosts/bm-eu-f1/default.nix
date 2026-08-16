@@ -58,6 +58,13 @@
         environment = "development";
       }
     ];
+    nodeScrapeTargets = [
+      {
+        address = "152.53.162.73:9100";
+        instance = "bm-eu-a1";
+        environment = "production";
+      }
+    ];
   };
 
   blockmachine.fanout = {

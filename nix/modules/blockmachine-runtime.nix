@@ -7,39 +7,42 @@
 }: let
   cfg = config.blockmachine.runtime;
   identityPath = config.sops.secrets.blockmachine_identity.path;
-  bmCommand = lib.escapeShellArgs [
-    "${cfg.bmPackage}/bin/bm"
-    "--identity"
-    identityPath
-    "--gossip-host"
-    cfg.publicGossipAddress
-    "--ingress"
-    "jito"
-    "--jito-bind"
-    cfg.jitoBindAddress
-    "--ledger-dir"
-    "/var/lib/blockmachine/ledger"
-    "--snapshot-archives-dir"
-    "/var/lib/blockmachine/snapshots"
-    "--shred-memory-bytes"
-    "2147483648"
-    "--shred-max-slots"
-    "1024"
-    "--shred-max-fec-sets"
-    "65536"
-    "--shred-max-shreds"
-    "1048576"
-    "--shred-max-conflicts"
-    "1024"
-    "--repair-channel-shreds"
-    "32768"
-    "--repair-port"
-    "9001"
-    "--read-cache-bytes"
-    "4294967296"
-    "--metrics-bind"
-    cfg.metricsBindAddress
-  ];
+  bmCommand = lib.escapeShellArgs ([
+      "${cfg.bmPackage}/bin/bm"
+      "--identity"
+      identityPath
+      "--gossip-host"
+      cfg.publicGossipAddress
+      "--ingress"
+      "jito"
+      "--jito-bind"
+      cfg.jitoBindAddress
+      "--ledger-dir"
+      "/var/lib/blockmachine/ledger"
+      "--snapshot-archives-dir"
+      "/var/lib/blockmachine/snapshots"
+      "--shred-memory-bytes"
+      "2147483648"
+      "--shred-max-slots"
+      "1024"
+      "--shred-max-fec-sets"
+      "65536"
+      "--shred-max-shreds"
+      "1048576"
+      "--shred-max-conflicts"
+      "1024"
+      "--repair-channel-shreds"
+      "32768"
+      "--repair-port"
+      "9001"
+      "--read-cache-bytes"
+      "4294967296"
+      "--metrics-bind"
+      cfg.metricsBindAddress
+    ]
+    ++ lib.optionals cfg.freshSnapshot ["--fresh-snapshot"]
+    ++ lib.concatMap (peer: ["--snapshot-peer" peer]) cfg.snapshotPeers
+    ++ lib.optionals cfg.snapshotPeerOnly ["--snapshot-peer-only"]);
 in {
   options.blockmachine.runtime = {
     enable = lib.mkEnableOption "BlockMachine bm and Jito runtime";
@@ -70,6 +73,24 @@ in {
       description = "SOPS file containing the identity_json key.";
     };
 
+    snapshotPeers = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [];
+      description = "Explicit snapshot HTTP base URLs.";
+    };
+
+    snapshotPeerOnly = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Restrict snapshot qualification to configured peers.";
+    };
+
+    freshSnapshot = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Force one fresh network snapshot acquisition.";
+    };
+
     bmPackage = lib.mkOption {
       type = lib.types.package;
       default = bmPackage;
@@ -79,6 +100,12 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !cfg.snapshotPeerOnly || cfg.snapshotPeers != [];
+        message = "snapshotPeerOnly requires at least one snapshotPeers entry";
+      }
+    ];
     users = {
       groups = {
         bm-runtime = {};

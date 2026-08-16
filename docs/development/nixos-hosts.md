@@ -1,15 +1,16 @@
 # Fleet host operations
 
-BlockMachine operates three Nuremberg Netcup hosts with deliberately
+BlockMachine operates four Nuremberg Netcup hosts with deliberately
 different management models:
 
 | Host | Role | Address | Management |
 |---|---|---|---|
 | `bm-eu-p1` | production | `159.195.75.212` | pinned NixOS flake |
 | `bm-eu-f1` | regional fanout | `159.195.49.63` | pinned NixOS flake |
+| `bm-eu-a1` | Agave snapshot provider | `152.53.162.73` | pinned NixOS flake |
 | `bm-eu-d1` | development | `152.53.86.48` | manual Debian |
 
-P1 and F1 are the only hosts declared by the repository-root Nix flake. D1 is a minimal
+P1, F1, and A1 are declared by the repository-root Nix flake. D1 is a minimal
 Debian development host: it has no NixOS host output, repository-managed bm
 service, or local Jito proxy. Historical reports retain earlier names and host
 descriptions as evidence; they are not current operating instructions.
@@ -20,7 +21,7 @@ tuning bundle. D1 applies the same measured values through Debian sysctl policy.
 
 ## NixOS evaluation
 
-The local operator machine is Apple silicon while P1 and F1 are x86_64 Linux.
+The local operator machine is Apple silicon while P1, F1, and A1 are x86_64 Linux.
 Evaluate locally and build deployment closures on P1:
 
 ```sh
@@ -47,6 +48,11 @@ identity is group-readable only by P1 bm or F1 Jito.
 Rotation is an encrypted secret update followed by an exact P1 deployment;
 never copy the plaintext keypair onto P1.
 
+A1 has a separate identity in `secrets/agave-identity-a1.yaml`. It is encrypted
+only to the operator recovery key and A1's preserved SSH host key, not to P1 or
+F1. sops-nix renders it root:`agave` mode `0440`. A1 receives no Alloy secret or
+Grafana credential; F1 scrapes A1's source-restricted node-exporter endpoint.
+
 D1 is intentionally outside that secret domain. It has an independent Solana
 identity at `~/.config/solana/id.json`, mode `0600`, so P1 and D1 may run
 concurrently. D1 has no Alloy installation or Grafana credential. Do not
@@ -54,7 +60,8 @@ synchronize `secrets/` to D1 or replace its identity with P1's identity.
 
 ## Build and deploy P1
 
-The flake builds bm with pinned Rust 1.97.1 and the BlockMachine-hardened Jito
+The flake builds bm with pinned Rust 1.97.1, Agave validator 4.2.1 with pinned
+Rust 1.96.1, and the BlockMachine-hardened Jito
 proxy with pinned Rust 1.84.1. The proxy source is the public fork at exact
 commit `7b897c296c92052534b444f2301cfae1334d4445`, including its pinned protobuf
 submodule. P1 has no Git checkout and never runs `git pull`; the operator deploys
@@ -78,11 +85,12 @@ and Amsterdam streams on public UDP `8000`, and forwards each deduplicated shred
 to both destinations:
 
 ```text
-159.195.75.212:8001,152.53.86.48:8001
+159.195.75.212:8001,152.53.86.48:8001,152.53.162.73:8002
 ```
 
 F1's firewall source-restricts UDP `8000` to Jito's published addresses. P1 and
-D1 accept UDP `8001` only from F1. P1 exposes TCP `9100` only to F1.
+D1 accept UDP `8001` only from F1. A1 accepts raw Jito shreds on stock Agave's
+TVU receive socket, UDP `8002`, only from F1. P1 exposes TCP `9100` only to F1.
 
 `blockmachine.runtime.allowBmStart = false` removes bm from the boot target and
 sets systemd `RefuseManualStart=true`. Changing it is an explicit committed
@@ -103,12 +111,12 @@ serial-backed `by-id` entry for the system disk, so the declaration pins
 creates a 1-GiB ESP plus one ext4 root filesystem with no swap. No second disk or
 snapshot filesystem is declared.
 
-The retired snapshot-cache experiment was commissioned with a 32-GiB root and
-two additional cache partitions. Switching to the current closure stops
-declaring those cache mounts but does not repartition, erase, or enlarge the
-running host. Detaching the old second disk, deleting cache data, or expanding
-the existing root requires a separate explicit destructive operation. A future
-`nixos-anywhere` reinstall uses the current single-disk layout.
+The retired snapshot-cache experiment was commissioned with a second disk and
+additional cache partitions. That disk and its cache data have since been
+removed. F1 now physically has only
+`/dev/disk/by-path/virtio-pci-0000:00:10.0`; there is no `/dev/vdb`, snapshot
+mount, or swap. Historical reports retain the two-disk installation because it
+was accurate at commissioning time.
 
 Before activation require healthy Jito and Alloy. After activation verify that
 `bm-snap.service`, TCP `8080`, UDP `8002`, the local `9101` scrape target, and
@@ -128,6 +136,123 @@ nix run .#nixos-anywhere -- \
   --print-build-logs \
   -i ~/.ssh/bm
 ```
+
+## Commission A1
+
+A1 is a Netcup RS 8000 G12 KVM with 16 AMD EPYC 9645 vCPUs, 64 GB RAM, UEFI,
+and one 2-TB VirtIO disk at
+`/dev/disk/by-path/virtio-pci-0000:00:10.0`. The destructive Disko plan is:
+
+| Partition | Size | Type / mount |
+|---|---:|---|
+| ESP | 1 GiB | GPT `EF00`, vfat at `/boot`, `umask=0077` |
+| swap | 32 GiB | Linux swap, no hibernation resume |
+| root | remaining disk | ext4 label `bm-a1-root`, `/`, `noatime`, 1% reserved |
+
+Agave state is under `/var/lib/agave`, with separate `ledger`, `accounts`,
+`accounts-index`, and `snapshots` directories. A pre-start check requires at
+least 250,000,000,000 bytes free. There is no systemd memory limit; swap uses
+`vm.swappiness=10` and `vm.vfs_cache_pressure=50`.
+
+The package is stock upstream Agave `v4.2.1` at
+`c4b48df969a9e4f121e14a389bd7bec34c752507`, compiled from fixed source and
+Cargo-vendor hashes with Rust 1.96.1. The output contains only
+`agave-validator`. A1 is non-voting, has no Geyser/Yellowstone, Bigtable,
+transaction history, full RPC, bm, Jito proxy, or Alloy.
+
+The initial closure deliberately sets
+`blockmachine.agaveSnapshotProvider.allowStart = false`. This leaves Agave out
+of the boot target and sets `RefuseManualStart=true`. Install that closure first,
+then verify disks, swap, dual-stack networking, firewall, secret rendering,
+node-exporter, and F1 scraping before committing a separate start authorization.
+
+Before installing A1, activate the same exact committed revision on P1 and F1.
+P1 must go first. The declarative start gate does not stop an already-running
+unit, so cleanly stop and runtime-mask bm before activation. If bm was active,
+require the shutdown log to contain `store checkpoint persisted (clean exit)`;
+an absent clean-checkpoint line blocks commissioning. The new closure sets
+`allowBmStart=false`, removes all snapshot qualification arguments from
+`ExecStart`, and makes manual starts fail. Then activate F1 so the sole Jito
+proxy includes A1 UDP 8002 and the sole centralized Alloy instance includes A1
+node-exporter. Verify P1 remains inactive with no localhost forwards, then verify
+F1 Jito and Alloy are healthy before proceeding:
+
+```sh
+ssh bm@159.195.75.212 '
+  set -eu
+  if systemctl is-active --quiet bm.service; then
+    since=$(date --iso-8601=seconds)
+    sudo systemctl stop bm.service
+    sudo journalctl -u bm.service --since "$since" --no-pager \
+      | grep -F "store checkpoint persisted (clean exit)"
+  fi
+  test "$(systemctl is-active bm.service)" = inactive
+  sudo systemctl mask --runtime bm.service
+'
+
+nixos-rebuild switch \
+  --flake .#bm-eu-p1 \
+  --target-host bm@159.195.75.212 \
+  --build-host bm@159.195.75.212 \
+  --use-remote-sudo
+
+nixos-rebuild switch \
+  --flake .#bm-eu-f1 \
+  --target-host bm@159.195.49.63 \
+  --build-host bm@159.195.49.63 \
+  --use-remote-sudo
+
+test "$(ssh bm@159.195.75.212 systemctl is-active bm.service)" = inactive
+test "$(ssh bm@159.195.75.212 systemctl show bm.service -P RefuseManualStart)" = yes
+```
+
+A1's public/restricted surface is:
+
+| Port | Policy |
+|---|---|
+| TCP 22 | key-only SSH |
+| UDP 8001 | public Agave gossip |
+| UDP 8002 | TVU receive, accepted only from F1 `159.195.49.63` |
+| TCP 8897 | private RPC/snapshot HTTP, accepted only from P1 `159.195.75.212` |
+| TCP 9100 | node-exporter, accepted only from F1 |
+| TCP 8898 and UDP 8003-8031 | bound internally as needed but not publicly accepted |
+
+Agave uses `--dynamic-port-range 8002-8032`; v4.2.1 allocates TVU first from
+the lowest available port. Nevertheless, acceptance must inspect the startup
+`Bound all network sockets` report and prove the actual TVU receive socket is
+`152.53.162.73:8002`. `--public-tvu-address` is advertisement, not bind
+enforcement. XDP stays disabled and the service has an empty capability bounding
+set. Graceful service stop uses the ledger-local `agave-validator exit --force`
+admin RPC; SIGINT is only systemd's fallback signal.
+
+Before destructive installation, verify the live ED25519 fingerprint is exactly
+`SHA256:Lfrob3puwH1Hz98n8+k4bKOex/fAmo649SQi9npFFmw`. After reviewing the exact
+diff, evaluated closure, checks, and partition plan, the approval-gated command
+is:
+
+```sh
+nix run .#nixos-anywhere -- \
+  --flake .#bm-eu-a1 \
+  --target-host root@152.53.162.73 \
+  --build-on-remote \
+  --copy-host-keys \
+  --print-build-logs \
+  -i /Users/aniket/.ssh/bm
+```
+
+`--copy-host-keys` is mandatory because A1's preserved ED25519 host key is also
+its SOPS age identity. Require two successful reboots and record exact revision,
+closure, IPv4/IPv6, firmware and filesystem state, swap, firewall/listeners,
+TVU source, tip distance, RPC health, memory/swap peaks, snapshot slots and
+retention, restart reuse, F1 scrape continuity, and P1 transfer performance.
+
+After A1 has produced a new full snapshot and passed provider acceptance, stage
+one attributed P1 qualification with the persistent explicit peer
+`http://152.53.162.73:8897` plus one-time `--snapshot-peer-only` and
+`--fresh-snapshot`. Require a projected full transfer below 30 minutes and actual
+completion below bm's 35-minute watchdog. Clean-stop P1, remove both one-time
+flags, retain only the explicit peer, restart, and prove the store is reused
+without another acquisition.
 
 ## Commission P1
 

@@ -120,6 +120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         ledger_dir,
         fresh_snapshot,
         snapshot_peers,
+        snapshot_peer_only,
         snapshot_seek_timeout,
         snapshot_connect_timeout,
         snapshot_request_timeout,
@@ -252,8 +253,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 max_download_duration: snapshot_max_download_time,
                 ..bm_snapshot::SnapshotPolicy::default()
             };
+            let discovery = (!snapshot_peer_only).then_some(&gossip_table);
             let snapshot_pair = bm_snapshot::SnapshotInventory::new().seek(
-                Some(&gossip_table),
+                discovery,
                 &snapshot_peers,
                 &snapshot_policy,
             )?;

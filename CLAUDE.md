@@ -138,11 +138,16 @@ The current Nuremberg Netcup topology is:
 - `bm-eu-p1` (`159.195.75.212`, user `bm`) — production, declarative NixOS.
 - `bm-eu-f1` (`159.195.49.63`, user `bm`) — regional Jito fanout and centralized
   bm-metrics scraper, declarative NixOS.
+- `bm-eu-a1` (`152.53.162.73`, user `bm`) — staged non-voting Agave 4.2.1
+  snapshot provider, declarative NixOS.
 - `bm-eu-d1` (`152.53.86.48`, user `bm`) — development, manual Debian.
 
-The repository-root flake declares P1 and F1 only. Every install and activation
+The repository-root flake declares P1, F1, and A1. Every install and activation
 uses an exact Git revision and committed `flake.lock`, never a moving branch.
-P1 runs bm and Alloy; F1 runs Jito and Alloy under systemd.
+P1 normally runs bm and local node telemetry but is intentionally gated off while
+A1 is commissioned. F1 runs the sole Jito proxy and centralized Alloy scraper.
+A1 runs only stock, source-pinned Agave plus node-exporter; its initial closure
+keeps Agave outside the boot target with manual starts refused.
 
 D1 deliberately has no NixOS output, repository-managed bm service, local Jito
 proxy, or access to P1's Solana identity. It builds an exact tracked source set
@@ -171,8 +176,9 @@ host names, paths, and topology as evidence.
 ### Jito ShredStream ingress (the `--ingress jito` path)
 
 A Jito proxy managed as a separate F1 systemd service forwards raw mainnet
-shreds to P1 bm at **`159.195.75.212:8001`** and D1 at
-**`152.53.86.48:8001`**. F1 packages the public BlockMachine hardened fork at
+shreds to P1 bm at **`159.195.75.212:8001`**, D1 at
+**`152.53.86.48:8001`**, and A1's stock-Agave TVU receive socket at
+**`152.53.162.73:8002`**. F1 packages the public BlockMachine hardened fork at
 `7b897c2` with its exact submodule and Rust toolchain; sops-nix gives it the
 approved Solana identity.
 
@@ -182,6 +188,8 @@ approved Solana identity.
   `GOSSIP_HOST=<host-public-ip>:8002`.
 - D1 has no local proxy; its bm binds `--jito-bind 152.53.86.48:8001`, and its
   firewall accepts that port only from F1.
+- A1 does not expose public turbine ingress: its firewall accepts TVU UDP 8002
+  only from F1, while all other Agave dynamic ports remain private.
 
 Jito has announced ShredStream shutdown for 2026-09-05. The F1 unit is a
 transitional ingress and must not be described as available after that date.

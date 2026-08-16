@@ -66,6 +66,14 @@
       jitoSource = jito-shredstream-proxy;
       rustPlatform = jitoRustPlatform;
     };
+    agaveToolchain = linuxPkgs.rust-bin.stable."1.96.1".default;
+    agaveRustPlatform = linuxPkgs.makeRustPlatform {
+      cargo = agaveToolchain;
+      rustc = agaveToolchain;
+    };
+    agaveValidatorPackage = linuxPkgs.callPackage ./nix/packages/agave-validator.nix {
+      rustPlatform = agaveRustPlatform;
+    };
     bmDevShell = linuxPkgs.mkShell {
       packages = [
         bmToolchain
@@ -113,11 +121,24 @@
       ];
     };
 
+    nixosConfigurations.bm-eu-a1 = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      specialArgs = {
+        inherit inputs agaveValidatorPackage;
+      };
+      modules = [
+        disko.nixosModules.disko
+        sops-nix.nixosModules.sops
+        ./nix/hosts/bm-eu-a1
+      ];
+    };
+
     packages = forAllSystems (system:
       {
         nixos-anywhere = nixos-anywhere.packages.${system}.default;
       }
       // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        agave-validator = agaveValidatorPackage;
         bm = bmPackage;
         jito-shredstream-proxy = jitoPackage;
       });
@@ -134,11 +155,28 @@
     formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.alejandra);
 
     checks.x86_64-linux = {
+      agave-validator = agaveValidatorPackage;
+      agave-cli = linuxPkgs.callPackage ./nix/tests/agave-cli.nix {
+        agaveCommand = self.nixosConfigurations.bm-eu-a1.config.systemd.services.agave-validator.serviceConfig.ExecStart;
+        agaveValidator = agaveValidatorPackage;
+      };
+      alloy-config =
+        linuxPkgs.runCommand "blockmachine-alloy-config" {
+          nativeBuildInputs = [self.nixosConfigurations.bm-eu-f1.config.services.alloy.package];
+          configFile = self.nixosConfigurations.bm-eu-f1.config.environment.etc."alloy/config.alloy".source;
+        } ''
+          alloy fmt "$configFile" > formatted.alloy
+          alloy validate formatted.alloy
+          touch "$out"
+        '';
+      a1-system = self.nixosConfigurations.bm-eu-a1.config.system.build.toplevel;
+      a1-agave-runner = self.nixosConfigurations.bm-eu-a1.config.systemd.services.agave-validator.runner;
       bm = bmPackage;
       jito-shredstream-proxy = jitoPackage;
       p1-system = self.nixosConfigurations.bm-eu-p1.config.system.build.toplevel;
       f1-system = self.nixosConfigurations.bm-eu-f1.config.system.build.toplevel;
       host-policy = linuxPkgs.callPackage ./nix/tests/host-policy.nix {
+        a1 = self.nixosConfigurations.bm-eu-a1;
         p1 = self.nixosConfigurations.bm-eu-p1;
         f1 = self.nixosConfigurations.bm-eu-f1;
       };

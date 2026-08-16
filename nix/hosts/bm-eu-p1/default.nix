@@ -23,7 +23,7 @@
 
   blockmachine.runtime = {
     enable = true;
-    allowBmStart = true;
+    allowBmStart = false;
     publicGossipAddress = "159.195.75.212:8002";
     jitoBindAddress = "159.195.75.212:8001";
     metricsBindAddress = "159.195.75.212:9100";

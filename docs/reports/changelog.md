@@ -8,6 +8,10 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-08-16
+
+- **Staged and fully built the source-pinned A1 Agave 4.2.1 snapshot-provider closure without authorizing installation or start** — fresh `ops/a1-snapshot-provider` begins at clean `ee3e779` after the eight unpublished external-source commits/worktree/branches were discarded; A1 adds UEFI single-disk ext4 plus 32-GiB swap, a separately encrypted identity with fail-closed pubkey verification, stock no-vote/no-XDP Agave, F1-only TVU and metrics, P1-only private RPC, atomic snapshot metrics, and a closed initial start gate. P1 was clean-stopped and its temporary forwards removed; package, CLI, closure, Alloy, service-runner, host-policy, Rust, formatting, and hygiene gates pass while P1/F1 activation and explicit destructive A1-install approval remain open -> [current status](../../PROGRESS.md), [runbook](../development/nixos-hosts.md)
+
 ## 2026-08-15
 
 - **Retired the failed standalone F1 snapshot-cache experiment on the new `wip-next` design line while preserving bm's live-proven fast-source acquisition** — `bm-snap`, A/B publication and HTTP serving, daemon metrics/dashboard, cache mounts/ports/scrape, and P1/D1 default cache coupling are removed; F1 returns to Jito fanout plus centralized Alloy, while bm retains expanding CRDS discovery, finalist rotation, the 30-minute qualification/seek ceiling, 35-minute watchdog, generic `--snapshot-peer`, and bounded post-full incremental retry -> [current status](../../PROGRESS.md), [runbook](../development/nixos-hosts.md)
