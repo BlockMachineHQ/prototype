@@ -17,3 +17,10 @@ creation_rules:
           - age13lxw6pynxnzat4zlfqnk7nnqrfjf4h0vanvt4j58vrerz9lfps2qecvmmy
           # bm-eu-f1's preserved SSH host key.
           - age13mgesf4uyjjvjw3xu35ccv4lfmyjhk2pa8ezjsuhl83qmcjp05qszl4cy9
+  - path_regex: secrets/agave-identity-a1\.yaml$
+    key_groups:
+      - age:
+          # Operator recovery key (~/.ssh/bm).
+          - age1exvffkmu074ym8udepgk0hzet9j7p6j2dcmraentcf7vrxhyepksfkx3lc
+          # bm-eu-a1's preserved SSH host key.
+          - age18k8xy6mtxwexydhjs5dx4y80gdggqxnfv0mjapv7nhkspupepseq7s2szj

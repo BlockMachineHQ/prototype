@@ -52,6 +52,20 @@ in {
       description = "Explicit application Prometheus targets.";
     };
 
+    nodeScrapeTargets = lib.mkOption {
+      type = lib.types.listOf (lib.types.submodule {
+        options = {
+          address = lib.mkOption {type = lib.types.str;};
+          instance = lib.mkOption {type = lib.types.str;};
+          environment = lib.mkOption {
+            type = lib.types.enum ["development" "production" "staging"];
+          };
+        };
+      });
+      default = [];
+      description = "Explicit remote node-exporter targets.";
+    };
+
     secretFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
@@ -126,6 +140,19 @@ in {
           scrape_interval = "5s"
           scrape_timeout  = "4s"
           job_name        = "bm"
+          forward_to      = [prometheus.remote_write.metrics_service.receiver]
+        }
+      ''}
+
+      ${lib.optionalString (cfg.nodeScrapeTargets != []) ''
+        prometheus.scrape "node_remote" {
+          targets = [
+            ${lib.concatMapStrings renderTarget cfg.nodeScrapeTargets}
+          ]
+          metrics_path    = "/metrics"
+          scrape_interval = "5s"
+          scrape_timeout  = "4s"
+          job_name        = "integrations/unix"
           forward_to      = [prometheus.remote_write.metrics_service.receiver]
         }
       ''}
