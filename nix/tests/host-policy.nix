@@ -146,6 +146,10 @@
       expr = a1Config.blockmachine.agaveSnapshotProvider.package.version;
       expected = "4.2.1";
     };
+    a1SupportsNixDaemonFileLimit = {
+      expr = a1Config.boot.kernel.sysctl."fs.nr_open" >= 1048576;
+      expected = true;
+    };
     a1UsesRequiredNetworkFlags = {
       expr =
         lib.hasInfix "--no-voting" a1Command

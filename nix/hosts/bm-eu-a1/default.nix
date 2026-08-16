@@ -54,7 +54,7 @@
   };
 
   boot.kernel.sysctl = {
-    "fs.nr_open" = 1000000;
+    "fs.nr_open" = 1048576;
     "vm.max_map_count" = 1000000;
     "vm.swappiness" = 10;
     "vm.vfs_cache_pressure" = 50;
