@@ -206,10 +206,10 @@
         && lib.hasInfix "agave-free-space-check" (builtins.elemAt a1Agave.serviceConfig.ExecStartPre 1);
       expected = true;
     };
-    a1InitialStartGateIsClosed = {
+    a1StartIsExplicitlyAuthorized = {
       expr =
-        a1Agave.unitConfig.RefuseManualStart
-        && !(builtins.elem "multi-user.target" a1Agave.wantedBy);
+        !a1Agave.unitConfig.RefuseManualStart
+        && builtins.elem "multi-user.target" a1Agave.wantedBy;
       expected = true;
     };
     a1ShredIngressIsF1Only = {

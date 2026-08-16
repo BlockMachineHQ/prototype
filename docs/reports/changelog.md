@@ -10,6 +10,8 @@ compact live-status page.
 
 ## 2026-08-16
 
+- **Authorized A1's first Agave start declaratively, pending exact-closure activation and runtime checks** — the infrastructure-accepted host changes only `allowStart` from false to true; this places Agave in the boot target and removes manual-start refusal once deployed, while gossip/TVU catch-up, socket placement, snapshot production/retention, resource behavior, restart reuse, and P1 transfer acceptance remain unclaimed -> [current status](../../PROGRESS.md), [runbook](../development/nixos-hosts.md)
+
 - **Commissioned A1's start-gated Agave 4.2.1 infrastructure without starting Agave** — exact `b0ea1b0` first activated safe P1/F1 closures, then installed A1's verified UEFI single-disk ext4 plus 32-GiB swap layout with its preserved host key and independent exact-pubkey-checked SOPS identity; two boots passed exact closure, dual-stack network, firewall, zero-failed-unit, node/textfile-metrics, and F1-scrape checks while P1 stayed stopped and F1 Jito/Alloy stayed healthy. Gossip/TVU catch-up, snapshot production/reuse, memory/disk behavior, and P1 transfer acceptance remain blocked on a separate committed start authorization -> [evidence](2026-08-16-bm-eu-a1-commissioning.md), [current status](../../PROGRESS.md), [runbook](../development/nixos-hosts.md)
 
 ## 2026-08-15

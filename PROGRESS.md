@@ -33,7 +33,8 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 ## NOW
 
 **A dedicated declarative Agave 4.2.1 snapshot provider is installed and
-infrastructure-accepted on A1; Agave start is not authorized.** Branch
+infrastructure-accepted on A1; its first start is authorized in the current
+commit but not yet deployed.** Branch
 `ops/a1-snapshot-provider`
 starts exactly at clean `origin/wip-next @ ee3e779`; the eight unpublished
 external-source experiment commits, their clean temporary worktree, and both
@@ -44,15 +45,16 @@ and fixed source/vendor hashes. A1 is declared as UEFI, one stable 2-TB disk,
 1-GiB ESP, 32-GiB swap, ext4/noatime root, static dual-stack networking, an
 independent SOPS identity with a fail-closed decrypted-pubkey preflight, F1-only
 TVU UDP 8002, P1-only private RPC 8897, and F1-only node-exporter 9100. The first
-closure has `allowStart=false` and `RefuseManualStart=true`. Exact `b0ea1b0`
+closure had `allowStart=false` and `RefuseManualStart=true`. Exact `b0ea1b0`
 activated safe P1 and F1 closures, erased A1's verified sole 2-TB disk, preserved
 its host key, decrypted and exact-pubkey-checked its independent identity, and
 passed two NixOS boots with the declared filesystems/swap/network/firewall, zero
 failed units, textfile metrics, and F1 scraping. P1 remains inactive and
-start-refused; F1 Jito and Alloy remain active. Agave has never started, so
-gossip/TVU catch-up, snapshot production/retention, restart reuse, memory/disk
-behavior, and a qualified P1 transfer remain open and require a separate
-committed start authorization ->
+start-refused; F1 Jito and Alloy remain active. The current change sets
+`allowStart=true`, but no runtime claim exists until its exact closure activates
+and passes startup checks. Agave has never started, so gossip/TVU catch-up,
+snapshot production/retention, restart reuse, memory/disk behavior, and a
+qualified P1 transfer remain open ->
 [commissioning evidence](docs/reports/2026-08-16-bm-eu-a1-commissioning.md).
 
 **The standalone F1 snapshot cache is retired as a failed experiment; bm's

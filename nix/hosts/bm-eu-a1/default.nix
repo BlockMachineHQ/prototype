@@ -62,7 +62,7 @@
 
   blockmachine.agaveSnapshotProvider = {
     enable = true;
-    allowStart = false;
+    allowStart = true;
     bindAddress = "152.53.162.73";
     identitySecretFile = ../../../secrets/agave-identity-a1.yaml;
     identityPubkey = "8vBnxc1L8wezQ2vs8V2tuZ1ZhZeLSiiHMNxD8ZQdfDUv";
