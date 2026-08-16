@@ -10,7 +10,7 @@ compact live-status page.
 
 ## 2026-08-16
 
-- **Staged and fully built the source-pinned A1 Agave 4.2.1 snapshot-provider closure without authorizing installation or start** — fresh `ops/a1-snapshot-provider` begins at clean `ee3e779` after the eight unpublished external-source commits/worktree/branches were discarded; A1 adds UEFI single-disk ext4 plus 32-GiB swap, a separately encrypted identity with fail-closed pubkey verification, stock no-vote/no-XDP Agave, F1-only TVU and metrics, P1-only private RPC, atomic snapshot metrics, and a closed initial start gate. P1 was clean-stopped and its temporary forwards removed; package, CLI, closure, Alloy, service-runner, host-policy, Rust, formatting, and hygiene gates pass while P1/F1 activation and explicit destructive A1-install approval remain open -> [current status](../../PROGRESS.md), [runbook](../development/nixos-hosts.md)
+- **Commissioned A1's start-gated Agave 4.2.1 infrastructure without starting Agave** — exact `b0ea1b0` first activated safe P1/F1 closures, then installed A1's verified UEFI single-disk ext4 plus 32-GiB swap layout with its preserved host key and independent exact-pubkey-checked SOPS identity; two boots passed exact closure, dual-stack network, firewall, zero-failed-unit, node/textfile-metrics, and F1-scrape checks while P1 stayed stopped and F1 Jito/Alloy stayed healthy. Gossip/TVU catch-up, snapshot production/reuse, memory/disk behavior, and P1 transfer acceptance remain blocked on a separate committed start authorization -> [evidence](2026-08-16-bm-eu-a1-commissioning.md), [current status](../../PROGRESS.md), [runbook](../development/nixos-hosts.md)
 
 ## 2026-08-15
 

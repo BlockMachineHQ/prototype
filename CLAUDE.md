@@ -138,14 +138,15 @@ The current Nuremberg Netcup topology is:
 - `bm-eu-p1` (`159.195.75.212`, user `bm`) — production, declarative NixOS.
 - `bm-eu-f1` (`159.195.49.63`, user `bm`) — regional Jito fanout and centralized
   bm-metrics scraper, declarative NixOS.
-- `bm-eu-a1` (`152.53.162.73`, user `bm`) — staged non-voting Agave 4.2.1
-  snapshot provider, declarative NixOS.
+- `bm-eu-a1` (`152.53.162.73`, user `bm`) — installed, start-gated non-voting
+  Agave 4.2.1 snapshot provider, declarative NixOS.
 - `bm-eu-d1` (`152.53.86.48`, user `bm`) — development, manual Debian.
 
 The repository-root flake declares P1, F1, and A1. Every install and activation
 uses an exact Git revision and committed `flake.lock`, never a moving branch.
 P1 normally runs bm and local node telemetry but is intentionally gated off while
-A1 is commissioned. F1 runs the sole Jito proxy and centralized Alloy scraper.
+A1 provider acceptance remains open. F1 runs the sole Jito proxy and centralized
+Alloy scraper.
 A1 runs only stock, source-pinned Agave plus node-exporter; its initial closure
 keeps Agave outside the boot target with manual starts refused.
 
