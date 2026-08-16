@@ -32,9 +32,8 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 
 ## NOW
 
-**A dedicated declarative Agave 4.2.1 snapshot provider is installed and
-infrastructure-accepted on A1; its first start is authorized in the current
-commit but not yet deployed.** Branch
+**A dedicated declarative Agave 4.2.1 snapshot provider is installed and running
+its first bootstrap on A1; provider acceptance remains open.** Branch
 `ops/a1-snapshot-provider`
 starts exactly at clean `origin/wip-next @ ee3e779`; the eight unpublished
 external-source experiment commits, their clean temporary worktree, and both
@@ -50,15 +49,17 @@ activated safe P1 and F1 closures, erased A1's verified sole 2-TB disk, preserve
 its host key, decrypted and exact-pubkey-checked its independent identity, and
 passed two NixOS boots with the declared filesystems/swap/network/firewall, zero
 failed units, textfile metrics, and F1 scraping. P1 remains inactive and
-start-refused; F1 Jito and Alloy remain active. The current change sets
-`allowStart=true`, but no runtime claim exists until its exact closure activates
-and passes startup checks. Its first activation attempt stopped before closure
-copy because A1's `fs.nr_open=1,000,000` was below Nix 2.34's 1,048,576 daemon
-file limit; systemd refused to spawn `nix-daemon`. The corrected declaration and
-policy floor are staged while A1 remains on the closed generation. Agave has
-never started, so gossip/TVU catch-up, snapshot production/retention, restart
-reuse, memory/disk behavior, and a qualified P1 transfer remain open ->
-[commissioning evidence](docs/reports/2026-08-16-bm-eu-a1-commissioning.md).
+start-refused; F1 Jito and Alloy remain active. The first start-authorized
+activation exposed and then corrected `fs.nr_open=1,000,000` below Nix 2.34's
+1,048,576 daemon file limit; Agave did not start on the failed attempt. Exact
+`ebe5c68` then activated at 12:34 UTC: both preflights passed, gossip reached
+about 2,984 nodes, TVU bound exactly UDP 8002, F1-only counters advanced with
+zero Jito forward failures, and the service remained restart-free while its
+snapshot retry grew to 4.2 GiB. RPC remains unavailable during bootstrap. Full
+download/unpack, catch-up, snapshot production/retention, restart reuse,
+memory/disk peaks, and a qualified P1 transfer remain open ->
+[commissioning](docs/reports/2026-08-16-bm-eu-a1-commissioning.md),
+[initial start](docs/reports/2026-08-16-bm-eu-a1-initial-start.md).
 
 **The standalone F1 snapshot cache is retired as a failed experiment; bm's
 fast-source acquisition remains.** `bm-snap`, its A/B publication protocol, HTTP

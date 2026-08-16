@@ -148,7 +148,8 @@ P1 normally runs bm and local node telemetry but is intentionally gated off whil
 A1 provider acceptance remains open. F1 runs the sole Jito proxy and centralized
 Alloy scraper.
 A1 runs only stock, source-pinned Agave plus node-exporter; its initial closure
-keeps Agave outside the boot target with manual starts refused.
+kept Agave outside the boot target with manual starts refused. Start authorization
+is a separate declarative change, never an ad hoc systemd override.
 
 D1 deliberately has no NixOS output, repository-managed bm service, local Jito
 proxy, or access to P1's Solana identity. It builds an exact tracked source set
