@@ -66,6 +66,14 @@
       jitoSource = jito-shredstream-proxy;
       rustPlatform = jitoRustPlatform;
     };
+    agaveToolchain = linuxPkgs.rust-bin.stable."1.96.1".default;
+    agaveRustPlatform = linuxPkgs.makeRustPlatform {
+      cargo = agaveToolchain;
+      rustc = agaveToolchain;
+    };
+    agaveValidatorPackage = linuxPkgs.callPackage ./nix/packages/agave-validator.nix {
+      rustPlatform = agaveRustPlatform;
+    };
     bmDevShell = linuxPkgs.mkShell {
       packages = [
         bmToolchain
@@ -118,6 +126,7 @@
         nixos-anywhere = nixos-anywhere.packages.${system}.default;
       }
       // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        agave-validator = agaveValidatorPackage;
         bm = bmPackage;
         jito-shredstream-proxy = jitoPackage;
       });
@@ -134,6 +143,7 @@
     formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.alejandra);
 
     checks.x86_64-linux = {
+      agave-validator = agaveValidatorPackage;
       bm = bmPackage;
       jito-shredstream-proxy = jitoPackage;
       p1-system = self.nixosConfigurations.bm-eu-p1.config.system.build.toplevel;
