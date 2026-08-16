@@ -1,6 +1,25 @@
 # Fast-start account store: mmap base + append delta (replacing the rocksdb unpack)
 
-> **2026-07-13 Phase-2 update:** current store schema is **v8**: immutable base +
+> **2026-08-16 schema-v10 `v0.1` baseline:** the current store is the
+> immutable snapshot append-vec base plus the bounded slab/free-list delta and one
+> checksummed clean-shutdown state file plus a tiny sentinel that distinguishes
+> a pristine extraction from a lost state file. There are no periodic generations,
+> generation pins, crash rollback, poison/store-ID protocols, per-slot checkpoint
+> blobs, or backward compatibility. Flushed overlay values seed the read cache and
+> leave the hot map immediately. Read-only startup preserves clean resumability;
+> the first canonical mutation fsyncs dirty before changing delta state. Dirty or
+> incompatible state is never paired with the old snapshot base; startup forces a
+> fresh network snapshot instead.
+>
+> **2026-08-07 schema-v9 integration:** integrated `wip` preserves each
+> account's real modification slot, removes delta-only keys instead of retaining
+> useless tombstones, and streams checksummed state directly from the sharded
+> index to `state.bin.tmp`. There is deliberately no v8 compatibility or
+> migration; stores rebuild. The exact cold run validated publication and clean
+> shutdown but failed the host memory envelope, which remains open under Backlog
+> #34/#36.
+>
+> **2026-07-13 Phase-2 update:** schema v8 introduced the immutable base +
 > bounded slab/free-list delta + periodic checksummed COW generations. The sparse
 > base jump table is persisted as a tiny checksummed `.jump` sidecar, avoiding the
 > cold reopen's eager multi-GB index stride scan. `commit_slot` is transactional,
@@ -32,7 +51,7 @@
 > failure. Also note: the "pure-pipe" streaming extract is the **network**
 > path; the local-archive path still lands and deletes archives.
 
-## Current schema-v8 layout
+## Historical schema-v9 layout
 
 `<extract>/` owns the process-lifetime `.store.lock`; this survives replacement of
 the child `db/` during bootstrap. The completed store contains:
@@ -44,14 +63,14 @@ the child `db/` during bootstrap. The completed store contains:
 - `db/delta/seg_*.dat` mutable class-homogeneous slabs plus the preallocated `dirty`
   marker;
 - `db/meta/{version,bank_slot,store_id,generation,lock}` lifecycle metadata;
-- `db/state.bin` checksummed, identity-bound serialized delta index + replay/oracle
-  checkpoint; and
+- `db/state.bin` fixed-header, checksummed, identity-bound streamed delta index +
+  replay/oracle checkpoint; and
 - `db/manifest.bin` the mandatory snapshot manifest (still trusted, P0-5).
 
 The state checksum does not cover mmap segment contents. Segment bytes are synced
 before generation publication, while Loc pinning prevents the previous generation's
 records from being reused or unlinked. Full publication/reopen ordering and the
-schema-v7 rebuild rule are in `resumable-replay-checkpoint.md`.
+schema-v9 rebuild rule are in `resumable-replay-checkpoint.md`.
 
 ## The problem
 

@@ -8,6 +8,19 @@ in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+## 2026-08-16
+
+- **Created the non-destructive `v0.1` integration line** — reconstructed the
+  complete epoch implementation, schema-v9 tombstone/modification-slot fixes,
+  early signal handling, and schema-v10 clean-shutdown-only persistence without
+  importing the intervening experimental history; the runtime product tree
+  matches historical `fda733e`, and targeted schema-v10 suites pass.
+- **Declared the final P1/F1/D1/A1 platform** — pinned P1 bm, sole F1 Jito/Alloy,
+  manual D1 policy, and stock Agave 4.2.1 A1 snapshot provider evaluate under the
+  committed flake; A1 provider readiness and the unattended 48-hour P1 soak
+  remain acceptance gates → [status](../../PROGRESS.md),
+  [runbook](../development/nixos-hosts.md).
+
 ## 2026-07-22
 
 - **`wip-epoch` Phase 8 LANDED — full deterministic transition fixture + current-truth docs** — the production N→N+1→restart→N+2 fixture now seeds eight pending gates and covers generic/builtin/rent/inflation/core-BPF/SIMD-0232/VAT/stake-minimum transitions, live V4+BLS VAT admission, a 0.5-SOL delegation excluded from both fresh and reconstructed ACTIVE reward plans, invalid custom-collector fee burn, and a double-registered future hard fork across post-fork restart; this exposed and fixed the final stale restore refusal by sharing `minimum_reward_delegation` between fresh + restart reward calculation; migration/epoch docs and P0-6 status now reflect the full candidate; 262 locked tests, clippy `-D warnings`, both release builds → [plan + status](../design/epoch-boundary-replay.md), Backlog #33 (9d/9e remain)

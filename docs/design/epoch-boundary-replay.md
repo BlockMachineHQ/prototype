@@ -1,5 +1,45 @@
 # Epoch-boundary replay: crossing epochs with a bit-faithful bank hash
 
+> **PERSISTENCE UPDATE (2026-08-16):** `v0.1` preserves the clean-restart
+> epoch state described here but captures it only in the one controlled-shutdown
+> schema-v10 checkpoint. Dirty or interrupted runs cannot restore generated epoch
+> artifacts and instead force a fresh network snapshot. Historical poison/COW
+> procedures below remain evidence for their original builds, not current
+> operations. The generated/restored live boundary acceptance remains open.
+>
+> **VALIDATION UPDATE (2026-07-27) — integrated baseline crossed 1006→1007,
+> then OOMed before restart.** The former `wip-epoch` code through `a6d0682` is
+> integrated in `wip`; that branch/ref and worktree are retired. Exact baseline
+> `a6d0682` completed the fresh epoch-1006 bootstrap and oracle-reconciled the
+> manifest-seeded 1006→1007 boundary at `435024000` with `mismatched=0`, but
+> Linux OOM-killed it before the required attended clean restart and
+> generated/restored 1007→1008 at `435456000`. Both OOM runs ended at exactly
+> `durable + 512 generation interval + 64 flush queue + 1`; fixes and memory
+> telemetry land on `wip-oom` before another acceptance attempt →
+> [terminal report](../reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md)
+> and [current status](../../PROGRESS.md).
+>
+> **VALIDATION UPDATE (2026-07-23) — fresh control reset.** Adaptive r3
+> exact-matched manifest-seeded 1005→1006 but OOM-killed before generated-state
+> 1006→1007. After its baseline recovery clean-checkpointed, the operator
+> authorized a new empty-root `a6d0682` control whose epoch-1006 manifest moves
+> the sequence to manifest-seeded 1006→1007 at `435024000`, clean restart, then
+> generated/restored 1007→1008 at `435456000` → [live status](../../PROGRESS.md)
+> and [r3 terminal report](../reports/2026-07-23-adaptive-bootstrap-r3-boundary-match-oom.md).
+>
+> **VALIDATION UPDATE (2026-07-22) — first live exact boundary match.** Phase 1
+> and the complete `wip-epoch @ a6d0682` candidate independently repair-crossed
+> mainnet 1004→1005 at `434160000` and exact-matched the cluster hash. The
+> complete candidate then clean-reopened post-boundary, reconstructed active
+> rewards + pending oracle state, and continued exact matches through
+> `434160084`. Phases 9a/9b/9d/9e are complete →
+> [terminal report](../reports/2026-07-22-wip-epoch-live-boundary-match.md).
+> A direct continuation from the generated epoch-1006 state later proved
+> repair-rate non-viable and was clean-stopped. At that point the fresh-cold
+> fallback targeted manifest-seeded 1005→1006 at `434592000`, then
+> generated/restored-state 1006→1007 at `435024000`; the 2026-07-23 update above
+> records the later reset.
+>
 > **PLAN UPDATE (2026-07-22) — the `wip-epoch` full gate-removal line is
 > planned; see "`wip-epoch` — full feature-gate support plan" below.** Goal:
 > remove every epoch-boundary *feature* exit gate (pending-feature, SIMD-0232
@@ -103,9 +143,10 @@
 > (`RewardStatus` always resets to `Inactive`), and legacy checkpoints without
 > `running_state` silently fall back to snapshot capitalization/block-height.
 
-## `wip-epoch` — full feature-gate support plan (2026-07-22)
+## Historical `wip-epoch` full feature-gate support plan (2026-07-22)
 
-> **STATUS (2026-07-22): Phases 1–8 LANDED on `wip-epoch`.** Phase 1: the
+> **STATUS (2026-07-27): Phases 1–8 are integrated in `wip`; the former branch
+> and worktree are retired.** Phase 1: the
 > generic `activated_at` write is applied by `prepare_slot` at the boundary
 > block (activation-first, agave `process_new_epoch` ordering), and
 > `advance_epoch`'s blanket pending-feature refusal was replaced by exact
@@ -175,14 +216,17 @@
 > collector (fee deposit burns), VAT/live-V4 admission, and the double-
 > registered hard fork. It also removed the final active-reward restore gate by
 > sharing the exact minimum-delegation filter with fresh calculation. All code
-> phases are complete; attended 9a/9b/9d evidence + 9e reporting remain.
+> phases and 9a/9b/9d/9e are complete. The fresh baseline subsequently
+> exact-reconciled manifest-seeded 1006→1007 but OOMed before restart; after
+> `wip-oom` memory stabilization, the remaining acceptance target is live
+> generated/restored 1007→1008 at `435456000` (Backlog #34/#36).
 
-Branch `wip-epoch` (worktree `/Users/aniket/Projects/BlockMachine/wip-epoch`,
-branched from `wip` at this plan change-set — code milestone `72d5fec`, docs
-base `141ae43`). Objective: **mark the epoch 1:1 agave match
+Historical branch `wip-epoch` was created from code milestone `72d5fec` / docs
+base `141ae43`, completed at `a6d0682`, merged into `wip`, then retired with its
+worktree. Its remaining objective is still to **mark the epoch 1:1 agave match
 complete** — every feature-gate exit path removed except the documented
-Alpenglow exception, proven by a live exact boundary-hash match. All agave
-citations are against the sole local checkout
+Alpenglow exception, proven by a live exact generated/restored N+1→N+2
+boundary-hash match after restart on an exact post-`wip-oom` candidate. All agave citations are against the sole local checkout
 `/Users/aniket/Projects/Solana/agave` @ fork `bm-4.1.2-shred-exports`
 (`31086c97`, upstream v4.1.2).
 
@@ -338,6 +382,20 @@ rustfmt, default-jemalloc + system-allocator release builds.
 
 ### Phase 9 — staged validation
 
+**Completed 2026-07-22 for 9a/9b/9d/9e.** Both Phase 1 and the final candidate
+exact-matched `434160000`; the final candidate also clean-reopened and continued
+matching. See the
+[terminal report](../reports/2026-07-22-wip-epoch-live-boundary-match.md).
+The 9c second half is now Backlog #34. A direct continuation toward 1005→1006
+was attempted on 2026-07-22 from the generated epoch-1006 state, but replay
+advanced about 0.48 slots/s while the tip advanced about 2.37 slots/s. It
+clean-stopped after 143 exact matches. Adaptive r3 later exact-matched
+manifest-seeded 1005→1006 but OOM-killed before generated-state 1006→1007. The
+operator-authorized fresh exact baseline then exact-reconciled manifest-seeded
+1006→1007 at `435024000` but repeated the OOM before its clean restart. After
+`wip-oom` memory stabilization, an exact candidate must clean-restart and target
+generated/restored-state 1007→1008 at `435456000`.
+
 - **9a. Preserve the fixture FIRST (before any attempt).** Copy the
   un-poisoned `<ledger>/extracted/db` at `434159999` on the `ssh snapshot`
   host to a pristine backup. Load-bearing: a reconciled mismatch is fatal +
@@ -360,12 +418,14 @@ rustfmt, default-jemalloc + system-allocator release builds.
   whether 9b or the 9c fallback is the live path. Success = the first live
   boundary-hash match ever (the P0-6 N→N+1 half). Repeatable from fresh
   fixture copies.
-- **9c. Fallback + second half.** If no repair peer still serves the window
-  (the retention clock runs daily), fall back to a fresh cold soak to the
-  next natural boundary (1005→1006 at `434592000`). Either way the
-  N+1→N+2/restart evidence (the second P0-6 half) comes from a subsequent
-  run: preferably resume-across-restart on the crossed store, else the next
-  natural boundary.
+- **9c. Fallback + second half.** If repair cannot close the window faster than
+  the advancing tip, fall back to a fresh cold soak. A snapshot taken in epoch
+  1005 carries epoch-1006 stakes in its manifest, so 1005→1006 at `434592000`
+  is a required fidelity checkpoint but cannot itself prove bm-generated N+2
+  restoration. Keep the same store through that crossing, clean-restart, and
+  use the following boundary for generated/restored-state evidence. If another
+  fresh reset lands in epoch 1006, the same sequence moves to manifest-seeded
+  1006→1007 at `435024000` and generated/restored 1007→1008 at `435456000`.
 - **9d. Regression anchor.** After Phases 2–6 land, re-run the crossing on a
   fixture copy to prove the expanded `advance_epoch` still reproduces the
   identical `434160000` hash — a real-state anchor `boundary_test.rs`
@@ -377,13 +437,16 @@ rustfmt, default-jemalloc + system-allocator release builds.
   pending — the special-case classes are provable only by deterministic
   byte-exact fixtures until mainnet schedules them.
 
-### 9a/9b operator runbook (attended host session — prepared 2026-07-22, not executed)
+### 9a/9b operator runbook (executed 2026-07-22)
 
 Host `ssh snapshot` (fish shell — wrap bash syntax in `bash -lc`; every
 long-lived process in a named tmux session; no bash redirects inside tmux
-command strings — see CLAUDE.md). The preserved pre-boundary store is
+command strings — see CLAUDE.md). At execution time, the preserved pre-boundary store was
 `/home/sol/.blockmachine/wip-509a5b1` (`bank_slot=434159999`, un-poisoned,
 [2026-07-20 report](../reports/2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md)).
+The fixture chain was retired under operator authorization on 2026-07-22 after
+the direct continuation proved repair-rate non-viable; these commands are
+historical, not paths that still exist.
 
 1. **9a — backup FIRST (non-destructive).** Check runway, then copy the whole
    ledger dir (the 2026-07-08 fixture learning rules out `state.bin`-only
@@ -416,21 +479,22 @@ command strings — see CLAUDE.md). The preserved pre-boundary store is
    across the epoch boundary`, `bm_bankhash_matched_total` covering
    `434160000`, `bm_repair_*` effectiveness, `bm_fatal` unset. **No repair
    peer serving the window** (repair stalls with zero window progress) = the
-   retention clock expired → fall back to 9c (fresh cold soak to 1005→1006 at
-   `434592000`). Stop cleanly after boundary reconciliation; closing the lag
-   is a non-goal. A reconciled mismatch poisons ONLY the copy — delete it,
-   keep the fixture, fix, retry.
+   retention clock expired → fall back to 9c (fresh cold soak through
+   manifest-seeded 1005→1006, then generated-state 1006→1007). Stop cleanly
+   after boundary reconciliation; closing the lag is a non-goal. A reconciled
+   mismatch poisons ONLY the copy — delete it, keep the fixture, fix, retry.
 4. **9e reporting** in the same change-set as the outcome: terminal dated
    report (commit, binary SHA-256, hardware, ingress, slot range, exact
    executed/reconciled/unreconciled counters), PROGRESS.md + changelog.
 
 ### Sequencing + definition of done
 
-Phase 1 → 9a/9b **jump the queue** ahead of Phases 2–8 (repair-retention
-clock). Then 2 → 3 (long pole) → 4 → 5 → 6 → 7 → 8 → 9d/9e. Done =
-all feature-gate exit paths removed except the documented Alpenglow
-exception; live N→N+1 exact boundary-hash match + an N+1→N+2/restart match
-(P0-6 acceptance); deterministic fixtures green for every ported class.
+Phase 1 → 9a/9b **jumped the queue** ahead of Phases 2–8 (repair-retention
+clock), followed by 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9d/9e. Those stages now pass.
+Full P0-6 done remains: all feature-gate exits removed except Alpenglow; live
+N→N+1 exact match (passed) + generated/restored N+1→N+2/restart exact match at
+the fresh cold fallback's `435456000` boundary (Backlog #34);
+deterministic fixtures green for every ported class (passed).
 
 ## Historical failure mode (why it wedged live)
 
@@ -809,9 +873,10 @@ to `StakeHistory`, stores the sysvar in the boundary slot, activates the
 replay-side stake cache, and recomputes N+2+ frozen stakes and leader schedules
 from maintained stake/vote accounts with the feature-selected warmup/cooldown
 rate. Item 28 covers straight-through versus clean-restart determinism across two
-synthetic boundaries. A live exact boundary match remains the acceptance gate.
+synthetic boundaries. A live generated/restored-state boundary match remains the
+acceptance gate.
 
-### E5 — Validation — **DETERMINISTIC RESTART PASS; LIVE EXACT MATCH PENDING**
+### E5 — Validation — **LIVE N→N+1 PASS; GENERATED/RESTORED MATCH PENDING**
 
 Host soak to the **998→999** boundary (2026-07-08): `mismatched=0` held across ~132k+
 approach slots and through the E1 advance into epoch 999; it survived a mid-soak
@@ -819,9 +884,13 @@ Jito-proxy crash on repair-only. **The crossing then halted at the E2 guard** �
 `delay_commission_updates` active at 999 (see E2b) — with `mismatched=0` (no
 divergence). So E1 is live-validated. A later 1000→1001 run got past the E2b guard and
 computed the first boundary hash; that run halted on the missing `StakeHistory` sysvar
-write described above. The guarded successor is now integrated in `wip`; its next
-validation target is an exact live N→N+1 match followed by an N+1→N+2/restart
-match. Report:
+write described above. The guarded successor, expanded on the former
+`wip-epoch` line and now integrated in `wip`, exact-matched live 1004→1005 and
+clean-reopened. Adaptive r3 exact-matched manifest-seeded 1005→1006 before its
+later OOM; exact baseline `a6d0682` then exact-reconciled manifest-seeded
+1006→1007 before repeating the checkpoint-pressure OOM. After integrated `wip`
+passes memory stabilization, the next target is the generated/restored N+1→N+2
+live match. Historical report:
 `docs/reports/2026-07-08-epoch-boundary-live-soak.md` plus the 2026-07-13 core plan.
 
 **Deterministic coverage (item 28, expanded by `wip-epoch` Phases 1–8):** the integrated
@@ -837,9 +906,11 @@ pending transition gates (generic/builtin/rent/inflation/core-BPF/SIMD-0232/
 VAT/stake-minimum), V4+BLS admission + border-tie unit coverage, a sub-1-SOL
 reward exclusion through the ACTIVE-reward restart, invalid-collector burn,
 and a double-registered future hard fork (`LastRestartSlot` + hash stage). This closes the deterministic
-gap before a live boundary attempt; it does NOT substitute for one — no
-boundary bank hash has matched live (P0-6), and unclean-restart fault
-injection stays with promotion gate #2.
+gap before a live boundary attempt; it does NOT substitute for one. The
+1004→1005 and manifest-seeded 1005→1006 live matches now pass, but adaptive r3
+OOMed before generated/restored 1006→1007. The replacement epoch-1006 control
+therefore targets generated/restored 1007→1008; unclean-restart fault injection
+stays with promotion gate #2.
 
 ## Fidelity discipline
 
@@ -871,7 +942,8 @@ mismatches remain fatal.
 - **StakeHistory sysvar write** (E4 P0): its absence caused the first
   boundary-bank-hash mismatch at 1000→1001. The guarded candidate now generates
   it before boundary-slot transaction execution and folds it through the normal
-  accounts lattice path, but that fix remains live-unvalidated.
+  accounts lattice path; exact live matches at 1004→1005 and manifest-seeded
+  1005→1006 now validate that fix.
 - **Feature activations mid-run** — **OBSERVED, not hypothetical.** At 998→999,
   `delay_commission_updates` activated and changed the reward-commission path, halting
   the crossing at the E2 guard (2026-07-08). A feature that activates at the boundary can

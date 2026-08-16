@@ -44,7 +44,7 @@ mainnet snapshot + turbine/Jito shreds
     -> streaming extract + mmap AccountsStore
     -> prefilter -> sigverify -> FEC -> resident shred ring + UDP repair
     -> 52% duplicate-confirmation latch -> solana-svm replay
-    -> lattice bank hash -> vote oracle -> durable checkpoint
+    -> lattice bank hash -> vote oracle -> controlled-shutdown checkpoint
 ```
 
 The `AccountsStore` is an immutable append-vec snapshot base plus a bounded
@@ -73,13 +73,21 @@ supervision of every remaining stage is still open under P0-9.
 | 2026-07-13 | Checksummed COW generations, pending-oracle persistence, clean restart, and literal-`SIGKILL` recovery were validated on the host | [COW/oracle fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md) |
 | 2026-07-14 | Bootstrap became zero-RPC, verified gossip votes joined the gate, and the selected replay path measured 4.230 slots/s | [zero-RPC soak](docs/reports/2026-07-14-core-norpc-integration-soak.md), [throughput report](docs/reports/2026-07-14-replay-seal-hd8-ab.md) |
 | 2026-07-15 | A wiped-disk bootstrap held the tip for ~7 h; the epoch candidate produced byte-identical BM straight-through versus BM clean-restart bank hashes across two synthetic 32-slot boundaries (`N -> N+1 -> restart -> N+2`) — deterministic restart coverage, not an Agave golden test or live boundary match | [cold soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md), [epoch milestone](docs/reports/changelog.md#2026-07-15) |
+| 2026-07-22 | `wip-epoch` produced bm's first live exact epoch-boundary hash match at mainnet 1004→1005, repeated it on the full Tower-era feature candidate, then clean-reopened post-boundary and continued exact matching | [live boundary report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md) |
+| 2026-07-25 | The epoch code, now integrated in `wip`, exact-reconciled manifest-seeded 1006→1007 on a fresh baseline run; that run then repeated the prior OOM at the exact checkpoint/flush-queue boundary, attributing checkpoint pressure and base-absent delta tombstone retention for `wip-oom` | [checkpoint-pressure OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md) |
+| 2026-08-16 | `v0.1` reconstructs the complete epoch line, schema-v9 tombstone/modification-slot fixes, schema-v10 clean-shutdown persistence, and final P1/F1/D1/A1 infrastructure without the intervening experiments | [current status](PROGRESS.md) |
 
 ### Next milestones
 
 Current ordering, ownership, and check state live in
 [`PROGRESS.md`](PROGRESS.md#backlog-living). The next outcomes are:
 
-- Live-validate `N -> N+1` and `N+1 -> N+2` epoch boundaries, including restart.
+- Finish A1 provider acceptance, test unchanged v0.1 from an A1 archive pair,
+  and run the unattended 48-hour P1 soak plus clean stop/reopen.
+- Add deterministic snapshot-peer selection on a separate feature branch, then
+  start the bm Agave 4.2 migration from accepted v0.1.
+- Live-validate the remaining clean-restart `N+1 -> N+2`
+  generated/restored-stakes boundary.
 - Admit only verified or successfully executed votes into fork choice and carry
   block identity through window, completion, fork choice, and repair.
 - Restore the snapshot transaction status cache and Agave admission checks.
@@ -102,6 +110,12 @@ and fidelity gaps are summarized in [`CLAUDE.md`](CLAUDE.md) and the
 
 ## Build & run
 
+Host operating systems and deployment inputs are pinned by the repository-root
+Nix flake. The P1/F1/A1 layout, D1 policy, and encrypted Alloy configuration are documented in
+[`docs/development/nixos-hosts.md`](docs/development/nixos-hosts.md). A local
+Cargo build remains useful for development; deployed hosts must use an exact Git
+revision and its committed `flake.lock`.
+
 ```sh
 cargo build
 
@@ -120,9 +134,9 @@ mainnet-beta; ledger/snapshot dirs default under `~/.blockmachine`. Flags live i
 `bin/bm/src/cli.rs` (grouped **Gossip** / **Snapshot** / **TVU** / **Spool** /
 **Observability** in `--help`).
 
-**Reuse is implicit.** If `<ledger_dir>/extracted/db/` holds a populated store, `bm`
-skips gossip + download + unpack and reopens it — resuming replay from the
-persisted checkpoint when one exists.
+**Reuse is clean-only.** If `<ledger_dir>/extracted/db/` holds a current-schema
+clean checkpoint, `bm` resumes it. A dirty, interrupted, mismatched, or incompatible
+store forces a fresh network snapshot. `--fresh-snapshot` requests that explicitly.
 
 For long mainnet soaks, run under `tmux` and filter the noisy targets:
 
@@ -151,9 +165,9 @@ The slot gauges describe different edges:
   `bm_tip_support_stake_fraction`.
 - `bm_forkchoice_confirmed_tip` and `bm_forkchoice_heaviest_tip` describe bm's
   52% latch and heaviest tracked branch.
-- `bm_replay_executed_frontier`, `bm_replay_oracle_reconciled_frontier`, and
-  `bm_replay_durable_frontier` separate execution, the highest exact-match slot,
-  and durable persistence. The oracle value is not a proof of gap-free coverage:
+- `bm_replay_executed_frontier` and `bm_replay_oracle_reconciled_frontier`
+  separate execution from the highest exact-match slot. The oracle value is not
+  a proof of gap-free coverage:
   pending and explicitly aged-out unreconciled hashes can exist below it.
 
 `bm_replay_lag_slots` is measured against `bm_tip_slot`, not the raw shred edge.
@@ -203,7 +217,7 @@ phases.
   table, NOW, the living backlog, gates, known-broken register, landed
   capabilities. Start here for status.
 - [`CLAUDE.md`](CLAUDE.md) — architecture, module map, runtime phases, replay
-  fidelity, and the non-negotiable fidelity discipline.
+  mechanisms, operations, and project-specific dependency constraints.
 - [`docs/reports/changelog.md`](docs/reports/changelog.md) — newest-first
   history trail; deep evidence in the per-event reports.
 - [`docs/reports/2026-07-13-full-implementation-audit.md`](docs/reports/2026-07-13-full-implementation-audit.md)
@@ -225,11 +239,12 @@ phases.
 
 ## Fidelity discipline
 
-`bm` aims to be a **bit-faithful** agave replayer. Protocol-touching code is a
-verbatim port of agave (constants, order of operations, byte layout), cross-
-referenced to agave `file:line`. On any divergence — a bank-hash mismatch, an
-un-replayable slot, an SVM panic — the feed **hard-halts** rather than logging and
-continuing. No placeholder/default values are fed to the SVM; a missing real value
-is a hard error, not a guess. See the **Fidelity discipline** section of
-[`CLAUDE.md`](CLAUDE.md).
-</content>
+`bm` aims to be a **bit-faithful** agave replayer after its explicitly bm-local
+chain-selection gate chooses a block. The design requires protocol-touching code
+to be a verbatim port of agave (constants, order of operations, byte layout),
+cross-referenced to agave `file:line`. The current feed hard-halts on a bank-hash
+mismatch, an un-replayable slot, or an SVM panic, and missing real values are hard
+errors rather than guessed defaults. Current conformance gaps remain in
+[`PROGRESS.md`](PROGRESS.md#known-broken-p0-register), while
+[`CLAUDE.md`](CLAUDE.md#fidelity-discipline-non-negotiable) describes the current
+requirements, mechanisms, and gaps.
