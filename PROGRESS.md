@@ -54,6 +54,18 @@ snapshot is finalized, the second archive is still downloading (last reported
 at 34.5 GB), Agave has zero restarts, and F1 forwarding has zero failures. RPC
 8897 is not listening yet, so snapshot aliases and transfers are not accepted.
 
+D1's temporary unattended `v0.1 @ d47a663` network-bootstrap probe terminated
+fatal at 2026-08-16 18:26:54 UTC after 2h56m, status 1 with no signal. It replayed
+through `439693171`, then selected finalized child `439693172` and failed because
+a transaction's address lookup table was absent or inactive. Terminal accounting
+closed as `23354 computed = 21746 matched + 1 explicitly aged out + 1607 pending`,
+with zero mismatches among reconciled slots. bm correctly refused checkpoint
+authorization and retained `delta/dirty`; the store must not be reopened. This
+recurs after unresolved missing-ALT incidents on the historical main line, while
+the old broad frozen-sysvar cause is already fixed. See the
+[terminal report](docs/reports/2026-08-16-v01-d1-missing-alt-fatal.md) and the
+earlier [live throughput analysis](docs/reports/2026-08-16-v01-d1-temporary-replay-analysis.md).
+
 ## Acceptance Gates
 
 ### A1 provider readiness
@@ -91,6 +103,10 @@ at 34.5 GB), Agave has zero restarts, and F1 forwarding has zero failures. RPC
 
 ### Follow-on work
 
+- [ ] Before another network run, permanently distinguish physically missing
+  from inactive ALTs and record slot/entry/transaction/signature/table context,
+  tier presence, ALT metadata, and ALT-program transaction outcomes; add
+  create/extend/deactivate/close + hot-to-delta regression coverage.
 - [ ] Add minimal `--snapshot-peer` and `--snapshot-peer-only` support on a
   feature branch after the unchanged local-archive test.
 - [ ] Merge snapshot-peer support only after direct-A1 and ordinary gossip
@@ -106,6 +122,10 @@ at 34.5 GB), Agave has zero restarts, and F1 forwarding has zero failures. RPC
 - Snapshot contents are trusted rather than cryptographically verified (P0-5).
 - Full stage supervision and the persistence fault matrix remain open (P0-9).
 - Block/FEC identity and duplicate-version handling remain open (P0-10).
+- Missing/inactive ALT resolution has now recurred after unresolved historical
+  main-line incidents; the current fatal text loses the table and transaction
+  context needed to distinguish prior execution divergence, inactivity, and
+  store visibility.
 - The live generated/restored N+1 -> N+2 epoch boundary is not yet exact-proven.
 - Historical schema v10 P1 failed the 32-GiB envelope during a confirmation
   stall that retained the full protected shred window. Removing periodic
@@ -121,4 +141,6 @@ at 34.5 GB), Agave has zero restarts, and F1 forwarding has zero failures. RPC
 - [Schema-v10 P1/D1 terminal report](docs/reports/2026-08-12-p1-d1-schema-v10-terminal.md)
 - [A1 commissioning](docs/reports/2026-08-16-bm-eu-a1-commissioning.md)
 - [A1 initial start](docs/reports/2026-08-16-bm-eu-a1-initial-start.md)
+- [Temporary v0.1 D1 replay analysis](docs/reports/2026-08-16-v01-d1-temporary-replay-analysis.md)
+- [v0.1 D1 recurrent missing-ALT fatal](docs/reports/2026-08-16-v01-d1-missing-alt-fatal.md)
 - [Authoritative implementation-gap audit](docs/reports/2026-07-13-full-implementation-audit.md)

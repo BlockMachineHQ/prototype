@@ -10,6 +10,26 @@ compact live-status page.
 
 ## 2026-08-16
 
+- **D1 terminated on a recurrent missing/inactive-ALT fatal** — exact
+  `d47a663` exited status 1 after slot `439693171`, retained its dirty marker,
+  and correctly refused checkpoint publication; `23354 computed = 21746 matched
+  + 1 explicitly aged out + 1607 pending`, zero reconciled mismatches. The same
+  fatal family appeared on historical main, but the isolated post-snapshot cases
+  were never closed and current logging conflates physical absence with
+  inactivity → [terminal report](2026-08-16-v01-d1-missing-alt-fatal.md),
+  [status](../../PROGRESS.md).
+- **Measured the temporary D1 replay path** — through slot `439676972`, exact
+  accounting `7166 computed = 7165 matched + 1 pending` with zero reconciled
+  mismatches/age-outs; aligned Grafana samples reject repair locking and tie rate
+  swings to execute wall, workload, and conflict-DAG width, while recording the
+  remaining Agave differences and missing compute/account/scheduler telemetry →
+  [report](2026-08-16-v01-d1-temporary-replay-analysis.md),
+  [status](../../PROGRESS.md).
+- **Started a disposable unattended v0.1 D1 bootstrap probe** — exact
+  `d47a663` artifact `73062144...1706a79`, 8-GiB read cache,
+  4-GiB/4096-slot shred ring, no timeout/watchdog/restart; the selected gossip
+  peer sustained about 160 MB/s through the first 18% while F1 Jito ingress and
+  metrics remained live → [status](../../PROGRESS.md).
 - **Created the non-destructive `v0.1` integration line** — reconstructed the
   complete epoch implementation, schema-v9 tombstone/modification-slot fixes,
   early signal handling, and schema-v10 clean-shutdown-only persistence without
