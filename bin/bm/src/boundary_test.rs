@@ -15,8 +15,8 @@
 //!   (partitioned rewards ACTIVE and undistributed — exercising
 //!   `restore_partitioned_rewards_if_active`) and mid-epoch at slot 80
 //!   (rewards inactive — the plain resume). Each restart drops every handle,
-//!   joins the overlay flush worker (which publishes the final durable
-//!   generation), reopens the store, and re-runs `init_replay` +
+//!   joins the overlay flush worker, publishes the final shutdown checkpoint,
+//!   reopens the store, and re-runs `init_replay` +
 //!   `attach_epoch_source` — the exact code `main` runs on a warm resume.
 //!
 //! The core assertion is byte-identical per-slot bank hashes across A and B
@@ -760,10 +760,14 @@ struct LegReport {
 }
 
 /// One process lifetime: open the store, run the PRODUCTION init + epoch-source
-/// wiring, replay `(resume, upto]` through the real feed path, clean-shutdown
-/// (drain + publish the final durable generation).
+/// wiring, replay `(resume, upto]` through the real feed path, then publish the
+/// one clean-shutdown checkpoint.
 fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
-    let store = Arc::new(bm_snapshot::open_store(extract_dir).unwrap());
+    let store = Arc::new(
+        bm_snapshot::open_store(extract_dir)
+            .unwrap()
+            .expect("fixture store must be reusable"),
+    );
     let bank_slot = store.bank_slot();
     assert_ne!(bank_slot, 0, "fixture store must open populated");
 
@@ -783,8 +787,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
         extract_dir,
         &fixture.manifest,
         bank_slot,
-        0,   // read cache disabled
-        512, // checkpoint interval (final generation publishes at shutdown)
+        0, // read cache disabled
         None,
     )
     .unwrap();
@@ -810,6 +813,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
     .unwrap();
 
     let harness = bm_replay::ReplayHarness::new(2);
+    harness.validate_restored_oracle(&driver).unwrap();
     let mut hashes = Vec::new();
     let mut boundary_distributed: Option<u64> = None;
     let mut pre_invalid_collector_leader_lamports: Option<u64> = None;
@@ -842,10 +846,10 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
             );
         }
         let parent = driver.current_slot();
-        let (hash, checkpoint) = harness
+        let (hash, _) = harness
             .replay(slot, parent, fixture.entries[&slot].clone(), &driver)
             .unwrap_or_else(|error| panic!("slot {slot} failed to replay: {error}"));
-        driver.seal_slot(slot, checkpoint).unwrap();
+        driver.seal_slot(slot).unwrap();
         driver.set_slot(slot);
         hashes.push((slot, hash));
 
@@ -1070,11 +1074,11 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
         }
     }
 
-    // Clean shutdown, production order (main.rs run-loop exit): the driver
-    // (last flush-channel sender) drops, the flush worker drains, join
-    // surfaces any flush error, then `persist_on_shutdown` publishes the
-    // final durable generation + clears the dirty marker before the store
-    // unlocks on final drop.
+    driver
+        .checkpoint_on_shutdown(upto, harness.shutdown_checkpoint(&driver))
+        .unwrap();
+    // Clean shutdown, production order: queue one final checkpoint after every
+    // sealed slot, drop senders, drain the writer, then publish state.
     drop(harness);
     drop(driver);
     drop(overlay_store);
@@ -1149,7 +1153,9 @@ fn integrated_boundary_replay_restart_is_deterministic() {
     // epoch-artifact sections, and content-addressed artifacts for BOTH
     // generated leader-schedule epochs (3 and 4).
     for dir in [dir_a.path(), dir_b.path()] {
-        let store = bm_snapshot::open_store(dir).unwrap();
+        let store = bm_snapshot::open_store(dir)
+            .unwrap()
+            .expect("clean fixture checkpoint must be reusable");
         assert_eq!(store.bank_slot(), LAST_SLOT);
         assert_eq!(store.checkpoint_slot(), Some(LAST_SLOT));
         assert!(

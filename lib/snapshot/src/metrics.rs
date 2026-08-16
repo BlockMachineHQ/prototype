@@ -40,7 +40,10 @@ pub fn describe() {
         EXTRACT_BYTES,
         "Decompressed bytes extracted from the snapshot tar (rate = decode throughput)"
     );
-    describe_counter!(EXTRACT_FILES, "Append-vec files extracted from the snapshot tar");
+    describe_counter!(
+        EXTRACT_FILES,
+        "Append-vec files extracted from the snapshot tar"
+    );
     describe_counter!(
         EXTRACT_ACCOUNTS,
         "Accounts landed + scattered in phase A (pre-dedup)"
@@ -49,7 +52,10 @@ pub fn describe() {
         BASE_ACCOUNTS_KEPT,
         "Accounts kept in the base index after merge dedup"
     );
-    describe_gauge!(BASE_APPENDVECS, "Append-vec files mmap'd as the immutable base");
+    describe_gauge!(
+        BASE_APPENDVECS,
+        "Append-vec files mmap'd as the immutable base"
+    );
     describe_gauge!(
         BASE_MMAP_MS,
         "Wall time to mmap the base append-vecs at store open (ms)"

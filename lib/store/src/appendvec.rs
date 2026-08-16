@@ -35,12 +35,18 @@ pub struct AvRecord<'a> {
 
 #[inline]
 fn read_u64(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes(buf[off..off + 8].try_into().expect("bounds-checked by caller"))
+    u64::from_le_bytes(
+        buf[off..off + 8]
+            .try_into()
+            .expect("bounds-checked by caller"),
+    )
 }
 
 #[inline]
 fn read_pubkey(buf: &[u8], off: usize) -> [u8; 32] {
-    buf[off..off + 32].try_into().expect("bounds-checked by caller")
+    buf[off..off + 32]
+        .try_into()
+        .expect("bounds-checked by caller")
 }
 
 /// Decode the record whose `StoredMeta` starts at `off`. Errors carry a

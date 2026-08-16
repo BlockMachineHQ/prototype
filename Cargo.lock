@@ -1289,7 +1289,6 @@ dependencies = [
  "bincode",
  "blake3",
  "bytemuck",
- "crossbeam-epoch",
  "memmap2 0.9.11",
  "rayon",
  "rustix",

@@ -396,8 +396,8 @@ pub struct SanitizeParams {
 
 /// The frozen stakes + leader identities for one epoch, produced by an
 /// [`EpochSource`] at a boundary. The catalog is authoritative for stake
-/// semantics; this legacy shape remains for boundary leader wiring until the
-/// dormant epoch path is completed.
+/// semantics; this shape carries boundary leader wiring alongside the frozen
+/// vote stakes.
 pub struct EpochStakes {
     pub vote_stakes: HashMap<Pubkey, (u64, ())>,
     pub total_stake: u64,
@@ -407,14 +407,13 @@ pub struct EpochStakes {
 /// Supplies the per-epoch boundary data the driver needs to cross an epoch and
 /// extends shred sigverify so the new epoch's shreds verify.
 /// Implemented by the binary (`ManifestEpochSource`): it reads ONLY the frozen
-/// `versioned_epoch_stakes` the manifest carries — recomputing later epochs from
-/// the store is the unimplemented E4 line (`epoch_stakes` returns `None` beyond
-/// the manifest, and the feed clean-halts). Kept as a trait so `lib/replay`
-/// stays free of the manifest + shred-stage wiring.
+/// `versioned_epoch_stakes` the manifest carries plus generated/restored epoch
+/// artifacts derived from replay state. Kept as a trait so `lib/replay` stays
+/// free of the manifest + shred-stage wiring.
 pub trait EpochSource: Send + Sync {
-    /// Frozen stakes + leaders for `epoch`, or `None` when unavailable (beyond
-    /// what the manifest bootstraps and not yet recomputable) — the driver then
-    /// declines to advance and the feed clean-halts.
+    /// Frozen stakes + leaders for `epoch`, or `None` when neither manifest nor
+    /// generated/restored state can supply it. The driver then declines to
+    /// advance and the feed clean-halts.
     fn epoch_stakes(&self, epoch: u64) -> Option<EpochStakes>;
     /// The FROZEN vote accounts (keyed by vote pubkey) for `epoch` — agave's
     /// `EpochStakes(epoch).stakes().vote_accounts()`. Their `commission` field is
@@ -433,8 +432,8 @@ pub trait EpochSource: Send + Sync {
         vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>,
     ) -> Result<(), String>;
     /// Small durable references to immutable generated epoch artifacts. The
-    /// artifact payloads are fsynced before publication; each slot checkpoint
-    /// carries only this compact reference set.
+    /// artifact payloads are fsynced before publication; the final shutdown
+    /// checkpoint carries only this compact reference set.
     fn checkpoint_blob(&self) -> Vec<u8>;
     /// Extend the shred-sigverify leader schedule to cover `epoch`, so its shreds
     /// pass sigverify. Called once, AFTER the driver has advanced into `epoch`.
@@ -3218,7 +3217,7 @@ impl ReplayDriver {
         parent_slot: Slot,
         last_blockhash: Hash,
         pool: &rayon::ThreadPool,
-    ) -> Result<(Hash, bm_store::Checkpoint), OverlayError> {
+    ) -> Result<Hash, OverlayError> {
         // Register this slot's blockhash into the recency window — agave does
         // this at the boundary tick, after all batches; the next slot then reads
         // it as its parent's `last_blockhash`.
@@ -3370,11 +3369,14 @@ impl ReplayDriver {
         bh.bank_hashes.insert(slot, bank_hash);
         bh.bank_hashes
             .retain(|chained, _| *chained + CHAIN_RETAIN >= slot);
+        Ok(bank_hash)
+    }
 
-        // Capture the resume checkpoint from the now-frozen slot state: the
-        // lattice accumulator, the parent-hash chain, and (below) the blockhash
-        // window. Serialization of these bounded in-memory structures is
-        // effectively infallible; a failure here is a bug, so fail loud.
+    /// Capture the one reusable resume checkpoint after replay has stopped at a
+    /// fully sealed slot boundary.
+    pub fn shutdown_checkpoint(&self, slot: Slot) -> bm_store::Checkpoint {
+        let guard = lock_recover(&self.bankhash);
+        let bh = &*guard;
         let lt_hash = bh.accumulator.to_bytes().to_vec();
         let bank_hashes = bincode::serialize(&bh.bank_hashes).expect("serialize bank-hash chain");
         drop(guard);
@@ -3419,33 +3421,25 @@ impl ReplayDriver {
             bincode::serialize(&self.epoch_ctx().inflation).expect("serialize running inflation"),
         ));
 
-        // Return the slot's checkpoint WITHOUT sealing. The feed first records
-        // this computed hash + this block's successful vote transactions, then
-        // appends the oracle's pending state to the checkpoint before sealing.
-        Ok((
-            bank_hash,
-            bm_store::Checkpoint {
-                lt_hash,
-                bank_hashes,
-                recent_blockhashes,
-                running_state,
-                // Extension sections (schema v8). The feed appends the oracle's
-                // pending-reconciliation blob before sealing (Backlog #6).
-                sections,
-            },
-        ))
+        bm_store::Checkpoint {
+            lt_hash,
+            bank_hashes,
+            recent_blockhashes,
+            running_state,
+            sections,
+        }
     }
 
-    /// Seal a finalized slot's writes + resume checkpoint into the asynchronous
-    /// flush stream. Execution, exact oracle reconciliation, and durable COW
-    /// generation are separate frontiers; pending oracle state travels with the
-    /// checkpoint so retroactive reconciliation survives restart.
-    pub fn seal_slot(
+    pub fn seal_slot(&self, slot: Slot) -> Result<(), OverlayError> {
+        self.store.seal_slot(slot)
+    }
+
+    pub fn checkpoint_on_shutdown(
         &self,
         slot: Slot,
         checkpoint: bm_store::Checkpoint,
     ) -> Result<(), OverlayError> {
-        self.store.seal_slot(slot, Some(checkpoint))
+        self.store.checkpoint_on_shutdown(slot, checkpoint)
     }
 
     /// The single chokepoint for staged account writes. Under W1 the lattice mix
@@ -4065,7 +4059,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (overlay, worker) = OverlayStore::spawn(base, 16, 0, 512);
+        let (overlay, worker) = OverlayStore::spawn(base, 0);
 
         let epoch_schedule = EpochSchedule::default();
         let clock = Clock {

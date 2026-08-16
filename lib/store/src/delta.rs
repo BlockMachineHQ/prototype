@@ -5,28 +5,22 @@
 //! hot account **recycles** its slot, so total capacity plateaus toward the live
 //! working set instead of growing linearly with slots.
 //!
-//! Concurrency: exactly one writer thread (the flush worker drives
-//! `put`/`tombstone`); many reader threads (the execute pool drives `get`). The
-//! hot read path takes only the index shard + segment-map read locks. Slot
-//! *reuse* would let the writer overwrite bytes a reader is mid-copy, so a freed
-//! slot rejoins its class free-list only after every reader pinned before the
-//! free has drained — epoch-based reclamation (`crossbeam_epoch`). Segment
-//! *unlink* stays `Arc`-guarded: a mid-read reader keeps the inode + mmap alive
-//! until it drops its `Arc<Segment>`.
+//! Concurrency: exactly one writer thread (the flush worker drives writes); many
+//! reader threads (the execute pool drives `get`). A reader retains its pubkey
+//! index-shard read lock until it has copied the complete record. Repointing that
+//! pubkey therefore waits for every reader that could have observed the old
+//! location, after which the writer can recycle it immediately. Segment unlink
+//! stays `Arc`-guarded.
 //!
-//! Durability is generation-based, not per-write. A snapshot is valid only while
-//! every `Loc` it names remains pinned; the store holds superseded locations out
-//! of reuse/unlink until a newer checksummed generation is atomically published
-//! (audit P0-4). Free-lists are NOT serialized; `restore` rebuilds them by
-//! scanning each class-homogeneous segment's slot grid against occupied slots.
+//! Free-lists are not serialized; `restore` rebuilds them by scanning each
+//! class-homogeneous segment's slot grid against occupied slots.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crossbeam_epoch as epoch;
 use memmap2::{MmapMut, MmapOptions};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize, Serializer};
@@ -92,9 +86,7 @@ fn placement_of(len: usize) -> Placement {
 }
 
 /// A delta location, or a tombstone hiding a base account. `size` is the true
-/// record length (≤ the slot width); `class`/`slot_size` identify the slot grid;
-/// `generation` bumps on every (re)allocation of the same `(seg, slot)`, guarding ABA
-/// on the optimistic read re-check.
+/// record length (≤ the slot width); `class`/`slot_size` identify the slot grid.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Loc {
     Live {
@@ -103,7 +95,6 @@ enum Loc {
         size: u32,
         class: u16,
         slot_size: u32,
-        generation: u32,
     },
     Tomb,
 }
@@ -130,8 +121,8 @@ pub(crate) enum Lookup {
 
 /// One memory-mapped, class-homogeneous segment file. Bytes are accessed through
 /// `ptr` (captured from `as_mut_ptr`); a single writer writes freshly-(re)allocated
-/// slots while readers copy committed records — reuse safety is enforced by the
-/// epoch-reclamation deferral in [`Delta`], not here.
+/// slots while readers copy committed records. Reuse safety is enforced by the
+/// pubkey index-shard lock in [`Delta::get`].
 struct Segment {
     // Keeps the mapping alive for the lifetime of `ptr`; not read directly.
     #[allow(dead_code)]
@@ -141,8 +132,8 @@ struct Segment {
 }
 
 // SAFETY: the raw `ptr` aliases `mmap`'s region; concurrent access to a given
-// slot's bytes is serialized by epoch reclamation (a slot is not reused while a
-// reader that could observe it is pinned).
+// slot's bytes is serialized by the index-shard lock (a slot is not reused while
+// a reader that could have observed it is copying).
 unsafe impl Send for Segment {}
 unsafe impl Sync for Segment {}
 
@@ -164,9 +155,9 @@ impl Segment {
             .open(&path)?;
         file.set_len(capacity as u64)?;
         reserve_blocks(&file, capacity as u64)?;
-        // A durable generation may reference this segment immediately. Sync the
-        // inode + directory entry at creation; later checkpoints msync record
-        // bytes before publishing state.bin.
+        // A clean shutdown checkpoint may reference this segment. Sync the inode
+        // and directory entry at creation; shutdown msyncs record bytes before
+        // publishing state.bin.
         file.sync_all()?;
         std::fs::File::open(dir)?.sync_all()?;
         // SAFETY: we own this freshly-created file exclusively.
@@ -208,8 +199,8 @@ impl Segment {
             off.checked_add(len).is_some_and(|end| end <= self.capacity),
             "delta read out of segment bounds"
         );
-        // SAFETY: `off..off+len` is a committed record; the slot is not reused
-        // while this reader is epoch-pinned.
+        // SAFETY: `off..off+len` is a committed record; the caller retains the
+        // pubkey shard's read lock, preventing reuse while this slice is copied.
         unsafe { std::slice::from_raw_parts(self.ptr.add(off), len) }
     }
 
@@ -219,8 +210,7 @@ impl Segment {
                 .is_some_and(|end| end <= self.capacity),
             "delta write out of segment bounds"
         );
-        // SAFETY: single writer; `off..` is a freshly-(re)allocated slot, which
-        // epoch reclamation guarantees no reader can currently observe.
+        // SAFETY: single writer; `off..` is a freshly allocated or quiesced slot.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(off), bytes.len());
         }
@@ -231,13 +221,11 @@ impl Segment {
     }
 }
 
-/// A freed-and-quiesced slot ready to be handed back out. `generation` is the
-/// generation to stamp on its next allocation.
+/// A freed-and-quiesced slot ready to be handed back out.
 #[derive(Clone, Copy)]
 struct FreeSlot {
     seg: u32,
     slot: u32,
-    generation: u32,
 }
 
 /// Per-class allocation cursor + free-list.
@@ -257,13 +245,7 @@ struct SegInfo {
     capacity: u64,
 }
 
-/// Writer-side allocation state. Mutated by the single writer under `put`/
-/// `tombstone`, and by epoch-deferred reclaim closures returning quiesced slots
-/// to their class free-list. Shared via `Arc<Mutex<_>>` so those `'static`
-/// closures can reach it. NOTE: reader threads CAN execute the deferred reclaim
-/// closures (crossbeam-epoch runs collection on whichever thread pins next), so
-/// a reader may briefly take this Mutex mid-`get` — keep holds short and never
-/// hold it across segment-creation syscalls longer than necessary.
+/// Writer-side allocation state. Mutated only by the single flush writer.
 struct AllocState {
     dir: PathBuf,
     seg_capacity: usize,
@@ -273,26 +255,9 @@ struct AllocState {
     // Aggregate counters (see `DeltaStats`).
     alive_bytes: u64,
     occupied_slot_bytes: u64,
-    pending_free_bytes: u64,
     capacity_bytes: u64,
     allocations: u64,
     reused: u64,
-}
-
-/// A slot the writer has logically freed (index repointed away) but which is not
-/// yet reusable — an epoch-deferred closure returns it once readers drain.
-struct PendingFree {
-    class: u16,
-    slot: FreeSlot,
-    slot_size: u32,
-}
-
-/// A slot allocated + written but not yet published to the index. Readers
-/// cannot observe it; `Delta::publish` makes it live, `Delta::release` rolls it
-/// back. Lets `commit_slot` stage a whole slot's records before repointing any
-/// index entry — the transactional preflight (audit P0-4B).
-pub(crate) struct Reservation {
-    loc: Loc,
 }
 
 impl AllocState {
@@ -305,7 +270,6 @@ impl AllocState {
             segs: HashMap::new(),
             alive_bytes: 0,
             occupied_slot_bytes: 0,
-            pending_free_bytes: 0,
             capacity_bytes: 0,
             allocations: 0,
             reused: 0,
@@ -339,12 +303,11 @@ impl AllocState {
                         size: record_len as u32,
                         class: DEDICATED,
                         slot_size: record_len as u32,
-                        generation: 0,
                     },
                 ))
             }
             Placement::Slab { class, slot_size } => {
-                let (seg, slot, generation) = self.alloc_slab_slot(segments, class, slot_size)?;
+                let (seg, slot) = self.alloc_slab_slot(segments, class, slot_size)?;
                 self.segs
                     .get_mut(&seg)
                     .expect("slab segment present")
@@ -361,7 +324,6 @@ impl AllocState {
                         size: record_len as u32,
                         class,
                         slot_size,
-                        generation,
                     },
                 ))
             }
@@ -373,10 +335,10 @@ impl AllocState {
         segments: &RwLock<HashMap<u32, Arc<Segment>>>,
         class: u16,
         slot_size: u32,
-    ) -> Result<(u32, u32, u32)> {
+    ) -> Result<(u32, u32)> {
         if let Some(fs) = self.classes[class as usize].free.pop() {
             self.reused += 1;
-            return Ok((fs.seg, fs.slot, fs.generation));
+            return Ok((fs.seg, fs.slot));
         }
         // Bump-allocate from the class's active segment, creating one if needed.
         let need_new = match self.classes[class as usize].active_seg {
@@ -398,7 +360,7 @@ impl AllocState {
             .expect("active segment just ensured");
         let slot = self.classes[class as usize].bump_next;
         self.classes[class as usize].bump_next += 1;
-        Ok((id, slot, 0))
+        Ok((id, slot))
     }
 
     fn create_segment(
@@ -428,24 +390,16 @@ impl AllocState {
     }
 
     /// Account for freeing `loc`'s slot (its index entry is already repointed).
-    /// Returns a `PendingFree` when the slot should rejoin the free-list after
-    /// reader quiescence; `None` when the slot was reclaimed synchronously
-    /// (dedicated segment, or the slot drained its slab segment → unlinked).
-    fn free(
-        &mut self,
-        segments: &RwLock<HashMap<u32, Arc<Segment>>>,
-        loc: Loc,
-    ) -> Option<PendingFree> {
+    fn free(&mut self, segments: &RwLock<HashMap<u32, Arc<Segment>>>, loc: Loc) {
         let Loc::Live {
             seg,
             slot,
             size,
             class,
             slot_size,
-            generation,
         } = loc
         else {
-            return None;
+            return;
         };
         self.occupied_slot_bytes = self.occupied_slot_bytes.saturating_sub(slot_size as u64);
         self.alive_bytes = self.alive_bytes.saturating_sub(size as u64);
@@ -453,7 +407,9 @@ impl AllocState {
         let (occupied_now, is_active) = {
             // Segment already unlinked (its slots were all dead) — nothing to
             // account beyond the byte counters above.
-            let info = self.segs.get_mut(&seg)?;
+            let Some(info) = self.segs.get_mut(&seg) else {
+                return;
+            };
             info.occupied = info.occupied.saturating_sub(1);
             let is_active =
                 self.classes.get(class as usize).and_then(|c| c.active_seg) == Some(seg);
@@ -464,29 +420,13 @@ impl AllocState {
         // is unlinked (Arc keeps a mid-read reader's mmap alive).
         if class == DEDICATED || (occupied_now == 0 && !is_active) {
             self.unlink_segment(segments, seg);
-            return None;
+            return;
         }
 
-        self.pending_free_bytes += slot_size as u64;
-        Some(PendingFree {
-            class,
-            slot: FreeSlot {
-                seg,
-                slot,
-                generation: generation.wrapping_add(1),
-            },
-            slot_size,
-        })
-    }
-
-    /// Return a quiesced slot to its class free-list (or drop it if its segment
-    /// was unlinked in the interim). Called from the epoch-deferred closure.
-    fn reclaim(&mut self, pending: PendingFree) {
-        self.pending_free_bytes = self
-            .pending_free_bytes
-            .saturating_sub(pending.slot_size as u64);
-        if self.segs.contains_key(&pending.slot.seg) {
-            self.classes[pending.class as usize].free.push(pending.slot);
+        if self.segs.contains_key(&seg) {
+            self.classes[class as usize]
+                .free
+                .push(FreeSlot { seg, slot });
         }
     }
 
@@ -505,12 +445,17 @@ impl AllocState {
         // Drop the mmap Arc from the shared table; a mid-read reader keeps its
         // own clone (and the inode) alive until it finishes.
         segments.write().unwrap().remove(&seg);
-        let _ = fs::remove_file(self.dir.join(Segment::filename(seg)));
+        let path = self.dir.join(Segment::filename(seg));
+        if let Err(error) = fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, path = %path.display(), "failed to unlink drained delta segment");
+        }
     }
 }
 
-/// Serializable delta state persisted in each periodic generation with the slot
-/// checkpoint. Free-lists + bump cursors are not persisted; `restore` rebuilds them.
+/// Serializable delta state persisted at clean shutdown. Free-lists and bump
+/// cursors are rebuilt on restore.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct DeltaSnapshot {
     segments: Vec<SegMeta>,
@@ -562,32 +507,17 @@ pub(crate) struct DeltaStats {
     pub alive_bytes: u64,
     pub capacity_bytes: u64,
     pub occupied_slot_bytes: u64,
-    pub pending_free_bytes: u64,
     pub allocations: u64,
     pub reused: u64,
-    pub read_retries: u64,
 }
 
 pub(crate) struct Delta {
     dir: PathBuf,
     segments: RwLock<HashMap<u32, Arc<Segment>>>,
-    alloc: Arc<Mutex<AllocState>>,
+    alloc: Mutex<AllocState>,
     index: Vec<RwLock<HashMap<[u8; 32], Loc>>>,
     /// Net change to the resolvable-account count vs the base (informational).
     extra_len: AtomicI64,
-    /// Optimistic-read retries (reuse/read contention health). Read-path atomic.
-    read_retries: AtomicU64,
-    /// Superseded locations that may still be referenced by the last durable
-    /// `state.bin` generation. They cannot enter reader-epoch reclamation (and
-    /// therefore cannot be reused/unlinked) until a newer generation is
-    /// atomically published. Single writer, but a Mutex keeps the ownership
-    /// boundary explicit for checkpoint code.
-    generation_pins: Mutex<Vec<Loc>>,
-    generation_pending_bytes: AtomicU64,
-    /// Test-only fault injection: successful `reserve` calls remaining before
-    /// one injected failure (-1 = disabled).
-    #[cfg(test)]
-    fail_reserve_after: AtomicI64,
 }
 
 fn new_index() -> Vec<RwLock<HashMap<[u8; 32], Loc>>> {
@@ -614,10 +544,7 @@ fn clean_segments(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Remove segment files not named by the durable generation being restored.
-/// They are either post-generation COW writes from an unclean run or old pinned
-/// segments released after the state rename. `next_id` in the snapshot prevents
-/// name reuse either way, but deleting them here reclaims disk immediately.
+/// Remove segment files not named by the clean checkpoint being restored.
 fn clean_unlisted_segments(dir: &Path, listed: &HashSet<u32>) -> Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -687,20 +614,16 @@ impl Delta {
         Ok(Self {
             dir: dir.to_path_buf(),
             segments: RwLock::new(HashMap::new()),
-            alloc: Arc::new(Mutex::new(AllocState::new(dir.to_path_buf(), capacity))),
+            alloc: Mutex::new(AllocState::new(dir.to_path_buf(), capacity)),
             index: new_index(),
             extra_len: AtomicI64::new(0),
-            read_retries: AtomicU64::new(0),
-            generation_pins: Mutex::new(Vec::new()),
-            generation_pending_bytes: AtomicU64::new(0),
-            #[cfg(test)]
-            fail_reserve_after: AtomicI64::new(-1),
         })
     }
 
     /// Reload a delta from a persisted snapshot, rebuilding free-lists by
     /// scanning each class-homogeneous segment's slot grid against the index's
-    /// occupied slots and unlinking any fully-dead segment.
+    /// occupied slots. Every listed segment must remain referenced by the index;
+    /// accepting and unlinking an extra would mutate a clean checkpoint on open.
     pub(crate) fn restore(dir: &Path, snap: DeltaSnapshot) -> Result<Self> {
         let listed: HashSet<u32> = snap.segments.iter().map(|sm| sm.id).collect();
         clean_unlisted_segments(dir, &listed)?;
@@ -752,8 +675,9 @@ impl Delta {
             index[pk[0] as usize].write().unwrap().insert(pk, loc);
         }
 
-        // Every non-indexed slot of a surviving segment is free; a segment with
-        // no live slots is unlinked outright (reclaims disk on restore).
+        // Every non-indexed slot of a surviving segment is free. Snapshot
+        // serialization lists only index-reachable segments, so an empty listed
+        // segment is corruption rather than cleanup work.
         let seg_ids: Vec<u32> = state.segs.keys().copied().collect();
         for seg in seg_ids {
             let (class, slot_capacity) = {
@@ -761,8 +685,9 @@ impl Delta {
                 (info.class, info.slot_capacity)
             };
             if state.segs[&seg].occupied == 0 {
-                state.unlink_segment(&segments, seg);
-                continue;
+                return Err(StoreError::Corrupt(format!(
+                    "delta snapshot lists unreferenced segment {seg}"
+                )));
             }
             if class == DEDICATED {
                 continue; // single occupied slot, no free grid
@@ -771,11 +696,7 @@ impl Delta {
             let free = &mut state.classes[class as usize].free;
             for slot in 0..slot_capacity {
                 if !taken.contains(&slot) {
-                    free.push(FreeSlot {
-                        seg,
-                        slot,
-                        generation: 0,
-                    });
+                    free.push(FreeSlot { seg, slot });
                 }
             }
         }
@@ -783,14 +704,9 @@ impl Delta {
         Ok(Self {
             dir: dir.to_path_buf(),
             segments,
-            alloc: Arc::new(Mutex::new(state)),
+            alloc: Mutex::new(state),
             index,
             extra_len: AtomicI64::new(snap.extra_len),
-            read_retries: AtomicU64::new(0),
-            generation_pins: Mutex::new(Vec::new()),
-            generation_pending_bytes: AtomicU64::new(0),
-            #[cfg(test)]
-            fail_reserve_after: AtomicI64::new(-1),
         })
     }
 
@@ -818,69 +734,14 @@ impl Delta {
         out
     }
 
-    /// Free `old`'s slot after its index entry has been repointed/tombstoned.
-    /// Slab slots are returned to the free-list only after reader quiescence
-    /// (epoch-deferred); dedicated/drained segments are unlinked synchronously.
+    /// Free `old` after its index entry has been repointed. Acquiring the shard
+    /// write lock already waited for every reader that could have observed it.
     fn free_old(&self, old: Loc) {
-        let mut state = self.alloc.lock().unwrap();
-        if let Some(pending) = state.free(&self.segments, old) {
-            drop(state);
-            let alloc = self.alloc.clone();
-            let guard = epoch::pin();
-            // SAFETY: the closure captures only `Send` owned data + an `Arc`;
-            // crossbeam-epoch runs it after every reader pinned before this
-            // point has unpinned, so the slot cannot be reused while a reader
-            // that observed its old `Loc` is still copying bytes.
-            unsafe {
-                guard.defer_unchecked(move || {
-                    alloc.lock().unwrap().reclaim(pending);
-                });
-            }
-        }
+        self.alloc.lock().unwrap().free(&self.segments, old);
     }
 
-    /// Pin a superseded location until the next durable generation. The last
-    /// published state file may still point at it, so ordinary epoch-reader
-    /// quiescence alone is NOT enough to permit reuse (audit P0-4A).
-    fn pin_old_generation(&self, old: Loc) {
-        let Loc::Live { slot_size, .. } = old else {
-            return;
-        };
-        self.generation_pending_bytes
-            .fetch_add(slot_size as u64, Ordering::Relaxed);
-        self.generation_pins.lock().unwrap().push(old);
-    }
-
-    /// A newer checksummed generation is durable. Locations absent from that
-    /// generation can now enter the normal epoch-reader reclamation path.
-    pub(crate) fn release_generation_pins(&self) {
-        let pins = std::mem::take(&mut *self.generation_pins.lock().unwrap());
-        for old in pins {
-            if let Loc::Live { slot_size, .. } = old {
-                self.generation_pending_bytes
-                    .fetch_sub(slot_size as u64, Ordering::Relaxed);
-            }
-            self.free_old(old);
-        }
-    }
-
-    /// Allocate a slot for `record` and write its bytes WITHOUT touching the
-    /// index. No reader can observe the slot until `publish` repoints an index
-    /// entry at it, so a reservation is free to roll back (`release`) — the
-    /// staging half of the transactional `commit_slot` (audit P0-4B).
-    pub(crate) fn reserve(&self, record: &[u8]) -> Result<Reservation> {
-        #[cfg(test)]
-        {
-            let remaining = self.fail_reserve_after.load(Ordering::Relaxed);
-            if remaining == 0 {
-                self.fail_reserve_after.store(-1, Ordering::Relaxed);
-                return Err(StoreError::Corrupt("injected reserve failure".into()));
-            }
-            if remaining > 0 {
-                self.fail_reserve_after
-                    .store(remaining - 1, Ordering::Relaxed);
-            }
-        }
+    /// Allocate, write, and publish one current account value.
+    pub(crate) fn put(&self, pubkey: &[u8; 32], record: &[u8]) -> Result<Option<bool>> {
         let (seg_arc, off, loc) = {
             let mut state = self.alloc.lock().unwrap();
             let (seg, off, loc) = state.alloc(&self.segments, record.len())?;
@@ -894,49 +755,15 @@ impl Delta {
             (arc, off, loc)
         };
         seg_arc.write_at(off, record);
-        Ok(Reservation { loc })
-    }
-
-    /// Make a reservation live: point `pubkey` at it, freeing the previous slot
-    /// (if any) after the repoint. Pure in-memory index work — infallible.
-    /// Returns the pre-publish index state (`Some(true)` live, `Some(false)`
-    /// tombstoned, `None` absent from the delta) so the caller's len bookkeeping
-    /// needs no second index probe.
-    pub(crate) fn publish(&self, pubkey: &[u8; 32], res: Reservation) -> Option<bool> {
         let prev = self.index[pubkey[0] as usize]
             .write()
             .unwrap()
-            .insert(*pubkey, res.loc);
+            .insert(*pubkey, loc);
         let was_live = prev.as_ref().map(|loc| matches!(loc, Loc::Live { .. }));
         if let Some(prev) = prev {
-            self.pin_old_generation(prev);
+            self.free_old(prev);
         }
-        was_live
-    }
-
-    /// Roll back an unpublished reservation. The index was never repointed, so
-    /// no reader can have observed the slot — it rejoins its free-list
-    /// synchronously, no epoch deferral needed (a dedicated segment is unlinked).
-    pub(crate) fn release(&self, res: Reservation) {
-        let mut state = self.alloc.lock().unwrap();
-        if let Some(pending) = state.free(&self.segments, res.loc) {
-            state.reclaim(pending);
-        }
-    }
-
-    /// Write an account record and point `pubkey` at it in one step
-    /// (reserve + publish). Single-record convenience over the two-phase API.
-    #[cfg(test)]
-    pub(crate) fn put(&self, pubkey: &[u8; 32], record: &[u8]) -> Result<Option<bool>> {
-        let res = self.reserve(record)?;
-        Ok(self.publish(pubkey, res))
-    }
-
-    /// Arm the test-only fault injection: the (n+1)-th subsequent `reserve`
-    /// fails once, then the injection disarms.
-    #[cfg(test)]
-    pub(crate) fn inject_reserve_failure_after(&self, n: i64) {
-        self.fail_reserve_after.store(n, Ordering::Relaxed);
+        Ok(was_live)
     }
 
     /// Tombstone `pubkey` (delete). The caller only calls this for a currently
@@ -948,7 +775,7 @@ impl Delta {
             .unwrap()
             .insert(*pubkey, Loc::Tomb);
         if let Some(prev) = prev {
-            self.pin_old_generation(prev);
+            self.free_old(prev);
         }
     }
 
@@ -967,7 +794,7 @@ impl Delta {
         };
         let was_live = prev.as_ref().map(|loc| matches!(loc, Loc::Live { .. }));
         if let Some(prev) = prev {
-            self.pin_old_generation(prev);
+            self.free_old(prev);
         }
         was_live
     }
@@ -975,50 +802,36 @@ impl Delta {
     pub(crate) fn get(&self, pubkey: &Pubkey) -> Result<Lookup> {
         let arr = pubkey.as_array();
         let shard = arr[0] as usize;
-        loop {
-            // Pin an epoch for the whole read: a slab slot freed concurrently is
-            // not reused (overwritten) until this guard drops, so the memcpy
-            // below cannot observe torn bytes.
-            let _guard = epoch::pin();
-            let loc = self.index[shard].read().unwrap().get(arr).copied();
-            let (seg, off, size) = match loc {
-                None => return Ok(Lookup::NotInDelta),
-                Some(Loc::Tomb) => return Ok(Lookup::Deleted),
-                Some(live @ Loc::Live { seg, size, .. }) => {
-                    (seg, live.offset().expect("live loc has offset"), size)
-                }
-            };
-            let arc = self.segments.read().unwrap().get(&seg).cloned();
-            let Some(seg_arc) = arc else {
-                // Segment unlinked after we read the entry; the index has been
-                // repointed by now — retry.
-                self.read_retries.fetch_add(1, Ordering::Relaxed);
-                continue;
-            };
-            let bytes = seg_arc.read(off, size as usize);
-            let rec = encode::read_record(bytes).map_err(|reason| StoreError::Malformed {
+        let index = self.index[shard].read().unwrap();
+        let (seg, off, size) = match index.get(arr).copied() {
+            None => return Ok(Lookup::NotInDelta),
+            Some(Loc::Tomb) => return Ok(Lookup::Deleted),
+            Some(live @ Loc::Live { seg, size, .. }) => {
+                (seg, live.offset().expect("live loc has offset"), size)
+            }
+        };
+        let seg_arc = self
+            .segments
+            .read()
+            .unwrap()
+            .get(&seg)
+            .cloned()
+            .expect("index references a live segment");
+        let rec = encode::read_record(seg_arc.read(off, size as usize)).map_err(|reason| {
+            StoreError::Malformed {
                 context: "delta record",
                 reason: reason.into(),
-            })?;
-            let view = AccountView {
-                pubkey: *pubkey,
-                modification_slot: rec.modification_slot,
-                lamports: rec.lamports,
-                rent_epoch: rec.rent_epoch,
-                owner: Pubkey::new_from_array(rec.owner),
-                executable: rec.executable,
-                data: rec.data.to_vec(),
-            };
-            // Optimistic re-check: accept only if the entry (incl. generation) is
-            // byte-for-byte the one we read; otherwise a concurrent overwrite may
-            // have raced us — retry.
-            let recheck = self.index[shard].read().unwrap().get(arr).copied();
-            if recheck != loc {
-                self.read_retries.fetch_add(1, Ordering::Relaxed);
-                continue;
             }
-            return Ok(Lookup::Found(view));
-        }
+        })?;
+        Ok(Lookup::Found(AccountView {
+            pubkey: *pubkey,
+            modification_slot: rec.modification_slot,
+            lamports: rec.lamports,
+            rent_epoch: rec.rent_epoch,
+            owner: Pubkey::new_from_array(rec.owner),
+            executable: rec.executable,
+            data: rec.data.to_vec(),
+        }))
     }
 
     pub(crate) fn stats(&self) -> DeltaStats {
@@ -1028,11 +841,8 @@ impl Delta {
             alive_bytes: state.alive_bytes,
             capacity_bytes: state.capacity_bytes,
             occupied_slot_bytes: state.occupied_slot_bytes,
-            pending_free_bytes: state.pending_free_bytes
-                + self.generation_pending_bytes.load(Ordering::Relaxed),
             allocations: state.allocations,
             reused: state.reused,
-            read_retries: self.read_retries.load(Ordering::Relaxed),
         }
     }
 
@@ -1060,10 +870,7 @@ impl Delta {
                 index.push((*pk, *loc));
             }
         }
-        // Persist ONLY segments reachable from the new index. The old durable
-        // generation's pinned-but-now-dead segments are deliberately excluded;
-        // after the atomic state rename they can be unlinked without making the
-        // new generation reference a missing file.
+        // Persist only segments reachable from the current index.
         let (segments, next_id) = {
             let state = self.alloc.lock().unwrap();
             let segments = referenced_segments
@@ -1132,10 +939,6 @@ impl Delta {
 mod tests {
     use super::*;
     use tempfile::tempdir;
-
-    // Crossbeam's collector is process-global. Tests that require an exact
-    // reclamation point must not overlap the sustained pinned readers below.
-    static EPOCH_RECLAMATION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn record(byte: u8, len: usize) -> Vec<u8> {
         let mut out = Vec::new();
@@ -1212,7 +1015,6 @@ mod tests {
 
     #[test]
     fn overwrite_reuses_slot_and_bounds_capacity() {
-        let _epoch_test_guard = EPOCH_RECLAMATION_TEST_LOCK.lock().unwrap();
         let dir = tempdir().unwrap();
         // Small segments so churn would rotate under the old append model.
         let d = Delta::create_with_capacity(dir.path(), 64 * 1024).unwrap();
@@ -1225,15 +1027,7 @@ mod tests {
         // capacity must plateau (not grow linearly with writes).
         for i in 0..5000u32 {
             d.put(&churn, &record((i % 251) as u8, 100)).unwrap();
-            // Model periodic durable generations: old Locs stay pinned within
-            // an interval, then enter reader-epoch reclamation together.
-            if i % 32 == 31 {
-                d.release_generation_pins();
-                epoch::pin().flush();
-            }
         }
-        d.release_generation_pins();
-        epoch::pin().flush();
         assert_eq!(found_data(&d, &churn).unwrap().len(), 100);
         let cap_final = d.stats().capacity_bytes;
         assert_eq!(
@@ -1246,7 +1040,6 @@ mod tests {
 
     #[test]
     fn drained_segment_is_unlinked() {
-        let _epoch_test_guard = EPOCH_RECLAMATION_TEST_LOCK.lock().unwrap();
         let dir = tempdir().unwrap();
         // One 4 KiB segment holds a handful of 600B (1 KiB-class) slots.
         let d = Delta::create_with_capacity(dir.path(), 4 * 1024).unwrap();
@@ -1260,10 +1053,6 @@ mod tests {
         for pk in &keys {
             d.tombstone(pk);
         }
-        // Segment unlink is generation-gated: the old durable snapshot may
-        // still reference these Locs until the next generation publishes.
-        d.release_generation_pins();
-        epoch::pin().flush();
         assert!(
             d.stats().segments < segs_before,
             "drained segments should be unlinked"
@@ -1272,7 +1061,6 @@ mod tests {
 
     #[test]
     fn concurrent_readers_during_churn() {
-        let _epoch_test_guard = EPOCH_RECLAMATION_TEST_LOCK.lock().unwrap();
         use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tempdir().unwrap();
         let d = Arc::new(Delta::create_with_capacity(dir.path(), 128 * 1024).unwrap());
@@ -1301,10 +1089,6 @@ mod tests {
         for i in 0..20_000u32 {
             let v = (i % 251) as u8;
             d.put(&key, &record(v, 200)).unwrap();
-            if i % 512 == 511 {
-                d.release_generation_pins();
-                epoch::pin().flush();
-            }
         }
         stop.store(true, Ordering::Relaxed);
         for r in readers {
@@ -1329,7 +1113,6 @@ mod tests {
                 pk[0] = i;
                 pk[1] = i.wrapping_mul(3);
                 d.put(&pk, &record(i, (i % 40) as usize + 8)).unwrap();
-                epoch::pin().flush();
             }
             d.add_extra_len(200);
             d.flush_segments().unwrap();
@@ -1361,7 +1144,6 @@ mod tests {
         assert_eq!(found_data(&d, &pk).unwrap().len(), big);
         // Overwriting frees the dedicated segment and makes a new one.
         d.put(&pk, &record(8, big)).unwrap();
-        epoch::pin().flush();
         assert_eq!(found_data(&d, &pk).unwrap()[0], 8);
     }
 }

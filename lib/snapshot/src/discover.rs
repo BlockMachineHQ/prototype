@@ -127,13 +127,10 @@ pub(super) fn resolve_latest_incremental(
                 .name(format!("bm-snap-reincr-{i:02}"))
                 .spawn_scoped(s, move || {
                     while let Ok((pubkey, rpc_addr)) = job_rx.recv() {
-                        let name = resolve_snapshot_name(
-                            agent,
-                            rpc_addr,
-                            "incremental-snapshot.tar.bz2",
-                        )
-                        .as_deref()
-                        .and_then(parse_incremental_snapshot_name);
+                        let name =
+                            resolve_snapshot_name(agent, rpc_addr, "incremental-snapshot.tar.bz2")
+                                .as_deref()
+                                .and_then(parse_incremental_snapshot_name);
                         if let Some(name) = name {
                             // Only the same base; a different base_slot means the
                             // peer rolled to a new full and can't extend ours.

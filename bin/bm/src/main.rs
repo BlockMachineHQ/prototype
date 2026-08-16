@@ -45,7 +45,6 @@ use solana_sdk_ids::sysvar;
 const CLOCK_ID: Pubkey = pubkey!("SysvarC1ock11111111111111111111111111111111");
 /// `SysvarEpochSchedu1e111111111111111111111111`
 const EPOCH_SCHEDULE_ID: Pubkey = pubkey!("SysvarEpochSchedu1e111111111111111111111111");
-const REPLAY_MAX_HOT_ACCOUNTS: usize = 1_000_000;
 
 /// How long the spool bootstrap waits for the gossip vote-tip proxy's first
 /// estimate before failing loud. Gossip has been alive since discovery, so
@@ -121,6 +120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         peer_discovery_target,
         snapshot_archives_dir,
         ledger_dir,
+        fresh_snapshot,
         snapshot_connect_timeout,
         snapshot_probe_timeout,
         snapshot_min_peer_kbps,
@@ -137,7 +137,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         repair_validators,
         replay_exec_threads,
         read_cache_bytes,
-        checkpoint_interval_slots,
         leader_window_behind,
         leader_window_ahead,
         metrics_bind,
@@ -194,120 +193,130 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     metrics::set_phase(metrics::Phase::StoreOpen);
     metrics::set_stage(metrics::stage::STORE_OPEN, true);
     let probe_open = std::time::Instant::now();
-    let probe = bm_snapshot::open_store(&extract_dir)?;
-    metrics::set_stage(metrics::stage::STORE_OPEN, false);
-    let (store, spool): (AccountsStore, Option<Spool>) = if probe.bank_slot() != 0 {
-        ::metrics::gauge!(bm_snapshot::metrics::BASE_MMAP_MS)
-            .set(probe_open.elapsed().as_millis() as f64);
-        tracing::info!(
-            bank_slot = probe.bank_slot(),
-            accounts = probe.len(),
-            reopen_ms = probe_open.elapsed().as_millis() as u64,
-            "store populated; skipping gossip + download + unpack",
-        );
-        (probe, None)
-    } else if let Some(archive_paths) = bm_snapshot::find_archive(&snapshot_archives_dir) {
-        drop(probe);
-        tracing::info!(
-            archives = archive_paths.len(),
-            "matching snapshot archive pair present; skipping gossip + download",
-        );
-        metrics::set_phase(metrics::Phase::Extract);
-        (bm_snapshot::unpack(&archive_paths, &extract_dir)?, None)
+    let mut probe = if fresh_snapshot {
+        tracing::warn!("operator requested a fresh network snapshot");
+        None
     } else {
-        drop(probe);
-        metrics::set_phase(metrics::Phase::Gossip);
-        // Gossip stays alive through the whole bootstrap (spool needs the
-        // advertised socket); its lane is closed at hand-off.
-        metrics::set_stage(metrics::stage::GOSSIP, true);
-        tracing::info!(?entrypoints, "joining gossip for snapshot discovery");
-
-        let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host)?;
-        gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
-        gossip_table.print_peers();
-
-        metrics::set_phase(metrics::Phase::Discover);
-        metrics::set_stage(metrics::stage::DISCOVER, true);
-        let snapshot_pair = bm_snapshot::discover(&gossip_table, snapshot_probe_timeout)?;
-        metrics::set_stage(metrics::stage::DISCOVER, false);
-
-        let full_slot = snapshot_pair.full_slot;
-        let full_hash = snapshot_pair.full_hash;
-        let incremental_slot = snapshot_pair.incremental_slot;
-        let incremental_hash = snapshot_pair.incremental_hash;
-
-        metrics::set_phase(metrics::Phase::Extract);
-        tracing::info!(
-            full_slot,
-            full_hash = %full_hash,
-            incremental_slot,
-            incremental_hash = %incremental_hash,
-            "streaming snapshot extract (compressed archive never lands on disk)",
-        );
-        // Pipe the download straight into extract on its own thread: decode/
-        // land/scatter overlap the download, the ~70 GB compressed archive
-        // never touches the disk, and main is free to bootstrap the spool the
-        // moment the full's bank manifest is captured mid-stream (it sits
-        // before the huge accounts section in the tar).
-        let (manifest_tx, manifest_rx) = crossbeam_channel::bounded(1);
-        let fetcher = std::thread::Builder::new()
-            .name("bmSnapFetch".into())
-            .spawn({
-                let extract_dir = extract_dir.clone();
-                move || {
-                    bm_snapshot::fetch_and_unpack(
-                        snapshot_pair,
-                        &extract_dir,
-                        snapshot_connect_timeout,
-                        snapshot_min_peer_kbps,
-                        Some(manifest_tx),
-                    )
-                }
-            })?;
-
-        // Parallel bootstrap: keep gossip ALIVE (TVU reception needs the socket
-        // advertised via live ContactInfo) and start spooling live turbine the
-        // moment the manifest lands — its frozen epoch stakes supply BOTH the
-        // shred-sigverify leader schedule and the tip-proxy stake weights, so
-        // the slots produced *during* the download are already replayable when
-        // the store lands. Zero RPC. This keeps the CRDS RSS growth the serial
-        // path dodged by shutting gossip down here — an accepted cost: the
-        // spool collapses the otherwise-multi-hour repair catch-up to a small
-        // seed gap. A closed channel means the fetch failed before capturing a
-        // manifest; fall through and surface the fetch error from the join.
-        let spool = match manifest_rx.recv() {
-            Ok((manifest_slot, manifest_blob)) => {
-                metrics::set_phase(metrics::Phase::Spool);
-                // Spool runs concurrently with extract → base-index →
-                // store-open; its lane stays active (closed at hand-off) so
-                // the overlap is visible.
-                metrics::set_stage(metrics::stage::SPOOL, true);
-                let seed =
-                    bm_snapshot::manifest::parse_manifest_bytes(manifest_slot, &manifest_blob)?;
-                Some(start_spool(
-                    gossip_table,
-                    incremental_slot,
-                    &shreds_dir,
-                    WindowConfig {
-                        ram_slots: shred_ram_slots,
-                        ram_bytes: shred_ram_bytes,
-                    },
-                    tvu_ingress,
-                    tvu_recv_buffer_bytes,
-                    &seed,
-                    leader_window_behind,
-                    leader_window_ahead,
-                    exit.clone(),
-                )?)
-            }
-            Err(_) => None,
-        };
-
-        let store = fetcher
-            .join()
-            .map_err(|_| "snapshot fetch thread panicked")??;
-        (store, spool)
+        bm_snapshot::open_store(&extract_dir)?
     };
+    let force_network_snapshot = probe.is_none();
+    metrics::set_stage(metrics::stage::STORE_OPEN, false);
+    let (store, spool): (AccountsStore, Option<Spool>) =
+        if probe.as_ref().is_some_and(|store| store.bank_slot() != 0) {
+            let probe = probe.take().expect("checked populated probe");
+            ::metrics::gauge!(bm_snapshot::metrics::BASE_MMAP_MS)
+                .set(probe_open.elapsed().as_millis() as f64);
+            tracing::info!(
+                bank_slot = probe.bank_slot(),
+                accounts = probe.len(),
+                reopen_ms = probe_open.elapsed().as_millis() as u64,
+                "store populated; skipping gossip + download + unpack",
+            );
+            (probe, None)
+        } else if !force_network_snapshot
+            && let Some(archive_paths) = bm_snapshot::find_archive(&snapshot_archives_dir)
+        {
+            drop(probe.take());
+            tracing::info!(
+                archives = archive_paths.len(),
+                "matching snapshot archive pair present; skipping gossip + download",
+            );
+            metrics::set_phase(metrics::Phase::Extract);
+            (bm_snapshot::unpack(&archive_paths, &extract_dir)?, None)
+        } else {
+            drop(probe.take());
+            metrics::set_phase(metrics::Phase::Gossip);
+            // Gossip stays alive through the whole bootstrap (spool needs the
+            // advertised socket); its lane is closed at hand-off.
+            metrics::set_stage(metrics::stage::GOSSIP, true);
+            tracing::info!(?entrypoints, "joining gossip for snapshot discovery");
+
+            let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host)?;
+            gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
+            gossip_table.print_peers();
+
+            metrics::set_phase(metrics::Phase::Discover);
+            metrics::set_stage(metrics::stage::DISCOVER, true);
+            let snapshot_pair = bm_snapshot::discover(&gossip_table, snapshot_probe_timeout)?;
+            metrics::set_stage(metrics::stage::DISCOVER, false);
+
+            let full_slot = snapshot_pair.full_slot;
+            let full_hash = snapshot_pair.full_hash;
+            let incremental_slot = snapshot_pair.incremental_slot;
+            let incremental_hash = snapshot_pair.incremental_hash;
+
+            metrics::set_phase(metrics::Phase::Extract);
+            tracing::info!(
+                full_slot,
+                full_hash = %full_hash,
+                incremental_slot,
+                incremental_hash = %incremental_hash,
+                "streaming snapshot extract (compressed archive never lands on disk)",
+            );
+            // Pipe the download straight into extract on its own thread: decode/
+            // land/scatter overlap the download, the ~70 GB compressed archive
+            // never touches the disk, and main is free to bootstrap the spool the
+            // moment the full's bank manifest is captured mid-stream (it sits
+            // before the huge accounts section in the tar).
+            let (manifest_tx, manifest_rx) = crossbeam_channel::bounded(1);
+            let fetcher = std::thread::Builder::new()
+                .name("bmSnapFetch".into())
+                .spawn({
+                    let extract_dir = extract_dir.clone();
+                    move || {
+                        bm_snapshot::fetch_and_unpack(
+                            snapshot_pair,
+                            &extract_dir,
+                            snapshot_connect_timeout,
+                            snapshot_min_peer_kbps,
+                            Some(manifest_tx),
+                        )
+                    }
+                })?;
+
+            // Parallel bootstrap: keep gossip ALIVE (TVU reception needs the socket
+            // advertised via live ContactInfo) and start spooling live turbine the
+            // moment the manifest lands — its frozen epoch stakes supply BOTH the
+            // shred-sigverify leader schedule and the tip-proxy stake weights, so
+            // the slots produced *during* the download are already replayable when
+            // the store lands. Zero RPC. This keeps the CRDS RSS growth the serial
+            // path dodged by shutting gossip down here — an accepted cost: the
+            // spool collapses the otherwise-multi-hour repair catch-up to a small
+            // seed gap. A closed channel means the fetch failed before capturing a
+            // manifest; fall through and surface the fetch error from the join.
+            let spool = match manifest_rx.recv() {
+                Ok((manifest_slot, manifest_blob)) => {
+                    metrics::set_phase(metrics::Phase::Spool);
+                    // Spool runs concurrently with extract → base-index →
+                    // store-open; its lane stays active (closed at hand-off) so
+                    // the overlap is visible.
+                    metrics::set_stage(metrics::stage::SPOOL, true);
+                    let seed =
+                        bm_snapshot::manifest::parse_manifest_bytes(manifest_slot, &manifest_blob)?;
+                    Some(start_spool(
+                        gossip_table,
+                        incremental_slot,
+                        &shreds_dir,
+                        WindowConfig {
+                            ram_slots: shred_ram_slots,
+                            ram_bytes: shred_ram_bytes,
+                        },
+                        tvu_ingress,
+                        tvu_recv_buffer_bytes,
+                        &seed,
+                        leader_window_behind,
+                        leader_window_ahead,
+                        exit.clone(),
+                    )?)
+                }
+                Err(_) => None,
+            };
+
+            let store = fetcher
+                .join()
+                .map_err(|_| "snapshot fetch thread panicked")??;
+            (store, spool)
+        };
 
     let store = Arc::new(store);
     let bank_slot = store.bank_slot();
@@ -346,7 +355,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         &manifest_seed,
         bank_slot,
         read_cache_bytes,
-        checkpoint_interval_slots,
         spool.as_ref().map(|spool| &spool.epoch_stake_catalog),
     )?;
 
@@ -534,16 +542,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // Set by the feed on a fatal replay divergence: unlike a raw process::exit,
     // it flips `exit` and returns so main drains workers. A bank-hash mismatch
-    // refuses newer persistence; if its slot already reached a durable COW
-    // generation, that generation is poisoned and future resume is refused.
+    // refuses the shutdown checkpoint so the dirty store is replaced from a
+    // fresh snapshot on the next start.
     let fatal = Arc::new(AtomicBool::new(false));
 
-    // Wire the epoch-advance source so the feed crosses epoch boundaries instead
-    // of clean-halting: at a boundary the driver recomputes feature set / stakes /
-    // leaders from the manifest's frozen `versioned_epoch_stakes` (N+1) and this
-    // source extends the shred-sigverify schedule. Epochs beyond N+1 aren't in the
-    // manifest, so the driver still clean-halts there until the store-recompute
-    // (multi-epoch) lands.
+    // Wire the epoch-advance source so boundaries use manifest-frozen contexts
+    // first, then generated/restored epoch artifacts. Missing structural state
+    // still clean-halts before taking the boundary block.
     // Captured before the map moves into the epoch source: the full-map legacy
     // weights that verify a pre-catalog (v1) oracle checkpoint on warm resume.
     let legacy_stake_weights = legacy_oracle_stake_weights(
@@ -606,9 +611,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // ---- Block until a process signal or an orderly/fatal replay halt.
     // Wake on a signal OR the feed flipping `exit` on a fatal divergence — polling
-    // `exit` so a fatal halt routes through THIS graceful shutdown (drain flush
-    // worker + persist) instead of a raw process::exit that would discard the
-    // run's replay progress.
+    // `exit` so a supervised halt routes through worker shutdown. Boundary-safe
+    // exits queue a checkpoint; mid-slot failures deliberately remain dirty.
     let mut flush_failed_during_run = false;
     loop {
         match shutdown_rx.recv_timeout(Duration::from_secs(2)) {
@@ -623,17 +627,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     flush_failed_during_run = true;
                     break;
                 }
-                // The feed sets `exit` on EVERY orderly return (fatal halt,
-                // epoch-boundary clean halt, external shutdown), so a finished
-                // feed with `exit` unset means the thread died un-caught — a
-                // panic outside its catch_unwind regions (e.g. a poisoned
-                // fork-choice mutex). Without this check the process would
-                // stay alive but inert, misreporting a dead replay as a live run.
-                if feed_thread.is_finished() && !exit.load(Ordering::Relaxed) {
-                    ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "feed_dead")
-                        .set(1.0);
-                    tracing::error!("replay feed thread died without an orderly halt");
-                    fatal.store(true, Ordering::Relaxed);
+                // Join below is the authoritative typed classification. Wake
+                // promptly when the feed finishes instead of inferring clean vs
+                // fatal from independently observed atomics.
+                if feed_thread.is_finished() {
                     break;
                 }
                 if exit.load(Ordering::Relaxed) {
@@ -641,9 +638,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     // (exit non-zero below) from a clean scope-limit stop like the
                     // epoch boundary (persist + exit zero).
                     if fatal.load(Ordering::Relaxed) {
-                        tracing::warn!(
-                            "fatal replay halt — shutting down to persist last valid slot"
-                        );
+                        tracing::warn!("fatal replay halt — shutting down workers");
                     } else {
                         tracing::info!(
                             "replay halt (clean) — shutting down to persist last valid slot"
@@ -660,23 +655,26 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     exit.store(true, Ordering::Relaxed);
-    // Order matters for resume determinism. The replay feed thread owns the
-    // driver and thus the last `Arc<OverlayStore>` (main dropped its clone
-    // above). The feed only ever exits on a fully-sealed slot boundary, so when
-    // it returns the driver drops, dropping the flush-channel sender; the flush
-    // worker then drains every queued (already-sealed) slot — including the
-    // latest — into the in-RAM delta before its `recv` reports disconnect. Only
-    // after the worker has drained do we `persist_on_shutdown` to publish the
-    // final synced, checksummed state envelope, so a clean restart resumes from
-    // the latest slot.
+    // Order matters for resume determinism. A boundary-safe feed exit queues the
+    // sole checkpoint after all sealed slot requests. Dropping the final sender
+    // lets the worker drain that FIFO before state.bin is published.
     let mut shutdown_failed = flush_failed_during_run;
     // The feed owns the driver (and thus the last flush-channel sender), so it
     // is joined first — see the ordering note above. A panicked feed is a
     // fatal, un-clean run even when discovered only at shutdown.
-    if feed_thread.join().is_err() {
-        ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "feed_dead").set(1.0);
-        tracing::error!("replay feed thread panicked");
-        shutdown_failed = true;
+    let feed_exit = match feed_thread.join() {
+        Ok(feed_exit) => Some(feed_exit),
+        Err(_) => {
+            ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "feed_dead").set(1.0);
+            tracing::error!("replay feed thread panicked");
+            fatal.store(true, Ordering::Relaxed);
+            shutdown_failed = true;
+            None
+        }
+    };
+    if matches!(feed_exit, Some(bm_replay::FeedExit::Fatal)) {
+        tracing::error!("replay feed exited fatal without checkpoint authorization");
+        fatal.store(true, Ordering::Relaxed);
     }
     stage.join();
     if let Err(e) = overlay_flush.join() {
@@ -684,23 +682,32 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tracing::error!(%e, "replay flush worker failed");
         shutdown_failed = true;
     }
-    match store.persist_on_shutdown() {
-        Ok(()) => tracing::info!(
-            bank_slot = store.bank_slot(),
-            "store checkpoint persisted (clean exit)"
-        ),
-        Err(e) => {
-            ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "store_persist").set(1.0);
-            tracing::error!(%e, "failed to persist store checkpoint");
-            shutdown_failed = true;
+    if may_persist_shutdown(feed_exit, shutdown_failed, fatal.load(Ordering::Relaxed)) {
+        match store.persist_on_shutdown() {
+            Ok(()) => tracing::info!(
+                bank_slot = store.bank_slot(),
+                "store checkpoint persisted (clean exit)"
+            ),
+            Err(e) => {
+                ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "store_persist")
+                    .set(1.0);
+                tracing::error!(%e, "failed to persist store checkpoint");
+                shutdown_failed = true;
+            }
         }
+    } else {
+        tracing::error!(
+            ?feed_exit,
+            shutdown_failed,
+            replay_fatal = fatal.load(Ordering::Relaxed),
+            "shutdown is not checkpoint-authorized; leaving mutated store dirty"
+        );
     }
     gossip_table.shutdown();
 
     // Fidelity discipline: any replay divergence or storage failure exits
     // non-zero. A mismatch intentionally makes `persist_on_shutdown` fail; the
-    // last pre-mismatch generation remains recoverable, or is poison-refused if
-    // it already contains the mismatched slot.
+    // dirty store is not reusable.
     if fatal.load(Ordering::Relaxed) || shutdown_failed {
         tracing::error!(
             bank_slot = store.bank_slot(),
@@ -712,6 +719,16 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     Ok(())
+}
+
+fn may_persist_shutdown(
+    feed_exit: Option<bm_replay::FeedExit>,
+    shutdown_failed: bool,
+    fatal: bool,
+) -> bool {
+    !shutdown_failed
+        && !fatal
+        && matches!(feed_exit, Some(bm_replay::FeedExit::CleanCheckpointQueued))
 }
 
 /// Live TVU spool started during the snapshot download (network-fetch path
@@ -964,7 +981,6 @@ fn init_replay(
     manifest_seed: &ManifestSeed,
     bank_slot: Slot,
     read_cache_bytes: usize,
-    checkpoint_interval_slots: u64,
     spool_catalog: Option<&bm_shred::EpochStakeCatalog>,
 ) -> Result<ReplayInit, Box<dyn std::error::Error + Send + Sync>> {
     // ---- Phase 2: leader schedule, direct from the in-process store.
@@ -996,7 +1012,7 @@ fn init_replay(
     // the manifest is MANDATORY — without the frozen stakes the leader schedule
     // would not match the cluster (shreds fail sigverify) and there would be no
     // seed to verify bank hashes or run fork choice against.
-    let restored_epoch_artifacts = load_epoch_artifacts(store, extract_dir, clock.epoch)?;
+    let restored_epoch_artifacts = load_epoch_artifacts(store, extract_dir)?;
     let mut runtime_epoch_vote_stakes = manifest_seed.epoch_vote_stakes.clone();
     let mut runtime_epoch_authorized_voters = manifest_seed.epoch_authorized_voters.clone();
     for artifact in restored_epoch_artifacts.values() {
@@ -1143,9 +1159,9 @@ fn init_replay(
 
     // Driver-seed decision: any persisted checkpoint is a mandatory RESUME;
     // otherwise a pristine store starts from its matching manifest. The
-    // checkpoint + accounts are persisted together in periodic checksummed COW
-    // generations. A partial or corrupt checkpoint is refused, never ignored in
-    // favor of the snapshot seed.
+    // checkpoint + accounts are persisted together only at controlled shutdown.
+    // A partial or corrupt checkpoint is refused, never ignored in favor of the
+    // snapshot seed.
     let driver_seed = if let Some(resume_slot) = store.checkpoint_slot() {
         if resume_slot != bank_slot {
             return Err(format!(
@@ -1171,7 +1187,7 @@ fn init_replay(
             epoch_stakes,
             leaders: leaders.clone(),
             // Restore the running capitalization + block height from the
-            // checkpoint's `running_state` blob — mandatory under schema v8; a
+            // checkpoint's `running_state` blob — mandatory under schema v10; a
             // checkpoint lacking it is refused, never reseeded from the manifest.
             running_state,
             // The running inflation curve: from the checkpoint section when
@@ -1272,12 +1288,8 @@ fn init_replay(
         None
     };
 
-    let (overlay_store, overlay_flush) = bm_replay::OverlayStore::spawn(
-        store.clone(),
-        REPLAY_MAX_HOT_ACCOUNTS,
-        read_cache_bytes,
-        checkpoint_interval_slots,
-    );
+    let (overlay_store, overlay_flush) =
+        bm_replay::OverlayStore::spawn(store.clone(), read_cache_bytes);
     let overlay_store = Arc::new(overlay_store);
     let driver = bm_replay::ReplayDriver::new(
         overlay_store.clone(),
@@ -1314,9 +1326,7 @@ fn init_replay(
         bank_slot,
         epoch = clock.epoch,
         epoch_total_stake,
-        max_hot_accounts = REPLAY_MAX_HOT_ACCOUNTS,
         read_cache_bytes,
-        checkpoint_interval_slots,
         "replay driver ready",
     );
 
@@ -1343,10 +1353,9 @@ fn init_replay(
 /// No manifest fallback (audit P0-6, Backlog #3): the old fallback reseeded
 /// snapshot-slot values, which are wrong for any checkpoint whose running state
 /// has moved since the snapshot — a silent divergence. `running_state` is
-/// mandatory in every checkpoint under store schema v8 (pre-blob checkpoints
-/// are rejected at open by the version bump), so a missing/empty blob here is
-/// corruption: refuse the resume — the safe recovery is a pristine open or
-/// re-extract, not a guessed seed.
+/// mandatory in every checkpoint under store schema v10, so a missing/empty
+/// blob here is corruption: refuse the resume and fetch a fresh snapshot, never
+/// guess a seed.
 fn resolve_resume_running_state(store: &AccountsStore) -> Result<(u64, u64), String> {
     decode_running_state(store.running_state_blob())
 }
@@ -1355,7 +1364,7 @@ fn decode_running_state(blob: Option<Vec<u8>>) -> Result<(u64, u64), String> {
     let blob = blob.filter(|blob| !blob.is_empty()).ok_or_else(|| {
         "checkpoint has no running_state blob (capitalization + block height) — refusing \
          to resume from it (reseeding snapshot values would silently diverge). Recover \
-         with a pristine open or re-extract."
+         with a fresh network snapshot."
             .to_string()
     })?;
     if blob.len() != std::mem::size_of::<(u64, u64)>() {
@@ -1370,7 +1379,7 @@ fn decode_running_state(blob: Option<Vec<u8>>) -> Result<(u64, u64), String> {
 }
 
 /// Load and validate every checkpoint component before driver construction. A
-/// present checkpoint is indivisible under schema v8: malformed state or a
+/// present checkpoint is indivisible under schema v10: malformed state or a
 /// blockhash window inconsistent with the persisted sysvar account is
 /// corruption, not permission to fall back to the manifest snapshot.
 type ResumeCheckpoint = (Vec<u8>, Vec<u8>, Vec<u8>, (u64, u64));
@@ -1630,7 +1639,7 @@ fn build_leader_schedule(
 
 #[cfg(test)]
 mod tests {
-    use super::decode_running_state;
+    use super::{decode_running_state, may_persist_shutdown};
 
     /// P0-6 (Backlog #3): a resume must REFUSE a checkpoint without running
     /// state — the old manifest fallback silently reseeded snapshot-slot
@@ -1648,5 +1657,28 @@ mod tests {
     fn resume_decodes_a_valid_running_state_blob() {
         let blob = bincode::serialize(&(123_456_789u64, 42u64)).unwrap();
         assert_eq!(decode_running_state(Some(blob)).unwrap(), (123_456_789, 42));
+    }
+
+    #[test]
+    fn only_clean_typed_feed_exit_authorizes_persistence() {
+        use bm_replay::FeedExit;
+
+        assert!(may_persist_shutdown(
+            Some(FeedExit::CleanCheckpointQueued),
+            false,
+            false
+        ));
+        assert!(!may_persist_shutdown(Some(FeedExit::Fatal), false, false));
+        assert!(!may_persist_shutdown(
+            Some(FeedExit::CleanCheckpointQueued),
+            true,
+            false
+        ));
+        assert!(!may_persist_shutdown(
+            Some(FeedExit::CleanCheckpointQueued),
+            false,
+            true
+        ));
+        assert!(!may_persist_shutdown(None, false, false));
     }
 }

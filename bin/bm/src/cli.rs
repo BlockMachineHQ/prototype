@@ -114,6 +114,10 @@ pub struct CliArgs {
     )]
     pub ledger_dir: PathBuf,
 
+    /// Ignore any clean reusable store and download a fresh network snapshot.
+    #[arg(long, env = "FRESH_SNAPSHOT", help_heading = "Snapshot")]
+    pub fresh_snapshot: bool,
+
     /// Per-request connect timeout for snapshot HTTP downloads.
     #[arg(
         long,
@@ -288,20 +292,6 @@ pub struct CliArgs {
         default_value_t = 4 * 1024 * 1024 * 1024
     )]
     pub read_cache_bytes: usize,
-
-    /// Slot-ID distance between durable COW account-store generations. An
-    /// unclean restart restores the last generation and replays the later
-    /// in-memory/queued suffix; lower values reduce that suffix at the cost of
-    /// more frequent msync + state-index serialization. The bounded flush queue
-    /// can add up to 64 sealed blocks (and skipped slots widen slot-ID distance).
-    #[arg(
-        long,
-        env = "CHECKPOINT_INTERVAL_SLOTS",
-        help_heading = "TVU",
-        default_value_t = 512,
-        value_parser = clap::value_parser!(u64).range(1..),
-    )]
-    pub checkpoint_interval_slots: u64,
 
     // ---- Spool bootstrap (parallel snapshot+TVU). On the network-fetch path,
     //      TVU spools live turbine into the shred window while the snapshot
