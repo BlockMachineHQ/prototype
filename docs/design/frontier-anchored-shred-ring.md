@@ -1,7 +1,10 @@
-# Design: frontier-anchored resident shred ring (never-starve replay)
+# Design rationale: frontier-anchored resident shred ring
 
-**Branch:** `main` (landed).
-**Status:** LANDED — implemented in `70fbede`, host-validated by the ~19 h
+**Status:** landed rationale, not current implementation truth or authorization.
+Current behavior and limits are defined by `lib/shred/src/window.rs`,
+`lib/shred/src/repair.rs`, `lib/shred/src/decode.rs`, and their tests.
+
+The design was implemented in `70fbede` and host-validated by the ~19 h
 2026-07-05 soak
 ([`docs/reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md`](../reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md)):
 `window_bytes=0` (zero disk spill), `prefetch_faults=0`, resident set bounded — the
@@ -74,9 +77,11 @@ the design: all pressure is shed onto the lead; the working set is sacrosanct.
 
 - **Always RAM-resident** — shred payloads held in memory (not just location
   pointers). `take_slot` reads from RAM and **never faults to disk**.
-- A true **ring over slot-space**, anchored at the frontier: as the frontier
+- A **ring over slot-space**, anchored at the frontier: as the frontier
   advances, consumed slots are freed at the bottom and new slots admitted at the
-  top. Bounded at `K × ~0.8 MB/slot` (K = 8192 ≈ ~6.5 GB).
+  top. `K` is the configured target width, not a complete process-memory bound:
+  protected slots can exceed it during a confirmation stall, and FEC buffers,
+  coding payloads, metadata, and channels are outside the primary payload budget.
 - **Inserts here are always fast RAM, never blocked** — back-pressure never touches
   the hot path.
 - **Repair's contract:** keep Zone H complete, frontier-first (see §4).
@@ -155,7 +160,7 @@ target set:
   `bm_shred_prefetch_faults_total` (a nonzero prefetch-fault rate means K is too
   small for the current lag/throughput).
 
-## 7. Why it cannot spiral
+## 7. Why it removes the old starvation mechanism
 
 - **No hot-path disk faults** — Zone H is RAM; disk serves only Zone-C prefetch,
   hidden by the K-lead.
@@ -168,13 +173,15 @@ shred-ingest edge. The current 100 ms proxy/listener cadence removes polling del
 but confirmation depth remains. If steady replay < cluster (execute-bound), replay
 continues chewing a complete, resident Zone H at max rate while Zone C sheds the
 far lead: the old storage/page-cache mechanism no longer starves it under
-successful I/O. P0-7 and retryable-I/O failures remain separate wedge risks.
-Degradation becomes **linear and bounded**, not the old super-linear collapse.
+successful I/O. P0-7, retryable-I/O failures, and protected Zone-H growth during
+an indefinite confirmation stall remain separate wedge or memory-exhaustion
+risks. The design removes the old page-cache/O(N)-scan feedback loop; it does not
+prove globally bounded degradation.
 Closing the throughput component of proxy-relative lag is the throughput-margin
 work in `agave-parity-throughput.md`, separable from storage stability and
 fork-choice confirmation depth.
 
-## 8. Phased implementation
+## 8. Historical phased implementation
 
 1. **Zone H residency + O(1) index.** Hold Zone H payloads in RAM; add the
    incremental incomplete-index + counters; make `take_slot` read RAM and
@@ -195,6 +202,6 @@ fork-choice confirmation depth.
   component of lag to the gossip-vote tip proxy, tracked in
   `agave-parity-throughput.md`; it does not remove confirmation depth or define
   distance to the raw ingest edge.
-- **Bounding the spool span / lowering the disk cap** — explicitly rejected: ample
-  disk, and spool-to-tip is intentional (`continuous-spool-to-tip.md`).
-</content>
+- **Bounding the spool span / lowering the disk cap** — explicitly rejected in
+  this historical design. Current memory and disk decisions require a new
+  operator decision against the observed stall/OOM evidence in `PROGRESS.md`.

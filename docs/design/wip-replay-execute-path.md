@@ -1,5 +1,9 @@
 # Replay execute-path overhaul: make replay never the bottleneck, then 1:1 agave
 
+> **Document class:** landed/history record. Current execution paths, selectors,
+> metrics, and failure semantics come from `lib/replay/src/` and tests. Historical
+> phases below are not current work or authorization.
+>
 > **Status: S1+S2+S3+S5+F3 LANDED on `wip` and soaked** (~19 h / 170 k slots,
 > zero mismatches among oracle-reconciled slots; held the then-5-second-sampled
 > gossip-vote tip proxy, not the raw ingest edge —

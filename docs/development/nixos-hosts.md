@@ -1,134 +1,240 @@
-# NixOS hosts
+# NixOS host workflow
 
-The repository-root flake declares P1, F1, and A1. D1 remains a manually
-managed Debian development host. Every deployment uses an exact Git revision
-and its committed `flake.lock`; never deploy a moving branch.
+This guide defines how to reason about BlockMachine Nix work safely. It does not
+authorize host access or copy mutable values from the configuration.
 
-| Host | Role | IPv4 |
-|---|---|---|
-| `bm-eu-p1` | bm production/soak | `159.195.75.212` |
-| `bm-eu-f1` | Jito fanout and Alloy collector | `159.195.49.63` |
-| `bm-eu-a1` | non-voting Agave snapshot provider | `152.53.162.73` |
-| `bm-eu-d1` | attended Debian development | `152.53.86.48` |
+The exact evaluated revision is the source of truth:
+
+- host declarations: `flake.nix` and `nix/hosts/`;
+- service commands and lifecycle: `nix/modules/`;
+- package sources, toolchains, and hashes: `flake.nix` and `nix/packages/`;
+- firewall and service invariants: `nix/tests/host-policy.nix`;
+- secret recipients: `.sops.yaml`;
+- current readiness and acceptance state: `PROGRESS.md`.
+
+If this guide disagrees with evaluated code, stop and report the discrepancy.
+Do not repair it by choosing whichever value appears safer.
+
+## Mental model
+
+Nix operations are separate actions with separate effects:
+
+1. **Evaluate:** calculate configuration and derivation metadata. This should not
+   build, copy, activate, or contact a target host.
+2. **Build:** realize package or system closures. This consumes builder resources
+   but does not authorize transport or deployment.
+3. **Copy:** transfer closures between Nix stores. This changes the destination
+   store and may involve signing/trust decisions.
+4. **Install/activate:** change a target profile or running system. Activation can
+   alter firewall rules, render secrets, and stop/restart services.
+5. **Start/run:** start a service, process snapshots, or begin an acceptance run.
+6. **Soak/accept:** consume bounded or unbounded host time and make a release
+   claim from preserved evidence.
+
+Permission for an earlier action never implies permission for a later one.
+Authorization for one host never implies authorization for another.
+
+## Host roles
+
+Do not copy the host table into prose. Inspect the exact revision:
+
+```sh
+nix eval --offline .#nixosConfigurations --apply builtins.attrNames
+```
+
+The current repository has NixOS configurations for production replay, fanout
+and telemetry, and the non-voting Agave snapshot provider. D1 is intentionally
+outside `nixosConfigurations`; its repository-managed surface must be inspected
+under `ops/d1/` and its runtime remains operator-managed.
+
+A target role does not make it an approved builder. Never infer that P1 may build
+or copy A1/F1 closures because historical evidence records such a transfer.
+
+## Authorization preflight
+
+Before any operation beyond source inspection or an offline evaluation requested
+for Nix work, check `PROGRESS.md` and obtain authorization naming:
+
+- outcome and exact source revision;
+- builder and target hosts;
+- allowed action classes: build, copy, activate, start, stop, or soak;
+- expected services affected;
+- snapshot/data-state handling;
+- maximum duration or resource use;
+- rollback/stop conditions and evidence to preserve.
+
+Do not install missing Nix tools, configure a remote builder, add a cache, change
+trusted users, import unsigned paths, or alter SOPS recipients as an implicit
+prerequisite. Report the prerequisite and ask.
+
+Default evaluation must use already available inputs, must not contact a remote
+builder or target, and must not update the lock file. If an offline evaluation
+cannot proceed, report the missing input; do not fetch it implicitly.
+
+## Source provenance
+
+A deployable closure must come from an exact committed revision and its committed
+`flake.lock`. A working-tree evaluation is useful during development but is not
+evidence of an exact-revision deployment.
+
+Record at least:
+
+- full Git commit;
+- clean-tree result for the source used to build;
+- `flake.lock` content hash;
+- builder identity and architecture;
+- derivation path and realized output path;
+- target host and intended action;
+- resulting system generation and activation time, if authorized.
+
+Do not update the lock file incidentally. Do not claim that `.` identifies an
+exact revision when tracked files are dirty. The Git-aware `.` flake reference is
+preferred over `path:.` for development because ignored output such as `target/`
+is excluded, but it still represents the current working tree.
 
 ## Evaluation
 
-Evaluate all target-system outputs before deployment:
+Use evaluation to inspect, not to infer from this guide:
 
 ```sh
-nix flake check --all-systems --no-build
-nix eval .#nixosConfigurations.bm-eu-p1.config.system.build.toplevel.drvPath
-nix eval .#nixosConfigurations.bm-eu-f1.config.system.build.toplevel.drvPath
-nix eval .#nixosConfigurations.bm-eu-a1.config.system.build.toplevel.drvPath
+nix flake check --offline --all-systems --no-build
+nix eval --offline .#nixosConfigurations.<host>.config.system.build.toplevel.drvPath
+nix eval --offline .#nixosConfigurations.<host>.config.systemd.services
+nix eval --offline .#checks.x86_64-linux --apply builtins.attrNames
 ```
 
-Build x86_64-linux checks on a Linux builder:
+Replace `<host>` only after the operator or requested task names the target.
+Evaluation success proves expression consistency, not that packages build, a
+service is safe to restart, or an acceptance gate passes.
 
-```sh
-nix build .#checks.x86_64-linux.bm
-nix build .#checks.x86_64-linux.jito-shredstream-proxy
-nix build .#checks.x86_64-linux.agave-validator
-nix build .#checks.x86_64-linux.agave-cli
-nix build .#checks.x86_64-linux.alloy-config
-nix build .#checks.x86_64-linux.host-policy
-```
+When reviewing a proposed activation, inspect the evaluated values that matter:
 
-Do not use `path:.` for routine local evaluation. The Git-aware `.` reference
-excludes ignored build output such as `target/` from the flake source.
+- `systemd.services.<unit>.wantedBy`;
+- `unitConfig.RefuseManualStart`;
+- `serviceConfig.ExecStart`, `ExecStop`, `Restart`, `KillSignal`, and timeouts;
+- SOPS `restartUnits`, ownership, and modes;
+- networking/firewall rules;
+- package output and system closure.
+
+Use `nix/tests/host-policy.nix` as assertions, not as a replacement for inspecting
+the target closure.
+
+## Build gates
+
+Build only the gates relevant to the requested change. An ordinary Rust fix does
+not require every NixOS closure unless it changes packaging, configuration, or an
+operator-approved acceptance gate.
+
+The current check names are defined by `flake.nix`; enumerate them instead of
+copying a list from prose. Distinguish:
+
+- evaluation-only flake checks;
+- package realization;
+- policy/CLI tests;
+- complete NixOS system closures;
+- Rust tests, which are not implied merely by realizing packages whose
+  derivations disable upstream test execution.
+
+Linux outputs require an authorized Linux builder. Do not silently select a
+production host, configure remote builds, or use one target to build another.
+
+## Closure transport
+
+Closure transport requires separate approval naming source and destination.
+Before copying, establish the approved signing/trust mechanism. A signature
+rejection is a stop condition, not permission to export paths and import them as
+root.
+
+Record the closure path before and after transport. Copying a closure does not
+authorize changing the target profile, activating it, or restarting a service.
+
+## Activation
+
+Activation is a machine-touching operation. Obtain approval after presenting:
+
+- exact closure and target;
+- configuration/profile diff;
+- units that will start, stop, reload, or restart;
+- secret and firewall changes;
+- mutable-state compatibility;
+- rollback limits and post-activation checks.
+
+For bm, stopping at the wrong point or exceeding the stop timeout can leave the
+store non-reusable. The current persistence behavior must be read from
+`lib/store/src/store.rs`, `bin/bm/src/main.rs`, and the evaluated service. Never
+activate over a running bm service without an approved clean-stop and checkpoint
+verification procedure.
+
+For Agave, inspect the evaluated `ExecStop`, restart policy, ledger paths, and
+snapshot state. A system rollback does not imply that a newer mutable ledger is
+compatible with the older executable.
+
+Secret changes can restart services through SOPS restart units. Treat recipient,
+identity, and credential changes as service operations, not file-only edits.
+
+Do not guess that `switch --rollback` is safe. Separate rollback of a failed
+system activation from rollback of an executable after mutable state changed.
+
+## Service start and acceptance
+
+An activated service may be boot-enabled or manually startable according to the
+evaluated configuration. That technical capability is not operator permission.
+
+Before starting bm or Agave, require authorization naming the closure, data or
+snapshot source, expected network exposure, stop policy, and evidence collection.
+A build or activation request does not authorize service start.
+
+The P1 acceptance specification and its prerequisites live in `PROGRESS.md`.
+Closing its checkboxes does not authorize the run. If bm exits, OOMs, or halts
+fatally, preserve evidence and follow the current clean/dirty store contract; do
+not restart, reopen, or force freshness without approval.
+
+D1 qualification is also a host action. Manual archive downloads, extraction,
+process start, signaling, and cleanup require explicit permission even though D1
+is a development host. The local-archive path removes successfully consumed input
+archives (`lib/snapshot/src/lib.rs`); an authorized procedure must keep master
+copies outside the run's archive directory and use fresh per-run archive/ledger
+paths.
+
+## Destructive installation
+
+`nixos-anywhere` and Disko can erase the declared target disk. They always require
+action-specific operator authorization immediately before execution.
+
+The approval request must include:
+
+- target name, address, and verified SSH fingerprint;
+- provider/console identity where available;
+- exact disk path from the evaluated host configuration and independent target
+  verification;
+- exact revision and closure;
+- partition/destruction summary;
+- host-key/SOPS identity preservation plan;
+- recovery and abort procedure.
+
+Never substitute a guessed device path. Never reuse authorization issued for a
+different target, revision, or disk.
 
 ## Secrets
 
-`.sops.yaml` declares the exact host recipients. P1 and F1 share the approved
-Solana identity only for P1 bm and F1 Jito. A1 has a separate non-voting Agave
-identity. D1 has its own local identity and is not a SOPS recipient.
+Only encrypted files belong in `secrets/`. Recipient domains are defined by
+`.sops.yaml`; rendered ownership and restart effects are defined by Nix modules.
+Read `secrets/README.md` before secret work.
 
-Never copy plaintext secrets between hosts, add D1 as a recipient, or deploy an
-unencrypted identity from the repository.
+Do not decrypt, copy, rotate, re-encrypt, add recipients, preserve host keys, or
+render identities merely to unblock another task. Each requires explicit
+operator authorization and a service-impact plan.
 
-## F1 ingress
+## Evidence
 
-F1 is the sole Jito proxy. Its pinned command forwards to:
+After an authorized operation, report directly to the operator:
 
-```text
-159.195.75.212:8001
-152.53.86.48:8001
-152.53.162.73:8002
-```
+- exact actions and commands;
+- revision, derivation, closure, builder, and target;
+- before/after service and generation state;
+- restarts, interruptions, or deviations;
+- validation results and preserved artifacts;
+- unresolved uncertainty and actions deliberately not taken.
 
-F1 accepts Jito source traffic on UDP 8000 and centralizes Alloy remote write.
-It scrapes P1 and D1 bm metrics plus A1 node/textfile metrics. F1 has one system
-disk, no swap, no snapshot-cache service, and no snapshot-cache mounts.
-
-Jito ShredStream is transitional and has an announced shutdown date of
-2026-09-05. Do not assume availability after that date.
-
-## P1 bm
-
-P1 receives Jito shreds from F1 on public UDP 8001, advertises gossip on UDP
-8002, uses repair UDP 9001, and exposes metrics TCP 9100 only to F1.
-
-The declared bm service:
-
-- builds the exact v0.1 workspace with Rust 1.97.1;
-- uses the 4-GiB read cache;
-- uses schema-v10 clean-shutdown-only persistence;
-- has `Restart=no` and no memory watchdog;
-- receives SIGINT and has ten minutes to publish its final checkpoint.
-
-For the 48-hour acceptance, deploy the exact v0.1 revision, start from a fresh
-A1-backed snapshot, and leave bm unattended. If it exits or OOMs, do not restart
-it; preserve logs and metrics and classify the run as failed. If it survives,
-send SIGINT, require successful final publication, then reopen and require
-continued exact oracle matches.
-
-## A1 provider
-
-A1 packages stock Agave 4.2.1 at
-`c4b48df969a9e4f121e14a389bd7bec34c752507`. It is non-voting and has no Geyser,
-Yellowstone, Bigtable, transaction history, full RPC, bm, local Jito proxy, or
-Alloy credential.
-
-Network policy:
-
-| Port | Access |
-|---|---|
-| UDP 8001 | public gossip |
-| UDP 8002 | TVU from F1 only |
-| TCP 8897 | private RPC/snapshot HTTP from P1 and D1 only |
-| TCP 9100 | node/textfile metrics from F1 only |
-
-Before calling A1 ready, require RPC health, both snapshot aliases, a compatible
-full/incremental pair, useful D1 transfer throughput, stable service health, and
-an A1-produced snapshot pair. Archives downloaded during bootstrap can test bm
-compatibility but do not prove A1 snapshot production.
-
-## D1 qualification
-
-D1 is attended and has no repository-managed bm systemd service. Build an exact
-revision with:
-
-```sh
-cargo build -p bm --release --locked
-```
-
-Until deterministic snapshot-peer support lands, download A1's full and
-incremental archives manually, preserve their canonical `.tar.zst` filenames,
-and require the incremental base slot to equal the full slot. Keep master copies
-outside bm's archive directory because successful local extraction deletes its
-inputs.
-
-Use a fresh per-run archive directory and ledger. Require replay startup,
-initial exact oracle matches, controlled shutdown, clean checkpoint publication,
-reopen, and continued matching.
-
-## Deployment safety
-
-NixOS installation can erase the declared disk. Confirm the target host,
-fingerprint, disk path, exact revision, and closure before running
-`nixos-anywhere`. A1 installation must preserve/copy its SSH host key because
-that key is also its SOPS age identity.
-
-Activation of a closure whose service authorization changed is an operational
-action, not a build test. Inspect `wantedBy`, `RefuseManualStart`, `ExecStart`,
-firewall rules, secret ownership, and rendered Alloy configuration before every
-activation.
+Dated reports are immutable evidence for their named revision. Their commands
+are historical records, not reusable authorization or a current runbook.

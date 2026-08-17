@@ -2,9 +2,8 @@
 
 Chronological trail of landed work and validation events, newest first. Deep
 evidence lives in the per-event reports under `docs/reports/`; this file is the
-at-a-glance index. Going forward each new entry is **date + one line + link**
-(added in the same commit as the change it records — see the update discipline
-in `CLAUDE.md`). The narrative entries below were moved **verbatim** from
+at-a-glance index. Going forward each new entry is **date + one line + link**.
+The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
@@ -446,8 +445,9 @@ compact live-status page.
   only leader/stake source; `bm` makes no JSON-RPC calls and has no direct
   JSON-RPC client crate. The workspace `serde_json` pin (only lib/rpc used it)
   went with them.
-  `docs/design/reception-probe.md` carries the retirement banner + preserved
-  reception evidence.
+  The retired plan is summarized in
+  [`docs/archive/reception-probe.md`](../archive/reception-probe.md); full details
+  remain in Git history.
 
 - **Zero-RPC bootstrap landed on `wip-norpc`** — the spool leader schedule is
   now built from the bank manifest captured MID-STREAM (new hook in

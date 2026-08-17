@@ -1,5 +1,10 @@
 # Replay throughput: the agave-faithful path to 5 slots/s
 
+> **Document class:** historical measurements and optimization rationale. Current
+> execution behavior and metrics come from `lib/replay/src/` and tests; current
+> priority and authorization come from `PROGRESS.md`. Remaining phases are not an
+> approved implementation plan.
+>
 > **Status: Phase 0 + Phase 1 (W1+W2) + W4 landed and host-validated.** Supersedes
 > the former `catchup-throughput.md`. Phase 0 instrumentation + W1 (lattice once at
 > freeze) + W2 (base read cache) shipped (`631dc2b`); **W4 (the continuous-dataflow

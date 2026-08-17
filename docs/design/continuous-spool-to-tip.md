@@ -1,5 +1,10 @@
 # Plan: continuous turbine spool to the tip (remove bootstrap repair)
 
+> **Document class:** landed rationale and historical plan. Current bootstrap,
+> window, feed, and repair behavior comes from `bin/bm/src/main.rs` and
+> `lib/shred/src/`. The branch, defaults, and implementation steps below are not
+> current truth or authorization.
+>
 **Branch:** `wip-storage` (retired — landed).
 **Status:** LANDED (default behavior, validated by the 2026-07-05 soak — the feed keeps
 the forward prefilter window open to the live tip each iteration, `feed.rs::forward_prefilter_max`).

@@ -1,5 +1,9 @@
 # Bounded slab delta — the storage soak fix
 
+> **Document class:** landed rationale plus historical plan. Current allocator,
+> schema, metrics, and failure behavior come from `lib/store/src/` and its tests.
+> Acceptance criteria below do not authorize a host run.
+>
 > **2026-08-16 schema-v10 `v0.1` baseline:** the bounded slab/free-list
 > allocator remains because append-only churn previously reached 419 GB. Crash
 > generations do not. Readers now retain their pubkey shard read lock through the
@@ -301,5 +305,3 @@ soak proves the lean set is insufficient.
 - Reuse ratio rises during steady-state replay.
 - `flush_backlog` and average flush commit time remain stable.
 - Disk available bytes stays comfortably above the segment-allocation guard.
-</content>
-</invoke>

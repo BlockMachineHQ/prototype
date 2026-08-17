@@ -1,5 +1,10 @@
 # Fast-start account store: mmap base + append delta (replacing the rocksdb unpack)
 
+> **Status:** landed rationale plus historical plan. Current store layout,
+> schema, ordering, and failure behavior are defined only by `lib/store/src/`
+> and its tests. Historical implementation steps and host measurements below
+> are not current instructions, sizing guidance, or authorization.
+>
 > **2026-08-16 schema-v10 `v0.1` baseline:** the current store is the
 > immutable snapshot append-vec base plus the bounded slab/free-list delta and one
 > checksummed clean-shutdown state file plus a tiny sentinel that distinguishes
@@ -224,7 +229,7 @@ change `bm_bankhash_mismatched_total`. The vote oracle
 (`lib/replay/src/oracle.rs`) checks bank hashes among oracle-reconciled slots
 (P0-1); it does not validate fork-choice vote inputs or close P0-2.
 
-## Disk budget (measured on the host)
+## Historical disk budget measurement
 
 Host: **665 GB free** (1 TB, 32 % used). Today: **159 GB** rocksdb (LZ4) + **108 GB**
 `tar.zst`. The uncompressed mmap base ≈ **~300 GB** (≈2× the LZ4 store). It fits with
@@ -232,7 +237,7 @@ large headroom — even transiently during the swap (old rocksdb 159 + new base 
 tar 108 ≈ 567 GB < 665) — and post-cutover we delete the tar + rocksdb, landing at
 ~300 GB base + a small index + delta.
 
-## Build order (one-shot cutover, then live debug/fix)
+## Historical build order (one-shot cutover, then live debug/fix)
 
 Implemented as a single change set (layered only for review), then validated by
 running live and iterating — not as incremental flag-gated A/B phases.

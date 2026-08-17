@@ -1,5 +1,9 @@
 # Plan: parallel bootstrap — spool turbine during snapshot download for fast catch-up
 
+> **Document class:** partially superseded historical plan. Current bootstrap is
+> defined by `bin/bm/src/main.rs` and `lib/snapshot/src/`. Historical commands,
+> host assumptions, and experiment steps below are not a runbook or authorization.
+>
 **Branch:** `spike-shred-recv`
 **Status:** PARTIALLY LANDED / SUPERSEDED — preserved as history. Turbine
 spool-during-download and repair gap-fill initially shipped; later historical
@@ -27,7 +31,7 @@ the same gossip service remains alive through that overlap and hand-off. The
 serial phase description and the full-RPC/30 s schedule-refresh design below are
 historical pre-landing material, not the current runtime. Live status remains in
 [`PROGRESS.md`](../../PROGRESS.md).
-**Related:** `docs/design/reception-probe.md`, `docs/reference/turbine-repair.md`.
+**Related:** `docs/archive/reception-probe.md`, `docs/reference/turbine-repair.md`.
 
 ---
 
@@ -192,9 +196,9 @@ The superseded design proposed that when the store became ready at `S`:
   `getSlotLeaders` (probe H2). Need `api.mainnet-beta.solana.com` or Triton. The
   store-ready path then drops the RPC dep (manifest schedule). This dependency
   was removed; current bootstrap makes zero RPC calls.
-- **Host ufw** must allow the TVU UDP range (`sudo ufw allow 8000:10000/udp`,
-  interactive) — already done on the host, but a fresh host needs it (see
-  [`CLAUDE.md` remote-host operations](../../CLAUDE.md#running-on-the-remote-host-ssh-snapshot)).
+- **Historical host firewall note.** Current host exposure is defined by the
+  evaluated Nix modules and `nix/tests/host-policy.nix`; D1 policy is under
+  `ops/d1/`. Do not reuse an old interactive firewall command.
 - **Disk**: size for the spool (≥ full download window of data shreds) — ties
   directly to the "attach more disks" plan; ideally the shred window on a separate
   NVMe from the account store to avoid read/write contention during the hand-off.

@@ -1,8 +1,9 @@
 # bm v0.1 status
 
 This file is the single owner of current branch state, acceptance gates, and
-known risks. Mechanisms and operating rules live in `CLAUDE.md`; immutable
-evidence lives in `docs/reports/`; history is indexed by
+known risks. Agent policy and the code source map live in `CLAUDE.md`; current
+mechanisms live in code and evaluated configuration. Immutable evidence lives in
+`docs/reports/`; history is indexed by
 `docs/reports/changelog.md`.
 
 **Last updated:** 2026-08-17.
@@ -17,6 +18,36 @@ evidence lives in `docs/reports/`; history is indexed by
 New work branches from `v0.1` and merges back only after its own acceptance.
 The next planned feature lines are deterministic snapshot-peer selection and
 the bm Agave 4.2 migration.
+
+## Authorized Now
+
+This section records operator permission, not technical state. The priority
+queue, acceptance gates, reports, design plans, and unchecked boxes below are
+candidate work and desired outcomes; they are **not authorization** to implement,
+access a host, transfer data, build on another machine, deploy, activate, start a
+service, or run a soak.
+
+**Active authorization:** none. A backlog item or unchecked gate requires a new
+operator authorization before action.
+
+**Completed 2026-08-17:** documentation cleanup for the current workspace.
+
+- **Outcome:** reduce Claude context duplication, route technical facts to code,
+  clarify Nix procedure, and quarantine superseded executable plans.
+- **Allowed scope:** Markdown documentation in this repository.
+- **Allowed validation:** local read-only searches, link checks, and Git diff/status.
+- **Hosts and remote actions:** none.
+- **Dependencies and prerequisites:** none.
+- **Deployment, activation, service, and soak actions:** none.
+- **Excluded and not performed:** Rust/Nix behavior changes, backlog
+  implementation, acceptance
+  completion, branch promotion, commits, and pushes.
+
+Future authorization must replace this scope and name the outcome, branch or
+revision, allowed files/subsystems, allowed hosts and action classes, validation,
+resource or duration bounds, exclusions, and stop-and-ask triggers. Permission
+to build does not imply permission to copy or deploy; permission to deploy does
+not imply activation, service start, or soak permission.
 
 ## Now
 
@@ -43,6 +74,9 @@ Infrastructure is declared by the pinned root flake:
   ingress on UDP 8001.
 - F1 (`159.195.49.63`) is the sole Jito fanout and Alloy collector for P1, D1,
   and A1.
+- Jito announced ShredStream shutdown for 2026-09-05. Before authorizing another
+  long run, the operator must verify current availability or record a replacement
+  ingress decision; historical availability is not sufficient.
 - D1 (`152.53.86.48`) remains a manual Debian development host with its own
   identity and repository-managed nftables policy.
 - A1 (`152.53.162.73`) runs pinned stock Agave 4.2.1 as a non-voting snapshot
@@ -84,9 +118,10 @@ earlier [live throughput analysis](docs/reports/2026-08-16-v01-d1-temporary-repl
 
 ## Priority Fix Queue
 
-This is the implementation order. Failures observed in host runs rank ahead of
-audit-only risks. An audit item moves forward immediately if an observed-failure
-RCA identifies it as causal.
+This is the candidate implementation order, not standing authorization. Failures
+observed in host runs rank ahead of audit-only risks. If an observed-failure RCA
+identifies an audit item as causal, report the scope expansion and request
+operator authorization before moving it forward.
 
 ### Priority 0 — before another unattended run
 
@@ -164,6 +199,9 @@ remain in the [implementation-gap audit](docs/reports/2026-07-13-full-implementa
 ### P1 48-hour soak
 
 - [ ] Close Priority 0 items 1-4 before starting the unattended acceptance run.
+- [ ] Obtain explicit operator authorization naming the exact revision, builder,
+  snapshot source, P1 deployment/activation/start actions, duration, and stop
+  policy. Closing prerequisites alone does not authorize the run.
 - [ ] Start an exact v0.1 closure from a fresh A1-backed snapshot.
 - [ ] Run unattended for at least 48 hours with no watchdog and `Restart=no`.
 - [ ] Require zero reconciled mismatches, fatal flags, channel drops, and

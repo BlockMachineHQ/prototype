@@ -24,7 +24,7 @@ branch status.
 | Confirmation tail | Median **+0.203 s**, p90 **+0.324 s**, with **100% slot coverage** against mainnet optimistic confirmation (`n=359`) | [`8d197ba`, same-host timestamp join](docs/reports/2026-07-15-wss-confirmed-lag-smoke.md) |
 | Successful bootstrap attempt | **~117.4 GB** snapshot streamed without landing the archive; good peer to replay hand-off in **~53 min** | [cold-bootstrap report](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md) |
 | Bank-hash accounting | **62,697 computed = 62,680 reconciled matches + 16 unreconciled + 1 pending**, with zero reconciled mismatches | [62.7k-slot cold soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md) |
-| Store recovery | **3.172 s** clean reopen and **3.713 s** reopen after literal `SIGKILL`, with bounded rollback and oracle state restored | [COW/oracle fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md) |
+| Historical schema-v8 recovery | **3.172 s** clean reopen and **3.713 s** reopen after literal `SIGKILL`, with bounded rollback and oracle state restored; this recovery mode was retired and is not a schema-v10 capability | [COW/oracle fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md) |
 | Repair-only recovery | **~103k slots** pulled after primary ingress loss; a **7,858-slot** excursion returned to lag 0 | [resident-ring soak](docs/reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md) |
 
 Measurement scope: the runs above used mainnet on a Nuremberg 12-vCPU AMD EPYC
@@ -79,114 +79,59 @@ supervision of every remaining stage is still open under P0-9.
 
 ### Next milestones
 
-Current ordering, ownership, and check state live in
-[`PROGRESS.md`](PROGRESS.md#backlog-living). The next outcomes are:
-
-- Finish A1 provider acceptance, test unchanged v0.1 from an A1 archive pair,
-  and run the unattended 48-hour P1 soak plus clean stop/reopen.
-- Add deterministic snapshot-peer selection on a separate feature branch, then
-  start the bm Agave 4.2 migration from accepted v0.1.
-- Live-validate the remaining clean-restart `N+1 -> N+2`
-  generated/restored-stakes boundary.
-- Admit only verified or successfully executed votes into fork choice and carry
-  block identity through window, completion, fork choice, and repair.
-- Restore the snapshot transaction status cache and Agave admission checks.
-- Cryptographically verify snapshot state before publishing the store.
-- Complete stage supervision, persistence fault injection, and the CI gate.
-- Demonstrate sustained 5 slots/s replay on representative mainnet traffic.
+Current ordering, observed blockers, authorization, and acceptance state live
+only in [`PROGRESS.md`](PROGRESS.md). Roadmap entries and unchecked gates are not
+authorization to implement, deploy, access a host, or run a soak.
 
 ## Status and branches
 
 [`PROGRESS.md`](PROGRESS.md) is the single owner of current branch heads, running
 soaks, acceptance gates, known-broken dispositions, and the living backlog. Do
-not infer current branch/soak state from this stable README; the branch model and
-promotion flow are described in [`CLAUDE.md`](CLAUDE.md).
+not infer current branch/soak state from this stable README. Agent authority,
+source routing, and authorization boundaries are described in
+[`CLAUDE.md`](CLAUDE.md).
 
 Capability history and host evidence live in
 [`docs/reports/`](docs/reports/), indexed by
-[`docs/reports/changelog.md`](docs/reports/changelog.md). The durable mechanism
-and fidelity gaps are summarized in [`CLAUDE.md`](CLAUDE.md) and the
-[implementation audit](docs/reports/2026-07-13-full-implementation-audit.md).
+[`docs/reports/changelog.md`](docs/reports/changelog.md). Use the source map in
+[`CLAUDE.md`](CLAUDE.md) to find current mechanisms, `PROGRESS.md` for current
+gaps, and the
+[implementation audit](docs/reports/2026-07-13-full-implementation-audit.md) for
+the historical baseline definitions.
 
-## Build & run
+## Local build
 
-Host operating systems and deployment inputs are pinned by the repository-root
-Nix flake. The P1/F1/A1 layout, D1 policy, and encrypted Alloy configuration are documented in
-[`docs/development/nixos-hosts.md`](docs/development/nixos-hosts.md). A local
-Cargo build remains useful for development; deployed hosts must use an exact Git
-revision and its committed `flake.lock`.
+CLI flags, environment variables, and defaults are defined by
+[`bin/bm/src/cli.rs`](bin/bm/src/cli.rs) and rendered by `bm --help`; do not use
+this README as their source of truth. A local Cargo build remains useful for
+development. Running bm can download and extract a large snapshot and contact
+mainnet; inspect `bm --help` and obtain any required network/host authorization
+before doing so.
 
 ```sh
-cargo build
-
-# download + extract a mainnet snapshot, then ingest + repair + replay.
-# GOSSIP_HOST must be a real public ip:port (the self-advertised ContactInfo
-# needs a gossip addr, else phase 5 errors).
-GOSSIP_HOST=<public_ip>:8001 RUST_LOG=info cargo run -p bm --release
+cargo build --locked --offline
 ```
-
-The default `bm` feature set selects jemalloc, matching Agave's production
-allocator. That remains the chosen default; historical host runs did not compare
-it with the available `--no-default-features` system-allocator control.
-
-`bm` defaults `--identity` to `~/.config/solana/id.json` and `--entrypoints` to
-mainnet-beta; ledger/snapshot dirs default under `~/.blockmachine`. Flags live in
-`bin/bm/src/cli.rs` (grouped **Gossip** / **Snapshot** / **TVU** / **Spool** /
-**Observability** in `--help`).
 
 **Reuse is clean-only.** If `<ledger_dir>/extracted/db/` holds a current-schema
 clean checkpoint, `bm` resumes it. A dirty, interrupted, mismatched, or incompatible
-store forces a fresh network snapshot. `--fresh-snapshot` requests that explicitly.
+store fails closed with a fresh-snapshot requirement; it is not replaced
+automatically. The operator must explicitly authorize and select the fresh path.
 
-For long mainnet soaks, run under `tmux` and filter the noisy targets:
-
-```sh
-env RUST_LOG=info,solana_metrics=warn,solana_gossip::cluster_info=warn \
-  GOSSIP_HOST=<public_ip>:8001 cargo run -p bm --release
-```
-
-**Ingress.** By default `bm` ingests turbine shreds on gossip-advertised TVU
-sockets. Alternatively, `--ingress jito --jito-bind 127.0.0.1:8001` consumes a
-**Jito ShredStream** loopback (a `jito-shredstream-proxy` forwarding mainnet
-shreds to that port); gossip stays up for repair peers + `shred_version`. See the
-**Jito ShredStream ingress** section of [`CLAUDE.md`](CLAUDE.md).
+Host builds and operations are separate from local development. Read
+[`docs/development/nixos-hosts.md`](docs/development/nixos-hosts.md) before Nix
+work. Building does not authorize copying, deployment, activation, service start,
+or a soak.
 
 ## Observability
 
-`bm` serves a Prometheus pull endpoint at `--metrics-bind` (env `BM_METRICS_BIND`,
-default `0.0.0.0:9100`, path `/metrics`) via the hand-rolled, tokio-free
-`bm-metrics` crate.
+Metric names and HELP semantics are defined in `bin/bm/src/metrics.rs` and the
+`lib/*/src/metrics.rs` modules; calculations belong to their emitters. Dashboard
+queries are consumers, not metric definitions.
 
-The slot gauges describe different edges:
-
-- `bm_ingest_live_tip_slot` is the highest raw shred slot observed by prefilter.
-- `bm_tip_slot` is the conservative, monotone gossip-vote tip estimate; its
-  support is exposed by `bm_tip_recent_voters`, `bm_tip_support_voters`, and
-  `bm_tip_support_stake_fraction`.
-- `bm_forkchoice_confirmed_tip` and `bm_forkchoice_heaviest_tip` describe bm's
-  52% latch and heaviest tracked branch.
-- `bm_replay_executed_frontier` and `bm_replay_oracle_reconciled_frontier`
-  separate execution from the highest exact-match slot. The oracle value is not
-  a proof of gap-free coverage:
-  pending and explicitly aged-out unreconciled hashes can exist below it.
-
-`bm_replay_lag_slots` is measured against `bm_tip_slot`, not the raw shred edge.
-The ingest, tip-proxy, fork-choice, and replay gauges update at different cadences,
-so values from one asynchronous scrape must not be subtracted as if they were an
-aligned sample. The 100 ms CRDS polling and idle-gate cadence removes avoidable
-polling and wakeup delay; it does not remove intrinsic validator-vote or 52%
-confirmation depth. For aligned latency, use the per-slot log-timestamp method
-linked in [Mainnet numbers](#mainnet-numbers), not subtraction of asynchronously
-flushed gauges.
-
-The verified listener reports
-`bm_votelistener_{drained,sigverify_failed,parse_failed,unauthorized,unsupported_epoch,applied,out_of_window,heartbeat}_total`.
-Gate diagnostics include `bm_replay_gate_waiting`,
-`bm_replay_harvest_window_buffered`, and
-`bm_replay_first_gap_above_frontier`. Fidelity signals include
-`bm_bankhash_{computed,reconciled,matched,mismatched}_total` (mismatches must stay
-zero), unreconciled-retention counters, and `bm_fatal{reason}`. See the
-**Observability** section of [`CLAUDE.md`](CLAUDE.md) for the full catalogue.
+The important interpretation boundary is stable: ingest edge, gossip-vote tip,
+fork-choice state, execution frontier, and highest oracle match are different
+measurements. The highest exact oracle match is not contiguous verified coverage,
+and asynchronously sampled gauges are not an aligned latency measurement.
 
 ## Workspace layout
 
@@ -201,32 +146,30 @@ lib/metrics/        Prometheus recorder + std-only HTTP responder
 ```
 
 The core workspace has no gRPC server or wire/protobuf crate. A future
-Yellowstone product line must add its serving surface outside core replay
-stabilization.
+Yellowstone product line requires a separate operator product decision and must
+not be inferred from archived serving plans.
 
 The retired snapshot-free `shred-probe` / `fork-probe` diagnostics and
 `lib/rpc` were deleted on the zero-RPC line; their design and reception evidence
-remain in `docs/design/reception-probe.md`.
+are summarized in [`docs/archive/reception-probe.md`](docs/archive/reception-probe.md).
 
-See [`CLAUDE.md`](CLAUDE.md) for the exhaustive per-module map and the runtime
-phases.
+See [`CLAUDE.md`](CLAUDE.md) for the code source map and agent policy.
 
 ## Documentation
 
 - [`PROGRESS.md`](PROGRESS.md) — **the single owner of current state**: branch
   table, NOW, the living backlog, gates, known-broken register, landed
   capabilities. Start here for status.
-- [`CLAUDE.md`](CLAUDE.md) — architecture, module map, runtime phases, replay
-  mechanisms, operations, and project-specific dependency constraints.
+- [`CLAUDE.md`](CLAUDE.md) — agent policy, authorization boundaries, and the
+  code/config source map.
 - [`docs/reports/changelog.md`](docs/reports/changelog.md) — newest-first
   history trail; deep evidence in the per-event reports.
 - [`docs/reports/2026-07-13-full-implementation-audit.md`](docs/reports/2026-07-13-full-implementation-audit.md)
   — the authoritative **baseline** gap register: 10 original confirmed P0
   findings, subsystem inventories, and the doc-truth ledger. Current dispositions
   and the living ordered backlog are owned by [`PROGRESS.md`](PROGRESS.md).
-- [`docs/reports/2026-07-13-core-before-epoch-plan.md`](docs/reports/2026-07-13-core-before-epoch-plan.md)
-  — the `wip-core` stabilization plan and the 1000→1001 `StakeHistory` RCA.
-- `docs/architecture/` — `replay-index.md` (superseded; kept for history).
+- `docs/archive/` — summaries of superseded plans removed from active context;
+  full historical bodies remain in Git history.
 - `docs/design/` — design proposals + reasoning, including
   [`bm-accounts-store.md`](docs/design/bm-accounts-store.md) +
   [`bounded-slab-delta.md`](docs/design/bounded-slab-delta.md) (the mmap base +
@@ -246,5 +189,5 @@ cross-referenced to agave `file:line`. The current feed hard-halts on a bank-has
 mismatch, an un-replayable slot, or an SVM panic, and missing real values are hard
 errors rather than guessed defaults. Current conformance gaps remain in
 [`PROGRESS.md`](PROGRESS.md#known-broken-p0-register), while
-[`CLAUDE.md`](CLAUDE.md#fidelity-discipline-non-negotiable) describes the current
-requirements, mechanisms, and gaps.
+[`CLAUDE.md`](CLAUDE.md#mvp-discipline) defines the agent's fidelity and scope
+discipline. Current mechanisms come from code.

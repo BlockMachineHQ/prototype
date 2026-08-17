@@ -1,5 +1,10 @@
 # Design: agave 4.0.0-beta.7 → 4.1.1 migration
 
+> **Document class:** historical migration rationale. Current dependency identity
+> comes only from `Cargo.toml`, `Cargo.lock`, `flake.nix`, and `flake.lock`.
+> Branch/worktree paths, versions, and next steps below are not current state or
+> authorization.
+>
 > **4.1.2 maintenance update (2026-07-19):** integrated into `wip` from
 > `wip-deps-upgrade`, advancing the full Agave stack to 4.1.2 from published fork
 > branch `bm-4.1.2-shred-exports @ 31086c97` (upstream `v4.1.2 @ 182084b8` plus

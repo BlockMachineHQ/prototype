@@ -1,5 +1,9 @@
 # Multicore replay
 
+> **Document class:** landed rationale and historical benchmark. Current scheduler
+> behavior comes from `lib/replay/src/scheduler.rs`, `feed.rs`, and tests. The
+> historical plan and performance figures are not current state or authorization.
+>
 > **Status: LANDED** (merged to `wip`). The dependency-level parallel scheduler
 > shipped (`97609ac`), lifting execute parallelism ~2× → ~3.5× and replay to a
 > steady ~2.1–2.3 slots/s. See `agave-parity-throughput.md` and CLAUDE.md "Replay

@@ -1,15 +1,14 @@
 # Vote-driven fork choice
 
-Status: the **base fork-choice gate is implemented and merged to `wip`** as the
-always-on default (landed on `fork-choice-confirmed-replay`, off
-`vote-driven-fork-choice`; later consolidated into
-`lib/shred/src/fork_choice.rs`). The verified gossip-vote supplement landed at
-`b5ea3ca` and entered `wip`; its launch smoke is recorded in the
-[2026-07-14 report](../reports/2026-07-14-verified-gossip-vote-smoke.md). Live
-branch and soak status belongs only in [`PROGRESS.md`](../../PROGRESS.md). The
-original design + research below is preserved; the "Implementation as landed"
-section at the end records what was actually built and where it deviated from
-this plan.
+**Status:** rationale and historical research, not an implementation plan or
+authorization. Current behavior is defined by `lib/shred/src/fork_choice.rs`,
+`lib/shred/src/vote_tally.rs`, `bin/bm/src/vote_listener.rs`, and the raw-vote
+path in `lib/replay/src/feed.rs`. Current branch, risk, and authorization state
+lives only in [`PROGRESS.md`](../../PROGRESS.md).
+
+The historical design below explains why exact-slot vote tallying was replaced
+by subtree-weight selection. Its branch names, implementation steps, defaults,
+and file inventories may describe an older revision and must not override code.
 
 > **As-built corrections (updated 2026-07-14; audit baseline:
 > `../reports/2026-07-13-full-implementation-audit.md`):**

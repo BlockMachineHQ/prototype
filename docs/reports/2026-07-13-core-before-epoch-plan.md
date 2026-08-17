@@ -1,5 +1,10 @@
 # Core before epoch: stabilize plain replay first (2026-07-13)
 
+> **ARCHIVED DECISION EVIDENCE.** The branch instructions, ordering, gates, and
+> next actions below describe the 2026-07-13 state. They are not current work or
+> authorization. Current state and operator-authorized scope live only in
+> [`PROGRESS.md`](../../PROGRESS.md); current behavior comes from code.
+>
 > **Status update (2026-07-14; plan text preserved below).** Backlog Phase 2 now
 > prevents a retroactive mismatch from being published as a resumable clean
 > generation and poison-refuses a bad generation that already became durable.

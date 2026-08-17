@@ -1,5 +1,9 @@
 # Replay seal throughput: the T-line (measure, then port what agave ships)
 
+> **Document class:** historical measurement and implementation rationale.
+> Current replay/seal behavior and metrics come from `lib/replay/src/`; current
+> state and authorization come from `PROGRESS.md`.
+>
 > **Current status:** the safe-core cleanup is promoted through `wip-core` into
 > `wip`. It retires and deletes cross-slot prep, the BSP
 > executor, tx-DAG measurement, schedule-level measurement, and all associated
