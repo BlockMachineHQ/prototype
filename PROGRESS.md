@@ -82,6 +82,61 @@ the old broad frozen-sysvar cause is already fixed. See the
 [terminal report](docs/reports/2026-08-16-v01-d1-missing-alt-fatal.md) and the
 earlier [live throughput analysis](docs/reports/2026-08-16-v01-d1-temporary-replay-analysis.md).
 
+## Priority Fix Queue
+
+This is the implementation order. Failures observed in host runs rank ahead of
+audit-only risks. An audit item moves forward immediately if an observed-failure
+RCA identifies it as causal.
+
+### Priority 0 — before another unattended run
+
+1. [ ] **Classify and fix the recurrent missing/inactive-ALT fatal.** Permanently
+   record slot/entry/transaction/signature/table context, physical absence versus
+   inactivity, tier presence, ALT metadata, and ALT-program transaction outcomes;
+   add create/extend/deactivate/close + hot-to-delta regression coverage; then
+   reproduce from a fresh snapshot and exact-rerun the identified failure chain.
+   Evidence: [D1 terminal report](docs/reports/2026-08-16-v01-d1-missing-alt-fatal.md).
+2. [ ] **Diagnose the observed zero-subtree-stake confirmation stall.** Explain
+   why child `438454330` retained zero stake for 12,040 seconds, preserve the
+   accepted/rejected vote-weight trail, and close any causal P0-2 canonical-vote
+   gap without claiming raw-vote causality before it is proved. Evidence:
+   [schema-v10 terminal report](docs/reports/2026-08-12-p1-d1-schema-v10-terminal.md).
+3. [ ] **Make the 32-GiB stall envelope safe.** Bound protected Zone-H memory
+   during an indefinite confirmation stall and prove spill/promotion recovery
+   without OOM, prefetch faults, or block starvation. The observed P1 failure
+   filled all 8,192 resident slots; removing periodic checkpoints did not fix
+   this mechanism. Evidence:
+   [schema-v10 terminal report](docs/reports/2026-08-12-p1-d1-schema-v10-terminal.md).
+4. [ ] **Classify the observed invalid-entry fatal and close P0-10 block/FEC
+   identity.** Preserve enough shred/recovery identity to determine whether
+   conflicting variants produced the D1 completed slot; independently carry
+   canonical block/Merkle/FEC identity through receive, recovery, completion,
+   repair, fork choice, and take, deterministically reject conflicts, and replay
+   the recovery class without an undecodable completed slot. Evidence:
+   [schema-v10 terminal report](docs/reports/2026-08-12-p1-d1-schema-v10-terminal.md).
+
+### Priority 1 — observed correctness and durability
+
+5. [ ] **Close P0-1 verification coverage.** Replace the non-contiguous
+   highest-match gauge with a contiguous verified release frontier or equivalent
+   fail-closed policy, and eliminate permanent computed-hash age-outs. D1 directly
+   ended with one age-out and 1,607 pending hashes.
+6. [ ] **Complete P0-9 worker supervision.** Every mandatory receiver,
+   prefilter, sigverify, decode, feed, tip, vote-listener, repair, and flush worker
+   must report typed termination and make unexpected death process-fatal; retain
+   heartbeat metrics as observation, not supervision.
+7. [ ] **Finish P0-6 boundary acceptance.** Exact-prove a live generated/restored
+   `1007 -> 1008` transition and clean reopen; retain the documented fail-closed
+   Alpenglow halt.
+8. [ ] **Finish P0-4 durability acceptance.** Complete the ENOSPC/I/O/publication
+   fault matrix and host-prove authorized clean shutdown, reopen, and continued
+   exact matching. Crash/fatal/OOM recovery remains fresh-snapshot-only.
+
+P0-3 admission/status-cache parity, P0-5 snapshot verification, and P0-7
+completion stranding remain primary blockers but have not yet been causally
+demonstrated by a preserved run. P0-8 is fixed. The authoritative definitions
+remain in the [implementation-gap audit](docs/reports/2026-07-13-full-implementation-audit.md).
+
 ## Acceptance Gates
 
 ### A1 provider readiness
@@ -108,6 +163,7 @@ earlier [live throughput analysis](docs/reports/2026-08-16-v01-d1-temporary-repl
 
 ### P1 48-hour soak
 
+- [ ] Close Priority 0 items 1-4 before starting the unattended acceptance run.
 - [ ] Start an exact v0.1 closure from a fresh A1-backed snapshot.
 - [ ] Run unattended for at least 48 hours with no watchdog and `Restart=no`.
 - [ ] Require zero reconciled mismatches, fatal flags, channel drops, and
@@ -119,35 +175,30 @@ earlier [live throughput analysis](docs/reports/2026-08-16-v01-d1-temporary-repl
 
 ### Follow-on work
 
-- [ ] Before another network run, permanently distinguish physically missing
-  from inactive ALTs and record slot/entry/transaction/signature/table context,
-  tier presence, ALT metadata, and ALT-program transaction outcomes; add
-  create/extend/deactivate/close + hot-to-delta regression coverage.
 - [ ] Add minimal `--snapshot-peer` and `--snapshot-peer-only` support on a
   feature branch after the unchanged local-archive test.
 - [ ] Merge snapshot-peer support only after direct-A1 and ordinary gossip
   bootstrap tests pass.
 - [ ] Branch the bm Agave 4.2 migration from the accepted v0.1 line.
 
-## Known Risks
+## Known-Broken P0 Register
 
-- Oracle coverage is bounded; `mismatched=0` means only among reconciled slots.
-- Fork choice still admits raw execution-unverified descendant votes (P0-2).
-- The transaction status cache and complete Agave admission controls are absent
-  (P0-3).
-- Snapshot contents are trusted rather than cryptographically verified (P0-5).
-- Full stage supervision and the persistence fault matrix remain open (P0-9).
-- Block/FEC identity and duplicate-version handling remain open (P0-10).
-- Missing/inactive ALT resolution has now recurred after unresolved historical
-  main-line incidents; the current fatal text loses the table and transaction
-  context needed to distinguish prior execution divergence, inactivity, and
-  store visibility.
-- The live generated/restored N+1 -> N+2 epoch boundary is not yet exact-proven.
-- Historical schema v10 P1 failed the 32-GiB envelope during a confirmation
-  stall that retained the full protected shred window. Removing periodic
-  checkpoints did not solve every memory failure.
-- No historical schema-v10 host run proved controlled shutdown followed by
-  clean resume; that is part of the v0.1 acceptance gate.
+| ID | Current disposition | Priority |
+|---|---|---|
+| P0-1 | Partial: reconciliation is persisted and age-outs are explicit, but coverage remains bounded and non-contiguous. | Queue 5 |
+| P0-2 | Partial: verified gossip votes supplement fork choice, but raw execution-unverified descendant votes still carry stake. | Queue 2 if causal; otherwise next canonical-integrity work |
+| P0-3 | Open: status cache and complete Agave admission controls are absent. | Primary audit blocker; promote if ALT RCA is causal |
+| P0-4 | Guarded: only authorized clean shutdown is reusable; every crash/fatal/OOM requires a fresh snapshot. | Queue 8 |
+| P0-5 | Open: downloaded snapshot identity and account state are trusted, not verified. | Primary audit blocker; promote if ALT RCA is causal |
+| P0-6 | Partial: supported Tower-era transitions are implemented or guarded; generated/restored `1007 -> 1008` remains unproven. | Queue 7 |
+| P0-7 | Open: completion trimming can strand a complete block permanently. | Primary audit blocker, not yet observed |
+| P0-8 | Fixed: destructive cleanup is confined to an owned, protected window child. | Closed |
+| P0-9 | Partial: major fatal/feed/flush paths are supervised, but not every mandatory stage. | Queue 6 |
+| P0-10 | Open: slot-only identity cannot represent conflicting block/FEC versions. | Queue 4 |
+
+Additional observed blockers are the recurrent missing/inactive-ALT fatal (Queue
+1) and the 32-GiB confirmation-stall memory failure (Queue 3). Details remain in
+their linked evidence reports rather than being duplicated here.
 
 ## Evidence
 

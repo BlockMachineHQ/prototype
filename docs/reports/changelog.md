@@ -10,6 +10,13 @@ compact live-status page.
 
 ## 2026-08-16
 
+- **Promoted host-observed failures into the ordered fix queue** — recurrent ALT
+  failure, zero-stake confirmation stall, 32-GiB stall OOM, and the invalid
+  completed-slot entry stream now block another unattended run ahead of
+  audit-only risks; observed verification, supervision, epoch, and durability
+  work follows, and the authoritative P0 dispositions now live under the
+  restored register anchor →
+  [priority + status](../../PROGRESS.md#priority-fix-queue).
 - **Passed A1's network-only snapshot transfer acceptance from both clean
   consumers** — serialized bounded reads of the same immutable 109.8-GB full
   projected 703 seconds from P1 and 571 seconds from D1 against bm's 1,800-second
