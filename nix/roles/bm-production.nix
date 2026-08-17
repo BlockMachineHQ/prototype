@@ -1,3 +1,0 @@
-{...}: {
-  blockmachine.alloy.environment = "production";
-}

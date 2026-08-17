@@ -1,17 +1,17 @@
 # Design: agave 4.0.0-beta.7 → 4.1.1 migration
 
 > **Document class:** historical migration rationale. Current dependency identity
-> comes only from `Cargo.toml`, `Cargo.lock`, `flake.nix`, and `flake.lock`.
-> Branch/worktree paths, versions, and next steps below are not current state or
+> comes only from `Cargo.toml` and `Cargo.lock`.
+> Branch/worktree names, versions, and next steps below are not current state or
 > authorization.
 >
 > **4.1.2 maintenance update (2026-07-19):** integrated into `wip` from
 > `wip-deps-upgrade`, advancing the full Agave stack to 4.1.2 from published fork
 > branch `bm-4.1.2-shred-exports @ 31086c97` (upstream `v4.1.2 @ 182084b8` plus
-> the unchanged 25-line Bank-free `shred::recover` export). The live source
-> checkouts are now `prototype` on `wip` and `/Users/aniket/Projects/Solana/agave`
-> on that fork branch; the isolated upgrade worktrees were retired after their
-> refs were preserved.
+> the unchanged 25-line Bank-free `shred::recover` export). The source identity
+> is the Cargo-pinned fork revision; any local checkout must be verified against
+> those pins. The isolated upgrade worktrees were retired after their refs were
+> preserved.
 > No bm source adaptation was required. Compatible direct pins also moved to
 > `tikv-jemallocator 0.6.1`, `anyhow 1.0.103`, `rand 0.9.5`, `memmap2 0.9.11`,
 > `bytemuck 1.25.1`, `crossbeam-channel 0.5.16`, `crossbeam-epoch 0.9.20`, and
@@ -78,7 +78,7 @@ vote, …) → 4.1.1, plus every code adaptation the API deltas force.
 
 | Thing | Where |
 |---|---|
-| current Agave reference | checkout `/Users/aniket/Projects/Solana/agave` on `bm-4.1.2-shred-exports` @ `31086c97`, tracking `bm-fork` |
+| current Agave reference | the fork source and revision pinned by `Cargo.toml` and `Cargo.lock`; verify any checkout against them |
 | historical bm migration branch | `wip-replay-4.1` (off `wip`); its dedicated `prototype-4.1` worktree was retired after promotion |
 | historical Agave 4.1 reference | published `bm-4.1-shred-exports` @ `d0c32ce4`; its dedicated local worktree was retired |
 | agave fork (the patch) | `github.com/BlockMachineHQ/agave` branch `bm-4.1-shred-exports` @ `d0c32ce4` |

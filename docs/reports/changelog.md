@@ -7,6 +7,9 @@ The narrative entries below were moved **verbatim** from
 `PROGRESS.md` ("Recent" + "Landed") on 2026-07-13 when PROGRESS.md became the
 compact live-status page.
 
+Links into `bm-infra` use `main` temporarily until its initial infrastructure
+commit can be pinned.
+
 ## 2026-08-16
 
 - **Promoted host-observed failures into the ordered fix queue** — recurrent ALT
@@ -21,7 +24,7 @@ compact live-status page.
   projected 703 seconds from P1 and 571 seconds from D1 against bm's 1,800-second
   ceiling; the current incremental completed from both hosts, while bm's own
   qualifier, extraction/index/open, sustained production, and restart reuse
-  remain open → [evidence](2026-08-16-a1-p1-d1-transfer-acceptance.md),
+  remain open → [evidence](https://github.com/BlockMachineHQ/bm-infra/blob/main/docs/reports/2026-08-16-a1-p1-d1-transfer-acceptance.md),
   [status](../../PROGRESS.md).
 - **Completed A1 metrics synchronization and initial local provider-health
   proof** — corrective closure `mn8sqy8...` recursively resolves Agave's nested
@@ -35,7 +38,7 @@ compact live-status page.
   advertised/local snapshots, slots behind, retention, base alignment,
   non-final work, and filesystem runway; the matching repository dashboard has
   24 fail-closed acceptance and host-pressure panels →
-  [artifact](../../ops/grafana/a1-snapshot-provider-dashboard.json),
+  [artifact](https://github.com/BlockMachineHQ/bm-infra/blob/main/ops/grafana/a1-snapshot-provider-dashboard.json),
   [status](../../PROGRESS.md).
 - **D1 terminated on a recurrent missing/inactive-ALT fatal** — exact
   `d47a663` exited status 1 after slot `439693171`, retained its dirty marker,
@@ -66,7 +69,7 @@ compact live-status page.
   manual D1 policy, and stock Agave 4.2.1 A1 snapshot provider evaluate under the
   committed flake; A1 provider readiness and the unattended 48-hour P1 soak
   remain acceptance gates → [status](../../PROGRESS.md),
-  [runbook](../development/nixos-hosts.md).
+  [infrastructure history](https://github.com/BlockMachineHQ/bm-infra/blob/main/docs/reports/README.md).
 
 ## 2026-07-22
 

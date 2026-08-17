@@ -4,8 +4,9 @@
 it, how tx ordering is enforced, how PoH connects to shreds/slots/bank hash, and what PoH
 does NOT do.
 
-**Status:** learning note. All claims are cited to agave source at
-`/Users/aniket/Projects/Solana/agave`. Read alongside
+**Status:** learning note. All claims are cited to the Agave source identified by
+the current `Cargo.toml` and `Cargo.lock` pins. Verify any checkout against those
+pins before following file/line references. Read alongside
 `docs/reference/turbine-repair.md` (shred/slot/fork vocabulary).
 
 ---

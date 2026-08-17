@@ -1,6 +1,6 @@
 # Documentation index
 
-Technical behavior belongs to code and evaluated configuration. Documentation
+Technical behavior belongs to Rust code and repository configuration. Documentation
 explains current state, procedure, rationale, external concepts, or historical
 evidence; it must not duplicate mutable implementation inventories.
 
@@ -9,7 +9,8 @@ evidence; it must not duplicate mutable implementation inventories.
 | Location | Purpose | Authority |
 |---|---|---|
 | `../PROGRESS.md` | Current state, candidate priority, acceptance specifications, explicit operator authorization | Current project state only |
-| `development/` | Human procedure and safety boundaries | Procedure; values still come from code/config |
+| `development/` | D1 procedure and safety boundaries | Procedure; never authorization |
+| `machines/` | D1 facts and external interface summaries | Provenance and contracts only |
 | `design/` | Current rationale or explicitly unapproved proposals | Never overrides code; never authorization |
 | `reference/` | External Solana/Agave concepts | Background only |
 | `reports/` | Immutable evidence for named revisions and conditions | Historical evidence only |
@@ -19,7 +20,7 @@ evidence; it must not duplicate mutable implementation inventories.
 
 1. Read `../PROGRESS.md` for current state and authorized scope.
 2. Read `../CLAUDE.md` for agent policy and the code source map.
-3. Inspect the relevant code, tests, and evaluated Nix configuration.
+3. Inspect the relevant Rust code, tests, and repository configuration.
 4. Use design/reference documents for rationale and protocol background.
 5. Use reports only to support a claim about their exact revision and conditions.
 
@@ -37,3 +38,15 @@ operator authorization.
 - Remove superseded executable plans from active context; preserve a summary in
   `archive/` and use Git history for the full body.
 - Prefer repository-relative links to copied text.
+
+## Host work
+
+D1 is the only locally documented host. Read
+[`development/d1-host.md`](development/d1-host.md) and
+[`machines/bm-eu-d1.md`](machines/bm-eu-d1.md). Standing read-only authorization
+and requirements for state-changing approval are defined in `../PROGRESS.md`. A1
+and F1 are external `bm-infra` interface contracts under `machines/external/`,
+not local operating procedures.
+
+The product dashboard remains
+[`../ops/grafana/bm-dashboard.json`](../ops/grafana/bm-dashboard.json).

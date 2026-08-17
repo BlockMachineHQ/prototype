@@ -75,19 +75,19 @@ supervision of every remaining stage is still open under P0-9.
 | 2026-07-15 | A wiped-disk bootstrap held the tip for ~7 h; the epoch candidate produced byte-identical BM straight-through versus BM clean-restart bank hashes across two synthetic 32-slot boundaries (`N -> N+1 -> restart -> N+2`) — deterministic restart coverage, not an Agave golden test or live boundary match | [cold soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md), [epoch milestone](docs/reports/changelog.md#2026-07-15) |
 | 2026-07-22 | `wip-epoch` produced bm's first live exact epoch-boundary hash match at mainnet 1004→1005, repeated it on the full Tower-era feature candidate, then clean-reopened post-boundary and continued exact matching | [live boundary report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md) |
 | 2026-07-25 | The epoch code, now integrated in `wip`, exact-reconciled manifest-seeded 1006→1007 on a fresh baseline run; that run then repeated the prior OOM at the exact checkpoint/flush-queue boundary, attributing checkpoint pressure and base-absent delta tombstone retention for `wip-oom` | [checkpoint-pressure OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md) |
-| 2026-08-16 | `v0.1` reconstructs the complete epoch line, schema-v9 tombstone/modification-slot fixes, schema-v10 clean-shutdown persistence, and final P1/F1/D1/A1 infrastructure without the intervening experiments | [current status](PROGRESS.md) |
+| 2026-08-16 | `v0.1` reconstructs the complete epoch line, schema-v9 tombstone/modification-slot fixes, and schema-v10 clean-shutdown persistence without the intervening experiments | [current status](PROGRESS.md) |
 
 ### Next milestones
 
 Current ordering, observed blockers, authorization, and acceptance state live
 only in [`PROGRESS.md`](PROGRESS.md). Roadmap entries and unchecked gates are not
-authorization to implement, deploy, access a host, or run a soak.
+authorization to implement, modify D1, or run a host test or soak.
 
 ## Status and branches
 
-[`PROGRESS.md`](PROGRESS.md) is the single owner of current branch heads, running
-soaks, acceptance gates, known-broken dispositions, and the living backlog. Do
-not infer current branch/soak state from this stable README. Agent authority,
+[`PROGRESS.md`](PROGRESS.md) is the single owner of current branch heads, D1
+runtime acceptance, known-broken dispositions, and the living backlog. Do not
+infer current runtime state from this stable README. Agent authority,
 source routing, and authorization boundaries are described in
 [`CLAUDE.md`](CLAUDE.md).
 
@@ -117,10 +117,12 @@ clean checkpoint, `bm` resumes it. A dirty, interrupted, mismatched, or incompat
 store fails closed with a fresh-snapshot requirement; it is not replaced
 automatically. The operator must explicitly authorize and select the fresh path.
 
-Host builds and operations are separate from local development. Read
-[`docs/development/nixos-hosts.md`](docs/development/nixos-hosts.md) before Nix
-work. Building does not authorize copying, deployment, activation, service start,
-or a soak.
+D1 work is separate from local development. Read the
+[`D1 safety guide`](docs/development/d1-host.md) and
+[`machine summary`](docs/machines/bm-eu-d1.md) first. Bounded read-only SSH
+inspection is allowed by default. Writes, modifications, material transfers,
+process operations, tests, and soaks require explicit operator approval in the
+current session under [`PROGRESS.md`](PROGRESS.md).
 
 ## Observability
 
@@ -162,6 +164,9 @@ See [`CLAUDE.md`](CLAUDE.md) for the code source map and agent policy.
   capabilities. Start here for status.
 - [`CLAUDE.md`](CLAUDE.md) — agent policy, authorization boundaries, and the
   code/config source map.
+- [`docs/development/d1-host.md`](docs/development/d1-host.md) — D1 safety and
+  authorization procedure; machine facts live in
+  [`docs/machines/bm-eu-d1.md`](docs/machines/bm-eu-d1.md).
 - [`docs/reports/changelog.md`](docs/reports/changelog.md) — newest-first
   history trail; deep evidence in the per-event reports.
 - [`docs/reports/2026-07-13-full-implementation-audit.md`](docs/reports/2026-07-13-full-implementation-audit.md)

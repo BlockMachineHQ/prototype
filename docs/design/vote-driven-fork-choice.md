@@ -114,7 +114,7 @@ Two facts make this a trap:
 
 ## 3. Research findings
 
-### 3a. Agave fork choice (citations into `/Users/aniket/Projects/Solana/agave`)
+### 3a. Agave fork choice (citations against the Cargo-pinned Agave source)
 
 `HeaviestSubtreeForkChoice` — `core/src/consensus/heaviest_subtree_fork_choice.rs`:
 
