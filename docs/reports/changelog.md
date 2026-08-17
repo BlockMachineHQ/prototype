@@ -10,6 +10,27 @@ compact live-status page.
 
 ## 2026-08-16
 
+- **Passed A1's network-only snapshot transfer acceptance from both clean
+  consumers** — serialized bounded reads of the same immutable 109.8-GB full
+  projected 703 seconds from P1 and 571 seconds from D1 against bm's 1,800-second
+  ceiling; the current incremental completed from both hosts, while bm's own
+  qualifier, extraction/index/open, sustained production, and restart reuse
+  remain open → [evidence](2026-08-16-a1-p1-d1-transfer-acceptance.md),
+  [status](../../PROGRESS.md).
+- **Completed A1 metrics synchronization and initial local provider-health
+  proof** — corrective closure `mn8sqy8...` recursively resolves Agave's nested
+  bootstrap archive, all 11 extended series reached Grafana, local and advertised
+  slots agree, retention and incremental-base invariants pass, and activation
+  preserved Agave's PID and zero restart count →
+  [dashboard](https://keenrocket2582.grafana.net/d/bm-a1-snapshot-provider),
+  [status](../../PROGRESS.md).
+- **Added dedicated A1 snapshot-provider observability** — the textfile
+  collector now separates RPC availability from catch-up health and exports
+  advertised/local snapshots, slots behind, retention, base alignment,
+  non-final work, and filesystem runway; the matching repository dashboard has
+  24 fail-closed acceptance and host-pressure panels →
+  [artifact](../../ops/grafana/a1-snapshot-provider-dashboard.json),
+  [status](../../PROGRESS.md).
 - **D1 terminated on a recurrent missing/inactive-ALT fatal** — exact
   `d47a663` exited status 1 after slot `439693171`, retained its dirty marker,
   and correctly refused checkpoint publication; `23354 computed = 21746 matched

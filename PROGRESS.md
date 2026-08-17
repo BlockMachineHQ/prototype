@@ -5,7 +5,7 @@ known risks. Mechanisms and operating rules live in `CLAUDE.md`; immutable
 evidence lives in `docs/reports/`; history is indexed by
 `docs/reports/changelog.md`.
 
-**Last updated:** 2026-08-16.
+**Last updated:** 2026-08-17.
 
 ## Branches
 
@@ -49,10 +49,26 @@ Infrastructure is declared by the pinned root flake:
   provider. Its TVU and metrics are restricted to F1; snapshot RPC 8897 is
   restricted to P1 and D1.
 
-Current A1 bootstrap observation supplied by the operator: the 109.8-GB full
-snapshot is finalized, the second archive is still downloading (last reported
-at 34.5 GB), Agave has zero restarts, and F1 forwarding has zero failures. RPC
-8897 is not listening yet, so snapshot aliases and transfers are not accepted.
+A1 is caught up and serving snapshots. Exact corrective closure
+`/nix/store/mn8sqy8xi81hc9gjc4d1i3njfszhid4x-nixos-system-bm-eu-a1-26.05.20260806.445d861`
+made recursive archive discovery agree with Agave's nested bootstrap layout;
+all 11 extended metric families reached Grafana, local and advertised archives
+agreed, retention was one full plus two incrementals, and the incremental base
+matched full slot `439649407`. Both observability activations preserved Agave
+PID `3481`, its 2026-08-16 12:34:20 UTC active timestamp, and zero restarts. The
+dedicated 24-panel acceptance dashboard is published from the repository
+[artifact](ops/grafana/a1-snapshot-provider-dashboard.json) and available
+[live](https://keenrocket2582.grafana.net/d/bm-a1-snapshot-provider).
+
+Network-only transfer acceptance passed from both clean consumers against the
+same immutable 109.8-GB full. Serialized 25-second samples averaged 156,212,317
+B/s from P1 and 192,368,996 B/s from D1, projecting 703 and 571 seconds against
+bm's 1,800-second qualification ceiling; the then-current 724-MB incremental
+completed in 5.20 and 3.60 seconds. This did not run bm's internal conservative
+window sampler or measure extraction, indexing, or store-open time. Sustained
+production, an A1-produced full snapshot, restart reuse, and the long-run
+memory/disk envelope remain open. See the
+[transfer report](docs/reports/2026-08-16-a1-p1-d1-transfer-acceptance.md).
 
 D1's temporary unattended `v0.1 @ d47a663` network-bootstrap probe terminated
 fatal at 2026-08-16 18:26:54 UTC after 2h56m, status 1 with no signal. It replayed
@@ -70,11 +86,11 @@ earlier [live throughput analysis](docs/reports/2026-08-16-v01-d1-temporary-repl
 
 ### A1 provider readiness
 
-- [ ] Second bootstrap archive completes.
-- [ ] RPC 8897 listens and answers from P1 and D1.
-- [ ] Full and incremental aliases resolve to canonical `.tar.zst` names.
-- [ ] Incremental base slot matches the full slot.
-- [ ] A bounded D1 transfer proves useful throughput.
+- [x] Second bootstrap archive completes.
+- [x] RPC 8897 listens and answers from P1 and D1.
+- [x] Full and incremental aliases resolve to canonical `.tar.zst` names.
+- [x] Incremental base slot matches the full slot.
+- [x] A bounded D1 transfer proves useful throughput.
 - [ ] A1 later produces and retains its own snapshot pair; downloaded bootstrap
   archives alone do not prove snapshot production.
 
@@ -141,6 +157,7 @@ earlier [live throughput analysis](docs/reports/2026-08-16-v01-d1-temporary-repl
 - [Schema-v10 P1/D1 terminal report](docs/reports/2026-08-12-p1-d1-schema-v10-terminal.md)
 - [A1 commissioning](docs/reports/2026-08-16-bm-eu-a1-commissioning.md)
 - [A1 initial start](docs/reports/2026-08-16-bm-eu-a1-initial-start.md)
+- [A1 P1/D1 transfer acceptance](docs/reports/2026-08-16-a1-p1-d1-transfer-acceptance.md)
 - [Temporary v0.1 D1 replay analysis](docs/reports/2026-08-16-v01-d1-temporary-replay-analysis.md)
 - [v0.1 D1 recurrent missing-ALT fatal](docs/reports/2026-08-16-v01-d1-missing-alt-fatal.md)
 - [Authoritative implementation-gap audit](docs/reports/2026-07-13-full-implementation-audit.md)

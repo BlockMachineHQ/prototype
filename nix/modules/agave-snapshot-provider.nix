@@ -184,12 +184,19 @@
             service_up=0
             systemctl is-active --quiet agave-validator.service && service_up=1
 
+            rpc_available=0
             rpc_health=0
+            rpc_slots_behind=0
             if health_json=$(curl --fail --silent --show-error --max-time 4 \
               -H 'Content-Type: application/json' \
               --data '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' "$rpc_url"); then
+              rpc_available=1
               if jq -e '.result == "ok"' >/dev/null <<<"$health_json"; then
                 rpc_health=1
+              else
+                rpc_slots_behind=$(jq -r \
+                  'if (.error.data.numSlotsBehind | type) == "number" then .error.data.numSlotsBehind else 0 end' \
+                  <<<"$health_json")
               fi
             fi
 
@@ -197,21 +204,37 @@
             if slot_json=$(curl --fail --silent --show-error --max-time 4 \
               -H 'Content-Type: application/json' \
               --data '{"jsonrpc":"2.0","id":1,"method":"getSlot"}' "$rpc_url"); then
+              rpc_available=1
               rpc_slot=$(jq -r 'if (.result | type) == "number" then .result else 0 end' <<<"$slot_json")
+            fi
+
+            snapshot_rpc_available=0
+            advertised_full_snapshot_slot=0
+            advertised_incremental_snapshot_slot=0
+            if snapshot_json=$(curl --fail --silent --show-error --max-time 4 \
+              -H 'Content-Type: application/json' \
+              --data '{"jsonrpc":"2.0","id":1,"method":"getHighestSnapshotSlot"}' "$rpc_url"); then
+              if jq -e '(.result.full | type) == "number"' >/dev/null <<<"$snapshot_json"; then
+                snapshot_rpc_available=1
+                advertised_full_snapshot_slot=$(jq -r '.result.full' <<<"$snapshot_json")
+                advertised_incremental_snapshot_slot=$(jq -r \
+                  'if (.result.incremental | type) == "number" then .result.incremental else 0 end' \
+                  <<<"$snapshot_json")
+              fi
             fi
 
             snapshot_values() {
               local kind=$1
-              local pattern line mtime size filename remainder slot
+              local pattern line mtime size filename remainder slot base_slot=0
               if [[ "$kind" == full ]]; then
                 pattern='snapshot-*.tar.zst'
               else
                 pattern='incremental-snapshot-*.tar.zst'
               fi
-              line=$(find "$snapshots_dir" -maxdepth 1 -type f -name "$pattern" \
+              line=$(find "$snapshots_dir" -type f -name "$pattern" \
                 -printf '%T@ %s %f\n' | sort -nr | sed -n '1p')
               if [[ -z "$line" ]]; then
-                printf '0 0 0\n'
+                printf '0 0 0 0\n'
                 return
               fi
               mtime=''${line%% *}
@@ -224,26 +247,69 @@
                 slot=''${remainder%%-*}
               else
                 remainder=''${filename#incremental-snapshot-}
+                base_slot=''${remainder%%-*}
                 remainder=''${remainder#*-}
                 slot=''${remainder%%-*}
               fi
-              printf '%s %s %s\n' "$slot" "$((now - mtime))" "$size"
+              printf '%s %s %s %s\n' "$slot" "$((now - mtime))" "$size" "$base_slot"
             }
 
-            read -r full_slot full_age full_size < <(snapshot_values full)
-            read -r incremental_slot incremental_age incremental_size < <(snapshot_values incremental)
+            read -r full_slot full_age full_size _ < <(snapshot_values full)
+            read -r incremental_slot incremental_age incremental_size incremental_base_slot \
+              < <(snapshot_values incremental)
+
+            full_count=0
+            incremental_count=0
+            temporary_files=0
+            temporary_bytes=0
+            directory_bytes=0
+            while IFS= read -r -d $'\0' path; do
+              if ! size=$(stat --format=%s "$path"); then
+                continue
+              fi
+              directory_bytes=$((directory_bytes + size))
+              filename=''${path##*/}
+              case "$filename" in
+                incremental-snapshot-*.tar.zst)
+                  incremental_count=$((incremental_count + 1))
+                  ;;
+                snapshot-*.tar.zst)
+                  full_count=$((full_count + 1))
+                  ;;
+                *)
+                  temporary_files=$((temporary_files + 1))
+                  temporary_bytes=$((temporary_bytes + size))
+                  ;;
+              esac
+            done < <(find "$snapshots_dir" -type f -print0)
+
             available=$(df --block-size=1 --output=avail "$snapshots_dir" | tail -n 1 | tr -d ' ')
 
             cat >"$tmp" <<EOF
       # HELP bm_agave_service_up Whether agave-validator.service is active.
       # TYPE bm_agave_service_up gauge
       bm_agave_service_up $service_up
+      # HELP bm_agave_rpc_available Whether A1's local JSON-RPC endpoint responds.
+      # TYPE bm_agave_rpc_available gauge
+      bm_agave_rpc_available $rpc_available
       # HELP bm_agave_rpc_health Whether Agave RPC health returns ok.
       # TYPE bm_agave_rpc_health gauge
       bm_agave_rpc_health $rpc_health
+      # HELP bm_agave_rpc_slots_behind Slots behind reported by an unhealthy getHealth response.
+      # TYPE bm_agave_rpc_slots_behind gauge
+      bm_agave_rpc_slots_behind $rpc_slots_behind
       # HELP bm_agave_rpc_slot Current slot returned by Agave RPC.
       # TYPE bm_agave_rpc_slot gauge
       bm_agave_rpc_slot $rpc_slot
+      # HELP bm_agave_snapshot_rpc_available Whether getHighestSnapshotSlot returns snapshot information.
+      # TYPE bm_agave_snapshot_rpc_available gauge
+      bm_agave_snapshot_rpc_available $snapshot_rpc_available
+      # HELP bm_agave_advertised_full_snapshot_slot Highest full snapshot slot returned by getHighestSnapshotSlot.
+      # TYPE bm_agave_advertised_full_snapshot_slot gauge
+      bm_agave_advertised_full_snapshot_slot $advertised_full_snapshot_slot
+      # HELP bm_agave_advertised_incremental_snapshot_slot Highest incremental snapshot slot returned by getHighestSnapshotSlot.
+      # TYPE bm_agave_advertised_incremental_snapshot_slot gauge
+      bm_agave_advertised_incremental_snapshot_slot $advertised_incremental_snapshot_slot
       # HELP bm_agave_full_snapshot_slot Latest full snapshot archive slot.
       # TYPE bm_agave_full_snapshot_slot gauge
       bm_agave_full_snapshot_slot $full_slot
@@ -253,15 +319,33 @@
       # HELP bm_agave_full_snapshot_size_bytes Latest full snapshot archive size.
       # TYPE bm_agave_full_snapshot_size_bytes gauge
       bm_agave_full_snapshot_size_bytes $full_size
+      # HELP bm_agave_full_snapshot_count Number of retained full snapshot archives.
+      # TYPE bm_agave_full_snapshot_count gauge
+      bm_agave_full_snapshot_count $full_count
       # HELP bm_agave_incremental_snapshot_slot Latest incremental snapshot archive slot.
       # TYPE bm_agave_incremental_snapshot_slot gauge
       bm_agave_incremental_snapshot_slot $incremental_slot
+      # HELP bm_agave_incremental_snapshot_base_slot Full snapshot slot referenced by the latest incremental archive.
+      # TYPE bm_agave_incremental_snapshot_base_slot gauge
+      bm_agave_incremental_snapshot_base_slot $incremental_base_slot
       # HELP bm_agave_incremental_snapshot_age_seconds Latest incremental snapshot archive age.
       # TYPE bm_agave_incremental_snapshot_age_seconds gauge
       bm_agave_incremental_snapshot_age_seconds $incremental_age
       # HELP bm_agave_incremental_snapshot_size_bytes Latest incremental snapshot archive size.
       # TYPE bm_agave_incremental_snapshot_size_bytes gauge
       bm_agave_incremental_snapshot_size_bytes $incremental_size
+      # HELP bm_agave_incremental_snapshot_count Number of retained incremental snapshot archives.
+      # TYPE bm_agave_incremental_snapshot_count gauge
+      bm_agave_incremental_snapshot_count $incremental_count
+      # HELP bm_agave_snapshot_temporary_files Non-final regular files under the snapshot directory, including bank snapshot work.
+      # TYPE bm_agave_snapshot_temporary_files gauge
+      bm_agave_snapshot_temporary_files $temporary_files
+      # HELP bm_agave_snapshot_temporary_bytes Bytes in non-final regular files under the snapshot directory, including bank snapshot work.
+      # TYPE bm_agave_snapshot_temporary_bytes gauge
+      bm_agave_snapshot_temporary_bytes $temporary_bytes
+      # HELP bm_agave_snapshot_directory_bytes Bytes in all regular files under the snapshot directory.
+      # TYPE bm_agave_snapshot_directory_bytes gauge
+      bm_agave_snapshot_directory_bytes $directory_bytes
       # HELP bm_agave_snapshot_filesystem_available_bytes Available bytes on the snapshot filesystem.
       # TYPE bm_agave_snapshot_filesystem_available_bytes gauge
       bm_agave_snapshot_filesystem_available_bytes $available
