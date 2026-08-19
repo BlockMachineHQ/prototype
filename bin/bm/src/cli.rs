@@ -30,7 +30,15 @@ pub enum Ingress {
     Jito,
 }
 
-#[derive(clap::Parser)]
+/// An operator-pinned snapshot peer: the peer's identity plus the RPC HTTP
+/// endpoint that serves snapshot redirects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotPeer {
+    pub pubkey: Pubkey,
+    pub rpc: SocketAddr,
+}
+
+#[derive(clap::Parser, Debug)]
 #[command(version, about, long_about = None)]
 pub struct CliArgs {
     // ---- Gossip / identity (both snap-phase discovery and TVU-phase
@@ -146,6 +154,29 @@ pub struct CliArgs {
         default_value = "200"
     )]
     pub snapshot_min_peer_kbps: u64,
+
+    /// Pin snapshot discovery to one peer (`pubkey@host:port`, where
+    /// `host:port` is the peer's RPC HTTP endpoint serving snapshot
+    /// redirects). The pinned peer is probed first; if it serves no
+    /// compatible full + incremental pair, discovery falls back to the
+    /// ordinary gossip sweep.
+    #[arg(
+        long,
+        env = "SNAPSHOT_PEER",
+        help_heading = "Snapshot",
+        value_parser = parse_snapshot_peer,
+    )]
+    pub snapshot_peer: Option<SnapshotPeer>,
+
+    /// Fail instead of falling back to gossip discovery when the pinned
+    /// --snapshot-peer serves no compatible snapshot pair.
+    #[arg(
+        long,
+        env = "SNAPSHOT_PEER_ONLY",
+        requires = "snapshot_peer",
+        help_heading = "Snapshot",
+    )]
+    pub snapshot_peer_only: bool,
 
     // ---- TVU ingest (Phase 3).
     /// Shred ingest source. `turbine` (default) binds + advertises TVU. `jito`
@@ -366,6 +397,16 @@ pub fn parse_pubkey(s: &str) -> Result<Pubkey, String> {
         .map_err(|e| format!("invalid pubkey {s:?}: {e}"))
 }
 
+pub fn parse_snapshot_peer(s: &str) -> Result<SnapshotPeer, String> {
+    let (pubkey, rpc) = s
+        .rsplit_once('@')
+        .ok_or_else(|| format!("expected pubkey@host:port, got {s:?}"))?;
+    Ok(SnapshotPeer {
+        pubkey: parse_pubkey(pubkey)?,
+        rpc: parse_addr(rpc).map_err(|e| e.to_string())?,
+    })
+}
+
 pub fn expand_tilde(s: &str) -> PathBuf {
     if let Some(rest) = s.strip_prefix("~/")
         && let Some(home) = std::env::var_os("HOME")
@@ -373,4 +414,75 @@ pub fn expand_tilde(s: &str) -> PathBuf {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use solana_keypair::Keypair;
+
+    /// `CliArgs` defaults resolve DNS (entrypoints) and read the identity file,
+    /// so every parse test materializes both explicitly.
+    fn parse(extra: &[&str]) -> Result<CliArgs, clap::Error> {
+        let dir = tempfile::tempdir().unwrap();
+        let identity_file = dir.path().join("id.json");
+        solana_keypair::write_keypair_file(&Keypair::new(), &identity_file).unwrap();
+        let identity = identity_file.to_str().unwrap();
+        let mut args = vec![
+            "bm".to_string(),
+            "--entrypoints".to_string(),
+            "127.0.0.1:8001".to_string(),
+            "--identity".to_string(),
+            identity.to_string(),
+        ];
+        args.extend(extra.iter().map(|s| (*s).to_string()));
+        CliArgs::try_parse_from(args)
+    }
+
+    #[test]
+    fn snapshot_peer_spec_parses_into_identity_and_rpc_endpoint() {
+        let pubkey = Pubkey::new_unique().to_string();
+        let spec = format!("{pubkey}@10.0.0.1:8899");
+        let peer = parse_snapshot_peer(&spec).unwrap();
+        assert_eq!(peer.pubkey.to_string(), pubkey);
+        assert_eq!(peer.rpc, "10.0.0.1:8899".parse::<SocketAddr>().unwrap());
+    }
+
+    #[test]
+    fn snapshot_peer_spec_rejects_malformed_input() {
+        assert!(parse_snapshot_peer("10.0.0.1:8899").is_err());
+        assert!(parse_snapshot_peer("not-a-pubkey@10.0.0.1:8899").is_err());
+        assert!(
+            parse_snapshot_peer(&format!("{}@no-such-host.invalid:8899", Pubkey::new_unique()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn snapshot_peer_flag_defaults_to_off() {
+        let args = parse(&[]).unwrap();
+        assert_eq!(args.snapshot_peer, None);
+        assert!(!args.snapshot_peer_only);
+    }
+
+    #[test]
+    fn snapshot_peer_only_requires_a_pinned_peer() {
+        let err = parse(&["--snapshot-peer-only"]).unwrap_err();
+        assert!(err.to_string().contains("--snapshot-peer"));
+    }
+
+    #[test]
+    fn snapshot_peer_and_only_combine() {
+        let pubkey = Pubkey::new_unique().to_string();
+        let args = parse(&[
+            "--snapshot-peer",
+            &format!("{pubkey}@10.0.0.1:8899"),
+            "--snapshot-peer-only",
+        ])
+        .unwrap();
+        let peer = args.snapshot_peer.expect("pinned");
+        assert_eq!(peer.pubkey.to_string(), pubkey);
+        assert!(args.snapshot_peer_only);
+    }
 }

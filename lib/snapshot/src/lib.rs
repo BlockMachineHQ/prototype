@@ -85,19 +85,7 @@ pub fn discover(
     gossip_table: &GossipTable,
     probe_timeout: Duration,
 ) -> anyhow::Result<SnapshotPair> {
-    // Overall per-request deadline (covers DNS, connect, write, all
-    // redirect hops). timeout_read alone is per-recv via SO_RCVTIMEO,
-    // so a probe that stalls in DNS resolution on a hostname redirect
-    // or in the write phase will park a worker indefinitely — observed
-    // as 54/55 stuck for tens of seconds with one straggler.
-    let agent = ureq::AgentBuilder::new()
-        .timeout(probe_timeout)
-        .timeout_connect(Duration::from_secs(3))
-        .timeout_read(probe_timeout)
-        .timeout_write(Duration::from_secs(5))
-        .build();
-
-    let pair = discover::run(gossip_table, &agent)?;
+    let pair = discover::run(gossip_table, &probe_agent(probe_timeout))?;
 
     tracing::info!(
         full_slot = pair.full_slot,
@@ -109,6 +97,52 @@ pub fn discover(
     );
 
     Ok(pair)
+}
+
+/// Probe only the operator-pinned peers (`--snapshot-peer`) for the snapshot
+/// pair. Errors iff no pinned peer serves a compatible full + incremental
+/// pair; the caller decides between falling back to [`discover`] and failing
+/// (`--snapshot-peer-only`).
+pub fn discover_pinned(
+    peers: &[(Pubkey, SocketAddr)],
+    probe_timeout: Duration,
+) -> anyhow::Result<SnapshotPair> {
+    let agent = probe_agent(probe_timeout);
+    let pair = discover::run_pinned(peers, &agent).with_context(|| {
+        format!(
+            "pinned snapshot peer(s) {} served no compatible full + incremental pair",
+            peers
+                .iter()
+                .map(|(pubkey, addr)| format!("{pubkey}@{addr}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })?;
+
+    tracing::info!(
+        full_slot = pair.full_slot,
+        full_hash = %pair.full_hash,
+        incremental_slot = pair.incremental_slot,
+        incremental_hash = %pair.incremental_hash,
+        peers = pair.peers.len(),
+        "pinned consensus snapshot pair",
+    );
+
+    Ok(pair)
+}
+
+/// Overall per-request deadline (covers DNS, connect, write, all redirect
+/// hops). timeout_read alone is per-recv via SO_RCVTIMEO, so a probe that
+/// stalls in DNS resolution on a hostname redirect or in the write phase will
+/// park a worker indefinitely — observed as 54/55 stuck for tens of seconds
+/// with one straggler.
+fn probe_agent(probe_timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(probe_timeout)
+        .timeout_connect(Duration::from_secs(3))
+        .timeout_read(probe_timeout)
+        .timeout_write(Duration::from_secs(5))
+        .build()
 }
 
 /// Highest-slot compatible local full + incremental archive pair in

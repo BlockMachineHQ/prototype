@@ -25,6 +25,23 @@ pub(super) fn run(
         .iter()
         .filter_map(|(peer, _)| peer.rpc().map(|addr| (*peer.pubkey(), addr)))
         .collect();
+    probe_candidates(candidates, agent)
+}
+
+/// Probe exactly the operator-pinned peers (`--snapshot-peer`) instead of the
+/// CRDS sweep. Same probe + selection semantics; the candidate list is the
+/// pinned set, so the returned pair's peers are only pinned peers.
+pub(super) fn run_pinned(
+    peers: &[(Pubkey, SocketAddr)],
+    agent: &ureq::Agent,
+) -> anyhow::Result<super::SnapshotPair> {
+    probe_candidates(peers.to_vec(), agent)
+}
+
+fn probe_candidates(
+    candidates: Vec<(Pubkey, SocketAddr)>,
+    agent: &ureq::Agent,
+) -> anyhow::Result<super::SnapshotPair> {
     let total = candidates.len();
 
     tracing::info!(candidates = total, "probing rpc peers for snapshot");
@@ -312,4 +329,90 @@ fn parse_hash(hash_str: &str) -> Option<Hash> {
     let hash_bytes = bs58::decode(hash_str).into_vec().ok()?;
     let bytes: [u8; 32] = hash_bytes.try_into().ok()?;
     Some(Hash::from(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Minimal loopback HTTP responder mimicking an agave RPC snapshot
+    /// endpoint: HEAD on a probe path redirects (302) to the served archive
+    /// name; HEAD on that name answers 200 with an empty body. `Connection:
+    /// close` keeps every hop on its own connection so the accept loop stays
+    /// stateless.
+    fn redirect_server(full_name: &str, incremental_name: &str) -> (SocketAddr, Arc<AtomicBool>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let full = full_name.to_string();
+        let incremental = incremental_name.to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !stop_flag.load(Ordering::Relaxed) {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+                let response: &str = if path.ends_with(&full) || path.ends_with(&incremental) {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if path.ends_with("incremental-snapshot.tar.bz2") {
+                    &format!(
+                        "HTTP/1.1 302 Found\r\nLocation: /{incremental}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else if path.ends_with("snapshot.tar.bz2") {
+                    &format!(
+                        "HTTP/1.1 302 Found\r\nLocation: /{full}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = conn.write_all(response.as_bytes());
+            }
+        });
+        (addr, stop)
+    }
+
+    #[test]
+    fn pinned_discovery_resolves_exactly_the_named_peer() {
+        let full_hash = Hash::new_unique();
+        let incremental_hash = Hash::new_unique();
+        let full_name = format!("snapshot-100-{full_hash}.tar.zst");
+        let incremental_name = format!("incremental-snapshot-100-200-{incremental_hash}.tar.zst");
+        let (addr, stop) = redirect_server(&full_name, &incremental_name);
+
+        let pubkey = Pubkey::new_unique();
+        let pair = crate::discover_pinned(&[(pubkey, addr)], Duration::from_secs(5)).unwrap();
+
+        assert_eq!(pair.full_slot, 100);
+        assert_eq!(pair.full_hash, full_hash);
+        assert_eq!(pair.incremental_slot, 200);
+        assert_eq!(pair.incremental_hash, incremental_hash);
+        assert_eq!(pair.peers, vec![(pubkey, addr)]);
+
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn pinned_discovery_fails_closed_on_an_unserving_peer() {
+        // Bind + drop to pick a loopback port nothing listens on.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let error =
+            crate::discover_pinned(&[(Pubkey::new_unique(), addr)], Duration::from_secs(3))
+                .unwrap_err();
+        assert!(error.to_string().contains("served no compatible"));
+    }
 }

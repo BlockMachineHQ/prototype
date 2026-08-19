@@ -124,6 +124,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         snapshot_connect_timeout,
         snapshot_probe_timeout,
         snapshot_min_peer_kbps,
+        snapshot_peer,
+        snapshot_peer_only,
         ingress,
         jito_bind,
         tvu_port_range,
@@ -232,12 +234,49 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             tracing::info!(?entrypoints, "joining gossip for snapshot discovery");
 
             let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host)?;
-            gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
-            gossip_table.print_peers();
+            // The ordinary discovery sweep: populate CRDS, then probe every
+            // gossip-visible RPC peer for the consensus pair. Shared by the
+            // no-pin path and the --snapshot-peer fallback.
+            let discovery_sweep = || -> Result<
+                bm_snapshot::SnapshotPair,
+                Box<dyn std::error::Error + Send + Sync>,
+            > {
+                gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
+                gossip_table.print_peers();
 
-            metrics::set_phase(metrics::Phase::Discover);
-            metrics::set_stage(metrics::stage::DISCOVER, true);
-            let snapshot_pair = bm_snapshot::discover(&gossip_table, snapshot_probe_timeout)?;
+                metrics::set_phase(metrics::Phase::Discover);
+                metrics::set_stage(metrics::stage::DISCOVER, true);
+                bm_snapshot::discover(&gossip_table, snapshot_probe_timeout).map_err(Into::into)
+            };
+
+            let snapshot_pair = match snapshot_peer {
+                Some(peer) => {
+                    tracing::info!(
+                        peer = %peer.pubkey,
+                        rpc = %peer.rpc,
+                        only = snapshot_peer_only,
+                        "probing pinned snapshot peer"
+                    );
+                    metrics::set_phase(metrics::Phase::Discover);
+                    metrics::set_stage(metrics::stage::DISCOVER, true);
+                    let pinned = bm_snapshot::discover_pinned(
+                        &[(peer.pubkey, peer.rpc)],
+                        snapshot_probe_timeout,
+                    );
+                    match pinned {
+                        Ok(pair) => pair,
+                        Err(e) if snapshot_peer_only => return Err(e.into()),
+                        Err(e) => {
+                            tracing::warn!(
+                                %e,
+                                "pinned snapshot peer unusable; falling back to gossip discovery"
+                            );
+                            discovery_sweep()?
+                        }
+                    }
+                }
+                None => discovery_sweep()?,
+            };
             metrics::set_stage(metrics::stage::DISCOVER, false);
 
             let full_slot = snapshot_pair.full_slot;
