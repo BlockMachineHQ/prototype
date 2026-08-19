@@ -115,8 +115,9 @@ run — and does not start its clock.
   first exact oracle matches with full computed/matched/unreconciled/pending
   accounting, and P0-1 ALT fatal context if the missing/inactive-ALT fatal
   recurs.
-- **Candidate revision:** `snapshot-peer @ 817aaa1` (`agave-4.2.1 @ 9069f8c` +
-  pinned-peer flags `201923a` + this record), pushed to origin; record the
+- **Candidate revision:** `snapshot-peer` branch head at launch (`ae4bcd0` or
+  later documentation-only commits; code state is `201923a` =
+  `agave-4.2.1 @ 9069f8c` + pinned-peer flags), pushed to origin; record the
   built binary SHA-256 in the report.
 - **Source on D1:** `git archive 201923a` uploaded to `/home/bm/src/bm-201923a/`
   (source only — no secrets, no `target/`, no `.git`); Rust 1.96.1 installed
