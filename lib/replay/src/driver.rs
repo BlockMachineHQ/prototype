@@ -15,7 +15,6 @@ use solana_account::{AccountSharedData, ReadableAccount, WritableAccount, accoun
 use solana_builtins::BUILTINS;
 use solana_clock::{Clock, Epoch, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
 use solana_compute_budget::compute_budget::ComputeBudget;
-use solana_compute_budget_instruction::compute_budget_instruction_details::ComputeBudgetInstructionDetails;
 use solana_epoch_rewards::EpochRewards;
 use solana_epoch_schedule::EpochSchedule;
 use solana_fee::{FeeFeatures, calculate_fee_details};
@@ -30,6 +29,9 @@ use solana_loader_v3_interface::state::UpgradeableLoaderState;
 use solana_nonce::state::DurableNonce;
 use solana_nonce_account::verify_nonce_account;
 use solana_program_runtime::deploy::deploy_program;
+use solana_program_runtime::execution_budget::{
+    SVMTransactionExecutionAndFeeBudgetLimits, SVMTransactionExecutionBudget,
+};
 use solana_program_runtime::invoke_context::{EnvironmentConfig, InvokeContext};
 use solana_program_runtime::loaded_programs::{
     BlockRelation, ForkGraph, ProgramCacheForTxBatch, ProgramRuntimeEnvironment,
@@ -41,10 +43,11 @@ use solana_program_runtime::program_cache_entry::{
 use solana_program_runtime::program_metrics::LoadProgramMetrics;
 use solana_program_runtime::sysvar_cache::SysvarCache;
 use solana_pubkey::Pubkey;
+use solana_runtime_transaction::transaction_meta::TransactionMeta;
 use solana_sdk_ids::{incinerator, sysvar};
 use solana_slot_hashes::SlotHashes;
 use solana_slot_history::SlotHistory;
-use solana_stake_interface::stake_history::StakeHistory;
+use solana_stake_interface::stake_history::{SIZE as STAKE_HISTORY_SIZE, StakeHistory};
 use solana_stake_interface::state::StakeStateV2;
 use solana_svm::{
     account_loader::{CheckedTransactionDetails, TransactionCheckResult},
@@ -59,13 +62,12 @@ use solana_svm_feature_set::SVMFeatureSet;
 use solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage};
 use solana_svm_type_overrides::sync::{Arc as SvmArc, RwLock as SvmRwLock};
 use solana_syscalls::create_program_runtime_environment;
-use solana_sysvar::SysvarSerialize;
-use solana_transaction::sanitized::SanitizedTransaction;
 use solana_transaction_context::transaction::TransactionContext;
 use solana_transaction_error::TransactionError;
 use solana_vote::vote_account::VoteAccount;
 use solana_vote_program::vote_state::VoteStateV4;
 
+use crate::ReplayTransaction;
 use crate::alt::StoreAddressLoader;
 use crate::bankhash::{self, AccountsLtHash};
 use crate::callback::StoreCallback;
@@ -392,6 +394,8 @@ pub struct SanitizeParams {
     pub reserved_account_keys: HashSet<Pubkey>,
     /// `limit_instruction_accounts` gate: cap accounts per instruction.
     pub enable_instruction_accounts_limit: bool,
+    /// `enable_tx_v1` gate: reject transaction-v1 before activation.
+    pub enable_tx_v1: bool,
 }
 
 /// The frozen stakes + leader identities for one epoch, produced by an
@@ -724,14 +728,31 @@ impl ReplayDriver {
             "alpenglow is active in the snapshot epoch — bm cannot replay it bit-faithfully; \
              refusing at startup instead of diverging (documented Alpenglow exception)"
         );
+        assert!(
+            features::active_slot_time_reduction(&feature_set).is_none(),
+            "a slot-time reduction is active in the snapshot epoch, but bm has no historical \
+             slot-parameter archive; refusing instead of applying one constant to pre-transition \
+             timestamps, inflation, PoH, rewards, and execution limits"
+        );
+        assert!(
+            features::active_unported_reward_feature(&feature_set).is_none(),
+            "a 4.2.1 reward-semantics feature is active in the snapshot epoch, but bm has not \
+             ported its partitioned-reward adjustment and collector accounting; refusing instead \
+             of reconstructing a different reward plan"
+        );
         let new_warmup_cooldown_rate_epoch =
             feature_set.new_warmup_cooldown_rate_epoch(&epoch_schedule);
+        let use_fixed_point_stake_math =
+            feature_set.is_active(&agave_feature_set::upgrade_bpf_stake_program_to_v5_1::id());
         if let Some(cache) = &stakes_cache {
             // Agave refreshes the deserialized delegation accounting only after
             // the active FeatureSet is available (`Bank::finish_init`). This
             // must precede durable-delta mutation replay so removals subtract
             // stake calculated with the same rate.
-            cache.refresh_delegated_stakes(new_warmup_cooldown_rate_epoch);
+            cache.refresh_delegated_stakes(
+                new_warmup_cooldown_rate_epoch,
+                use_fixed_point_stake_math,
+            );
         }
         let svm_feature_set = feature_set.runtime_features();
 
@@ -806,9 +827,9 @@ impl ReplayDriver {
         let sysvars = SlotSysvars::new(
             clock,
             read_sysvar_account(&store, &sysvar::clock::id()),
-            read_sysvar::<SlotHashes>(&store, &sysvar::slot_hashes::id()),
+            read_slot_hashes(&store),
             read_sysvar_account(&store, &sysvar::slot_hashes::id()),
-            read_sysvar::<SlotHistory>(&store, &sysvar::slot_history::id()),
+            read_slot_history(&store),
             read_sysvar_account(&store, &sysvar::slot_history::id()),
             recent_blockhashes_account,
             epoch_schedule.clone(),
@@ -941,10 +962,19 @@ impl ReplayDriver {
         );
 
         for (pubkey, account) in live_accounts {
-            cache.check_and_store(&pubkey, &account, self.new_warmup_cooldown_rate_epoch());
+            cache.check_and_store(
+                &pubkey,
+                &account,
+                self.new_warmup_cooldown_rate_epoch(),
+                self.use_fixed_point_stake_math(),
+            );
         }
         for pubkey in tombstones {
-            cache.apply_tombstone(&pubkey, self.new_warmup_cooldown_rate_epoch());
+            cache.apply_tombstone(
+                &pubkey,
+                self.new_warmup_cooldown_rate_epoch(),
+                self.use_fixed_point_stake_math(),
+            );
         }
         let expected_epoch = self.epoch_ctx().epoch;
         if let Some(blob) = checkpoint_blob {
@@ -956,6 +986,7 @@ impl ReplayDriver {
                 expected_epoch,
                 &durable_stake_history,
                 self.new_warmup_cooldown_rate_epoch(),
+                self.use_fixed_point_stake_math(),
             )?;
         } else {
             if cache.epoch() != expected_epoch {
@@ -966,7 +997,10 @@ impl ReplayDriver {
                     crate::stakes::CHECKPOINT_SECTION,
                 ));
             }
-            cache.refresh_delegated_stakes(self.new_warmup_cooldown_rate_epoch());
+            cache.refresh_delegated_stakes(
+                self.new_warmup_cooldown_rate_epoch(),
+                self.use_fixed_point_stake_math(),
+            );
         }
         self.stakes_cache_ready.store(true, Ordering::Release);
         Ok(())
@@ -1016,8 +1050,6 @@ impl ReplayDriver {
             "active EpochRewards requires frozen epoch vote-account snapshots".to_string()
         })?;
         let feature_set = self.epoch_ctx().feature_set.clone();
-        let min_stake_delegation = minimum_reward_delegation(&feature_set);
-
         let current_epoch = cache.epoch();
         let rewarded_epoch = current_epoch.saturating_sub(1);
         let distribution_epoch = self
@@ -1091,14 +1123,13 @@ impl ReplayDriver {
         };
         let history = cache.history();
         let new_rate = feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
+        let use_fixed_point_stake_math =
+            feature_set.is_active(&agave_feature_set::upgrade_bpf_stake_program_to_v5_1::id());
         let mut all_stake_rewards = Vec::new();
         for (stake_pubkey, (_account, state)) in cache.stake_accounts() {
             let StakeStateV2::Stake(_meta, stake, _flags) = &state else {
                 continue;
             };
-            if min_stake_delegation.is_some_and(|minimum| stake.delegation.stake < minimum) {
-                continue;
-            }
             let vote_pubkey = stake.delegation.voter_pubkey;
             let Some(vote_account) = distribution_vote_accounts.get(&vote_pubkey) else {
                 continue;
@@ -1122,6 +1153,7 @@ impl ReplayDriver {
                 &point_value,
                 &history,
                 new_rate,
+                use_fixed_point_stake_math,
             ) else {
                 continue;
             };
@@ -1241,6 +1273,26 @@ impl ReplayDriver {
             );
             return Ok(false);
         }
+        if let Some(feature_id) = features::active_slot_time_reduction(&feature_set) {
+            tracing::warn!(
+                new_epoch,
+                boundary_slot,
+                %feature_id,
+                pending = pending_features.contains(&feature_id),
+                "slot-time reduction requires an unimplemented historical parameter archive",
+            );
+            return Ok(false);
+        }
+        if let Some(feature_id) = features::active_unported_reward_feature(&feature_set) {
+            tracing::warn!(
+                new_epoch,
+                boundary_slot,
+                %feature_id,
+                pending = pending_features.contains(&feature_id),
+                "reward feature requires unimplemented partition adjustment or collector accounting",
+            );
+            return Ok(false);
+        }
         if !pending_features.is_empty() {
             tracing::info!(
                 new_epoch,
@@ -1251,6 +1303,8 @@ impl ReplayDriver {
         }
         let new_warmup_cooldown_rate_epoch =
             feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
+        let use_fixed_point_stake_math =
+            feature_set.is_active(&agave_feature_set::upgrade_bpf_stake_program_to_v5_1::id());
         // Feature activation precedes reward and epoch-stakes calculation
         // (agave process_new_epoch, bank.rs:1749-1774), so VAT's balance floor
         // sees this boundary's post-activation rent.
@@ -1260,8 +1314,11 @@ impl ReplayDriver {
             .stakes_cache
             .as_ref()
             .expect("stakes_cache_ready requires a cache");
-        let (stake_history, vote_accounts, delegated_stakes) =
-            cache.calculate_activated_stake(new_epoch, new_warmup_cooldown_rate_epoch);
+        let (stake_history, vote_accounts, delegated_stakes) = cache.calculate_activated_stake(
+            new_epoch,
+            new_warmup_cooldown_rate_epoch,
+            use_fixed_point_stake_math,
+        );
         let boundary_vote_accounts =
             if feature_set.is_active(&agave_feature_set::validator_admission_ticket::id()) {
                 let minimum_vote_account_balance = rent.minimum_balance(VoteStateV4::size_of())
@@ -1396,6 +1453,12 @@ impl ReplayDriver {
 
     fn new_warmup_cooldown_rate_epoch(&self) -> Option<Epoch> {
         self.epoch_ctx().new_warmup_cooldown_rate_epoch
+    }
+
+    fn use_fixed_point_stake_math(&self) -> bool {
+        self.epoch_ctx()
+            .feature_set
+            .is_active(&agave_feature_set::upgrade_bpf_stake_program_to_v5_1::id())
     }
 
     /// Current running total lamport supply (capitalization).
@@ -1764,7 +1827,9 @@ impl ReplayDriver {
                  (agave warns-and-continues)"
             );
         }
-        // stake-v5 core-BPF upgrade (bank.rs:5684-5692) — error-and-continue.
+        // Stake v5 and v5.1 Core-BPF upgrades — error-and-continue. These are
+        // separate buffers and execute in upstream order if both activate at
+        // the same boundary, so v5.1 wins.
         if pending.contains(&agave_feature_set::upgrade_bpf_stake_program_to_v5::id())
             && let Err(error) = self.upgrade_core_bpf_program(
                 slot,
@@ -1778,6 +1843,22 @@ impl ReplayDriver {
                 slot,
                 %error,
                 "failed to upgrade Core BPF Stake program (agave errors-and-continues)"
+            );
+        }
+        if pending.contains(&agave_feature_set::upgrade_bpf_stake_program_to_v5_1::id())
+            && let Err(error) = self.upgrade_core_bpf_program(
+                slot,
+                &solana_sdk_ids::stake::id(),
+                &agave_feature_set::upgrade_bpf_stake_program_to_v5_1::buffer::id(),
+                "upgrade_stake_program_to_v5_1",
+            )
+        {
+            counter!(crate::metrics::CORE_BPF_MIGRATION_FAILED).increment(1);
+            tracing::error!(
+                slot,
+                %error,
+                "failed to upgrade Core BPF Stake program to v5.1 \
+                 (agave errors-and-continues)"
             );
         }
         Ok(())
@@ -2115,7 +2196,7 @@ impl ReplayDriver {
         let account = crate::sysvars::sysvar_account(
             &template,
             &history,
-            StakeHistory::size_of(),
+            STAKE_HISTORY_SIZE,
             &self.epoch_ctx().rent,
         );
         match account.lamports().cmp(&template.lamports()) {
@@ -2303,26 +2384,18 @@ impl ReplayDriver {
             .iter()
             .map(|(pubkey, (_stake, vote_account))| (*pubkey, vote_account.clone()))
             .collect();
-        // agave `filter_stake_delegations` (calculation.rs:393-411), applied
-        // ONCE (calculation.rs:192) before `calculate_rewards_for_partitioning`
-        // so it gates BOTH the points denominator and the reward pass: with
-        // `stake_minimum_delegation_for_rewards` active, delegations below
-        // `get_minimum_delegation(v5).max(LAMPORTS_PER_SOL)` are excluded.
-        // `get_minimum_delegation` (stake_utils.rs:20-27) is 1 SOL when
-        // stake-v5 is active, else 1 lamport — the `.max` makes the effective
-        // minimum exactly 1 SOL either way.
-        let min_stake_delegation = minimum_reward_delegation(&feature_set);
+        // Agave 4.2.1 removed the reward minimum-delegation filter. Every cached
+        // stake delegation participates in both the points denominator and the
+        // reward pass.
         let stake_accounts: Vec<(Pubkey, StakeStateV2)> = cache
             .stake_accounts()
             .into_iter()
             .map(|(pubkey, (_account, state))| (pubkey, state))
-            .filter(|(_pubkey, state)| match (min_stake_delegation, state) {
-                (Some(min), StakeStateV2::Stake(_m, stake, _f)) => stake.delegation.stake >= min,
-                _ => true,
-            })
             .collect();
         let stake_history = cache.history();
         let new_rate = feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
+        let use_fixed_point_stake_math =
+            feature_set.is_active(&agave_feature_set::upgrade_bpf_stake_program_to_v5_1::id());
         let commission_in_bps =
             feature_set.is_active(&agave_feature_set::commission_rate_in_basis_points::id());
 
@@ -2402,7 +2475,13 @@ impl ReplayDriver {
                 continue;
             };
             let dvs = DelegatedVoteState::from(va.vote_state_view());
-            total_points += rewards::calculate_points(state, dvs, &stake_history, new_rate);
+            total_points += rewards::calculate_points(
+                state,
+                dvs,
+                &stake_history,
+                new_rate,
+                use_fixed_point_stake_math,
+            );
         }
 
         // Inflation pool (agave calculate_epoch_inflation_rewards, bank.rs:2511).
@@ -2480,6 +2559,7 @@ impl ReplayDriver {
                 &point_value,
                 &stake_history,
                 new_rate,
+                use_fixed_point_stake_math,
             ) else {
                 continue;
             };
@@ -2863,7 +2943,7 @@ impl ReplayDriver {
         &self,
         env: &SlotExecEnv,
         slot: Slot,
-        txs: &[SanitizedTransaction],
+        txs: &[ReplayTransaction],
     ) -> Result<EntryExec, OverlayError> {
         let ec = self.epoch_ctx();
         let cb = StoreCallback::new(
@@ -2985,10 +3065,17 @@ impl ReplayDriver {
                                 .take(tx.account_keys().len())
                                 .cloned(),
                         );
-                        for (index, (pubkey, account)) in
-                            executed.loaded_transaction.accounts.iter().enumerate()
+                        for (index, (pubkey, account)) in executed
+                            .loaded_transaction
+                            .accounts
+                            .iter()
+                            .take(tx.account_keys().len())
+                            .enumerate()
                         {
-                            if tx.is_writable(index) {
+                            if tx.is_writable(index)
+                                && executed.loaded_transaction.touched_flags[index]
+                                && !(tx.is_invoked(index) && !tx.is_instruction_account(index))
+                            {
                                 writes.insert(*pubkey, account.clone());
                             }
                         }
@@ -3054,7 +3141,12 @@ impl ReplayDriver {
             let applied = self.apply_writes(slot, entry.writes, Some(&entry.initial_states))?;
             if let Some(cache) = stakes_cache {
                 for (pubkey, account) in entry.stake_cache_updates {
-                    cache.check_and_store(&pubkey, &account, self.new_warmup_cooldown_rate_epoch());
+                    cache.check_and_store(
+                        &pubkey,
+                        &account,
+                        self.new_warmup_cooldown_rate_epoch(),
+                        self.use_fixed_point_stake_math(),
+                    );
                 }
             }
             profile.ns = profile.ns.saturating_add(applied.ns);
@@ -3072,34 +3164,29 @@ impl ReplayDriver {
     fn check_result(
         &self,
         ec: &EpochContext,
-        tx: &SanitizedTransaction,
+        tx: &ReplayTransaction,
         recent_set: &HashSet<Hash>,
         next_durable_nonce: &DurableNonce,
     ) -> TransactionCheckResult {
-        let limits = ComputeBudgetInstructionDetails::try_from(tx.program_instructions_iter())
-            .and_then(|details| {
-                details.sanitize_and_convert_to_compute_budget_limits(&ec.feature_set)
-            })?;
-        // agave 4.1 refactored the fee/limits derivation: `calculate_fee_details`
-        // dropped its leading bool, and the fee inputs come straight off
-        // `ComputeBudgetLimits` (no `FeeBudgetLimits` round-trip). We mirror the
-        // `else` branch of check_transactions.rs — bm has no Bank-configured
-        // compute budget, so the tx's own limits govern.
-        let prioritization_fee = limits.get_prioritization_fee();
+        let config = tx.transaction_configuration(&ec.feature_set)?;
         let fee_details = calculate_fee_details(
             tx,
             LAMPORTS_PER_SIGNATURE,
-            prioritization_fee,
+            config.priority_fee_lamports,
             FeeFeatures::from(&*ec.feature_set),
         );
         let raise_cpi_limit = ec
             .feature_set
             .is_active(&raise_cpi_nesting_limit_to_8::id());
-        let budget_and_limits = limits.get_compute_budget_and_limits(
-            limits.loaded_accounts_bytes,
+        let budget_and_limits = SVMTransactionExecutionAndFeeBudgetLimits {
+            budget: SVMTransactionExecutionBudget {
+                compute_unit_limit: u64::from(config.compute_unit_limit),
+                heap_size: config.updated_heap_bytes,
+                ..SVMTransactionExecutionBudget::new_with_defaults(raise_cpi_limit)
+            },
+            loaded_accounts_data_size_limit: config.loaded_accounts_data_size_limit,
             fee_details,
-            raise_cpi_limit,
-        );
+        };
         let nonce_address = self.resolve_nonce(tx, recent_set, next_durable_nonce)?;
         Ok(CheckedTransactionDetails::new(
             nonce_address,
@@ -3113,7 +3200,7 @@ impl ReplayDriver {
     /// `Err(BlockhashNotFound)` (drop — matches agave dropping a stale tx).
     fn resolve_nonce(
         &self,
-        tx: &SanitizedTransaction,
+        tx: &impl SVMMessage,
         recent_set: &HashSet<Hash>,
         next_durable_nonce: &DurableNonce,
     ) -> Result<Option<Pubkey>, TransactionError> {
@@ -3132,7 +3219,7 @@ impl ReplayDriver {
     /// against the tx's recent_blockhash. Returns the nonce account address.
     fn check_nonce_validity(
         &self,
-        message: &SanitizedTransaction,
+        message: &impl SVMMessage,
         next_durable_nonce: &DurableNonce,
     ) -> Option<Pubkey> {
         let nonce_is_advanceable = message.recent_blockhash() != next_durable_nonce.as_hash();
@@ -3305,7 +3392,10 @@ impl ReplayDriver {
                         .get(&leader.id)?
                         .map(|overlay| overlay.account)
                         .unwrap_or_default();
-                    match fees::deposit_to_leader(&account, deposit, &ec.rent) {
+                    let relax = ec
+                        .feature_set
+                        .is_active(&agave_feature_set::relax_post_exec_min_balance_check::id());
+                    match fees::deposit_to_leader(&account, deposit, &ec.rent, relax) {
                         Some(updated) => {
                             writes.push((leader.id, updated));
                             true
@@ -3551,7 +3641,12 @@ impl ReplayDriver {
         self.store.stage_commit(slot, writes)?;
         if let (Some(cache), Some(updates)) = (direct_stakes_cache, direct_stake_updates) {
             for (pubkey, account) in updates {
-                cache.check_and_store(&pubkey, &account, self.new_warmup_cooldown_rate_epoch());
+                cache.check_and_store(
+                    &pubkey,
+                    &account,
+                    self.new_warmup_cooldown_rate_epoch(),
+                    self.use_fixed_point_stake_math(),
+                );
             }
         }
         Ok(ApplyWritesProfile {
@@ -3638,23 +3733,6 @@ impl ReplayDriver {
 
 fn elapsed_ns(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
-}
-
-/// Agave `filter_stake_delegations` minimum (calculation.rs:393-411,
-/// stake_utils.rs:20-27), shared by fresh boundary calculation and active-
-/// reward reconstruction after restart.
-fn minimum_reward_delegation(feature_set: &FeatureSet) -> Option<u64> {
-    if !feature_set.is_active(&agave_feature_set::stake_minimum_delegation_for_rewards::id()) {
-        return None;
-    }
-    const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
-    let v5_min = if feature_set.is_active(&agave_feature_set::upgrade_bpf_stake_program_to_v5::id())
-    {
-        LAMPORTS_PER_SOL
-    } else {
-        1
-    };
-    Some(v5_min.max(LAMPORTS_PER_SOL))
 }
 
 /// Verbatim `solana-account 4.3.1` `shared_serialize_data` (lib.rs:361-369),
@@ -3836,6 +3914,30 @@ fn read_sysvar<T: serde::de::DeserializeOwned + Default>(store: &OverlayStore, i
         .unwrap_or_default()
 }
 
+fn read_slot_hashes(store: &OverlayStore) -> SlotHashes {
+    let id = sysvar::slot_hashes::id();
+    store
+        .get(&id)
+        .unwrap_or_else(|error| panic!("fatal store error reading sysvar {id}: {error}"))
+        .map(|account| {
+            wincode::deserialize(account.account.data())
+                .unwrap_or_else(|error| panic!("sysvar {id} is invalid: {error}"))
+        })
+        .unwrap_or_default()
+}
+
+fn read_slot_history(store: &OverlayStore) -> SlotHistory {
+    let id = sysvar::slot_history::id();
+    store
+        .get(&id)
+        .unwrap_or_else(|error| panic!("fatal store error reading sysvar {id}: {error}"))
+        .map(|account| {
+            wincode::deserialize(account.account.data())
+                .unwrap_or_else(|error| panic!("sysvar {id} is invalid: {error}"))
+        })
+        .unwrap_or_default()
+}
+
 /// Derive the sanitize params (reserved keys + instruction-limit gates) from a
 /// feature set — agave `bank.rs:5060-5099`. Shared by construction + the
 /// epoch-boundary swap so both stay byte-identical.
@@ -3848,6 +3950,7 @@ fn derive_sanitize(feature_set: &FeatureSet) -> SanitizeParams {
     SanitizeParams {
         reserved_account_keys,
         enable_instruction_accounts_limit: feature_set.is_active(&limit_instruction_accounts::id()),
+        enable_tx_v1: feature_set.is_active(&agave_feature_set::enable_tx_v1::id()),
     }
 }
 
@@ -4040,7 +4143,7 @@ mod tests {
                 },
                 AccountWrite {
                     pubkey: sysvar::stake_history::id(),
-                    lamports: rent.minimum_balance(StakeHistory::size_of()).max(1),
+                    lamports: rent.minimum_balance(STAKE_HISTORY_SIZE).max(1),
                     rent_epoch: 0,
                     owner: sysvar::id(),
                     executable: false,
@@ -4102,6 +4205,7 @@ mod tests {
                     epoch: clock.epoch,
                     stake_history: StakeHistory::default(),
                 },
+                false,
                 |_| None,
             )
             .unwrap(),
@@ -4311,7 +4415,7 @@ mod tests {
         let mut vote_account =
             AccountSharedData::new(99, VoteStateV3::size_of(), &solana_vote_program::id());
         vote_account.set_data_from_slice(&vote_data);
-        cache.check_and_store(&vote_pubkey, &vote_account, None);
+        cache.check_and_store(&vote_pubkey, &vote_account, None, false);
 
         let stake_pubkey = Pubkey::new_unique();
         let stake_state = StakeStateV2::Stake(
@@ -4330,7 +4434,7 @@ mod tests {
             &solana_stake_interface::program::id(),
         );
         stake_account.set_data_from_slice(&stake_data);
-        cache.check_and_store(&stake_pubkey, &stake_account, None);
+        cache.check_and_store(&stake_pubkey, &stake_account, None, false);
 
         let rewarded_epoch = cache.epoch();
         let boundary_slot = driver

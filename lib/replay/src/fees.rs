@@ -1,7 +1,6 @@
 //! Per-slot transaction-fee distribution + incinerator, byte-exact to agave
-//! `v4.1.1` (`runtime/src/bank/fee_distribution.rs`,
-//! `runtime/src/bank.rs::run_incinerator`; ported at v4.0.0-beta.7, verified
-//! unchanged at 4.1.1 incl. burn math + deposit guard order — 2026-07-09 audit).
+//! `v4.2.1` (`runtime/src/bank/fee_distribution.rs`,
+//! `runtime/src/bank.rs::run_incinerator`).
 //!
 //! The SVM debits each payer's fee during execution (so the debit lands in the
 //! transaction's writable-account post-state, captured by `commit_results`),
@@ -55,9 +54,6 @@ impl FeeCollector {
     /// credited (before the rent/owner guards); `burn` is the always-burned
     /// half of the base fee.
     pub fn deposit_and_burn(&self) -> (u64, u64) {
-        if self.transaction_fee == 0 {
-            return (0, 0);
-        }
         let burn = self.transaction_fee * DEFAULT_BURN_PERCENT / 100;
         let deposit = self
             .priority_fee
@@ -79,6 +75,7 @@ pub fn deposit_to_leader(
     leader: &AccountSharedData,
     deposit: u64,
     rent: &Rent,
+    relax_post_exec_min_balance_check: bool,
 ) -> Option<AccountSharedData> {
     if deposit == 0 {
         return None;
@@ -89,7 +86,12 @@ pub fn deposit_to_leader(
     let pre = account_rent_state(rent, leader.lamports(), leader.data().len());
     let new_lamports = leader.lamports().checked_add(deposit)?;
     let post = account_rent_state(rent, new_lamports, leader.data().len());
-    if !transition_allowed(&pre, &post) {
+    // SIMD-0392 treats a pre-funded rent-paying account as rent-exempt for this
+    // static increasing-balance transition. A zero-balance account must still
+    // become rent-exempt.
+    if !(relax_post_exec_min_balance_check && leader.lamports() != 0)
+        && !transition_allowed(&pre, &post)
+    {
         return None;
     }
     let mut updated = leader.clone();
@@ -237,10 +239,10 @@ mod tests {
     }
 
     #[test]
-    fn zero_base_fee_distributes_nothing() {
+    fn priority_only_fee_is_fully_distributed() {
         let mut c = FeeCollector::default();
-        c.accumulate(&FeeDetails::new(0, 0));
-        assert_eq!(c.deposit_and_burn(), (0, 0));
+        c.accumulate(&FeeDetails::new(0, 200));
+        assert_eq!(c.deposit_and_burn(), (200, 0));
     }
 
     #[test]
@@ -250,7 +252,7 @@ mod tests {
         // start rent-exempt for 0-data account
         let start = rent.minimum_balance(0).max(1) + 1_000;
         let leader = AccountSharedData::new(start, 0, &owner);
-        let updated = deposit_to_leader(&leader, 5_200, &rent).expect("credited");
+        let updated = deposit_to_leader(&leader, 5_200, &rent, false).expect("credited");
         assert_eq!(updated.lamports(), start + 5_200);
         assert_eq!(updated.owner(), &owner);
     }
@@ -260,7 +262,7 @@ mod tests {
         let rent = Rent::default();
         let not_system = Pubkey::new_unique();
         let leader = AccountSharedData::new(1_000_000_000, 0, &not_system);
-        assert!(deposit_to_leader(&leader, 5_200, &rent).is_none());
+        assert!(deposit_to_leader(&leader, 5_200, &rent, false).is_none());
     }
 
     #[test]
@@ -270,7 +272,11 @@ mod tests {
         // Non-zero but below rent-exempt minimum, and the small credit can't
         // lift it to exempt → stays rent-paying → burned.
         let leader = AccountSharedData::new(1, 0, &owner);
-        assert!(deposit_to_leader(&leader, 10, &rent).is_none());
+        assert!(deposit_to_leader(&leader, 10, &rent, false).is_none());
+        assert!(deposit_to_leader(&leader, 10, &rent, true).is_some());
+
+        let empty = AccountSharedData::new(0, 0, &owner);
+        assert!(deposit_to_leader(&empty, 10, &rent, true).is_none());
     }
 
     #[test]
@@ -278,7 +284,7 @@ mod tests {
         let rent = Rent::default();
         let owner = solana_sdk_ids::system_program::id();
         let leader = AccountSharedData::new(1_000_000, 0, &owner);
-        assert!(deposit_to_leader(&leader, 0, &rent).is_none());
+        assert!(deposit_to_leader(&leader, 0, &rent, false).is_none());
     }
 
     /// SIMD-0232 `deposit_fees` branch + `check_collector_account`

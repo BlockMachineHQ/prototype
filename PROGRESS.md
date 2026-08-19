@@ -6,18 +6,20 @@ routing live in `CLAUDE.md`; runtime mechanisms live in Rust code. Immutable
 runtime evidence lives in `docs/reports/`, indexed by
 `docs/reports/changelog.md`.
 
-**Last updated:** 2026-08-17.
+**Last updated:** 2026-08-18.
 
 ## Branches
 
 | Branch | Role | State |
 |---|---|---|
+| `agave-4.2.1` | Current migration and acceptance line | Branched from accepted base `v0.1-cleanup @ c2b3a38`; migrate bm to pinned Agave 4.2.1, then clear the tracked runtime blockers against that base and run the D1 48-hour acceptance gate. |
+| `v0.1-cleanup` | Accepted migration base | Infrastructure ownership split from the product repository at `c2b3a38`; accepted by the operator as the base for `agave-4.2.1`. |
 | `v0.1` | Maintained integration line | Reconstructed from the complete Tower-era epoch implementation, schema-v9 store fixes, and schema-v10 clean-shutdown persistence. Local Cargo gates pass; D1 runtime acceptance remains open. |
 | `main`, `wip`, `wip-fast`, `wip-frontier`, `wip-next`, `ops/*` | Historical/reference lines | Untouched. No branch was reset, deleted, renamed, or rewritten during the v0.1 reconstruction. |
 
-New work branches from `v0.1` and merges back only after its own acceptance.
-The next planned feature lines are deterministic snapshot-peer selection and
-the bm Agave 4.2 migration.
+The operator explicitly selected `v0.1-cleanup @ c2b3a38`, rather than `v0.1`,
+as the Agave 4.2.1 migration base. Promotion remains a separate decision after
+the migration line passes its acceptance gate.
 
 ## Authorized Now
 
@@ -56,12 +58,81 @@ out of this repository.
   backlog implementation, acceptance completion, branch promotion, commits, and
   pushes.
 
+**Active 2026-08-18: Agave 4.2.1 migration and acceptance.** The operator
+accepted the current `v0.1-cleanup @ c2b3a38` base, authorized creation of
+`agave-4.2.1`, and moved the Agave migration ahead of the tracked bug queue.
+
+- **Intended outcome:** bm completes its current mainnet bootstrap, consumes
+  shreds forwarded by F1's Jito ShredStream, replays with exact oracle matching
+  for 48 uninterrupted hours, publishes a clean checkpoint, reopens it, and
+  continues exact matching.
+- **Local repository scope:** `Cargo.toml`, `Cargo.lock`, Rust code and tests under
+  `bin/` and `lib/`, current documentation, and product metrics/dashboard changes
+  required to establish or observe the gate.
+- **Agave scope:** create and push a `BlockMachineHQ/agave` branch from upstream
+  `v4.2.1 @ c4b48df969a9e4f121e14a389bd7bec34c752507` containing only the Bank-free
+  shred-recovery export bm requires; pin bm to the resulting immutable revision.
+  Broader FEC identity/recovery work is excluded from that fork change.
+- **Allowed local validation:** dependency resolution, formatting, checks,
+  clippy, unit/integration tests, differential fixtures, and release builds using
+  existing local prerequisites. Adding a new product dependency requires a
+  migration-specific rationale; incidental dependency upgrades are excluded.
+- **D1 authorization:** read, prerequisite inspection, build preparation, build,
+  bounded diagnostics, fresh-state tests, and the acceptance soak are approved
+  for this migration. Before each state-changing D1 phase, record below the exact
+  candidate revision, commands, paths, input sources, resource/duration bounds,
+  process and firewall effects, evidence, and stop conditions. This required
+  concretization does not require reapproval of the migration outcome.
+- **Data-state boundary:** never reopen, move, delete, repair, or reuse the dirty
+  2026-08-16 store. Every failed, fatal, mismatched, interrupted, or dirty attempt
+  remains stopped and requires a new path and fresh snapshot.
+- **Known-bug ordering:** the current missing/inactive-ALT, confirmation-stall,
+  32-GiB memory, and block/FEC identity bugs remain open. They are investigated
+  and fixed after establishing the 4.2.1 base and before the acceptance run when
+  they remain capable of failing the gate; migration alone does not close them.
+- **Acceptance clock:** starts at the first exact oracle match. A process exit,
+  restart, OOM, fatal, reconciled mismatch, prohibited channel drop, prefetch
+  fault, or store/flush failure fails the run. External ingress or host loss is
+  preserved and classified rather than silently retried.
+- **Terminal proof:** after 48 hours, send only the recorded clean-stop signal,
+  require successful checkpoint publication and clean exit, reopen the same
+  clean store, and obtain at least 128 newly reconciled exact matches within two
+  hours before a second clean stop.
+- **Excluded follow-ons:** Alpenglow execution, serving/product APIs, automatic
+  restart, dirty-state recovery, branch promotion, merging, and acceptance-box
+  closure without evidence and a separate operator decision.
+
 Approval for D1 writes or other state-changing work must name the outcome, exact
 branch/revision, allowed files/subsystems, commands or scripts, input and snapshot
 sources, duration/resource bounds, validation evidence, exclusions, and stop
 conditions. Authorization for one action does not imply another.
 
 ## Now
+
+The current line is `agave-4.2.1`, branched at `c2b3a38`. Research and the
+implementation sequence are recorded in
+[`docs/design/agave-4.2.1-migration.md`](docs/design/agave-4.2.1-migration.md).
+The working tree now resolves Agave 4.2.1 from the minimal recovery fork
+`3e516432e5d4029c16ee88c59a9bda02e997cb5a`. The fork is upstream
+`v4.2.1 @ c4b48df` plus only the 25-line Bank-free `shred::recover` export.
+
+The migrated local suite passes 276 tests: 25 bm, 2 metrics, 123 replay, 62
+shred, 24 snapshot, and 40 store. The workspace test build and `bm` check also
+pass. Implemented 4.2.1 deltas include transaction-v1 metadata/configuration and
+size gating, touched-account writeback, priority-only fee distribution, relaxed
+legacy fee deposits, removed reward minimum filtering, feature-gated fixed-point
+stake math, the 6960 rent safeguard, stake-v5.1 migration, and explicit wincode
+SlotHashes/SlotHistory handling.
+
+At mainnet finalized slot `440041338` on 2026-08-18, the public RPC returned no
+accounts for the queried 4.2.1 SIMD-0392, rekeyed custom-commission, stake-v5.1,
+6960-rent-reset, or four slot-time-reduction feature IDs. This is transient
+readiness evidence, not an activation guarantee; recheck the candidate snapshot
+before D1 launch. bm currently fails closed if SIMD-0392 or a slot-time reduction
+is active because their reward adjustment or historical slot-parameter behavior
+is not yet ported. The 4.2.1 inflation-commission extension of
+`custom_commission_collector` remains open and must be ported or contained before
+that rekeyed feature can be accepted as active.
 
 The v0.1 code line has three explicit runtime milestones:
 
@@ -110,10 +181,10 @@ earlier [live throughput analysis](docs/reports/2026-08-16-v01-d1-temporary-repl
 
 ## Priority Fix Queue
 
-This is the candidate implementation order, not standing authorization. Failures
-observed in host runs rank ahead of audit-only risks. If an observed-failure RCA
-identifies an audit item as causal, report the scope expansion and request
-operator authorization before moving it forward.
+The active order is: establish and locally validate the Agave 4.2.1 base, then
+clear the observed blockers that can fail the acceptance gate, then run the D1
+gate. The items below remain the post-base observed-failure order. They are not
+implicitly fixed or closed by changing dependencies.
 
 ### Priority 0 - before another unattended run
 
@@ -122,6 +193,9 @@ operator authorization before moving it forward.
    inactivity, tier presence, ALT metadata, and ALT-program transaction outcomes;
    add create/extend/deactivate/close + hot-to-delta regression coverage; then
    reproduce from a fresh snapshot and exact-rerun the identified failure chain.
+   The current branch now records slot/signature/table/index context, logical
+   storage tier, account metadata, and decoded ALT activation metadata on the
+   failing sanitation path; ALT-program outcomes and lifecycle coverage remain.
    Evidence: [D1 terminal report](docs/reports/2026-08-16-v01-d1-missing-alt-fatal.md).
 2. [ ] **Diagnose the observed zero-subtree-stake confirmation stall.** Explain
    why child `438454330` retained zero stake for 12,040 seconds, preserve the
@@ -174,22 +248,24 @@ remain in the [implementation-gap audit](docs/reports/2026-07-13-full-implementa
 
 ### D1 runtime acceptance
 
-- [ ] Close Priority 0 items 1-4 before any unattended acceptance run.
-- [ ] Obtain explicit approval in the current session naming the revision, D1
-  commands/scripts, snapshot and ingress sources, fresh archive/ledger paths,
-  duration/resource bounds, evidence, exclusions, and stop policy. Standing
-  read-only access and closed prerequisites do not authorize a D1 run.
+- [ ] Establish and locally validate the pinned Agave 4.2.1 base.
+- [ ] Clear or deterministically contain Priority 0 items 1-4 on the migrated
+  base before the unattended acceptance run.
+- [ ] Record the exact candidate revision, D1 commands, snapshot and F1 ingress
+  sources, fresh archive/ledger/shred/log paths, resource bounds, evidence,
+  exclusions, and stop policy under the active authorization.
 - [ ] Start from a fresh snapshot and fresh D1 paths; do not reopen or reuse the
   dirty store from the 2026-08-16 fatal.
 - [ ] Reach replay and obtain initial exact oracle matches with zero reconciled
   mismatches, fatal flags, channel drops, and prefetch faults; preserve exact
   computed/matched/unreconciled/pending accounting.
-- [ ] Run for the duration named by the authorization. If bm exits, OOMs, or
+- [ ] Starting at the first exact oracle match, run for 48 uninterrupted hours.
+  If bm exits, restarts, OOMs, or
   halts fatally, leave it stopped, preserve evidence, and classify the run as
   failed; do not reopen its store.
-- [ ] If healthy at the authorized stop, send the authorized clean-stop signal,
-  require final checkpoint publication, clean reopen, and continued exact
-  matching.
+- [ ] If healthy at 48 hours, send the recorded clean-stop signal, require final
+  checkpoint publication and clean exit, reopen the clean store, obtain at least
+  128 newly reconciled exact matches within two hours, and cleanly stop again.
 
 ### Follow-on work
 
@@ -197,7 +273,8 @@ remain in the [implementation-gap audit](docs/reports/2026-07-13-full-implementa
   feature branch after unchanged local-archive validation.
 - [ ] Merge snapshot-peer support only after direct-peer and ordinary gossip
   bootstrap tests pass.
-- [ ] Branch the bm Agave 4.2 migration from the accepted v0.1 line.
+- [x] Branch the bm Agave 4.2.1 migration from the operator-accepted
+  `v0.1-cleanup @ c2b3a38` base.
 
 ## Known-Broken P0 Register
 

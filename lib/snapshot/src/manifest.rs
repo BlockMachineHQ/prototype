@@ -613,14 +613,15 @@ struct SnapshotDelegation {
 }
 
 impl From<SnapshotDelegation> for Delegation {
-    #[allow(deprecated)] // Serialized snapshot layout still carries this field.
     fn from(snapshot: SnapshotDelegation) -> Self {
         Self {
             voter_pubkey: snapshot.voter_pubkey,
             stake: snapshot.stake,
             activation_epoch: snapshot.activation_epoch,
             deactivation_epoch: snapshot.deactivation_epoch,
-            warmup_cooldown_rate: snapshot.warmup_cooldown_rate,
+            // 4.3 retired the float but retained these bytes for layout and
+            // serialization compatibility with existing snapshot manifests.
+            _reserved: snapshot.warmup_cooldown_rate.to_le_bytes(),
         }
     }
 }

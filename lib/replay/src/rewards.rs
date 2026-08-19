@@ -30,7 +30,7 @@ use solana_hash::Hash;
 use solana_inflation::Inflation;
 use solana_pubkey::Pubkey;
 use solana_stake_interface::stake_history::StakeHistory;
-use solana_stake_interface::state::{Stake, StakeStateV2};
+use solana_stake_interface::state::{Delegation, Stake, StakeStateV2};
 use solana_vote::vote_state_view::VoteStateView;
 
 /// agave `inflation_rewards/points.rs:19-23` — a rewards round as lamports to be
@@ -48,6 +48,22 @@ pub struct PointValue {
 pub struct DelegatedVoteState<'a> {
     credits: u64,
     epoch_credits_iter: Box<dyn Iterator<Item = (Epoch, u64, u64)> + 'a>,
+}
+
+#[inline]
+fn delegation_effective_stake(
+    delegation: &Delegation,
+    epoch: Epoch,
+    stake_history: &StakeHistory,
+    new_rate_activation_epoch: Option<Epoch>,
+    use_fixed_point_stake_math: bool,
+) -> u64 {
+    if use_fixed_point_stake_math {
+        delegation.stake_v2(epoch, stake_history, new_rate_activation_epoch)
+    } else {
+        #[allow(deprecated)]
+        delegation.stake(epoch, stake_history, new_rate_activation_epoch)
+    }
 }
 
 impl<'a> From<&'a VoteStateView> for DelegatedVoteState<'a> {
@@ -75,6 +91,7 @@ fn calculate_stake_points_and_credits(
     vote_state: DelegatedVoteState,
     stake_history: &StakeHistory,
     new_rate_activation_epoch: Option<Epoch>,
+    use_fixed_point_stake_math: bool,
 ) -> CalculatedStakePoints {
     use std::cmp::Ordering;
 
@@ -106,10 +123,12 @@ fn calculate_stake_points_and_credits(
     let mut new_credits_observed = credits_in_stake;
 
     for (epoch, final_epoch_credits, initial_epoch_credits) in vote_state.epoch_credits_iter {
-        let stake_amount = u128::from(stake.delegation.stake(
+        let stake_amount = u128::from(delegation_effective_stake(
+            &stake.delegation,
             epoch,
             stake_history,
             new_rate_activation_epoch,
+            use_fixed_point_stake_math,
         ));
 
         // how much of this epoch's credits this stake actually observed
@@ -148,6 +167,7 @@ struct CalculatedStakeRewards {
 
 /// Verbatim port of agave `mod.rs:135-235` `calculate_stake_rewards`. Returns
 /// `None` when there is no payout, or any deserved payout is < 1 lamport.
+#[allow(clippy::too_many_arguments)]
 fn calculate_stake_rewards(
     rewarded_epoch: Epoch,
     stake: &Stake,
@@ -156,6 +176,7 @@ fn calculate_stake_rewards(
     vote_state: DelegatedVoteState,
     stake_history: &StakeHistory,
     new_rate_activation_epoch: Option<Epoch>,
+    use_fixed_point_stake_math: bool,
 ) -> Option<CalculatedStakeRewards> {
     let CalculatedStakePoints {
         points,
@@ -166,6 +187,7 @@ fn calculate_stake_rewards(
         vote_state,
         stake_history,
         new_rate_activation_epoch,
+        use_fixed_point_stake_math,
     );
 
     // Drive credits_observed forward unconditionally when rewards are disabled or
@@ -261,6 +283,7 @@ pub struct RedeemedRewards {
 /// Verbatim port of agave `mod.rs:31-126` `redeem_rewards` + `redeem_stake_rewards`.
 /// Returns `None` when there are no credits to redeem (agave returns
 /// `Err(StakeError::NoCreditsToRedeem)`), else the split + the mutated `Stake`.
+#[allow(clippy::too_many_arguments)]
 pub fn redeem_rewards(
     rewarded_epoch: Epoch,
     stake_state: &StakeStateV2,
@@ -269,6 +292,7 @@ pub fn redeem_rewards(
     point_value: &PointValue,
     stake_history: &StakeHistory,
     new_rate_activation_epoch: Option<Epoch>,
+    use_fixed_point_stake_math: bool,
 ) -> Option<RedeemedRewards> {
     let StakeStateV2::Stake(_meta, stake, _flags) = stake_state else {
         return None;
@@ -282,6 +306,7 @@ pub fn redeem_rewards(
         vote_state,
         stake_history,
         new_rate_activation_epoch,
+        use_fixed_point_stake_math,
     )?;
     // agave mod.rs:119-124: apply the credits + staker reward to the Stake.
     stake.credits_observed = calculated.new_credits_observed;
@@ -300,12 +325,19 @@ pub fn calculate_points(
     vote_state: DelegatedVoteState,
     stake_history: &StakeHistory,
     new_rate_activation_epoch: Option<Epoch>,
+    use_fixed_point_stake_math: bool,
 ) -> u128 {
     let StakeStateV2::Stake(_meta, stake, _flags) = stake_state else {
         return 0;
     };
-    calculate_stake_points_and_credits(stake, vote_state, stake_history, new_rate_activation_epoch)
-        .points
+    calculate_stake_points_and_credits(
+        stake,
+        vote_state,
+        stake_history,
+        new_rate_activation_epoch,
+        use_fixed_point_stake_math,
+    )
+    .points
 }
 
 /// The commission in basis points for the reward split, from a vote account —
@@ -441,6 +473,71 @@ pub struct ActiveRewards {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solana_stake_interface::{
+        stake_flags::StakeFlags, stake_history::StakeHistoryEntry, state::Meta,
+    };
+
+    #[test]
+    fn reward_stake_math_dispatch_selects_legacy_or_fixed_point_method() {
+        let delegated_stake = 342_898_401_157_885_026;
+        let stake_state = StakeStateV2::Stake(
+            Meta::default(),
+            Stake {
+                delegation: Delegation::new(&Pubkey::new_unique(), delegated_stake, 0),
+                credits_observed: 0,
+            },
+            StakeFlags::empty(),
+        );
+        let mut stake_history = StakeHistory::default();
+        stake_history.add(
+            0,
+            StakeHistoryEntry {
+                effective: 708_104_488_956_562_499,
+                activating: 2_426_138_261_763_124_479,
+                deactivating: 0,
+            },
+        );
+        let vote_state = || DelegatedVoteState {
+            credits: 1,
+            epoch_credits_iter: Box::new(std::iter::once((1, 1, 0))),
+        };
+
+        let legacy_points =
+            calculate_points(&stake_state, vote_state(), &stake_history, Some(0), false);
+        let fixed_points =
+            calculate_points(&stake_state, vote_state(), &stake_history, Some(0), true);
+        assert_eq!(legacy_points, 9_007_199_253_579_466);
+        assert_eq!(fixed_points, 9_007_199_253_579_461);
+
+        let point_value = PointValue {
+            rewards: 1,
+            points: 1,
+        };
+        let legacy_redeemed = redeem_rewards(
+            1,
+            &stake_state,
+            0,
+            vote_state(),
+            &point_value,
+            &stake_history,
+            Some(0),
+            false,
+        )
+        .unwrap();
+        let fixed_redeemed = redeem_rewards(
+            1,
+            &stake_state,
+            0,
+            vote_state(),
+            &point_value,
+            &stake_history,
+            Some(0),
+            true,
+        )
+        .unwrap();
+        assert_eq!(u128::from(legacy_redeemed.staker_rewards), legacy_points);
+        assert_eq!(u128::from(fixed_redeemed.staker_rewards), fixed_points);
+    }
 
     // agave `commission_split` semantics: 0% → all to staker, 100% → all to
     // voter, else independent u128 splits with residual discarded.

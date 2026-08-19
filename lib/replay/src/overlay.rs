@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{Builder, JoinHandle};
 
 use ::metrics::counter;
-use bm_store::{AccountView, AccountWrite, AccountsStore, Checkpoint, Result as StoreResult};
+use bm_store::{
+    AccountLocation, AccountView, AccountWrite, AccountsStore, Checkpoint, Result as StoreResult,
+};
 use crossbeam_channel::{Receiver, Sender};
 use solana_account::{AccountSharedData, ReadableAccount};
 use solana_clock::Slot;
@@ -34,6 +36,17 @@ type Result<T> = std::result::Result<T, OverlayError>;
 pub struct OverlayAccount {
     pub account: AccountSharedData,
     pub slot: Slot,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverlayAccountLocation {
+    Hot,
+    HotTombstone,
+    ReadCache,
+    Delta,
+    DeltaTombstone,
+    Base,
+    Absent,
 }
 
 pub struct OverlayStore {
@@ -165,6 +178,15 @@ impl OverlayStore {
     }
 
     pub fn get(&self, pubkey: &Pubkey) -> StoreResult<Option<OverlayAccount>> {
+        self.get_with_location(pubkey).map(|(account, _)| account)
+    }
+
+    /// Source-aware read used by fatal-path diagnostics. Normal callers should
+    /// use `get` and avoid coupling replay behavior to storage layout.
+    pub fn get_with_location(
+        &self,
+        pubkey: &Pubkey,
+    ) -> StoreResult<(Option<OverlayAccount>, OverlayAccountLocation)> {
         if let Some(entry) = self
             .inner
             .writes
@@ -179,8 +201,8 @@ impl OverlayStore {
                 .get_hot
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(match entry {
-                HotEntry::Account(account) => Some(account),
-                HotEntry::Deleted { .. } => None,
+                HotEntry::Account(account) => (Some(account), OverlayAccountLocation::Hot),
+                HotEntry::Deleted { .. } => (None, OverlayAccountLocation::HotTombstone),
             });
         }
         self.inner
@@ -192,20 +214,28 @@ impl OverlayStore {
         // modification slot alongside its bytes.
         if let Some(cache) = &self.inner.read_cache {
             if let Some((account, slot)) = cache.load(pubkey) {
-                return Ok(Some(OverlayAccount { account, slot }));
+                return Ok((
+                    Some(OverlayAccount { account, slot }),
+                    OverlayAccountLocation::ReadCache,
+                ));
             }
-            return self.inner.base.get(pubkey).map(|view| {
-                view.map(|view| {
-                    let overlay = account_from_view(view);
-                    cache.store(*pubkey, overlay.account.clone(), overlay.slot);
-                    overlay
-                })
-            });
+            return self
+                .inner
+                .base
+                .get_with_location(pubkey)
+                .map(|(view, location)| {
+                    let overlay = view.map(|view| {
+                        let overlay = account_from_view(view);
+                        cache.store(*pubkey, overlay.account.clone(), overlay.slot);
+                        overlay
+                    });
+                    (overlay, overlay_location(location))
+                });
         }
         self.inner
             .base
-            .get(pubkey)
-            .map(|view| view.map(account_from_view))
+            .get_with_location(pubkey)
+            .map(|(view, location)| (view.map(account_from_view), overlay_location(location)))
     }
 
     /// Every account currently resolvable through the overlay whose owner is one
@@ -422,6 +452,15 @@ impl OverlayStore {
     }
 }
 
+fn overlay_location(location: AccountLocation) -> OverlayAccountLocation {
+    match location {
+        AccountLocation::Delta => OverlayAccountLocation::Delta,
+        AccountLocation::DeltaTombstone => OverlayAccountLocation::DeltaTombstone,
+        AccountLocation::Base => OverlayAccountLocation::Base,
+        AccountLocation::Absent => OverlayAccountLocation::Absent,
+    }
+}
+
 impl OverlayFlushWorker {
     /// Pollable by main's shutdown loop so a worker that fails while the feed is
     /// idle triggers prompt process-fatal shutdown.
@@ -577,6 +616,10 @@ mod tests {
         .unwrap();
 
         let (overlay, rx) = overlay_without_worker(base.clone());
+        assert_eq!(
+            overlay.get_with_location(&pubkey).unwrap().1,
+            OverlayAccountLocation::Delta
+        );
         // A zero-lamport write is the delete path.
         overlay
             .stage_commit(2, vec![(pubkey, AccountSharedData::new(0, 0, &owner))])
@@ -584,7 +627,9 @@ mod tests {
 
         // Staged synchronously into the hot map: the base is hidden immediately,
         // but nothing is flushed until the slot is sealed.
-        assert!(overlay.get(&pubkey).unwrap().is_none());
+        let (account, location) = overlay.get_with_location(&pubkey).unwrap();
+        assert!(account.is_none());
+        assert_eq!(location, OverlayAccountLocation::HotTombstone);
         assert!(base.get(&pubkey).unwrap().is_some());
         assert!(rx.try_recv().is_err(), "no flush before seal");
 
@@ -593,7 +638,14 @@ mod tests {
         flush_request(overlay.inner.as_ref(), request).unwrap();
 
         assert!(overlay.is_empty());
-        assert!(base.get(&pubkey).unwrap().is_none());
+        let (account, location) = overlay.get_with_location(&pubkey).unwrap();
+        assert!(account.is_none());
+        // This fixture has no immutable snapshot base, so deleting its
+        // delta-only account removes the delta key instead of retaining a tomb.
+        assert_eq!(location, OverlayAccountLocation::Absent);
+        let (account, location) = overlay.get_with_location(&Pubkey::new_unique()).unwrap();
+        assert!(account.is_none());
+        assert_eq!(location, OverlayAccountLocation::Absent);
 
         drop(overlay);
         drop(rx);
@@ -689,7 +741,9 @@ mod tests {
 
         // The next read of A is a read-cache HIT (no base miss), byte-identical
         // to the value it was committed with — the churn is gone.
-        let got = overlay.get(&pk_a).unwrap().expect("A resolvable");
+        let (got, location) = overlay.get_with_location(&pk_a).unwrap();
+        assert_eq!(location, OverlayAccountLocation::ReadCache);
+        let got = got.expect("A resolvable");
         assert_eq!(got.slot, 5);
         assert_eq!(got.account.lamports(), 10);
         assert_eq!(got.account.data(), b"acct-a");

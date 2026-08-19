@@ -72,6 +72,16 @@ pub struct AccountView {
     pub data: Vec<u8>,
 }
 
+/// Tier that resolved an account read. Kept separate from `AccountView` so the
+/// ordinary replay read path does not carry diagnostic metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccountLocation {
+    Delta,
+    DeltaTombstone,
+    Base,
+    Absent,
+}
+
 /// Current post-snapshot delta state for rebuilding derived replay caches.
 pub struct DeltaAccountScan {
     pub live: Vec<(Pubkey, AccountView)>,
@@ -454,12 +464,25 @@ impl AccountsStore {
     }
 
     pub fn get(&self, pubkey: &Pubkey) -> Result<Option<AccountView>> {
+        self.get_with_location(pubkey).map(|(account, _)| account)
+    }
+
+    /// Resolve an account and report the canonical tier used by the read. This
+    /// is intended for fatal-path diagnostics where distinguishing a tombstone
+    /// from a snapshot omission matters.
+    pub fn get_with_location(
+        &self,
+        pubkey: &Pubkey,
+    ) -> Result<(Option<AccountView>, AccountLocation)> {
         match self.delta.get(pubkey)? {
-            Lookup::Deleted => Ok(None),
-            Lookup::Found(view) => Ok(Some(view)),
+            Lookup::Deleted => Ok((None, AccountLocation::DeltaTombstone)),
+            Lookup::Found(view) => Ok((Some(view), AccountLocation::Delta)),
             Lookup::NotInDelta => match &self.base {
-                Some(b) => b.get(pubkey),
-                None => Ok(None),
+                Some(base) => match base.get(pubkey)? {
+                    Some(view) => Ok((Some(view), AccountLocation::Base)),
+                    None => Ok((None, AccountLocation::Absent)),
+                },
+                None => Ok((None, AccountLocation::Absent)),
             },
         }
     }

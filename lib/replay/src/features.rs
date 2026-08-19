@@ -17,6 +17,27 @@ use solana_pubkey::Pubkey;
 
 use crate::overlay::OverlayStore;
 
+pub fn active_slot_time_reduction(feature_set: &FeatureSet) -> Option<Pubkey> {
+    [
+        agave_feature_set::reduce_slot_time_to_350ms::id(),
+        agave_feature_set::reduce_slot_time_to_300ms::id(),
+        agave_feature_set::reduce_slot_time_to_250ms::id(),
+        agave_feature_set::reduce_slot_time_to_200ms::id(),
+    ]
+    .into_iter()
+    .find(|feature_id| feature_set.is_active(feature_id))
+}
+
+pub fn active_unported_reward_feature(feature_set: &FeatureSet) -> Option<Pubkey> {
+    [
+        // SIMD-0392 changes delegation adjustment during reward calculation and
+        // again at distribution time.
+        agave_feature_set::relax_post_exec_min_balance_check::id(),
+    ]
+    .into_iter()
+    .find(|feature_id| feature_set.is_active(feature_id))
+}
+
 /// Build the `FeatureSet` whose `active` set is exactly the features whose
 /// gate account reports `activated_at <= slot` (agave starts from the
 /// all-inactive default and activates each that has landed).
@@ -104,11 +125,12 @@ fn simd0437_rent_gates() -> [(Pubkey, u64); 5] {
     ]
 }
 
-/// Whether any rent feature gate (SIMD-0194 or a SIMD-0437 step) is among the
+/// Whether any rent feature gate (SIMD-0194, SIMD-0437, or SIMD-0438) is among the
 /// newly activating features — the boundary block must then rewrite the rent
 /// sysvar account (`update_rent`, bank.rs:2494-2501).
 pub fn activates_rent_gate(newly_activated: &[Pubkey]) -> bool {
     newly_activated.contains(&agave_feature_set::deprecate_rent_exemption_threshold::id())
+        || newly_activated.contains(&agave_feature_set::set_lamports_per_byte_to_6960::id())
         || simd0437_rent_gates()
             .iter()
             .any(|(feature_id, _)| newly_activated.contains(feature_id))
@@ -117,10 +139,9 @@ pub fn activates_rent_gate(newly_activated: &[Pubkey]) -> bool {
 /// Apply the rent feature gates of agave
 /// `compute_and_apply_new_feature_activations` (bank.rs:5612-5650) for the
 /// features newly activating at this boundary: SIMD-0194 first, then the five
-/// SIMD-0437 `set_lamports_per_byte_*` gates in agave's listed order (so with
-/// several active in one epoch the lowest table value wins, and an
-/// out-of-order activation uses the most recent — the exact comment semantics
-/// at bank.rs:5618-5622). Returns `Some(new_rent)` iff any gate fired.
+/// SIMD-0437 `set_lamports_per_byte_*` gates in agave's listed order, then the
+/// SIMD-0438 safeguard reset to 6960. The safeguard must win if it activates in
+/// the same epoch as a reduction. Returns `Some(new_rent)` iff any gate fired.
 pub fn rent_after_activations(
     current: &solana_rent::Rent,
     newly_activated: &[Pubkey],
@@ -136,6 +157,11 @@ pub fn rent_after_activations(
             updated.lamports_per_byte = lamports_per_byte;
             rent = Some(updated);
         }
+    }
+    if newly_activated.contains(&fs::set_lamports_per_byte_to_6960::id()) {
+        let mut updated = rent.take().unwrap_or_else(|| current.clone());
+        updated.lamports_per_byte = fs::set_lamports_per_byte_to_6960::LAMPORTS_PER_BYTE;
+        rent = Some(updated);
     }
     rent
 }
@@ -213,6 +239,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn slot_time_reductions_are_detected_for_fail_closed_guard() {
+        let mut feature_set = FeatureSet::default();
+        assert_eq!(active_slot_time_reduction(&feature_set), None);
+        let feature_id = agave_feature_set::reduce_slot_time_to_300ms::id();
+        feature_set.activate(&feature_id, 42);
+        assert_eq!(active_slot_time_reduction(&feature_set), Some(feature_id));
+    }
+
+    #[test]
+    fn unported_reward_features_are_detected_for_fail_closed_guard() {
+        let mut feature_set = FeatureSet::default();
+        assert_eq!(active_unported_reward_feature(&feature_set), None);
+        let feature_id = agave_feature_set::relax_post_exec_min_balance_check::id();
+        feature_set.activate(&feature_id, 42);
+        assert_eq!(
+            active_unported_reward_feature(&feature_set),
+            Some(feature_id)
+        );
+    }
+
     /// SIMD-0194 deprecation math (rent_collector.rs:50-58) on the
     /// mainnet-shaped rent: 3480 lamports/byte-year at threshold 2.0 folds to
     /// 6960 lamports/byte at threshold 1.0.
@@ -255,6 +302,26 @@ mod tests {
         )
         .expect("gates fired");
         assert_eq!(new_rent.lamports_per_byte, 696);
+    }
+
+    #[test]
+    fn rent_safeguard_overrides_same_boundary_reduction() {
+        let current = solana_rent::Rent::default();
+        let new_rent = rent_after_activations(
+            &current,
+            &[
+                agave_feature_set::set_lamports_per_byte_to_6960::id(),
+                agave_feature_set::set_lamports_per_byte_to_696::id(),
+            ],
+        )
+        .expect("gates fired");
+        assert_eq!(
+            new_rent.lamports_per_byte,
+            agave_feature_set::set_lamports_per_byte_to_6960::LAMPORTS_PER_BYTE
+        );
+        assert!(activates_rent_gate(&[
+            agave_feature_set::set_lamports_per_byte_to_6960::id()
+        ]));
     }
 
     /// Inflation transition order (bank.rs:5652-5661): pico first, a

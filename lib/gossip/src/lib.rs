@@ -125,6 +125,7 @@ impl GossipTable {
             None,
             gossip_sockets,
             None,
+            None,
             true,
             None,
             exit.clone(),

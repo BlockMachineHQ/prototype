@@ -1514,7 +1514,10 @@ fn build_replay_stakes_cache(
     };
     let load_error = Mutex::new(None::<String>);
     let capture_fallbacks = AtomicU64::new(0);
-    let cache = bm_replay::ReplayStakesCache::from_seed(seed, |pubkey| {
+    // The active feature set is reconstructed by ReplayDriver immediately after
+    // this load and refreshes all derived stakes before delta replay. Use legacy
+    // math only for this transient reconstruction.
+    let cache = bm_replay::ReplayStakesCache::from_seed(seed, false, |pubkey| {
         if let Some(account) = captured.get(pubkey) {
             let expected = (account.av_index, account.offset);
             if store.base_location(pubkey) == Some(expected) {

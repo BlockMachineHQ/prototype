@@ -116,12 +116,12 @@ commit can be pinned.
   its worktree plus the integrated dependency-upgrade worktree, removed all three
   clean version-specific Agave worktrees, and made the sole Agave checkout
   `bm-4.1.2-shred-exports @ 31086c97` tracking `bm-fork` →
-  [migration notes](../design/agave-4.1-migration.md)
+  historical migration notes at `docs/design/agave-4.1-migration.md`
 - **Promoted the locally verified Agave 4.1.2 dependency baseline into `wip` by
   fast-forward** — code milestone `72d5fec` advances the full Agave stack and
   compatible direct dependencies without bm source changes; all recorded local
   gates pass, while host soak and live bank-hash evidence remain open →
-  [migration notes](../design/agave-4.1-migration.md)
+  historical migration notes at `docs/design/agave-4.1-migration.md`
 
 ## 2026-07-18
 
@@ -131,7 +131,8 @@ commit can be pinned.
   25-line recovery export), advanced compatible direct dependencies, and passed
   249 locked tests, all-target check, clippy `-D warnings`, duplicate-tree audit,
   and both allocator release builds with no bm source changes; no host soak or
-  live fidelity claim → [migration notes](../design/agave-4.1-migration.md)
+  live fidelity claim; historical migration notes were recorded at
+  `docs/design/agave-4.1-migration.md`
 
 ## 2026-07-17
 

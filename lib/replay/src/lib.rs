@@ -1,5 +1,10 @@
 //! SVM-direct replay layer.
 
+pub(crate) type ReplayTransaction =
+    solana_runtime_transaction::runtime_transaction::RuntimeTransaction<
+        solana_transaction::sanitized::SanitizedTransaction,
+    >;
+
 pub mod bankhash;
 pub mod driver;
 pub mod feed;

@@ -17,12 +17,16 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_clock::Slot;
 use solana_entry::entry::{self, Entry, EntrySlice, EntryType, UnverifiedSignatures};
 use solana_hash::Hash;
+use solana_message::VersionedMessage;
+use solana_packet::PACKET_DATA_SIZE;
 use solana_pubkey::Pubkey;
 use solana_runtime_transaction::runtime_transaction::RuntimeTransaction;
-use solana_transaction::sanitized::{MessageHash, SanitizedTransaction};
+use solana_transaction::sanitized::MessageHash;
+use solana_transaction::versioned::TransactionVersion;
 use solana_transaction::versioned::sanitized::SanitizedVersionedTransaction;
 use thiserror::Error;
 
+use crate::ReplayTransaction;
 use crate::alt::StoreAddressLoader;
 use crate::driver::{EntryExec, ReplayDriver, SanitizeParams};
 use crate::locks::{EntryLocks, LockError, critical_path_dag_ns};
@@ -1925,15 +1929,16 @@ fn replay_slot(
     // Phase 1 — sanitize transactions and derive account locks after prepare_slot
     // populated the child SlotHashes needed for dynamic ALT loading.
     let mut votes = Vec::new();
-    let mut entry_txs: Vec<Vec<SanitizedTransaction>> = Vec::new();
+    let mut entry_txs: Vec<Vec<ReplayTransaction>> = Vec::new();
     let mut entry_locks: Vec<EntryLocks> = Vec::new();
     let mut unverified = Vec::new();
-    for entry in &entries {
+    for (entry_index, entry) in entries.iter().enumerate() {
         if entry.transactions.is_empty() {
             continue;
         }
         let sanitize_start = Instant::now();
-        let (txs, sigs) = sanitize_entry(entry, &address_loader, &sanitize, pool)?;
+        let entry_address_loader = address_loader.clone().with_entry_index(entry_index);
+        let (txs, sigs) = sanitize_entry(entry, &entry_address_loader, &sanitize, pool)?;
         profile.sanitize_verify_ns = profile
             .sanitize_verify_ns
             .saturating_add(elapsed_ns(sanitize_start));
@@ -2038,7 +2043,7 @@ struct ExecJob {
     /// The entry's index in slot order — its scheduler task id and its slot in
     /// `svm_ns_by_entry`.
     id: usize,
-    txs: Vec<SanitizedTransaction>,
+    txs: Vec<ReplayTransaction>,
 }
 
 /// A handler's result for one entry: the profile deltas from executing AND
@@ -2104,7 +2109,7 @@ fn execute_slot_dataflow(
     driver: &ReplayDriver,
     exec_env: &crate::driver::SlotExecEnv,
     exec_threads: usize,
-    entry_txs: Vec<Vec<SanitizedTransaction>>,
+    entry_txs: Vec<Vec<ReplayTransaction>>,
     entry_locks: &[EntryLocks],
     svm_ns_by_entry: &mut [u64],
     profile: &mut SlotProfile,
@@ -2237,7 +2242,7 @@ fn execute_and_commit_entry(
     driver: &ReplayDriver,
     exec_env: &crate::driver::SlotExecEnv,
     slot: Slot,
-    txs: &[SanitizedTransaction],
+    txs: &[ReplayTransaction],
 ) -> Result<EntryDone, OverlayError> {
     let exec = driver.execute_entry(exec_env, slot, txs)?;
     let (check_ns, svm_ns, load_ns, load_count, collect_ns) = (
@@ -2269,7 +2274,7 @@ fn execute_and_commit_entry(
 }
 
 fn collect_successful_votes(
-    txs: &[SanitizedTransaction],
+    txs: &[ReplayTransaction],
     exec: &EntryExec,
     out: &mut Vec<(Pubkey, Slot, Hash)>,
 ) {
@@ -2288,7 +2293,7 @@ fn collect_successful_votes(
 /// its lock contexts inside the scheduler for the later deschedule).
 fn dispatch_runnable(
     sched: &mut Scheduler,
-    payloads: &mut [Vec<SanitizedTransaction>],
+    payloads: &mut [Vec<ReplayTransaction>],
     job_tx: &Sender<ExecJob>,
 ) {
     while let Some(id) = sched.pop_runnable() {
@@ -2301,8 +2306,23 @@ fn dispatch_runnable(
 
 fn create_static_transaction(
     versioned_tx: solana_transaction::versioned::VersionedTransaction,
+    serialized_message: &[u8],
     sanitize: &SanitizeParams,
 ) -> Result<StaticTransaction, solana_transaction_error::TransactionError> {
+    if !sanitize.enable_tx_v1 && versioned_tx.version() == TransactionVersion::Number(1) {
+        return Err(solana_transaction_error::TransactionError::UnsupportedVersion);
+    }
+    let max_transaction_size = match versioned_tx.version() {
+        TransactionVersion::Number(1) if sanitize.enable_tx_v1 => {
+            solana_message::v1::MAX_TRANSACTION_SIZE
+        }
+        _ => PACKET_DATA_SIZE,
+    } as u64;
+    let size = wincode::serialized_size(&versioned_tx)
+        .map_err(|_| solana_transaction_error::TransactionError::SanitizeFailure)?;
+    if size > max_transaction_size {
+        return Err(solana_transaction_error::TransactionError::SanitizeFailure);
+    }
     if versioned_tx.message.instructions().len()
         > solana_transaction_context::MAX_INSTRUCTION_TRACE_LENGTH
     {
@@ -2322,7 +2342,7 @@ fn create_static_transaction(
     }
     RuntimeTransaction::<SanitizedVersionedTransaction>::try_from(
         SanitizedVersionedTransaction::try_from(versioned_tx)?,
-        MessageHash::Compute,
+        MessageHash::Precomputed(VersionedMessage::hash_raw_message(serialized_message)),
         None,
     )
 }
@@ -2338,7 +2358,7 @@ fn sanitize_entry(
     address_loader: &StoreAddressLoader,
     sanitize: &SanitizeParams,
     pool: &ThreadPool,
-) -> Result<(Vec<SanitizedTransaction>, UnverifiedSignatures), ReplayFeedError> {
+) -> Result<(Vec<ReplayTransaction>, UnverifiedSignatures), ReplayFeedError> {
     let num_txs = entry.transactions.len();
     let cloned = Entry {
         num_hashes: entry.num_hashes,
@@ -2349,12 +2369,23 @@ fn sanitize_entry(
         vec![cloned],
         num_txs,
         pool,
-        |versioned_tx, _serialized_message| {
-            RuntimeTransaction::<SanitizedTransaction>::try_from(
-                create_static_transaction(versioned_tx, sanitize)?,
+        |versioned_tx, serialized_message| {
+            let transaction_signature = versioned_tx.signatures.first().copied();
+            let result = ReplayTransaction::try_from(
+                create_static_transaction(versioned_tx, serialized_message, sanitize)?,
                 address_loader.clone(),
                 &sanitize.reserved_account_keys,
-            )
+            );
+            if let Err(error) = &result {
+                tracing::warn!(
+                    slot = address_loader.current_slot(),
+                    entry_index = ?address_loader.entry_index(),
+                    ?transaction_signature,
+                    ?error,
+                    "transaction sanitation failed"
+                );
+            }
+            result
         },
     )?;
 
@@ -2362,11 +2393,7 @@ fn sanitize_entry(
     for entry in validated.entries {
         match entry {
             EntryType::Transactions(transactions) => {
-                sanitized.extend(
-                    transactions
-                        .into_iter()
-                        .map(RuntimeTransaction::into_inner_transaction),
-                );
+                sanitized.extend(transactions);
             }
             EntryType::Tick(_hash) => {}
         }
@@ -2852,9 +2879,16 @@ mod tests {
     use bm_store::{AccountWrite, AccountsStore};
     use solana_clock::Clock;
     use solana_epoch_schedule::EpochSchedule;
+    use solana_instruction::Instruction;
+    use solana_keypair::Keypair;
+    use solana_message::{Message, v0, v1};
     use solana_pubkey::Pubkey;
     use solana_rent::Rent;
+    use solana_runtime_transaction::transaction_meta::TransactionMeta;
     use solana_sdk_ids::sysvar;
+    use solana_signer::Signer;
+    use solana_transaction::{Transaction, versioned::VersionedTransaction};
+    use solana_transaction_error::TransactionError;
 
     use crate::driver::{BankHashSeed, DriverSeed};
     use crate::overlay::{OverlayFlushWorker, OverlayStore};
@@ -3002,6 +3036,111 @@ mod tests {
             m.insert(Pubkey::new_from_array([i; 32]), 10);
         }
         (m, 100)
+    }
+
+    fn sanitize_params(enable_tx_v1: bool) -> SanitizeParams {
+        SanitizeParams {
+            reserved_account_keys: HashSet::new(),
+            enable_instruction_accounts_limit: true,
+            enable_tx_v1,
+        }
+    }
+
+    fn static_transaction(
+        tx: VersionedTransaction,
+        enable_tx_v1: bool,
+    ) -> Result<StaticTransaction, TransactionError> {
+        let serialized_message = tx.message.serialize();
+        create_static_transaction(tx, &serialized_message, &sanitize_params(enable_tx_v1))
+    }
+
+    fn signed_transactions_with_data(data_len: usize) -> [VersionedTransaction; 3] {
+        let payer = Keypair::new();
+        let blockhash = Hash::new_unique();
+        let instruction =
+            Instruction::new_with_bytes(Pubkey::new_unique(), &vec![0; data_len], vec![]);
+
+        let legacy_message =
+            Message::new(std::slice::from_ref(&instruction), Some(&payer.pubkey()));
+        let legacy =
+            VersionedTransaction::from(Transaction::new(&[&payer], legacy_message, blockhash));
+        let v0_message = v0::Message::try_compile(
+            &payer.pubkey(),
+            std::slice::from_ref(&instruction),
+            &[],
+            blockhash,
+        )
+        .unwrap();
+        let v0 =
+            VersionedTransaction::try_new(VersionedMessage::V0(v0_message), &[&payer]).unwrap();
+        let v1_message =
+            v1::Message::try_compile(&payer.pubkey(), &[instruction], blockhash).unwrap();
+        let v1 =
+            VersionedTransaction::try_new(VersionedMessage::V1(v1_message), &[&payer]).unwrap();
+        [legacy, v0, v1]
+    }
+
+    #[test]
+    fn transaction_v1_is_rejected_before_activation() {
+        let [_, _, v1] = signed_transactions_with_data(0);
+        assert_eq!(
+            static_transaction(v1, false).unwrap_err(),
+            TransactionError::UnsupportedVersion
+        );
+    }
+
+    #[test]
+    fn static_transaction_uses_supplied_message_hash_and_v1_configuration() {
+        let payer = Keypair::new();
+        let blockhash = Hash::new_unique();
+        let config = v1::TransactionConfig::empty()
+            .with_priority_fee(42)
+            .with_compute_unit_limit(123_456)
+            .with_loaded_accounts_data_size_limit(789_012)
+            .with_heap_size(65_536);
+        let message =
+            v1::Message::try_compile_with_config(&payer.pubkey(), &[], blockhash, config).unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V1(message), &[&payer]).unwrap();
+        let serialized_message = tx.message.serialize();
+        let expected_hash = VersionedMessage::hash_raw_message(&serialized_message);
+
+        let runtime =
+            create_static_transaction(tx, &serialized_message, &sanitize_params(true)).unwrap();
+        assert_eq!(runtime.message_hash(), &expected_hash);
+        let config = runtime
+            .transaction_configuration(&agave_feature_set::FeatureSet::all_enabled())
+            .unwrap();
+        assert_eq!(config.priority_fee_lamports, 42);
+        assert_eq!(config.compute_unit_limit, 123_456);
+        assert_eq!(config.loaded_accounts_data_size_limit, 789_012);
+        assert_eq!(config.updated_heap_bytes, 65_536);
+    }
+
+    #[test]
+    fn transaction_v1_size_limit_does_not_relax_legacy_or_v0() {
+        let [legacy, v0, v1] = signed_transactions_with_data(1_500);
+        for tx in [&legacy, &v0, &v1] {
+            let size = wincode::serialized_size(tx).unwrap();
+            assert!(size > PACKET_DATA_SIZE as u64);
+            assert!(size <= solana_message::v1::MAX_TRANSACTION_SIZE as u64);
+        }
+
+        assert_eq!(
+            static_transaction(legacy, true).unwrap_err(),
+            TransactionError::SanitizeFailure
+        );
+        assert_eq!(
+            static_transaction(v0, true).unwrap_err(),
+            TransactionError::SanitizeFailure
+        );
+        static_transaction(v1, true).expect("enabled v1 uses the 4096-byte limit");
+    }
+
+    #[test]
+    fn packet_sized_legacy_and_v0_remain_supported() {
+        let [legacy, v0, _] = signed_transactions_with_data(0);
+        static_transaction(legacy, false).expect("legacy transaction");
+        static_transaction(v0, false).expect("v0 transaction");
     }
     fn confirm(fc: &Mutex<ForkChoice>, slot: Slot, voters: u8) {
         let mut g = fc.lock().unwrap();

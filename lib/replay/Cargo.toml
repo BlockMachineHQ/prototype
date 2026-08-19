@@ -40,6 +40,7 @@ solana-last-restart-slot = { workspace = true }
 solana-message = { workspace = true }
 solana-nonce = { workspace = true }
 solana-nonce-account = { workspace = true }
+solana-packet = { workspace = true }
 solana-program-runtime = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-rent = { workspace = true }
@@ -76,6 +77,7 @@ rand = { workspace = true }
 rayon = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+wincode = { workspace = true }
 
 [dev-dependencies]
 # Local Collector for asserting fatal-path metric emission (Backlog #5) via

@@ -399,10 +399,8 @@ fn pending_feature_id() -> Pubkey {
 ///   GENERATED epoch 3),
 /// - `validator_admission_ticket` (SIMD-0357 → BLS/balance/nonzero admission
 ///   filter for reward + epoch-stakes snapshots; live V4 accounts are admitted
-///   while the full live stake cache remains unfiltered),
-/// - `stake_minimum_delegation_for_rewards` (the 0.5-SOL fixture delegation is
-///   excluded from both reward points and distribution).
-fn pending_gate_ids() -> [Pubkey; 8] {
+///   while the full live stake cache remains unfiltered).
+fn pending_gate_ids() -> [Pubkey; 7] {
     [
         pending_feature_id(),
         agave_feature_set::zk_token_sdk_enabled::id(),
@@ -411,7 +409,6 @@ fn pending_gate_ids() -> [Pubkey; 8] {
         agave_feature_set::upgrade_bpf_stake_program_to_v5::id(),
         agave_feature_set::custom_commission_collector::id(),
         agave_feature_set::validator_admission_ticket::id(),
-        agave_feature_set::stake_minimum_delegation_for_rewards::id(),
     ]
 }
 

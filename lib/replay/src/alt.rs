@@ -27,6 +27,7 @@ pub struct StoreAddressLoader {
     store: Arc<OverlayStore>,
     current_slot: Slot,
     slot_hashes: Arc<SlotHashes>,
+    entry_index: Option<usize>,
 }
 
 impl StoreAddressLoader {
@@ -35,7 +36,21 @@ impl StoreAddressLoader {
             store,
             current_slot,
             slot_hashes,
+            entry_index: None,
         }
+    }
+
+    pub fn with_entry_index(mut self, entry_index: usize) -> Self {
+        self.entry_index = Some(entry_index);
+        self
+    }
+
+    pub fn current_slot(&self) -> Slot {
+        self.current_slot
+    }
+
+    pub fn entry_index(&self) -> Option<usize> {
+        self.entry_index
     }
 
     fn load_lookup_into(
@@ -46,20 +61,55 @@ impl StoreAddressLoader {
         // A StoreError is FATAL — masking it as `LookupTableAccountNotFound`
         // would drop real ALT addresses and diverge; a genuinely absent table
         // is the legitimate not-found case.
-        let account = self
+        let (account, location) = self
             .store
-            .get(&lookup.account_key)
-            .unwrap_or_else(|e| panic!("fatal store error loading ALT {}: {e}", lookup.account_key))
-            .ok_or(AddressLoaderError::LookupTableAccountNotFound)?
-            .account;
+            .get_with_location(&lookup.account_key)
+            .unwrap_or_else(|e| {
+                panic!("fatal store error loading ALT {}: {e}", lookup.account_key)
+            });
+        let Some(account) = account else {
+            tracing::warn!(
+                slot = self.current_slot,
+                entry_index = ?self.entry_index,
+                lookup_table = %lookup.account_key,
+                ?location,
+                writable_indexes = ?lookup.writable_indexes,
+                readonly_indexes = ?lookup.readonly_indexes,
+                "ALT lookup account is not visible"
+            );
+            return Err(AddressLoaderError::LookupTableAccountNotFound);
+        };
+        let account_slot = account.slot;
+        let account = account.account;
 
         // agave checks the owner before deserializing (accounts.rs:117).
         if account.owner() != &address_lookup_table::id() {
+            tracing::warn!(
+                slot = self.current_slot,
+                entry_index = ?self.entry_index,
+                lookup_table = %lookup.account_key,
+                ?location,
+                account_slot,
+                owner = %account.owner(),
+                data_len = account.data().len(),
+                "ALT lookup account has invalid owner"
+            );
             return Err(AddressLoaderError::InvalidAccountOwner);
         }
 
-        let lookup_table = AddressLookupTable::deserialize(account.data())
-            .map_err(|_| AddressLoaderError::InvalidAccountData)?;
+        let lookup_table = AddressLookupTable::deserialize(account.data()).map_err(|error| {
+            tracing::warn!(
+                slot = self.current_slot,
+                entry_index = ?self.entry_index,
+                lookup_table = %lookup.account_key,
+                ?location,
+                account_slot,
+                data_len = account.data().len(),
+                ?error,
+                "ALT lookup account has invalid data"
+            );
+            AddressLoaderError::InvalidAccountData
+        })?;
 
         // agave 4.1 `load_lookup_table_addresses_into` shape
         // (accounts-db/src/accounts.rs:124-157): `lookup_iter` runs the same
@@ -72,14 +122,20 @@ impl StoreAddressLoader {
                 &lookup.writable_indexes,
                 &self.slot_hashes,
             )
-            .map_err(into_address_loader_error)?;
+            .map_err(|error| {
+                self.log_lookup_error(lookup, location, account_slot, &lookup_table, &error);
+                into_address_loader_error(error)
+            })?;
         let readonly_addresses = lookup_table
             .lookup_iter(
                 self.current_slot,
                 &lookup.readonly_indexes,
                 &self.slot_hashes,
             )
-            .map_err(into_address_loader_error)?;
+            .map_err(|error| {
+                self.log_lookup_error(lookup, location, account_slot, &lookup_table, &error);
+                into_address_loader_error(error)
+            })?;
 
         loaded.writable.reserve(lookup.writable_indexes.len());
         loaded.readonly.reserve(lookup.readonly_indexes.len());
@@ -87,17 +143,60 @@ impl StoreAddressLoader {
             loaded.writable.push(
                 address
                     .ok_or(AddressLookupError::InvalidLookupIndex)
-                    .map_err(into_address_loader_error)?,
+                    .map_err(|error| {
+                        self.log_lookup_error(
+                            lookup,
+                            location,
+                            account_slot,
+                            &lookup_table,
+                            &error,
+                        );
+                        into_address_loader_error(error)
+                    })?,
             );
         }
         for address in readonly_addresses {
             loaded.readonly.push(
                 address
                     .ok_or(AddressLookupError::InvalidLookupIndex)
-                    .map_err(into_address_loader_error)?,
+                    .map_err(|error| {
+                        self.log_lookup_error(
+                            lookup,
+                            location,
+                            account_slot,
+                            &lookup_table,
+                            &error,
+                        );
+                        into_address_loader_error(error)
+                    })?,
             );
         }
         Ok(())
+    }
+
+    fn log_lookup_error(
+        &self,
+        lookup: &MessageAddressTableLookup,
+        location: crate::overlay::OverlayAccountLocation,
+        account_slot: Slot,
+        table: &AddressLookupTable<'_>,
+        error: &AddressLookupError,
+    ) {
+        tracing::warn!(
+            slot = self.current_slot,
+            entry_index = ?self.entry_index,
+            lookup_table = %lookup.account_key,
+            ?location,
+            account_slot,
+            writable_indexes = ?lookup.writable_indexes,
+            readonly_indexes = ?lookup.readonly_indexes,
+            address_count = table.addresses.len(),
+            deactivation_slot = table.meta.deactivation_slot,
+            last_extended_slot = table.meta.last_extended_slot,
+            last_extended_slot_start_index = table.meta.last_extended_slot_start_index,
+            ?error,
+            "ALT address resolution failed"
+        );
     }
 }
 

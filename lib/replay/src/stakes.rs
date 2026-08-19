@@ -56,6 +56,46 @@ pub type ReplayVoteAccounts = HashMap<Pubkey, (u64, VoteAccount)>;
 pub type ReplayDelegatedStakes = HashMap<Pubkey, u64>;
 pub type ReplayStakesActivation = (StakeHistory, ReplayVoteAccounts, ReplayDelegatedStakes);
 
+#[inline]
+fn delegation_effective_stake(
+    delegation: &Delegation,
+    epoch: Epoch,
+    stake_history: &StakeHistory,
+    new_rate_activation_epoch: Option<Epoch>,
+    use_fixed_point_stake_math: bool,
+) -> u64 {
+    if use_fixed_point_stake_math {
+        delegation.stake_v2(epoch, stake_history, new_rate_activation_epoch)
+    } else {
+        #[allow(deprecated)]
+        delegation.stake(epoch, stake_history, new_rate_activation_epoch)
+    }
+}
+
+#[inline]
+fn delegation_activation_status(
+    delegation: &Delegation,
+    epoch: Epoch,
+    stake_history: &StakeHistory,
+    new_rate_activation_epoch: Option<Epoch>,
+    use_fixed_point_stake_math: bool,
+) -> StakeActivationStatus {
+    if use_fixed_point_stake_math {
+        delegation.stake_activating_and_deactivating_v2(
+            epoch,
+            stake_history,
+            new_rate_activation_epoch,
+        )
+    } else {
+        #[allow(deprecated)]
+        delegation.stake_activating_and_deactivating(
+            epoch,
+            stake_history,
+            new_rate_activation_epoch,
+        )
+    }
+}
+
 /// SIMD-0357 vote-account selection, ported from agave
 /// `VoteAccounts::clone_and_filter_for_vat` (vote/src/vote_account.rs:184-256).
 /// The returned snapshot feeds rewards and frozen `EpochStakes`; the live
@@ -184,7 +224,11 @@ struct CacheOverride {
 impl ReplayStakesCache {
     /// Restores Agave's runtime stake representation from the manifest's
     /// delegation-only serialization and the accounts visible at the snapshot.
-    pub fn from_seed<F>(seed: ReplayStakesSeed, load_account: F) -> Result<Self, ReplayStakesError>
+    pub fn from_seed<F>(
+        seed: ReplayStakesSeed,
+        use_fixed_point_stake_math: bool,
+        load_account: F,
+    ) -> Result<Self, ReplayStakesError>
     where
         F: Fn(&Pubkey) -> Option<AccountSharedData> + Sync,
     {
@@ -244,8 +288,13 @@ impl ReplayStakesCache {
             }
         }
 
-        let delegated_stakes =
-            calculate_delegated_stakes(stake_accounts.values(), epoch, &stake_history, None);
+        let delegated_stakes = calculate_delegated_stakes(
+            stake_accounts.values(),
+            epoch,
+            &stake_history,
+            None,
+            use_fixed_point_stake_math,
+        );
         Ok(Self {
             state: RwLock::new(ReplayStakes {
                 vote_accounts,
@@ -267,6 +316,7 @@ impl ReplayStakesCache {
         pubkey: &Pubkey,
         account: &AccountSharedData,
         new_rate_activation_epoch: Option<Epoch>,
+        use_fixed_point_stake_math: bool,
     ) {
         let owner = account.owner();
         if account.lamports() == 0 {
@@ -291,7 +341,11 @@ impl ReplayStakesCache {
                 {
                     state.exception_candidates.insert(*pubkey);
                 }
-                state.remove_stake_delegation(pubkey, new_rate_activation_epoch);
+                state.remove_stake_delegation(
+                    pubkey,
+                    new_rate_activation_epoch,
+                    use_fixed_point_stake_math,
+                );
             }
             return;
         }
@@ -326,9 +380,18 @@ impl ReplayStakesCache {
                 state.exception_candidates.insert(*pubkey);
             }
             if let Some(stake_account) = stake_account {
-                state.upsert_stake_delegation(*pubkey, stake_account, new_rate_activation_epoch);
+                state.upsert_stake_delegation(
+                    *pubkey,
+                    stake_account,
+                    new_rate_activation_epoch,
+                    use_fixed_point_stake_math,
+                );
             } else {
-                state.remove_stake_delegation(pubkey, new_rate_activation_epoch);
+                state.remove_stake_delegation(
+                    pubkey,
+                    new_rate_activation_epoch,
+                    use_fixed_point_stake_math,
+                );
             }
         } else {
             let mut state = self.write();
@@ -345,10 +408,19 @@ impl ReplayStakesCache {
     /// changed between vote/stake and an unrelated owner first) records an
     /// exception candidate at the live removal, so the checkpoint override
     /// repairs membership after this replay.
-    pub fn apply_tombstone(&self, pubkey: &Pubkey, new_rate_activation_epoch: Option<Epoch>) {
+    pub fn apply_tombstone(
+        &self,
+        pubkey: &Pubkey,
+        new_rate_activation_epoch: Option<Epoch>,
+        use_fixed_point_stake_math: bool,
+    ) {
         let mut state = self.write();
         state.vote_accounts.remove(pubkey);
-        state.remove_stake_delegation(pubkey, new_rate_activation_epoch);
+        state.remove_stake_delegation(
+            pubkey,
+            new_rate_activation_epoch,
+            use_fixed_point_stake_math,
+        );
     }
 
     /// Finishes the current epoch and computes the vote stake distribution for
@@ -357,19 +429,20 @@ impl ReplayStakesCache {
         &self,
         next_epoch: Epoch,
         new_rate_activation_epoch: Option<Epoch>,
+        use_fixed_point_stake_math: bool,
     ) -> ReplayStakesActivation {
         let state = self.read();
         let stake_accounts = state.stake_accounts.values().collect::<Vec<_>>();
         let stake_history_entry = stake_accounts
             .par_iter()
             .map(|stake_account| {
-                stake_account
-                    .delegation()
-                    .stake_activating_and_deactivating(
-                        state.epoch,
-                        &state.stake_history,
-                        new_rate_activation_epoch,
-                    )
+                delegation_activation_status(
+                    stake_account.delegation(),
+                    state.epoch,
+                    &state.stake_history,
+                    new_rate_activation_epoch,
+                    use_fixed_point_stake_math,
+                )
             })
             .reduce(StakeActivationStatus::default, std::ops::Add::add);
 
@@ -380,8 +453,13 @@ impl ReplayStakesCache {
             .par_iter()
             .fold(HashMap::new, |mut delegated_stakes, stake_account| {
                 let delegation = stake_account.delegation();
-                let effective_stake =
-                    delegation.stake(next_epoch, &stake_history, new_rate_activation_epoch);
+                let effective_stake = delegation_effective_stake(
+                    delegation,
+                    next_epoch,
+                    &stake_history,
+                    new_rate_activation_epoch,
+                    use_fixed_point_stake_math,
+                );
                 checked_add_to_map(
                     &mut delegated_stakes,
                     delegation.voter_pubkey,
@@ -418,13 +496,18 @@ impl ReplayStakesCache {
 
     /// Recomputes the mutation-accounting map after the active feature set is
     /// available, matching Agave's post-snapshot restore step.
-    pub fn refresh_delegated_stakes(&self, new_rate_activation_epoch: Option<Epoch>) {
+    pub fn refresh_delegated_stakes(
+        &self,
+        new_rate_activation_epoch: Option<Epoch>,
+        use_fixed_point_stake_math: bool,
+    ) {
         let mut state = self.write();
         state.delegated_stakes = calculate_delegated_stakes(
             state.stake_accounts.values(),
             state.epoch,
             &state.stake_history,
             new_rate_activation_epoch,
+            use_fixed_point_stake_math,
         );
     }
 
@@ -470,6 +553,7 @@ impl ReplayStakesCache {
         expected_epoch: Epoch,
         durable_stake_history: &StakeHistory,
         new_rate_activation_epoch: Option<Epoch>,
+        use_fixed_point_stake_math: bool,
     ) -> Result<(), String> {
         let checkpoint: ReplayStakesCheckpoint = bincode::deserialize(blob)
             .map_err(|error| format!("decode replay stakes checkpoint: {error}"))?;
@@ -523,7 +607,7 @@ impl ReplayStakesCache {
         }
         state.epoch = checkpoint.epoch;
         state.stake_history = checkpoint.stake_history;
-        state.rebuild_derived_stakes(new_rate_activation_epoch);
+        state.rebuild_derived_stakes(new_rate_activation_epoch, use_fixed_point_stake_math);
         Ok(())
     }
 
@@ -607,12 +691,17 @@ impl ReplayStakesCache {
 }
 
 impl ReplayStakes {
-    fn rebuild_derived_stakes(&mut self, new_rate_activation_epoch: Option<Epoch>) {
+    fn rebuild_derived_stakes(
+        &mut self,
+        new_rate_activation_epoch: Option<Epoch>,
+        use_fixed_point_stake_math: bool,
+    ) {
         self.delegated_stakes = calculate_delegated_stakes(
             self.stake_accounts.values(),
             self.epoch,
             &self.stake_history,
             new_rate_activation_epoch,
+            use_fixed_point_stake_math,
         );
         for (pubkey, (stake, _)) in &mut self.vote_accounts {
             *stake = self.delegated_stakes.get(pubkey).copied().unwrap_or(0);
@@ -634,10 +723,16 @@ impl ReplayStakes {
         pubkey: Pubkey,
         stake_account: CachedStakeAccount,
         new_rate_activation_epoch: Option<Epoch>,
+        use_fixed_point_stake_math: bool,
     ) {
         let delegation = *stake_account.delegation();
-        let effective_stake =
-            delegation.stake(self.epoch, &self.stake_history, new_rate_activation_epoch);
+        let effective_stake = delegation_effective_stake(
+            &delegation,
+            self.epoch,
+            &self.stake_history,
+            new_rate_activation_epoch,
+            use_fixed_point_stake_math,
+        );
         match self.stake_accounts.insert(pubkey, stake_account) {
             None => {
                 self.add_delegated_stake(delegation.voter_pubkey, effective_stake);
@@ -645,10 +740,12 @@ impl ReplayStakes {
             }
             Some(old_stake_account) => {
                 let old_delegation = *old_stake_account.delegation();
-                let old_effective_stake = old_delegation.stake(
+                let old_effective_stake = delegation_effective_stake(
+                    &old_delegation,
                     self.epoch,
                     &self.stake_history,
                     new_rate_activation_epoch,
+                    use_fixed_point_stake_math,
                 );
                 if delegation.voter_pubkey != old_delegation.voter_pubkey
                     || effective_stake != old_effective_stake
@@ -666,11 +763,17 @@ impl ReplayStakes {
         &mut self,
         pubkey: &Pubkey,
         new_rate_activation_epoch: Option<Epoch>,
+        use_fixed_point_stake_math: bool,
     ) {
         if let Some(stake_account) = self.stake_accounts.remove(pubkey) {
             let delegation = stake_account.delegation();
-            let effective_stake =
-                delegation.stake(self.epoch, &self.stake_history, new_rate_activation_epoch);
+            let effective_stake = delegation_effective_stake(
+                delegation,
+                self.epoch,
+                &self.stake_history,
+                new_rate_activation_epoch,
+                use_fixed_point_stake_math,
+            );
             self.sub_delegated_stake(&delegation.voter_pubkey, effective_stake);
             self.sub_vote_stake(&delegation.voter_pubkey, effective_stake);
         }
@@ -759,11 +862,18 @@ fn calculate_delegated_stakes<'a>(
     epoch: Epoch,
     stake_history: &StakeHistory,
     new_rate_activation_epoch: Option<Epoch>,
+    use_fixed_point_stake_math: bool,
 ) -> ReplayDelegatedStakes {
     let mut delegated_stakes = HashMap::new();
     for stake_account in stake_accounts {
         let delegation = stake_account.delegation();
-        let effective_stake = delegation.stake(epoch, stake_history, new_rate_activation_epoch);
+        let effective_stake = delegation_effective_stake(
+            delegation,
+            epoch,
+            stake_history,
+            new_rate_activation_epoch,
+            use_fixed_point_stake_math,
+        );
         if effective_stake != 0 {
             checked_add_to_map(
                 &mut delegated_stakes,
@@ -919,6 +1029,35 @@ mod tests {
         Delegation::new(&voter_pubkey, stake, Epoch::MAX)
     }
 
+    #[test]
+    fn stake_math_dispatch_selects_legacy_or_fixed_point_methods() {
+        let delegated_stake = 342_898_401_157_885_026;
+        let delegation = Delegation::new(&Pubkey::new_unique(), delegated_stake, 0);
+        let mut stake_history = StakeHistory::default();
+        stake_history.add(
+            0,
+            StakeHistoryEntry {
+                effective: 708_104_488_956_562_499,
+                activating: 2_426_138_261_763_124_479,
+                deactivating: 0,
+            },
+        );
+
+        let legacy = delegation_effective_stake(&delegation, 1, &stake_history, Some(0), false);
+        let fixed = delegation_effective_stake(&delegation, 1, &stake_history, Some(0), true);
+        assert_eq!(legacy, 9_007_199_253_579_466);
+        assert_eq!(fixed, 9_007_199_253_579_461);
+
+        let legacy_status =
+            delegation_activation_status(&delegation, 1, &stake_history, Some(0), false);
+        let fixed_status =
+            delegation_activation_status(&delegation, 1, &stake_history, Some(0), true);
+        assert_eq!(legacy_status.effective, legacy);
+        assert_eq!(fixed_status.effective, fixed);
+        assert_eq!(legacy_status.activating, delegated_stake - legacy);
+        assert_eq!(fixed_status.activating, delegated_stake - fixed);
+    }
+
     fn one_stake_fixture(
         stake: u64,
     ) -> (
@@ -948,7 +1087,7 @@ mod tests {
         seed: ReplayStakesSeed,
         accounts: &HashMap<Pubkey, AccountSharedData>,
     ) -> Result<ReplayStakesCache, ReplayStakesError> {
-        ReplayStakesCache::from_seed(seed, |pubkey| accounts.get(pubkey).cloned())
+        ReplayStakesCache::from_seed(seed, false, |pubkey| accounts.get(pubkey).cloned())
     }
 
     #[test]
@@ -1049,28 +1188,28 @@ mod tests {
 
         let mut zero_vote = accounts[&vote_pubkey].clone();
         zero_vote.set_lamports(0);
-        cache.check_and_store(&vote_pubkey, &zero_vote, None);
+        cache.check_and_store(&vote_pubkey, &zero_vote, None, false);
         assert_eq!(cache.vote_account_count(), 0);
         assert_eq!(cache.delegated_stakes()[&vote_pubkey], 42);
 
-        cache.check_and_store(&vote_pubkey, &accounts[&vote_pubkey], None);
+        cache.check_and_store(&vote_pubkey, &accounts[&vote_pubkey], None, false);
         assert_eq!(cache.current_effective_vote_stakes()[&vote_pubkey], 42);
 
         let mut zero_stake = accounts[&stake_pubkey].clone();
         zero_stake.set_lamports(0);
-        cache.check_and_store(&stake_pubkey, &zero_stake, None);
+        cache.check_and_store(&stake_pubkey, &zero_stake, None, false);
         assert_eq!(cache.stake_account_count(), 0);
         assert_eq!(cache.current_effective_vote_stakes()[&vote_pubkey], 0);
         assert!(!cache.delegated_stakes().contains_key(&vote_pubkey));
 
-        cache.check_and_store(&stake_pubkey, &accounts[&stake_pubkey], None);
+        cache.check_and_store(&stake_pubkey, &accounts[&stake_pubkey], None, false);
         let malformed_vote = AccountSharedData::new(1, 0, &solana_vote_program::id());
-        cache.check_and_store(&vote_pubkey, &malformed_vote, None);
+        cache.check_and_store(&vote_pubkey, &malformed_vote, None, false);
         assert_eq!(cache.vote_account_count(), 0);
 
         let malformed_stake =
             AccountSharedData::new(1, StakeStateV2::size_of(), &stake_program::id());
-        cache.check_and_store(&stake_pubkey, &malformed_stake, None);
+        cache.check_and_store(&stake_pubkey, &malformed_stake, None, false);
         assert_eq!(cache.stake_account_count(), 0);
         assert!(!cache.delegated_stakes().contains_key(&vote_pubkey));
     }
@@ -1087,7 +1226,7 @@ mod tests {
 
         let delegation_b = bootstrap_delegation(vote_b, 25);
         let redelegated_account = stake_account(delegation_b, 26);
-        cache.check_and_store(&stake_pubkey, &redelegated_account, None);
+        cache.check_and_store(&stake_pubkey, &redelegated_account, None, false);
 
         let effective = cache.current_effective_vote_stakes();
         assert_eq!(effective[&vote_a], 0);
@@ -1110,11 +1249,13 @@ mod tests {
             &vote_pubkey,
             &AccountSharedData::new(1, 0, &other_owner),
             None,
+            false,
         );
         cache.check_and_store(
             &stake_pubkey,
             &AccountSharedData::new(1, 0, &other_owner),
             None,
+            false,
         );
 
         // Agave 4.1.1 dispatches only on the replacement's owner and therefore
@@ -1165,7 +1306,7 @@ mod tests {
             .collect::<HashMap<_, _>>();
         let cache = load_cache(seed, &accounts).unwrap();
 
-        let (history, votes, delegated) = cache.calculate_activated_stake(1, None);
+        let (history, votes, delegated) = cache.calculate_activated_stake(1, None, false);
         assert_eq!(
             history.get(0),
             Some(&StakeHistoryEntry {
@@ -1180,7 +1321,7 @@ mod tests {
         assert_eq!(delegated[&warm_vote], 45);
         assert_eq!(delegated[&cool_vote], 35);
 
-        let (_, new_rate_votes, _) = cache.calculate_activated_stake(1, Some(1));
+        let (_, new_rate_votes, _) = cache.calculate_activated_stake(1, Some(1), false);
         assert_eq!(new_rate_votes[&warm_vote].0, 16);
         assert_eq!(new_rate_votes[&cool_vote].0, 64);
 
@@ -1189,7 +1330,7 @@ mod tests {
         assert_eq!(cache.current_effective_vote_stakes()[&warm_vote], 45);
         assert_eq!(cache.current_effective_vote_stakes()[&cool_vote], 35);
 
-        let (history, votes, delegated) = cache.calculate_activated_stake(2, None);
+        let (history, votes, delegated) = cache.calculate_activated_stake(2, None, false);
         assert_eq!(
             history.get(1),
             Some(&StakeHistoryEntry {
@@ -1212,13 +1353,14 @@ mod tests {
 
         let mut changed_stake = accounts[&stake_pubkey].clone();
         changed_stake.set_lamports(changed_stake.lamports() + 77);
-        uninterrupted.check_and_store(&stake_pubkey, &changed_stake, None);
+        uninterrupted.check_and_store(&stake_pubkey, &changed_stake, None, false);
         uninterrupted.check_and_store(
             &stake_pubkey,
             &AccountSharedData::new(1, 0, &solana_system_program::id()),
             None,
+            false,
         );
-        let (history, votes, delegated) = uninterrupted.calculate_activated_stake(5, None);
+        let (history, votes, delegated) = uninterrupted.calculate_activated_stake(5, None, false);
         uninterrupted.activate_epoch(5, history.clone(), votes, delegated);
         let blob = uninterrupted.checkpoint_blob(99);
 
@@ -1227,10 +1369,11 @@ mod tests {
             &stake_pubkey,
             &AccountSharedData::new(1, 0, &solana_system_program::id()),
             None,
+            false,
         );
         assert_ne!(restored.stake_accounts(), uninterrupted.stake_accounts());
         restored
-            .restore_checkpoint(&blob, 99, 5, &history, None)
+            .restore_checkpoint(&blob, 99, 5, &history, None, false)
             .unwrap();
 
         assert_eq!(restored.epoch(), uninterrupted.epoch());
@@ -1258,14 +1401,14 @@ mod tests {
         // then both pubkeys reused under an unrelated owner.
         let mut zero_stake = accounts[&stake_pubkey].clone();
         zero_stake.set_lamports(0);
-        uninterrupted.check_and_store(&stake_pubkey, &zero_stake, None);
+        uninterrupted.check_and_store(&stake_pubkey, &zero_stake, None, false);
         let malformed_vote = AccountSharedData::new(1, 0, &solana_vote_program::id());
-        uninterrupted.check_and_store(&vote_pubkey, &malformed_vote, None);
+        uninterrupted.check_and_store(&vote_pubkey, &malformed_vote, None, false);
         let other_owner = solana_system_program::id();
         let final_stake_image = AccountSharedData::new(5, 0, &other_owner);
         let final_vote_image = AccountSharedData::new(7, 0, &other_owner);
-        uninterrupted.check_and_store(&stake_pubkey, &final_stake_image, None);
-        uninterrupted.check_and_store(&vote_pubkey, &final_vote_image, None);
+        uninterrupted.check_and_store(&stake_pubkey, &final_stake_image, None, false);
+        uninterrupted.check_and_store(&vote_pubkey, &final_vote_image, None, false);
         assert_eq!(uninterrupted.vote_account_count(), 0);
         assert_eq!(uninterrupted.stake_account_count(), 0);
         let history = uninterrupted.history();
@@ -1274,12 +1417,12 @@ mod tests {
         // Restart: seed re-inserts both members; the final unrelated-owner
         // images do not evict them (agave quirk) — only the override repairs.
         let restored = load_cache(seed, &accounts).unwrap();
-        restored.check_and_store(&stake_pubkey, &final_stake_image, None);
-        restored.check_and_store(&vote_pubkey, &final_vote_image, None);
+        restored.check_and_store(&stake_pubkey, &final_stake_image, None, false);
+        restored.check_and_store(&vote_pubkey, &final_vote_image, None, false);
         assert_eq!(restored.vote_account_count(), 1);
         assert_eq!(restored.stake_account_count(), 1);
         restored
-            .restore_checkpoint(&blob, 99, 4, &history, None)
+            .restore_checkpoint(&blob, 99, 4, &history, None, false)
             .unwrap();
 
         assert_eq!(restored.vote_accounts(), uninterrupted.vote_accounts());
@@ -1299,13 +1442,13 @@ mod tests {
 
         assert!(
             cache
-                .restore_checkpoint(&blob, 8, 4, &history, None)
+                .restore_checkpoint(&blob, 8, 4, &history, None, false)
                 .unwrap_err()
                 .contains("slot")
         );
         assert!(
             cache
-                .restore_checkpoint(&blob, 7, 5, &history, None)
+                .restore_checkpoint(&blob, 7, 5, &history, None, false)
                 .unwrap_err()
                 .contains("epoch")
         );
@@ -1313,7 +1456,7 @@ mod tests {
         other_history.add(3, StakeHistoryEntry::default());
         assert!(
             cache
-                .restore_checkpoint(&blob, 7, 4, &other_history, None)
+                .restore_checkpoint(&blob, 7, 4, &other_history, None, false)
                 .unwrap_err()
                 .contains("StakeHistory")
         );
@@ -1323,7 +1466,7 @@ mod tests {
         let other = load_cache(other_seed, &accounts).unwrap();
         assert!(
             other
-                .restore_checkpoint(&blob, 7, 4, &history, None)
+                .restore_checkpoint(&blob, 7, 4, &history, None, false)
                 .unwrap_err()
                 .contains("fingerprint")
         );

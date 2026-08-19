@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 
 use solana_pubkey::Pubkey;
-use solana_transaction::sanitized::SanitizedTransaction;
+use solana_svm_transaction::svm_message::SVMMessage;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -54,20 +54,19 @@ impl EntryLocks {
     ///
     /// Transaction account keys are unique within a single message, so a
     /// conflict can only arise *across* the entry's transactions.
-    pub fn from_entry(
-        txs: &[SanitizedTransaction],
+    pub fn from_entry<T: SVMMessage>(
+        txs: &[T],
         relax_intrabatch_locks: bool,
     ) -> Result<Self, LockError> {
         let mut writes: HashSet<Pubkey> = HashSet::new();
         let mut reads: HashSet<Pubkey> = HashSet::new();
         for tx in txs {
-            let message = tx.message();
             // Pre-SIMD-83 only: reject an intra-entry conflict. Checked before
             // inserting this tx's keys so two reads of the same account across
             // transactions don't false-fire.
             if !relax_intrabatch_locks {
-                for (index, key) in message.account_keys().iter().enumerate() {
-                    if message.is_writable(index) {
+                for (index, key) in tx.account_keys().iter().enumerate() {
+                    if tx.is_writable(index) {
                         if writes.contains(key) || reads.contains(key) {
                             return Err(LockError::SelfConflict { pubkey: *key });
                         }
@@ -76,8 +75,8 @@ impl EntryLocks {
                     }
                 }
             }
-            for (index, key) in message.account_keys().iter().enumerate() {
-                if message.is_writable(index) {
+            for (index, key) in tx.account_keys().iter().enumerate() {
+                if tx.is_writable(index) {
                     writes.insert(*key);
                 } else {
                     reads.insert(*key);

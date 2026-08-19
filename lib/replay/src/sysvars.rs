@@ -1,5 +1,4 @@
-//! Per-slot sysvar synthesis, byte-exact to agave (ported at `v4.0.0-beta.7`,
-//! running baseline 4.1.1 — soak-validated `mismatched=0`).
+//! Per-slot sysvar synthesis, byte-exact to Agave 4.2.1.
 //!
 //! A bank rewrites a small set of sysvar accounts as it crosses each slot
 //! boundary, and those rewritten accounts are part of the slot's
@@ -53,8 +52,8 @@ use crate::timestamp::{
 
 /// `solana_sysvar`'s golden `SysvarSerialize::size_of` overrides — the data
 /// length agave always allocates for each, zero-padding past the live bytes.
-const SLOT_HASHES_LEN: usize = 20_488;
-const SLOT_HISTORY_LEN: usize = 131_097;
+const SLOT_HASHES_LEN: usize = solana_slot_hashes::SIZE;
+const SLOT_HISTORY_LEN: usize = solana_slot_history::SIZE;
 /// Clock has no `size_of` override; its serialized length is constant (40).
 const CLOCK_LEN: usize = 40;
 /// RecentBlockhashes golden `size_of`: `8` (vec len) + `MAX_RECENT_BLOCKHASHES`
@@ -144,9 +143,9 @@ impl SlotSysvars {
         self.update_clock(slot, parent_slot, recent_timestamps, epoch_stakes);
 
         let clock_account = sysvar_account(&self.clock_account, &self.clock, CLOCK_LEN, rent);
-        let slot_hashes_account = sysvar_account(
+        let slot_hashes_account = sysvar_account_from_bytes(
             &self.slot_hashes_account,
-            &self.slot_hashes,
+            &wincode::serialize(&self.slot_hashes).expect("serialize SlotHashes"),
             SLOT_HASHES_LEN,
             rent,
         );
@@ -168,9 +167,9 @@ impl SlotSysvars {
         rent: &Rent,
     ) -> Vec<(Pubkey, AccountSharedData)> {
         self.slot_history.add(slot);
-        let slot_history_account = sysvar_account(
+        let slot_history_account = sysvar_account_from_bytes(
             &self.slot_history_account,
-            &self.slot_history,
+            &wincode::serialize(&self.slot_history).expect("serialize SlotHistory"),
             SLOT_HISTORY_LEN,
             rent,
         );
@@ -454,7 +453,7 @@ mod tests {
         // SlotHashes data is always the golden length, zero-padded.
         assert_eq!(writes[0].0, sysvar::slot_hashes::id());
         assert_eq!(writes[0].1.data().len(), SLOT_HASHES_LEN);
-        let slot_hashes: SlotHashes = bincode::deserialize(writes[0].1.data()).unwrap();
+        let slot_hashes: SlotHashes = wincode::deserialize(writes[0].1.data()).unwrap();
         assert_eq!(slot_hashes.slot_hashes()[0], (slot - 1, parent_hash));
         // Owner is the sysvar program, rent-exempt.
         assert_eq!(writes[0].1.owner(), &sysvar::id());
@@ -513,7 +512,7 @@ mod tests {
         // SlotHistory marks the slot present, padded to the golden length.
         assert_eq!(writes[0].0, sysvar::slot_history::id());
         assert_eq!(writes[0].1.data().len(), SLOT_HISTORY_LEN);
-        let history: SlotHistory = bincode::deserialize(writes[0].1.data()).unwrap();
+        let history: SlotHistory = wincode::deserialize(writes[0].1.data()).unwrap();
         assert_eq!(history.check(slot), solana_slot_history::Check::Found);
 
         // RecentBlockhashes prepends this slot's blockhash newest-first, padded.
