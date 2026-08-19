@@ -150,6 +150,19 @@ run — and does not start its clock.
   the dirty 2026-08-16 store, firewall changes, merging `snapshot-peer`, and
   initiating further P0 work from D1.
 
+**Completed 2026-08-19: A1-peer diagnostic stopped on disk projection.** The
+run launched per the record above, validated pinned A1 discovery (single
+candidate, deterministic pair, ~150 MB/s) and live F1 ingress, then was
+stopped by the recorded disk-projection stop condition at 10:49:34 UTC during
+the full-snapshot streaming extract. A fresh mainnet extract needs
+~550–600 GiB (~5× compressed size); the retained dirty 2026-08-16 store
+(526 GiB at `/home/bm/.blockmachine`) plus the preserved 318 GiB partial leave
+only 92 GiB free. Every future fresh-snapshot bootstrap on D1 is blocked until
+the operator decides on disposal of the partial and/or the dirty store;
+retention versus disposal of the dirty store is an operator decision. The
+partial at `/home/bm/runs/a1-dev-20260819` must not be reopened. See the
+[terminal report](docs/reports/2026-08-19-d1-a1-peer-diagnostic-stopped.md).
+
 Approval for D1 writes or other state-changing work must name the outcome, exact
 branch/revision, allowed files/subsystems, commands or scripts, input and snapshot
 sources, duration/resource bounds, validation evidence, exclusions, and stop

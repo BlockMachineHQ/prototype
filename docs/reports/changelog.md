@@ -10,6 +10,17 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-08-19
+
+- **D1 A1-peer diagnostic stopped on disk projection** — pinned A1 discovery
+  and live F1 ingress validated on the Agave 4.2.1 base (`snapshot-peer @
+  201923a`, binary `98dd013b…`); the run hit the recorded disk stop condition
+  during the streaming extract: a fresh mainnet extract needs ~550–600 GiB and
+  cannot coexist with the retained 526-GiB dirty 2026-08-16 store on the
+  1007-GiB disk; future D1 fresh bootstraps are blocked pending an operator
+  disk decision →
+  [terminal report](2026-08-19-d1-a1-peer-diagnostic-stopped.md)
+
 ## 2026-08-16
 
 - **Promoted host-observed failures into the ordered fix queue** — recurrent ALT
