@@ -6,13 +6,14 @@ routing live in `CLAUDE.md`; runtime mechanisms live in Rust code. Immutable
 runtime evidence lives in `docs/reports/`, indexed by
 `docs/reports/changelog.md`.
 
-**Last updated:** 2026-08-18.
+**Last updated:** 2026-08-19.
 
 ## Branches
 
 | Branch | Role | State |
 |---|---|---|
-| `agave-4.2.1` | Current migration and acceptance line | Branched from accepted base `v0.1-cleanup @ c2b3a38`; migrate bm to pinned Agave 4.2.1, then clear the tracked runtime blockers against that base and run the D1 48-hour acceptance gate. |
+| `snapshot-peer` | D1 A1-peer diagnostic candidate | `agave-4.2.1 @ 9069f8c` plus minimal `--snapshot-peer`/`--snapshot-peer-only` pinned discovery (`201923a`); pushed; full local gate green (284 tests). Unmerged pending direct-peer and ordinary-gossip bootstrap tests. |
+| `agave-4.2.1` | Current migration and acceptance line | Branched from accepted base `v0.1-cleanup @ c2b3a38`; migration to pinned Agave 4.2.1 committed (`9069f8c`) and pushed; local gate green (277 tests). D1 acceptance soak remains open. |
 | `v0.1-cleanup` | Accepted migration base | Infrastructure ownership split from the product repository at `c2b3a38`; accepted by the operator as the base for `agave-4.2.1`. |
 | `v0.1` | Maintained integration line | Reconstructed from the complete Tower-era epoch implementation, schema-v9 store fixes, and schema-v10 clean-shutdown persistence. Local Cargo gates pass; D1 runtime acceptance remains open. |
 | `main`, `wip`, `wip-fast`, `wip-frontier`, `wip-next`, `ops/*` | Historical/reference lines | Untouched. No branch was reset, deleted, renamed, or rewritten during the v0.1 reconstruction. |
@@ -102,6 +103,52 @@ accepted the current `v0.1-cleanup @ c2b3a38` base, authorized creation of
   restart, dirty-state recovery, branch promotion, merging, and acceptance-box
   closure without evidence and a separate operator decision.
 
+**Concretized 2026-08-19: bounded A1-peer diagnostic run (D1 phase record).**
+Concretizes the active 2026-08-18 authorization (prerequisite inspection, build
+preparation, build, bounded diagnostics, fresh-state tests) for the first
+state-changing D1 phase; the operator approved this phase in the 2026-08-19
+session. This is a bounded diagnostic dev run — **not** the 48-hour acceptance
+run — and does not start its clock.
+
+- **Outcome:** fresh D1 bootstrap with snapshot discovery pinned to A1, replay
+  of F1-forwarded mainnet shreds on the Agave 4.2.1 base for up to four hours,
+  first exact oracle matches with full computed/matched/unreconciled/pending
+  accounting, and P0-1 ALT fatal context if the missing/inactive-ALT fatal
+  recurs.
+- **Candidate revision:** `snapshot-peer @ 817aaa1` (`agave-4.2.1 @ 9069f8c` +
+  pinned-peer flags `201923a` + this record), pushed to origin; record the
+  built binary SHA-256 in the report.
+- **Source on D1:** `git archive 201923a` uploaded to `/home/bm/src/bm-201923a/`
+  (source only — no secrets, no `target/`, no `.git`); Rust 1.96.1 installed
+  via rustup under `/home/bm/.rustup`; `cargo build -p bm --release --locked`.
+- **Snapshot input:** pinned peer
+  `8vBnxc1L8wezQ2vs8V2tuZ1ZhZeLSiiHMNxD8ZQdfDUv@152.53.162.73:8897` with
+  `--snapshot-peer-only` (fail closed; no gossip-discovery fallback). A1's RPC
+  8897 already admits D1 `152.53.86.48` (bm-infra `rpcSourceIpv4s`).
+- **Shred input:** F1 Jito fanout to D1 UDP `152.53.86.48:8001`
+  (`--ingress jito`); gossip UDP 8002; repair UDP 9001. Verify F1 forwarding is
+  live before launch; historical availability is not readiness.
+- **Fresh paths:** `/home/bm/runs/a1-dev-20260819/{ledger,shreds,snapshots}`,
+  log `/home/bm/logs/a1-dev-201923a.log`, tmux session `a1-dev-201923a`. The
+  dirty 2026-08-16 store is not reopened, moved, or deleted.
+- **Run envelope** (2026-08-16 observed-safe profile): `--fresh-snapshot
+  --shred-ram-slots 4096 --shred-ram-bytes 4294967296 --read-cache-bytes
+  8589934592 --repair-port 9001 --gossip-host 0.0.0.0:8002 --metrics-bind
+  0.0.0.0:9100`; no watchdog, no restart.
+- **Bounds:** ≤ 4 h wall clock from process start; expected peak RSS ≤ 24 GB
+  (31 GiB, no swap); before build, verify free disk covers a fresh extract
+  (hundreds of GB) plus 10% headroom — abort if not.
+- **Evidence:** tmux pane + log file, terminal metric flush (computed/matched/
+  pending/mismatched, any ALT fatal context), binary SHA-256, F1-Alloy Grafana
+  series.
+- **Stop conditions:** process exit (any status), OOM, fatal, reconciled
+  mismatch, prefetch fault, store/flush error, disk-projection breach, the 4 h
+  bound, or operator stop. On any stop: leave stopped, preserve the store
+  (no reopen), classify, and write a dated report.
+- **Exclusions:** starting the acceptance clock, reopening any store, touching
+  the dirty 2026-08-16 store, firewall changes, merging `snapshot-peer`, and
+  initiating further P0 work from D1.
+
 Approval for D1 writes or other state-changing work must name the outcome, exact
 branch/revision, allowed files/subsystems, commands or scripts, input and snapshot
 sources, duration/resource bounds, validation evidence, exclusions, and stop
@@ -109,16 +156,23 @@ conditions. Authorization for one action does not imply another.
 
 ## Now
 
-The current line is `agave-4.2.1`, branched at `c2b3a38`. Research and the
+The current line is `agave-4.2.1`, branched at `c2b3a38` and committed at
+`9069f8c` (pushed). Research and the
 implementation sequence are recorded in
 [`docs/design/agave-4.2.1-migration.md`](docs/design/agave-4.2.1-migration.md).
-The working tree now resolves Agave 4.2.1 from the minimal recovery fork
+The tree resolves Agave 4.2.1 from the minimal recovery fork
 `3e516432e5d4029c16ee88c59a9bda02e997cb5a`. The fork is upstream
 `v4.2.1 @ c4b48df` plus only the 25-line Bank-free `shred::recover` export.
 
-The migrated local suite passes 276 tests: 25 bm, 2 metrics, 123 replay, 62
-shred, 24 snapshot, and 40 store. The workspace test build and `bm` check also
-pass. Implemented 4.2.1 deltas include transaction-v1 metadata/configuration and
+The migrated local suite passes 277 tests: 25 bm, 2 metrics, 124 replay, 62
+shred, 24 snapshot, and 40 store (the 2026-08-18 note undercounted replay by
+one); the full
+release gate (tests, all-target check, clippy `-D warnings`, release build)
+passed on 2026-08-19. Branch `snapshot-peer @ 201923a` adds
+`--snapshot-peer`/`--snapshot-peer-only` pinned discovery and passes 284 tests
+(30 bm, 26 snapshot);
+it is the D1 A1-peer diagnostic candidate under the concretized phase record
+above. Implemented 4.2.1 deltas include transaction-v1 metadata/configuration and
 size gating, touched-account writeback, priority-only fee distribution, relaxed
 legacy fee deposits, removed reward minimum filtering, feature-gated fixed-point
 stake math, the 6960 rent safeguard, stake-v5.1 migration, and explicit wincode
