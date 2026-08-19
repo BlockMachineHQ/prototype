@@ -163,6 +163,32 @@ retention versus disposal of the dirty store is an operator decision. The
 partial at `/home/bm/runs/a1-dev-20260819` must not be reopened. See the
 [terminal report](docs/reports/2026-08-19-d1-a1-peer-diagnostic-stopped.md).
 
+**Authorized + concretized 2026-08-19 (second session decision): disk cleanup
+and diagnostic relaunch.** The operator answered the three decisions in the
+terminal report: dispose of both stores and relaunch on D1.
+
+- **Outcome:** free the disk, then rerun the bounded A1-peer diagnostic under
+  the same envelope, bounds, evidence plan, and stop conditions as the
+  concretized record above.
+- **Deletion scope (exact):** `rm -rf /home/bm/runs/a1-dev-20260819` (this
+  run's 318-GiB partial) and `rm -rf /home/bm/.blockmachine` (the 526-GiB
+  dirty 2026-08-16 store, never reopenable; its evidentiary value is captured
+  in the 2026-08-16 reports and the 2026-08-19 terminal report). No other path
+  is touched; logs under `/home/bm/logs` and the dead tmux pane
+  `v01-temp-d47a663` are retained.
+- **Candidate/binary:** unchanged (`snapshot-peer` code `201923a`, binary
+  `98dd013b…`, already built on D1).
+- **Relaunch:** same fresh paths, same pinned A1 peer, same flags, tmux
+  `a1-dev-201923a`; ≤ 4 h wall clock from process start.
+- **Expected disk:** after cleanup ~850 GiB free; peak extract use
+  ~550–600 GiB leaves ≥ 250 GiB headroom.
+- **Stop conditions:** unchanged from the record above (process exit, OOM,
+  fatal, reconciled mismatch, prefetch fault, store/flush error,
+  disk-projection breach, 4 h bound, operator stop) — leave stopped, preserve
+  the store, classify, dated report.
+- **Exclusions:** acceptance-clock start, store reopen, firewall changes,
+  merging `snapshot-peer`, further P0 work from D1.
+
 Approval for D1 writes or other state-changing work must name the outcome, exact
 branch/revision, allowed files/subsystems, commands or scripts, input and snapshot
 sources, duration/resource bounds, validation evidence, exclusions, and stop
