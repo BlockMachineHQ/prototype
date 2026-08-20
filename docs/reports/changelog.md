@@ -12,6 +12,12 @@ commit can be pinned.
 
 ## 2026-08-19
 
+- **D1 A1-peer bootstrap completed, then replay fail-closed on active slot-time
+  reduction** — the pinned A1 path streamed and indexed the current full plus
+  incremental snapshot, but `reduce_slot_time_to_350ms` was active at epoch
+  1019 / slot `440208000`; bm correctly refused replay because historical
+  slot-parameter parity is not implemented →
+  [terminal report](2026-08-19-d1-slot-time-guard-halt.md)
 - **D1 A1-peer diagnostic stopped on disk projection** — pinned A1 discovery
   and live F1 ingress validated on the Agave 4.2.1 base (`snapshot-peer @
   201923a`, binary `98dd013b…`); the run hit the recorded disk stop condition

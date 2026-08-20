@@ -12,7 +12,7 @@ runtime evidence lives in `docs/reports/`, indexed by
 
 | Branch | Role | State |
 |---|---|---|
-| `snapshot-peer` | D1 A1-peer diagnostic candidate | `agave-4.2.1 @ 9069f8c` plus minimal `--snapshot-peer`/`--snapshot-peer-only` pinned discovery (`201923a`); pushed; full local gate green (284 tests). Unmerged pending direct-peer and ordinary-gossip bootstrap tests. |
+| `snapshot-peer` | D1 A1-peer diagnostic candidate | `agave-4.2.1 @ 9069f8c` plus minimal `--snapshot-peer`/`--snapshot-peer-only` pinned discovery (`201923a`); pushed; full local gate green (284 tests). Operator approved merge; merge remains pending execution. |
 | `agave-4.2.1` | Current migration and acceptance line | Branched from accepted base `v0.1-cleanup @ c2b3a38`; migration to pinned Agave 4.2.1 committed (`9069f8c`) and pushed; local gate green (277 tests). D1 acceptance soak remains open. |
 | `v0.1-cleanup` | Accepted migration base | Infrastructure ownership split from the product repository at `c2b3a38`; accepted by the operator as the base for `agave-4.2.1`. |
 | `v0.1` | Maintained integration line | Reconstructed from the complete Tower-era epoch implementation, schema-v9 store fixes, and schema-v10 clean-shutdown persistence. Local Cargo gates pass; D1 runtime acceptance remains open. |
@@ -189,6 +189,23 @@ terminal report: dispose of both stores and relaunch on D1.
 - **Exclusions:** acceptance-clock start, store reopen, firewall changes,
   merging `snapshot-peer`, further P0 work from D1.
 
+**Completed 2026-08-19: A1-peer diagnostic reached bootstrap, then halted by
+the slot-time guard.** After cleanup, the relaunch streamed and indexed A1's
+current full and incremental snapshots, opened a complete store at slot
+`440252343`, restored the manifest stake cache with zero fallbacks, and
+confirmed live F1 ingress. Replay-driver construction then stopped at
+`driver.rs:731` because `reduce_slot_time_to_350ms` was active at slot
+`440208000`, the epoch-1019 boundary. The process exited without restart and
+without replay or store mutation. The complete extracted store remains stopped
+and retained at `/home/bm/runs/a1-dev-20260819` until the post-port relaunch.
+See the [guard-halt report](docs/reports/2026-08-19-d1-slot-time-guard-halt.md).
+
+**Operator queue decision 2026-08-19:** promote historical slot-time parameter
+parity to the head of the fix queue. This is a planning decision, not an
+implementation authorization in this docs-only batch. The ALT reproduction,
+other P0 reruns, and the acceptance soak remain blocked until current-mainnet
+replay is supported.
+
 Approval for D1 writes or other state-changing work must name the outcome, exact
 branch/revision, allowed files/subsystems, commands or scripts, input and snapshot
 sources, duration/resource bounds, validation evidence, exclusions, and stop
@@ -217,6 +234,13 @@ size gating, touched-account writeback, priority-only fee distribution, relaxed
 legacy fee deposits, removed reward minimum filtering, feature-gated fixed-point
 stake math, the 6960 rent safeguard, stake-v5.1 migration, and explicit wincode
 SlotHashes/SlotHistory handling.
+
+Current mainnet replay is blocked by the now-active `reduce_slot_time_to_350ms`
+feature, activated at slot `440208000` (epoch 1019 boundary). The startup guard
+correctly refuses to replay until historical slot-parameter behavior is ported;
+the other checked 4.2.1 feature gates remained inactive at snapshot slot
+`440252343`. The complete A1 bootstrap and guard-halt evidence is recorded in
+the 2026-08-19 terminal reports.
 
 At mainnet finalized slot `440041338` on 2026-08-18, the public RPC returned no
 accounts for the queried 4.2.1 SIMD-0392, rekeyed custom-commission, stake-v5.1,
@@ -275,13 +299,20 @@ earlier [live throughput analysis](docs/reports/2026-08-16-v01-d1-temporary-repl
 
 ## Priority Fix Queue
 
-The active order is: establish and locally validate the Agave 4.2.1 base, then
-clear the observed blockers that can fail the acceptance gate, then run the D1
-gate. The items below remain the post-base observed-failure order. They are not
-implicitly fixed or closed by changing dependencies.
+The active order is: port historical slot-time parameter behavior so current
+mainnet can replay, then clear the observed blockers that can fail the
+acceptance gate, then run the D1 gate. The items below are planning decisions,
+not authorization to implement or run D1 work.
 
 ### Priority 0 - before another unattended run
 
+0. [ ] **Port historical slot-time parameter behavior.** Derive the effective
+   slot-time history from feature activation state and reproduce the 350 ms
+   transition at slot `440208000`, including timestamp/Clock behavior,
+   inflation, rewards, PoH-related state, and execution limits. Add pre/post-
+   boundary vectors and epoch-boundary restart coverage, then replace the broad
+   startup halt with a precise fail-closed condition for unavailable history.
+   Evidence: [D1 guard-halt report](docs/reports/2026-08-19-d1-slot-time-guard-halt.md).
 1. [ ] **Classify and fix the recurrent missing/inactive-ALT fatal.** Permanently
    record slot/entry/transaction/signature/table context, physical absence versus
    inactivity, tier presence, ALT metadata, and ALT-program transaction outcomes;
