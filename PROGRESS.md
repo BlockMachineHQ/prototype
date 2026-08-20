@@ -12,8 +12,7 @@ runtime evidence lives in `docs/reports/`, indexed by
 
 | Branch | Role | State |
 |---|---|---|
-| `snapshot-peer` | D1 A1-peer diagnostic candidate | `agave-4.2.1 @ 9069f8c` plus minimal `--snapshot-peer`/`--snapshot-peer-only` pinned discovery (`201923a`); pushed; full local gate green (284 tests). Operator approved merge; merge remains pending execution. |
-| `agave-4.2.1` | Current migration and acceptance line | Branched from accepted base `v0.1-cleanup @ c2b3a38`; migration to pinned Agave 4.2.1 committed (`9069f8c`) and pushed; local gate green (277 tests). D1 acceptance soak remains open. |
+| `agave-4.2.1` | Current migration and acceptance line | Branched from accepted base `v0.1-cleanup @ c2b3a38`; migration committed (`9069f8c`) and pinned snapshot-peer support merged at `b37dce5`; pushed; local gate green (284 tests). D1 acceptance soak remains open. |
 | `v0.1-cleanup` | Accepted migration base | Infrastructure ownership split from the product repository at `c2b3a38`; accepted by the operator as the base for `agave-4.2.1`. |
 | `v0.1` | Maintained integration line | Reconstructed from the complete Tower-era epoch implementation, schema-v9 store fixes, and schema-v10 clean-shutdown persistence. Local Cargo gates pass; D1 runtime acceptance remains open. |
 | `main`, `wip`, `wip-fast`, `wip-frontier`, `wip-next`, `ops/*` | Historical/reference lines | Untouched. No branch was reset, deleted, renamed, or rewritten during the v0.1 reconstruction. |
@@ -225,11 +224,10 @@ The migrated local suite passes 277 tests: 25 bm, 2 metrics, 124 replay, 62
 shred, 24 snapshot, and 40 store (the 2026-08-18 note undercounted replay by
 one); the full
 release gate (tests, all-target check, clippy `-D warnings`, release build)
-passed on 2026-08-19. Branch `snapshot-peer @ 201923a` adds
+passed on 2026-08-19. The merged `agave-4.2.1` line includes
 `--snapshot-peer`/`--snapshot-peer-only` pinned discovery and passes 284 tests
-(30 bm, 26 snapshot);
-it is the D1 A1-peer diagnostic candidate under the concretized phase record
-above. Implemented 4.2.1 deltas include transaction-v1 metadata/configuration and
+(30 bm, 26 snapshot); its live A1 bootstrap evidence is recorded below.
+Implemented 4.2.1 deltas include transaction-v1 metadata/configuration and
 size gating, touched-account writeback, priority-only fee distribution, relaxed
 legacy fee deposits, removed reward minimum filtering, feature-gated fixed-point
 stake math, the 6960 rent safeguard, stake-v5.1 migration, and explicit wincode
