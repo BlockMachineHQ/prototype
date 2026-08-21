@@ -214,8 +214,14 @@ operator approved this exact phase in the current session and confirmed that F1
 forwarding is live. It replaces the impossible retained-store rerun above; only
 the listed state-changing commands and effects are authorized.
 
+**Amended before execution:** the operator reported A1 down and authorized bm's
+ordinary gossip snapshot selection instead. No D1 write had occurred. The launch
+therefore uses the default mainnet gossip entrypoints with no `--snapshot-peer`
+or `--snapshot-peer-only`; the selected RPC endpoint and full/incremental
+identities must be recorded from the run.
+
 - **Outcome:** build the locally green slot-time + ALT diagnostic candidate,
-  obtain a fresh pinned-A1 mainnet snapshot, replay F1-forwarded shreds for at
+  obtain a fresh gossip-selected mainnet snapshot, replay F1-forwarded shreds for at
   most four hours, seek exact oracle matches and the live 350 ms effective
   boundary, and preserve any ALT/stall/memory terminal evidence. This is not the
   48-hour acceptance run and does not start its clock.
@@ -249,13 +255,14 @@ the listed state-changing commands and effects are authorized.
   signal is allowed.
 
   ```text
-  make d1-start RUN=slot-port-7c23792 BM_SESSION=bm-slot-port-7c23792 BM_FLAGS='--fresh-snapshot --ingress jito --snapshot-peer 8vBnxc1L8wezQ2vs8V2tuZ1ZhZeLSiiHMNxD8ZQdfDUv@152.53.162.73:8897 --snapshot-peer-only --ledger-dir /home/bm/bm/slot-port-7c23792/store/ledger --snapshot-archives-dir /home/bm/bm/slot-port-7c23792/store/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --shred-ram-slots 4096 --shred-ram-bytes 4294967296 --read-cache-bytes 8589934592'
+  make d1-start RUN=slot-port-7c23792 BM_SESSION=bm-slot-port-7c23792 BM_FLAGS='--fresh-snapshot --ingress jito --ledger-dir /home/bm/bm/slot-port-7c23792/store/ledger --snapshot-archives-dir /home/bm/bm/slot-port-7c23792/store/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --shred-ram-slots 4096 --shred-ram-bytes 4294967296 --read-cache-bytes 8589934592'
   make d1-stop RUN=slot-port-7c23792 BM_SESSION=bm-slot-port-7c23792
   ```
 
-- **Inputs/network:** A1 is exactly
-  `8vBnxc1L8wezQ2vs8V2tuZ1ZhZeLSiiHMNxD8ZQdfDUv@152.53.162.73:8897`, fail
-  closed with no gossip fallback; record the selected full/incremental identities.
+- **Inputs/network:** snapshot discovery uses bm's default mainnet entrypoints
+  (`34.83.231.102:8001`, `67.213.115.9:8001`, and `64.130.33.184:8001`) and the
+  existing consensus-pair selection; record the selected RPC endpoint and exact
+  full/incremental identities before relying on the transfer. A1 is not used.
   F1 is expected source `159.195.49.63` forwarding Jito UDP to D1
   `152.53.86.48:8001`; current forwarding confirmation is a launch prerequisite,
   and absence of observed ingress for ten minutes after bind is a stop. Ordinary
@@ -274,8 +281,8 @@ the listed state-changing commands and effects are authorized.
   350-ms-boundary reach, exact computed/matched/unreconciled/pending accounting,
   confirmation/vote trail, and any fatal sidecar/store state. Write a dated
   report for every terminal outcome.
-- **Stop policy:** stop on process exit, A1 pinned-peer failure, ten minutes with
-  no F1 ingress after bind, OOM or RSS above 24 GiB, free disk below 250 GiB or
+- **Stop policy:** stop on process exit, snapshot discovery/transfer failure, ten
+  minutes with no F1 ingress after bind, OOM or RSS above 24 GiB, free disk below 250 GiB or
   extraction projection breach, fatal, ALT error, reconciled mismatch, prefetch
   fault, store/flush error, mandatory worker/channel failure, diagnosed
   confirmation stall, four-hour bound, or operator stop. Leave the attempt
