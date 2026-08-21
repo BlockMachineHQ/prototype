@@ -12,7 +12,7 @@ runtime evidence lives in `docs/reports/`, indexed by
 
 | Branch | Role | State |
 |---|---|---|
-| `agave-4.2.1` | Current migration and acceptance line | Branched from accepted base `v0.1-cleanup @ c2b3a38`; migration committed (`9069f8c`) and pinned snapshot-peer support merged at `b37dce5`; pushed; local gate green (284 tests). D1 acceptance soak remains open. |
+| `agave-4.2.1` | Current migration and acceptance line | Branched from accepted base `v0.1-cleanup @ c2b3a38`; migration committed (`9069f8c`), pinned snapshot-peer support merged at `b37dce5`, historical slot parameters committed at `a98b8cf`, and ALT fatal evidence committed at `5d8af88`; local gate green (300 tests). D1 acceptance soak remains open. |
 | `v0.1-cleanup` | Accepted migration base | Infrastructure ownership split from the product repository at `c2b3a38`; accepted by the operator as the base for `agave-4.2.1`. |
 | `v0.1` | Maintained integration line | Reconstructed from the complete Tower-era epoch implementation, schema-v9 store fixes, and schema-v10 clean-shutdown persistence. Local Cargo gates pass; D1 runtime acceptance remains open. |
 | `main`, `wip`, `wip-fast`, `wip-frontier`, `wip-next`, `ops/*` | Historical/reference lines | Untouched. No branch was reset, deleted, renamed, or rewritten during the v0.1 reconstruction. |
@@ -199,6 +199,16 @@ without replay or store mutation. The complete extracted store remains stopped
 and retained at `/home/bm/runs/a1-dev-20260819` until the post-port relaunch.
 See the [guard-halt report](docs/reports/2026-08-19-d1-slot-time-guard-halt.md).
 
+**Read-only inspection 2026-08-21: retained diagnostic state is absent.** The
+canonical `bm-eu-d1` host still resolves to `152.53.86.48`, but
+`/home/bm/runs/a1-dev-20260819`, `/home/bm/src`, and the prior logs are absent;
+the host reported 7 GiB used / 959 GiB available, no `bm` process, and no tmux
+session. No D1 state-changing action was performed in this inspection. The
+planned cheapest post-port rerun therefore cannot reuse the previously retained
+slot-`440252343` extraction. A replacement run requires a newly concretized
+fresh-snapshot phase and its approximately 550--600 GiB extraction, or another
+operator-provided input; neither is inferred from the missing path.
+
 **Operator queue decision 2026-08-19:** promote historical slot-time parameter
 parity to the head of the fix queue. This is a planning decision, not an
 implementation authorization in this docs-only batch. The ALT reproduction,
@@ -233,15 +243,16 @@ legacy fee deposits, removed reward minimum filtering, feature-gated fixed-point
 stake math, the 6960 rent safeguard, stake-v5.1 migration, and explicit wincode
 SlotHashes/SlotHistory handling.
 
-The uncommitted local candidate now ports Agave's historical 350/300/250/200 ms
-slot-parameter archive. `reduce_slot_time_to_350ms` activated at slot
+Commit `a98b8cf` ports Agave's historical 350/300/250/200 ms slot-parameter
+archive. `reduce_slot_time_to_350ms` activated at slot
 `440208000`, but its bank-state effect begins at Agave's epoch-rounded effective
 slot `440640000`; the port applies that distinction to timestamps, inflation,
 rewards, and PoH parameters, archives Agave's reduced execution-limit values,
 and replaces the broad startup guard with history consistency validation. Cost
 admission remains the existing P0-3 gap, and shred intake still uses the legacy
 superset receive caps; neither is silently claimed as enforced parity. The
-candidate passes the local workspace gate. This is local
+candidate passes the local workspace gate. Commit `5d8af88` separately lands
+the ALT fatal-evidence sidecar and lifecycle diagnostics. This is local
 validation only: the retained D1 store has not been reopened, no D1 rerun has
 been performed, and the acceptance gate remains open. The other checked 4.2.1
 feature gates remained inactive at snapshot slot `440252343`.
@@ -311,19 +322,30 @@ not authorization to implement or run D1 work.
 
 0. [ ] **Port historical slot-time parameter behavior.** Derive the effective
    slot-time history from feature activation state and reproduce the 350 ms
-   transition at slot `440208000`, including timestamp/Clock behavior,
-   inflation, rewards, PoH-related state, and execution limits. Add pre/post-
+   activation at slot `440208000` with its epoch-rounded effective transition at
+   slot `440640000`, including timestamp/Clock behavior,
+   inflation, rewards, PoH-related state, and execution-limit parameters. Add pre/post-
    boundary vectors and epoch-boundary restart coverage, then replace the broad
    startup halt with a precise fail-closed condition for unavailable history.
+   The committed local timing/reward/PoH implementation and restart tests are
+   complete. Cost admission remains under P0-3 and shred intake retains legacy
+   superset receive caps; D1 validation and an operator gate decision also
+   remain, so this item is not checked.
    Evidence: [D1 guard-halt report](docs/reports/2026-08-19-d1-slot-time-guard-halt.md).
 1. [ ] **Classify and fix the recurrent missing/inactive-ALT fatal.** Permanently
    record slot/entry/transaction/signature/table context, physical absence versus
    inactivity, tier presence, ALT metadata, and ALT-program transaction outcomes;
    add create/extend/deactivate/close + hot-to-delta regression coverage; then
    reproduce from a fresh snapshot and exact-rerun the identified failure chain.
-   The current branch now records slot/signature/table/index context, logical
-   storage tier, account metadata, and decoded ALT activation metadata on the
-   failing sanitation path; ALT-program outcomes and lifecycle coverage remain.
+   The committed local candidate records slot/entry/signature/raw transaction/
+   table context, logical storage tier, account metadata, decoded ALT activation
+   metadata, and ALT-program transaction outcomes. It adds lifecycle coverage
+   and atomically streams a bounded fatal sidecar containing the first failing
+   transaction, exact referenced-table state, and hot-tier/durable-delta indexes.
+   Fatal exit durably invalidates even a previously clean checkpoint before the
+   stopped store is preserved and never reopened.
+   Fresh-snapshot reproduction, root-cause classification, and any causal fix
+   remain; this diagnostic work does not close the item.
    Evidence: [D1 terminal report](docs/reports/2026-08-16-v01-d1-missing-alt-fatal.md).
 2. [ ] **Diagnose the observed zero-subtree-stake confirmation stall.** Explain
    why child `438454330` retained zero stake for 12,040 seconds, preserve the
