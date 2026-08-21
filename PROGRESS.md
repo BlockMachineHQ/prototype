@@ -275,7 +275,7 @@ identities must be recorded from the run.
   minutes and 30 GiB additional disk. Runtime is bounded to four hours from bm
   process start, expected RSS at or below 24 GiB, snapshot/extract plus transient
   shreds at or below 650 GiB, and must stop before free disk falls below 250 GiB.
-- **Evidence:** exact revision and command, binary SHA-256, selected A1 archive
+- **Evidence:** exact revision and command, binary SHA-256, selected snapshot archive
   identities and transfer rates, F1 ingress evidence, tmux/log path, process exit,
   peak RSS/free disk, bootstrap phase/stage metrics, replay frontier and
   350-ms-boundary reach, exact computed/matched/unreconciled/pending accounting,
@@ -292,6 +292,26 @@ identities must be recorded from the run.
   promotion, firewall/service/package/toolchain changes, dependency downloads,
   D1 cleanup, external A1/F1 changes, P0 implementation from D1, checkpoint
   reopen, and any automatic retry or restart.
+
+**Terminal result 2026-08-21: stopped on the authorized RSS ceiling.** See
+[`docs/reports/2026-08-21-d1-gossip-slot-port-rss-stop.md`](docs/reports/2026-08-21-d1-gossip-slot-port-rss-stop.md).
+The offline build completed in 5m12s with binary SHA-256
+`d889d0349f94f583cdb88dbf45c9f1345d445b906e7e0b2d76c724eaea7df4d3`.
+Gossip selected full `440650309/5zetzCV2FGHFrEQyFYmbX3yyV6DyVH58k172jAuPvRQm`
+from `ExCHWgfeJyKRzpfryiQn4W6aYaWhbSAEnsoUnBGNqjWD@177.54.154.225:18899`,
+then re-resolved and loaded incremental
+`440692360/4J5Dyba2p6wn7iSV9hwLMc7PU89H2XQA7pywdPYePxjd` from
+`CARBN9PY1Qej1aCg4885pfoYH8EHfjWuMy59pVa48ky@162.43.190.155:8899`.
+Bootstrap, the bank-hash self-check, replay, ALT lifecycle execution, repair,
+and F1 ingress all became live. The last bounded metrics read before stop had
+2,884 replayed slots, 2,884 bank-hash matches, zero mismatches, more than 25
+million ingress packets, and zero receiver drops. Observed RSS then reached
+25,572,496 KiB (24.39 GiB), above the 24 GiB stop ceiling; `d1-stop` was sent.
+The process exited at 13:27:59 UTC with status 101. No restart or cleanup was
+attempted. The 528 GiB store is terminal/dirty and must not be reopened or
+reused. The run did not reach the requested 45-minute replay evidence window.
+Any memory diagnosis or replacement run requires a new operator decision and
+authorization.
 
 **Operator queue decision 2026-08-19:** promote historical slot-time parameter
 parity to the head of the fix queue. This is a planning decision, not an
