@@ -313,6 +313,21 @@ reused. The run did not reach the requested 45-minute replay evidence window.
 Any memory diagnosis or replacement run requires a new operator decision and
 authorization.
 
+**Operator correction 2026-08-21:** there is no RSS ceiling. The 24 GiB stop was
+an erroneous operator action and must not be copied into a replacement run.
+Read-only inspection also classified a concrete operator-stop bug: replay had
+correctly created `extracted/db/delta/dirty` before its first mutation, but
+`make d1-stop` sent Ctrl-C to the tmux foreground pipeline (`bm | tee`) rather
+than bm alone. Both processes were interrupted, the wrapper reported status 101,
+no post-signal shutdown evidence reached the log, `state.bin` was not published,
+and the dirty marker remained. A healthy replay must be able to stop through the
+supported operator command and produce a reusable checkpoint. Fix the launch/
+stop wrapper to signal bm alone, retain logging through shutdown, wait for the
+bounded checkpoint path, and verify `state.bin` plus the resume marker exist and
+`delta/dirty` is absent. The current store must still fail closed: clearing its
+marker or reopening it would guess that interrupted publication was consistent
+and is not the fix.
+
 **Operator queue decision 2026-08-19:** promote historical slot-time parameter
 parity to the head of the fix queue. This is a planning decision, not an
 implementation authorization in this docs-only batch. The ALT reproduction,
@@ -485,7 +500,12 @@ not authorization to implement or run D1 work.
    Alpenglow halt.
 8. [ ] **Finish P0-4 durability acceptance.** Complete the ENOSPC/I/O/publication
    fault matrix and D1-prove authorized clean shutdown, reopen, and continued
-   exact matching. Crash/fatal/OOM recovery remains fresh-snapshot-only.
+   exact matching. The 2026-08-21 operator stop exposed a direct blocker:
+   `d1-stop` interrupted the `bm | tee` pipeline, bm exited 101, no `state.bin`
+   was published, and `delta/dirty` remained after an otherwise healthy replay.
+   Signal bm alone, keep the logger alive until bm exits, preserve the real exit
+   status, and add local stop/checkpoint assertions before the D1 clean-stop and
+   reopen proof. Crash/fatal/OOM recovery remains fresh-snapshot-only.
 
 P0-3 admission/status-cache parity, P0-5 snapshot verification, and P0-7
 completion stranding remain primary blockers but have not yet been causally
