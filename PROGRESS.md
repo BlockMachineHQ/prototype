@@ -209,11 +209,10 @@ slot-`440252343` extraction. A replacement run requires a newly concretized
 fresh-snapshot phase and its approximately 550--600 GiB extraction, or another
 operator-provided input; neither is inferred from the missing path.
 
-**Proposed 2026-08-21: fresh post-port D1 diagnostic (pending exact operator
-approval).** This record is a request, not authorization. It replaces the
-impossible retained-store rerun above; no listed state-changing command may run
-until the operator explicitly approves this exact phase in the current session
-and confirms that F1 forwarding is live.
+**Authorized + concretized 2026-08-21: fresh post-port D1 diagnostic.** The
+operator approved this exact phase in the current session and confirmed that F1
+forwarding is live. It replaces the impossible retained-store rerun above; only
+the listed state-changing commands and effects are authorized.
 
 - **Outcome:** build the locally green slot-time + ALT diagnostic candidate,
   obtain a fresh pinned-A1 mainnet snapshot, replay F1-forwarded shreds for at
