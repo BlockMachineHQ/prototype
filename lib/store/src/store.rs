@@ -88,6 +88,25 @@ pub struct DeltaAccountScan {
     pub tombstones: Vec<Pubkey>,
 }
 
+/// One metadata-only entry in a bounded fatal-path delta index.
+pub enum DeltaAccountIndexEntry {
+    Live {
+        pubkey: Pubkey,
+        modification_slot: Slot,
+        lamports: u64,
+        owner: Pubkey,
+        data_len: usize,
+    },
+    Tombstone(Pubkey),
+}
+
+/// Counts for the complete delta plus at most the requested number of entries.
+pub struct DeltaAccountIndex {
+    pub live_count: usize,
+    pub tombstone_count: usize,
+    pub entries: Vec<DeltaAccountIndexEntry>,
+}
+
 /// Bounded-delta storage stats sampled at the metrics cadence. `allocations` and
 /// `reused` are cumulative counters; the rest are point-in-time gauges.
 /// `occupied_slot_bytes` versus `alive_bytes` exposes slab fragmentation.
@@ -432,6 +451,32 @@ impl AccountsStore {
         Ok(())
     }
 
+    /// Make an otherwise clean checkpoint permanently unreusable after any
+    /// fatal replay exit, including one that occurred before the first durable
+    /// account mutation of this process lifetime.
+    pub fn record_fatal_exit(&self) -> Result<()> {
+        let _persistence = self.persistence_gate.lock().unwrap();
+        self.refuse_persist.store(true, Ordering::Release);
+        if let Err(dirty_error) = self.ensure_dirty_locked() {
+            // A retained clean checkpoint must still fail closed if the dirty
+            // marker itself could not be created (for example, a full disk).
+            let state_path = self.dir.join(STATE_FILE);
+            let invalidate_result = (|| -> Result<()> {
+                let mut state = fs::OpenOptions::new().write(true).open(&state_path)?;
+                state.seek(SeekFrom::Start(0))?;
+                state.write_all(b"INVALID!")?;
+                state.sync_all()?;
+                Ok(())
+            })();
+            if let Err(invalidate_error) = invalidate_result {
+                return Err(StoreError::Corrupt(format!(
+                    "failed to make fatal exit durable: dirty marker: {dirty_error}; state invalidation: {invalidate_error}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_dirty_before_mutation(&self) -> Result<()> {
         if self.dirty_marked.load(Ordering::Acquire) {
             return Ok(());
@@ -520,6 +565,37 @@ impl AccountsStore {
             }
         }
         Ok(DeltaAccountScan { live, tombstones })
+    }
+
+    /// Return a metadata-only, bounded view of the current delta index.
+    /// Account data is read one record at a time and discarded immediately.
+    pub fn bounded_delta_account_index(&self, limit: usize) -> Result<DeltaAccountIndex> {
+        let (snapshot, live_count, tombstone_count) = self.delta.bounded_index_snapshot(limit);
+        let mut entries = Vec::with_capacity(snapshot.len());
+        for (key, is_live) in snapshot {
+            let pubkey = Pubkey::new_from_array(key);
+            if is_live {
+                let Lookup::Found(view) = self.delta.get(&pubkey)? else {
+                    return Err(StoreError::Corrupt(format!(
+                        "live delta index entry {pubkey} did not resolve live"
+                    )));
+                };
+                entries.push(DeltaAccountIndexEntry::Live {
+                    pubkey,
+                    modification_slot: view.modification_slot,
+                    lamports: view.lamports,
+                    owner: view.owner,
+                    data_len: view.data.len(),
+                });
+            } else {
+                entries.push(DeltaAccountIndexEntry::Tombstone(pubkey));
+            }
+        }
+        Ok(DeltaAccountIndex {
+            live_count,
+            tombstone_count,
+            entries,
+        })
     }
 
     /// Every account currently resolvable in the store whose owner is one of
@@ -1067,6 +1143,55 @@ mod tests {
     }
 
     #[test]
+    fn bounded_delta_account_index_counts_without_retaining_account_data() {
+        let dir = tempdir().unwrap();
+        let store = AccountsStore::open(dir.path()).unwrap();
+        let owner = Pubkey::new_unique();
+        let first = Pubkey::new_unique();
+        let second = Pubkey::new_unique();
+        store
+            .commit_slot(
+                7,
+                &[
+                    AccountWrite {
+                        pubkey: first,
+                        lamports: 10,
+                        rent_epoch: 0,
+                        owner,
+                        executable: false,
+                        data: b"first-data",
+                    },
+                    AccountWrite {
+                        pubkey: second,
+                        lamports: 20,
+                        rent_epoch: 0,
+                        owner,
+                        executable: false,
+                        data: b"second-data",
+                    },
+                ],
+                &[],
+                None,
+            )
+            .unwrap();
+
+        let index = store.bounded_delta_account_index(1).unwrap();
+        assert_eq!(index.live_count, 2);
+        assert_eq!(index.tombstone_count, 0);
+        assert_eq!(index.entries.len(), 1);
+        let DeltaAccountIndexEntry::Live {
+            modification_slot,
+            data_len,
+            ..
+        } = &index.entries[0]
+        else {
+            panic!("expected live delta summary");
+        };
+        assert_eq!(*modification_slot, 7);
+        assert!([b"first-data".len(), b"second-data".len()].contains(data_len));
+    }
+
+    #[test]
     fn accounts_by_owner_overlays_delta_and_skips_tombstones() {
         let dir = tempdir().unwrap();
         let store = AccountsStore::open(dir.path()).unwrap();
@@ -1533,6 +1658,27 @@ mod tests {
         }
         let store = AccountsStore::open(dir.path()).unwrap();
         assert_eq!(store.bank_slot(), 10);
+    }
+
+    #[test]
+    fn fatal_before_first_mutation_invalidates_clean_resume() {
+        let dir = tempdir().unwrap();
+        {
+            let store = AccountsStore::open(dir.path()).unwrap();
+            store
+                .commit_slot(10, &[], &[], Some(&checkpoint()))
+                .unwrap();
+            store.persist_on_shutdown().unwrap();
+        }
+        {
+            let store = AccountsStore::open(dir.path()).unwrap();
+            assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());
+            store.record_fatal_exit().unwrap();
+        }
+        assert!(matches!(
+            AccountsStore::open(dir.path()),
+            Err(StoreError::FreshSnapshotRequired { .. })
+        ));
     }
 
     #[test]

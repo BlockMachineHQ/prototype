@@ -1338,6 +1338,10 @@ fn init_replay(
         stakes_cache,
         driver_seed,
     );
+    // P0-1: on a fatal exit the feed writes a quarantine artifact (failing
+    // transaction + hot-tier + bounded delta index) beside the store — a NEW
+    // sidecar file; the store itself stays dirty and is never reopened.
+    driver.set_fatal_evidence_dir(extract_dir.to_path_buf());
     if let Some(delta) = durable_stake_delta {
         let live_count = delta.live.len();
         let tombstone_count = delta.tombstones.len();

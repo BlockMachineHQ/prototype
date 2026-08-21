@@ -49,6 +49,20 @@ pub enum OverlayAccountLocation {
     Absent,
 }
 
+/// One hot-tier entry summary for the fatal-evidence artifact.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HotTierSummary {
+    Tombstone {
+        slot: Slot,
+    },
+    Account {
+        slot: Slot,
+        lamports: u64,
+        owner: Pubkey,
+        data_len: usize,
+    },
+}
+
 pub struct OverlayStore {
     inner: Arc<OverlayInner>,
     flush_tx: Sender<FlushRequest>,
@@ -127,6 +141,9 @@ struct FlushRequest {
     deletes: Vec<Pubkey>,
     /// Present only in the final queue item of a controlled shutdown.
     checkpoint: Option<Checkpoint>,
+    /// Fatal-evidence FIFO barrier. A barrier carries no store mutation and is
+    /// acknowledged only after every prior sealed-slot request has completed.
+    barrier: Option<Sender<()>>,
 }
 
 #[derive(Clone)]
@@ -375,6 +392,7 @@ impl OverlayStore {
                 writes,
                 deletes,
                 checkpoint: None,
+                barrier: None,
             })
             .map_err(|_| OverlayError::FlushStopped)
     }
@@ -389,8 +407,26 @@ impl OverlayStore {
                 writes: Vec::new(),
                 deletes: Vec::new(),
                 checkpoint: Some(checkpoint),
+                barrier: None,
             })
             .map_err(|_| OverlayError::FlushStopped)
+    }
+
+    /// Drain all sealed-slot writes before reading the durable delta for a
+    /// fatal-evidence artifact. Current unsealed writes remain in the hot tier.
+    pub fn drain_for_fatal_evidence(&self) -> Result<()> {
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        self.flush_tx
+            .send(FlushRequest {
+                slot: 0,
+                writes: Vec::new(),
+                deletes: Vec::new(),
+                checkpoint: None,
+                barrier: Some(done_tx),
+            })
+            .map_err(|_| OverlayError::FlushStopped)?;
+        done_rx.recv().map_err(|_| OverlayError::FlushStopped)?;
+        self.check_flush_error()
     }
 
     pub fn check_flush_error(&self) -> Result<()> {
@@ -407,6 +443,37 @@ impl OverlayStore {
 
     pub fn hot_len(&self) -> usize {
         self.inner.writes.read().unwrap().entries.len()
+    }
+
+    /// Read-only access to the immutable base store — used by the fatal
+    /// evidence capture to scan the durable delta.
+    pub fn base(&self) -> &Arc<AccountsStore> {
+        &self.inner.base
+    }
+
+    /// Bounded summaries of the hot (unsealed) tier for the fatal-evidence
+    /// artifact, plus the complete staged-key count.
+    pub fn hot_summaries(&self, limit: usize) -> (usize, Vec<(Pubkey, HotTierSummary)>) {
+        let hot = self.inner.writes.read().unwrap();
+        let total = hot.entries.len();
+        let summaries = hot
+            .entries
+            .iter()
+            .take(limit)
+            .map(|(pubkey, entry)| {
+                let summary = match entry {
+                    HotEntry::Deleted { slot } => HotTierSummary::Tombstone { slot: *slot },
+                    HotEntry::Account(overlay) => HotTierSummary::Account {
+                        slot: overlay.slot,
+                        lamports: overlay.account.lamports(),
+                        owner: *overlay.account.owner(),
+                        data_len: overlay.account.data().len(),
+                    },
+                };
+                (*pubkey, summary)
+            })
+            .collect();
+        (total, summaries)
     }
 
     /// Pending slot commits queued for the flush worker. Grows when replay
@@ -490,6 +557,10 @@ fn run_flush_worker(inner: Arc<OverlayInner>, rx: Receiver<FlushRequest>) {
     // The bounded slab/free-list delta reuses freed slots in place, so there is
     // no periodic shrink/repack pass — capacity plateaus toward the live set.
     while let Ok(request) = rx.recv() {
+        if let Some(done) = &request.barrier {
+            let _ = done.send(());
+            continue;
+        }
         if let Err(error) = flush_request(&inner, request) {
             // Message first, flag second (Release pairs with the Acquire load
             // in check_flush_error's fast path).

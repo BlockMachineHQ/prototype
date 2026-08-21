@@ -1203,6 +1203,7 @@ dependencies = [
  "solana-runtime-transaction",
  "solana-sdk-ids",
  "solana-sha256-hasher",
+ "solana-signature",
  "solana-signer",
  "solana-slot-hashes",
  "solana-slot-history",

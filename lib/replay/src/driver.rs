@@ -591,6 +591,30 @@ pub struct ReplayDriver {
     /// blockhash and the `next_durable_nonce` seed; membership classifies a tx
     /// as normal-vs-durable-nonce. Updated at freeze (mode-independent).
     recent_blockhashes: Mutex<VecDeque<Hash>>,
+    /// P0-1 fatal-evidence: the first transaction whose processing failed
+    /// fatally (first-wins — the feed halts right after), staged for the
+    /// quarantine artifact `capture_fatal_evidence` writes.
+    fatal_capture: Mutex<Option<FatalTxCapture>>,
+    /// Where `capture_fatal_evidence` writes the quarantine artifact. `None`
+    /// until main wires the run directory; capture then no-ops (logged).
+    fatal_evidence_dir: Mutex<Option<std::path::PathBuf>>,
+}
+
+/// The failing-transaction context preserved for the fatal-evidence artifact
+/// (P0-1): enough to reconstruct the exact failure offline — the failing slot,
+/// entry, signature, error, the raw transaction bytes, and every address
+/// lookup table the message references.
+#[derive(Clone)]
+pub struct FatalTxCapture {
+    pub slot: Slot,
+    pub entry_index: usize,
+    pub signature: Option<solana_signature::Signature>,
+    pub error: String,
+    /// Serialized failing `VersionedTransaction` (wincode), hex-encoded in the
+    /// artifact.
+    pub tx_bytes: Vec<u8>,
+    /// Every `MessageAddressTableLookup.account_key` of the failing message.
+    pub referenced_tables: Vec<Pubkey>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -969,9 +993,235 @@ impl ReplayDriver {
             bankhash: Mutex::new(bankhash),
             vote_timestamp_ns: AtomicU64::new(0),
             recent_blockhashes: Mutex::new(recent_blockhashes),
+            fatal_capture: Mutex::new(None),
+            fatal_evidence_dir: Mutex::new(None),
         }
     }
 
+    /// Wire the directory receiving the fatal-evidence quarantine artifact
+    /// (single-threaded setup, before the feed starts).
+    pub fn set_fatal_evidence_dir(&self, dir: std::path::PathBuf) {
+        *self.fatal_evidence_dir.lock().unwrap() = Some(dir);
+    }
+
+    /// Stage the first fatally-failing transaction for the quarantine
+    /// artifact. First-wins: the feed halts immediately after the first fatal,
+    /// so later calls (e.g. from parallel verify) must not overwrite it.
+    pub fn record_fatal_tx(&self, capture: FatalTxCapture) {
+        let mut guard = self.fatal_capture.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(capture);
+        }
+    }
+
+    /// Write the P0-1 fatal-evidence quarantine artifact next to the mutated
+    /// (now dirty) store: the failing-transaction capture (slot, entry,
+    /// signature, error, raw tx bytes, referenced tables), every hot-tier
+    /// unsealed write, and a bounded index of the durable delta. This is a NEW
+    /// sidecar file. Before capture, sealed writes drain normally and the store
+    /// is durably marked unreusable; it is never reopened. An evidence write
+    /// failure is logged without masking the fatal exit.
+    pub fn capture_fatal_evidence(&self) {
+        // A fatal before the first delta commit can otherwise leave a prior
+        // clean checkpoint reusable. Poison it before attempting diagnostics.
+        if let Err(error) = self.store.base().record_fatal_exit() {
+            tracing::error!(%error, "failed to durably mark fatal store unreusable");
+        }
+        // The flush worker is still live here. A FIFO barrier makes the delta
+        // snapshot stable and leaves only the failing slot's unsealed hot tier.
+        if let Err(error) = self.store.drain_for_fatal_evidence() {
+            tracing::error!(%error, "failed to drain sealed writes before fatal evidence");
+        }
+        let dir = self.fatal_evidence_dir.lock().unwrap().clone();
+        let Some(dir) = dir else {
+            tracing::info!("fatal-evidence capture skipped: no evidence directory wired");
+            return;
+        };
+        let slot = self.current_slot();
+        let path = dir.join(format!("fatal-evidence-slot-{slot}.txt"));
+        match self.write_fatal_evidence(&path) {
+            Ok(size) => tracing::error!(
+                path = %path.display(),
+                size_bytes = size,
+                "fatal-evidence quarantine artifact written"
+            ),
+            Err(error) => tracing::error!(
+                path = %path.display(),
+                %error,
+                "fatal-evidence quarantine artifact write FAILED"
+            ),
+        }
+    }
+
+    fn write_fatal_evidence(&self, path: &std::path::Path) -> Result<u64, String> {
+        use std::io::{BufWriter, Write as _};
+
+        /// Delta-index lines are capped so a pathological delta cannot fill the
+        /// disk on top of an already-fatal run.
+        const MAX_DELTA_LINES: usize = 2_000_000;
+        const MAX_HOT_LINES: usize = 2_000_000;
+
+        // Stream to a unique temporary inode. The completed inode is linked to
+        // the final no-clobber name only after fsync, so a failed capture cannot
+        // masquerade as a complete artifact or block a retry.
+        let parent = path
+            .parent()
+            .ok_or_else(|| "fatal-evidence path has no parent".to_string())?;
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| "fatal-evidence path has no UTF-8 filename".to_string())?;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        let temp_path = parent.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
+        let file = std::fs::File::create_new(&temp_path).map_err(|e| e.to_string())?;
+        let mut out = BufWriter::new(file);
+        let capture = self.fatal_capture.lock().unwrap().clone();
+        writeln!(out, "bm-fatal-evidence v1").map_err(|e| e.to_string())?;
+        writeln!(out, "bank_slot={}", self.store.base().bank_slot()).map_err(|e| e.to_string())?;
+        writeln!(out, "current_slot={}", self.current_slot()).map_err(|e| e.to_string())?;
+        match &capture {
+            Some(capture) => {
+                writeln!(out, "fatal_slot={}", capture.slot).map_err(|e| e.to_string())?;
+                writeln!(out, "fatal_entry_index={}", capture.entry_index)
+                    .map_err(|e| e.to_string())?;
+                writeln!(
+                    out,
+                    "fatal_signature={}",
+                    capture.signature.map(|s| s.to_string()).unwrap_or_default()
+                )
+                .map_err(|e| e.to_string())?;
+                writeln!(out, "fatal_error={}", capture.error).map_err(|e| e.to_string())?;
+                writeln!(out, "fatal_tx_wincode_hex={}", hex(&capture.tx_bytes))
+                    .map_err(|e| e.to_string())?;
+                for table in &capture.referenced_tables {
+                    writeln!(out, "fatal_referenced_table={table}").map_err(|e| e.to_string())?;
+                    match self.store.get_with_location(table) {
+                        Ok((Some(account), location)) => {
+                            let summary = (account.account.owner()
+                                == &solana_address_lookup_table_interface::program::id())
+                                .then(|| crate::alt::table_write_summary(table, &account.account).1)
+                                .flatten();
+                            writeln!(
+                                out,
+                                "fatal_referenced_table_state={table} location={location:?} slot={} lamports={} owner={} len={} decoded={summary:?}",
+                                account.slot,
+                                account.account.lamports(),
+                                account.account.owner(),
+                                account.account.data().len(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                        Ok((None, location)) => writeln!(
+                            out,
+                            "fatal_referenced_table_state={table} location={location:?} absent=true"
+                        )
+                        .map_err(|e| e.to_string())?,
+                        Err(error) => writeln!(
+                            out,
+                            "fatal_referenced_table_state={table} read_error={error}"
+                        )
+                        .map_err(|e| e.to_string())?,
+                    }
+                }
+            }
+            None => writeln!(out, "fatal_tx=none-captured").map_err(|e| e.to_string())?,
+        }
+
+        // Hot tier: everything staged since the last seal (the failing slot's
+        // writes never sealed).
+        let (hot_count, hot) = self.store.hot_summaries(MAX_HOT_LINES);
+        let hot_written = hot.len();
+        writeln!(
+            out,
+            "hot_index_begin count={} truncated={}",
+            hot_count,
+            hot_count > hot_written
+        )
+        .map_err(|e| e.to_string())?;
+        for (pubkey, summary) in &hot {
+            match summary {
+                crate::overlay::HotTierSummary::Tombstone { slot } => {
+                    writeln!(out, "HOT {pubkey} slot={slot} TOMB").map_err(|e| e.to_string())?
+                }
+                crate::overlay::HotTierSummary::Account {
+                    slot,
+                    lamports,
+                    owner,
+                    data_len,
+                } => writeln!(
+                    out,
+                    "HOT {pubkey} slot={slot} lamports={lamports} owner={owner} len={data_len}"
+                )
+                .map_err(|e| e.to_string())?,
+            }
+        }
+        writeln!(out, "hot_index_end written={hot_written}").map_err(|e| e.to_string())?;
+
+        // Durable delta index: every live delta key + tombstones. Metadata
+        // only (lamports/owner/len/slot) — full account data is in the store.
+        let index = self
+            .store
+            .base()
+            .bounded_delta_account_index(MAX_DELTA_LINES)
+            .map_err(|e| format!("delta scan: {e}"))?;
+        writeln!(
+            out,
+            "delta_index_begin live={} tombstones={}",
+            index.live_count, index.tombstone_count
+        )
+        .map_err(|e| e.to_string())?;
+        let written = index.entries.len();
+        let truncated = index.live_count + index.tombstone_count > written;
+        for entry in index.entries {
+            match entry {
+                bm_store::DeltaAccountIndexEntry::Live {
+                    pubkey,
+                    modification_slot,
+                    lamports,
+                    owner,
+                    data_len,
+                } => writeln!(
+                    out,
+                    "DELTA {pubkey} slot={modification_slot} lamports={lamports} owner={owner} len={data_len}"
+                )
+                .map_err(|e| e.to_string())?,
+                bm_store::DeltaAccountIndexEntry::Tombstone(pubkey) => {
+                    writeln!(out, "DELTA_TOMB {pubkey}").map_err(|e| e.to_string())?
+                }
+            }
+        }
+        writeln!(
+            out,
+            "delta_index_end written={written} truncated={truncated}"
+        )
+        .map_err(|e| e.to_string())?;
+
+        out.flush().map_err(|e| e.to_string())?;
+        out.get_ref().sync_all().map_err(|e| e.to_string())?;
+        let size = out
+            .get_ref()
+            .metadata()
+            .map(|metadata| metadata.len())
+            .map_err(|e| e.to_string())?;
+        drop(out);
+        // `hard_link` is an atomic no-clobber publication on the same
+        // filesystem. Sync the directory after adding the final name and again
+        // after best-effort removal of the temporary name.
+        std::fs::hard_link(&temp_path, path).map_err(|e| e.to_string())?;
+        std::fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| e.to_string())?;
+        if let Err(error) = std::fs::remove_file(&temp_path) {
+            tracing::warn!(path = %temp_path.display(), %error, "failed to remove published fatal-evidence temp link");
+        }
+        std::fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| e.to_string())?;
+        Ok(size)
+    }
     /// Wire the epoch coordinator before the feed starts (single-threaded setup).
     pub fn set_epoch_source(&mut self, source: Arc<dyn EpochSource>) {
         self.epoch_source = Some(source);
@@ -3133,6 +3383,62 @@ impl ReplayDriver {
         let mut stake_cache_updates = Vec::new();
         for (tx_index, (tx, result)) in txs.iter().zip(output.processing_results.iter()).enumerate()
         {
+            // P0-1 ALT diagnostic: every transaction invoking the ALT builtin
+            // (create/extend/deactivate/freeze/close) is recorded with its
+            // outcome and resulting table writes, so a later missing/inactive
+            // -table fatal can be traced to whether the mutating transaction
+            // landed. Runs before the `continue` so not-processed txs are
+            // recorded too.
+            if tx
+                .program_instructions_iter()
+                .any(|(program_id, _)| program_id == &solana_sdk_ids::address_lookup_table::id())
+            {
+                let mut table_writes = Vec::new();
+                let outcome = match result {
+                    Ok(ProcessedTransaction::Executed(executed)) if executed.was_successful() => {
+                        for (index, (pubkey, account)) in executed
+                            .loaded_transaction
+                            .accounts
+                            .iter()
+                            .take(tx.account_keys().len())
+                            .enumerate()
+                        {
+                            if tx.is_writable(index)
+                                && executed.loaded_transaction.touched_flags[index]
+                                && account.owner() == &solana_sdk_ids::address_lookup_table::id()
+                            {
+                                table_writes.push(crate::alt::table_write_summary(pubkey, account));
+                            }
+                        }
+                        crate::alt::AltTxAuditOutcome::ExecutedOk
+                    }
+                    Ok(ProcessedTransaction::Executed(executed)) => {
+                        crate::alt::AltTxAuditOutcome::ExecutedFailed(format!(
+                            "{:?}",
+                            executed.execution_details.status
+                        ))
+                    }
+                    Ok(ProcessedTransaction::FeesOnly(fees_only)) => {
+                        crate::alt::AltTxAuditOutcome::FeesOnly(format!(
+                            "{:?}",
+                            fees_only.load_error
+                        ))
+                    }
+                    Err(error) => crate::alt::AltTxAuditOutcome::NotProcessed(format!("{error:?}")),
+                };
+                let writable_static_keys: Vec<Pubkey> = (0..tx.static_account_keys().len())
+                    .filter(|&index| tx.is_writable(index))
+                    .filter_map(|index| tx.static_account_keys().get(index).copied())
+                    .collect();
+                crate::alt::record_alt_program_outcome(
+                    slot,
+                    tx_index,
+                    tx.signature(),
+                    outcome,
+                    &table_writes,
+                    &writable_static_keys,
+                );
+            }
             let Ok(processed) = result else {
                 continue;
             };
@@ -3821,6 +4127,17 @@ impl ReplayDriver {
 
 fn elapsed_ns(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+/// Lowercase hex for the fatal-evidence artifact (no external hex dependency).
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[usize::from(byte >> 4)] as char);
+        out.push(DIGITS[usize::from(byte & 0x0f)] as char);
+    }
+    out
 }
 
 /// Verbatim `solana-account 4.3.1` `shared_serialize_data` (lib.rs:361-369),
@@ -4804,5 +5121,108 @@ mod tests {
             vec![(10, 1), (20, 2)]
         );
         assert_eq!(hard_forks.get_hash_data(20, 9), Some(3u64.to_le_bytes()));
+    }
+
+    /// P0-1 fatal-evidence quarantine: a captured failing transaction plus the
+    /// hot and delta tier indexes land in one sidecar file, and the capture is
+    /// first-wins. The store is marked dirty and never reopened.
+    #[test]
+    fn fatal_evidence_artifact_captures_tx_hot_and_delta() {
+        let (driver, _cache, _worker, dir) = stake_cache_test_driver();
+
+        let first = FatalTxCapture {
+            slot: 77,
+            entry_index: 3,
+            signature: Some(solana_signature::Signature::from([7u8; 64])),
+            error: "Transaction loads an address table account that doesn't exist".into(),
+            tx_bytes: vec![0xde, 0xad, 0xbe, 0xef],
+            referenced_tables: vec![Pubkey::new_unique()],
+        };
+        driver.record_fatal_tx(first);
+        // A later capture must not overwrite the first.
+        driver.record_fatal_tx(FatalTxCapture {
+            slot: 99,
+            entry_index: 0,
+            signature: None,
+            error: "second".into(),
+            tx_bytes: Vec::new(),
+            referenced_tables: Vec::new(),
+        });
+
+        // One already-durable write, one queued sealed write, and one unsealed
+        // hot write exercise all evidence tiers plus the flush FIFO barrier.
+        let delta_key = Pubkey::new_unique();
+        driver
+            .store
+            .base()
+            .commit_slot(
+                2,
+                &[AccountWrite {
+                    pubkey: delta_key,
+                    lamports: 42,
+                    rent_epoch: 0,
+                    owner: Pubkey::new_unique(),
+                    executable: false,
+                    data: b"delta",
+                }],
+                &[],
+                None,
+            )
+            .unwrap();
+        let sealed_key = Pubkey::new_unique();
+        driver
+            .store
+            .stage_commit(
+                77,
+                vec![(
+                    sealed_key,
+                    AccountSharedData::new(77, 4, &Pubkey::new_unique()),
+                )],
+            )
+            .unwrap();
+        driver.store.seal_slot(77).unwrap();
+        let hot_key = Pubkey::new_unique();
+        driver
+            .store
+            .stage_commit(
+                78,
+                vec![(
+                    hot_key,
+                    AccountSharedData::new(1234, 8, &Pubkey::new_unique()),
+                )],
+            )
+            .unwrap();
+
+        let evidence_dir = std::env::temp_dir().join(format!(
+            "bm-replay-fatal-evidence-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&evidence_dir).unwrap();
+        driver.set_fatal_evidence_dir(evidence_dir.clone());
+        driver.capture_fatal_evidence();
+
+        let path = evidence_dir.join("fatal-evidence-slot-1.txt");
+        let artifact = std::fs::read_to_string(&path).unwrap();
+        assert!(artifact.starts_with("bm-fatal-evidence v1\n"));
+        assert!(artifact.contains("fatal_slot=77"));
+        assert!(artifact.contains("fatal_entry_index=3"));
+        assert!(artifact.contains("fatal_error=Transaction loads an address table"));
+        assert!(artifact.contains("fatal_tx_wincode_hex=deadbeef"));
+        assert!(artifact.contains("fatal_referenced_table="));
+        assert!(artifact.contains("fatal_signature="));
+        // First-wins: the second capture's slot must not appear.
+        assert!(!artifact.contains("fatal_slot=99"));
+        // Hot tier (unsealed) and durable delta both indexed.
+        assert!(artifact.contains(&format!("HOT {hot_key} slot=78")));
+        assert!(artifact.contains(&format!("DELTA {delta_key} slot=2 lamports=42")));
+        assert!(artifact.contains(&format!("DELTA {sealed_key} slot=77 lamports=77")));
+        assert!(artifact.contains("delta_index_end"));
+
+        std::fs::remove_dir_all(&evidence_dir).ok();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -734,6 +734,32 @@ impl Delta {
         out
     }
 
+    /// Count the complete index while retaining at most `limit` entries.
+    /// Fatal-path diagnostics use this instead of cloning an unbounded index.
+    pub(crate) fn bounded_index_snapshot(
+        &self,
+        limit: usize,
+    ) -> (Vec<([u8; 32], bool)>, usize, usize) {
+        let mut out = Vec::with_capacity(limit.min(self.index.len()));
+        let mut live = 0usize;
+        let mut tombstones = 0usize;
+        for shard in &self.index {
+            let map = shard.read().unwrap();
+            for (key, loc) in map.iter() {
+                let is_live = matches!(loc, Loc::Live { .. });
+                if is_live {
+                    live += 1;
+                } else {
+                    tombstones += 1;
+                }
+                if out.len() < limit {
+                    out.push((*key, is_live));
+                }
+            }
+        }
+        (out, live, tombstones)
+    }
+
     /// Free `old` after its index entry has been repointed. Acquiring the shard
     /// write lock already waited for every reader that could have observed it.
     fn free_old(&self, old: Loc) {

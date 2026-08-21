@@ -12,7 +12,6 @@ use solana_slot_hashes::SlotHashes;
 use solana_transaction_error::AddressLoaderError;
 
 use crate::overlay::OverlayStore;
-
 /// Resolves v0 address-lookup-table accounts from the overlay, byte-faithful to
 /// agave's `Accounts::load_lookup_table_addresses_into`
 /// (accounts-db/src/accounts.rs) + the ALT interface's gated `lookup`: it checks
@@ -226,6 +225,102 @@ impl AddressLoader for StoreAddressLoader {
     }
 }
 
+/// One ALT-owned account write produced by a transaction, summarized for the
+/// P0-1 diagnostic log: the table's post-execution activation metadata and
+/// address count. Undecodable bytes (an owner match with malformed data)
+/// surface as `None` rather than blocking the record.
+pub(crate) fn table_write_summary(
+    pubkey: &solana_pubkey::Pubkey,
+    account: &solana_account::AccountSharedData,
+) -> (solana_pubkey::Pubkey, Option<TableSummary>) {
+    (
+        *pubkey,
+        AddressLookupTable::deserialize(account.data())
+            .ok()
+            .map(|table| TableSummary {
+                address_count: table.addresses.len(),
+                deactivation_slot: table.meta.deactivation_slot,
+                last_extended_slot: table.meta.last_extended_slot,
+                last_extended_slot_start_index: table.meta.last_extended_slot_start_index,
+            }),
+    )
+}
+
+/// Decoded activation metadata of one written table account, logged via
+/// `Debug` by the P0-1 outcome recorder.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub(crate) struct TableSummary {
+    pub address_count: usize,
+    pub deactivation_slot: Slot,
+    pub last_extended_slot: Slot,
+    pub last_extended_slot_start_index: u8,
+}
+
+/// P0-1 required diagnostic: record the outcome of every transaction that
+/// invokes the address-lookup-table builtin (create / extend / deactivate /
+/// freeze / close) together with its resulting table writes, so a later
+/// missing/inactive-ALT fatal can be traced back to whether the table's
+/// creating or mutating transaction actually landed and what state it left.
+/// Structured `tracing` only — no high-cardinality metrics labels.
+///
+/// `table_writes` carries the successful post-state table writes (empty for
+/// failed / fees-only / not-processed transactions); `writable_static_keys` is
+/// the full writable static-key set, logged for failures because an ALT tx's
+/// table account is always among them.
+pub(crate) fn record_alt_program_outcome(
+    slot: Slot,
+    tx_index: usize,
+    signature: &solana_signature::Signature,
+    outcome: AltTxAuditOutcome,
+    table_writes: &[(solana_pubkey::Pubkey, Option<TableSummary>)],
+    writable_static_keys: &[solana_pubkey::Pubkey],
+) {
+    match outcome {
+        AltTxAuditOutcome::ExecutedOk => tracing::info!(
+            slot,
+            tx_index,
+            %signature,
+            ?table_writes,
+            ?writable_static_keys,
+            "ALT-program transaction executed successfully"
+        ),
+        AltTxAuditOutcome::ExecutedFailed(error) => tracing::warn!(
+            slot,
+            tx_index,
+            %signature,
+            error,
+            ?writable_static_keys,
+            "ALT-program transaction executed with failure — table NOT updated"
+        ),
+        AltTxAuditOutcome::FeesOnly(error) => tracing::warn!(
+            slot,
+            tx_index,
+            %signature,
+            error,
+            ?writable_static_keys,
+            "ALT-program transaction fees-only (load error) — table NOT updated"
+        ),
+        AltTxAuditOutcome::NotProcessed(error) => tracing::warn!(
+            slot,
+            tx_index,
+            %signature,
+            error,
+            ?writable_static_keys,
+            "ALT-program transaction not processed (check error) — table NOT updated"
+        ),
+    }
+}
+
+/// Classified per-transaction outcome for [`record_alt_program_outcome`].
+#[derive(Clone, Debug)]
+pub(crate) enum AltTxAuditOutcome {
+    ExecutedOk,
+    ExecutedFailed(String),
+    FeesOnly(String),
+    NotProcessed(String),
+}
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
@@ -407,6 +502,279 @@ mod tests {
             .load_addresses(&[lookup_for(key, vec![0], vec![])])
             .unwrap_err();
         assert_eq!(err, AddressLoaderError::LookupTableAccountNotFound);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ----- P0-1 lifecycle regression suite -----
+    //
+    // The 2026-08-16 D1 fatal (`docs/reports/2026-08-16-v01-d1-missing-alt-fatal.md`)
+    // left no way to distinguish a physically absent table from an
+    // inactive-classified one, and the report's required next diagnostic
+    // includes regression coverage for the full post-snapshot lifecycle:
+    // create → (next-slot) activation → extension activation → deactivation
+    // cooldown → close tombstone → hot-to-delta tier visibility.
+
+    /// Wait until the flush worker has drained the sealed slot (hot map
+    /// emptied and the write is durable in the delta tier). Bounded so a
+    /// worker failure fails the test rather than hanging it.
+    fn wait_flushed(overlay: &OverlayStore) {
+        for _ in 0..500 {
+            if overlay.hot_len() == 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("flush worker did not drain the hot map in 2.5s");
+    }
+
+    fn table_account(
+        meta: LookupTableMeta,
+        addresses: Vec<Pubkey>,
+    ) -> solana_account::AccountSharedData {
+        let bytes = table_bytes(meta, addresses);
+        let mut account =
+            solana_account::AccountSharedData::new(1, bytes.len(), &address_lookup_table::id());
+        account.set_data_from_slice(&bytes);
+        account
+    }
+
+    /// A loader at `slot` over `overlay` with the given SlotHashes entries.
+    fn loader_at(
+        overlay: &Arc<OverlayStore>,
+        slot: Slot,
+        slot_hashes: &[(Slot, solana_hash::Hash)],
+    ) -> StoreAddressLoader {
+        StoreAddressLoader::new(
+            overlay.clone(),
+            slot,
+            Arc::new(SlotHashes::new(slot_hashes)),
+        )
+    }
+
+    /// Post-snapshot CREATE: the table never existed in the base; a replayed
+    /// create transaction's write lands in the hot tier, resolves immediately
+    /// for its earlier addresses, and stays visible after the flush moves it
+    /// to the delta tier (hot-to-delta visibility).
+    #[test]
+    fn post_snapshot_create_is_visible_in_hot_and_after_flush_in_delta() {
+        let dir = temp_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let (overlay, _worker) = OverlayStore::spawn(base, 0);
+        let overlay = Arc::new(overlay);
+
+        let table_key = Pubkey::new_unique();
+        let address = Pubkey::new_unique();
+        let create_slot: Slot = 500;
+        // The ALT program's create write: authority table, no addresses yet,
+        // last_extended_slot = the creating slot.
+        let create_meta = LookupTableMeta {
+            last_extended_slot: create_slot,
+            ..LookupTableMeta::default()
+        };
+        overlay
+            .stage_commit(
+                create_slot,
+                vec![(table_key, table_account(create_meta, vec![]))],
+            )
+            .unwrap();
+
+        // The write is visible from the hot tier BEFORE any flush.
+        let (account, location) = overlay.get_with_location(&table_key).unwrap();
+        assert!(account.is_some(), "created table visible in hot tier");
+        assert_eq!(location, crate::overlay::OverlayAccountLocation::Hot);
+
+        // Seal + flush, then resolve from a later slot (index 0 = the one
+        // address a subsequent extend added before slot 1_000).
+        overlay.seal_slot(create_slot).unwrap();
+        wait_flushed(&overlay);
+        let (account, location) = overlay.get_with_location(&table_key).unwrap();
+        assert!(account.is_some(), "created table visible after flush");
+        assert_eq!(location, crate::overlay::OverlayAccountLocation::Delta);
+
+        // Extend at slot 600 (one address), then a loader at slot 1_000 must
+        // resolve index 0 through the delta tier.
+        let extend_meta = LookupTableMeta {
+            last_extended_slot: 600,
+            last_extended_slot_start_index: 0,
+            ..LookupTableMeta::default()
+        };
+        overlay
+            .stage_commit(
+                600,
+                vec![(table_key, table_account(extend_meta, vec![address]))],
+            )
+            .unwrap();
+        overlay.seal_slot(600).unwrap();
+        wait_flushed(&overlay);
+
+        let loader = loader_at(&overlay, 1_000, &[]);
+        let loaded = loader
+            .load_addresses(&[lookup_for(table_key, vec![0], vec![])])
+            .unwrap();
+        assert_eq!(loaded.writable, vec![address]);
+        drop(overlay);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// EXTENSION activation: addresses added in slot S are NOT active in slot
+    /// S (InvalidLookupIndex) but resolve in slot S+1 — through both the hot
+    /// tier (pre-flush) and the delta tier (post-flush).
+    #[test]
+    fn extension_written_this_slot_activates_next_slot() {
+        let dir = temp_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let (overlay, _worker) = OverlayStore::spawn(base, 0);
+        let overlay = Arc::new(overlay);
+
+        let table_key = Pubkey::new_unique();
+        let a0 = Pubkey::new_unique();
+        let a1 = Pubkey::new_unique();
+        let extend_slot: Slot = 1_000;
+        let extend_meta = LookupTableMeta {
+            last_extended_slot: extend_slot,
+            last_extended_slot_start_index: 1,
+            ..LookupTableMeta::default()
+        };
+        overlay
+            .stage_commit(
+                extend_slot,
+                vec![(table_key, table_account(extend_meta, vec![a0, a1]))],
+            )
+            .unwrap();
+
+        // Same slot: index 1 (added this slot) is inactive → InvalidLookupIndex;
+        // index 0 (pre-existing) still resolves — both from the hot tier.
+        // (`load_addresses` consumes the loader, so one per call.)
+        let err = loader_at(&overlay, extend_slot, &[])
+            .load_addresses(&[lookup_for(table_key, vec![1], vec![])])
+            .unwrap_err();
+        assert_eq!(err, AddressLoaderError::InvalidLookupIndex);
+        let loaded = loader_at(&overlay, extend_slot, &[])
+            .load_addresses(&[lookup_for(table_key, vec![0], vec![])])
+            .unwrap();
+        assert_eq!(loaded.writable, vec![a0]);
+
+        // Next slot: the extension is active (still hot).
+        let loader = loader_at(&overlay, extend_slot + 1, &[]);
+        let loaded = loader
+            .load_addresses(&[lookup_for(table_key, vec![1], vec![])])
+            .unwrap();
+        assert_eq!(loaded.writable, vec![a1]);
+
+        // And after the flush moves the write to the delta tier.
+        overlay.seal_slot(extend_slot).unwrap();
+        wait_flushed(&overlay);
+        let loader = loader_at(&overlay, extend_slot + 1, &[]);
+        let loaded = loader
+            .load_addresses(&[lookup_for(table_key, vec![1], vec![])])
+            .unwrap();
+        assert_eq!(loaded.writable, vec![a1]);
+        drop(overlay);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// DEACTIVATION cooldown: a table deactivated at slot D stays active
+    /// (resolvable) while D is still within SlotHashes, including at the exact
+    /// deactivation slot, and becomes inactive — mapped to
+    /// `LookupTableAccountNotFound` — once D has fallen out of the window.
+    #[test]
+    fn deactivation_cooldown_follows_slot_hashes() {
+        let dir = temp_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let (overlay, _worker) = OverlayStore::spawn(base, 0);
+        let overlay = Arc::new(overlay);
+
+        let table_key = Pubkey::new_unique();
+        let address = Pubkey::new_unique();
+        let deactivation_slot: Slot = 990;
+        let meta = LookupTableMeta {
+            deactivation_slot,
+            last_extended_slot: 500,
+            ..LookupTableMeta::default()
+        };
+        overlay
+            .stage_commit(990, vec![(table_key, table_account(meta, vec![address]))])
+            .unwrap();
+        overlay.seal_slot(990).unwrap();
+        wait_flushed(&overlay);
+
+        let slot_hashes = (500..=999)
+            .rev()
+            .map(|slot| (slot, solana_hash::Hash::new_unique()))
+            .collect::<Vec<_>>();
+
+        // At the exact deactivation slot: Deactivating counts as active.
+        let loader = loader_at(&overlay, deactivation_slot, &slot_hashes);
+        let loaded = loader
+            .load_addresses(&[lookup_for(table_key, vec![0], vec![])])
+            .unwrap();
+        assert_eq!(loaded.writable, vec![address]);
+
+        // Later slot, deactivation slot still inside SlotHashes → active.
+        let loader = loader_at(&overlay, 1_000, &slot_hashes);
+        let loaded = loader
+            .load_addresses(&[lookup_for(table_key, vec![0], vec![])])
+            .unwrap();
+        assert_eq!(loaded.writable, vec![address]);
+
+        // The deactivation slot fell out of the (shortened) window → inactive,
+        // reported as LookupTableAccountNotFound with the tier context logged.
+        let short_hashes = vec![(999, solana_hash::Hash::new_unique())];
+        let loader = loader_at(&overlay, 1_000, &short_hashes);
+        let err = loader
+            .load_addresses(&[lookup_for(table_key, vec![0], vec![])])
+            .unwrap_err();
+        assert_eq!(err, AddressLoaderError::LookupTableAccountNotFound);
+        drop(overlay);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// CLOSE/DELETE: a zero-lamport write is a hot tombstone that hides the
+    /// table immediately (in-slot close → next tx in the SAME slot must see
+    /// not-found), and the deletion is durable after the flush.
+    #[test]
+    fn close_tombstone_hides_table_immediately_and_durably() {
+        let dir = temp_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let (overlay, _worker) = OverlayStore::spawn(base, 0);
+        let overlay = Arc::new(overlay);
+
+        let table_key = Pubkey::new_unique();
+        let address = Pubkey::new_unique();
+        let meta = LookupTableMeta {
+            last_extended_slot: 500,
+            ..LookupTableMeta::default()
+        };
+        overlay
+            .stage_commit(600, vec![(table_key, table_account(meta, vec![address]))])
+            .unwrap();
+        overlay.seal_slot(600).unwrap();
+        wait_flushed(&overlay);
+
+        // Close in slot 1_000: zero-lamport tombstone.
+        overlay
+            .stage_commit(
+                1_000,
+                vec![(
+                    table_key,
+                    solana_account::AccountSharedData::new(0, 0, &address_lookup_table::id()),
+                )],
+            )
+            .unwrap();
+        let loader = loader_at(&overlay, 1_000, &[]);
+        let err = loader
+            .load_addresses(&[lookup_for(table_key, vec![0], vec![])])
+            .unwrap_err();
+        assert_eq!(err, AddressLoaderError::LookupTableAccountNotFound);
+
+        overlay.seal_slot(1_000).unwrap();
+        wait_flushed(&overlay);
+        let loader = loader_at(&overlay, 1_001, &[]);
+        let err = loader
+            .load_addresses(&[lookup_for(table_key, vec![0], vec![])])
+            .unwrap_err();
+        assert_eq!(err, AddressLoaderError::LookupTableAccountNotFound);
+        drop(overlay);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

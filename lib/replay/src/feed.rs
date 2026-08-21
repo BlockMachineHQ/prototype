@@ -780,19 +780,46 @@ pub fn spawn_feed(
     Builder::new()
         .name("bmReplayFeed".into())
         .spawn(move || {
-            run(
-                rx,
-                window,
-                driver,
-                filter,
-                initial,
-                tip,
-                fork_choice,
-                exit,
-                fatal,
-                exec_threads,
-                legacy_stake_weights,
-            )
+            let panic_exit = exit.clone();
+            let panic_fatal = fatal.clone();
+            let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(
+                    rx,
+                    window,
+                    &driver,
+                    filter,
+                    initial,
+                    tip,
+                    fork_choice,
+                    exit,
+                    fatal,
+                    exec_threads,
+                    legacy_stake_weights,
+                )
+            }));
+            let exit = match run_result {
+                Ok(exit) => exit,
+                Err(_) => {
+                    gauge!(BM_FATAL, "reason" => "feed_panic").set(1.0);
+                    tracing::error!("replay feed panicked; preserving fatal evidence");
+                    panic_fatal.store(true, Ordering::Relaxed);
+                    panic_exit.store(true, Ordering::Relaxed);
+                    FeedExit::Fatal
+                }
+            };
+            // P0-1 fatal-evidence: preserve the failing-transaction capture and
+            // a bounded delta index beside the (now dirty, never-reopened)
+            // store before the exit surfaces to main. Failures inside the
+            // capture are logged there and never mask the fatal exit.
+            if matches!(exit, FeedExit::Fatal)
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    driver.capture_fatal_evidence();
+                }))
+                .is_err()
+            {
+                tracing::error!("fatal-evidence capture panicked");
+            }
+            exit
         })
         .expect("spawn replay feed")
 }
@@ -801,7 +828,7 @@ pub fn spawn_feed(
 fn run(
     rx: Receiver<SlotComplete>,
     window: ShredWindow,
-    driver: ReplayDriver,
+    driver: &ReplayDriver,
     filter: ShredFilterState,
     initial: BTreeMap<Slot, Slot>,
     tip: Arc<AtomicU64>,
@@ -915,7 +942,7 @@ fn run(
     match replay_ready_slots(
         &mut slots,
         &window,
-        &driver,
+        driver,
         &filter,
         &pool,
         &exec_pool,
@@ -930,12 +957,12 @@ fn run(
     ) {
         Ok(FeedControl::Continue) => {}
         Ok(FeedControl::EpochBoundary { slot, epoch }) => {
-            halt_at_epoch_boundary(&driver, slot, epoch, &exit);
-            let feed_exit = finish_clean_feed(&driver, &oracle, &exit, &fatal);
+            halt_at_epoch_boundary(driver, slot, epoch, &exit);
+            let feed_exit = finish_clean_feed(driver, &oracle, &exit, &fatal);
             flush_metrics(
                 &mut stats,
                 &slots,
-                &driver,
+                driver,
                 &oracle,
                 &fork_choice,
                 &tip,
@@ -949,7 +976,7 @@ fn run(
             flush_metrics(
                 &mut stats,
                 &slots,
-                &driver,
+                driver,
                 &oracle,
                 &fork_choice,
                 &tip,
@@ -1003,7 +1030,7 @@ fn run(
                         flush_metrics(
                             &mut stats,
                             &slots,
-                            &driver,
+                            driver,
                             &oracle,
                             &fork_choice,
                             &tip,
@@ -1023,7 +1050,7 @@ fn run(
                 match replay_ready_slots(
                     &mut slots,
                     &window,
-                    &driver,
+                    driver,
                     &filter,
                     &pool,
                     &exec_pool,
@@ -1038,12 +1065,12 @@ fn run(
                 ) {
                     Ok(FeedControl::Continue) => {}
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
-                        halt_at_epoch_boundary(&driver, slot, epoch, &exit);
-                        let feed_exit = finish_clean_feed(&driver, &oracle, &exit, &fatal);
+                        halt_at_epoch_boundary(driver, slot, epoch, &exit);
+                        let feed_exit = finish_clean_feed(driver, &oracle, &exit, &fatal);
                         flush_metrics(
                             &mut stats,
                             &slots,
-                            &driver,
+                            driver,
                             &oracle,
                             &fork_choice,
                             &tip,
@@ -1057,7 +1084,7 @@ fn run(
                         flush_metrics(
                             &mut stats,
                             &slots,
-                            &driver,
+                            driver,
                             &oracle,
                             &fork_choice,
                             &tip,
@@ -1073,7 +1100,7 @@ fn run(
                     flush_metrics(
                         &mut stats,
                         &slots,
-                        &driver,
+                        driver,
                         &oracle,
                         &fork_choice,
                         &tip,
@@ -1090,7 +1117,7 @@ fn run(
                 match replay_ready_slots(
                     &mut slots,
                     &window,
-                    &driver,
+                    driver,
                     &filter,
                     &pool,
                     &exec_pool,
@@ -1105,12 +1132,12 @@ fn run(
                 ) {
                     Ok(FeedControl::Continue) => {}
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
-                        halt_at_epoch_boundary(&driver, slot, epoch, &exit);
-                        let feed_exit = finish_clean_feed(&driver, &oracle, &exit, &fatal);
+                        halt_at_epoch_boundary(driver, slot, epoch, &exit);
+                        let feed_exit = finish_clean_feed(driver, &oracle, &exit, &fatal);
                         flush_metrics(
                             &mut stats,
                             &slots,
-                            &driver,
+                            driver,
                             &oracle,
                             &fork_choice,
                             &tip,
@@ -1124,7 +1151,7 @@ fn run(
                         flush_metrics(
                             &mut stats,
                             &slots,
-                            &driver,
+                            driver,
                             &oracle,
                             &fork_choice,
                             &tip,
@@ -1141,7 +1168,7 @@ fn run(
                 match replay_ready_slots(
                     &mut slots,
                     &window,
-                    &driver,
+                    driver,
                     &filter,
                     &pool,
                     &exec_pool,
@@ -1156,12 +1183,12 @@ fn run(
                 ) {
                     Ok(FeedControl::Continue) => {}
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
-                        halt_at_epoch_boundary(&driver, slot, epoch, &exit);
-                        let feed_exit = finish_clean_feed(&driver, &oracle, &exit, &fatal);
+                        halt_at_epoch_boundary(driver, slot, epoch, &exit);
+                        let feed_exit = finish_clean_feed(driver, &oracle, &exit, &fatal);
                         flush_metrics(
                             &mut stats,
                             &slots,
-                            &driver,
+                            driver,
                             &oracle,
                             &fork_choice,
                             &tip,
@@ -1175,7 +1202,7 @@ fn run(
                         flush_metrics(
                             &mut stats,
                             &slots,
-                            &driver,
+                            driver,
                             &oracle,
                             &fork_choice,
                             &tip,
@@ -1194,7 +1221,7 @@ fn run(
                 match replay_ready_slots(
                     &mut slots,
                     &window,
-                    &driver,
+                    driver,
                     &filter,
                     &pool,
                     &exec_pool,
@@ -1209,12 +1236,12 @@ fn run(
                 ) {
                     Ok(FeedControl::Continue) => {}
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
-                        halt_at_epoch_boundary(&driver, slot, epoch, &exit);
-                        let feed_exit = finish_clean_feed(&driver, &oracle, &exit, &fatal);
+                        halt_at_epoch_boundary(driver, slot, epoch, &exit);
+                        let feed_exit = finish_clean_feed(driver, &oracle, &exit, &fatal);
                         flush_metrics(
                             &mut stats,
                             &slots,
-                            &driver,
+                            driver,
                             &oracle,
                             &fork_choice,
                             &tip,
@@ -1228,7 +1255,7 @@ fn run(
                         flush_metrics(
                             &mut stats,
                             &slots,
-                            &driver,
+                            driver,
                             &oracle,
                             &fork_choice,
                             &tip,
@@ -1248,7 +1275,7 @@ fn run(
             driver.current_slot(),
         ));
 
-        maybe_log(&mut stats, &slots, &driver, &oracle, &fork_choice, &tip);
+        maybe_log(&mut stats, &slots, driver, &oracle, &fork_choice, &tip);
 
         // Wedge check. Reset the warn rate-limiter whenever the frontier advances;
         // otherwise, once it has been still past the timeout with a non-empty
@@ -1332,7 +1359,7 @@ fn run(
         }
     }
 
-    let feed_exit = finish_feed(&driver, &oracle, &exit, &fatal);
+    let feed_exit = finish_feed(driver, &oracle, &exit, &fatal);
 
     // Terminal flush for the remaining exit paths (external `exit` via Ctrl+C
     // and an orderly completion-channel teardown): final counter deltas must not
@@ -1340,7 +1367,7 @@ fn run(
     flush_metrics(
         &mut stats,
         &slots,
-        &driver,
+        driver,
         &oracle,
         &fork_choice,
         &tip,
@@ -1938,7 +1965,7 @@ fn replay_slot(
         }
         let sanitize_start = Instant::now();
         let entry_address_loader = address_loader.clone().with_entry_index(entry_index);
-        let (txs, sigs) = sanitize_entry(entry, &entry_address_loader, &sanitize, pool)?;
+        let (txs, sigs) = sanitize_entry(entry, &entry_address_loader, &sanitize, pool, driver)?;
         profile.sanitize_verify_ns = profile
             .sanitize_verify_ns
             .saturating_add(elapsed_ns(sanitize_start));
@@ -2358,6 +2385,7 @@ fn sanitize_entry(
     address_loader: &StoreAddressLoader,
     sanitize: &SanitizeParams,
     pool: &ThreadPool,
+    driver: &ReplayDriver,
 ) -> Result<(Vec<ReplayTransaction>, UnverifiedSignatures), ReplayFeedError> {
     let num_txs = entry.transactions.len();
     let cloned = Entry {
@@ -2371,11 +2399,47 @@ fn sanitize_entry(
         pool,
         |versioned_tx, serialized_message| {
             let transaction_signature = versioned_tx.signatures.first().copied();
-            let result = ReplayTransaction::try_from(
-                create_static_transaction(versioned_tx, serialized_message, sanitize)?,
-                address_loader.clone(),
-                &sanitize.reserved_account_keys,
-            );
+            // P0-1 fatal-evidence source: kept because
+            // `create_static_transaction` consumes the transaction below; the
+            // clone is only serialized when sanitation fails.
+            let evidence_tx = versioned_tx.clone();
+            let record_failure = |error: String| {
+                let tx_bytes = wincode::serialize(&evidence_tx).unwrap_or_default();
+                let referenced_tables = match &evidence_tx.message {
+                    solana_message::VersionedMessage::V0(message) => message
+                        .address_table_lookups
+                        .iter()
+                        .map(|lookup| lookup.account_key)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                driver.record_fatal_tx(crate::driver::FatalTxCapture {
+                    slot: address_loader.current_slot(),
+                    entry_index: address_loader.entry_index().unwrap_or(0),
+                    signature: transaction_signature,
+                    error,
+                    tx_bytes,
+                    referenced_tables,
+                });
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                create_static_transaction(versioned_tx, serialized_message, sanitize).and_then(
+                    |transaction| {
+                        ReplayTransaction::try_from(
+                            transaction,
+                            address_loader.clone(),
+                            &sanitize.reserved_account_keys,
+                        )
+                    },
+                )
+            }));
+            let result = match result {
+                Ok(result) => result,
+                Err(payload) => {
+                    record_failure("panic during transaction sanitation".into());
+                    std::panic::resume_unwind(payload);
+                }
+            };
             if let Err(error) = &result {
                 tracing::warn!(
                     slot = address_loader.current_slot(),
@@ -2384,6 +2448,10 @@ fn sanitize_entry(
                     ?error,
                     "transaction sanitation failed"
                 );
+                // P0-1 fatal-evidence: preserve the failing transaction's raw
+                // bytes and referenced lookup tables so the fatal can be
+                // reconstructed offline. First-wins inside the driver.
+                record_failure(error.to_string());
             }
             result
         },
