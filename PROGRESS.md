@@ -209,6 +209,84 @@ slot-`440252343` extraction. A replacement run requires a newly concretized
 fresh-snapshot phase and its approximately 550--600 GiB extraction, or another
 operator-provided input; neither is inferred from the missing path.
 
+**Proposed 2026-08-21: fresh post-port D1 diagnostic (pending exact operator
+approval).** This record is a request, not authorization. It replaces the
+impossible retained-store rerun above; no listed state-changing command may run
+until the operator explicitly approves this exact phase in the current session
+and confirms that F1 forwarding is live.
+
+- **Outcome:** build the locally green slot-time + ALT diagnostic candidate,
+  obtain a fresh pinned-A1 mainnet snapshot, replay F1-forwarded shreds for at
+  most four hours, seek exact oracle matches and the live 350 ms effective
+  boundary, and preserve any ALT/stall/memory terminal evidence. This is not the
+  48-hour acceptance run and does not start its clock.
+- **Candidate:** branch `agave-4.2.1`, source revision
+  `7c23792625e970ab8869ad1bf501c315bcd8c1ad` (`a98b8cf` slot parameters +
+  `5d8af88` ALT evidence + documentation only). The two behavior commits each
+  passed tests, all-target check, clippy `-D warnings`, and release build; the
+  final behavior tree passes 300 tests.
+- **Fresh D1 paths:** run `/home/bm/bm/slot-port-7c23792`, source
+  `/home/bm/bm/slot-port-7c23792/src`, ledger/store under
+  `/home/bm/bm/slot-port-7c23792/store`, logs under
+  `/home/bm/bm/slot-port-7c23792/logs`, tmux `bm-slot-port-7c23792`. The command
+  must first require that the run path does not exist. No other store/path is
+  opened, moved, deleted, or reused.
+- **Allowed source/build commands:** source-only `git archive` transfer (no
+  secrets, `.git`, `target`, snapshot, or runtime data), then an offline locked
+  D1 release build using the existing Rust/Cargo cache:
+
+  ```text
+  git archive --format=tar 7c23792625e970ab8869ad1bf501c315bcd8c1ad |
+    ssh bm-eu-d1 'set -e; test ! -e /home/bm/bm/slot-port-7c23792; mkdir -p /home/bm/bm/slot-port-7c23792/src; tar -xf - -C /home/bm/bm/slot-port-7c23792/src; printf "%s clean\n" 7c23792625e970ab8869ad1bf501c315bcd8c1ad > /home/bm/bm/slot-port-7c23792/src/REVISION'
+  ssh bm-eu-d1 'set -e; export PATH=$HOME/.cargo/bin:$PATH; cd /home/bm/bm/slot-port-7c23792/src; CARGO_NET_OFFLINE=true timeout 60m cargo build -p bm --release --locked; sha256sum target/release/bm | tee target/release/bm.sha256'
+  ```
+
+- **Allowed launch/stop commands:** launch once with repository `make
+  d1-start`, exact fresh-state flags below, and no restart. Read-only
+  `d1-status`, `d1-logs`, `d1-attach`, SSH process/host inspection, and metrics
+  reads are allowed during the run. `d1-stop` is allowed once at the four-hour
+  bound, an operator stop, or a resource stop condition; if Ctrl-C does not stop
+  bm within 120 seconds, one `SIGTERM` to that exact bm PID is allowed. No other
+  signal is allowed.
+
+  ```text
+  make d1-start RUN=slot-port-7c23792 BM_SESSION=bm-slot-port-7c23792 BM_FLAGS='--fresh-snapshot --ingress jito --snapshot-peer 8vBnxc1L8wezQ2vs8V2tuZ1ZhZeLSiiHMNxD8ZQdfDUv@152.53.162.73:8897 --snapshot-peer-only --ledger-dir /home/bm/bm/slot-port-7c23792/store/ledger --snapshot-archives-dir /home/bm/bm/slot-port-7c23792/store/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --shred-ram-slots 4096 --shred-ram-bytes 4294967296 --read-cache-bytes 8589934592'
+  make d1-stop RUN=slot-port-7c23792 BM_SESSION=bm-slot-port-7c23792
+  ```
+
+- **Inputs/network:** A1 is exactly
+  `8vBnxc1L8wezQ2vs8V2tuZ1ZhZeLSiiHMNxD8ZQdfDUv@152.53.162.73:8897`, fail
+  closed with no gossip fallback; record the selected full/incremental identities.
+  F1 is expected source `159.195.49.63` forwarding Jito UDP to D1
+  `152.53.86.48:8001`; current forwarding confirmation is a launch prerequisite,
+  and absence of observed ingress for ten minutes after bind is a stop. Ordinary
+  mainnet gossip and bounded UDP repair use existing ports. No firewall or
+  external-machine change is authorized. Snapshot ingress is expected around
+  110 GiB compressed plus the incremental; source upload is source-only and the
+  Cargo build is offline.
+- **Bounds:** D1 read-only preflight observed 12 vCPU, 31 GiB RAM, no swap,
+  959 GiB free, no bm process, and no tmux session. Build is bounded to 60
+  minutes and 30 GiB additional disk. Runtime is bounded to four hours from bm
+  process start, expected RSS at or below 24 GiB, snapshot/extract plus transient
+  shreds at or below 650 GiB, and must stop before free disk falls below 250 GiB.
+- **Evidence:** exact revision and command, binary SHA-256, selected A1 archive
+  identities and transfer rates, F1 ingress evidence, tmux/log path, process exit,
+  peak RSS/free disk, bootstrap phase/stage metrics, replay frontier and
+  350-ms-boundary reach, exact computed/matched/unreconciled/pending accounting,
+  confirmation/vote trail, and any fatal sidecar/store state. Write a dated
+  report for every terminal outcome.
+- **Stop policy:** stop on process exit, A1 pinned-peer failure, ten minutes with
+  no F1 ingress after bind, OOM or RSS above 24 GiB, free disk below 250 GiB or
+  extraction projection breach, fatal, ALT error, reconciled mismatch, prefetch
+  fault, store/flush error, mandatory worker/channel failure, diagnosed
+  confirmation stall, four-hour bound, or operator stop. Leave the attempt
+  stopped and preserve all source, logs, and runtime state; do not reopen,
+  restart, delete, move, repair, or reuse it without a new authorization.
+- **Exclusions:** retained-state reuse, acceptance-clock start, branch push or
+  promotion, firewall/service/package/toolchain changes, dependency downloads,
+  D1 cleanup, external A1/F1 changes, P0 implementation from D1, checkpoint
+  reopen, and any automatic retry or restart.
+
 **Operator queue decision 2026-08-19:** promote historical slot-time parameter
 parity to the head of the fix queue. This is a planning decision, not an
 implementation authorization in this docs-only batch. The ALT reproduction,
