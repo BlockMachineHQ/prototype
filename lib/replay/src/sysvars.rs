@@ -33,6 +33,7 @@
 //! those carry forward unchanged.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use solana_account::{AccountSharedData, ReadableAccount};
@@ -45,6 +46,7 @@ use solana_sdk_ids::sysvar;
 use solana_slot_hashes::SlotHashes;
 use solana_slot_history::SlotHistory;
 
+use crate::slot_params::SlotParamsArchive;
 use crate::timestamp::{
     MAX_ALLOWABLE_DRIFT_PERCENTAGE_FAST, MAX_ALLOWABLE_DRIFT_PERCENTAGE_SLOW_V2, MaxAllowableDrift,
     calculate_stake_weighted_timestamp,
@@ -64,15 +66,13 @@ pub(crate) const MAX_RECENT_BLOCKHASHES: usize = 150;
 /// blockhash (constant; the fee governor has not moved off the default).
 const LAMPORTS_PER_SIGNATURE: u64 = 5000;
 
-/// `warp_timestamp_again` has been active on mainnet for years, so the
-/// stake-weighted timestamp always runs with the u64-fix path.
-const FIX_ESTIMATE_INTO_U64: bool = true;
-
 pub struct SlotSysvars {
     epoch_schedule: EpochSchedule,
-    /// `ns_per_slot` from the snapshot manifest's bank timing; the timestamp
-    /// estimate's PoH offset uses it as the slot duration.
-    ns_per_slot: u128,
+    /// Historical slot-parameter archive: the timestamp estimate's PoH offset
+    /// is integrated piecewise across slot-time regimes (agave
+    /// `Bank::get_timestamp_estimate`, bank.rs:2981-2989). Rebuilt at each
+    /// epoch-boundary swap.
+    slot_params: Arc<SlotParamsArchive>,
     clock: Clock,
     /// Snapshot sysvar accounts kept as templates so each rewrite inherits the
     /// real owner / rent-exempt lamports (agave's
@@ -102,13 +102,13 @@ impl SlotSysvars {
         slot_history_account: AccountSharedData,
         recent_blockhashes_account: AccountSharedData,
         epoch_schedule: EpochSchedule,
-        ns_per_slot: u128,
+        slot_params: Arc<SlotParamsArchive>,
     ) -> Self {
         let recent_blockhashes = parse_recent_blockhashes(recent_blockhashes_account.data())
             .unwrap_or_else(|error| panic!("invalid RecentBlockhashes sysvar account: {error}"));
         Self {
             epoch_schedule,
-            ns_per_slot,
+            slot_params,
             clock,
             clock_account,
             slot_hashes,
@@ -118,6 +118,13 @@ impl SlotSysvars {
             recent_blockhashes_account,
             recent_blockhashes,
         }
+    }
+
+    /// Swap in the epoch-boundary archive rebuild (agave refreshes slot params
+    /// at every `process_new_epoch`). Called between slots by the driver's
+    /// `advance_epoch`.
+    pub fn update_slot_params(&mut self, slot_params: Arc<SlotParamsArchive>) {
+        self.slot_params = slot_params;
     }
 
     /// Bank-construction sysvar rewrites for `slot` (parent `parent_slot`,
@@ -221,7 +228,19 @@ impl SlotSysvars {
             fast: MAX_ALLOWABLE_DRIFT_PERCENTAGE_FAST,
             slow: MAX_ALLOWABLE_DRIFT_PERCENTAGE_SLOW_V2,
         };
-        let slot_duration = Duration::from_nanos(self.ns_per_slot as u64);
+        // agave `get_timestamp_estimate` (bank.rs:2981-2989): the elapsed
+        // PoH duration covers slots `(from_slot, to_slot]`, integrated
+        // piecewise across historical slot-time regimes.
+        let slot_params = self.slot_params.clone();
+        let elapsed_slot_duration = move |from_slot: Slot, to_slot: Slot| {
+            if from_slot >= to_slot {
+                Duration::ZERO
+            } else {
+                Duration::from_nanos_u128(
+                    slot_params.slot_range_duration_nanos(from_slot.saturating_add(1), to_slot),
+                )
+            }
+        };
 
         // `unix_timestamp` starts at the parent's value and only moves to the
         // estimate when one exists; it never decreases (monotonic clamp).
@@ -230,10 +249,9 @@ impl SlotSysvars {
             recent_timestamps,
             epoch_stakes,
             slot,
-            slot_duration,
+            elapsed_slot_duration,
             epoch_start_anchor,
             max_allowable_drift,
-            FIX_ESTIMATE_INTO_U64,
         ) {
             unix_timestamp = estimate.max(ancestor_timestamp);
         }
@@ -389,6 +407,17 @@ fn serialize_recent_blockhashes(entries: &VecDeque<(Hash, u64)>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slot_params::LEGACY_SLOT_PARAMS;
+
+    /// A legacy-only archive (no slot-time gates active) — the mainnet shape
+    /// through the end of epoch 1019.
+    fn legacy_archive() -> Arc<SlotParamsArchive> {
+        Arc::new(SlotParamsArchive::new(
+            &agave_feature_set::FeatureSet::default(),
+            &EpochSchedule::custom(432_000, 432_000, false),
+            LEGACY_SLOT_PARAMS,
+        ))
+    }
 
     fn seed() -> (SlotSysvars, EpochSchedule, Slot) {
         let owner = sysvar::id();
@@ -423,7 +452,7 @@ mod tests {
             slot_history_account,
             recent_blockhashes_account,
             epoch_schedule.clone(),
-            400_000_000, // 400ms in ns
+            legacy_archive(),
         );
         (sysvars, epoch_schedule, seed_slot)
     }
@@ -520,6 +549,76 @@ mod tests {
         assert_eq!(writes[1].1.data().len(), RECENT_BLOCKHASHES_LEN);
         let entries = parse_recent_blockhashes(writes[1].1.data()).unwrap();
         assert_eq!(entries.front(), Some(&(blockhash, LAMPORTS_PER_SIGNATURE)));
+    }
+
+    /// Across a slot-time transition the PoH offset is integrated piecewise:
+    /// with the real mainnet archive (350 ms effective at slot 440_640_000), a
+    /// slot 1_000 slots into epoch 1020 drift-clamps low votes against a PoH
+    /// estimate of 350 s — a constant-400 ms model would clamp at 400 s and
+    /// produce a different Clock.
+    #[test]
+    fn timestamp_poh_offset_is_piecewise_across_a_slot_time_transition() {
+        let owner = sysvar::id();
+        let epoch_schedule = EpochSchedule::custom(432_000, 432_000, false);
+        // First slot of epoch 1020 (350 ms effective from here).
+        let transition = 440_640_000;
+        let mut feature_set = agave_feature_set::FeatureSet::default();
+        feature_set.activate(
+            &agave_feature_set::reduce_slot_time_to_350ms::id(),
+            440_208_000,
+        );
+        let archive = Arc::new(SlotParamsArchive::new(
+            &feature_set,
+            &epoch_schedule,
+            LEGACY_SLOT_PARAMS,
+        ));
+
+        let seed_slot = transition + 1_000; // inside epoch 1020
+        let epoch_start =
+            epoch_schedule.get_first_slot_in_epoch(epoch_schedule.get_epoch(seed_slot));
+        assert_eq!(epoch_start, transition);
+        let clock = Clock {
+            slot: seed_slot,
+            epoch: epoch_schedule.get_epoch(seed_slot),
+            epoch_start_timestamp: 1_700_000_000,
+            leader_schedule_epoch: epoch_schedule.get_leader_schedule_epoch(seed_slot),
+            unix_timestamp: 1_700_000_000,
+        };
+        let rent = Rent::default();
+        let mut sysvars = SlotSysvars::new(
+            clock,
+            AccountSharedData::new(rent.minimum_balance(CLOCK_LEN), 0, &owner),
+            SlotHashes::new(&[(seed_slot, Hash::new_unique())]),
+            AccountSharedData::new(rent.minimum_balance(SLOT_HASHES_LEN), 0, &owner),
+            SlotHistory::default(),
+            AccountSharedData::new(rent.minimum_balance(SLOT_HISTORY_LEN), 0, &owner),
+            AccountSharedData::new(
+                rent.minimum_balance(RECENT_BLOCKHASHES_LEN),
+                RECENT_BLOCKHASHES_LEN,
+                &owner,
+            ),
+            epoch_schedule.clone(),
+            archive,
+        );
+
+        // Votes far in the past force the fast-drift clamp, whose value
+        // exposes the integrated regime. Bank slot = seed_slot + 1, so the
+        // anchor range covers 1001 slots at 350 ms: poh = 350 s, band =
+        // floor(350.35 * 25 / 100) = 87 s → estimate = 1_700_000_263. The
+        // constant-400 ms model would give 400 - 100 = 1_700_000_300.
+        let v0 = Pubkey::new_unique();
+        let recent = HashMap::from([(v0, (seed_slot, 1_600_000_000i64))]);
+        let stakes = HashMap::from([(v0, (100u64, ()))]);
+        let writes = sysvars.advance(
+            seed_slot + 1,
+            seed_slot,
+            Hash::new_unique(),
+            &recent,
+            &stakes,
+            &rent,
+        );
+        let clock: Clock = bincode::deserialize(writes[1].1.data()).unwrap();
+        assert_eq!(clock.unix_timestamp, 1_700_000_263);
     }
 
     #[test]

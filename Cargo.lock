@@ -1175,6 +1175,7 @@ dependencies = [
  "solana-compute-budget",
  "solana-compute-budget-instruction",
  "solana-compute-budget-program",
+ "solana-cost-model",
  "solana-entry",
  "solana-epoch-rewards",
  "solana-epoch-rewards-hasher",

@@ -385,20 +385,12 @@ pub fn inflation_validator_rewards(
     (validator_rate * capitalization as f64 * epoch_duration_in_years) as u64
 }
 
-/// `epoch_duration_in_years` — agave `bank.rs:2465-2470`:
-/// `slots_in_epoch / slots_per_year`.
+/// `epoch_duration_in_years` — agave `bank.rs:2882-2888`: `slots_in_epoch /
+/// slots_per_year_for_epoch`, where the caller passes the REWARDED EPOCH's
+/// first-slot `slots_per_year` (agave `slots_per_year_for_epoch`,
+/// bank.rs:2844-2847) — that value changes across a slot-time transition.
 pub fn epoch_duration_in_years(slots_in_epoch: u64, slots_per_year: f64) -> f64 {
     slots_in_epoch as f64 / slots_per_year
-}
-
-/// `slot_in_year_for_inflation` — agave `bank.rs:2503-2508`:
-/// `inflation_num_slots / slots_per_year`. `inflation_num_slots` is
-/// `bank.rs:2492-2501`: first slot of the current epoch minus the normalized
-/// inflation-start slot (first slot of the epoch before the inflation-activation
-/// epoch). On mainnet full inflation is long active, so this is a large stable
-/// value; callers pass the resolved `inflation_num_slots`.
-pub fn slot_in_year_for_inflation(inflation_num_slots: u64, slots_per_year: f64) -> f64 {
-    inflation_num_slots as f64 / slots_per_year
 }
 
 /// Verbatim port of agave `epoch_rewards_hasher.rs:6-24` `hash_rewards_into_partitions`:
@@ -420,14 +412,19 @@ pub fn hash_rewards_into_partitions(
     indices
 }
 
-/// Number of partition blocks — agave `mod.rs:394-413`
-/// `get_reward_distribution_num_blocks`: `div_ceil(num_rewards, 4096)` clamped to
-/// `[1, max(slots_per_epoch/10, 1)]`. (Warmup epochs force 1, but mainnet is past
-/// warmup — the caller handles the warmup case.)
+/// Legacy (pre-slot-time-reduction) partitioned-rewards stores-per-block
+/// budget — the mainnet-restored slot-0 value of the same name in agave
+/// `SlotParams`. The EFFECTIVE per-boundary value is looked up from the
+/// slot-parameter archive (`SlotParamsArchive::params_at_slot`): 4096 legacy,
+/// 3584 from the first effective slot of the 350 ms regime.
 pub const STAKE_ACCOUNT_STORES_PER_BLOCK: u64 = 4096;
 
-pub fn reward_distribution_num_blocks(num_rewards: usize, slots_per_epoch: u64) -> u64 {
-    let num_chunks = (num_rewards as u64).div_ceil(STAKE_ACCOUNT_STORES_PER_BLOCK);
+pub fn reward_distribution_num_blocks(
+    num_rewards: usize,
+    slots_per_epoch: u64,
+    stores_per_block: u64,
+) -> u64 {
+    let num_chunks = (num_rewards as u64).div_ceil(stores_per_block);
     num_chunks.clamp(1, (slots_per_epoch / 10).max(1))
 }
 
@@ -560,15 +557,20 @@ mod tests {
 
     #[test]
     fn distribution_num_blocks_div_ceil_and_clamp() {
+        const LEGACY: u64 = STAKE_ACCOUNT_STORES_PER_BLOCK;
+        const REDUCED: u64 = 3_584;
         // fewer than one block's worth → 1
-        assert_eq!(reward_distribution_num_blocks(0, 432_000), 1);
-        assert_eq!(reward_distribution_num_blocks(1, 432_000), 1);
-        assert_eq!(reward_distribution_num_blocks(4096, 432_000), 1);
+        assert_eq!(reward_distribution_num_blocks(0, 432_000, LEGACY), 1);
+        assert_eq!(reward_distribution_num_blocks(1, 432_000, LEGACY), 1);
+        assert_eq!(reward_distribution_num_blocks(4096, 432_000, LEGACY), 1);
         // div_ceil
-        assert_eq!(reward_distribution_num_blocks(4097, 432_000), 2);
-        assert_eq!(reward_distribution_num_blocks(4096 * 3, 432_000), 3);
+        assert_eq!(reward_distribution_num_blocks(4097, 432_000, LEGACY), 2);
+        assert_eq!(reward_distribution_num_blocks(4096 * 3, 432_000, LEGACY), 3);
         // clamp to slots_per_epoch/10
-        assert_eq!(reward_distribution_num_blocks(4096 * 100, 200), 20);
+        assert_eq!(reward_distribution_num_blocks(4096 * 100, 200, LEGACY), 20);
+        // the 350 ms regime's smaller budget crosses a block boundary sooner
+        assert_eq!(reward_distribution_num_blocks(3_584, 432_000, REDUCED), 1);
+        assert_eq!(reward_distribution_num_blocks(3_585, 432_000, REDUCED), 2);
     }
 
     #[test]

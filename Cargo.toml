@@ -107,6 +107,8 @@ solana-runtime-transaction = { version = "=4.2.1", features = ["agave-unstable-a
 solana-transaction-context = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-compute-budget = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-compute-budget-instruction = { version = "=4.2.1", features = ["agave-unstable-api"] }
+# CostTrackerLimits for the verbatim agave 4.2.1 slot_params table port.
+solana-cost-model = "=4.2.1"
 solana-fee = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-builtins = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-system-program = "=4.2.1"

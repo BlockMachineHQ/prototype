@@ -6,7 +6,7 @@ routing live in `CLAUDE.md`; runtime mechanisms live in Rust code. Immutable
 runtime evidence lives in `docs/reports/`, indexed by
 `docs/reports/changelog.md`.
 
-**Last updated:** 2026-08-19.
+**Last updated:** 2026-08-21.
 
 ## Branches
 
@@ -233,20 +233,25 @@ legacy fee deposits, removed reward minimum filtering, feature-gated fixed-point
 stake math, the 6960 rent safeguard, stake-v5.1 migration, and explicit wincode
 SlotHashes/SlotHistory handling.
 
-Current mainnet replay is blocked by the now-active `reduce_slot_time_to_350ms`
-feature, activated at slot `440208000` (epoch 1019 boundary). The startup guard
-correctly refuses to replay until historical slot-parameter behavior is ported;
-the other checked 4.2.1 feature gates remained inactive at snapshot slot
-`440252343`. The complete A1 bootstrap and guard-halt evidence is recorded in
-the 2026-08-19 terminal reports.
+The uncommitted local candidate now ports Agave's historical 350/300/250/200 ms
+slot-parameter archive. `reduce_slot_time_to_350ms` activated at slot
+`440208000`, but its bank-state effect begins at Agave's epoch-rounded effective
+slot `440640000`; the port applies that distinction to timestamps, inflation,
+rewards, and PoH parameters, archives Agave's reduced execution-limit values,
+and replaces the broad startup guard with history consistency validation. Cost
+admission remains the existing P0-3 gap, and shred intake still uses the legacy
+superset receive caps; neither is silently claimed as enforced parity. The
+candidate passes the local workspace gate. This is local
+validation only: the retained D1 store has not been reopened, no D1 rerun has
+been performed, and the acceptance gate remains open. The other checked 4.2.1
+feature gates remained inactive at snapshot slot `440252343`.
 
 At mainnet finalized slot `440041338` on 2026-08-18, the public RPC returned no
 accounts for the queried 4.2.1 SIMD-0392, rekeyed custom-commission, stake-v5.1,
 6960-rent-reset, or four slot-time-reduction feature IDs. This is transient
 readiness evidence, not an activation guarantee; recheck the candidate snapshot
-before D1 launch. bm currently fails closed if SIMD-0392 or a slot-time reduction
-is active because their reward adjustment or historical slot-parameter behavior
-is not yet ported. The 4.2.1 inflation-commission extension of
+before D1 launch. bm still fails closed if SIMD-0392 is active because its reward
+adjustment is not yet ported. The 4.2.1 inflation-commission extension of
 `custom_commission_collector` remains open and must be ported or contained before
 that rekeyed feature can be accepted as active.
 

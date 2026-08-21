@@ -17,17 +17,6 @@ use solana_pubkey::Pubkey;
 
 use crate::overlay::OverlayStore;
 
-pub fn active_slot_time_reduction(feature_set: &FeatureSet) -> Option<Pubkey> {
-    [
-        agave_feature_set::reduce_slot_time_to_350ms::id(),
-        agave_feature_set::reduce_slot_time_to_300ms::id(),
-        agave_feature_set::reduce_slot_time_to_250ms::id(),
-        agave_feature_set::reduce_slot_time_to_200ms::id(),
-    ]
-    .into_iter()
-    .find(|feature_id| feature_set.is_active(feature_id))
-}
-
 pub fn active_unported_reward_feature(feature_set: &FeatureSet) -> Option<Pubkey> {
     [
         // SIMD-0392 changes delegation adjustment during reward calculation and
@@ -237,15 +226,6 @@ mod tests {
                 precompile.program_id
             );
         }
-    }
-
-    #[test]
-    fn slot_time_reductions_are_detected_for_fail_closed_guard() {
-        let mut feature_set = FeatureSet::default();
-        assert_eq!(active_slot_time_reduction(&feature_set), None);
-        let feature_id = agave_feature_set::reduce_slot_time_to_300ms::id();
-        feature_set.activate(&feature_id, 42);
-        assert_eq!(active_slot_time_reduction(&feature_set), Some(feature_id));
     }
 
     #[test]

@@ -75,6 +75,7 @@ use crate::features;
 use crate::fees::{self, FeeCollector};
 use crate::overlay::{OverlayError, OverlayStore};
 use crate::rewards::{self, DelegatedVoteState, PointValue, StakeRewardItem};
+use crate::slot_params::{SlotParamsArchive, archive_for_snapshot, check_matches_slot_params};
 use crate::stakes::{ReplayStakesCache, ReplayVoteAccounts};
 use crate::sysvars::{MAX_RECENT_BLOCKHASHES, SlotSysvars, parse_recent_blockhashes};
 
@@ -187,8 +188,9 @@ pub struct BankHashSeed {
 /// Reconstructs a forward driver from a persisted resume checkpoint. The
 /// lattice/chain/window come from the store's checkpoint blobs (written
 /// atomically with the accounts at the resume slot); epoch stakes, leaders, and
-/// `ns_per_slot` still come from the kept manifest (valid within the resume's
-/// single epoch). No `self_check` runs — it validates the manifest snapshot
+/// the genesis timing baseline still come from the kept manifest. Effective
+/// timing at the resume slot is reconstructed from the feature archive. No
+/// `self_check` runs — it validates the manifest snapshot
 /// seed, which is irrelevant when seeding from a persisted checkpoint.
 pub struct ResumeSeed {
     /// The durable checkpoint slot (== store `bank_slot`); replay resumes at its
@@ -200,10 +202,10 @@ pub struct ResumeSeed {
     pub bank_hashes_bytes: Vec<u8>,
     /// Persisted serialized blockhash-validity window (`VecDeque<Hash>`).
     pub recent_blockhashes_bytes: Vec<u8>,
-    /// `ns_per_slot` from the manifest's bank timing.
+    /// Genesis slot-time baseline from the retained manifest.
     pub ns_per_slot: u128,
     /// `ticks_per_slot` / `hashes_per_tick` from the manifest's genesis PoH
-    /// config (kept manifest is valid within the resume's single epoch).
+    /// config.
     pub ticks_per_slot: u64,
     pub hashes_per_tick: Option<u64>,
     /// Frozen per-epoch vote stake weighting, keyed by vote pubkey.
@@ -508,6 +510,12 @@ struct EpochContext {
     /// Feature-derived activation epoch used by every stake warmup/cooldown
     /// calculation and cache mutation in this epoch.
     new_warmup_cooldown_rate_epoch: Option<Epoch>,
+    /// Historical slot-parameter archive for this epoch — the full transition
+    /// map from slot 0, rebuilt at every boundary with the post-activation
+    /// feature set (agave `refresh_slot_params`, bank.rs:6088). Timestamps,
+    /// PoH hashes-per-tick, and inflation math look up per slot, so the swap
+    /// only matters when a slot-time gate newly activates.
+    slot_params: Arc<SlotParamsArchive>,
 }
 
 pub struct ReplayDriver {
@@ -554,19 +562,19 @@ pub struct ReplayDriver {
     /// slot; cluster-skipped slots never enter the feed). Partitioned epoch-reward
     /// distribution is indexed by block height, so this must be exact.
     block_height: AtomicU64,
-    /// Genesis `slots_per_year`, constant, for the epoch-boundary reward total
-    /// (`rewards::inflation_validator_rewards`). The inflation curve itself is
-    /// epoch-scoped (`EpochContext.inflation`).
-    slots_per_year: f64,
     /// Partitioned-epoch-reward machine state (agave `EpochRewardStatus`):
     /// `Inactive` between epochs, `Active` while a boundary's rewards are being
     /// distributed block-by-block. Only the feed thread touches it (Mutex for
     /// interior mutability under `&self`).
     reward_status: Mutex<crate::rewards::RewardStatus>,
-    /// Genesis PoH constants for `verify_ticks` (agave `blockstore_processor.rs`
-    /// `verify_ticks:1090`). Constant intra-epoch, from the manifest.
+    /// Genesis `ticks_per_slot` PoH constant for `verify_ticks` (agave
+    /// `blockstore_processor.rs:1090`); constant for the whole run (a genesis
+    /// knob, not part of the slot-time reduction tables). `hashes_per_tick`
+    /// is per-slot from `EpochContext::slot_params`.
     ticks_per_slot: u64,
-    hashes_per_tick: Option<u64>,
+    /// Agave preserves a genesis `hashes_per_tick == None` across slot-time
+    /// transitions rather than enabling PoH hashing from the transition table.
+    hashes_per_tick_enabled: bool,
     slot: AtomicU64,
     /// Running per-slot sysvars (Clock, SlotHashes, SlotHistory). Behind a Mutex
     /// only for interior mutability under `&self`; the feed is single-threaded.
@@ -728,12 +736,49 @@ impl ReplayDriver {
             "alpenglow is active in the snapshot epoch — bm cannot replay it bit-faithfully; \
              refusing at startup instead of diverging (documented Alpenglow exception)"
         );
-        assert!(
-            features::active_slot_time_reduction(&feature_set).is_none(),
-            "a slot-time reduction is active in the snapshot epoch, but bm has no historical \
-             slot-parameter archive; refusing instead of applying one constant to pre-transition \
-             timestamps, inflation, PoH, rewards, and execution limits"
+        // Historical slot-parameter archive (agave 4.2.1 `SlotParamsArchive`,
+        // runtime/src/slot_params.rs): rebuilt from the feature-gate accounts
+        // at construction — a gate activating in epoch E is effective from the
+        // first slot of E+1. Baseline selection mirrors agave
+        // `snapshot_restore_slot_params_baseline` (bank.rs:2775-2791): while
+        // no reduction is effective the restored manifest timing is the
+        // slot-0 truth; once one is, the mainnet-genesis (legacy) baseline
+        // applies so pre-transition lookups stay correct.
+        let is_resume = matches!(&seed, DriverSeed::Resume(_));
+        let ns_per_slot = seed.ns_per_slot();
+        let ticks_per_slot = seed.ticks_per_slot();
+        let hashes_per_tick = seed.hashes_per_tick();
+        let (inflation, slots_per_year) = seed.inflation();
+        let restored_params = crate::slot_params::SlotParams::genesis_baseline(
+            ns_per_slot,
+            slots_per_year,
+            hashes_per_tick,
+            rewards::STAKE_ACCOUNT_STORES_PER_BLOCK,
         );
+        let slot_params = Arc::new(archive_for_snapshot(
+            &feature_set,
+            &epoch_schedule,
+            slot,
+            restored_params,
+        ));
+        // Precise fail-closed replacing the previous broad slot-time halt
+        // (agave `assert_bank_matches_slot_params`, bank.rs:4860-4890): a
+        // snapshot whose manifest timing disagrees with the params effective
+        // at its slot has an inconsistent history and must not replay.
+        // A pristine snapshot carries current bank timing fields and must match
+        // them exactly. A schema-v10 resume checkpoint does not persist those
+        // derived fields; reconstruct them from the durable feature accounts
+        // instead of comparing the resume slot against the old manifest bank.
+        if !is_resume {
+            check_matches_slot_params(
+                &slot_params,
+                slot,
+                ns_per_slot,
+                slots_per_year,
+                hashes_per_tick,
+            )
+            .unwrap_or_else(|error| panic!("fatal slot-time history inconsistency: {error}"));
+        }
         assert!(
             features::active_unported_reward_feature(&feature_set).is_none(),
             "a 4.2.1 reward-semantics feature is active in the snapshot epoch, but bm has not \
@@ -777,12 +822,8 @@ impl ReplayDriver {
         // only carries runtime execution flags.
         register_builtins(&processor, &feature_set);
 
-        let ns_per_slot = seed.ns_per_slot();
-        let ticks_per_slot = seed.ticks_per_slot();
-        let hashes_per_tick = seed.hashes_per_tick();
         // Running supply + block height (fee burn ↓ / reward mint ↑; per-block).
         let (capitalization, block_height) = seed.running_state();
-        let (inflation, slots_per_year) = seed.inflation();
         // F3: the REAL on-chain Rent, read from the store's Rent sysvar — not a
         // hardcoded `Rent::default()`. On mainnet-beta this equals the genesis
         // default byte-for-byte (so the bank hash is unchanged), but reading the
@@ -833,7 +874,7 @@ impl ReplayDriver {
             read_sysvar_account(&store, &sysvar::slot_history::id()),
             recent_blockhashes_account,
             epoch_schedule.clone(),
-            ns_per_slot,
+            slot_params.clone(),
         );
 
         let bankhash = match seed {
@@ -903,6 +944,7 @@ impl ReplayDriver {
             vat_burn_vote_accounts: None,
             block_revenue_collectors: std::sync::OnceLock::new(),
             new_warmup_cooldown_rate_epoch,
+            slot_params: slot_params.clone(),
         };
 
         Self {
@@ -919,10 +961,9 @@ impl ReplayDriver {
             hard_forks,
             capitalization: AtomicU64::new(capitalization),
             block_height: AtomicU64::new(block_height),
-            slots_per_year,
             reward_status: Mutex::new(crate::rewards::RewardStatus::Inactive),
             ticks_per_slot,
-            hashes_per_tick,
+            hashes_per_tick_enabled: hashes_per_tick.is_some(),
             slot: AtomicU64::new(slot),
             sysvars: Mutex::new(sysvars),
             bankhash: Mutex::new(bankhash),
@@ -1273,16 +1314,6 @@ impl ReplayDriver {
             );
             return Ok(false);
         }
-        if let Some(feature_id) = features::active_slot_time_reduction(&feature_set) {
-            tracing::warn!(
-                new_epoch,
-                boundary_slot,
-                %feature_id,
-                pending = pending_features.contains(&feature_id),
-                "slot-time reduction requires an unimplemented historical parameter archive",
-            );
-            return Ok(false);
-        }
         if let Some(feature_id) = features::active_unported_reward_feature(&feature_set) {
             tracing::warn!(
                 new_epoch,
@@ -1413,6 +1444,17 @@ impl ReplayDriver {
         // activation-first ordering (process_new_epoch bank.rs:1749-1786).
         let inflation = features::inflation_after_activations(&pending_features, &feature_set)
             .unwrap_or(self.epoch_ctx().inflation);
+        // Rebuild the slot-parameter archive with the post-activation feature
+        // set, preserving the slot-0 baseline (agave `refresh_slot_params`,
+        // bank.rs:6088 runs unconditionally at every `process_new_epoch`). A
+        // slot-time gate activated at this boundary becomes effective at the
+        // first slot of the NEXT epoch; consumers look params up per slot, so
+        // no further action is needed for the flip itself.
+        let slot_params = Arc::new(SlotParamsArchive::new(
+            &feature_set,
+            &self.epoch_schedule,
+            self.epoch_ctx().slot_params.baseline_params(),
+        ));
         let boundary_vote_accounts = Arc::new(boundary_vote_accounts);
         let ctx = EpochContext {
             epoch: new_epoch,
@@ -1427,8 +1469,11 @@ impl ReplayDriver {
             vat_burn_vote_accounts: publish_epoch.then_some(boundary_vote_accounts),
             block_revenue_collectors: std::sync::OnceLock::new(),
             new_warmup_cooldown_rate_epoch,
+            slot_params: slot_params.clone(),
         };
         *self.epoch.write().unwrap() = Arc::new(ctx);
+        // Keep the sysvars' piecewise timestamp math on the rebuilt archive.
+        self.sysvars.lock().unwrap().update_slot_params(slot_params);
 
         // Now that replay understands the epoch, let its shreds verify.
         source.extend_sigverify(new_epoch);
@@ -1484,10 +1529,20 @@ impl ReplayDriver {
         self.epoch_ctx().sanitize.clone()
     }
 
-    /// Genesis PoH constants for agave's `verify_ticks` (`ticks_per_slot`,
-    /// `hashes_per_tick`). Constant intra-epoch.
-    pub fn tick_params(&self) -> (u64, Option<u64>) {
-        (self.ticks_per_slot, self.hashes_per_tick)
+    /// PoH constants for agave's `verify_ticks`: `ticks_per_slot` is the
+    /// genesis constant; `hashes_per_tick` is looked up per slot from the
+    /// historical slot-parameter archive (agave `Bank::hashes_per_tick()`,
+    /// whose field flips at the effective epoch boundary,
+    /// `apply_slot_time_persistent_changes` bank.rs:4847-4857).
+    pub fn tick_params(&self, slot: Slot) -> (u64, Option<u64>) {
+        let hashes_per_tick = self.hashes_per_tick_enabled.then(|| {
+            self.epoch_ctx()
+                .slot_params
+                .params_at_slot(slot)
+                .hashes_per_tick()
+                .expect("enabled PoH hashing has a per-slot hash count")
+        });
+        (self.ticks_per_slot, hashes_per_tick)
     }
 
     /// If `slot` is beyond the currently installed driver epoch, return its
@@ -2258,25 +2313,35 @@ impl ReplayDriver {
         Ok(())
     }
 
-    /// agave `get_inflation_num_slots` (`bank.rs:2492-2501`): slots from the
-    /// normalized inflation-start to the first slot of the current epoch.
-    fn inflation_num_slots(&self, feature_set: &FeatureSet, current_epoch: u64) -> u64 {
+    /// agave `get_inflation_start_slot` (bank.rs:2899-2912): the earliest
+    /// full-inflation activation slot, else the `pico_inflation` activation,
+    /// else 0.
+    fn inflation_start_slot_raw(&self, feature_set: &FeatureSet) -> Slot {
         let mut slots: Vec<u64> = feature_set
             .full_inflation_features_enabled()
             .iter()
             .filter_map(|id| feature_set.activated_slot(id))
             .collect();
         slots.sort_unstable();
-        let inflation_activation_slot = slots.first().copied().unwrap_or_else(|| {
+        slots.first().copied().unwrap_or_else(|| {
             feature_set
                 .activated_slot(&agave_feature_set::pico_inflation::id())
                 .unwrap_or(0)
-        });
-        let inflation_start_slot = self.epoch_schedule.get_first_slot_in_epoch(
-            self.epoch_schedule
-                .get_epoch(inflation_activation_slot)
-                .saturating_sub(1),
-        );
+        })
+    }
+
+    /// agave `inflation_start_slot_aligned_to_rewards` (bank.rs:2920-2928):
+    /// the inflation start aligned to the first slot of the preceding epoch.
+    fn inflation_start_slot_aligned_to_rewards(&self, feature_set: &FeatureSet) -> Slot {
+        let activation = self.inflation_start_slot_raw(feature_set);
+        self.epoch_schedule
+            .get_first_slot_in_epoch(self.epoch_schedule.get_epoch(activation).saturating_sub(1))
+    }
+
+    /// agave `get_inflation_num_slots` (`bank.rs:2915-2918`): slots from the
+    /// normalized inflation-start to the first slot of the current epoch.
+    fn inflation_num_slots(&self, feature_set: &FeatureSet, current_epoch: u64) -> u64 {
+        let inflation_start_slot = self.inflation_start_slot_aligned_to_rewards(feature_set);
         self.epoch_schedule
             .get_first_slot_in_epoch(current_epoch)
             .saturating_sub(inflation_start_slot)
@@ -2484,15 +2549,26 @@ impl ReplayDriver {
             );
         }
 
-        // Inflation pool (agave calculate_epoch_inflation_rewards, bank.rs:2511).
+        // Inflation pool (agave calculate_epoch_inflation_rewards, bank.rs:2939-2948).
+        // `slot_in_year` integrates PIECEWISE across historical slot-time
+        // regimes from the inflation start (agave `slot_in_year_for_inflation`
+        // → `slot_range_duration_in_years`, bank.rs:2931-2935 + 2850-2874);
+        // `epoch_dur` uses the rewarded epoch's FIRST-slot params
+        // (`slots_per_year_for_epoch`, bank.rs:2844-2847 + 2882-2888).
         let capitalization = self.capitalization();
         let current_epoch = self.epoch_schedule.get_epoch(boundary_slot);
+        let slot_params = &self.epoch_ctx().slot_params;
+        let inflation_start_slot = self.inflation_start_slot_aligned_to_rewards(&feature_set);
         let inflation_num_slots = self.inflation_num_slots(&feature_set, current_epoch);
-        let slot_in_year =
-            rewards::slot_in_year_for_inflation(inflation_num_slots, self.slots_per_year);
+        let slot_in_year = slot_params.slot_range_duration_in_years(
+            inflation_start_slot,
+            inflation_start_slot + inflation_num_slots,
+        );
         let epoch_dur = rewards::epoch_duration_in_years(
             self.epoch_schedule.get_slots_in_epoch(rewarded_epoch),
-            self.slots_per_year,
+            slot_params
+                .params_at_slot(self.epoch_schedule.get_first_slot_in_epoch(rewarded_epoch))
+                .slots_per_year(),
         );
         let point_value = if total_points == 0 {
             PointValue {
@@ -2606,15 +2682,27 @@ impl ReplayDriver {
             .fetch_add(total_commissions, Ordering::Relaxed);
 
         // Partition count + distribution schedule (agave get_reward_distribution_num_blocks;
-        // mainnet is past warmup so the warmup-forces-1 branch is omitted).
+        // mainnet is past warmup so the warmup-forces-1 branch is omitted). The
+        // stores-per-block budget comes from the boundary slot's effective
+        // params (agave `apply_partitioned_epoch_rewards_config_for_active_features`,
+        // bank.rs:4840-4844): 4096 legacy, 3584 once a slot-time reduction is
+        // effective at this boundary.
         let slots_per_epoch = self.epoch_schedule.get_slots_in_epoch(current_epoch);
+        let stores_per_block = self
+            .epoch_ctx()
+            .slot_params
+            .params_at_slot(boundary_slot)
+            .partitioned_epoch_rewards_stake_account_stores_per_block();
         let num_partitions = if self.epoch_schedule.warmup
             && current_epoch < self.epoch_schedule.first_normal_epoch
         {
             1
         } else {
-            rewards::reward_distribution_num_blocks(all_stake_rewards.len(), slots_per_epoch)
-                as usize
+            rewards::reward_distribution_num_blocks(
+                all_stake_rewards.len(),
+                slots_per_epoch,
+                stores_per_block,
+            ) as usize
         };
         // agave (partitioned_epoch_rewards/calculation.rs:118):
         //   distribution_starting_block_height = self.block_height() + REWARD_CALCULATION_NUM_BLOCKS

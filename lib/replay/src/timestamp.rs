@@ -1,11 +1,16 @@
-//! Stake-weighted timestamp estimate, ported verbatim from agave
-//! `runtime/src/stake_weighted_timestamp.rs` (ported at v4.0.0-beta.7,
-//! unchanged at the 4.1.1 baseline). Used to compute
-//! `Clock.unix_timestamp` exactly as a validator does, so the Clock sysvar
-//! account bytes — and therefore the bank hash — match. The function body is a
-//! byte-for-byte port; a representative subset of agave's own unit tests is
-//! reproduced below (median, PoH drift bounding, and the u64-fix), each
-//! asserting the same values agave does.
+//! Stake-weighted timestamp estimate, ported verbatim from agave 4.2.1
+//! `runtime/src/stake_weighted_timestamp.rs` (verified at the pinned fork
+//! revision `3e516432e5`). Used to compute `Clock.unix_timestamp` exactly as a
+//! validator does, so the Clock sysvar account bytes — and therefore the bank
+//! hash — match.
+//!
+//! The 4.2.1 signature takes `elapsed_slot_duration: Fn(Slot, Slot) ->
+//! Duration` instead of a constant slot duration, so the PoH offset is
+//! integrated piecewise across historical slot-time regimes; the obsolete
+//! `fix_estimate_into_u64` flag is gone (the u64 fix is unconditional). The
+//! function body is a byte-for-byte port; a representative subset of agave's
+//! own unit tests is reproduced below (median, PoH drift bounding, and the
+//! early-fix), each asserting the same values agave does.
 
 use solana_clock::{Slot, UnixTimestamp};
 use solana_pubkey::Pubkey;
@@ -18,18 +23,17 @@ pub const MAX_ALLOWABLE_DRIFT_PERCENTAGE_SLOW_V2: u32 = 150;
 
 #[derive(Copy, Clone)]
 pub struct MaxAllowableDrift {
-    pub fast: u32,
-    pub slow: u32,
+    pub fast: u32, // Max allowable drift percentage faster than poh estimate
+    pub slow: u32, // Max allowable drift percentage slower than poh estimate
 }
 
 pub fn calculate_stake_weighted_timestamp<I, K, V, T>(
     unique_timestamps: I,
     stakes: &HashMap<Pubkey, (u64, T)>,
     slot: Slot,
-    slot_duration: Duration,
+    elapsed_slot_duration: impl Fn(Slot, Slot) -> Duration,
     epoch_start_timestamp: Option<(Slot, UnixTimestamp)>,
     max_allowable_drift: MaxAllowableDrift,
-    fix_estimate_into_u64: bool,
 ) -> Option<UnixTimestamp>
 where
     I: IntoIterator<Item = (K, V)>,
@@ -40,7 +44,7 @@ where
     let mut total_stake: u128 = 0;
     for (vote_pubkey, slot_timestamp) in unique_timestamps {
         let (timestamp_slot, timestamp) = slot_timestamp.borrow();
-        let offset = slot_duration.saturating_mul(slot.saturating_sub(*timestamp_slot) as u32);
+        let offset = elapsed_slot_duration(*timestamp_slot, slot);
         let estimate = timestamp.saturating_add(offset.as_secs() as i64);
         let stake = stakes
             .get(vote_pubkey.borrow())
@@ -67,13 +71,9 @@ where
     }
     // Bound estimate by `max_allowable_drift` since the start of the epoch
     if let Some((epoch_start_slot, epoch_start_timestamp)) = epoch_start_timestamp {
-        let poh_estimate_offset =
-            slot_duration.saturating_mul(slot.saturating_sub(epoch_start_slot) as u32);
-        let estimate_offset = Duration::from_secs(if fix_estimate_into_u64 {
-            (estimate as u64).saturating_sub(epoch_start_timestamp as u64)
-        } else {
-            estimate.saturating_sub(epoch_start_timestamp) as u64
-        });
+        let poh_estimate_offset = elapsed_slot_duration(epoch_start_slot, slot);
+        let estimate_offset =
+            Duration::from_secs((estimate as u64).saturating_sub(epoch_start_timestamp as u64));
         let max_allowable_drift_fast =
             poh_estimate_offset.saturating_mul(max_allowable_drift.fast) / 100;
         let max_allowable_drift_slow =
@@ -111,6 +111,12 @@ mod tests {
         entries.iter().map(|(pk, s)| (*pk, (*s, ()))).collect()
     }
 
+    fn constant_elapsed_slot_duration(slot_duration: Duration) -> impl Fn(Slot, Slot) -> Duration {
+        move |from_slot, to_slot| {
+            slot_duration.saturating_mul(to_slot.saturating_sub(from_slot) as u32)
+        }
+    }
+
     #[test]
     fn test_calculate_stake_weighted_timestamp_uses_median() {
         let recent_timestamp: UnixTimestamp = 1_578_909_061;
@@ -143,10 +149,9 @@ mod tests {
             &unique_timestamps,
             &stakes_map,
             slot,
-            slot_duration,
+            constant_elapsed_slot_duration(slot_duration),
             None,
             max_allowable_drift,
-            true,
         )
         .unwrap();
         assert_eq!(bounded, recent_timestamp);
@@ -164,10 +169,9 @@ mod tests {
             &unique_timestamps,
             &stakes_map,
             slot,
-            slot_duration,
+            constant_elapsed_slot_duration(slot_duration),
             None,
             max_allowable_drift,
-            true,
         )
         .unwrap();
         assert_eq!(bounded, recent_timestamp);
@@ -207,10 +211,9 @@ mod tests {
             &unique_timestamps,
             &stakes_map,
             slot,
-            slot_duration,
+            constant_elapsed_slot_duration(slot_duration),
             Some((0, epoch_start_timestamp)),
             max_allowable_drift,
-            true,
         )
         .unwrap();
         assert_eq!(bounded, poh_estimate + acceptable_delta);
@@ -227,10 +230,9 @@ mod tests {
             &unique_timestamps,
             &stakes_map,
             slot,
-            slot_duration,
+            constant_elapsed_slot_duration(slot_duration),
             Some((0, epoch_start_timestamp)),
             max_allowable_drift,
-            true,
         )
         .unwrap();
         assert_eq!(bounded, poh_estimate - acceptable_delta);
@@ -264,28 +266,59 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        // Without the fix, casting underflow inflates the estimate.
-        let unfixed = calculate_stake_weighted_timestamp(
-            &unique_timestamps,
-            &stakes_map,
-            slot,
-            slot_duration,
-            Some((0, epoch_start_timestamp)),
-            max_allowable_drift,
-            false,
-        )
-        .unwrap();
-        assert_eq!(unfixed, poh_estimate + acceptable_delta);
+        // 4.2.1 made the u64 cast fix unconditional: without it, casting
+        // underflow inflates the estimate.
         let fixed = calculate_stake_weighted_timestamp(
             &unique_timestamps,
             &stakes_map,
             slot,
-            slot_duration,
+            constant_elapsed_slot_duration(slot_duration),
             Some((0, epoch_start_timestamp)),
             max_allowable_drift,
-            true,
         )
         .unwrap();
         assert_eq!(fixed, poh_estimate - acceptable_delta);
+    }
+
+    /// The 4.2.1 closure form makes a regime transition inside the measured
+    /// range visible to the drift anchor: with slots 0..=9 at 400 ms and
+    /// 10..=19 at 200 ms, `(0, 19)` covers slots 1..=19 → 5.6 s, not the
+    /// constant-duration 7.6 s.
+    #[test]
+    fn elapsed_slot_duration_integrates_piecewise() {
+        let epoch_start_timestamp: UnixTimestamp = 1_578_909_061;
+        let slot: Slot = 20;
+        let elapsed_slot_duration = |from_slot: Slot, to_slot: Slot| {
+            if from_slot >= to_slot {
+                return Duration::ZERO;
+            }
+            let mut nanos = 0u128;
+            for s in (from_slot + 1)..=to_slot {
+                nanos += if s < 10 { 400_000_000 } else { 200_000_000 };
+            }
+            Duration::from_nanos_u128(nanos)
+        };
+        assert_eq!(elapsed_slot_duration(0, 19).as_secs(), 5);
+        assert_eq!(elapsed_slot_duration(19, 20), Duration::from_millis(200));
+
+        // Slots 1..=20 → 5.8 s → PoH estimate of +5 s.
+        let poh_estimate = epoch_start_timestamp + 5;
+        let pubkey0 = Pubkey::new_unique();
+        let stakes_map = stakes(&[(pubkey0, LAMPORTS_PER_SOL)]);
+        let unique_timestamps: HashMap<Pubkey, (Slot, UnixTimestamp)> =
+            [(pubkey0, (slot, poh_estimate))].into_iter().collect();
+        let estimate = calculate_stake_weighted_timestamp(
+            &unique_timestamps,
+            &stakes_map,
+            slot,
+            elapsed_slot_duration,
+            Some((0, epoch_start_timestamp)),
+            MaxAllowableDrift {
+                fast: 25,
+                slow: 150,
+            },
+        )
+        .unwrap();
+        assert_eq!(estimate, poh_estimate);
     }
 }

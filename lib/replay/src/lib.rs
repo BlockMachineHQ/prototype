@@ -10,6 +10,7 @@ pub mod driver;
 pub mod feed;
 pub mod metrics;
 pub mod overlay;
+pub mod slot_params;
 pub mod stakes;
 
 // Internal-only helpers — not part of the crate's public API.

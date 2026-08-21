@@ -1961,7 +1961,7 @@ fn replay_slot(
     // fidelity gap — bm previously never checked the PoH chain or tick structure.
     // A verify failure is fatal, exactly as agave refuses to freeze an unverified
     // block.
-    let (ticks_per_slot, hashes_per_tick) = driver.tick_params();
+    let (ticks_per_slot, hashes_per_tick) = driver.tick_params(slot);
     let poh_start_hash = exec_env.poh_start_hash();
     let mut svm_ns_by_entry = vec![0u64; entry_locks.len()];
     std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
