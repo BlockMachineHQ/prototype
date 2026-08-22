@@ -294,8 +294,10 @@ mod tests {
             .join(format!("shard_{:03}.idx", pubkey[0]));
         let bytes = fs::read(path).ok()?;
         bytes
-            .chunks_exact(std::mem::size_of::<IndexEntry>())
-            .map(bytemuck::pod_read_unaligned::<IndexEntry>)
+            .as_chunks::<{ std::mem::size_of::<IndexEntry>() }>()
+            .0
+            .iter()
+            .map(|chunk| bytemuck::pod_read_unaligned::<IndexEntry>(chunk))
             .find(|entry| &entry.pubkey == pubkey)
     }
 
