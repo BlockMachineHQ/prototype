@@ -12,6 +12,9 @@ commit can be pinned.
 
 ## 2026-08-22
 
+- **Local release gate passed after documentation consolidation** — `make gate`
+  completed formatting, all-target checks, Clippy with denied warnings, workspace
+  tests, and the release build → [gate](Makefile).
 - **Consolidated D1 resource documentation** — folded A1 and F1 into the
   [`bm-eu-d1` summary](docs/machines/bm-eu-d1.md) as default-if-available external
   `bm-infra` resources, not development hosts.
