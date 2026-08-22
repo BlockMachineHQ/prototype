@@ -116,7 +116,7 @@ build: ## cargo build (debug, locked)
 	cargo build --workspace --locked
 
 test: ## cargo test (locked)
-	cargo test --workspace --locked
+	ulimit -n 65536 && cargo test --workspace --locked
 
 fmt-check: ## cargo fmt --check
 	cargo fmt --all -- --check
