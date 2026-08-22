@@ -12,6 +12,9 @@ commit can be pinned.
 
 ## 2026-08-22
 
+- **D1 commands now reuse one SSH connection** — the operator Makefile shares a
+  ten-minute OpenSSH control socket across rsync and remote command legs, removing
+  repeated high-latency handshakes → [operator Makefile](Makefile).
 - **D1 sync now bootstraps a missing run directory** — `d1-sync` creates the
   remote `src` path before rsync, so a clean host no longer fails before transfer
   → [operator Makefile](Makefile).

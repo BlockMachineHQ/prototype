@@ -88,7 +88,9 @@ MIN_FREE_GB ?= 650
 LOG_LINES   ?= 200
 FOLLOW      ?= 0
 
-SSH = ssh $(D1_HOST)
+SSH_MUX_OPTS ?= -o ControlMaster=auto -o ControlPath=/tmp/bm-d1-mux-%r@%h:%p -o ControlPersist=10m
+SSH = ssh $(SSH_MUX_OPTS) $(D1_HOST)
+RSYNC_RSH = ssh $(SSH_MUX_OPTS)
 
 GIT_SHA   := $(shell git rev-parse HEAD 2>/dev/null)
 GIT_DIRTY := $(shell if [ -n "$$(git status --porcelain 2>/dev/null)" ]; then echo dirty; else echo clean; fi)
@@ -194,7 +196,7 @@ d1-sync: d1-require-run ## rsync tracked tree to ~/bm/<run>/src + write REVISION
 	@test "$(GIT_DIRTY)" = clean || echo "NOTE: working tree dirty — synced content may not match $(GIT_SHA)"
 	@echo "rsync -> $(D1_HOST):$(D1_SRC)"
 	@$(SSH) 'mkdir -p $(D1_SRC)'
-	rsync -az --delete --exclude=.git --exclude=target --exclude=.DS_Store --exclude=REVISION ./ "$(D1_HOST):$(D1_SRC)/"
+	rsync -az --delete -e "$(RSYNC_RSH)" --exclude=.git --exclude=target --exclude=.DS_Store --exclude=REVISION ./ "$(D1_HOST):$(D1_SRC)/"
 	@$(SSH) 'printf "%s %s\n" "$(GIT_SHA)" "$(GIT_DIRTY)" > $(D1_SRC)/REVISION && cat $(D1_SRC)/REVISION'
 
 d1-build: d1-sync ## d1-sync + cargo build -p bm --release --locked on D1
