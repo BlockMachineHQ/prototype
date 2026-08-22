@@ -12,6 +12,13 @@ commit can be pinned.
 
 ## 2026-08-22
 
+- **D1 snapshot defaults now fall back when A1 is unavailable** — A1 remains the
+  preferred pinned peer, but the operator launch flags no longer force
+  `--snapshot-peer-only`, allowing normal gossip discovery after an A1 failure
+  → [operator Makefile](Makefile).
+- **D1 tmux targets now use the session name tmux creates** — dots in a run name
+  are normalized to underscores, preventing attach/stop targets from parsing a
+  version suffix as a pane selector → [operator Makefile](Makefile).
 - **D1 commands now reuse one SSH connection** — the operator Makefile shares a
   ten-minute OpenSSH control socket across rsync and remote command legs, removing
   repeated high-latency handshakes → [operator Makefile](Makefile).

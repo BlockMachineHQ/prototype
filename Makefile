@@ -48,7 +48,7 @@ endif
 D1_REMOTE_HOME ?= /home/bm
 # Master directory under the remote home; one subdirectory per RUN.
 D1_BM_ROOT  ?= bm
-BM_SESSION  ?= bm-$(RUN)
+BM_SESSION  ?= bm-$(subst .,_,$(RUN))
 
 D1_RUN_DIR  = $(D1_REMOTE_HOME)/$(D1_BM_ROOT)/$(RUN)
 D1_SRC      = $(D1_RUN_DIR)/src
@@ -79,7 +79,7 @@ READ_CACHE_BYTES ?= 8589934592
 # --fresh-snapshot is the store-safety default: never implicitly reopen
 # a leftover store. Removing it is only valid under an approval
 # that permits reopening a clean published checkpoint.
-BM_FLAGS ?= --fresh-snapshot --ingress jito --snapshot-peer $(A1_SNAPSHOT_PEER) --snapshot-peer-only --ledger-dir $(D1_LEDGER) --snapshot-archives-dir $(D1_SNAPS) --gossip-host $(GOSSIP_HOST) --jito-bind $(JITO_BIND) --repair-port $(REPAIR_PORT) --metrics-bind $(METRICS_BIND) --shred-ram-slots $(SHRED_RAM_SLOTS) --shred-ram-bytes $(SHRED_RAM_BYTES) --read-cache-bytes $(READ_CACHE_BYTES)
+BM_FLAGS ?= --fresh-snapshot --ingress jito --snapshot-peer $(A1_SNAPSHOT_PEER) --ledger-dir $(D1_LEDGER) --snapshot-archives-dir $(D1_SNAPS) --gossip-host $(GOSSIP_HOST) --jito-bind $(JITO_BIND) --repair-port $(REPAIR_PORT) --metrics-bind $(METRICS_BIND) --shred-ram-slots $(SHRED_RAM_SLOTS) --shred-ram-bytes $(SHRED_RAM_BYTES) --read-cache-bytes $(READ_CACHE_BYTES)
 # Ad-hoc passthrough for d1-start, e.g. EXTRA_FLAGS="--identity <path>"
 EXTRA_FLAGS ?=
 # Ops knobs: d1-check aborts below MIN_FREE_GB (fresh extract ~550-600 GiB);
