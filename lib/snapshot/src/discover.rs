@@ -410,9 +410,8 @@ mod tests {
             .unwrap()
             .port();
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let error =
-            crate::discover_pinned(&[(Pubkey::new_unique(), addr)], Duration::from_secs(3))
-                .unwrap_err();
+        let error = crate::discover_pinned(&[(Pubkey::new_unique(), addr)], Duration::from_secs(3))
+            .unwrap_err();
         assert!(error.to_string().contains("served no compatible"));
     }
 }

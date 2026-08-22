@@ -174,7 +174,7 @@ pub struct CliArgs {
         long,
         env = "SNAPSHOT_PEER_ONLY",
         requires = "snapshot_peer",
-        help_heading = "Snapshot",
+        help_heading = "Snapshot"
     )]
     pub snapshot_peer_only: bool,
 
@@ -454,8 +454,11 @@ mod tests {
         assert!(parse_snapshot_peer("10.0.0.1:8899").is_err());
         assert!(parse_snapshot_peer("not-a-pubkey@10.0.0.1:8899").is_err());
         assert!(
-            parse_snapshot_peer(&format!("{}@no-such-host.invalid:8899", Pubkey::new_unique()))
-                .is_err()
+            parse_snapshot_peer(&format!(
+                "{}@no-such-host.invalid:8899",
+                Pubkey::new_unique()
+            ))
+            .is_err()
         );
     }
 
