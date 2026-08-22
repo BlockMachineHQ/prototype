@@ -193,8 +193,9 @@ d1-sync: d1-require-run ## rsync tracked tree to ~/bm/<run>/src + write REVISION
 	@test -n "$(GIT_SHA)" || { echo "ERROR: not a git checkout"; exit 1; }
 	@test "$(GIT_DIRTY)" = clean || echo "NOTE: working tree dirty — synced content may not match $(GIT_SHA)"
 	@echo "rsync -> $(D1_HOST):$(D1_SRC)"
+	@$(SSH) 'mkdir -p $(D1_SRC)'
 	rsync -az --delete --exclude=.git --exclude=target --exclude=.DS_Store --exclude=REVISION ./ "$(D1_HOST):$(D1_SRC)/"
-	@$(SSH) 'mkdir -p $(D1_SRC) && printf "%s %s\n" "$(GIT_SHA)" "$(GIT_DIRTY)" > $(D1_SRC)/REVISION && cat $(D1_SRC)/REVISION'
+	@$(SSH) 'printf "%s %s\n" "$(GIT_SHA)" "$(GIT_DIRTY)" > $(D1_SRC)/REVISION && cat $(D1_SRC)/REVISION'
 
 d1-build: d1-sync ## d1-sync + cargo build -p bm --release --locked on D1
 	@$(SSH) 'set -e; export PATH=$$HOME/.cargo/bin:$$PATH; cd $(D1_SRC); \

@@ -12,6 +12,9 @@ commit can be pinned.
 
 ## 2026-08-22
 
+- **D1 sync now bootstraps a missing run directory** — `d1-sync` creates the
+  remote `src` path before rsync, so a clean host no longer fails before transfer
+  → [operator Makefile](Makefile).
 - **Local release gate passed after documentation consolidation** — `make gate`
   completed formatting, all-target checks, Clippy with denied warnings, workspace
   tests, and the release build → [gate](Makefile).
