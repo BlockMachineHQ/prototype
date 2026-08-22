@@ -1,5 +1,4 @@
-//! PROGRESS.md item 28 — the integrated deterministic N→N+1→restart→N+2
-//! epoch-boundary test.
+//! The integrated deterministic N→N+1→restart→N+2 epoch-boundary test.
 //!
 //! Two runs from byte-identical synthetic fixtures (a real fabricated BASE +
 //! v2 stake-capture sidecar + capability marker + a constructed `ManifestSeed`),

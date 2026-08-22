@@ -24,7 +24,7 @@ the forward prefilter window open to the live tip each iteration, `feed.rs::forw
 > block votes as its catch-up source (P0-2); references to a "canonical" chain in
 > the historical analysis mean bm's 52%-duplicate-confirmed selected chain, not
 > independent proof of canonical block identity. Live status belongs in
-> [`PROGRESS.md`](../../PROGRESS.md).
+> [`STATUS.md`](../../STATUS.md).
 **Supersedes:** the "run deep-frontier bootstrap repair during the download" piece
 of `docs/design/fast-catchup-bootstrap.md` (§5.6, §6). The turbine-spool-during-
 download premise from that doc stands; only its repair-during-download component

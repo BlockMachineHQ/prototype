@@ -10,6 +10,27 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-08-22
+
+- **Separated project tracking, agent policy, and change history** — renamed the
+  live project tracker from `PROGRESS.md` to [`STATUS.md`](STATUS.md), organized
+  it around targets, urgent blockers, known problems, and milestone gates, and
+  moved remote-machine usage and approval rules into [`CLAUDE.md`](CLAUDE.md).
+
+## 2026-08-21
+
+- **D1 current-mainnet diagnostic exact-matched 2,884 slots before an erroneous
+  RSS stop** — gossip bootstrap, bank-hash self-check, replay, ALT lifecycle,
+  repair, and F1 ingress were live with zero mismatches; the run was stopped at
+  24.39 GiB under a mistaken 24 GiB ceiling, which the operator corrected: there
+  is no RSS ceiling →
+  [terminal report](docs/reports/2026-08-21-d1-gossip-slot-port-rss-stop.md).
+- **Classified the supported D1 stop path as a checkpoint blocker** —
+  `make d1-stop` interrupted the tmux `bm | tee` pipeline instead of signaling bm
+  alone, so shutdown evidence and `state.bin` were not published and the dirty
+  marker remained. The terminal store must not be reopened; the wrapper fix and
+  clean-stop proof are tracked in [`STATUS.md`](STATUS.md#blockers-urgent).
+
 ## 2026-08-19
 
 - **D1 A1-peer bootstrap completed, then replay fail-closed on active slot-time
@@ -17,7 +38,7 @@ commit can be pinned.
   incremental snapshot, but `reduce_slot_time_to_350ms` was active at epoch
   1019 / slot `440208000`; bm correctly refused replay because historical
   slot-parameter parity is not implemented →
-  [terminal report](2026-08-19-d1-slot-time-guard-halt.md)
+  [terminal report](docs/reports/2026-08-19-d1-slot-time-guard-halt.md)
 - **D1 A1-peer diagnostic stopped on disk projection** — pinned A1 discovery
   and live F1 ingress validated on the Agave 4.2.1 base (`snapshot-peer @
   201923a`, binary `98dd013b…`); the run hit the recorded disk stop condition
@@ -25,7 +46,7 @@ commit can be pinned.
   cannot coexist with the retained 526-GiB dirty 2026-08-16 store on the
   1007-GiB disk; future D1 fresh bootstraps are blocked pending an operator
   disk decision →
-  [terminal report](2026-08-19-d1-a1-peer-diagnostic-stopped.md)
+  [terminal report](docs/reports/2026-08-19-d1-a1-peer-diagnostic-stopped.md)
 
 ## 2026-08-16
 
@@ -35,48 +56,48 @@ commit can be pinned.
   audit-only risks; observed verification, supervision, epoch, and durability
   work follows, and the authoritative P0 dispositions now live under the
   restored register anchor →
-  [priority + status](../../PROGRESS.md#priority-fix-queue).
+  [priority + status](STATUS.md#blockers-urgent).
 - **Passed A1's network-only snapshot transfer acceptance from both clean
   consumers** — serialized bounded reads of the same immutable 109.8-GB full
   projected 703 seconds from P1 and 571 seconds from D1 against bm's 1,800-second
   ceiling; the current incremental completed from both hosts, while bm's own
   qualifier, extraction/index/open, sustained production, and restart reuse
   remain open → [evidence](https://github.com/BlockMachineHQ/bm-infra/blob/main/docs/reports/2026-08-16-a1-p1-d1-transfer-acceptance.md),
-  [status](../../PROGRESS.md).
+  [status](STATUS.md).
 - **Completed A1 metrics synchronization and initial local provider-health
   proof** — corrective closure `mn8sqy8...` recursively resolves Agave's nested
   bootstrap archive, all 11 extended series reached Grafana, local and advertised
   slots agree, retention and incremental-base invariants pass, and activation
   preserved Agave's PID and zero restart count →
   [dashboard](https://keenrocket2582.grafana.net/d/bm-a1-snapshot-provider),
-  [status](../../PROGRESS.md).
+  [status](STATUS.md).
 - **Added dedicated A1 snapshot-provider observability** — the textfile
   collector now separates RPC availability from catch-up health and exports
   advertised/local snapshots, slots behind, retention, base alignment,
   non-final work, and filesystem runway; the matching repository dashboard has
   24 fail-closed acceptance and host-pressure panels →
   [artifact](https://github.com/BlockMachineHQ/bm-infra/blob/main/ops/grafana/a1-snapshot-provider-dashboard.json),
-  [status](../../PROGRESS.md).
+  [status](STATUS.md).
 - **D1 terminated on a recurrent missing/inactive-ALT fatal** — exact
   `d47a663` exited status 1 after slot `439693171`, retained its dirty marker,
   and correctly refused checkpoint publication; `23354 computed = 21746 matched
   + 1 explicitly aged out + 1607 pending`, zero reconciled mismatches. The same
   fatal family appeared on historical main, but the isolated post-snapshot cases
   were never closed and current logging conflates physical absence with
-  inactivity → [terminal report](2026-08-16-v01-d1-missing-alt-fatal.md),
-  [status](../../PROGRESS.md).
+  inactivity → [terminal report](docs/reports/2026-08-16-v01-d1-missing-alt-fatal.md),
+  [status](STATUS.md).
 - **Measured the temporary D1 replay path** — through slot `439676972`, exact
   accounting `7166 computed = 7165 matched + 1 pending` with zero reconciled
   mismatches/age-outs; aligned Grafana samples reject repair locking and tie rate
   swings to execute wall, workload, and conflict-DAG width, while recording the
   remaining Agave differences and missing compute/account/scheduler telemetry →
-  [report](2026-08-16-v01-d1-temporary-replay-analysis.md),
-  [status](../../PROGRESS.md).
+  [report](docs/reports/2026-08-16-v01-d1-temporary-replay-analysis.md),
+  [status](STATUS.md).
 - **Started a disposable unattended v0.1 D1 bootstrap probe** — exact
   `d47a663` artifact `73062144...1706a79`, 8-GiB read cache,
   4-GiB/4096-slot shred ring, no timeout/watchdog/restart; the selected gossip
   peer sustained about 160 MB/s through the first 18% while F1 Jito ingress and
-  metrics remained live → [status](../../PROGRESS.md).
+  metrics remained live → [status](STATUS.md).
 - **Created the non-destructive `v0.1` integration line** — reconstructed the
   complete epoch implementation, schema-v9 tombstone/modification-slot fixes,
   early signal handling, and schema-v10 clean-shutdown-only persistence without
@@ -85,49 +106,49 @@ commit can be pinned.
 - **Declared the final P1/F1/D1/A1 platform** — pinned P1 bm, sole F1 Jito/Alloy,
   manual D1 policy, and stock Agave 4.2.1 A1 snapshot provider evaluate under the
   committed flake; A1 provider readiness and the unattended 48-hour P1 soak
-  remain acceptance gates → [status](../../PROGRESS.md),
+  remain acceptance gates → [status](STATUS.md),
   [infrastructure history](https://github.com/BlockMachineHQ/bm-infra/blob/main/docs/reports/README.md).
 
 ## 2026-07-22
 
-- **`wip-epoch` Phase 8 LANDED — full deterministic transition fixture + current-truth docs** — the production N→N+1→restart→N+2 fixture now seeds eight pending gates and covers generic/builtin/rent/inflation/core-BPF/SIMD-0232/VAT/stake-minimum transitions, live V4+BLS VAT admission, a 0.5-SOL delegation excluded from both fresh and reconstructed ACTIVE reward plans, invalid custom-collector fee burn, and a double-registered future hard fork across post-fork restart; this exposed and fixed the final stale restore refusal by sharing `minimum_reward_delegation` between fresh + restart reward calculation; migration/epoch docs and P0-6 status now reflect the full candidate; 262 locked tests, clippy `-D warnings`, both release builds → [plan + status](../design/epoch-boundary-replay.md), Backlog #33 (9d/9e remain)
+- **`wip-epoch` Phase 8 LANDED — full deterministic transition fixture + current-truth docs** — the production N→N+1→restart→N+2 fixture now seeds eight pending gates and covers generic/builtin/rent/inflation/core-BPF/SIMD-0232/VAT/stake-minimum transitions, live V4+BLS VAT admission, a 0.5-SOL delegation excluded from both fresh and reconstructed ACTIVE reward plans, invalid custom-collector fee burn, and a double-registered future hard fork across post-fork restart; this exposed and fixed the final stale restore refusal by sharing `minimum_reward_delegation` between fresh + restart reward calculation; migration/epoch docs and P0-6 status now reflect the full candidate; 262 locked tests, clippy `-D warnings`, both release builds → [plan + status](docs/design/epoch-boundary-replay.md), Backlog #33 (9d/9e remain)
 
-- **`wip-epoch` Phase 7 LANDED — one Alpenglow feature refusal + structural preflight** — removed the obsolete `unported_boundary_transition` classifier, transition-class vector, duplicate active-Alpenglow check, and per-gate prepare assertion; because the boundary `FeatureSet` already includes pending activations, one post-activation Alpenglow check now covers pending + active forms while every Tower-era feature proceeds; structural unavailability still clean-halts, publication/integrity still fails fatal, and the feature-gated-precompile rebase guard remains; clean-halt log names structural state/Alpenglow explicitly; 262 locked tests, clippy `-D warnings`, both release builds → [plan + status](../design/epoch-boundary-replay.md), Backlog #33
+- **`wip-epoch` Phase 7 LANDED — one Alpenglow feature refusal + structural preflight** — removed the obsolete `unported_boundary_transition` classifier, transition-class vector, duplicate active-Alpenglow check, and per-gate prepare assertion; because the boundary `FeatureSet` already includes pending activations, one post-activation Alpenglow check now covers pending + active forms while every Tower-era feature proceeds; structural unavailability still clean-halts, publication/integrity still fails fatal, and the feature-gated-precompile rebase guard remains; clean-halt log names structural state/Alpenglow explicitly; 262 locked tests, clippy `-D warnings`, both release builds → [plan + status](docs/design/epoch-boundary-replay.md), Backlog #33
 
-- **`wip-epoch` Phase 6 LANDED — hard-fork persistence, LastRestartSlot, and hash mixing** — the manifest now preserves exact `(slot, registration_count)` HardForks instead of refusing future entries; pristine and resume seeds reconstruct the static set, every bank ports agave's write-on-change LastRestartSlot update, and `bank_hash` appends the fork-count SHA-256 stage exactly when `(parent_slot, slot]` crosses registrations; a double-registered future slot-70 fixture proves the sysvar transition and post-fork restart identity, with focused registration-count/hash tests; 265 locked tests, clippy `-D warnings`, both release builds → [plan + status](../design/epoch-boundary-replay.md), Backlog #33
+- **`wip-epoch` Phase 6 LANDED — hard-fork persistence, LastRestartSlot, and hash mixing** — the manifest now preserves exact `(slot, registration_count)` HardForks instead of refusing future entries; pristine and resume seeds reconstruct the static set, every bank ports agave's write-on-change LastRestartSlot update, and `bank_hash` appends the fork-count SHA-256 stage exactly when `(parent_slot, slot]` crosses registrations; a double-registered future slot-70 fixture proves the sysvar transition and post-fork restart identity, with focused registration-count/hash tests; 265 locked tests, clippy `-D warnings`, both release builds → [plan + status](docs/design/epoch-boundary-replay.md), Backlog #33
 
-- **`wip-epoch` Phase 5 LANDED — SIMD-0357 VAT filtering + conditional burn** — agave's `clone_and_filter_for_vat` is ported verbatim (V4 BLS key, nonzero stake, post-activation-rent balance, top 2000, all cutoff ties dropped); one pre-burn selected snapshot feeds rewards, generated epoch artifacts, leader schedules, epoch total stake, and fork-choice weights while the live cache remains full; `maybe_burn_vat_from_staked_accounts` transfers 1.6 SOL/account to the incinerator only under the original `alpenglow && vat` condition and only when a new leader-schedule epoch is inserted; VAT boundary/startup refusals removed; focused admission/tie tests + the seven-gate live-V4/BLS integrated boundary/restart fixture pass; 263 locked tests, clippy `-D warnings`, both release builds → [plan + status](../design/epoch-boundary-replay.md), Backlog #33
+- **`wip-epoch` Phase 5 LANDED — SIMD-0357 VAT filtering + conditional burn** — agave's `clone_and_filter_for_vat` is ported verbatim (V4 BLS key, nonzero stake, post-activation-rent balance, top 2000, all cutoff ties dropped); one pre-burn selected snapshot feeds rewards, generated epoch artifacts, leader schedules, epoch total stake, and fork-choice weights while the live cache remains full; `maybe_burn_vat_from_staked_accounts` transfers 1.6 SOL/account to the incinerator only under the original `alpenglow && vat` condition and only when a new leader-schedule epoch is inserted; VAT boundary/startup refusals removed; focused admission/tie tests + the seven-gate live-V4/BLS integrated boundary/restart fixture pass; 263 locked tests, clippy `-D warnings`, both release builds → [plan + status](docs/design/epoch-boundary-replay.md), Backlog #33
 
-- **`wip-epoch` Phase 4 LANDED — reward filter + SIMD-0232 fee path** — `filter_stake_delegations` parity (calculation.rs:393-411/stake_utils.rs:20-27) gates both the reward points denominator and the reward pass, replacing the fatal `stake_minimum_delegation_for_rewards` assert; the SIMD-0232 `custom_commission_collector` path is ported verbatim (`fees::deposit_to_collector` + `check_collector_account`, fee_distribution.rs:116-257): the driver resolves the slot leader's `block_revenue_collector` from the leader-schedule epoch-stakes vote accounts (lazy per-epoch map, pre-v4 leader-identity fallback), all leaders maps now carry `SlotLeader` (identity + vote address), and the CCC boundary gate + construction assert are removed; the boundary fixture seeds a pending CCC gate and crosses both the manifest and generated epochs through the 0232 deposit path; 261 locked tests, clippy `-D warnings`, both release builds → [plan + status](../design/epoch-boundary-replay.md), Backlog #33
+- **`wip-epoch` Phase 4 LANDED — reward filter + SIMD-0232 fee path** — `filter_stake_delegations` parity (calculation.rs:393-411/stake_utils.rs:20-27) gates both the reward points denominator and the reward pass, replacing the fatal `stake_minimum_delegation_for_rewards` assert; the SIMD-0232 `custom_commission_collector` path is ported verbatim (`fees::deposit_to_collector` + `check_collector_account`, fee_distribution.rs:116-257): the driver resolves the slot leader's `block_revenue_collector` from the leader-schedule epoch-stakes vote accounts (lazy per-epoch map, pre-v4 leader-identity fallback), all leaders maps now carry `SlotLeader` (identity + vote address), and the CCC boundary gate + construction assert are removed; the boundary fixture seeds a pending CCC gate and crosses both the manifest and generated epochs through the 0232 deposit path; 261 locked tests, clippy `-D warnings`, both release builds → [plan + status](docs/design/epoch-boundary-replay.md), Backlog #33
 
-- **`wip-epoch` Phase 3 LANDED — core-BPF migration machinery** — verbatim port of agave `bank/builtins/core_bpf_migration` (target/source/synthesis checks in `lib/replay/src/core_bpf_migration.rs`; the driver's `migrate_builtin_to_core_bpf` / `upgrade_core_bpf_program` / `upgrade_loader_v2_program_with_loader_v3_program` incl. `directly_invoke_loader_v3_deploy` — the REAL `deploy_program` ELF validation merged into the global program cache), applied generically over BUILTINS/STATELESS migration configs (slashing enshrinement with verified-build-hash) plus p-token and stake-v5; agave's warn/error-and-continue failure semantics reproduced as the documented log-and-continue exception with `bm_replay_core_bpf_migration_failed_total`; migration classes removed from the refusal set; the boundary fixture drives a pending stake-v5 upgrade through the real deploy (agave's `noop_aligned.so`), asserting the ProgramData slot+ELF rewrite and buffer deletion byte-identical across restarts; 260 locked tests, clippy `-D warnings`, both release builds → [plan + status](../design/epoch-boundary-replay.md), Backlog #33
+- **`wip-epoch` Phase 3 LANDED — core-BPF migration machinery** — verbatim port of agave `bank/builtins/core_bpf_migration` (target/source/synthesis checks in `lib/replay/src/core_bpf_migration.rs`; the driver's `migrate_builtin_to_core_bpf` / `upgrade_core_bpf_program` / `upgrade_loader_v2_program_with_loader_v3_program` incl. `directly_invoke_loader_v3_deploy` — the REAL `deploy_program` ELF validation merged into the global program cache), applied generically over BUILTINS/STATELESS migration configs (slashing enshrinement with verified-build-hash) plus p-token and stake-v5; agave's warn/error-and-continue failure semantics reproduced as the documented log-and-continue exception with `bm_replay_core_bpf_migration_failed_total`; migration classes removed from the refusal set; the boundary fixture drives a pending stake-v5 upgrade through the real deploy (agave's `noop_aligned.so`), asserting the ProgramData slot+ELF rewrite and buffer deletion byte-identical across restarts; 260 locked tests, clippy `-D warnings`, both release builds → [plan + status](docs/design/epoch-boundary-replay.md), Backlog #33
 
-- **`wip-epoch` Phase 2 LANDED — rent gates, builtin enables, inflation handlers** — the non-migration side-effect classes of `compute_and_apply_new_feature_activations` are ported and removed from the refusal set: SIMD-0194 + 5× SIMD-0437 rent gates (`rent_after_activations` verbatim rent_collector.rs:50-58/bank.rs:5612-5650 + the boundary `update_rent` sysvar write), the generic BUILTINS `enable_feature_id` loop (`add_builtin_account` bank.rs:5996-6036 with squatter burn + capitalization delta; processor half = the boundary `register_builtins` rebuild), and pico/full inflation handlers (bank.rs:5652-5661; running inflation moved into the epoch context and persisted per checkpoint as `replay_inflation_v1`, legacy manifest fallback exact by construction); the integrated boundary test seeds one pending gate per ported class (generic / zk-token / rent-696 / pico) and proves all transitions + the section restore byte-identical across two restarts; 256 locked tests, clippy `-D warnings`, both release builds → [plan + status](../design/epoch-boundary-replay.md), Backlog #33
+- **`wip-epoch` Phase 2 LANDED — rent gates, builtin enables, inflation handlers** — the non-migration side-effect classes of `compute_and_apply_new_feature_activations` are ported and removed from the refusal set: SIMD-0194 + 5× SIMD-0437 rent gates (`rent_after_activations` verbatim rent_collector.rs:50-58/bank.rs:5612-5650 + the boundary `update_rent` sysvar write), the generic BUILTINS `enable_feature_id` loop (`add_builtin_account` bank.rs:5996-6036 with squatter burn + capitalization delta; processor half = the boundary `register_builtins` rebuild), and pico/full inflation handlers (bank.rs:5652-5661; running inflation moved into the epoch context and persisted per checkpoint as `replay_inflation_v1`, legacy manifest fallback exact by construction); the integrated boundary test seeds one pending gate per ported class (generic / zk-token / rent-696 / pico) and proves all transitions + the section restore byte-identical across two restarts; 256 locked tests, clippy `-D warnings`, both release builds → [plan + status](docs/design/epoch-boundary-replay.md), Backlog #33
 
-- **`wip-epoch` Phase 1 LANDED — generic feature-activation write + per-class boundary preflight** — `prepare_slot` now applies agave's `activated_at = Some(boundary_slot)` gate-account write (bank.rs:5592-5603) as the first boundary action (process_new_epoch ordering, bank.rs:1749-1751), staged into the boundary slot's lattice fold; `advance_epoch`'s blanket pending-feature refusal is replaced by `features::unported_boundary_transition` (generic-write-only activations cross — incl. the 2026-07-20 halt's `discard_unexpected_data_complete_shreds`; rent/inflation/builtin/core-BPF/reward-filter/SIMD-0232/VAT classes + Alpenglow still clean-halt); builtin/precompile guard tests pin the classification, and `boundary_test.rs` seeds a real pending gate (crossed + stamped + restart-deterministic); 252 locked tests, clippy `-D warnings`, both release builds; 9a/9b attended-host runbook added → [plan + status](../design/epoch-boundary-replay.md), Backlog #32
+- **`wip-epoch` Phase 1 LANDED — generic feature-activation write + per-class boundary preflight** — `prepare_slot` now applies agave's `activated_at = Some(boundary_slot)` gate-account write (bank.rs:5592-5603) as the first boundary action (process_new_epoch ordering, bank.rs:1749-1751), staged into the boundary slot's lattice fold; `advance_epoch`'s blanket pending-feature refusal is replaced by `features::unported_boundary_transition` (generic-write-only activations cross — incl. the 2026-07-20 halt's `discard_unexpected_data_complete_shreds`; rent/inflation/builtin/core-BPF/reward-filter/SIMD-0232/VAT classes + Alpenglow still clean-halt); builtin/precompile guard tests pin the classification, and `boundary_test.rs` seeds a real pending gate (crossed + stamped + restart-deterministic); 252 locked tests, clippy `-D warnings`, both release builds; 9a/9b attended-host runbook added → [plan + status](docs/design/epoch-boundary-replay.md), Backlog #32
 
-- **Planned the `wip-epoch` full feature-gate-support line and created its worktree** — full phased plan (agave 4.1.2 `file:line`-cited) to remove every epoch-boundary feature exit gate: full E3 (generic `activated_at` write for all pending features, rent gates, builtin enables, inflation handlers, core-BPF/p-token/stake-v5 migration machinery), SIMD-0232 custom commission, VAT filter+burn, `filter_stake_delegations`, hard-fork/LastRestartSlot; Alpenglow stays the sole documented fail-closed exception and structural integrity gates remain; time-critical first deliverable = generic write + the preserved-`434159999`-store 1004→1005 live crossing (back up the store first — mismatch poisons); branch `wip-epoch` from `wip` at this plan change-set (docs base `141ae43`, code `72d5fec`), worktree `/Users/aniket/Projects/BlockMachine/wip-epoch` → [plan](../design/epoch-boundary-replay.md), Backlog #32–33
+- **Planned the `wip-epoch` full feature-gate-support line and created its worktree** — full phased plan (agave 4.1.2 `file:line`-cited) to remove every epoch-boundary feature exit gate: full E3 (generic `activated_at` write for all pending features, rent gates, builtin enables, inflation handlers, core-BPF/p-token/stake-v5 migration machinery), SIMD-0232 custom commission, VAT filter+burn, `filter_stake_delegations`, hard-fork/LastRestartSlot; Alpenglow stays the sole documented fail-closed exception and structural integrity gates remain; time-critical first deliverable = generic write + the preserved-`434159999`-store 1004→1005 live crossing (back up the store first — mismatch poisons); branch `wip-epoch` from `wip` at this plan change-set (docs base `141ae43`, code `72d5fec`), worktree `/Users/aniket/Projects/BlockMachine/wip-epoch` → [plan](docs/design/epoch-boundary-replay.md), Backlog #32–33
 
 ## 2026-07-20
 
-- **The `wip @ 509a5b1` promotion soak ended in a clean fail-closed halt at the 1004→1005 boundary — NOT a crossing** — 28h37m timer-free run: catch-up + tip hold with `239,523` reconciled slots `mismatched=0` over `433919942..=434159999`, then the P0-6 preflight refused the pending `discard_unexpected_data_complete_shreds` activation at `434160000` and clean-halted (`BM_RC=0`, resumable checkpoint at `434159999`); surfaced that the generic `activated_at` boundary account write (agave bank.rs:5592-5603) is unported → [report](2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md), backlog #32
+- **The `wip @ 509a5b1` promotion soak ended in a clean fail-closed halt at the 1004→1005 boundary — NOT a crossing** — 28h37m timer-free run: catch-up + tip hold with `239,523` reconciled slots `mismatched=0` over `433919942..=434159999`, then the P0-6 preflight refused the pending `discard_unexpected_data_complete_shreds` activation at `434160000` and clean-halted (`BM_RC=0`, resumable checkpoint at `434159999`); surfaced that the generic `activated_at` boundary account write (agave bank.rs:5592-5603) is unported → [report](docs/reports/2026-07-20-wip-cold-soak-epoch-1004-boundary-halt.md), backlog #32
 
 ## 2026-07-19
 
-- **Launched the fresh `wip @ 509a5b1` cold epoch-crossing soak on `ssh snapshot`** — cleaned the host (wiped the 522G `m55-acc56a4` store, old bins, stale logs, and all legacy script harnesses; kept jito proxy + repo), rebuilt bm fresh (binary sha256 `5245d600…0fb387`), and started a timer-free wiped Jito-ingress cold run in tmux `wip-soak` (no watchdog/self-kill/auto-restart) to ride catch-up into the next crossing; promotion candidate for `wip → main` after a clean boundary → [status](../../PROGRESS.md)
-- **Retired the `wip-core` branch (local + `origin`)** — it was a full ancestor of `wip-spec-replay` (which carries its 4.1.1 docs head), so deletion lost no work; its open stabilization gates (fresh cold start, catch-up, tip hold, repair-only recovery, clean resume, fault-injection matrix, CI) now live solely in the PROGRESS.md wip→main promotion matrix → [status](../../PROGRESS.md)
+- **Launched the fresh `wip @ 509a5b1` cold epoch-crossing soak on `ssh snapshot`** — cleaned the host (wiped the 522G `m55-acc56a4` store, old bins, stale logs, and all legacy script harnesses; kept jito proxy + repo), rebuilt bm fresh (binary sha256 `5245d600…0fb387`), and started a timer-free wiped Jito-ingress cold run in tmux `wip-soak` (no watchdog/self-kill/auto-restart) to ride catch-up into the next crossing; promotion candidate for `wip → main` after a clean boundary → [status](STATUS.md)
+- **Retired the `wip-core` branch (local + `origin`)** — it was a full ancestor of `wip-spec-replay` (which carries its 4.1.1 docs head), so deletion lost no work; its open stabilization gates (fresh cold start, catch-up, tip hold, repair-only recovery, clean resume, fault-injection matrix, CI) now live in the current status tracker → [status](STATUS.md)
 - **Archived the unmerged core-hardening reference** —
   `archive/core-hardening @ e6cfb84` preserves the complete three-commit H0/H1a/H1b
   line, including H1a's six regression-tested malformed-state fixes and the
   explicitly unvalidated H1b follow-on; the former local and origin
   `wip-safe-core-hardening` refs are retired with no history rewrite or integration
-  claim → [status](../../PROGRESS.md)
+  claim → [status](STATUS.md)
 - **Consolidated the Yellowstone/processed-replayer prototype stack into archived
   attempt 1** — `archive/spec-replayer-attempt-1 @ f30f71d` preserves the
   confirmed-stream milestone `c2934cd` and all 19 descendant processed-replay and
   StakesCache experiment commits; the two former local and origin `wip` refs are
   retired with no rebase, squash, integration, or validation claim →
-  [audit §6](2026-07-13-full-implementation-audit.md#6-branch-matrix-and-salvage)
+  [audit §6](docs/reports/2026-07-13-full-implementation-audit.md#6-branch-matrix-and-salvage)
 - **Consolidated local bm and Agave worktrees onto their current baselines** —
   preserved `wip-safe-core-hardening @ e6cfb84` locally and on `origin`, retired
   its worktree plus the integrated dependency-upgrade worktree, removed all three
@@ -158,7 +179,7 @@ commit can be pinned.
   this shutdown-only change on `wip` base `135c0e4`; all 24 `bm` tests pass, the
   release binary contains no runtime-watchdog shutdown path, and the first tip
   sample has zero reconciled mismatches, drops, or prefetch faults →
-  [status](../../PROGRESS.md)
+  [status](STATUS.md)
 
 ## 2026-07-15
 
@@ -170,7 +191,7 @@ commit can be pinned.
   records five-epoch startup retention as non-blocking Backlog #31, retires the
   merged epoch feature branch, and leaves `main`, `wip-core`, and the separate
   dirty `wip-safe-core-hardening` worktree untouched →
-  [promotion record](2026-07-15-epoch-wip-integration-promotion.md)
+  [promotion record](docs/reports/2026-07-15-epoch-wip-integration-promotion.md)
 - **Item 28 landed on `wip-core-epoch` (`3bc4625`)** — integrated
   deterministic N→N+1→restart→N+2 boundary test: synthetic 32-slot epochs
   over a fabricated real base + v2 stake-capture sidecar, both legs driven
@@ -186,7 +207,7 @@ commit can be pinned.
   behind mainnet confirmed with 100 % slot coverage; the executor is 74 %
   idle (~4× headroom), so the tail is the 52 % confirmation gate plus one
   slot's execution, by design →
-  [report](2026-07-15-wss-confirmed-lag-smoke.md)
+  [report](docs/reports/2026-07-15-wss-confirmed-lag-smoke.md)
 - **Full 1:1 agave-4.1.1 replay parity audit + nine fixes landed on
   `wip-core-epoch` (`36cfeed`)** — 24-row published compatibility matrix from
   a 30-item working inventory: all
@@ -197,7 +218,7 @@ commit can be pinned.
   tier keying, four missing agave asserts, a silent corrupt-snapshot
   fall-through, construction-time active-feature refusal, and future-hard-fork
   + non-5000-fee manifest refusals →
-  [compat report](2026-07-15-replay-agave-parity-compat.md)
+  [compat report](docs/reports/2026-07-15-replay-agave-parity-compat.md)
 - **Phase 9 review follow-ups (M1–M5 + capability marker) landed on
   `wip-core-epoch`** — layered on `d03b5f3`: invalid manifest vote accounts
   warn+drop at the manifest-parse boundary (agave
@@ -213,7 +234,7 @@ commit can be pinned.
   error instead of a silent intra-epoch downgrade. 246 workspace tests,
   `-D warnings` clippy, and the release build pass; the integrated
   N→N+1→restart→N+2 boundary test remains open
-  ([status](../../PROGRESS.md)).
+  ([status](STATUS.md)).
 
 - **Epoch-candidate review fixes landed on `wip-core-epoch`** — a review of
   `8aa7459` against Agave 4.1.1 fixed eight labeled findings in six grouped
@@ -228,7 +249,7 @@ commit can be pinned.
   publication is crash-durable with unique cleaned temporaries. 241 locked
   workspace tests, `-D warnings` clippy, and the release build pass; remaining
   open findings are tracked as Backlog Phase 9 (items 23–28) in
-  [PROGRESS.md](../../PROGRESS.md).
+  [STATUS.md](STATUS.md).
 
 - **`wip` fast-forwarded into `main` under an explicit operator override** —
   `main` moved from `18b732d` (4.0.0-beta.7) to the then-current `wip` head
@@ -236,7 +257,7 @@ commit can be pinned.
   evidence, #6 and #7 passed, and #9's reporting format was exercised; #1, #2,
   #5, #8, and #10 remained open. Recorded as an override, not a gate pass;
   `main` is not a fully-gated
-  baseline until those close ([status](../../PROGRESS.md)).
+  baseline until those close ([status](STATUS.md)).
 
 - **Cold fresh-download + 8 h-cap tip-hold soak passed on `wip-core` (artifact
   `e4ffaf36…`)** — wiped-disk zero-RPC cold start streamed a ~117 GB mainnet
@@ -248,14 +269,14 @@ commit can be pinned.
   prior warm-resume-only evidence; advances the `main` matrix on cold start
   (trusted not verified, P0-5), multi-hour hold, and reporting only. `wip`
   fast-forwarded to match
-  ([report](2026-07-15-cold-fresh-download-8h-soak.md)).
+  ([report](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md)).
 
 - **Guarded multi-epoch implementation candidate `8aa7459` assembled on
   `wip-core-epoch`** — deterministic tests cover shared epoch stake consumers,
   extraction-time stake restoration, sparse crossed-epoch cache checkpoints,
   active reward reconstruction, `StakeHistory`, and durable N+2 artifacts.
   Unsupported transitions fail closed; no boundary hash had matched live, so
-  P0-6 remained open ([status](../../PROGRESS.md)).
+  P0-6 remained open ([status](STATUS.md)).
 
 ## 2026-07-14
 
@@ -264,7 +285,7 @@ commit can be pinned.
   locators, executable bytes, short append-vec tails, append-vec filenames,
   extract cleanup errors, and unreadable archive directories. The branch and
   its later uncommitted follow-on work are not included in `wip`
-  ([status](../../PROGRESS.md)).
+  ([status](STATUS.md)).
 
 - **Safe-core cleanup promoted through `wip-core` into `wip` by fast-forward** —
   source `b862741` carries implementation/host artifact `d0717ec`: retired
@@ -275,39 +296,39 @@ commit can be pinned.
   pass. The host artifact replayed 2,520 mismatch-free slots,
   clean-checkpointed, strictly reopened that checkpoint, and clean-exited again
   with zero drops/faults; `main` remains unchanged
-  ([report](2026-07-14-safe-core-cleanup-soak.md)).
+  ([report](docs/reports/2026-07-14-safe-core-cleanup-soak.md)).
 
 - **Obsolete no-RPC and replay-seal source branches retired after promotion** —
   the selected work already lives on `wip`; the superseded branches and their
   dedicated worktrees were removed without archive tags, while both Yellowstone
-  reference branches remain ([status](../../PROGRESS.md)).
+  reference branches remain ([status](STATUS.md)).
 
 - **Replay-seal candidate promoted through `wip-core` into `wip` by fast-forward**
   — promotion base `5b526e4` carries tested implementation `36bcc0d`: T0/T1, bounded
   harvest+DAG workers, T4 config parity, prune-safe vote re-harvest,
   completed-slot immutability, and default jemalloc. Prep deletion and allocator
   A/B remain follow-ups; `main` is unchanged
-  ([status](../../PROGRESS.md)).
+  ([status](STATUS.md)).
 
 - **Final jemalloc prep-16 host check supports removing cross-slot prep** — the
   exact-artifact depth-16 window ran 4.637 slots/s at a 71.2% hit rate, but
   carried 18% less summed SVM work than prep-0 and processed 1% less summed SVM
   work per wall second while spending 195 ms/slot in the prep worker. Both paths
   were memory-safe and divergence-free; prep-16 clean-checkpointed with `rc=0`
-  ([report](2026-07-14-jemalloc-prep16-final.md)).
+  ([report](docs/reports/2026-07-14-jemalloc-prep16-final.md)).
 
 - **Grafana dashboard v15 replaces the unreadable dense hero stats with large
   graphs** — nine two-column time-series panels now carry at most six related
   signals, table legends expose last + mean values, and right axes separate mixed
   units across catch-up, replay, spill, repair, pressure, Fidelity, and durability
-  ([dashboard](../../ops/grafana/bm-dashboard.json)).
+  ([dashboard](ops/grafana/bm-dashboard.json)).
 
 - **Grafana dashboard v14 expands the hero into a catch-up/replay operator
   console** — grouped panels now expose workload-normalized replay costs,
   bottleneck ratios, spill/window state, repair effectiveness, back-pressure,
   dedicated exact-hash Fidelity, and durability; the stage timeline also includes
   heartbeat-derived runtime lanes such as repair
-  ([dashboard](../../ops/grafana/bm-dashboard.json)).
+  ([dashboard](ops/grafana/bm-dashboard.json)).
 
 - **Agave-parity jemalloc made the default bm process allocator** —
   `tikv-jemallocator 0.6.0` interposes linked native allocations, startup logs
@@ -316,7 +337,7 @@ commit can be pinned.
   release build, and startup/link smoke. Exact commit `36bcc0d` launched a
   Nuremberg/Jito catch-up soak with exact hash accounting and zero
   mismatches/fatal/drops/faults; this is launch evidence, not an allocator-benefit
-  claim ([status](../../PROGRESS.md)).
+  claim ([status](STATUS.md)).
 
 - **Replay-seal worker split selected harvest+DAG on and prep off** — exact
   `656b90a` with an 8-GiB host override sustained 4.230 slots/s on the combined
@@ -324,7 +345,7 @@ commit can be pinned.
   but alternative entries/s and transactions/s rates remained +6.2%/+8.1%. All
   three runs had exact vote/hash accounting, zero mismatches/fatal/drops/faults,
   and clean exits. Prep depth now defaults to zero; the portable cache default
-  stays 4 GiB ([report](2026-07-14-replay-seal-hd8-ab.md)).
+  stays 4 GiB ([report](docs/reports/2026-07-14-replay-seal-hd8-ab.md)).
 
 - **Corrected replay-seal candidate `656b90a` passed the bounded host A-B-A** —
   default T3 sustained 4.117 slots/s versus inline 4.175/4.156, with exact
@@ -333,7 +354,7 @@ commit can be pinned.
   ~14.5 ms/slot of feed work and cleared 1.5x the observed cluster rate, but net
   uplift and sustained 5 slots/s were not demonstrated; a 113 s deep-burst
   shutdown keeps the known latency gate open
-  ([report](2026-07-14-replay-seal-completed-slot-ab.md)).
+  ([report](docs/reports/2026-07-14-replay-seal-completed-slot-ab.md)).
 
 - **Replay-seal completed-slot immutability correction locally verified** — the
   corrected candidate `656b90a` ports Agave's two data `last_index` admission
@@ -343,7 +364,7 @@ commit can be pinned.
   recovered-LAST, malformed-overshoot/index, and spilled
   regressions pass with workspace all-target check, release build, `bm` 14/14,
   `bm-replay` 82/82, and `bm-shred` 42/42; host A/B remains pending
-  ([corrected audit](2026-07-14-replay-seal-core-rebase-audit.md)).
+  ([corrected audit](docs/reports/2026-07-14-replay-seal-core-rebase-audit.md)).
 
 - **Replay-seal candidate rebased onto `wip@6d92601`, prune/relink liveness fixed,
   and locally verified** — tested code `57a62d0` retains harvest dedup only for
@@ -351,31 +372,31 @@ commit can be pinned.
   re-apply votes instead of remaining at zero subtree stake. Changed-file
   rustfmt, workspace all-target check, `bm` 14/14, `bm-replay` 82/82, and
   `bm-shred` 35/35 passed; host A/B remains pending
-  ([audit](2026-07-14-replay-seal-core-rebase-audit.md)).
+  ([audit](docs/reports/2026-07-14-replay-seal-core-rebase-audit.md)).
 
-- **`wip-core` fast-forwarded into `wip` as an explicit early-integration override** — the one-hour `vote-soak` sample was healthy, but open validation gates remain blocking for `main` ([status](../../PROGRESS.md)).
+- **`wip-core` fast-forwarded into `wip` as an explicit early-integration override** — the one-hour `vote-soak` sample was healthy, but open validation gates remain blocking for `main` ([status](STATUS.md)).
 
 - **Repository-wide documentation truth sweep** — centralized volatile status in
   `PROGRESS.md`, aligned tip/frontier/oracle semantics, qualified P0-1/P0-2 and
   storage/egress claims, and reconciled current branch/throughput/history facts
-  across the stable [README](../../README.md), [operations reference](../../CLAUDE.md),
+  across the stable [README](README.md), [operations reference](CLAUDE.md),
   and design/reference docs.
 
 - **Grafana dashboard v13 makes the oracle hero predictive** — cumulative
   age-outs moved to Fidelity, while the hero now warns on oldest-pending age as
   it approaches the 8192-slot retention bound
-  ([dashboard](../../ops/grafana/bm-dashboard.json)).
+  ([dashboard](ops/grafana/bm-dashboard.json)).
 
 - **Grafana dashboard v12 classifies oracle age-outs as coverage gaps** — the
   cumulative counter remains visible, but nonzero values are now yellow and
   explicitly nonfatal rather than a permanent red health state
-  ([dashboard](../../ops/grafana/bm-dashboard.json)).
+  ([dashboard](ops/grafana/bm-dashboard.json)).
 
 - **Grafana dashboard v11 reconciled with the current metric surface** — the
   single-instance hero now exposes fatal state, executed / latest-exact-match /
   durable frontiers, rollback exposure, bounded oracle coverage, and verified
   gossip-vote flow; stale durability/confirmation wording and misleading PromQL
-  derivations were corrected ([dashboard](../../ops/grafana/bm-dashboard.json)).
+  derivations were corrected ([dashboard](ops/grafana/bm-dashboard.json)).
 
 - **Seal-throughput T-line advanced to `wip-replay-seal@6e8a23c`** — T1 cut
   finalize wall ~3.3×, T2's per-tx scheduler was rejected on a ~5–6% ceiling
@@ -389,8 +410,8 @@ commit can be pinned.
   `b5ea3ca` landed the independent 100 ms sanitized/sigverified listener + idle
   gate recheck and passed its launch smoke; P0-2 remains open because raw
   descendant-block harvest votes still weight the gate
-  ([report](2026-07-14-verified-gossip-vote-smoke.md),
-  [design](../design/vote-driven-fork-choice.md)).
+  ([report](docs/reports/2026-07-14-verified-gossip-vote-smoke.md),
+  [design](docs/design/vote-driven-fork-choice.md)).
 
 - **T3 static cross-slot prep + bounded harvest/DAG workers and T4 config parity
   implemented on `wip-replay-seal`; host A/B pending** — prep uses Agave's
@@ -428,7 +449,7 @@ commit can be pinned.
   leader map, catch-up to `lag=0` pacing the cluster with `frontier_stall≈0`,
   `mismatched=0`, clean Ctrl+C (`rc=0`, checkpoint persisted, no dirty marker) at
   slot `432714812`, and warm resume with restored oracle state and no divergence
-  ([report](2026-07-14-core-norpc-integration-soak.md)). The full `wip-core`
+  ([report](docs/reports/2026-07-14-core-norpc-integration-soak.md)). The full `wip-core`
   promotion matrix (multi-hour hold, repair-only, fault matrix, CI) remains.
 
 - **Phase 2 + zero-RPC integration rebased on `wip-core-norpc`** — code head
@@ -452,7 +473,7 @@ commit can be pinned.
   exercised 1,725 promotions / zero prefetch faults and explicitly counted three
   unreconciled age-outs; its ~0.3 slots/s catch-up margin is throughput evidence,
   not a completed catch-up gate (`ccc328b`,
-  [report](2026-07-13-phase2-cow-oracle-smoke.md)).
+  [report](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md)).
 
 ## 2026-07-13
 
@@ -467,7 +488,7 @@ commit can be pinned.
   JSON-RPC client crate. The workspace `serde_json` pin (only lib/rpc used it)
   went with them.
   The retired plan is summarized in
-  [`docs/archive/reception-probe.md`](../archive/reception-probe.md); full details
+  [`docs/archive/reception-probe.md`](docs/archive/reception-probe.md); full details
   remain in Git history.
 
 - **Zero-RPC bootstrap landed on `wip-norpc`** — the spool leader schedule is
@@ -518,11 +539,11 @@ commit can be pinned.
   knowledge + session protocol.
 - **Repo-wide documentation truth pass** (`97fa368`, `df5a155`, `b141d26`) —
   every fidelity/durability claim qualified against the
-  [full implementation audit](2026-07-13-full-implementation-audit.md)
+  [full implementation audit](docs/reports/2026-07-13-full-implementation-audit.md)
   (`aaf7c17`); code comments corrected with no behavior changes; `wip`
   fast-forwarded to match.
 - **`wip-core` stabilization plan defined** (`7d7c576`,
-  [core-before-epoch plan](2026-07-13-core-before-epoch-plan.md)).
+  [core-before-epoch plan](docs/reports/2026-07-13-core-before-epoch-plan.md)).
 
 ## Entries moved verbatim from PROGRESS.md "Recent" (2026-07-13)
 
@@ -649,8 +670,8 @@ commit can be pinned.
 
 ## Landed-capability narratives moved verbatim from PROGRESS.md (2026-07-13)
 
-Validation narratives for the capabilities now summarized in PROGRESS.md's
-"Landed capabilities" table.
+Validation narratives formerly summarized in PROGRESS.md's "Landed capabilities"
+table. Current state lives in `STATUS.md`.
 
 - [x] **Snapshot acquisition** — discover / fetch / unpack into the mmap
       `AccountsStore` base; see the mmap-store item below.

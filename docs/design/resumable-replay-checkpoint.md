@@ -23,8 +23,8 @@ evidence unambiguous: clean resume and crash replacement are different paths.
 
 Historical RocksDB, COW-generation, schema-v8/v9, and `SIGKILL` recovery plans
 were removed from active context. Their rationale and measurements remain in Git
-history and the dated reports indexed by `docs/reports/changelog.md`; they are not
+history and the dated reports indexed by [`CHANGELOG.md`](../../CHANGELOG.md); they are not
 instructions for current work.
 
-Current acceptance state and P0-4 live only in `PROGRESS.md`. An acceptance gate
+Current acceptance state and P0-4 live only in `STATUS.md`. An acceptance gate
 does not authorize a host fault test, deployment, stop, restart, or soak.

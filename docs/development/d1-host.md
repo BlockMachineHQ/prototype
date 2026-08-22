@@ -1,17 +1,17 @@
 # D1 host safety
 
 D1 is the operator-managed Debian machine `bm-eu-d1`. This guide defines the
-repository-side safety boundary. `PROGRESS.md` owns the standing read-only
-authorization; state-changing work requires operator approval in the current
-session.
+repository-side safety boundary. `CLAUDE.md` defines remote-machine access rules;
+state-changing work requires operator approval in the current session.
 
 ## Authority
 
 - Runtime behavior and data-state rules: Rust code and tests.
-- Current failures, D1 gate, and exact authorization: `PROGRESS.md`.
+- Current failures, targets, and D1 gates: `STATUS.md`.
+- Remote-machine access and approval rules: `CLAUDE.md`.
 - Machine identity and evidence-backed capacity: `docs/machines/bm-eu-d1.md`.
 - Repository-owned firewall source: `ops/d1/nftables.conf`.
-- Revision-specific observations: the linked reports in `PROGRESS.md`.
+- Revision-specific observations: the reports linked from `STATUS.md`.
 
 The historical SSH alias `snapshot` is evidence context only. It is not the
 canonical machine name and must not be used as current authority.
@@ -44,15 +44,15 @@ gate are not permission for state-changing work.
 Reuse is clean-only. Read the current persistence behavior in
 `lib/store/src/store.rs` and `bin/bm/src/main.rs` before proposing a run.
 
-- A current-schema checkpoint published by an authorized clean shutdown may be
-  reused only when the authorization explicitly permits it.
+- A current-schema checkpoint published by a clean shutdown may be reused only
+  when the operator explicitly permits that runtime-state action.
 - A crash, fatal exit, mismatch, interrupted publication, dirty marker, or schema
   incompatibility requires a fresh snapshot and fresh paths.
 - Never reopen, repair in place, delete, or silently replace a dirty store.
-- The dirty D1 store from the 2026-08-16 missing-ALT fatal is a hard stop and must
-  not be reopened or reused.
+- The terminal D1 store identified in `STATUS.md` is a hard stop and must not be
+  reopened or reused.
 - The local-archive path removes successfully consumed input archives. An
-  authorized procedure must preserve any master copy outside the run directory
+  approved procedure must preserve any master copy outside the run directory
   and use fresh per-run archive and ledger paths.
 
 ## Firewall
@@ -66,5 +66,6 @@ do not override this file.
 
 After an authorized action, report the exact revision, commands, input sources,
 paths, resource bounds, process result, runtime accounting, dirty/clean state,
-and deviations. A durable incident, gate, or authorization change belongs in
-`PROGRESS.md`; revision-specific evidence belongs in a dated runtime report.
+and deviations. A durable state, blocker, or gate change belongs in `STATUS.md`;
+a validation event belongs in `CHANGELOG.md`; revision-specific evidence belongs
+in a dated runtime report.

@@ -3,7 +3,7 @@
 **Status:** current rationale with historical detail removed from active context.
 Runtime behavior is defined by `lib/replay/src/driver.rs`,
 `lib/replay/src/feed.rs`, `bin/bm/src/epoch_source.rs`, and their tests. Current
-acceptance and P0-6 state live only in `PROGRESS.md`.
+acceptance and P0-6 state live only in `STATUS.md`.
 
 ## Goal
 
@@ -46,7 +46,7 @@ operations.
 
 Deterministic tests establish controlled straight-through/restart equality for
 the cases they construct. They are not a substitute for the live acceptance
-named in `PROGRESS.md`, and an unchecked acceptance gate is not authorization to
+named in `STATUS.md`, and an unchecked acceptance gate is not authorization to
 access a host, deploy, restart, or wait for a boundary.
 
 Every fidelity claim must identify revision, input state, boundary, restart path,

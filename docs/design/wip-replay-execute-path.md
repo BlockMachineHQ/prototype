@@ -287,7 +287,7 @@ safe-core cleanup removes it. Any expansion
 beyond the landed bounded workers still requires fresh
 `feed_dispatch_fraction`, `sanitize_verify_ns`, and true-DAG evidence. Live
 branch state remains in
-[`PROGRESS.md`](../../PROGRESS.md).
+[`STATUS.md`](../../STATUS.md).
 
 ### Historical interleaved fidelity work
 
@@ -340,7 +340,7 @@ path line. The later guarded candidate now integrated in `wip` adds
 `StakeHistory`, shared rotating stake consumers, generated N+2+ contexts, and
 restart restoration. It has deterministic restart coverage but no live exact
 boundary match; P0-6 and the detailed status remain in
-`epoch-boundary-replay.md` and `PROGRESS.md`.
+`epoch-boundary-replay.md` and `STATUS.md`.
 
 **Reached live + clean-halt stopgap landed (2026-07-06).** The S1+S2 soak ran the
 full length of the snapshot epoch (997) and stalled at the first slot of epoch 998 —

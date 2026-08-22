@@ -30,7 +30,7 @@ mid-stream manifest hook starts the spool while fetch and extract continue, and
 the same gossip service remains alive through that overlap and hand-off. The
 serial phase description and the full-RPC/30 s schedule-refresh design below are
 historical pre-landing material, not the current runtime. Live status remains in
-[`PROGRESS.md`](../../PROGRESS.md).
+[`STATUS.md`](../../STATUS.md).
 **Related:** `docs/archive/reception-probe.md`, `docs/reference/turbine-repair.md`.
 
 ---

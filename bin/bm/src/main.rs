@@ -372,7 +372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // ---- Phases 2+3: leader schedule + replay driver, extracted into
     // `init_replay` so the integrated boundary test's restart leg runs the
-    // literal production restore seam (PROGRESS.md item 28). The manifest is
+    // literal production restore seam. The manifest is
     // loaded here (not inside the seam) because only the disk parse differs
     // between production and the test's synthetic seed.
     let manifest_seed: ManifestSeed = bm_snapshot::load_manifest_seed(&extract_dir)

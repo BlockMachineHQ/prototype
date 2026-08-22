@@ -32,10 +32,10 @@ host with 31 GiB RAM unless a report says otherwise. Every report pins the exact
 build, ingress, epoch, and slot range. The 4.230 slots/s result is a 317-second
 live-slot window, not a demonstrated sustained 5 slots/s result. `mismatched=0`
 always means among oracle-reconciled slots; coverage is bounded and explicitly
-counted ([P0-1](PROGRESS.md#known-broken-p0-register)). Snapshot contents remain
-trusted rather than cryptographically verified ([P0-5](PROGRESS.md#known-broken-p0-register)),
+counted ([P0-1](STATUS.md#known-problems)). Snapshot contents remain
+trusted rather than cryptographically verified ([P0-5](STATUS.md#known-problems)),
 and repair does not yet carry block identity or duplicate-version handling
-([P0-10](PROGRESS.md#known-broken-p0-register)).
+([P0-10](STATUS.md#known-problems)).
 
 ## From wire to state
 
@@ -56,7 +56,7 @@ visibly at the retention bound; they are never silently called verified.
 The 52% latch is bm's duplicate-confirmed classification, not Solana's
 ~2/3-stake `confirmed` commitment. Fully verified gossip votes supplement the
 gate, but raw votes harvested from not-yet-executed descendant blocks remain a
-catch-up input ([P0-2](PROGRESS.md#known-broken-p0-register)). Decode owns the
+catch-up input ([P0-2](STATUS.md#known-problems)). Decode owns the
 only completion sender and main supervises the replay feed, while complete
 supervision of every remaining stage is still open under P0-9.
 
@@ -72,30 +72,29 @@ supervision of every remaining stage is still open under P0-9.
 | 2026-07-09 | The full stack moved to Agave 4.1.1 and held lag 0 through a ~20.5 h, 178k-slot soak | [Agave 4.1.1 soak](docs/reports/2026-07-09-agave-4.1-jito-soak.md) |
 | 2026-07-13 | Checksummed COW generations, pending-oracle persistence, clean restart, and literal-`SIGKILL` recovery were validated on the host | [COW/oracle fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md) |
 | 2026-07-14 | Bootstrap became zero-RPC, verified gossip votes joined the gate, and the selected replay path measured 4.230 slots/s | [zero-RPC soak](docs/reports/2026-07-14-core-norpc-integration-soak.md), [throughput report](docs/reports/2026-07-14-replay-seal-hd8-ab.md) |
-| 2026-07-15 | A wiped-disk bootstrap held the tip for ~7 h; the epoch candidate produced byte-identical BM straight-through versus BM clean-restart bank hashes across two synthetic 32-slot boundaries (`N -> N+1 -> restart -> N+2`) — deterministic restart coverage, not an Agave golden test or live boundary match | [cold soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md), [epoch milestone](docs/reports/changelog.md#2026-07-15) |
+| 2026-07-15 | A wiped-disk bootstrap held the tip for ~7 h; the epoch candidate produced byte-identical BM straight-through versus BM clean-restart bank hashes across two synthetic 32-slot boundaries (`N -> N+1 -> restart -> N+2`) — deterministic restart coverage, not an Agave golden test or live boundary match | [cold soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md), [epoch milestone](CHANGELOG.md#2026-07-15) |
 | 2026-07-22 | `wip-epoch` produced bm's first live exact epoch-boundary hash match at mainnet 1004→1005, repeated it on the full Tower-era feature candidate, then clean-reopened post-boundary and continued exact matching | [live boundary report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md) |
 | 2026-07-25 | The epoch code, now integrated in `wip`, exact-reconciled manifest-seeded 1006→1007 on a fresh baseline run; that run then repeated the prior OOM at the exact checkpoint/flush-queue boundary, attributing checkpoint pressure and base-absent delta tombstone retention for `wip-oom` | [checkpoint-pressure OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md) |
-| 2026-08-16 | `v0.1` reconstructs the complete epoch line, schema-v9 tombstone/modification-slot fixes, and schema-v10 clean-shutdown persistence without the intervening experiments | [current status](PROGRESS.md) |
+| 2026-08-16 | `v0.1` reconstructs the complete epoch line, schema-v9 tombstone/modification-slot fixes, and schema-v10 clean-shutdown persistence without the intervening experiments | [current status](STATUS.md) |
 
 ### Next milestones
 
-Current ordering, observed blockers, authorization, and acceptance state live
-only in [`PROGRESS.md`](PROGRESS.md). Roadmap entries and unchecked gates are not
-authorization to implement, modify D1, or run a host test or soak.
+Current targets, blockers, known problems, and acceptance state live only in
+[`STATUS.md`](STATUS.md). Roadmap entries and unchecked gates are not instructions
+to modify D1 or run a host test or soak.
 
 ## Status and branches
 
-[`PROGRESS.md`](PROGRESS.md) is the single owner of current branch heads, D1
-runtime acceptance, known-broken dispositions, and the living backlog. Do not
-infer current runtime state from this stable README. Agent authority,
-source routing, and authorization boundaries are described in
+[`STATUS.md`](STATUS.md) is the single owner of current branch heads, D1 runtime
+acceptance, targets, blockers, and known-problem dispositions. Do not
+infer current runtime state from this stable README. Agent authority, source
+routing, and remote-machine rules are described in
 [`CLAUDE.md`](CLAUDE.md).
 
 Capability history and host evidence live in
-[`docs/reports/`](docs/reports/), indexed by
-[`docs/reports/changelog.md`](docs/reports/changelog.md). Use the source map in
-[`CLAUDE.md`](CLAUDE.md) to find current mechanisms, `PROGRESS.md` for current
-gaps, and the
+[`docs/reports/`](docs/reports/), indexed by [`CHANGELOG.md`](CHANGELOG.md). Use
+the source map in [`CLAUDE.md`](CLAUDE.md) to find current mechanisms,
+`STATUS.md` for current gaps, and the
 [implementation audit](docs/reports/2026-07-13-full-implementation-audit.md) for
 the historical baseline definitions.
 
@@ -122,7 +121,7 @@ D1 work is separate from local development. Read the
 [`machine summary`](docs/machines/bm-eu-d1.md) first. Bounded read-only SSH
 inspection is allowed by default. Writes, modifications, material transfers,
 process operations, tests, and soaks require explicit operator approval in the
-current session under [`PROGRESS.md`](PROGRESS.md).
+current session under the [remote-machine rules](CLAUDE.md#remote-development-machines).
 
 ## Observability
 
@@ -159,20 +158,19 @@ See [`CLAUDE.md`](CLAUDE.md) for the code source map and agent policy.
 
 ## Documentation
 
-- [`PROGRESS.md`](PROGRESS.md) — **the single owner of current state**: branch
-  table, NOW, the living backlog, gates, known-broken register, landed
-  capabilities. Start here for status.
-- [`CLAUDE.md`](CLAUDE.md) — agent policy, authorization boundaries, and the
+- [`STATUS.md`](STATUS.md) — **the single owner of current state**: targets,
+  urgent blockers, known problems, and milestone gates. Start here for status.
+- [`CHANGELOG.md`](CHANGELOG.md) — newest-first history of landed changes and
+  validation events.
+- [`CLAUDE.md`](CLAUDE.md) — agent policy, remote-machine rules, and the
   code/config source map.
 - [`docs/development/d1-host.md`](docs/development/d1-host.md) — D1 safety and
-  authorization procedure; machine facts live in
+  approval procedure; machine facts live in
   [`docs/machines/bm-eu-d1.md`](docs/machines/bm-eu-d1.md).
-- [`docs/reports/changelog.md`](docs/reports/changelog.md) — newest-first
-  history trail; deep evidence in the per-event reports.
 - [`docs/reports/2026-07-13-full-implementation-audit.md`](docs/reports/2026-07-13-full-implementation-audit.md)
   — the authoritative **baseline** gap register: 10 original confirmed P0
   findings, subsystem inventories, and the doc-truth ledger. Current dispositions
-  and the living ordered backlog are owned by [`PROGRESS.md`](PROGRESS.md).
+  and the living problem register are owned by [`STATUS.md`](STATUS.md).
 - `docs/archive/` — summaries of superseded plans removed from active context;
   full historical bodies remain in Git history.
 - `docs/design/` — design proposals + reasoning, including
@@ -193,6 +191,6 @@ to be a verbatim port of agave (constants, order of operations, byte layout),
 cross-referenced to agave `file:line`. The current feed hard-halts on a bank-hash
 mismatch, an un-replayable slot, or an SVM panic, and missing real values are hard
 errors rather than guessed defaults. Current conformance gaps remain in
-[`PROGRESS.md`](PROGRESS.md#known-broken-p0-register), while
+[`STATUS.md`](STATUS.md#known-problems), while
 [`CLAUDE.md`](CLAUDE.md#mvp-discipline) defines the agent's fidelity and scope
 discipline. Current mechanisms come from code.

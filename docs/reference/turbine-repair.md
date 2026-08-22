@@ -48,8 +48,7 @@ recovery, insertion, and completion behavior belongs to
 
 Supporting more than one conflicting FEC/block version is a product and
 architecture decision. An observed conflict may instead be diagnosed and
-rejected deterministically. P0-10 and its current authorization state live in
-`PROGRESS.md`.
+rejected deterministically. P0-10 and its current state live in `STATUS.md`.
 
 ## Repair
 
@@ -68,7 +67,7 @@ test, traffic change, or new recovery strategy.
 A complete slot is an input to bm's fork-choice and replay pipeline, not proof of
 Solana commitment. Current selection is defined by `lib/shred/src/fork_choice.rs`
 and `lib/replay/src/feed.rs`. Vote-source qualifications and known gaps must be
-read from code and `PROGRESS.md`.
+read from code and `STATUS.md`.
 
 ## Research workflow
 

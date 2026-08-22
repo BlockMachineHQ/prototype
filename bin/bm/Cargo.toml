@@ -67,7 +67,7 @@ solana-hash = { workspace = true }
 solana-signature = { workspace = true }
 solana-signer = { workspace = true }
 solana-vote-program = { workspace = true }
-# Integrated boundary test (PROGRESS.md item 28): fabricates a real base
+# Integrated boundary test: fabricates a real base
 # (bm-store bootstrap helpers), PoH entries, stake/vote state, and txs.
 bm-store = { workspace = true }
 solana-entry = { workspace = true }

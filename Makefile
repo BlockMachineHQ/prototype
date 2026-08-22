@@ -15,7 +15,7 @@
 # new commits on a branch re-sync/rebuild in place with a warm target/).
 #
 # AUTHORIZATION: this file standardizes commands, it does not authorize
-# them. Per PROGRESS.md, d1-sync/build/start/stop/clean/restart are
+# them. Per CLAUDE.md, d1-sync/build/start/stop/clean/restart are
 # state-changing D1 actions and require explicit operator approval in the
 # current session. d1-status/d1-check/d1-logs/d1-attach/d1-shell are
 # bounded read-only inspection.
@@ -59,7 +59,7 @@ D1_LOGS_DIR = $(D1_RUN_DIR)/logs
 D1_BIN      = $(D1_SRC)/target/release/bm
 
 # ── External inputs ─────────────────────────────────────────────────
-# Pinned A1 snapshot peer (2026-08-19 diagnostic record, PROGRESS.md).
+# Pinned A1 snapshot peer from the 2026-08-19 diagnostic record.
 A1_SNAPSHOT_PEER ?= 8vBnxc1L8wezQ2vs8V2tuZ1ZhZeLSiiHMNxD8ZQdfDUv@152.53.162.73:8897
 
 # ── Ports / binds ───────────────────────────────────────────────────
@@ -77,7 +77,7 @@ READ_CACHE_BYTES ?= 8589934592
 
 # ── Launch flags ────────────────────────────────────────────────────
 # --fresh-snapshot is the store-safety default: never implicitly reopen
-# a leftover store. Removing it is only valid under an authorization
+# a leftover store. Removing it is only valid under an approval
 # that permits reopening a clean published checkpoint.
 BM_FLAGS ?= --fresh-snapshot --ingress jito --snapshot-peer $(A1_SNAPSHOT_PEER) --snapshot-peer-only --ledger-dir $(D1_LEDGER) --snapshot-archives-dir $(D1_SNAPS) --gossip-host $(GOSSIP_HOST) --jito-bind $(JITO_BIND) --repair-port $(REPAIR_PORT) --metrics-bind $(METRICS_BIND) --shred-ram-slots $(SHRED_RAM_SLOTS) --shred-ram-bytes $(SHRED_RAM_BYTES) --read-cache-bytes $(READ_CACHE_BYTES)
 # Ad-hoc passthrough for d1-start, e.g. EXTRA_FLAGS="--identity <path>"
@@ -130,12 +130,12 @@ clippy: ## cargo clippy with -D warnings
 release: ## cargo build -p bm --release (D1 parity)
 	cargo build -p bm --release --locked
 
-gate: fmt-check check clippy test release ## full release gate (PROGRESS.md)
+gate: fmt-check check clippy test release ## full release gate (STATUS.md)
 
 clean: ## cargo clean (local target/ only)
 	cargo clean
 
-##@ D1 — read-only (allowed under standing authorization)
+##@ D1 — read-only (allowed by default)
 
 d1-require-run:
 	@test -n "$(RUN)" || { echo "ERROR: could not determine RUN (not a git checkout?) — set RUN=<name>"; exit 1; }

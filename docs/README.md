@@ -8,7 +8,8 @@ evidence; it must not duplicate mutable implementation inventories.
 
 | Location | Purpose | Authority |
 |---|---|---|
-| `../PROGRESS.md` | Current state, candidate priority, acceptance specifications, explicit operator authorization | Current project state only |
+| `../STATUS.md` | Current state, targets, urgent blockers, known problems, and milestone gates | Current project state only |
+| `../CHANGELOG.md` | Landed changes and validation events | Historical index only |
 | `development/` | D1 procedure and safety boundaries | Procedure; never authorization |
 | `machines/` | D1 facts and external interface summaries | Provenance and contracts only |
 | `design/` | Current rationale or explicitly unapproved proposals | Never overrides code; never authorization |
@@ -18,8 +19,9 @@ evidence; it must not duplicate mutable implementation inventories.
 
 ## Reading order
 
-1. Read `../PROGRESS.md` for current state and authorized scope.
-2. Read `../CLAUDE.md` for agent policy and the code source map.
+1. Read `../STATUS.md` for current state, targets, blockers, problems, and gates.
+2. Read `../CLAUDE.md` for agent policy, remote-machine rules, and the code source
+   map.
 3. Inspect the relevant Rust code, tests, and repository configuration.
 4. Use design/reference documents for rationale and protocol background.
 5. Use reports only to support a claim about their exact revision and conditions.
@@ -31,7 +33,8 @@ operator authorization.
 
 - Put runtime constants, defaults, schemas, metric names, service commands, and
   host policy in code/configuration and tests, not synchronized prose lists.
-- Put current branch/incident/gate/authorization state only in `PROGRESS.md`.
+- Put current state, target, blocker, problem, and gate changes in `STATUS.md`.
+- Put landed changes and validation events in `CHANGELOG.md`.
 - Preserve report bodies; prepend a correction banner when later evidence changes
   their interpretation.
 - Mark proposals as unapproved and require an operator decision before work.
@@ -43,8 +46,8 @@ operator authorization.
 
 D1 is the only locally documented host. Read
 [`development/d1-host.md`](development/d1-host.md) and
-[`machines/bm-eu-d1.md`](machines/bm-eu-d1.md). Standing read-only authorization
-and requirements for state-changing approval are defined in `../PROGRESS.md`. A1
+[`machines/bm-eu-d1.md`](machines/bm-eu-d1.md). Read-only access and requirements
+for state-changing approval are defined in `../CLAUDE.md`. A1
 and F1 are external `bm-infra` interface contracts under `machines/external/`,
 not local operating procedures.
 

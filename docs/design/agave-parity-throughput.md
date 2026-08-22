@@ -2,7 +2,7 @@
 
 > **Document class:** historical measurements and optimization rationale. Current
 > execution behavior and metrics come from `lib/replay/src/` and tests; current
-> priority and authorization come from `PROGRESS.md`. Remaining phases are not an
+> priority comes from `STATUS.md`; remote-machine rules come from `CLAUDE.md`. Remaining phases are not an
 > approved implementation plan.
 >
 > **Status: Phase 0 + Phase 1 (W1+W2) + W4 landed and host-validated.** Supersedes

@@ -156,7 +156,7 @@ FEC conflict rejection into multi-FEC recovery without a separate decision.
 
 Before D1 writes, record the exact candidate revision, commands, fresh paths,
 snapshot and F1 identities, resource bounds, evidence, and stop conditions in
-`PROGRESS.md`. D1 currently has 31 GiB RAM, no swap, approximately 412 GiB free
+`STATUS.md`. D1 currently has 31 GiB RAM, no swap, approximately 412 GiB free
 disk, and no Rust toolchain on `PATH`; prerequisite installation or an artifact
 build path must therefore be explicit.
 

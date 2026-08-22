@@ -3,8 +3,8 @@
 **Status:** rationale and historical research, not an implementation plan or
 authorization. Current behavior is defined by `lib/shred/src/fork_choice.rs`,
 `lib/shred/src/vote_tally.rs`, `bin/bm/src/vote_listener.rs`, and the raw-vote
-path in `lib/replay/src/feed.rs`. Current branch, risk, and authorization state
-lives only in [`PROGRESS.md`](../../PROGRESS.md).
+path in `lib/replay/src/feed.rs`. Current branch and risk state live only in
+[`STATUS.md`](../../STATUS.md); agent policy lives in `CLAUDE.md`.
 
 The historical design below explains why exact-slot vote tallying was replaced
 by subtree-weight selection. Its branch names, implementation steps, defaults,

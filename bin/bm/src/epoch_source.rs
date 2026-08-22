@@ -1,7 +1,7 @@
 //! The production `EpochSource`: manifest-frozen epoch stakes plus the
 //! generated epochs published at each boundary, persisted as content-addressed
 //! disk artifacts referenced from the store checkpoint. Extracted verbatim
-//! from `main.rs` so the integrated boundary test (PROGRESS.md item 28) drives
+//! from `main.rs` so the integrated boundary test drives
 //! the identical publish/restore code `main` runs.
 
 use std::collections::{BTreeMap, HashMap};

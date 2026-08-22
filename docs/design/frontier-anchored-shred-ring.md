@@ -204,4 +204,4 @@ fork-choice confirmation depth.
   distance to the raw ingest edge.
 - **Bounding the spool span / lowering the disk cap** — explicitly rejected in
   this historical design. Current memory and disk decisions require a new
-  operator decision against the observed stall/OOM evidence in `PROGRESS.md`.
+  operator decision against the observed stall/OOM evidence in `STATUS.md`.

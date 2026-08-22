@@ -2,7 +2,7 @@
 
 > **Document class:** historical measurement and implementation rationale.
 > Current replay/seal behavior and metrics come from `lib/replay/src/`; current
-> state and authorization come from `PROGRESS.md`.
+> state comes from `STATUS.md`; remote-machine rules come from `CLAUDE.md`.
 >
 > **Current status:** the safe-core cleanup is promoted through `wip-core` into
 > `wip`. It retires and deletes cross-slot prep, the BSP
@@ -287,7 +287,7 @@ the finalize wall, not yet in net catch-up rate.
 **Historical re-ranked plan:** T2 was rejected; corrected T3/T4 passed the
 bounded A-B-A below. The subsequent worker split kept harvest+DAG workers on and
 selected prep depth zero. The later final prep check rejected prep entirely; the
-safe-core cleanup now removes it. The full `PROGRESS.md` promotion matrix remains.
+safe-core cleanup now removes it. The current promotion gates live in `STATUS.md`.
 
 ## Historical host A-B-A (2026-07-14): corrected T3/T4 bounded gate
 

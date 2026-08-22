@@ -1828,7 +1828,7 @@ fn record_store_mismatch(driver: &ReplayDriver, slot: Slot, computed: Hash, clus
 /// Deterministic replay harness: drives the exact `replay_slot` path (PoH
 /// entry-hash chain + tick structure + tx sig-verify overlapping the dataflow
 /// scheduler execute, then finalize) outside a live feed. Exists so the
-/// integrated epoch-boundary test in `bin/bm` (PROGRESS.md item 28) exercises
+/// integrated epoch-boundary test in `bin/bm` exercises
 /// the literal production replay path against a synthetic store; the feed's
 /// private error/outcome types stay private behind it.
 pub struct ReplayHarness {
