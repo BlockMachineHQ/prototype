@@ -170,9 +170,10 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
 - Repository-owned D1 configuration is limited to
   [`ops/d1/nftables.conf`](ops/d1/nftables.conf). Remote-machine usage rules live
   in [`CLAUDE.md`](CLAUDE.md#remote-development-machines).
-- Snapshot and shred/telemetry inputs are external dependencies. A1 and F1 are
-  documented as interface contracts under [`docs/machines/external/`](docs/machines/external/);
-  bm-infra owns their implementation and readiness.
+- Snapshot and shred/telemetry inputs are external dependencies. When available,
+  A1 and F1 are the default `bm-infra` resources for running `bm` on D1; their
+  interfaces and ownership are summarized in
+  [`docs/machines/bm-eu-d1.md`](docs/machines/bm-eu-d1.md#default-bm-infra-resources).
 - Jito announced ShredStream shutdown for 2026-09-05. Future validation must name
   an ingress source that is available at run time.
 

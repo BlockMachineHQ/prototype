@@ -12,6 +12,9 @@ commit can be pinned.
 
 ## 2026-08-22
 
+- **Consolidated D1 resource documentation** — folded A1 and F1 into the
+  [`bm-eu-d1` summary](docs/machines/bm-eu-d1.md) as default-if-available external
+  `bm-infra` resources, not development hosts.
 - **Separated project tracking, agent policy, and change history** — renamed the
   live project tracker from `PROGRESS.md` to [`STATUS.md`](STATUS.md), organized
   it around targets, urgent blockers, known problems, and milestone gates, and

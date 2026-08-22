@@ -49,8 +49,10 @@ D1 is the operator-managed Debian development host `bm-eu-d1`, not a generally
 available sandbox. Read `docs/development/d1-host.md` and
 `docs/machines/bm-eu-d1.md` before proposing machine work. Never infer access
 from historical `ssh snapshot` commands or the alias `snapshot`; the canonical
-name is `bm-eu-d1`. A1 and F1 are external interfaces documented under
-`docs/machines/external/`, not development hosts available to this repository.
+name is `bm-eu-d1`. A1 and F1 are external `bm-infra` resources summarized in
+`docs/machines/bm-eu-d1.md`, not development hosts available to this repository.
+When available, they are the default snapshot and shred-forwarding resources for
+running `bm` on D1; their default status does not grant access or prove readiness.
 
 Bounded read-only D1 inspection is allowed by default. This includes SSH and
 non-mutating inspection of files, logs, configuration, process status, and
@@ -110,8 +112,7 @@ and patches must not change as a side effect of another task.
 | Rust dependencies and Agave patch | `Cargo.toml`, `Cargo.lock` |
 | Product dashboard | `ops/grafana/bm-dashboard.json` |
 | D1 firewall | `ops/d1/nftables.conf` |
-| D1 procedure and machine facts | `docs/development/d1-host.md`, `docs/machines/bm-eu-d1.md` |
-| External A1/F1 interfaces | `docs/machines/external/` |
+| D1 procedure, machine facts, and default A1/F1 resources | `docs/development/d1-host.md`, `docs/machines/bm-eu-d1.md` |
 | Current state, targets, blockers, problems, and gates | `STATUS.md` |
 | Landed changes and validation history | `CHANGELOG.md` |
 | Revision-specific runtime evidence | `docs/reports/` |
@@ -127,7 +128,7 @@ assume a hard-coded path or branch is current.
   milestone gates.
 - `CHANGELOG.md`: newest-first record of landed changes and validation events.
 - `docs/development/`: current D1 procedure and safety policy.
-- `docs/machines/`: D1 facts and external machine interface summaries.
+- `docs/machines/`: D1 facts and its default external `bm-infra` resources.
 - `docs/design/`: rationale for current or proposed designs. A proposal requires
   operator approval before implementation.
 - `docs/reference/`: external background, not bm implementation truth.

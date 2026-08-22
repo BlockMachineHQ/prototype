@@ -30,6 +30,29 @@ Bounded read-only SSH inspection is allowed by default. Writes, modifications,
 material transfers, process operations, and soaks require explicit operator
 approval in the current session; see `CLAUDE.md` and the safety procedure.
 
+## Default bm-infra resources
+
+A1 and F1 are external resources owned and operated by the `bm-infra`
+repository. They are not development hosts or part of this repository's
+development stack. When available, they are the default resources for running
+`bm` on D1:
+
+- `bm-eu-a1` is the default pinned peer for full and incremental snapshot
+  archives.
+- `bm-eu-f1` is the default shred-forwarding source and a possible telemetry
+  destination.
+
+The operator [`Makefile`](../../Makefile) defines the current D1 launch defaults.
+This summary does not duplicate its endpoints or flags. `bm-infra` owns A1 and
+F1 implementation, deployment, readiness, credentials, dashboards, and
+infrastructure evidence; historical availability or connectivity is not current
+readiness.
+
+Using either resource still requires an approved D1 action that names the exact
+endpoint, archives or protocol and ports, expected identity, network and resource
+bounds, and stop policy. A default does not grant access or waive the approval,
+firewall, or clean-store rules.
+
 ## Store safety
 
 Reuse is clean-only. Crash, fatal, mismatch, interrupted publication, dirty, or

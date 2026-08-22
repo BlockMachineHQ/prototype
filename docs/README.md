@@ -11,7 +11,7 @@ evidence; it must not duplicate mutable implementation inventories.
 | `../STATUS.md` | Current state, targets, urgent blockers, known problems, and milestone gates | Current project state only |
 | `../CHANGELOG.md` | Landed changes and validation events | Historical index only |
 | `development/` | D1 procedure and safety boundaries | Procedure; never authorization |
-| `machines/` | D1 facts and external interface summaries | Provenance and contracts only |
+| `machines/` | D1 facts and default external `bm-infra` resources | Provenance and contracts only |
 | `design/` | Current rationale or explicitly unapproved proposals | Never overrides code; never authorization |
 | `reference/` | External Solana/Agave concepts | Background only |
 | `reports/` | Immutable evidence for named revisions and conditions | Historical evidence only |
@@ -47,9 +47,10 @@ operator authorization.
 D1 is the only locally documented host. Read
 [`development/d1-host.md`](development/d1-host.md) and
 [`machines/bm-eu-d1.md`](machines/bm-eu-d1.md). Read-only access and requirements
-for state-changing approval are defined in `../CLAUDE.md`. A1
-and F1 are external `bm-infra` interface contracts under `machines/external/`,
-not local operating procedures.
+for state-changing approval are defined in `../CLAUDE.md`. A1 and F1 are external
+`bm-infra` resources, not development hosts or local operating procedures. When
+available, they are the default snapshot and shred-forwarding resources for D1
+runs, as summarized in the machine document.
 
 The product dashboard remains
 [`../ops/grafana/bm-dashboard.json`](../ops/grafana/bm-dashboard.json).
