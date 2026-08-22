@@ -56,23 +56,25 @@ const SPOOL_TIP_WAIT: Duration = Duration::from_secs(60);
 /// tip). Matches the retired RPC tip tracker's 1 s poll.
 const SPOOL_WINDOW_SLIDE_INTERVAL: Duration = Duration::from_secs(1);
 
-// Replaying vote transactions makes `solana_vote_program::vote_state` log a
-// multi-KB WARN per dropped lockout — expected noise for a no-consensus replay,
-// but it dwarfs everything else (observed ~290 GB of log in ~2.5 h at
-// RUST_LOG=info). Force that one target to `error` unless the operator has
-// explicitly set a directive for it in RUST_LOG.
+// Keep known dependency firehoses out of the default log while preserving
+// warnings and explicit operator overrides. Vote-state warnings are expected for
+// this no-consensus replay and previously produced ~290 GB in ~2.5 h; Solana
+// metrics datapoints make live gossip similarly noisy at INFO.
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     let mut filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let vote_configured = std::env::var("RUST_LOG")
-        .map(|v| v.contains("solana_vote_program"))
-        .unwrap_or(false);
-    if !vote_configured {
-        filter = filter.add_directive(
-            "solana_vote_program=error"
-                .parse()
-                .expect("static directive parses"),
-        );
+    let rust_log = std::env::var("RUST_LOG").unwrap_or_default();
+    for (target, directive) in [
+        ("solana_vote_program", "solana_vote_program=error"),
+        ("solana_metrics", "solana_metrics=warn"),
+        (
+            "solana_gossip::cluster_info",
+            "solana_gossip::cluster_info=warn",
+        ),
+    ] {
+        if !rust_log.contains(target) {
+            filter = filter.add_directive(directive.parse().expect("static directive parses"));
+        }
     }
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }

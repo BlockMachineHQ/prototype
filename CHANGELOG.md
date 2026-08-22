@@ -12,6 +12,10 @@ commit can be pinned.
 
 ## 2026-08-22
 
+- **Heavy Solana dependency logs are quiet by default** — tracing now keeps
+  `solana_metrics` datapoints and cluster-info chatter at WARN while preserving
+  explicit `RUST_LOG` overrides and bm's Prometheus metrics →
+  [runtime](bin/bm/src/main.rs).
 - **D1 snapshot defaults now fall back when A1 is unavailable** — A1 remains the
   preferred pinned peer, but the operator launch flags no longer force
   `--snapshot-peer-only`, allowing normal gossip discovery after an A1 failure
