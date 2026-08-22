@@ -203,43 +203,41 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let force_network_snapshot = probe.is_none();
     metrics::set_stage(metrics::stage::STORE_OPEN, false);
-    let (store, spool): (AccountsStore, Option<Spool>) = if probe
-        .as_ref()
-        .is_some_and(|store| store.bank_slot() != 0)
-    {
-        let probe = probe.take().expect("checked populated probe");
-        ::metrics::gauge!(bm_snapshot::metrics::BASE_MMAP_MS)
-            .set(probe_open.elapsed().as_millis() as f64);
-        tracing::info!(
-            bank_slot = probe.bank_slot(),
-            accounts = probe.len(),
-            reopen_ms = probe_open.elapsed().as_millis() as u64,
-            "store populated; skipping gossip + download + unpack",
-        );
-        (probe, None)
-    } else if !force_network_snapshot
-        && let Some(archive_paths) = bm_snapshot::find_archive(&snapshot_archives_dir)
-    {
-        drop(probe.take());
-        tracing::info!(
-            archives = archive_paths.len(),
-            "matching snapshot archive pair present; skipping gossip + download",
-        );
-        metrics::set_phase(metrics::Phase::Extract);
-        (bm_snapshot::unpack(&archive_paths, &extract_dir)?, None)
-    } else {
-        drop(probe.take());
-        metrics::set_phase(metrics::Phase::Gossip);
-        // Gossip stays alive through the whole bootstrap (spool needs the
-        // advertised socket); its lane is closed at hand-off.
-        metrics::set_stage(metrics::stage::GOSSIP, true);
-        tracing::info!(?entrypoints, "joining gossip for snapshot discovery");
+    let (store, spool): (AccountsStore, Option<Spool>) =
+        if probe.as_ref().is_some_and(|store| store.bank_slot() != 0) {
+            let probe = probe.take().expect("checked populated probe");
+            ::metrics::gauge!(bm_snapshot::metrics::BASE_MMAP_MS)
+                .set(probe_open.elapsed().as_millis() as f64);
+            tracing::info!(
+                bank_slot = probe.bank_slot(),
+                accounts = probe.len(),
+                reopen_ms = probe_open.elapsed().as_millis() as u64,
+                "store populated; skipping gossip + download + unpack",
+            );
+            (probe, None)
+        } else if !force_network_snapshot
+            && let Some(archive_paths) = bm_snapshot::find_archive(&snapshot_archives_dir)
+        {
+            drop(probe.take());
+            tracing::info!(
+                archives = archive_paths.len(),
+                "matching snapshot archive pair present; skipping gossip + download",
+            );
+            metrics::set_phase(metrics::Phase::Extract);
+            (bm_snapshot::unpack(&archive_paths, &extract_dir)?, None)
+        } else {
+            drop(probe.take());
+            metrics::set_phase(metrics::Phase::Gossip);
+            // Gossip stays alive through the whole bootstrap (spool needs the
+            // advertised socket); its lane is closed at hand-off.
+            metrics::set_stage(metrics::stage::GOSSIP, true);
+            tracing::info!(?entrypoints, "joining gossip for snapshot discovery");
 
-        let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host)?;
-        // The ordinary discovery sweep: populate CRDS, then probe every
-        // gossip-visible RPC peer for the consensus pair. Shared by the
-        // no-pin path and the --snapshot-peer fallback.
-        let discovery_sweep =
+            let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host)?;
+            // The ordinary discovery sweep: populate CRDS, then probe every
+            // gossip-visible RPC peer for the consensus pair. Shared by the
+            // no-pin path and the --snapshot-peer fallback.
+            let discovery_sweep =
             || -> Result<bm_snapshot::SnapshotPair, Box<dyn std::error::Error + Send + Sync>> {
                 gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
                 gossip_table.print_peers();
@@ -249,113 +247,113 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 bm_snapshot::discover(&gossip_table, snapshot_probe_timeout).map_err(Into::into)
             };
 
-        let snapshot_pair = match snapshot_peer {
-            Some(peer) => {
-                tracing::info!(
-                    peer = %peer.pubkey,
-                    rpc = %peer.rpc,
-                    only = snapshot_peer_only,
-                    "probing pinned snapshot peer"
-                );
-                metrics::set_phase(metrics::Phase::Discover);
-                metrics::set_stage(metrics::stage::DISCOVER, true);
-                let pinned = bm_snapshot::discover_pinned(
-                    &[(peer.pubkey, peer.rpc)],
-                    snapshot_probe_timeout,
-                );
-                match pinned {
-                    Ok(pair) => pair,
-                    Err(e) if snapshot_peer_only => return Err(e.into()),
-                    Err(e) => {
-                        tracing::warn!(
-                            %e,
-                            "pinned snapshot peer unusable; falling back to gossip discovery"
-                        );
-                        discovery_sweep()?
+            let snapshot_pair = match snapshot_peer {
+                Some(peer) => {
+                    tracing::info!(
+                        peer = %peer.pubkey,
+                        rpc = %peer.rpc,
+                        only = snapshot_peer_only,
+                        "probing pinned snapshot peer"
+                    );
+                    metrics::set_phase(metrics::Phase::Discover);
+                    metrics::set_stage(metrics::stage::DISCOVER, true);
+                    let pinned = bm_snapshot::discover_pinned(
+                        &[(peer.pubkey, peer.rpc)],
+                        snapshot_probe_timeout,
+                    );
+                    match pinned {
+                        Ok(pair) => pair,
+                        Err(e) if snapshot_peer_only => return Err(e.into()),
+                        Err(e) => {
+                            tracing::warn!(
+                                %e,
+                                "pinned snapshot peer unusable; falling back to gossip discovery"
+                            );
+                            discovery_sweep()?
+                        }
                     }
                 }
-            }
-            None => discovery_sweep()?,
-        };
-        metrics::set_stage(metrics::stage::DISCOVER, false);
+                None => discovery_sweep()?,
+            };
+            metrics::set_stage(metrics::stage::DISCOVER, false);
 
-        let full_slot = snapshot_pair.full_slot;
-        let full_hash = snapshot_pair.full_hash;
-        let incremental_slot = snapshot_pair.incremental_slot;
-        let incremental_hash = snapshot_pair.incremental_hash;
+            let full_slot = snapshot_pair.full_slot;
+            let full_hash = snapshot_pair.full_hash;
+            let incremental_slot = snapshot_pair.incremental_slot;
+            let incremental_hash = snapshot_pair.incremental_hash;
 
-        metrics::set_phase(metrics::Phase::Extract);
-        tracing::info!(
-            full_slot,
-            full_hash = %full_hash,
-            incremental_slot,
-            incremental_hash = %incremental_hash,
-            "streaming snapshot extract (compressed archive never lands on disk)",
-        );
-        // Pipe the download straight into extract on its own thread: decode/
-        // land/scatter overlap the download, the ~70 GB compressed archive
-        // never touches the disk, and main is free to bootstrap the spool the
-        // moment the full's bank manifest is captured mid-stream (it sits
-        // before the huge accounts section in the tar).
-        let (manifest_tx, manifest_rx) = crossbeam_channel::bounded(1);
-        let fetcher = std::thread::Builder::new()
-            .name("bmSnapFetch".into())
-            .spawn({
-                let extract_dir = extract_dir.clone();
-                move || {
-                    bm_snapshot::fetch_and_unpack(
-                        snapshot_pair,
-                        &extract_dir,
-                        snapshot_connect_timeout,
-                        snapshot_min_peer_kbps,
-                        Some(manifest_tx),
-                    )
+            metrics::set_phase(metrics::Phase::Extract);
+            tracing::info!(
+                full_slot,
+                full_hash = %full_hash,
+                incremental_slot,
+                incremental_hash = %incremental_hash,
+                "streaming snapshot extract (compressed archive never lands on disk)",
+            );
+            // Pipe the download straight into extract on its own thread: decode/
+            // land/scatter overlap the download, the ~70 GB compressed archive
+            // never touches the disk, and main is free to bootstrap the spool the
+            // moment the full's bank manifest is captured mid-stream (it sits
+            // before the huge accounts section in the tar).
+            let (manifest_tx, manifest_rx) = crossbeam_channel::bounded(1);
+            let fetcher = std::thread::Builder::new()
+                .name("bmSnapFetch".into())
+                .spawn({
+                    let extract_dir = extract_dir.clone();
+                    move || {
+                        bm_snapshot::fetch_and_unpack(
+                            snapshot_pair,
+                            &extract_dir,
+                            snapshot_connect_timeout,
+                            snapshot_min_peer_kbps,
+                            Some(manifest_tx),
+                        )
+                    }
+                })?;
+
+            // Parallel bootstrap: keep gossip ALIVE (TVU reception needs the socket
+            // advertised via live ContactInfo) and start spooling live turbine the
+            // moment the manifest lands — its frozen epoch stakes supply BOTH the
+            // shred-sigverify leader schedule and the tip-proxy stake weights, so
+            // the slots produced *during* the download are already replayable when
+            // the store lands. Zero RPC. This keeps the CRDS RSS growth the serial
+            // path dodged by shutting gossip down here — an accepted cost: the
+            // spool collapses the otherwise-multi-hour repair catch-up to a small
+            // seed gap. A closed channel means the fetch failed before capturing a
+            // manifest; fall through and surface the fetch error from the join.
+            let spool = match manifest_rx.recv() {
+                Ok((manifest_slot, manifest_blob)) => {
+                    metrics::set_phase(metrics::Phase::Spool);
+                    // Spool runs concurrently with extract → base-index →
+                    // store-open; its lane stays active (closed at hand-off) so
+                    // the overlap is visible.
+                    metrics::set_stage(metrics::stage::SPOOL, true);
+                    let seed =
+                        bm_snapshot::manifest::parse_manifest_bytes(manifest_slot, &manifest_blob)?;
+                    Some(start_spool(
+                        gossip_table,
+                        incremental_slot,
+                        &shreds_dir,
+                        WindowConfig {
+                            ram_slots: shred_ram_slots,
+                            ram_bytes: shred_ram_bytes,
+                        },
+                        tvu_ingress,
+                        tvu_recv_buffer_bytes,
+                        &seed,
+                        leader_window_behind,
+                        leader_window_ahead,
+                        exit.clone(),
+                    )?)
                 }
-            })?;
+                Err(_) => None,
+            };
 
-        // Parallel bootstrap: keep gossip ALIVE (TVU reception needs the socket
-        // advertised via live ContactInfo) and start spooling live turbine the
-        // moment the manifest lands — its frozen epoch stakes supply BOTH the
-        // shred-sigverify leader schedule and the tip-proxy stake weights, so
-        // the slots produced *during* the download are already replayable when
-        // the store lands. Zero RPC. This keeps the CRDS RSS growth the serial
-        // path dodged by shutting gossip down here — an accepted cost: the
-        // spool collapses the otherwise-multi-hour repair catch-up to a small
-        // seed gap. A closed channel means the fetch failed before capturing a
-        // manifest; fall through and surface the fetch error from the join.
-        let spool = match manifest_rx.recv() {
-            Ok((manifest_slot, manifest_blob)) => {
-                metrics::set_phase(metrics::Phase::Spool);
-                // Spool runs concurrently with extract → base-index →
-                // store-open; its lane stays active (closed at hand-off) so
-                // the overlap is visible.
-                metrics::set_stage(metrics::stage::SPOOL, true);
-                let seed =
-                    bm_snapshot::manifest::parse_manifest_bytes(manifest_slot, &manifest_blob)?;
-                Some(start_spool(
-                    gossip_table,
-                    incremental_slot,
-                    &shreds_dir,
-                    WindowConfig {
-                        ram_slots: shred_ram_slots,
-                        ram_bytes: shred_ram_bytes,
-                    },
-                    tvu_ingress,
-                    tvu_recv_buffer_bytes,
-                    &seed,
-                    leader_window_behind,
-                    leader_window_ahead,
-                    exit.clone(),
-                )?)
-            }
-            Err(_) => None,
+            let store = fetcher
+                .join()
+                .map_err(|_| "snapshot fetch thread panicked")??;
+            (store, spool)
         };
-
-        let store = fetcher
-            .join()
-            .map_err(|_| "snapshot fetch thread panicked")??;
-        (store, spool)
-    };
 
     let store = Arc::new(store);
     let bank_slot = store.bank_slot();
