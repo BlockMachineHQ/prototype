@@ -87,6 +87,7 @@ EXTRA_FLAGS ?=
 MIN_FREE_GB ?= 650
 LOG_LINES   ?= 200
 FOLLOW      ?= 0
+STOP_TIMEOUT ?= 900
 
 SSH_MUX_OPTS ?= -o ControlMaster=auto -o ControlPath=/tmp/bm-d1-mux-%r@%h:%p -o ControlPersist=10m
 SSH = ssh $(SSH_MUX_OPTS) $(D1_HOST)
@@ -234,16 +235,44 @@ d1-start: d1-require-run ## launch bm under tmux session bm-<run> (log via tee)
 	echo "  log:    $$LOG"; \
 	echo "  attach: make d1-attach"'
 
-d1-stop: d1-require-run ## send Ctrl-C to bm tmux session (clean shutdown path)
-	@$(SSH) 'if ! tmux has-session -t $(BM_SESSION) 2>/dev/null; then \
-	  echo "no tmux session $(BM_SESSION) — nothing to stop"; \
-	  pgrep -x bm >/dev/null 2>&1 && { echo "WARNING: a bm process exists without a session:"; pgrep -ax bm; }; \
+d1-stop: d1-require-run ## signal bm directly, wait, and verify its clean checkpoint
+	@$(SSH) 'set -u; \
+	pid=; matches=0; \
+	for proc in /proc/[0-9]*; do \
+	  [ "$$(readlink -f "$$proc/exe" 2>/dev/null)" = "$(D1_BIN)" ] || continue; \
+	  pid=$${proc##*/}; matches=$$((matches + 1)); \
+	done; \
+	if [ "$$matches" -eq 0 ]; then \
+	  echo "no bm process for $(RUN) — nothing to stop"; \
+	  pgrep -x bm >/dev/null 2>&1 && { echo "WARNING: a different bm process exists:"; pgrep -ax bm; }; \
 	  exit 0; \
 	fi; \
-	tmux send-keys -t $(BM_SESSION) C-c; \
-	echo "sent Ctrl-C to $(BM_SESSION): bm should run its clean-shutdown path"; \
-	echo "verify with: make d1-status"; \
-	echo "(tee may exit first; remaining output stays in the pane. If stuck: $(SSH) kill -TERM <pid>)"'
+	if [ "$$matches" -ne 1 ]; then echo "ERROR: found $$matches processes using $(D1_BIN); refusing to signal"; exit 1; fi; \
+	LOG=$$(ls -t $(D1_LOGS_DIR)/*.log 2>/dev/null | head -n 1); \
+	[ -n "$$LOG" ] || { echo "ERROR: no run log under $(D1_LOGS_DIR); refusing to signal"; exit 1; }; \
+	kill -INT "$$pid"; \
+	echo "sent SIGINT directly to bm pid=$$pid; waiting up to $(STOP_TIMEOUT)s"; \
+	elapsed=0; \
+	while kill -0 "$$pid" 2>/dev/null; do \
+	  if [ "$$elapsed" -ge "$(STOP_TIMEOUT)" ]; then \
+	    echo "ERROR: bm is still running after $(STOP_TIMEOUT)s; no additional signal sent"; exit 124; \
+	  fi; \
+	  sleep 1; elapsed=$$((elapsed + 1)); \
+	done; \
+	exit_line=; log_wait=0; \
+	while [ "$$log_wait" -lt 10 ]; do \
+	  exit_line=$$(grep -a "\[bm\] exited status=" "$$LOG" | tail -n 1); \
+	  [ -n "$$exit_line" ] && break; \
+	  sleep 1; log_wait=$$((log_wait + 1)); \
+	done; \
+	case "$$exit_line" in *"[bm] exited status=0 "*) ;; *) echo "ERROR: missing successful bm exit in $$LOG"; exit 1;; esac; \
+	db=$(D1_LEDGER)/extracted/db; \
+	[ -s "$$db/state.bin" ] || { echo "ERROR: missing shutdown checkpoint $$db/state.bin"; exit 1; }; \
+	[ -s "$$db/meta/resume_checkpoint" ] || { echo "ERROR: missing resume marker $$db/meta/resume_checkpoint"; exit 1; }; \
+	[ ! -e "$$db/delta/dirty" ] || { echo "ERROR: dirty marker remains at $$db/delta/dirty"; exit 1; }; \
+	[ ! -e "$$db/state.bin.tmp" ] || { echo "ERROR: temporary checkpoint remains at $$db/state.bin.tmp"; exit 1; }; \
+	echo "$$exit_line"; \
+	echo "clean checkpoint verified: $$db/state.bin"'
 
 d1-restart: d1-require-run d1-stop d1-start ## d1-stop then d1-start
 	@echo "note: BM_FLAGS keeps --fresh-snapshot — a leftover dirty store is never reused"
