@@ -12,6 +12,16 @@ commit can be pinned.
 
 ## 2026-08-23
 
+- **Reduced the live branch model to `main` and `v0.1-fanout`** — rebased the
+  new fanout line onto the promoted baseline, retired every other local and
+  remote branch plus its linked worktree, and preserved all unmerged committed
+  history at `archive/pre-v0.1-fanout-legacy` and
+  `archive/wip-frontier-terminal`; the existing `archive/wip-mod` and
+  `archive/wip-wire` references remain available → [status](STATUS.md#branches).
+- **Preserved the terminal frontier experiment notes before retirement** — the
+  three outstanding documentation edits were committed at `87e9123` and tagged
+  `archive/wip-frontier-terminal`; they remain historical evidence and are not
+  integrated into `main` → [status](STATUS.md#branches).
 - **Agave 4.2.1 selected for `main` under an explicit early-promotion override**
   — the fresh D1 leg ran exact replay for about 19 hours 46 minutes, direct
   `SIGINT` published a reusable checkpoint, candidate `69fca45` reopened it and

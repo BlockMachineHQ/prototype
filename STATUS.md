@@ -14,15 +14,21 @@ behavior is defined by Rust code and tests.
 
 | Branch | Role | State |
 |---|---|---|
-| `agave-4.2.1`, `main` | Current Agave 4.2.1 line | Promoted from the accepted `v0.1-cleanup @ c2b3a38` base under an explicit early-promotion override. Runtime candidate `69fca45` clean-resumed the D1 checkpoint, added 238 exact matches, and clean-stopped through the corrected operator path. The local gate is green (300 tests), but the 48-hour and remaining correctness gates are not satisfied. |
-| `v0.1-cleanup` | Accepted migration base | Infrastructure ownership split from the product repository at `c2b3a38`; accepted as the base for `agave-4.2.1`. |
-| `v0.1` | Maintained integration line | Reconstructed from the complete Tower-era epoch implementation, schema-v9 store fixes, and schema-v10 clean-shutdown persistence. Local Cargo gates pass; D1 runtime acceptance remains open. |
-| `wip`, `wip-fast`, `wip-frontier`, `wip-next`, `ops/*` | Historical/reference lines | Retained as historical or operational references. |
+| `main` | Current Agave 4.2.1 baseline | Promoted from the accepted `v0.1-cleanup @ c2b3a38` base under an explicit early-promotion override. Runtime candidate `69fca45` clean-resumed the D1 checkpoint, added 238 exact matches, and clean-stopped through the corrected operator path. The local gate is green (300 tests), but the 48-hour and remaining correctness gates are not satisfied. |
+| `v0.1-fanout` | Active development line | Rebased onto the promoted `main` baseline during the 2026-08-23 branch archival. This is the only maintained development branch. |
 
 The operator selected `v0.1-cleanup @ c2b3a38`, rather than `v0.1`, as the
 Agave 4.2.1 migration base. On 2026-08-23 the operator explicitly overrode the
 remaining acceptance gates and selected the line for promotion. This is recorded
 as an override, not as a full gate pass.
+
+All other branch refs and their linked worktrees were retired on 2026-08-23.
+History already merged into `main` remains reachable there. The stacked legacy
+`wip` and ops history is preserved at
+`archive/pre-v0.1-fanout-legacy @ ea2f565`; the final uncommitted frontier notes
+were committed and preserved separately at
+`archive/wip-frontier-terminal @ 87e9123`. Earlier unmerged references remain at
+`archive/wip-mod @ 7354f13` and `archive/wip-wire @ 52b23b8`.
 
 ### Runtime candidate
 
