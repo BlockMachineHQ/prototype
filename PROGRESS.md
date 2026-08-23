@@ -26,12 +26,12 @@ recovery, clean resume, the fault-injection matrix, and CI) live solely in the
 | `main` | `d0717ec` | 4.1.1 | Ref head `9b4eec9`. **Fast-forwarded to the prior `wip` under an explicit early-promotion override (2026-07-15)** — the full wip→main gate matrix is NOT satisfied (see below). Previous soaked baseline was `18b732d` / 4.0.0-beta.7. |
 | `wip` | `62f0422` schema v9 | 4.1.2 (fork `bm-4.1.2-shred-exports @ 31086c97`) | **Schema v9 is integrated under an explicit override; the 32-GiB envelope and wip→main gates remain open.** It preserves account modification slots, removes base-absent tombstones, and streams checksummed generations without index/payload/envelope-sized checkpoint copies; v8 stores are rejected and rebuilt. The exact cold run published 442 generations and clean-stopped with exact terminal accounting, but natural lag drove resident shreds and memory to the authorized guard → [terminal report](docs/reports/2026-08-06-store-v9-cold-memory-guard.md), Backlog #34/#36. |
 | `wip-fast` | `54aea8b`, schema v10 | 4.1.2 (same fork) | **Temporary throughput-first storage cut, locally test-green but terminally failed on both cold hosts: P1 OOMed under a confirmation-gate stall and D1 failed closed on an undecodable repaired-region slot; replay promotion and memory gates remain open.** Periodic generations, per-slot resume serialization, generation pins, epoch reclamation, poison/store-id protocols, and the durable million-account hot cache are removed. One controlled-shutdown checkpoint remains; dirty/incompatible/mismatched state forces a fresh network snapshot. |
-| `wip-frontier` | `937bf3b` + local data-only readiness correction, based on `wip-fast` | 4.1.2 fork `f64e58c039` | **RAM-only frontier-cache and repair-integration candidate; P1 fresh bootstrap continues, while D1 empty-seed recovery is under active correction before replay has advanced.** Request-debt pacing eliminated handoff loss and bounded repair bursts restored decode fairness; the latest Agave-parity correction allows contiguous data-only legacy repair to become ready while retaining MR/CMR chain checks and exact geometry for recovery. Bounded orphan ancestry, F5, P0-2, P0-10, the 32-GiB envelope, and all promotion gates remain open -> [plan](docs/design/bounded-frontier-shred-cache.md), [iteration evidence](docs/reports/2026-08-13-wip-frontier-ab-launch.md). |
+| `wip-frontier` | `5a175d2`, based on `wip-fast` | 4.1.2 fork `f64e58c039` | **RAM-only frontier-cache and repair-integration candidate; exact P1 and D1 fresh bootstraps now run with identical 2-GiB/count/channel geometry.** Request-debt pacing and bounded repair bursts eliminated handoff loss and restored decode fairness; the Agave-parity correction allows contiguous data-only legacy repair to become ready. D1's old checkpoint aged outside peer repair retention, so it was clean-retired under operator authorization; its replacement snapshot root is only about 512 slots behind launch tip and can meaningfully validate handoff. Bounded orphan ancestry, F5, P0-2, P0-10, the 32-GiB envelope, and all promotion gates remain open -> [plan](docs/design/bounded-frontier-shred-cache.md), [iteration evidence](docs/reports/2026-08-13-wip-frontier-ab-launch.md). |
 
 ## NOW
 
 **The first D1 arm is closed as an invalid coupled-configuration failure; P1's
-exact `29ea1c4` fresh bootstrap continues.** D1's fast snapshot reached phase 9
+replacement exact `5a175d2` fresh bootstrap continues.** D1's fast snapshot reached phase 9
 at root `438878020`, but its 512-slot bootstrap tail had no root-adjacent ready
 candidate (`spool_seed_slots=0`). Repair completed only one buffered block while
 the halved 16,384-shred handoff saturated: 3,409,964 verified responses produced
@@ -51,6 +51,31 @@ selection after every burst; focused tests, clippy, rustfmt, and release build
 pass. The corrected D1 arm retains P1's 1,024-slot/count/32K-channel configuration
 and differs only in the 1-GiB shred-memory limit ->
 [evidence](docs/reports/2026-08-13-wip-frontier-ab-launch.md).
+
+The exact `5a175d2` D1 resume then exercised all three corrections with P1's
+2-GiB/count/channel geometry. Over 222k repaired shreds entered the cache with
+zero repair handoff drops; an attended P1-to-D1 Jito cut drained all channels and
+reduced known missing indexes to zero while logical occupancy plateaued below
+595 MB. Replay still did not advance because the 107k-slot-old root child lacked
+LAST: Agave-parity `HighestWindowIndex(received)` probes correctly require a peer
+with a higher retained shred, and no peer answered this aged request. D1
+clean-checkpointed again. This does not disprove data-only readiness, but the old
+checkpoint can no longer validate it; a fresh D1 snapshot requires separate
+destructive authorization. The original P1 bootstrap failed before handoff when
+its incremental rolled after the nine-hour full fetch; its invalid partial
+extract was replaced and exact `5a175d2` restarted fresh at 06:58 UTC.
+
+That D1 destructive authorization was granted and executed at 09:00 UTC. Only
+D1's bm ledger and snapshot directories were removed; identity, exact source and
+binary, logs, Alloy, firewall, and P1 forwarding were preserved. Exact `5a175d2`
+selected full `438948209` plus incremental `438988256`, anchored the bounded
+spool at root `438987812` against tip `438988324`, and entered pure-pipe streaming
+extract with P1's 2-GiB/1,024-slot/count/32K-channel geometry. At the first launch
+checkpoint the full was 5.7% downloaded at about 33.5 MB/s, 64.4M accounts had
+landed, logical shred occupancy was 457 MB, and no conflict, structural reject,
+capacity drop, parse error, or fatal flag appeared. The initial spool burst did
+produce 310,415 sigverify-to-decode drops; this run is active, not yet a handoff,
+replay, fidelity, or F5 result.
 
 The implementation follows Firedancer's fixed-footprint/evict-and-repair
 principle without copying its large-host capacities or alternate-block

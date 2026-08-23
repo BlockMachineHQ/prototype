@@ -130,3 +130,48 @@ identities form a valid MR/CMR chain. Exact coding geometry remains mandatory
 before Reed-Solomon recovery. The replacement deterministic test deshreds and
 takes a complete data-only slot; focused tests, clippy, rustfmt, and release build
 pass. Host proof remains pending.
+
+## Exact `5a175d2` host iteration
+
+P1's original `29ea1c4` bootstrap never reached handoff. At 2026-08-13
+05:10:42Z, after the nine-hour full stream completed, the selected full base had
+rolled out of the available incremental set. bm failed cleanly with no reusable
+store. The invalid partial extract was removed and exact `5a175d2` was deployed
+declaratively; P1 restarted a fresh 2-GiB/1,024-slot bootstrap at 06:58:11Z.
+
+D1 clean-reopened root `438878020` on exact `5a175d2` with the same 2-GiB,
+1,024-slot/count and 32,768-shred channel geometry as P1. Request-debt pacing and
+bounded decode bursts accepted 222,197 repair-sourced shreds with zero
+`bm_repair_insert_dropped_total`. An attended P1-to-D1 UDP-8001 cut from
+07:23:30Z froze the raw ingest edge while gossip tip and UDP repair continued.
+The repair channel and sigverify channel drained, known missing indexes fell to
+zero, and logical shred occupancy plateaued at 594,892,123 bytes under the 2-GiB
+limit. No conflict, mismatch, or fatal flag appeared.
+
+Replay nevertheless remained at `438878020`. The child `438878021` never became
+ready, descendant vote coverage stayed zero, and `bm_repair_completed_total`
+remained zero. Source comparison with Agave established that this is an aged
+availability failure, not evidence that the data-only readiness correction
+failed: without LAST, both bm and Agave issue
+`HighestWindowIndex(slot, received)`, and a peer responds only when its
+`meta.received > received`. The root was about 107k slots behind tip by the end
+of the cut, and no peer retained a higher response. D1 therefore cannot recover
+the missing LAST-bearing shred from this checkpoint. Ingress was restored and
+D1 clean-checkpointed at 08:50:46Z. A fresh D1 snapshot is required to host-test
+the correction while the root remains repairable; no F5 item is accepted.
+
+The operator then authorized a fresh D1 arm. At 09:00 UTC only D1's bm ledger
+and snapshot directories were removed; its independent identity, exact source
+and binary, logs, Alloy, firewall, and P1 forwarding remained unchanged. Exact
+`5a175d2` selected full `438948209` with incremental `438988256`, streamed the
+full from `206.223.226.209:18899`, and anchored its bounded spool at root
+`438987812` against launch tip `438988324`. P1's 2-GiB, 1,024-slot/count and
+32,768-shred channel geometry is unchanged on D1.
+
+At 09:04:19Z the full stream was 5.7% complete at about 33.5 MB/s, extraction had
+landed 64,361,110 accounts from 23,921 append-vecs, and the spool retained 208
+slots including 18 complete candidates. Logical shred occupancy was 457,182,623
+bytes under the 2-GiB limit. Receive, prefilter-forward, capacity-drop, parse,
+conflict, structural-reject, and fatal counters remained zero. The initial spool
+burst produced 310,415 sigverify-to-decode drops. This is launch provenance only;
+fresh handoff and replay advancement remain pending.
