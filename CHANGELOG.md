@@ -10,6 +10,20 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-08-23
+
+- **Agave 4.2.1 selected for `main` under an explicit early-promotion override**
+  — the fresh D1 leg ran exact replay for about 19 hours 46 minutes, direct
+  `SIGINT` published a reusable checkpoint, candidate `69fca45` reopened it and
+  added 238 exact matches, and the corrected operator path published a second
+  clean checkpoint; the 48-hour target, two accepted startup-handoff prefetch
+  faults, and remaining correctness blockers are recorded as waived/open rather
+  than passed → [terminal report](docs/reports/2026-08-23-d1-agave-421-clean-resume-override.md).
+- **D1 stop now signals bm instead of the tmux logging pipeline** — `make
+  d1-stop` selects the exact run binary, sends direct `SIGINT`, waits without
+  escalation, validates exit zero, and verifies the clean checkpoint; the
+  resumed D1 leg passed the corrected path → [operator Makefile](Makefile).
+
 ## 2026-08-22
 
 - **Heavy Solana dependency logs are quiet by default** — tracing now keeps

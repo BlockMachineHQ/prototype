@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-08-22.
+**Last updated:** 2026-08-23.
 
 ## Current state
 
@@ -14,14 +14,15 @@ behavior is defined by Rust code and tests.
 
 | Branch | Role | State |
 |---|---|---|
-| `agave-4.2.1` | Current migration and acceptance line | Branched from accepted base `v0.1-cleanup @ c2b3a38`; migration committed at `9069f8c`, pinned snapshot-peer support at `b37dce5`, historical slot parameters at `a98b8cf`, and ALT fatal evidence at `5d8af88`. The local gate is green (300 tests). D1 acceptance remains open. |
+| `agave-4.2.1`, `main` | Current Agave 4.2.1 line | Promoted from the accepted `v0.1-cleanup @ c2b3a38` base under an explicit early-promotion override. Runtime candidate `69fca45` clean-resumed the D1 checkpoint, added 238 exact matches, and clean-stopped through the corrected operator path. The local gate is green (300 tests), but the 48-hour and remaining correctness gates are not satisfied. |
 | `v0.1-cleanup` | Accepted migration base | Infrastructure ownership split from the product repository at `c2b3a38`; accepted as the base for `agave-4.2.1`. |
 | `v0.1` | Maintained integration line | Reconstructed from the complete Tower-era epoch implementation, schema-v9 store fixes, and schema-v10 clean-shutdown persistence. Local Cargo gates pass; D1 runtime acceptance remains open. |
-| `main`, `wip`, `wip-fast`, `wip-frontier`, `wip-next`, `ops/*` | Historical/reference lines | Untouched by the v0.1 reconstruction. |
+| `wip`, `wip-fast`, `wip-frontier`, `wip-next`, `ops/*` | Historical/reference lines | Retained as historical or operational references. |
 
 The operator selected `v0.1-cleanup @ c2b3a38`, rather than `v0.1`, as the
-Agave 4.2.1 migration base. Promotion remains a separate decision after the
-migration line passes its acceptance gate.
+Agave 4.2.1 migration base. On 2026-08-23 the operator explicitly overrode the
+remaining acceptance gates and selected the line for promotion. This is recorded
+as an override, not as a full gate pass.
 
 ### Runtime candidate
 
@@ -37,6 +38,17 @@ reduced execution limits. Cost admission remains a P0-3 gap, and shred intake
 still uses legacy superset receive caps. Commit `5d8af88` adds bounded ALT fatal
 evidence and lifecycle diagnostics.
 
+The 2026-08-22 through 2026-08-23 D1 run bootstrapped from a fresh snapshot,
+passed self-check, and ran exact replay for about 19 hours 46 minutes. A direct
+`SIGINT` published a clean checkpoint at slot `441110728`. Candidate `69fca45`
+reopened that same store without snapshot acquisition, added 238 exact matches,
+and clean-stopped through the corrected `make d1-stop` at slot `441110966`.
+Terminal accounting was `194643 computed = 194615 matched + 26 age-outs + 2
+pending`, with zero mismatch. The fresh leg's two initial-handoff prefetch faults
+and the shortened window were explicitly accepted for early promotion; other
+urgent blockers remain open. See the
+[override report](docs/reports/2026-08-23-d1-agave-421-clean-resume-override.md).
+
 The 2026-08-21 D1 diagnostic bootstrapped from gossip, passed the bank-hash
 self-check, replayed 2,884 slots with 2,884 exact matches and zero mismatches,
 and exercised live F1 ingress, repair, ALT lifecycle processing, and the current
@@ -46,9 +58,10 @@ pipeline, prevented checkpoint publication, and left the 528 GiB store dirty.
 That store is terminal and must not be reopened or reused. See the
 [terminal report](docs/reports/2026-08-21-d1-gossip-slot-port-rss-stop.md).
 
-The earlier 2026-08-16 dirty store and 2026-08-19 diagnostic paths were removed.
-No retained clean extraction is available on D1. A replacement fresh bootstrap
-therefore requires a new path and approximately 550--600 GiB of extraction.
+The current D1 extraction is clean and closed at slot `441110966`. It is not
+authorized for another reopen. Any failed, dirty, incompatible, or interrupted
+future use makes it terminal and requires a fresh path. The earlier 2026-08-16
+dirty store and 2026-08-19 diagnostic paths were removed.
 
 The v0.1 runtime product tree is byte-identical to historical schema-v10
 implementation `fda733e` across `Cargo.toml`, `Cargo.lock`, `bin/`, `lib/`, and
@@ -70,17 +83,22 @@ publication, dirty store, or old schema requires a fresh network snapshot.
    cleanly stop again.
 5. Decide promotion only after the runtime acceptance evidence is complete.
 
+The 2026-08-23 promotion is an explicit operator override of targets 1 through 4,
+not evidence that they passed. The checkpoint/reopen portion of target 4 passed
+with two clean stops and 238 new post-resume exact matches, but its preceding
+48-hour condition did not. Open blockers and the 48-hour target remain the true
+bar before `main` can be called fully gated.
+
 ## Blockers (urgent)
 
-1. [ ] **Fix operator stop and checkpoint publication.** `make d1-stop` sends
-   Ctrl-C to the tmux foreground pipeline (`bm | tee`) rather than bm alone.
-   Signal bm, keep logging alive through shutdown, preserve the real exit status,
-   wait for bounded checkpoint publication, and verify `state.bin`, the resume
-   marker, and absence of `delta/dirty` locally before another D1 clean-stop test.
-2. [ ] **Finish live validation of historical slot parameters.** The port is
-   locally green and the 2026-08-21 run produced 2,884 current-mainnet exact
-   matches, but the erroneous stop prevented the requested sustained evidence
-   window and clean checkpoint/reopen proof.
+1. [x] **Fix operator stop and checkpoint publication.** `make d1-stop` now
+   identifies the exact run binary, signals bm directly, waits without forced
+   escalation, verifies exit zero, and checks the reusable checkpoint. The
+   2026-08-23 resumed D1 leg passed this supported path.
+2. [x] **Finish live validation of historical slot parameters.** The 2026-08-22
+   fresh run exact-matched through the active current-mainnet regime, and the
+   2026-08-23 same-store resume added 238 exact matches before a second clean
+   stop. The 48-hour acceptance duration remains explicitly waived, not passed.
 3. [ ] **Classify the recurrent missing/inactive-ALT fatal.** The diagnostic
    sidecar and lifecycle coverage are landed. Fresh-snapshot reproduction,
    physical-absence versus inactivity classification, and any causal fix remain.
@@ -104,10 +122,10 @@ Urgent target blockers are repeated above so their ordering remains visible.
 
 | ID | Status | Problem |
 |---|---|---|
-| P0-1 | Partial | Oracle reconciliation is persisted and age-outs are explicit, but coverage remains bounded and non-contiguous. The 2026-08-16 run ended with one permanent age-out and 1,607 pending hashes. |
+| P0-1 | Partial | Oracle reconciliation is persisted and age-outs are explicit, but coverage remains bounded and non-contiguous. The 2026-08-23 checkpoint ended with 26 age-outs and two pending hashes. |
 | P0-2 | Partial | Verified gossip votes supplement fork choice, but execution-unverified descendant votes still carry stake. The observed zero-subtree-stake stall remains unclassified. |
 | P0-3 | Open | Complete Agave admission controls and status-cache parity are absent. Historical execution-limit values are archived, but cost admission is not enforced. |
-| P0-4 | Guarded | Only a successfully published clean-shutdown checkpoint is reusable. Crash, fatal, OOM, interrupted publication, or dirty state requires a fresh snapshot. The current stop wrapper breaks the clean-stop path. |
+| P0-4 | Guarded | Only a successfully published clean-shutdown checkpoint is reusable. Crash, fatal, OOM, interrupted publication, or dirty state requires a fresh snapshot. The corrected stop wrapper passed live checkpoint publication. |
 | P0-5 | Open | Downloaded snapshot identity and account state are trusted rather than cryptographically verified. |
 | P0-6 | Partial | Supported Tower-era transitions are implemented or guarded, but a live generated/restored `1007 -> 1008` transition and clean reopen remain unproved. |
 | P0-7 | Open | Completion trimming can strand a complete block permanently. |
@@ -115,12 +133,12 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | P0-9 | Partial | Major fatal/feed/flush paths are supervised, but not every mandatory receiver, prefilter, sigverify, decode, feed, tip, vote-listener, repair, and flush worker reports typed termination. |
 | P0-10 | Open | Slot-only identity cannot represent conflicting block/FEC versions. The invalid-entry fatal remains unclassified. |
 | ALT | Open | A transaction can fail fatally because an address lookup table is absent or inactive. Evidence capture is landed; root cause and causal fix are open. |
-| SLOT-TIME | Validation open | Historical 350/300/250/200 ms behavior is ported and current-mainnet exact matches were observed, but sustained D1 and restart evidence remain open. |
-| STOP | Open | The supported D1 stop wrapper interrupts the logging pipeline and can prevent clean checkpoint publication. |
+| SLOT-TIME | Validated | Historical 350/300/250/200 ms behavior exact-matched current mainnet across a sustained fresh run and same-store restart. |
+| STOP | Fixed | The supported D1 stop wrapper signals bm directly and verified exit-zero checkpoint publication on the 2026-08-23 resumed leg. |
 | SIMD-0392 | Guarded | bm fails closed if SIMD-0392 is active because its reward adjustment is not ported. |
 | COMMISSION | Open | The Agave 4.2.1 inflation-commission extension of `custom_commission_collector` is not ported. |
 | SHRED-CAPS | Open | Shred intake retains legacy superset receive caps rather than enforcing historical reduced caps. |
-| D1-STATE | Operational | No clean reusable D1 extraction exists. The 2026-08-21 528 GiB store is terminal/dirty; the earlier stores and source paths are absent. |
+| D1-STATE | Operational | A clean 531 GiB extraction is closed at slot `441110966`; reuse requires new authorization. The separate 2026-08-21 store remains terminal/dirty. |
 | INGRESS | Deadline | Jito ShredStream is scheduled to shut down on 2026-09-05, so later runtime validation needs another available source. |
 
 The authoritative baseline definitions for P0-1 through P0-10 remain in the
@@ -140,20 +158,20 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
 - [x] Port historical slot-time parameters and add boundary/restart coverage.
 - [x] Add ALT fatal evidence and lifecycle diagnostics.
 - [x] Bootstrap and obtain current-mainnet exact matches on D1.
-- [ ] Complete a sustained current-mainnet evidence window without an artificial
-  resource stop.
+- [x] Complete a sustained current-mainnet evidence window without an artificial
+  resource stop; promotion used an explicit duration override before 48 hours.
 
 ### D1 runtime acceptance
 
 - [ ] Clear or deterministically contain the urgent correctness blockers.
-- [ ] Prove the supported stop path publishes a reusable clean checkpoint.
-- [ ] Start from a fresh snapshot and fresh paths; never reopen a terminal store.
+- [x] Prove the supported stop path publishes a reusable clean checkpoint.
+- [x] Start from a fresh snapshot and fresh paths; never reopen a terminal store.
 - [ ] Reach replay with exact accounting and zero reconciled mismatch, fatal,
   mandatory-channel failure, prefetch fault, or store/flush failure.
 - [ ] Run for 48 uninterrupted hours from the first exact oracle match.
-- [ ] Cleanly stop, reopen, obtain at least 128 new exact matches within two
+- [x] Cleanly stop, reopen, obtain at least 128 new exact matches within two
   hours, and cleanly stop again.
-- [ ] Review the complete evidence and make a separate promotion decision.
+- [x] Review the evidence and make a separate explicit override decision.
 
 ### Follow-on work
 
@@ -179,6 +197,7 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
 
 ## Evidence
 
+- [D1 Agave 4.2.1 clean-resume override](docs/reports/2026-08-23-d1-agave-421-clean-resume-override.md)
 - [Agave 4.2.1 migration design](docs/design/agave-4.2.1-migration.md)
 - [D1 gossip slot-port terminal report](docs/reports/2026-08-21-d1-gossip-slot-port-rss-stop.md)
 - [D1 slot-time guard halt](docs/reports/2026-08-19-d1-slot-time-guard-halt.md)
