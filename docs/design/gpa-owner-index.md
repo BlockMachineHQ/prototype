@@ -1,15 +1,17 @@
-# bm: Owner Units as Fundamental Store Citizens — GPA Design v2.1
+# bm: Owner Units as Fundamental Store Citizens — GPA Design v2.2
 
 - **Status:** draft proposal. A design document explains rationale; it does not
   authorize implementation (CLAUDE.md authority order). Implementation requires
   an explicit operator decision against current code.
-- **Date:** 2026-08-24 (v2.1); 2026-08-23 (v2).
+- **Date:** 2026-08-28 (v2.2); 2026-08-24 (v2.1); 2026-08-23 (v2).
 - **Staging:** stage A = strong base + load-bearing consumers (incl. the
   §12 rewire); stage B = the streaming/query layer, landing only after a
   clean v11 schema run (§0.14, §16).
-- **Derived against:** branch `v0.1-fanout` working tree, commit `075604b`
-  (identical to `main` at derivation time). All bm file/line references
-  verified against that tree. Agave-side behavior is background rationale from
+- **Derived against:** branch `v0.1-gpa` working tree, commit `857073c` —
+  code-identical to the v2.1 derivation base `075604b` on `main` (the two
+  intervening commits touch only this document). All bm file/line references
+  verified against that tree, and the v2.2 corrections were re-verified
+  directly against it. Agave-side behavior is background rationale from
   crate-level knowledge, **not** verified against a pinned checkout (identity
   is defined by `Cargo.toml`/`Cargo.lock` pins; filter limits, error shapes,
   and dataSlice semantics must be pinned against the fork at implementation
@@ -19,17 +21,32 @@
   surface. v1's base-side on-disk format (§6), publish protocol, and startup
   convergence (§7) survive into this document largely intact; everything
   around them is revised.
+- **v2.2 (2026-08-28) — review hardening.** Revised after an adversarial
+  review and an independent fact audit, both against commit `857073c`.
+  Material changes: the §12 input contract is specified (the tombstone
+  source the v2.1 wording omitted) and its witness redefined to post-seed
+  cache state; §14.3/§14.4 zero-lamport claims are corrected (the base
+  index drops zero-lamport winners at extraction; the claimed known problem
+  does not exist); §4.1's `Loc` size becomes a required pre-merge
+  measurement with both layout outcomes priced; §16.7 keeps
+  `delta_accounts()` behind a debug cross-check through the first clean v11
+  run instead of same-commit deletion; §3.2 gains an explicit
+  copy-granularity contract, lock-free base-nomination extraction, and
+  cold-path stall honesty; §6 records the accepted in-place-replacement
+  residual; decisions 15–19 recorded.
 
 ---
 
-## 0. Operator decisions recorded (2026-08-23, this session)
+## 0. Operator decisions recorded (2026-08-23/24, decisions 1–14; 2026-08-28, decisions 15–19)
 
 1. **Prototype rules.** bm is completely re-designable; fundamental format
    changes are expected. `SCHEMA_VERSION` bumps to **11** are acceptable; a
    v10 store is refused at open (existing `FreshSnapshotRequired` behavior).
-   Consequence accepted: the current clean D1 extraction at slot `441110966`
-   becomes non-reopenable by a v11 binary; the next D1 run requires a fresh
-   snapshot (the INGRESS / 2026-09-05 deadline already forces a fresh path).
+    Consequence accepted: the current clean D1 extraction at slot `441110966`
+    becomes non-reopenable by a v11 binary; the next D1 run requires a fresh
+    snapshot (independently of v11, that extraction is not authorized for
+    reuse, and the INGRESS / 2026-09-05 deadline separately forces an
+    ingress-source decision for any later run).
 2. **Delta-side owner identity lives inside the delta index itself** (Option
    A″): a dense `owner_id: u16` in `Loc::Live`. Chosen over resident per-owner
    membership maps (zero-RSS fit wins under the 32-GiB envelope) and over
@@ -56,8 +73,10 @@
    observed together under that shard's read lock, so exactly-once holds per
    shard by construction even against concurrent commits. No sort, no merge,
    no cross-shard seen-set, no O(matches) transient buffer (§3.3).
-10. **Full base-side scope accepted**, including the one-time ~528 GiB cold
-    base pass on the acceptance-clock path. Weighed against a delta-side-only
+10. **Full base-side scope accepted**, including the one-time ~531 GiB cold
+    base pass on the acceptance-clock path (the current clean extraction's
+    scale; the historical 528 GiB figure belongs to the retired terminal
+    store). Weighed against a delta-side-only
     split and chosen deliberately: this design is the precursor to the
     proposed gRPC surface, and consumers are expected once it lands — so the
     pre-provisioned stake/vote indexes and the first-build cost are priced
@@ -74,7 +93,9 @@
     debug-and-measure instrument for the new machinery.
 13. **Base-first staging.** Stage A = the strong base plus its consumers:
     delta `owner_id`, schema v11, remap, base owner files, convergence,
-    `--gpa-index`, and the §12 rewire. Stage B = the streaming/query layer
+    `--gpa-index`, the freshness watermarks (§7 — v2.2 addition; §7 and
+    §16.3 place them in stage A), and the §12 rewire (with the decision-16
+    cross-check flag). Stage B = the streaming/query layer
     (§9.2 engine, §10-conforming store API) built on top of ready, measured
     work. Rationale: build the strong base first, then add the query layer
     so each stage is independently debuggable and measurable.
@@ -83,13 +104,47 @@
     ≥128 new exact matches → clean stop. The 48-hour duration requirement
     stays waived exactly as STATUS records it today; the proto schema (§10)
     documents query-side alignment only and no query-layer code lands
-    before that cycle passes.
+    before that cycle passes. *2026-08-28 dependency note:* the cycle's
+    shred ingress source must be named per STATUS blocker 7 / INGRESS
+    (post-2026-09-05 availability is unresolved); stage B stays gated
+    regardless of when the cycle runs, and nothing here authorizes the
+    cycle itself.
+15. **Rewire input contract (2026-08-28; corrects the v2.1 §12 wording).**
+    `live` := §3.2 owner-unit merge members for stake/vote; `tombstones`
+    := a full delta `Tomb` scan — tombstones cannot ride the owner units
+    (they carry no owner) and are load-bearing for removing manifest-seeded
+    members. The §15.1 witness asserts **post-seed cache state** (maps +
+    exception candidates + next checkpoint blob), not merge output.
+16. **Witness retention (2026-08-28; amends §16.7 and the stage-A gate).**
+    `delta_accounts()` is *not* deleted with the rewire: it survives behind
+    a debug cross-check flag that runs both paths at startup and asserts
+    equal derived live-member and tombstone sets. Deletion lands as a
+    follow-up only after the §0.14 cycle passes. The v2.1 gate wording
+    ("seeding counts identical old-vs-new") was unmeasurable across the
+    v11 schema boundary — no old binary can open the same store — and is
+    replaced by this in-process cross-check.
+17. **`Loc` size is a measurement, not a given (2026-08-28).** Measure
+    `size_of::<Loc>()` pre and post before merging §4.1; record both
+    numbers in the doc. If `repr(Rust)` tail-packing makes it 20 B today,
+    the change grows it to 24 B: +4 B per live entry (≈ +20 MB anon RSS at
+    5 M live entries) is accepted and priced in §11, not designed around.
+18. **In-place base replacement is out of contract (2026-08-28).**
+    Replacing `base/` + `accounts/` while preserving `meta/` defeats
+    `store_id` (§6) and is accepted as an undetected residual; the
+    content-hash alternative stays rejected. Revisit only if a real
+    in-place-recovery procedure ever exists.
+19. **Bootstrap owner set (2026-08-28).** bm-snapshot's
+    `AccountsStore::open` call-sites install the builtin `{stake, vote}`
+    set; the replay binary computes `{stake, vote} ∪ --gpa-index` and the
+    §5 remap pass covers the difference on first replay open. bm-snapshot
+    is touched only for the `open` signature (§17 revised accordingly).
 
 ---
 
 ## 1. Problem and premise
 
-The account store (`bm-store`) supports point lookups only. Enumerating
+The account store (`bm-store`) has a production read surface of point
+lookups only. Enumerating
 accounts by program owner (`getProgramAccounts`, GPA) today requires walking
 every account in the store. This design makes the **configured set of owners a
 fundamental unit of the store** — present in the delta index
@@ -101,9 +156,10 @@ The original v1 motivations stand corrected and extended:
 
 - `AccountsStore::accounts_by_owner` (`lib/store/src/store.rs:605`) and
   `OverlayStore::accounts_by_owner` (`lib/replay/src/overlay.rs:264`) have
-  zero production callers. The epoch recompute uses the manifest-seeded,
-  incrementally maintained `ReplayStakesCache` plus a delta-only walk
-  (`store.delta_accounts()`, `bin/bm/src/main.rs:1320-1366`).
+  zero production callers (the store method has a test caller; the overlay
+  method has no callers at all). The epoch recompute uses the
+  manifest-seeded, incrementally maintained `ReplayStakesCache` plus a
+  delta-only walk (`store.delta_accounts()`, `bin/bm/src/main.rs:1320-1366`).
 - The operator's frame for this revision: the **256-way pubkey[0] sharding**
   is what made the 32-GiB-RAM theory viable ("what made bm innovative
   first"). Owner units must ride on that backbone, not replace it, and must
@@ -121,8 +177,9 @@ The original v1 motivations stand corrected and extended:
   indexes plus the configured set — nothing more, nothing less.
 - Zero replay-path cost: no new per-slot I/O, no flush-queue sliding, no
   meaningful per-write CPU beyond a cache-hot map lookup.
-- Zero RSS growth for the delta-side mechanism (the `owner_id` fits in
-  existing struct padding).
+- Zero-or-priced RSS growth for the delta-side mechanism (decision 17:
+  zero if `Loc` is 24 B today, else the accepted, measured +4 B/entry —
+  §4.1).
 - Queries answer against durable current state (delta ∪ base) with agave-parity
   semantics: zero-lamport exclusion, filters, dataSlice projection, streaming.
 - Fail-closed everywhere: malformed anything or stale admission → loud
@@ -171,12 +228,18 @@ at zero bytes of additional in-memory cost.
 - **Base half:** `owner_index/<owner-hex>.idx` — pubkey-ascending packed array
   of `base::IndexEntry` records with a checksummed header bound to base
   identity. Contains only GPA-eligible base records (`owner == P && lamports
-  > 0`). Immutable after build; can never go stale against the immutable base
-  (v1 §6 carries over verbatim: format, `BMOWNIDX` envelope, validation
-  rules, tmp+fsync+rename publish, §6 of this doc).
+  > 0`; per §14.3 the base index already excludes zero-lamport winners, so
+  the filter is defense-in-depth). Immutable after build; can never go stale
+  against the immutable base (v1 §6 carries over verbatim: format,
+  `BMOWNIDX` envelope, validation rules, tmp+fsync+rename publish, §6 of
+  this doc). Because the file is pubkey-ascending, one shard's nominations
+  (entries with `pubkey[0] == shard`) form a **contiguous sub-range** —
+  binary-searched and gathered with no shard lock held (§3.2).
 - **Delta half:** no artifact. Delta candidates are found by scanning the
   existing 256-shard delta index filtering `owner_id == P` — a pure RAM scan
-  touching ~64 B/entry, no record reads unless filters demand data bytes.
+  touching ~64 B/entry; record bytes are touched only per the §3.2
+  copy-granularity contract (header + filter ranges + returned range, never
+  the whole record when the query does not need it).
 
 ### 3.2 Layer 1 — Resolve
 
@@ -195,13 +258,31 @@ nomination against the same locked shard view. Both halves then observed
 identical shard state, and the resolution rules below compose to
 exactly-once per shard. Details:
 
-- **Delta record bytes are copied under the lock, not after.** The delta's
-  read protocol protects a record only while the shard read lock is held —
-  after release the slot can be recycled. The collect copies candidate
-  record bytes while locked (exactly what `get` does today); base records
-  live in the immutable append-vec mmaps and are safe to read post-lock.
-- **No I/O and no callbacks under the lock.** The hold is a RAM scan plus
-  memcpy. Writer impact is a bounded stall on one shard's commit.
+- **Delta bytes are copied under the lock, not after — at query
+  granularity, not record granularity.** The delta's read protocol protects
+  a record only while the shard read lock is held — after release the slot
+  can be recycled — so delta bytes must be copied while locked (exactly
+  what `get` does today), and no callback ever runs under the lock. But the
+  copy is bounded by the query's byte ranges, never the record: the header
+  fields the zero-lamport re-check and `data_size` need (§9.2 tier table),
+  the memcmp filter ranges, and the dataSlice-returned range. An unfiltered
+  full-data query copies matched bytes per shard — bounded by the owner's
+  footprint, not the store's; a chunked per-shard collect is the stage-B
+  escape hatch if a pathological owner (unfiltered + huge matched bytes per
+  shard) ever stalls a shard commit beyond the flush queue's 64-slot slack.
+- **Cold-path honesty (v2.2).** Segments are mmaps: the first query after a
+  restart — or on a cold page cache — takes major faults **under the shard
+  read lock**, so "no I/O under the lock" holds only warm. The stall is
+  bounded to one shard's commit, downstream of which sit the single flush
+  worker and its 64-slot queue; replay eventually blocks. Priced, not
+  hidden: stage A's only consumer (§12 seeding) runs quiescent on small
+  stake/vote records, and stage B documents the stall and may pre-warm or
+  chunk. The base half reads only the immutable append-vec mmaps post-lock
+  and is unaffected.
+- **Base nominations are extracted before the lock.** The owner file is
+  pubkey-ascending, so the shard's nominations are one contiguous sub-range
+  (§3.1) — gathered lock-free; only the per-nomination delta probe happens
+  under the shard read lock, never an owner-file mmap walk under it.
 - **Offline mode and stage-A seeding are unaffected**: the offline store is
   quiescent, and seeding runs before the flush worker exists,
   single-threaded — the collect is simply a scan in both.
@@ -219,8 +300,13 @@ Resolution rules, per collected candidate:
    the collected copy — including accounts that exist in the base under a
    different owner and were re-owned to P after the snapshot: P's base file
    cannot nominate them (the base owner is immutable), so the delta half is
-   their only path. Rules 1+2 under the scoped collect yield exactly one
-   emission per qualifying pubkey — no cross-half key set, no dedupe pass.
+  their only path. Rules 1+2 under the scoped collect yield exactly one
+  emission per qualifying pubkey — no cross-half key set, no dedupe pass.
+  The proof obligations (one pubkey → one shard; writer repoints under the
+  shard write lock and frees only after readers drain, `Delta::put` /
+  `free_old`; base immutable) are carried into the code as a safety comment
+  on the collect, so the exactly-once invariant is re-argued wherever the
+  traversal is edited.
 
 **Durable-tail freshness, by contract.** GPA does not observe unsealed or
 queued overlay writes. It reads the latest values that the single FIFO flush
@@ -258,7 +344,7 @@ takes an overlay lock.
 
 ```rust
 enum Loc {
-    Live { seg: u32, slot: u32, size: u32, class: u16, slot_size: u32 },  // 24 B
+    Live { seg: u32, slot: u32, size: u32, class: u16, slot_size: u32 },  // size unmeasured: see below
     Tomb,
 }
 ```
@@ -269,8 +355,20 @@ The payload (`3 × u32`, `u16`, `u32`) leaves 2 bytes of padding. v2 adds:
 Live { seg: u32, slot: u32, size: u32, class: u16, owner_id: u16, slot_size: u32 }
 ```
 
-A `size_of::<Loc>() == 24` static assertion pins the zero-growth property
-against compiler field reordering and future edits. `owner_id` semantics:
+The zero-growth headline is **conditional on a measurement still to take**
+(decision 17). The payload (`3 × u32`, `u16`, `u32` = 18 B, aligned 20 B)
+has 2 bytes of tail padding. Under `repr(C)`-style reasoning `Loc` is 24 B
+today and stays 24 B — but under the `repr(Rust)` layout rustc actually
+emits, the one-byte discriminant of this two-variant enum can be packed
+into that tail padding, making `size_of::<Loc>() == 20` **today**; in that
+case `owner_id` fills the padding exactly, evicts the tag, and grows the
+enum to 24 B: **+4 B per live entry, ≈ +20 MB anon RSS at 5 M live delta
+entries** — 0.25% of the 32-GiB envelope, and still 2.5–3× under the
+rejected Option A's 50–65 MB (§4.5). Before merging §4.1: measure
+`size_of::<Loc>()` pre and post, record both numbers here; the static
+assertion pins the post-change size, and the recorded pre-change number is
+what makes "zero growth" a checked claim instead of a layout guess. Both
+outcomes are accepted and priced in §11. `owner_id` semantics:
 
 - `0` = not a member of the configured owner set (the overwhelming common
   case; a plain write of a non-member account costs one failed map lookup).
@@ -312,10 +410,10 @@ halves are written by the same clean-shutdown serialization.
 
 | Change | Effect |
 |---|---|
-| `SCHEMA_VERSION` 10 → 11 | v10 stores refuse at open with the existing `FreshSnapshotRequired` path |
-| `Loc::Live.owner_id` (u16) | +2 B per live delta entry in state.bin (~+10 MB on a 250 MB state.bin at 5 M entries); zero in-RAM growth |
+| `SCHEMA_VERSION` 10 → 11, `STATE_MAGIC` `"BMSTAT10"` → `"BMSTAT11"` | v10 stores refuse at open with the existing `FreshSnapshotRequired` path; extend `schema_mismatch_errors` / `older_schema_store_fails_open` coverage to v10 |
+| `Loc::Live.owner_id` (u16) | +2 B per live delta entry in state.bin (~+10 MB on a 250 MB state.bin at 5 M entries); in-RAM growth 0 or +4 B/entry per the §4.1 measurement |
 | `StoredState.owner_set` | mandatory; missing/corrupt → refuse, never remap-from-garbage |
-| `AccountsStore::open(dir)` → `open(dir, owner_set)` | the store stays program-agnostic; main.rs resolves stake/vote via `solana_sdk_ids` and merges `--gpa-index` |
+| `AccountsStore::open(dir)` → `open(dir, owner_set)` | the store stays program-agnostic; main.rs resolves stake/vote via `solana_sdk_ids` and merges `--gpa-index`; bm-snapshot's two call-sites install the builtin set (decision 19) |
 
 ### 4.5 The rejected alternatives (recorded with reasons)
 
@@ -343,12 +441,16 @@ halves are written by the same clean-shutdown serialization.
 
 The configured set is fixed for the process lifetime. At `open`:
 
-1. Parse + normalize the configured set (dedupe, sort, hex/base58 decode via
-   the existing `parse_pubkey` machinery). Loud config error if the set
+1. Parse + normalize the configured set (dedupe, sort, base58 decode via
+   the existing `parse_pubkey` machinery — it is base58-only; no hex parser
+   exists and none is added). Loud config error if the set
    exceeds **65,535** entries (dense ids `1..=u16::MAX`; `0` is reserved for
    non-members) or any member fails to parse.
 2. Fresh/never-bootstrapped store: install the set; it persists with the
-   first checkpoint. Nothing to remap.
+   first checkpoint. Nothing to remap. (The bootstrap open itself happens
+   inside bm-snapshot with the builtin `{stake, vote}` set — decision 19 —
+   so the first replay open with `--gpa-index` additions is a set change
+   and takes one remap pass.)
 3. Restored store, stored set == configured set: ids are directly valid.
    Zero cost — the comparison is a memcmp of two sorted `Vec<Pubkey>`.
 4. Restored store, set differs: run the **remap pass** before replay (store
@@ -375,7 +477,7 @@ The configured set is fixed for the process lifetime. At `open`:
 **Remap vs refuse — the recorded weighing.** Refuse-on-change wins only code
 volume (~10 lines vs ~100 + tests). Remap wins everything else: a change
 costs one bounded, visible, seconds-to-minutes pass instead of a full fresh
-snapshot + 528 GiB re-extraction (hours on D1); the owner set stays a config
+snapshot + ~531 GiB re-extraction (hours on D1); the owner set stays a config
 knob rather than becoming store identity (the perverse incentive under
 refuse: never touch the list; a future builtin-set change would brick every
 existing store); and it is coherent with the base-side rule the operator
@@ -425,6 +527,17 @@ silent wrong answers. The in-header `owner` closes (a); `store_id` closes
 registry + shard indexes each start — was weighed and rejected as
 unnecessary given the store identity already implied by the flock).
 
+**Residual, accepted (decision 18, recorded v2.2).** `store_id` binds the
+directory's lifetime, not base content. Replacing `base/` + `accounts/`
+in place while preserving `meta/` (a manual-recovery scenario) leaves
+`store_id`, `bootstrap_bank_slot`, and plausibly `base_count` equal — every
+check passes while entries point at different records, the same
+silent-wrong-answer class §6 exists to close. This is out of contract and
+**undetected**; the content-hash alternative was re-weighed at v2.2 and
+stays rejected. The bootstrap slot + `base_count` + `store_id` binding
+covers every scenario in which `meta/` does not survive — which is every
+supported path (network extraction wipes `db/`).
+
 Payload record = existing `base::IndexEntry` (48 B, bytemuck-castable,
 `lib/store/src/base.rs:46`). Storing `(av_index, offset)` means a query reads
 account records directly with no shard binary search.
@@ -439,7 +552,9 @@ rebuilds — v1 gotcha 1, restated because it is the one mistake that silently
 destroys the never-rebuild property).
 
 Publish: `<owner>.idx.tmp` → fsync → rename → fsync directory (the
-`write_jump_sidecar` / `CaptureWriter::finalize` pattern). A crash mid-build
+`CaptureWriter::finalize` / `persist_state` pattern. v2.2 citation note:
+`write_jump_sidecar` was cited here in v2.1 but it omits the final
+directory fsync — it is not the pattern to copy). A crash mid-build
 leaves at most a stray `.tmp`, garbage-collected on next start.
 
 Build: single pass over all 256 shard `.idx` mmaps; per entry a header-only
@@ -463,7 +578,7 @@ Result<ConvergeReport>` plus a minimal loader for validation and tests.
 **Memory note:** the base-side files are mmap'd file cache — reclaimable,
 invisible to the 32-GiB anon-RSS envelope. This is why Layer 0 is safe to be
 file-backed while the delta side must be zero-RSS (§4). First-build cost
-honesty (v1 gotcha 8): one cold pass over the ~528 GiB `accounts/` tree, tens
+honesty (v1 gotcha 8): one cold pass over the ~531 GiB `accounts/` tree, tens
 of minutes on D1-class NVMe, on the acceptance-clock path; log actuals.
 
 ---
@@ -491,6 +606,15 @@ its own freshness contract. **Both land in stage A** (§16): stage B must
 then require zero store changes and arrive as a pure consumer, so the clean
 schema run that unlocks it (§0.14) remains valid for the store stage B
 builds on.
+
+**Last-commit-age initialization and clock (specified v2.2).** The
+timestamp is a process-monotonic `Instant`, **initialized at open** when
+the store opens with a valid checkpoint, and rewritten by each successful
+`commit_slot`. A just-resumed clean store reports age-from-open, never a
+stale pre-shutdown wall-clock age — there is deliberately no cross-process
+clock (the wall clock is unused; it jumps and breaks policies). A query
+racing the flush worker's first post-open commit observes the
+initialization, not zero-epoch.
 
 The completed store slot is a freshness watermark, not a consistency slot:
 an iteration may mix durable states as commits continue. There is no cursor
@@ -569,13 +693,13 @@ Byte-range costs by tier:
 
 | Tier | `data_len` location | data starts at | filter read |
 |---|---|---|---|
-| Base (append-vec mmap) | record `+8..16` | `+136` | `mmap[off+136+O .. +L]`, page-granularity faults; a 10 MiB account with `memcmp(0,32)` touches 1 page instead of ~2,560 |
-| Delta (slab segment) | `+60..64` | `+64` | `Segment::read(off+64+O, L)` — bytes already copied out under the §3.2 collect lock; the filter runs on the copy, never holding a shard lock across the callback |
+| Base (append-vec mmap) | record `+8..16` | `+136` | `mmap[off+136+O .. off+136+O+L)`, page-granularity faults; a 10 MiB account with `memcmp(0,32)` touches 1 page instead of ~2,560 |
+| Delta (slab segment) | `+60..64` | `+64` | `Segment::read(off+64+O, L)` — the needed ranges were copied out under the §3.2 collect lock per the copy-granularity contract (header + filter ranges + returned range); the filter runs on the copy, never holding a shard lock across the callback |
 
 Cost model: `candidates × (1 header page-touch + Σ filter-range touches) +
 matches × returned bytes`. At mainnet scale: SPL Token, no filters ≈ ~5 M
 candidates ≈ ~1 GiB sequential → seconds warm, NVMe-bound cold — bounded by
-the owner's footprint, not the 528 GiB store. dataSize-only ≈ index-read
+the owner's footprint, not the ~531 GiB store. dataSize-only ≈ index-read
 speed. Selective memcmp collapses output, not scan.
 
 Semantics to pin against the Agave 4.2.1 fork at implementation (designed
@@ -692,7 +816,12 @@ Design notes:
   exactly-replayed state" a wedge (e.g., spotting a stale delta entry during
   a mismatch investigation). Bindings wanting pure agave shape drop the
   fields at translation. (Parity-trim alternative was weighed and rejected;
-  revisit only with the binding design.)
+  revisit only with the binding design.) Caveat recorded v2.2: for
+  base-sourced accounts the value is the append-vec **file** slot parsed
+  from the file name — the record's own `write_version` (`+0..8`) is
+  ignored on read today — so it is file-granular unless the stage-B engine
+  reads `write_version`; decide at implementation and document the
+  granularity in the binding.
 - **No cursor, no resume.** Streams that break restart from scratch; a full
   5 M-account iteration is seconds warm (§0.11). Ordered/resumable iteration
   is a possible schema evolution if a consumer ever needs it — cut because
@@ -709,7 +838,7 @@ Design notes:
 
 | Mechanism | Anon RSS | Notes |
 |---|---|---|
-| `owner_id` in `Loc::Live` | **0** | fits existing padding; static-asserted |
+| `owner_id` in `Loc::Live` | **0 or +4 B/entry** | conditional on the §4.1 measurement (decision 17): 0 if the enum is 24 B today; ≈ +20 MB at 5 M live entries if repr(Rust) tail-packing makes it 20 B today — measured pre-merge and recorded in §4.1 |
 | Owner-id map (`Pubkey → u16`) | ~100 B per configured owner | k ≤ a few; cache-hot |
 | Base owner files | 0 (file cache) | reclaimable; invisible to the envelope |
 | state.bin growth | +2 B/live entry on disk | not RSS |
@@ -729,41 +858,91 @@ delta-side mechanism had to be structurally zero-RSS rather than tuned-small.
 The rewire lands with the stage-A index work (§0.12):
 
 1. **Startup stakes seeding** (`bin/bm/src/main.rs:1320-1366`): replace the
-   full-delta `delta_accounts()` walk (full record copies of every live delta
-   entry) with the owner-unit merge — base stake/vote owner files + delta
-   `owner_id` scans. Removes the heaviest O(delta) startup cost; stake/vote
-   become load-bearing rather than pre-provisioned. The driver API
-   (`initialize_stakes_cache_from_durable_delta`) keeps its shape; only its
-   input source changes. The `delta_accounts()` walk itself is deleted in
-   the same commit — the rewire removes its last caller.
-2. **Retire `accounts_by_owner`** (store + overlay) and the full-walk
+   full-delta `delta_accounts()` walk (which materializes full record
+   copies of every live delta entry) with the owner-unit merge. Removes
+   the heaviest O(delta) startup cost; stake/vote become load-bearing
+   rather than pre-provisioned. The driver API
+   (`initialize_stakes_cache_from_durable_delta`) keeps its shape; only
+   its input source changes.
+2. **Input contract (decision 15 — the v2.1 wording was underspecified
+   here and, followed literally, silently corrupts the cache).**
+   - `live` := the §3.2 owner-unit merge members for owner ∈
+     {stake, vote} — delta-live entries with stake/vote `owner_id` plus
+     surviving base nominations — resolved exactly as a GPA query resolves
+     them.
+   - `tombstones` := a **full delta `Tomb` scan** — every shard's index
+     entries with `Loc::Tomb`. Tombstones cannot ride the owner units
+     (they carry no owner, §4.1) and they are load-bearing: the manifest
+     re-seeds every snapshot stake/vote account on every open, and the
+     tombstone feed is what removes members closed after the snapshot
+     (`apply_tombstone`; deletes of base-contained keys are retained as
+     tombs precisely for this, `store.rs` `apply_delete`). Dropping the
+     scan leaves phantom members with snapshot-era weights — silent
+     fork-choice corruption, the failure the v2.1 wording invited. The
+     scan is metadata-only (a RAM walk of the resident index; no record
+     reads, no I/O) and replaces the old walk's full-record copies as the
+     only remaining O(delta) term.
+3. **Retire `accounts_by_owner`** (store + overlay) and the full-walk
    `scan_owned` vocabulary in favor of the owner-unit enumeration path.
+   `delta_accounts()` is **not** deleted with the rewire — it survives
+   behind a debug cross-check flag through the first clean v11 run
+   (decision 16, §16.7).
 
-**Equivalence argument (why the rewire is safe).** The replay stakes cache
-consumes only accounts whose CURRENT owner is stake or vote. The full
-`delta_accounts()` walk contributes exactly the delta-live accounts with
-those owners, plus tombstones that shadow manifest-seeded members. The
-owner-unit merge yields the same set: (i) base-side membership = the
-stake/vote owner files' nominations resolved against the delta — a
-nomination shadowed by ANY delta entry (live under any owner, or tombstone)
-is skipped, which covers re-owns away from stake/vote (§3.2 rule 1); (ii)
-delta-side membership = delta-live entries with stake/vote `owner_id`, which
-includes re-owns INTO stake/vote — the case the old "absent from the base
-index" wording would have missed (§3.2 rule 2); (iii) tombstone exclusion is
-identical in both paths. The non-member delta entries the full walk copies
-today are filtered out by the consumer before use — they are the entire
-saving.
+**The true consumer contract (v2.2 correction).** The v2.1 premise "the
+replay stakes cache consumes only accounts whose current owner is stake or
+vote" was wrong. The driver API's contract is live values of **every
+owner** — "so Agave's owner-directed replacement behavior is preserved"
+(`driver.rs:1230-1234`) — and `check_and_store`'s owner-dispatch `else`
+branch is a live, exercised path: when a re-owned pubkey still sits in
+either map it records an `exception_candidates` entry (`stakes.rs:396-402`),
+agave's stale-entry quirk. Live replay feeds it every loaded account of
+every successful transaction, unfiltered by owner.
 
-**Mechanical witness (read-path oracle, §15.1).** Because the old walk is
-deleted rather than retained, equivalence is proven by a property test that
-builds randomized store state and computes the expected stake/vote set by
-resolving every known pubkey through the ordinary `get()` path — the same
-read path §3.2's resolution rules must mirror — then asserts the owner-unit
-merge produces identical membership.
+**Equivalence argument (why filtering the seed to stake/vote-owned merge
+members is safe) — the invariants stated explicitly.** All three links
+hold in the current tree; each was verified against it at v2.2:
+
+1. **Map-state idempotence of the filtered-out class.** The `else`
+   branch never mutates `vote_accounts`/`stake_accounts` — it only
+   records an exception candidate. Non-stake/vote live accounts cannot
+   change membership maps, whatever the old full walk fed through them.
+2. **Zero-lamport dispatch is owner-keyed and survives filtering.** A
+   merge member with zero lamports still reaches `check_and_store`'s
+   lamports-zero removal path because its current owner IS stake/vote —
+   identical behavior in both walks. (Delta-live zero-lamport records are
+   rare — the flush path writes `Tomb` for deletes — but the path is
+   behaviorally identical if one appears.)
+3. **The lost exception marks are redundant by checkpoint
+   reconstruction.** The one thing filtering drops is the else-branch
+   exception mark for a manifest-seeded key whose final delta image is
+   non-stake/vote-live. Every such transition was applied by live replay
+   of the run(s) that produced the durable delta and marked at that
+   moment; exception marks persist across clean shutdowns
+   (`checkpoint_blob` serializes them; `restore_checkpoint` re-inserts
+   them), `restore_checkpoint` runs after the seed inside the same
+   `initialize_stakes_cache_from_durable_delta` call, and every
+   reopenable store carries a checkpoint (`persist_state` refuses
+   without one — `NoShutdownCheckpoint`). The old walk's else-branch
+   re-mark and the blob's re-mark converge on the same set.
+
+Any future change that breaks a link (e.g., an agave-parity tweak making
+the else branch evict, or a persistence change permitting checkpointless
+reopen) breaks this argument — the §15.1 witness exists to catch exactly
+that.
+
+**Mechanical witness (§15.1, redefined at v2.2).** The v2.1 witness
+asserted merge-output membership — which a wrong wiring (missing
+tombstones) passes while replay still diverges. The witness asserts
+**post-seed cache state**: after randomized store state, running the full
+rewire (merge members + full `Tomb` scan + checkpoint restore) must yield
+vote/stake maps, `exception_candidates`, and the next `checkpoint_blob`
+identical to an oracle that runs the old `delta_accounts()` contract over
+the same store and checkpoint. When the old walk is finally deleted
+(decision 16), this test remains as the permanent oracle.
 
 ---
 
-## 13. Cost model (mainnet-scale store, ~528 GiB / ~5 M accounts)
+## 13. Cost model (mainnet-scale store, ~531 GiB / ~5 M accounts)
 
 | Owner | ~Entries | Base index size |
 |---|---|---|
@@ -792,18 +971,32 @@ merge produces identical membership.
    wipes `db/`, but local-archive and manual recovery can leave a well-formed
    index beside a different base; `bootstrap_bank_slot` + `base_count` alone
    do NOT catch a re-extraction of the same snapshot (equal values,
-   different `(av_index, offset)` assignments) — `store_id` does (§6).
-3. **The base index retains zero-lamport records** (extraction merge
-   last-write-wins; `lib/snapshot/src/av.rs:369`). Handled by the
-   `lamports > 0` build filter + Layer-2 re-check; the existing `scan_owned`
-   does not filter them — phase 2 retirement removes that path.
-4. **Zero-lamport known problem (pre-existing, record in STATUS.md at
-   implementation):** the store read path returns zero-lamport base records
-   as live (`Base::get`, `get_with_location`); agave's snapshot loader skips
-   them. No bank-hash mismatch has ever been attributed to this. Independent
-   of the index work; GPA excludes them regardless.
+   different `(av_index, offset)` assignments) — `store_id` does (§6). The
+   residual case `store_id` cannot catch — replacing `base/` + `accounts/`
+   in place while preserving `meta/` — is out of contract and accepted
+   undetected (§6, decision 18).
+3. **Zero-lamport records never reach the base index (v2.2 correction —
+   v2.1 claimed the opposite).** The extraction merge **drops**
+   zero-lamport winners (`lib/snapshot/src/merge.rs:98-99`, module doc
+   "drop zero-lamport accounts, matching agave's snapshot loader"); the
+   evidence v2.1 cited proves it — `av.rs:368-370` shows the zero-lamport
+   `closed` winner retained only in the stake-capture sidecar and
+   **absent** from the base shard index (`read_index_entry(...).is_none()`).
+   Zero-lamport bytes survive only in landed append-vec files and
+   `stake-capture.bin`. The `lamports > 0` owner-file build filter and the
+   Layer-2 re-check are therefore inert defense-in-depth today, not
+   handling of a real population; `scan_owned`'s missing lamports filter
+   is likewise vacuous. Make the exclusion a named store test so it stays
+   true (§15).
+4. **The v2.1 "zero-lamport known problem" does not exist (v2.2
+   correction) — do not record it in STATUS.md.** The claimed path
+   (`Base::get` / `get_with_location` returning zero-lamport base records
+   as live) is unreachable: the base index cannot contain a zero-lamport
+   winner (item 3), so a lamports check there would be dead code today.
+   No STATUS.md entry is warranted unless a reproducing path is named.
 5. **No duplicate-pubkey risk** — the extraction merge dedups on
-   `(slot, av_id, offset)`; regression-test anyway.
+   **pubkey**, last-write-wins by the `(slot, av_id, offset)` sort key
+   (`merge.rs`); v2.1 misstated the dedup key. Regression-test anyway.
 6. **`owner_at()`/`lamports_at()` are partial-header reads** — independent
    bounds checks, fail loud on truncation.
 7. **Empty/absent base** — skip converge; the delta-side ids still function.
@@ -836,19 +1029,35 @@ merge produces identical membership.
     served** — the in-header `owner` + `store_id` (§6) exist precisely
     because filename and base-shape alone cannot catch it; both fail closed
     into delete + rebuild.
+18. **`Loc` size is a measurement, not a given** (§4.1, decision 17) — the
+    pre-change `size_of::<Loc>()` must be measured and recorded before
+    merge; the post-change static assertion alone cannot witness "zero
+    growth" without the pre-change number.
+19. **The §12 tombstone input is load-bearing** — a merge that silently
+    drops the full `Tomb` scan passes every merge-output test while
+    corrupting the seeded stakes cache with phantom snapshot-era members
+    (§12). The §15.1 witness asserts post-seed cache state precisely to
+    make this wiring failure visible.
 
 ---
 
 ## 15. Test strategy
 
-1. **Property (read-path oracle):** after randomized `commit_slot` traffic
-   (multi-owner, transitions in and out, deletes, re-creates, base+delta
-   overlaps), the expected set for owner P is computed by resolving EVERY
-   known pubkey through the ordinary `get()` path and filtering (owner
-   match, `lamports > 0`, tombstone exclusion) — the same read path §3.2's
-   rules must mirror; the owner-unit enumeration must produce identical
-   membership. This replaces the deleted `delta_accounts()` walk as the
-   rewire's mechanical witness (§12).
+1. **Property (read-path oracle), two layers (redefined v2.2):** after
+   randomized `commit_slot` traffic (multi-owner, transitions in and out,
+   deletes, re-creates, base+delta overlaps):
+   (a) *enumeration* — the expected set for owner P is computed by
+   resolving EVERY known pubkey through the ordinary `get()` path and
+   filtering (owner match, `lamports > 0`, tombstone exclusion) — the
+   same read path §3.2's rules must mirror; the owner-unit enumeration
+   must produce identical membership;
+   (b) *rewire end-to-end (the §12 witness)* — the full rewire (merge
+   members + full `Tomb` scan + checkpoint restore) applied to a
+   manifest-seeded cache must yield vote/stake maps,
+   `exception_candidates`, and the next `checkpoint_blob` identical to
+   an oracle running the old `delta_accounts()` contract over the same
+   store and checkpoint. Merge-output equality (a) cannot catch the
+   missing-tombstone wiring failure; (b) is the gate.
 2. **Remap:** set add/remove/change across persist/reopen; ids correct;
    unchanged set reuses ids with zero pass (assert via log/report).
 3. **Freshness watermarks (stage A):** the store exposes
@@ -856,7 +1065,10 @@ merge produces identical membership.
    flush path; stage B's admission/abort policy (§15.11) consumes them.
 4. **v11 gate:** v10 store refused at open; checkpoint round-trips
    `owner_set`; missing field → corruption, never default.
-5. **`Loc` layout:** `size_of::<Loc>() == 24` static assertion.
+5. **`Loc` layout:** record the measured `size_of::<Loc>()` pre and post
+   in §4.1, then pin the post-change size with a static assertion; if
+   growth occurred, the +B/entry RSS number is asserted against the §11
+   acceptance figure (decision 17).
 6. **Convergence exactness / kept-not-rebuilt / prune / self-heal / lying
    header vs bit-flip / zero-match owner / flag dedupe / no-base no-op /
    fail-loud on build+prune+remap I/O error** (v1 §12 items carried).
@@ -884,6 +1096,13 @@ merge produces identical membership.
 12. **Owner-file identity:** a renamed file (valid payload, wrong name)
     and a cross-store copy (valid payload, foreign `store_id`) are each
     deleted and rebuilt, never served (§6, §14.17).
+13. **Cross-check flag (decision 16):** with the debug cross-check
+    enabled, startup runs both walks (owner-unit merge and
+    `delta_accounts()`) and asserts equal derived live-member and
+    tombstone sets; exercised on synthetic stores in CI and on D1 through
+    the first clean v11 run. Also: a named store test asserting a
+    zero-lamport latest version is absent from the base shard index
+    (§14.3) — today covered only incidentally by `av.rs` tests.
 
 ---
 
@@ -901,10 +1120,12 @@ order.
    **lock-scoped-copy collect contract from day one** (stage A uses it
    single-threaded for seeding; stage B's concurrent traversal inherits
    correctness instead of retrofitting it); `remap_owner_ids(set)`.
-3. `lib/store/src/store.rs` — `SCHEMA_VERSION = 11`; `StoredState.owner_set`;
+3. `lib/store/src/store.rs` — `SCHEMA_VERSION = 11` and `STATE_MAGIC` →
+   `"BMSTAT11"`; `StoredState.owner_set`;
    `open(dir, owner_set)`; `commit_slot` resolves ids; remap orchestration;
    `converge_owner_indexes` + `ConvergeReport`; freshness watermarks
-   (`completed_store_slot` read + a last-commit-age atomic written on the
+   (`completed_store_slot` read + a last-commit-age `Instant` initialized
+   at open and rewritten on the
    flush path) so stage B needs zero store changes (§7).
 4. `lib/store/src/owner_index.rs` (new) — base-side format (§6, 132-B
    header incl. `owner` + `store_id`), writer, validator, single-pass
@@ -914,17 +1135,25 @@ order.
 6. `bin/bm/src/main.rs` — desired-set construction; new `open`; remap →
    converge → seeding ordering before driver/feed; fail-loud; disposition
    logs; `owner_index_update_ns` metric plumbing.
-7. **The §12 rewire:** stakes seeding via the owner-unit merge; delete
-   `delta_accounts()` (last caller removed); retire `accounts_by_owner` /
-   `scan_owned`; startup log line preserved verbatim for before/after
-   comparison on D1.
-8. Tests per §15.1–15.8, §15.12.
+7. **The §12 rewire:** stakes seeding via the owner-unit merge
+   (live := merge members; tombstones := full `Tomb` scan) behind the
+   existing driver API; `delta_accounts()` retained behind a debug
+   cross-check flag that runs both paths at startup and asserts equal
+   derived live-member and tombstone sets (decision 16 — deletion is a
+   follow-up after the §0.14 cycle passes, replacing v2.1's same-commit
+   deletion); retire `accounts_by_owner` / `scan_owned`; startup log line
+   preserved verbatim for before/after comparison on D1.
+8. Tests per §15.1–15.8, §15.12–15.13.
 9. Docs: CLAUDE.md source-map row; STATUS.md (v11 note, D1-STATE
-   consequence, zero-lamport known problem); CHANGELOG at land.
+   consequence); CHANGELOG at land. (The v2.1 zero-lamport STATUS item is
+   dropped — §14.4.)
 
-**Stage A completion gate:** workspace tests green; §15.1 read-path-oracle
-property test green; seeding counts identical old-vs-new; remap/converge
-timings and `owner_index_update_ns` visible in startup logs.
+**Stage A completion gate:** workspace tests green; the §15.1 property test
+green on both layers (enumeration + post-seed cache equality); same-store
+old-vs-new seeding equality observed via the cross-check flag (local and on
+D1 — the v2.1 "counts identical" wording was unmeasurable across the v11
+boundary, decision 16); measured `Loc` sizes recorded in §4.1;
+remap/converge timings and `owner_index_update_ns` visible in startup logs.
 
 ### Stage B — streaming/query layer (gated on §0.14: clean v11 schema run)
 
@@ -949,5 +1178,7 @@ Query-surface bindings (CLI, gRPC) remain future work beyond stage B.
 - Delta-side or hot-side persisted index files (§4.5).
 - Data caching inside any index (staleness must stay structurally
   impossible).
-- Extraction-time building (bm-snapshot and `stake-capture.bin` untouched).
+- Extraction-time building (no index work in bm-snapshot; its only change
+  is the `AccountsStore::open` call-site signature installing the builtin
+  set, decision 19 — `stake-capture.bin` untouched).
 - Any store-schema change beyond §4 (no SCHEMA_VERSION bump beyond 11).
