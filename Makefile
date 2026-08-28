@@ -36,7 +36,17 @@ SNAPSHOT_DIR ?= ~/.blockmachine/snapshots
 # --fresh-snapshot is the store-safety default: never implicitly reopen
 # a leftover store. Removing it is only valid under an approval
 # that permits reopening a clean published checkpoint.
-BM_FLAGS ?= --fresh-snapshot --ingress jito --ledger-dir $(LEDGER_DIR) --snapshot-archives-dir $(SNAPSHOT_DIR) --gossip-host $(GOSSIP_HOST) --jito-bind $(JITO_BIND) --repair-port $(REPAIR_PORT) --metrics-bind $(METRICS_BIND) --shred-ram-slots $(SHRED_RAM_SLOTS) --shred-ram-bytes $(SHRED_RAM_BYTES) --read-cache-bytes $(READ_CACHE_BYTES)
+BM_FLAGS ?= --fresh-snapshot \
+	--ingress jito \
+	--ledger-dir $(LEDGER_DIR) \
+	--snapshot-archives-dir $(SNAPSHOT_DIR) \
+	--gossip-host $(GOSSIP_HOST) \
+	--jito-bind $(JITO_BIND) \
+	--repair-port $(REPAIR_PORT) \
+	--metrics-bind $(METRICS_BIND) \
+	--shred-ram-slots $(SHRED_RAM_SLOTS) \
+	--shred-ram-bytes $(SHRED_RAM_BYTES) \
+	--read-cache-bytes $(READ_CACHE_BYTES)
 # Ad-hoc passthrough for run, e.g. EXTRA_FLAGS="--identity <path>"
 EXTRA_FLAGS ?=
 
