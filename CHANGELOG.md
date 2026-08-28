@@ -10,6 +10,12 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-08-28
+
+- **The operator Makefile is local-only** — every D1 target and variable was
+  removed in favor of `make run` (release build, CLI defaults, `EXTRA_FLAGS`
+  passthrough) alongside the existing local gate → [operator Makefile](Makefile).
+
 ## 2026-08-23
 
 - **Reduced the live branch model to `main` and `v0.1-fanout`** — rebased the
