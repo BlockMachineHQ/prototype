@@ -16,7 +16,11 @@ commit can be pinned.
   removed in favor of `make run`, which launches the release build with
   overridable launch knobs (`BM_FLAGS`: fresh-snapshot, jito ingress, binds,
   halved 2026-08-16 resource envelope, CLI-default state dirs) plus
-  `EXTRA_FLAGS` passthrough, alongside the existing local gate →
+  `  EXTRA_FLAGS` passthrough, alongside the existing local gate →
+  [operator Makefile](Makefile).
+- **`make run` tees bm output to a per-run log file** — each launch writes
+  `~/.blockmachine/logs/bm-<UTC stamp>.log` while keeping console output,
+  and propagates bm's exit status through the pipe →
   [operator Makefile](Makefile).
 
 ## 2026-08-23

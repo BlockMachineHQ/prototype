@@ -3,7 +3,7 @@
 #
 # Common flows:
 #   make gate        # local release gate
-#   make run         # run bm locally (release, BM_FLAGS; knobs below)
+#   make run         # run bm locally (release, BM_FLAGS; logs to ~/.blockmachine/logs/)
 # ─────────────────────────────────────────────────────────────────────
 
 .DEFAULT_GOAL := help
@@ -29,6 +29,7 @@ SHRED_RAM_BYTES  ?= 2147483648
 READ_CACHE_BYTES ?= 4294967296
 
 # ── Local state dirs (CLI defaults, overridable) ────────────────────
+LOGS_DIR     ?= ~/.blockmachine/logs
 LEDGER_DIR   ?= ~/.blockmachine/ledger
 SNAPSHOT_DIR ?= ~/.blockmachine/snapshots
 
@@ -66,8 +67,12 @@ gate: fmt-check check clippy test build ## full release gate (STATUS.md)
 build: ## cargo build (release, locked)
 	cargo build --workspace --release --locked
 
-run: ## run bm (release, BM_FLAGS; EXTRA_FLAGS passthrough)
-	cargo run -p bm --release --locked -- $(BM_FLAGS) $(EXTRA_FLAGS)
+run: ## run bm (release, BM_FLAGS; tee to ~/.blockmachine/logs/bm-<stamp>.log)
+	@mkdir -p $(LOGS_DIR)
+	@LOG=$(LOGS_DIR)/bm-$$(date -u +%Y%m%dT%H%M%SZ).log; \
+	echo "log: $$LOG"; \
+	cargo run -p bm --release --locked -- $(BM_FLAGS) $(EXTRA_FLAGS) 2>&1 | tee "$$LOG"; \
+	exit $${PIPESTATUS[0]}
 
 test: ## cargo test (release, locked)
 	ulimit -n 65536 && cargo test --workspace --release --locked
