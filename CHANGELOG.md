@@ -13,8 +13,11 @@ commit can be pinned.
 ## 2026-08-28
 
 - **The operator Makefile is local-only** — every D1 target and variable was
-  removed in favor of `make run` (release build, CLI defaults, `EXTRA_FLAGS`
-  passthrough) alongside the existing local gate → [operator Makefile](Makefile).
+  removed in favor of `make run`, which launches the release build with
+  overridable launch knobs (`BM_FLAGS`: fresh-snapshot, jito ingress, binds,
+  halved 2026-08-16 resource envelope, CLI-default state dirs) plus
+  `EXTRA_FLAGS` passthrough, alongside the existing local gate →
+  [operator Makefile](Makefile).
 
 ## 2026-08-23
 
