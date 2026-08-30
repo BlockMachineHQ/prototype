@@ -48,21 +48,25 @@ impl Drop for PluginHandle {
     }
 }
 
-/// Drive `serve` on a dedicated plugin thread under a private runtime.
+/// Drive `serve` on a dedicated plugin thread under a private runtime,
+/// carrying an extra `state` (the shared bridge handle) into the serve
+/// future.
 ///
 /// The std listener is converted to a tokio listener inside the runtime
 /// context (`TcpListener::from_std` requires both a nonblocking socket and an
 /// active reactor). A failed runtime build or conversion is logged and the
 /// thread exits; the server itself is expected to log its own errors.
-pub(super) fn spawn_server<F, Fut>(
+pub(super) fn spawn_server<S, F, Fut>(
     thread_name: &'static str,
     listener: TcpListener,
     addr: SocketAddr,
     exit: Arc<AtomicBool>,
+    state: S,
     serve: F,
 ) -> std::io::Result<PluginHandle>
 where
-    F: FnOnce(tokio::net::TcpListener, Arc<AtomicBool>, Arc<AtomicBool>) -> Fut + Send + 'static,
+    S: Send + 'static,
+    F: FnOnce(tokio::net::TcpListener, Arc<AtomicBool>, Arc<AtomicBool>, S) -> Fut + Send + 'static,
     Fut: Future<Output = ()>,
 {
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -91,7 +95,7 @@ where
                         return;
                     }
                 };
-                serve(listener, poll_exit, poll_shutdown).await;
+                serve(listener, poll_exit, poll_shutdown, state).await;
             });
         })?;
     Ok(PluginHandle::new(addr, shutdown, thread))

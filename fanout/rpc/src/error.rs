@@ -1,8 +1,9 @@
-//! JSON-RPC 2.0 error object (pre-defined codes only in the scaffold).
+//! JSON-RPC 2.0 error object (pre-defined codes only).
 
 use serde::Serialize;
 
 pub(crate) const PARSE_ERROR: i64 = -32700;
+pub(crate) const INVALID_PARAMS: i64 = -32602;
 pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
 
 #[derive(Debug, Serialize)]
@@ -21,6 +22,10 @@ impl RpcError {
 
     pub(crate) fn parse_error() -> Self {
         Self::new(PARSE_ERROR, "Parse error")
+    }
+
+    pub(crate) fn invalid_params(message: impl Into<String>) -> Self {
+        Self::new(INVALID_PARAMS, message)
     }
 
     pub(crate) fn method_not_found() -> Self {

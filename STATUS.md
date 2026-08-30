@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-08-23.
+**Last updated:** 2026-08-30.
 
 ## Current state
 
@@ -184,6 +184,14 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
 - [x] Add `--snapshot-peer` and `--snapshot-peer-only` support.
 - [x] Validate pinned-peer discovery and transfer against A1 before it became
   unavailable.
+- [x] Wire the bridge/plugin serving surface (2026-08-30 operator decision,
+  executing despite open core-replay blockers): slot-lifecycle streaming
+  (`ConfirmedGate` = bm's 52% gate, not Solana `confirmed`; processed ==
+  finalized because bm's single irreversible commit is both frontier and
+  root), unary view queries, and flush-lagged committed-account reads over
+  `--rpc-bind`/`--stream-bind` (opt-in, loopback defaults). Account/tx/block
+  subscriptions and deshred/replay-info streams remain refused — bm has no
+  retention source for them.
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies

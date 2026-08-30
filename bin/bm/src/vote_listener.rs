@@ -54,6 +54,7 @@ use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
 
 use ::metrics::counter;
+use bm_bridge::Bridge;
 use bm_shred::fork_choice::HARVEST_WINDOW;
 use bm_shred::{EpochStakeCatalog, ForkChoice};
 use solana_clock::Slot;
@@ -78,11 +79,12 @@ pub fn spawn(
     cluster_info: Arc<ClusterInfo>,
     epoch_stake_catalog: EpochStakeCatalog,
     fork_choice: Arc<Mutex<ForkChoice>>,
+    bridge: Arc<Bridge>,
     exit: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     Builder::new()
         .name("bmVoteListener".into())
-        .spawn(move || run(cluster_info, epoch_stake_catalog, fork_choice, exit))
+        .spawn(move || run(cluster_info, epoch_stake_catalog, fork_choice, bridge, exit))
         .expect("spawn gossip vote listener")
 }
 
@@ -90,6 +92,7 @@ fn run(
     cluster_info: Arc<ClusterInfo>,
     epoch_stake_catalog: EpochStakeCatalog,
     fork_choice: Arc<Mutex<ForkChoice>>,
+    bridge: Arc<Bridge>,
     exit: Arc<AtomicBool>,
 ) {
     let mut cursor = Cursor::default();
@@ -129,7 +132,7 @@ fn run(
                     }
                 })
                 .collect();
-            apply_votes(&fork_choice, &verified, &mut stats);
+            apply_votes(&fork_choice, &bridge, &verified, &mut stats);
             stats.flush();
         }
         sleep_interruptible(POLL_INTERVAL, &exit);
@@ -195,26 +198,34 @@ fn verify_vote(
 
 /// Feed verified votes through the window gate under ONE fork-choice lock per
 /// tick. Unstaked voters are ignored inside `add_vote` (they cannot move the
-/// heaviest subtree), matching the block-harvest path.
+/// heaviest subtree), matching the block-harvest path. Slots whose 52% latch
+/// fires are published as `ConfirmedGate` bridge events AFTER the lock is
+/// released — this thread and the feed's harvest path are the two gate
+/// observers, which is why the view's confirmed tip advances monotonically.
 fn apply_votes(
     fork_choice: &Mutex<ForkChoice>,
+    bridge: &Bridge,
     verified: &[(Pubkey, Slot)],
     stats: &mut TickStats,
 ) {
     if verified.is_empty() {
         return;
     }
-    let mut fc = fork_choice.lock().unwrap();
-    let root = fc.root();
-    let hi = root.saturating_add(HARVEST_WINDOW);
-    for &(voter, slot) in verified {
-        if slot > root && slot <= hi {
-            fc.add_vote(voter, slot);
-            stats.applied += 1;
-        } else {
-            stats.out_of_window += 1;
+    let mut newly_confirmed = Vec::new();
+    {
+        let mut fc = fork_choice.lock().unwrap();
+        let root = fc.root();
+        let hi = root.saturating_add(HARVEST_WINDOW);
+        for &(voter, slot) in verified {
+            if slot > root && slot <= hi {
+                newly_confirmed.extend(fc.add_vote(voter, slot));
+                stats.applied += 1;
+            } else {
+                stats.out_of_window += 1;
+            }
         }
     }
+    bm_replay::publish_confirmed(bridge, &newly_confirmed);
 }
 
 #[derive(Default)]
@@ -254,6 +265,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    use bm_bridge::{BridgeEvent, SlotEvent, SlotPhase};
     use bm_shred::{EpochStakeContext, EpochStakeRecord};
     use solana_clock::Epoch;
     use solana_epoch_schedule::EpochSchedule;
@@ -466,7 +478,9 @@ mod tests {
         votes.push((voters[6], root + HARVEST_WINDOW + 1));
         votes.push((voters[7], root + 10_000));
         votes.push((voters[8], root));
-        apply_votes(&fc, &votes, &mut stats);
+        let bridge = Bridge::new();
+        let sub = bridge.hub.subscribe_default();
+        apply_votes(&fc, &bridge, &votes, &mut stats);
 
         assert_eq!(stats.applied, 6);
         assert_eq!(stats.out_of_window, 3);
@@ -476,5 +490,15 @@ mod tests {
         // The far votes were dropped, not parked: no latest-vote poisoning —
         // voters 6/7 can still confirm near-frontier slots via block harvest.
         assert_eq!(fc.subtree_stake(root + 10_000), 0);
+        drop(fc);
+
+        // The 6th in-window vote crossed the 52% latch: the gate published the
+        // ConfirmedGate event and advanced the view's confirmed tip.
+        assert_eq!(bridge.view.confirmed_slot(), 101);
+        assert_eq!(
+            sub.recv_timeout(Duration::from_millis(100)).unwrap(),
+            BridgeEvent::Slot(SlotEvent::new(101, SlotPhase::ConfirmedGate))
+        );
+        assert!(sub.recv_timeout(Duration::from_millis(50)).is_err());
     }
 }

@@ -350,6 +350,33 @@ pub struct CliArgs {
         default_value_t = parse_addr("0.0.0.0:9100").expect("default metrics bind must resolve"),
     )]
     pub metrics_bind: SocketAddr,
+
+    /// Opt-in TCP bind for the JSON-RPC 2.0 query plugin (bridge view +
+    /// committed account reads on a private plugin thread). Bare `--rpc-bind`
+    /// uses the loopback default; omitting the flag leaves the plugin off.
+    #[arg(
+        long,
+        env = "BM_RPC_BIND",
+        help_heading = "Observability",
+        num_args(0..=1),
+        default_missing_value = "127.0.0.1:8100",
+        value_parser = parse_addr,
+    )]
+    pub rpc_bind: Option<SocketAddr>,
+
+    /// Opt-in TCP bind for the Yellowstone-shaped `geyser.Geyser` gRPC
+    /// streaming plugin (slots-only subscriptions + unary view queries on a
+    /// private plugin thread). Bare `--stream-bind` uses the loopback default;
+    /// omitting the flag leaves the plugin off.
+    #[arg(
+        long,
+        env = "BM_STREAM_BIND",
+        help_heading = "Observability",
+        num_args(0..=1),
+        default_missing_value = "127.0.0.1:8101",
+        value_parser = parse_addr,
+    )]
+    pub stream_bind: Option<SocketAddr>,
 }
 
 pub fn parse_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {

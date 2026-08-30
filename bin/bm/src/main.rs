@@ -144,6 +144,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         leader_window_behind,
         leader_window_ahead,
         metrics_bind,
+        rpc_bind,
+        stream_bind,
     } = cli::CliArgs::parse();
 
     // The TVU ingress source, resolved once and shared by the spool-phase and
@@ -397,6 +399,75 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         spool.as_ref().map(|spool| &spool.epoch_stake_catalog),
     )?;
 
+    // ---- Bridge: the API plugins' single substrate surface.
+    //
+    // Seed the view from the driver so queries are correct immediately on a
+    // reopen (before the first live commit): the frontier is both the
+    // committed and the rooted tip, the root is always confirmed, and the
+    // newest blockhash is the front of the driver's recency window.
+    let bridge = bm_bridge::Bridge::new();
+    {
+        let slot = driver.current_slot();
+        let height = driver.block_height();
+        bridge.view.set_committed_slot(slot);
+        bridge.view.set_confirmed_slot(slot);
+        bridge.view.set_root_slot(slot);
+        bridge.view.set_block_height(height);
+        bridge.view.set_capitalization(driver.capitalization());
+        if let Some(hash) = driver.last_blockhash() {
+            let mut bytes = [0u8; 32];
+            bytes.copy_from_slice(hash.as_ref());
+            bridge.view.push_blockhash(bm_bridge::BlockhashEntry {
+                hash: bytes,
+                slot,
+                // agave: last_valid_block_height = blockheight + MAX_PROCESSING_AGE.
+                last_valid_block_height: height.saturating_add(MAX_PROCESSING_AGE as u64),
+            });
+        }
+        tracing::info!(
+            slot,
+            block_height = height,
+            "bridge view seeded from driver"
+        );
+    }
+    // Committed-account reads for the plugins: the store is
+    // single-writer/many-reader, so plugin threads take only the same
+    // store-internal shard reads SVM loads take — never driver/overlay locks.
+    // Reads reflect the last flushed slot, a bounded lag behind the frontier.
+    assert!(
+        bridge
+            .install_accounts(Arc::new(StoreAccountReader {
+                store: Arc::clone(overlay_store.base()),
+            }))
+            .is_ok(),
+        "the bridge account reader is installed exactly once, at startup"
+    );
+    // Opt-in API plugins (default off; bare flags use loopback defaults).
+    // Binds resolve here so `:0` picks report real ports; the handles are held
+    // for the process life and Drop-join their plugin threads at exit.
+    let _rpc_plugin = match rpc_bind {
+        Some(bind) => {
+            let handle = bm_plugin_rpc::spawn(bind, exit.clone(), bridge.clone())?;
+            tracing::info!(
+                addr = %handle.local_addr(),
+                "bm-plugin-rpc listening (JSON-RPC 2.0 over the bridge)"
+            );
+            Some(handle)
+        }
+        None => None,
+    };
+    let _stream_plugin = match stream_bind {
+        Some(bind) => {
+            let handle = bm_stream::spawn(bind, exit.clone(), bridge.clone())?;
+            tracing::info!(
+                addr = %handle.local_addr(),
+                "bm-stream listening (geyser.Geyser gRPC over the bridge)"
+            );
+            Some(handle)
+        }
+        None => None,
+    };
+
     // ---- Phase 4/5: TVU ingest + replay hand-off.
     //
     // Network-fetch path: the spool is already running — gossip is alive and the
@@ -576,6 +647,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Arc::clone(&*gossip_table),
         epoch_stake_catalog.clone(),
         fork_choice.clone(),
+        bridge.clone(),
         exit.clone(),
     ));
 
@@ -616,6 +688,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         seed,
         tip_slot,
         fork_choice.clone(),
+        bridge.clone(),
         exit.clone(),
         fatal.clone(),
         replay_exec_threads,
@@ -768,6 +841,37 @@ fn may_persist_shutdown(
     !shutdown_failed
         && !fatal
         && matches!(feed_exit, Some(bm_replay::FeedExit::CleanCheckpointQueued))
+}
+
+/// Bridge-side committed-account reader over the mmap store. Plugin threads
+/// call [`bm_bridge::AccountReader::get`] at request cadence: the store is
+/// single-writer/many-reader, so these reads take only the store-internal
+/// shard locks SVM loads already take (never driver/overlay/fork-choice
+/// locks) and reflect the last flushed slot — a bounded lag behind the
+/// committed frontier. A store read error is logged and served as `None`
+/// (fail-closed for the query, loud in the log for the operator).
+struct StoreAccountReader {
+    store: Arc<AccountsStore>,
+}
+
+impl bm_bridge::AccountReader for StoreAccountReader {
+    fn get(&self, pubkey: &[u8; 32]) -> Option<bm_bridge::BridgeAccount> {
+        let key = Pubkey::new_from_array(*pubkey);
+        match self.store.get(&key) {
+            Ok(Some(view)) => Some(bm_bridge::BridgeAccount {
+                lamports: view.lamports,
+                rent_epoch: view.rent_epoch,
+                owner: view.owner.to_bytes(),
+                executable: view.executable,
+                data: view.data,
+            }),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, "bridge account read failed");
+                None
+            }
+        }
+    }
 }
 
 /// Live TVU spool started during the snapshot download (network-fetch path

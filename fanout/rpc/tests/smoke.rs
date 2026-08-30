@@ -1,10 +1,11 @@
 //! End-to-end smoke test over a real socket: spawn, JSON-RPC round trip,
-//! unknown-method error path, and clean Drop shutdown.
+//! bridge-backed queries, error paths, and clean Drop shutdown.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use bm_bridge::{AccountReader, Bridge, BridgeAccount};
 use serde_json::Value;
 
 fn post(addr: SocketAddr, body: &str) -> String {
@@ -16,12 +17,32 @@ fn post(addr: SocketAddr, body: &str) -> String {
         .expect("response body")
 }
 
+struct Fixed;
+
+impl AccountReader for Fixed {
+    fn get(&self, pubkey: &[u8; 32]) -> Option<BridgeAccount> {
+        (pubkey[0] & 1 == 1).then(|| BridgeAccount {
+            lamports: 5,
+            rent_epoch: 0,
+            owner: [2; 32],
+            executable: false,
+            data: vec![9, 9],
+        })
+    }
+}
+
 #[test]
-fn get_health_and_version_round_trip() {
+fn health_version_and_bridge_queries_round_trip() {
     let exit = Arc::new(AtomicBool::new(false));
+    let bridge = Bridge::new();
+    bridge.view.set_committed_slot(77);
+    bridge.view.set_root_slot(77);
+    bridge.view.set_block_height(300);
+    assert!(bridge.install_accounts(Arc::new(Fixed)).is_ok());
     let handle = bm_plugin_rpc::spawn(
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         Arc::clone(&exit),
+        bridge,
     )
     .expect("spawn rpc plugin");
     let addr = handle.local_addr();
@@ -43,9 +64,34 @@ fn get_health_and_version_round_trip() {
     .unwrap();
     assert_eq!(response["result"]["bm-plugin-rpc"], "0.1.0");
 
+    // Bridge-backed view query.
     let response: Value = serde_json::from_str(&post(
         addr,
         r#"{"jsonrpc":"2.0","id":3,"method":"getSlot"}"#,
+    ))
+    .unwrap();
+    assert_eq!(response["result"], 77);
+
+    let response: Value = serde_json::from_str(&post(
+        addr,
+        r#"{"jsonrpc":"2.0","id":4,"method":"getBlockHeight"}"#,
+    ))
+    .unwrap();
+    assert_eq!(response["result"], 300);
+
+    // Committed-account read: odd-first-byte pubkeys exist in the fake reader.
+    let pubkey = bs58::encode([1; 32]).into_string();
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"getBalance","params":[{{"pubkey":"{pubkey}"}}]}}"#
+    );
+    let response: Value = serde_json::from_str(&post(addr, &body)).unwrap();
+    assert_eq!(response["result"]["value"], 5);
+    assert_eq!(response["result"]["context"]["slot"], 77);
+
+    // Unknown method stays method-not-found.
+    let response: Value = serde_json::from_str(&post(
+        addr,
+        r#"{"jsonrpc":"2.0","id":6,"method":"getBlock"}"#,
     ))
     .unwrap();
     assert_eq!(response["error"]["code"], -32601);

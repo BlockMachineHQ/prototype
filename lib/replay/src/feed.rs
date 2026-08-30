@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use ::metrics::{counter, gauge};
 // HARVEST_WINDOW — the vote-acceptance window above the frontier — is defined
 // once in `bm_shred::fork_choice`, shared with the gossip vote listener's gate.
+use bm_bridge::view::BlockhashEntry;
+use bm_bridge::{Bridge, BridgeEvent, SlotEvent, SlotPhase};
 use bm_shred::fork_choice::HARVEST_WINDOW;
 use bm_shred::{ForkChoice, ShredFilterState, ShredWindow, SlotComplete};
 use crossbeam_channel::{
@@ -14,7 +16,7 @@ use crossbeam_channel::{
 };
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
-use solana_clock::Slot;
+use solana_clock::{MAX_PROCESSING_AGE, Slot};
 use solana_entry::entry::{self, Entry, EntrySlice, EntryType, UnverifiedSignatures};
 use solana_hash::Hash;
 use solana_message::VersionedMessage;
@@ -387,6 +389,7 @@ impl HarvestState {
         window: &ShredWindow,
         slots: &BTreeMap<Slot, Slot>,
         fork_choice: &Mutex<ForkChoice>,
+        bridge: &Bridge,
     ) -> u64 {
         let hi = frontier.saturating_add(HARVEST_WINDOW);
         let window_slots: Vec<(Slot, Slot)> = slots
@@ -398,12 +401,14 @@ impl HarvestState {
         // expensive part; these idempotent inserts are cheap and must precede
         // next_action so a worker result can never relink stale edges after root
         // advance.
+        let mut newly_confirmed = Vec::new();
         {
             let mut fc = fork_choice.lock().unwrap();
             for &(slot, parent) in &window_slots {
-                fc.insert(slot, parent);
+                newly_confirmed.extend(fc.insert(slot, parent));
             }
         }
+        publish_confirmed(bridge, &newly_confirmed);
 
         if let Some(worker) = &mut self.worker {
             if self.in_flight
@@ -440,6 +445,7 @@ impl HarvestState {
             &window_slots,
             fork_choice,
             &mut self.harvested,
+            bridge,
         );
         elapsed_ns(start)
     }
@@ -449,23 +455,35 @@ impl HarvestState {
         result: HarvestResult,
         frontier: Slot,
         fork_choice: &Mutex<ForkChoice>,
+        bridge: &Bridge,
     ) -> u64 {
         self.in_flight = false;
         self.retry_not_before = result.retryable.then(|| Instant::now() + RECV_TIMEOUT);
         if result.frontier != frontier {
             return result.elapsed_ns;
         }
+        let mut newly_confirmed = Vec::new();
         for parsed in result.parsed {
-            let mut fc = fork_choice.lock().unwrap();
-            if fc.root() != frontier {
-                return result.elapsed_ns;
+            // A commit raced the worker's parse when the frontier moved under
+            // the result: stop applying (the lock is released before anything
+            // is published), keep whatever already latched.
+            let frontier_moved = {
+                let mut fc = fork_choice.lock().unwrap();
+                if fc.root() != frontier {
+                    true
+                } else {
+                    for (voter, voted_slot) in parsed.votes {
+                        newly_confirmed.extend(fc.add_vote(voter, voted_slot));
+                    }
+                    false
+                }
+            };
+            if frontier_moved {
+                break;
             }
-            for (voter, voted_slot) in parsed.votes {
-                fc.add_vote(voter, voted_slot);
-            }
-            drop(fc);
             self.harvested.insert(parsed.slot);
         }
+        publish_confirmed(bridge, &newly_confirmed);
         result.elapsed_ns
     }
 
@@ -555,6 +573,10 @@ struct SlotOutcome {
     profile: SlotProfile,
     /// bm's computed bank hash for this finalized slot.
     computed_hash: Hash,
+    /// The slot's blockhash (its final entry hash, == agave's
+    /// `last_blockhash` registered at the block boundary). Carried so the
+    /// bridge can publish it at commit without re-reading the entries.
+    blockhash: Hash,
     /// `(vote_account, voted_slot, attested_bank_hash)` harvested from this
     /// slot's vote txs. The vote account is the oracle's stake-weight key.
     votes: Vec<(Pubkey, Slot, Hash)>,
@@ -772,6 +794,7 @@ pub fn spawn_feed(
     initial: BTreeMap<Slot, Slot>,
     tip: Arc<AtomicU64>,
     fork_choice: Arc<Mutex<ForkChoice>>,
+    bridge: Arc<Bridge>,
     exit: Arc<AtomicBool>,
     fatal: Arc<AtomicBool>,
     exec_threads: usize,
@@ -791,6 +814,7 @@ pub fn spawn_feed(
                     initial,
                     tip,
                     fork_choice,
+                    bridge,
                     exit,
                     fatal,
                     exec_threads,
@@ -833,6 +857,7 @@ fn run(
     initial: BTreeMap<Slot, Slot>,
     tip: Arc<AtomicU64>,
     fork_choice: Arc<Mutex<ForkChoice>>,
+    bridge: Arc<Bridge>,
     exit: Arc<AtomicBool>,
     fatal: Arc<AtomicBool>,
     exec_threads: usize,
@@ -925,12 +950,14 @@ fn run(
     // cluster votes duplicate-confirm it, so bm never follows a dead/abandoned
     // branch. Seed it with the spool's (slot → parent) edges so the tree is whole
     // before the first selection.
+    let mut publish_seed: Vec<Slot> = Vec::new();
     {
         let mut guard = fork_choice.lock().unwrap();
         for (&slot, &parent) in &slots {
-            guard.insert(slot, parent);
+            publish_seed.extend(guard.insert(slot, parent));
         }
     }
+    publish_confirmed(&bridge, &publish_seed);
     let mut harvest = HarvestState::new(window.clone());
 
     // Drop any seeded slots at/below the snapshot slot + cap the buffer, then
@@ -952,6 +979,7 @@ fn run(
         &fork_choice,
         &mut harvest,
         &mut dag,
+        &bridge,
         &exit,
         &tip,
     ) {
@@ -1017,7 +1045,18 @@ fn run(
                     continue;
                 }
 
+                // The window completed this slot's FEC sets — the earliest
+                // lifecycle phase the bridge reports. Published before the
+                // buffer insert so subscribers see WindowComplete before any
+                // gate/commit phases for the same slot.
+                bridge.hub.publish(BridgeEvent::Slot(SlotEvent::with_parent(
+                    complete.slot,
+                    complete.parent_slot,
+                    SlotPhase::WindowComplete,
+                )));
+
                 let slot = complete.slot;
+                let mut newly_confirmed = Vec::new();
                 if let Some(parent_slot) = slots.get(&slot) {
                     if *parent_slot != complete.parent_slot {
                         tracing::error!(
@@ -1040,11 +1079,14 @@ fn run(
                     }
                 } else {
                     slots.insert(slot, complete.parent_slot);
-                    fork_choice
-                        .lock()
-                        .unwrap()
-                        .insert(slot, complete.parent_slot);
+                    newly_confirmed.extend(
+                        fork_choice
+                            .lock()
+                            .unwrap()
+                            .insert(slot, complete.parent_slot),
+                    );
                 }
+                publish_confirmed(&bridge, &newly_confirmed);
 
                 trim_slots(&mut slots, driver.current_slot(), &mut stats);
                 match replay_ready_slots(
@@ -1060,6 +1102,7 @@ fn run(
                     &fork_choice,
                     &mut harvest,
                     &mut dag,
+                    &bridge,
                     &exit,
                     &tip,
                 ) {
@@ -1111,7 +1154,8 @@ fn run(
                 break;
             }
             FeedEvent::Harvest(Ok(result)) => {
-                let elapsed_ns = harvest.apply_result(result, driver.current_slot(), &fork_choice);
+                let elapsed_ns =
+                    harvest.apply_result(result, driver.current_slot(), &fork_choice, &bridge);
                 stats.profile.harvest_votes_ns =
                     stats.profile.harvest_votes_ns.saturating_add(elapsed_ns);
                 match replay_ready_slots(
@@ -1127,6 +1171,7 @@ fn run(
                     &fork_choice,
                     &mut harvest,
                     &mut dag,
+                    &bridge,
                     &exit,
                     &tip,
                 ) {
@@ -1178,6 +1223,7 @@ fn run(
                     &fork_choice,
                     &mut harvest,
                     &mut dag,
+                    &bridge,
                     &exit,
                     &tip,
                 ) {
@@ -1231,6 +1277,7 @@ fn run(
                     &fork_choice,
                     &mut harvest,
                     &mut dag,
+                    &bridge,
                     &exit,
                     &tip,
                 ) {
@@ -1520,6 +1567,70 @@ fn finish_feed(
     }
 }
 
+/// Publish `ConfirmedGate` events for slots whose 52% latch just fired in
+/// fork choice and advance the view's confirmed tip (monotone max). Called
+/// only AFTER the fork-choice lock is released — publishing takes the hub's
+/// subscriber mutex and must never nest inside the gate's lock. Shared by the
+/// feed's harvest paths and `bin/bm`'s gossip vote listener (the two threads
+/// that observe the latch).
+pub fn publish_confirmed(bridge: &Bridge, newly_confirmed: &[Slot]) {
+    if newly_confirmed.is_empty() {
+        return;
+    }
+    bridge.view.advance_confirmed_slot(
+        newly_confirmed
+            .iter()
+            .copied()
+            .max()
+            .expect("non-empty slice"),
+    );
+    for &slot in newly_confirmed {
+        bridge.hub.publish(BridgeEvent::Slot(SlotEvent::new(
+            slot,
+            SlotPhase::ConfirmedGate,
+        )));
+    }
+}
+
+/// Publish a commit: view writes first (so a client that just saw the event
+/// reads a view that already includes the slot), then the events. bm commits
+/// ONLY a confirmed child and can never roll a commit back, so one commit is
+/// simultaneously the processed-frontier advance and the root advance — the
+/// `Committed` and `Rooted` phases fire together by construction.
+fn publish_commit(
+    bridge: &Bridge,
+    slot: Slot,
+    parent: Slot,
+    outcome: &SlotOutcome,
+    driver: &ReplayDriver,
+) {
+    let height = driver.block_height();
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(outcome.blockhash.as_ref());
+    bridge.view.set_committed_slot(slot);
+    bridge.view.set_root_slot(slot);
+    bridge.view.set_block_height(height);
+    bridge.view.set_capitalization(driver.capitalization());
+    // agave `last_valid_block_height = blockheight + MAX_PROCESSING_AGE`
+    // (bank.rs); `finalize_slot` has already advanced the height to this
+    // slot's own block height.
+    bridge.view.push_blockhash(BlockhashEntry {
+        hash,
+        slot,
+        last_valid_block_height: height.saturating_add(MAX_PROCESSING_AGE as u64),
+    });
+    bridge.hub.publish(BridgeEvent::Slot(SlotEvent::with_parent(
+        slot,
+        parent,
+        SlotPhase::Committed,
+    )));
+    bridge.hub.publish(BridgeEvent::Slot(SlotEvent::with_parent(
+        slot,
+        parent,
+        SlotPhase::Rooted,
+    )));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replay_ready_slots(
     slots: &mut BTreeMap<Slot, Slot>,
@@ -1534,6 +1645,7 @@ fn replay_ready_slots(
     fork_choice: &Mutex<ForkChoice>,
     harvest: &mut HarvestState,
     dag: &mut DagState,
+    bridge: &Bridge,
     exit: &AtomicBool,
     tip: &AtomicU64,
 ) -> Result<FeedControl, ReplayFeedError> {
@@ -1547,7 +1659,7 @@ fn replay_ready_slots(
         // off the feed thread; the first pass may wait, then the worker's result
         // wakes the feed immediately. The inline path remains the fallback if the
         // worker is unavailable or exits.
-        let harvest_ns = harvest.run_or_request(parent, window, slots, fork_choice);
+        let harvest_ns = harvest.run_or_request(parent, window, slots, fork_choice, bridge);
         stats.profile.harvest_votes_ns = stats.profile.harvest_votes_ns.saturating_add(harvest_ns);
         let slot = match next_action(fork_choice, slots, parent, |s| {
             driver.epoch_beyond_support(s)
@@ -1650,6 +1762,7 @@ fn replay_ready_slots(
             fc.set_root(slot);
             harvest.frontier_advanced(slot, &fc);
         }
+        publish_commit(bridge, slot, parent, &outcome, driver);
         stats.profile.housekeeping_ns = stats
             .profile
             .housekeeping_ns
@@ -1704,6 +1817,7 @@ fn harvest_votes_inline(
     window_slots: &[(Slot, Slot)],
     fork_choice: &Mutex<ForkChoice>,
     harvested: &mut HashSet<Slot>,
+    bridge: &Bridge,
 ) {
     // Re-link the window's buffered (slot → parent) edges into fork choice every
     // pass. `set_root` prunes the tree to the new root's subtree on each commit,
@@ -1713,10 +1827,11 @@ fn harvest_votes_inline(
     // propagating up to the frontier's child (`stake_voted_subtree` stays 0 and
     // the gate wedges). `insert` is idempotent, so re-linking the bounded window
     // each pass heals the tree as repair fills gaps, at negligible cost.
+    let mut newly_confirmed = Vec::new();
     {
         let mut fc = fork_choice.lock().unwrap();
         for &(slot, parent) in window_slots {
-            fc.insert(slot, parent);
+            newly_confirmed.extend(fc.insert(slot, parent));
         }
     }
 
@@ -1739,11 +1854,12 @@ fn harvest_votes_inline(
                             .map(|(voter, voted_slot, _hash)| (voter, voted_slot))
                     })
                     .collect();
-                let mut fc = fork_choice.lock().unwrap();
-                for (voter, voted_slot) in votes {
-                    fc.add_vote(voter, voted_slot);
+                {
+                    let mut fc = fork_choice.lock().unwrap();
+                    for (voter, voted_slot) in votes {
+                        newly_confirmed.extend(fc.add_vote(voter, voted_slot));
+                    }
                 }
-                drop(fc);
                 harvested.insert(slot);
             }
             // Not complete yet (or just pruned) — retry on a later pass.
@@ -1753,6 +1869,7 @@ fn harvest_votes_inline(
             }
         }
     }
+    publish_confirmed(bridge, &newly_confirmed);
 }
 
 /// Feed a finished slot's computed hash + harvested votes into the oracle. A
@@ -2050,6 +2167,7 @@ fn replay_slot(
         tx_count,
         profile,
         computed_hash,
+        blockhash: block_hash,
         votes,
         dag_job: Some(dag_job),
     })
@@ -3366,7 +3484,10 @@ mod tests {
             }],
             retryable: false,
         };
-        assert_eq!(harvest.apply_result(result, 101, &fc), 7);
+        assert_eq!(
+            harvest.apply_result(result, 101, &fc, &bridge_for_tests()),
+            7
+        );
         assert_eq!(fc.lock().unwrap().subtree_stake(102), 0);
         assert!(harvest.harvested.is_empty());
     }
@@ -3395,6 +3516,7 @@ mod tests {
             },
             100,
             &fc,
+            &bridge_for_tests(),
         );
         assert_eq!(fc.lock().unwrap().subtree_stake(101), 10);
         assert!(harvest.harvested.contains(&101));
@@ -3449,6 +3571,7 @@ mod tests {
             },
             101,
             &fc,
+            &bridge_for_tests(),
         );
         assert_eq!(fc.lock().unwrap().subtree_stake(102), 10);
         assert!(harvest.harvested.contains(&103));
@@ -3654,5 +3777,69 @@ mod tests {
         // hashes_per_tick = None (0) ⇒ agave skips the per-tick hash count check.
         let (entries, _) = tick_run(&Hash::default(), 64, 1);
         assert!(verify_ticks(2, 1, &entries, 64, None).is_ok());
+    }
+
+    fn bridge_for_tests() -> Arc<Bridge> {
+        Bridge::new()
+    }
+
+    #[test]
+    fn publish_confirmed_advances_tip_and_emits_gate_events() {
+        let bridge = bridge_for_tests();
+        assert_eq!(bridge.view.confirmed_slot(), 0);
+
+        publish_confirmed(&bridge, &[105, 103]);
+        assert_eq!(bridge.view.confirmed_slot(), 105);
+        let sub = bridge.hub.subscribe_default();
+        publish_confirmed(&bridge, &[104]);
+        // Every latch is an event; the tip is the monotone max.
+        assert_eq!(bridge.view.confirmed_slot(), 105);
+        assert_eq!(
+            sub.recv_timeout(Duration::from_millis(100)).unwrap(),
+            BridgeEvent::Slot(SlotEvent::new(104, SlotPhase::ConfirmedGate))
+        );
+
+        // Empty input is a no-op.
+        publish_confirmed(&bridge, &[]);
+        assert_eq!(bridge.view.confirmed_slot(), 105);
+    }
+
+    #[test]
+    fn publish_commit_updates_view_then_emits_committed_and_rooted() {
+        let (driver, _worker, _dir, _last) = replay_test_driver();
+        let bridge = bridge_for_tests();
+        let outcome = SlotOutcome {
+            entry_count: 1,
+            tx_count: 0,
+            profile: SlotProfile::default(),
+            computed_hash: Hash::new_unique(),
+            blockhash: Hash::new_unique(),
+            votes: Vec::new(),
+            dag_job: None,
+        };
+        let sub = bridge.hub.subscribe_default();
+        publish_commit(&bridge, 42, 41, &outcome, &driver);
+
+        let height = driver.block_height();
+        assert_eq!(bridge.view.committed_slot(), 42);
+        assert_eq!(bridge.view.root_slot(), 42);
+        assert_eq!(bridge.view.block_height(), height);
+        assert_eq!(bridge.view.capitalization(), driver.capitalization());
+        let entry = bridge.view.latest_blockhash().expect("pushed");
+        assert_eq!(entry.slot, 42);
+        assert_eq!(entry.last_valid_block_height, height + 150);
+        let mut expected_hash = [0u8; 32];
+        expected_hash.copy_from_slice(outcome.blockhash.as_ref());
+        assert_eq!(entry.hash, expected_hash);
+
+        assert_eq!(
+            sub.recv_timeout(Duration::from_millis(100)).unwrap(),
+            BridgeEvent::Slot(SlotEvent::with_parent(42, 41, SlotPhase::Committed))
+        );
+        assert_eq!(
+            sub.recv_timeout(Duration::from_millis(100)).unwrap(),
+            BridgeEvent::Slot(SlotEvent::with_parent(42, 41, SlotPhase::Rooted))
+        );
+        assert!(sub.recv_timeout(Duration::from_millis(50)).is_err());
     }
 }

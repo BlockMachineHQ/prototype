@@ -21,9 +21,10 @@
 //! Containment contract: plugin code must never call the threads-only
 //! substrate's sync helpers (`solana-net-utils` panics inside a runtime) or
 //! take substrate locks; replayer state arrives via crossbeam channels and
-//! lock-free view reads from the bridge. Not yet wired into `bin/bm` — until
-//! replay observer hooks land, the bridge hub is fed only by tests and
-//! diagnostics, so production subscriptions stay quiet.
+//! lock-free view reads from the bridge. Wired into `bin/bm` behind the
+//! opt-in `--stream-bind` flag: the replay feed publishes slot-lifecycle
+//! events and the view; the gossip vote listener publishes `ConfirmedGate`
+//! latches.
 
 mod runtime;
 mod server;
