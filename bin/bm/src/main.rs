@@ -438,7 +438,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Committed-account reads for the plugins: the store is
     // single-writer/many-reader, so plugin threads take only the same
     // store-internal shard reads SVM loads take — never driver/overlay locks.
-    // Reads reflect the last flushed slot, a bounded lag behind the frontier.
+    // Reads reflect the last flushed slot, lagging the frontier by the
+    // overlay's seal→flush backlog (normally about a slot, multiple under
+    // burst; monitored by `bm_overlay_flush_backlog`).
     assert!(
         bridge
             .install_accounts(Arc::new(StoreAccountReader {
@@ -852,9 +854,11 @@ fn may_persist_shutdown(
 /// call [`bm_bridge::AccountReader::get`] at request cadence: the store is
 /// single-writer/many-reader, so these reads take only the store-internal
 /// shard locks SVM loads already take (never driver/overlay/fork-choice
-/// locks) and reflect the last flushed slot — a bounded lag behind the
-/// committed frontier. A store read error is logged and surfaced to the
-/// query as an error (distinct from account absence).
+/// locks) and reflect the last flushed slot — the overlay's seal→flush
+/// backlog behind the committed frontier, normally about a slot but multiple
+/// slots under burst (monitored by `bm_overlay_flush_backlog`). A store read
+/// error is logged and surfaced to the query as an error (distinct from
+/// account absence).
 struct StoreAccountReader {
     store: Arc<AccountsStore>,
 }

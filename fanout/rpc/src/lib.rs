@@ -14,7 +14,9 @@
 //! `processed` and `finalized` are the same value (bm's single irreversible
 //! commit is both the frontier and the root — they arrive together);
 //! `getBlockHeight` and the blockhash ring are level-agnostic; account reads
-//! reflect the last flushed slot, a bounded lag behind the frontier.
+//! reflect the last flushed slot, lagging the frontier by the overlay's
+//! seal→flush backlog (normally about a slot, multiple under burst); a
+//! store read failure answers `-32603` rather than a missing account.
 //!
 //! Containment contract: plugin code must never call the threads-only
 //! substrate's sync helpers (`solana-net-utils` panics inside a runtime) or

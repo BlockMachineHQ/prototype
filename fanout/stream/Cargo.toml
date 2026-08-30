@@ -36,8 +36,10 @@ bs58 = { workspace = true }
 
 [build-dependencies]
 # tonic 0.14 split codegen: the Builder lives in tonic-prost-build (tonic-build
-# re-exports only the low-level CodeGenBuilder). Requires `protoc` on the host
-# PATH (local: homebrew 36.0). If a host lacks it, prost-build's vendored
-# feature resolves to the already-locked protobuf-src without adding lockfile
-# nodes.
+# re-exports only the low-level CodeGenBuilder). This build REQUIRES `protoc`
+# on the host (PATH or the PROTOC env var; local: homebrew 36.0) — nothing
+# enables prost-build's vendored feature for this build-dep, so there is no
+# protoc-less fallback. If a host ever needs one, the pinned agave pattern is
+# `storage-proto/build.rs` setting PROTOC=protobuf_src::protoc(), which would
+# be an explicit build-dependency decision, not a silent fallback.
 tonic-prost-build = "=0.14.6"
