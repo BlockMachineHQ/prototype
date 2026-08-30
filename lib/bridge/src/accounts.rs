@@ -6,10 +6,13 @@
 //! copy ([`BridgeAccount`]) — no mmap guard, no substrate lock, and no live
 //! reference into replay state crosses the bridge.
 //!
-//! Recency semantics: reads reflect the last **flushed** slot, which lags the
-//! committed frontier by the overlay's seal→flush pipeline (bounded to a slot
-//! in flight). The field set mirrors what bm's store persists for an account;
-//! anything the store does not keep is not invented here.
+//! Recency semantics: reads reflect the last **flushed** slot, which lags
+//! the committed frontier by the overlay's seal→flush backlog. The lag is
+//! normally about a slot in flight, but the backlog queue can span multiple
+//! slots when replay stages writes faster than the flush worker drains
+//! (monitored by `bm_overlay_flush_backlog`). The field set mirrors what
+//! bm's store persists for an account; anything the store does not keep is
+//! not invented here.
 
 /// An owned committed-account snapshot served across the bridge.
 #[derive(Debug, Clone, PartialEq, Eq)]
