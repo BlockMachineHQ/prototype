@@ -4,9 +4,13 @@
 # Common flows:
 #   make gate        # local release gate
 #   make run         # run bm locally (release, BM_FLAGS; logs to ~/.blockmachine/logs/)
+#   make stop        # signal bm directly, wait, verify its clean checkpoint
 # ─────────────────────────────────────────────────────────────────────
 
 .DEFAULT_GOAL := help
+
+# Recipes use bash features (PIPESTATUS in run); /bin/sh may be dash.
+SHELL := /bin/bash
 
 # ── Ingress hosts (bm-infra) ────────────────────────────────────────
 # A1: snapshot provider. F1: shred ingress — Jito fanout forwarded
@@ -57,7 +61,11 @@ BM_FLAGS ?= --fresh-snapshot \
 # Ad-hoc passthrough for run, e.g. EXTRA_FLAGS="--identity <path>"
 EXTRA_FLAGS ?=
 
-.PHONY: help all build run test clean fmt-check check clippy gate
+# stop: seconds to wait after one direct SIGINT before failing. Never
+# escalates — a checkpoint stop can legitimately take tens of seconds.
+STOP_TIMEOUT ?= 900
+
+.PHONY: help all build run stop test clean fmt-check check clippy gate
 
 help: ## show this help
 	@awk 'BEGIN { FS = ":.*## " } \
@@ -78,7 +86,58 @@ run: ## run bm (release, BM_FLAGS; tee to ~/.blockmachine/logs/bm-<stamp>.log)
 	@LOG=$(LOGS_DIR)/bm-$$(date -u +%Y%m%dT%H%M%SZ).log; \
 	echo "log: $$LOG"; \
 	cargo run -p bm --release --locked -- $(BM_FLAGS) $(EXTRA_FLAGS) 2>&1 | tee "$$LOG"; \
-	exit $${PIPESTATUS[0]}
+	st=$${PIPESTATUS[0]}; \
+	printf '[bm] exited status=%s\n' "$$st" | tee -a "$$LOG"; \
+	exit $$st
+
+# Checkpoint-safe stop, ported from the proven D1 `d1-stop` (69fca45): a
+# terminal Ctrl+C SIGINTs the whole `make run` foreground group (make,
+# cargo, tee), so bm is torn down with the pipeline or drains with its
+# output lost and no checkpoint is published. This target signals ONLY
+# the bm process whose /proc/<pid>/exe is exactly this checkout's binary,
+# once, then waits without escalation and verifies the clean checkpoint.
+# Stop bm before rebuilding: a replaced binary no longer matches exactly
+# and this target refuses to signal it.
+stop: ## signal bm directly (one SIGINT), wait, verify its clean checkpoint
+	@set -u; \
+	[ -d /proc ] || { echo "ERROR: make stop requires /proc (Linux host)"; exit 1; }; \
+	BIN=$(CURDIR)/target/release/bm; \
+	pid=; matches=0; \
+	for proc in /proc/[0-9]*; do \
+	  [ "$$(readlink -f "$$proc/exe" 2>/dev/null)" = "$$BIN" ] || continue; \
+	  pid=$${proc##*/}; matches=$$((matches + 1)); \
+	done; \
+	if [ "$$matches" -eq 0 ]; then \
+	  echo "no bm process for $$BIN — nothing to stop"; \
+	  pgrep -x bm >/dev/null 2>&1 && { echo "WARNING: a different bm process exists:"; pgrep -ax bm; }; \
+	  exit 0; \
+	fi; \
+	if [ "$$matches" -ne 1 ]; then echo "ERROR: found $$matches processes using $$BIN; refusing to signal"; exit 1; fi; \
+	LOG=$$(ls -t $(LOGS_DIR)/*.log 2>/dev/null | head -n 1); \
+	[ -n "$$LOG" ] || { echo "ERROR: no run log under $(LOGS_DIR); refusing to signal"; exit 1; }; \
+	kill -INT "$$pid"; \
+	echo "sent SIGINT directly to bm pid=$$pid; waiting up to $(STOP_TIMEOUT)s"; \
+	elapsed=0; \
+	while kill -0 "$$pid" 2>/dev/null; do \
+	  if [ "$$elapsed" -ge "$(STOP_TIMEOUT)" ]; then \
+	    echo "ERROR: bm is still running after $(STOP_TIMEOUT)s; no additional signal sent"; exit 124; \
+	  fi; \
+	  sleep 1; elapsed=$$((elapsed + 1)); \
+	done; \
+	exit_line=; log_wait=0; \
+	while [ "$$log_wait" -lt 10 ]; do \
+	  exit_line=$$(grep -a "\[bm\] exited status=" "$$LOG" | tail -n 1); \
+	  [ -n "$$exit_line" ] && break; \
+	  sleep 1; log_wait=$$((log_wait + 1)); \
+	done; \
+	case "$$exit_line" in *"[bm] exited status=0"*) ;; *) echo "ERROR: missing successful bm exit in $$LOG"; exit 1;; esac; \
+	db=$(LEDGER_DIR)/extracted/db; \
+	[ -s "$$db/state.bin" ] || { echo "ERROR: missing shutdown checkpoint $$db/state.bin"; exit 1; }; \
+	[ -s "$$db/meta/resume_checkpoint" ] || { echo "ERROR: missing resume marker $$db/meta/resume_checkpoint"; exit 1; }; \
+	[ ! -e "$$db/delta/dirty" ] || { echo "ERROR: dirty marker remains at $$db/delta/dirty"; exit 1; }; \
+	[ ! -e "$$db/state.bin.tmp" ] || { echo "ERROR: temporary checkpoint remains at $$db/state.bin.tmp"; exit 1; }; \
+	echo "$$exit_line"; \
+	echo "clean checkpoint verified: $$db/state.bin"
 
 test: ## cargo test (release, locked)
 	ulimit -n 65536 && cargo test --workspace --release --locked

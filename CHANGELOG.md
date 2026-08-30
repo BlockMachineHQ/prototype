@@ -12,6 +12,16 @@ commit can be pinned.
 
 ## 2026-08-31
 
+- **Restored a checkpoint-safe stop path with `make stop`** — ported the
+  proven D1 `d1-stop` (`69fca45`) into the local operator Makefile after a
+  terminal Ctrl+C on `make run` again tore down the `cargo | tee` pipeline
+  without publishing a checkpoint (`31d0018` had dropped the stop wrapper).
+  `make run` now records `[bm] exited status=` in the tee'd log; `make stop`
+  matches this checkout's exact `/proc/<pid>/exe` binary, sends one direct
+  `SIGINT`, waits up to `STOP_TIMEOUT` (900 s default) without escalation,
+  and verifies exit zero plus `state.bin`, `meta/resume_checkpoint`, no
+  `delta/dirty`, and no `state.bin.tmp` under `LEDGER_DIR/extracted/db` →
+  [Makefile](Makefile).
 - **Enabled the API plugins by default in `make run` and opened their ports in
   the D1 firewall source** — the operator Makefile now passes
   `--rpc-bind`/`--stream-bind` on `0.0.0.0:8100/:8101` (overridable via
