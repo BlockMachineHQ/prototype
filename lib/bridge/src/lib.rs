@@ -33,7 +33,7 @@ pub mod event;
 pub mod hub;
 pub mod view;
 
-pub use crate::accounts::{AccountReader, BridgeAccount};
+pub use crate::accounts::{AccountReadError, AccountReader, BridgeAccount};
 pub use crate::event::{BridgeEvent, SlotEvent, SlotPhase};
 pub use crate::hub::{BridgeHub, RecvTimeoutError, Subscription};
 pub use crate::view::{BlockhashEntry, BridgeView};
@@ -90,9 +90,14 @@ impl Bridge {
         self.accounts.set(reader)
     }
 
-    /// The committed account at `pubkey`, or `None` when absent, deleted, or
-    /// (fail-closed) no reader installed.
-    pub fn account(&self, pubkey: &[u8; 32]) -> Option<BridgeAccount> {
-        self.accounts.get()?.get(pubkey)
+    /// The committed account at `pubkey`: `Ok(None)` when absent, deleted,
+    /// or (fail-closed) no reader installed; `Err` when the installed
+    /// reader's store read failed — surfaced by the query surface rather
+    /// than conflated with absence.
+    pub fn account(&self, pubkey: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {
+        match self.accounts.get() {
+            Some(reader) => reader.get(pubkey),
+            None => Ok(None),
+        }
     }
 }
