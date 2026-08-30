@@ -22,6 +22,10 @@ GOSSIP_HOST  ?= 0.0.0.0:8002
 REPAIR_PORT  ?= 9001
 JITO_BIND    ?= 0.0.0.0:8001
 METRICS_BIND ?= 0.0.0.0:9100
+# API plugins: JSON-RPC on :8100, Yellowstone gRPC on :8101. Bound to all
+# interfaces so the nftables 8100/8101 rules can reach them.
+RPC_BIND     ?= 0.0.0.0:8100
+STREAM_BIND  ?= 0.0.0.0:8101
 
 # ── Resource envelope (halved 2026-08-16 observed-safe profile) ─────
 SHRED_RAM_SLOTS  ?= 2048
@@ -45,6 +49,8 @@ BM_FLAGS ?= --fresh-snapshot \
 	--jito-bind $(JITO_BIND) \
 	--repair-port $(REPAIR_PORT) \
 	--metrics-bind $(METRICS_BIND) \
+	--rpc-bind $(RPC_BIND) \
+	--stream-bind $(STREAM_BIND) \
 	--shred-ram-slots $(SHRED_RAM_SLOTS) \
 	--shred-ram-bytes $(SHRED_RAM_BYTES) \
 	--read-cache-bytes $(READ_CACHE_BYTES)
