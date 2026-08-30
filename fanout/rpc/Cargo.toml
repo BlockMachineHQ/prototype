@@ -1,0 +1,25 @@
+[package]
+name = "bm-plugin-rpc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# Plugin-edge serving stack for the bm-bridge query layer. Every crate below is
+# already resolved transitively in Cargo.lock via the Agave 4.2.1 stack; these
+# `=` pins resolve to those existing entries and must add no lockfile nodes
+# (verify with `git diff Cargo.lock`). The tokio runtime built here is private
+# to this plugin's dedicated OS thread (src/runtime.rs) and never escapes to
+# callers — the bm substrate itself stays threads-only (see the no-tokio note
+# in bin/bm/src/main.rs).
+tokio = { version = "=1.53.1", features = ["rt-multi-thread", "net", "time", "macros"] }
+# axum is stripped to http1+tokio: the default `json` feature would add
+# serde_path_to_error as a new Cargo.lock node. Response bodies are serialized
+# directly with the already-locked serde_json instead.
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+serde = { workspace = true }
+serde_json = "=1.0.151"
+tracing = { workspace = true }
+
+[dev-dependencies]
+serde_json = "=1.0.151"
+ureq = { workspace = true }

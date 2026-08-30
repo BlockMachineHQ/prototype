@@ -1,0 +1,43 @@
+[package]
+name = "bm-stream"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# The bridge this plugin connects to: slot-lifecycle event subscriptions
+# (bounded crossbeam receiver) + lock-free query view. Sync-only, threads-only;
+# this crate's async runtime never crosses back into the substrate.
+bm-bridge = { workspace = true }
+# Base58 encoding of blockhash bytes for GetLatestBlockhash /
+# IsBlockhashValid. Already pinned in the workspace (snapshot discovery uses
+# it); resolves to the existing lockfile node.
+bs58 = { workspace = true }
+# Plugin-edge gRPC serving stack for the bm-bridge streaming layer. Every crate
+# below is already resolved transitively in Cargo.lock via the Agave 4.2.1
+# stack; these `=` pins resolve to those existing entries and must add no
+# lockfile nodes (verify with `git diff Cargo.lock`). The tokio runtime built
+# here is private to this plugin's dedicated OS thread (src/runtime.rs) and
+# never escapes to callers — the bm substrate itself stays threads-only (see
+# the no-tokio note in bin/bm/src/main.rs).
+tokio = { version = "=1.53.1", features = ["rt-multi-thread", "net", "time", "macros"] }
+tonic = "=0.14.6"
+tonic-prost = "=0.14.6"
+prost = "=0.14.4"
+# Well-known types (google.protobuf.Timestamp) referenced by the generated
+# geyser code. Already resolved in Cargo.lock via the agave stack; this `=`
+# pin resolves to that existing entry and must add no lockfile nodes.
+prost-types = "=0.14.4"
+tokio-stream = "=0.1.19"
+tracing = { workspace = true }
+
+[dev-dependencies]
+tonic = "=0.14.6"
+bs58 = { workspace = true }
+
+[build-dependencies]
+# tonic 0.14 split codegen: the Builder lives in tonic-prost-build (tonic-build
+# re-exports only the low-level CodeGenBuilder). Requires `protoc` on the host
+# PATH (local: homebrew 36.0). If a host lacks it, prost-build's vendored
+# feature resolves to the already-locked protobuf-src without adding lockfile
+# nodes.
+tonic-prost-build = "=0.14.6"

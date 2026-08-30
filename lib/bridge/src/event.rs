@@ -1,0 +1,103 @@
+//! bm-neutral replayer event vocabulary.
+//!
+//! These are the events the substrate can emit today without new retention
+//! machinery: slot lifecycle phases observed around the replay commit
+//! sequence (`lib/replay/src/feed.rs`). Richer updates (accounts,
+//! transactions, blocks, entries) require replay recording/retention that bm
+//! deliberately does not have yet and stay out of the enum until a data
+//! source exists. Wire-vocabulary mapping (Yellowstone `SlotStatus`, JSON-RPC
+//! notifications) is the plugins' job.
+
+use std::fmt;
+
+/// Observed lifecycle phase of a slot on bm's side of the bridge.
+///
+/// Neutral names describe what bm actually observed; the stream plugin maps
+/// them to Yellowstone statuses as:
+///
+/// | bm phase | Yellowstone `SlotStatus` |
+/// |---|---|
+/// | [`WindowComplete`] | `SLOT_COMPLETED` |
+/// | [`Committed`] | `SLOT_PROCESSED` |
+/// | [`ConfirmedGate`] | `SLOT_CONFIRMED` |
+/// | [`Rooted`] | `SLOT_FINALIZED` |
+///
+/// `ConfirmedGate` is bm's local 52% duplicate-confirmation gate, which is
+/// explicitly **not** Solana's `confirmed` commitment (see `CLAUDE.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SlotPhase {
+    /// The shred window completed the slot's FEC sets (decode-complete).
+    WindowComplete,
+    /// bm replayed the slot and advanced its committed frontier.
+    Committed,
+    /// The slot cleared bm's 52% duplicate-confirmation gate.
+    ConfirmedGate,
+    /// The slot became bm's root (all its descendants' commits imply it).
+    Rooted,
+}
+
+/// A slot-lifecycle event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SlotEvent {
+    pub slot: u64,
+    /// Parent slot when bm knows it from the completed data set.
+    pub parent: Option<u64>,
+    pub phase: SlotPhase,
+}
+
+impl SlotEvent {
+    pub fn new(slot: u64, phase: SlotPhase) -> Self {
+        Self {
+            slot,
+            parent: None,
+            phase,
+        }
+    }
+
+    pub fn with_parent(slot: u64, parent: u64, phase: SlotPhase) -> Self {
+        Self {
+            slot,
+            parent: Some(parent),
+            phase,
+        }
+    }
+}
+
+/// Everything the bridge can broadcast today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BridgeEvent {
+    /// Slot lifecycle phase change.
+    Slot(SlotEvent),
+}
+
+impl fmt::Display for SlotPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SlotPhase::WindowComplete => "window-complete",
+            SlotPhase::Committed => "committed",
+            SlotPhase::ConfirmedGate => "confirmed-gate",
+            SlotPhase::Rooted => "rooted",
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_event_constructors() {
+        let bare = SlotEvent::new(7, SlotPhase::Committed);
+        assert_eq!(bare.slot, 7);
+        assert_eq!(bare.parent, None);
+
+        let parented = SlotEvent::with_parent(8, 7, SlotPhase::Rooted);
+        assert_eq!(parented.parent, Some(7));
+    }
+
+    #[test]
+    fn phase_display_is_neutral() {
+        assert_eq!(SlotPhase::WindowComplete.to_string(), "window-complete");
+        assert_eq!(SlotPhase::ConfirmedGate.to_string(), "confirmed-gate");
+    }
+}

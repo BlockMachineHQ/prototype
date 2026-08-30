@@ -1,12 +1,16 @@
 [workspace]
 resolver = "2"
-members = [ "bin/*", "lib/*" ]
+members = [ "bin/*", "lib/*", "fanout/*" ]
 package.version = "0.1.0"
 package.edition = "2024"
 
 [workspace.dependencies]
 bm-gossip = { path = "lib/gossip" }
 bm-metrics = { path = "lib/metrics" }
+# Sync-only bridge between the replayer substrate and the API plugins
+# (fanout/rpc, fanout/stream): bounded evict-on-overflow event bus + lock-free
+# query view. Threads-only; plugins get crossbeam ends and atomic reads.
+bm-bridge = { path = "lib/bridge" }
 bm-shred = { path = "lib/shred" }
 bm-snapshot = { path = "lib/snapshot" }
 # Persistent mmap account store: an immutable snapshot append-vec base (built by
