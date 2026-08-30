@@ -17,11 +17,15 @@ default = ["jemalloc"]
 jemalloc = ["dep:jemallocator"]
 
 [dependencies]
+bm-bridge = { workspace = true }
 bm-gossip = { workspace = true }
 bm-metrics = { workspace = true }
+bm-plugin-rpc = { workspace = true }
 bm-replay = { workspace = true }
 bm-shred = { workspace = true }
 bm-snapshot = { workspace = true }
+bm-store = { workspace = true }
+bm-stream = { workspace = true }
 
 # AccountSharedData is what the leader schedule consumes (the manifest's frozen
 # vote accounts). Clock + EpochSchedule are bincode-deserialized straight from

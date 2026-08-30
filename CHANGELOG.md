@@ -28,6 +28,25 @@ commit can be pinned.
 
 ## 2026-08-30
 
+- **Wired the bridge into the replayer substrate and spawned the API plugins**
+  — `fork_choice::add_vote/insert` now return slots whose 52% latch fired
+  (published as `ConfirmedGate` after the gate lock is released, from both the
+  feed's harvest paths and the gossip vote listener; the view's confirmed tip
+  advances monotonically via `fetch_max`), the feed publishes
+  `WindowComplete` on completion dequeue, `Committed`+`Rooted` plus every view
+  write (slots, height, capitalization, blockhash ring with agave
+  `height + MAX_PROCESSING_AGE` validity) at the commit sequence, `bin/bm`
+  seeds the view from the driver at startup, installs a committed-account
+  reader over the mmap store (single-writer/many-reader; reads lag the
+  frontier by the flush pipeline), and spawns both plugins behind opt-in
+  `--rpc-bind`/`--stream-bind` flags (bare flags default to loopback
+  `:8100`/`:8101`). `bm-plugin-rpc` grew the bridge-backed method table
+  (`getSlot`/`getBlockHeight`/`getLatestBlockhash`/`isBlockhashValid`/
+  `getAccountInfo`/`getBalance`); documented deviations: `confirmed` names
+  bm's 52% gate, processed == finalized (single irreversible commit), account
+  reads are flush-lagged. Cargo.lock additions are workspace-internal edges
+  only. Local gate: fmt/check/clippy/test green across the workspace
+  (326 tests) → [bridge](lib/bridge/src/lib.rs), [feed](lib/replay/src/feed.rs).
 - **Landed the `bm-bridge` surface and connected `bm-stream` to it** —
   `lib/bridge` is now the sync-only event bus (bm-neutral slot phases,
   bounded per-subscriber channels with evict-on-overflow, never blocking the

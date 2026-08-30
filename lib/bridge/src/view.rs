@@ -74,6 +74,14 @@ impl BridgeView {
         self.confirmed_slot.store(slot, Ordering::Relaxed);
     }
 
+    /// Monotone confirmed-tip advance: the maximum of the current and offered
+    /// values. The gate latch fires on both the feed's harvest path and the
+    /// gossip vote-listener thread, so unlike the single-writer setters this
+    /// must be a compare-and-swap style update rather than a plain store.
+    pub fn advance_confirmed_slot(&self, slot: u64) {
+        self.confirmed_slot.fetch_max(slot, Ordering::Relaxed);
+    }
+
     pub fn set_root_slot(&self, slot: u64) {
         self.root_slot.store(slot, Ordering::Relaxed);
     }

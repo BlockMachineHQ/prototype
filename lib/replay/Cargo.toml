@@ -6,6 +6,9 @@ edition.workspace = true
 [dependencies]
 bm-shred = { workspace = true }
 bm-store = { workspace = true }
+# Bridge the feed publishes slot-lifecycle events + view state into (the API
+# plugins' only substrate surface). Sync-only, threads-only.
+bm-bridge = { workspace = true }
 
 agave-feature-set = { workspace = true }
 agave-precompiles = { workspace = true }
