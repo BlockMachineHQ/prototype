@@ -12,6 +12,13 @@ commit can be pinned.
 
 ## 2026-08-31
 
+- **Enabled the API plugins by default in `make run` and opened their ports in
+  the D1 firewall source** — the operator Makefile now passes
+  `--rpc-bind`/`--stream-bind` on `0.0.0.0:8100/:8101` (overridable via
+  `RPC_BIND`/`STREAM_BIND`), and `ops/d1/nftables.conf` accepts TCP 8100/8101
+  from any source. CLI bare-flag loopback defaults are unchanged; applying the
+  ruleset on D1 remains a separately approved firewall action →
+  [Makefile](Makefile), [nftables.conf](ops/d1/nftables.conf).
 - **Grafana dashboard v17 lands the metrics-audit fixes** — a full audit
   verified all 173 emitted metrics are cataloged, described, and type-consistent
   with the dashboard referencing them verbatim; v17 then fixes the always-empty
