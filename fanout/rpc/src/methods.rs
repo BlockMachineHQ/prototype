@@ -17,6 +17,10 @@
 //! first parameter is an address or hash (`getAccountInfo`, `getBalance`,
 //! `isBlockhashValid`) also accept Agave's positional wire form
 //! `["<base58>", { ...config }]` — what solana-cli and Agave clients send.
+//! `getAccountInfo` serves `base64` and `base64+zstd` (Agave's level-0
+//! stream, plain-base64 fallback on compression failure); every other
+//! encoding is invalid params. An absent encoding means base64 — a
+//! documented deviation, as Agave defaults to the legacy base58 `Binary`.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -150,11 +154,54 @@ fn pubkey_field(params: &Option<Value>, field: &str) -> Result<[u8; 32], RpcErro
         .map_err(|_| RpcError::invalid_params(format!("`{field}` must decode to 32 bytes")))
 }
 
-fn account_value(account: &BridgeAccount) -> Value {
+/// Account-data encoding for `getAccountInfo`, restricted to the Agave
+/// `UiAccountEncoding` surface bm actually serves. Absent means base64 — a
+/// documented deviation: Agave defaults to the legacy base58 `Binary`
+/// encoding with a 128-byte cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Base64,
+    Base64Zstd,
+}
+
+impl Encoding {
+    fn parse(value: &Value) -> Result<Self, RpcError> {
+        match value.as_str() {
+            Some("base64") => Ok(Encoding::Base64),
+            Some("base64+zstd") => Ok(Encoding::Base64Zstd),
+            other => Err(RpcError::invalid_params(format!(
+                "unsupported encoding {other:?}: only base64 and base64+zstd are served"
+            ))),
+        }
+    }
+
+    /// Encode `data` per Agave's `encode_ui_account`: `base64+zstd` uses the
+    /// same level-0 stream and falls back to plain base64 on compression
+    /// failure, keeping the tag the client should decode with.
+    fn encode(self, data: &[u8]) -> (String, &'static str) {
+        match self {
+            Encoding::Base64 => (BASE64.encode(data), "base64"),
+            Encoding::Base64Zstd => match zstd::stream::encode_all(data, 0) {
+                Ok(compressed) => (BASE64.encode(compressed), "base64+zstd"),
+                Err(_) => (BASE64.encode(data), "base64"),
+            },
+        }
+    }
+}
+
+fn encoding_of(config: &Value) -> Result<Encoding, RpcError> {
+    match config.get("encoding") {
+        None | Some(Value::Null) => Ok(Encoding::Base64),
+        Some(value) => Encoding::parse(value),
+    }
+}
+
+fn account_value(account: &BridgeAccount, encoding: Encoding) -> Value {
+    let (data, tag) = encoding.encode(&account.data);
     json!({
         "lamports": account.lamports,
         "owner": bs58::encode(account.owner).into_string(),
-        "data": [BASE64.encode(&account.data), "base64"],
+        "data": [data, tag],
         "executable": account.executable,
         "rentEpoch": account.rent_epoch,
         "space": account.data.len(),
@@ -234,23 +281,17 @@ pub(crate) fn dispatch(request: Request, bridge: &Bridge) -> Response {
         }
         "getAccountInfo" => {
             let (_, config) = value_and_config(params, "pubkey");
-            if let Some(encoding) = config.get("encoding").and_then(Value::as_str)
-                && encoding != "base64"
-            {
-                return Response::error(
-                    id,
-                    RpcError::invalid_params(format!(
-                        "unsupported encoding {encoding:?}: only base64 is served"
-                    )),
-                );
-            }
+            let encoding = match encoding_of(config) {
+                Ok(encoding) => encoding,
+                Err(error) => return Response::error(id, error),
+            };
             match pubkey_field(params, "pubkey") {
                 Ok(pubkey) => match bridge.account(&pubkey) {
                     Ok(account) => Response::ok(
                         id,
                         json!({
                             "context": { "slot": bridge.view.committed_slot() },
-                            "value": account.as_ref().map(account_value),
+                            "value": account.as_ref().map(|account| account_value(account, encoding)),
                         }),
                     ),
                     Err(error) => Response::error(
@@ -558,6 +599,53 @@ mod tests {
             error_code(request("isBlockhashValid", Some(json!(["!!!"]))), &bridge,),
             -32602
         );
+    }
+
+    #[test]
+    fn account_info_serves_base64_zstd() {
+        // solana-cli 4.x clients request `base64+zstd` by default: the payload
+        // must be a zstd frame of the account data, tagged exactly as Agave
+        // tags it, with `space` still the uncompressed length.
+        let bridge = populated_bridge();
+        let pubkey = bs58::encode([1; 32]).into_string();
+
+        let positional = result(
+            request(
+                "getAccountInfo",
+                Some(json!([pubkey, { "encoding": "base64+zstd" }])),
+            ),
+            &bridge,
+        );
+        let named = result(
+            request(
+                "getAccountInfo",
+                Some(json!([{ "pubkey": pubkey, "encoding": "base64+zstd" }])),
+            ),
+            &bridge,
+        );
+        for info in [positional, named] {
+            assert_eq!(info["value"]["data"][1], json!("base64+zstd"));
+            assert_eq!(info["value"]["space"], json!(4));
+            let decoded = BASE64
+                .decode(info["value"]["data"][0].as_str().unwrap())
+                .unwrap();
+            let data = zstd::stream::decode_all(decoded.as_slice()).unwrap();
+            assert_eq!(data, vec![1, 2, 3, 4]);
+        }
+
+        // Other Agave encodings stay rejected: bm has no base58/json parsers.
+        for encoding in ["base58", "jsonParsed", "binary"] {
+            assert_eq!(
+                error_code(
+                    request(
+                        "getAccountInfo",
+                        Some(json!([pubkey, { "encoding": encoding }])),
+                    ),
+                    &bridge,
+                ),
+                -32602
+            );
+        }
     }
 
     #[test]

@@ -12,8 +12,14 @@ bm-bridge = { workspace = true }
 # (snapshot discovery uses it); resolves to the existing lockfile node.
 bs58 = { workspace = true }
 # Base64 account-data encoding for getAccountInfo. Already resolved in
-# Cargo.lock transitively (0.22.1); this `=` pin adds no lockfile nodes.
+# Cargo.lock transitively (0.22.1); this `=` pin adds no lockfile nodes
+# (verify with `git diff Cargo.lock`).
 base64 = "=0.22.1"
+# Zstd compression for Agave's `base64+zstd` account-data encoding, which
+# solana-cli 4.x clients send by default. Already resolved transitively in
+# Cargo.lock via the Agave 4.2.1 stack (0.13.3); this `=` pin must add no
+# lockfile nodes (verify with `git diff Cargo.lock`).
+zstd = "=0.13.3"
 # Plugin-edge serving stack for the bm-bridge query layer. Every crate below is
 # already resolved transitively in Cargo.lock via the Agave 4.2.1 stack; these
 # `=` pins resolve to those existing entries and must add no lockfile nodes

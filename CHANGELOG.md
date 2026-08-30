@@ -12,6 +12,18 @@ commit can be pinned.
 
 ## 2026-08-31
 
+- **Served Agave's `base64+zstd` account encoding** — solana-cli 4.x clients
+  request `base64+zstd` by default for `getAccountInfo`, so after the
+  positional-params fix `solana account` advanced to
+  `-32602 unsupported encoding "base64+zstd"`. The method now accepts
+  `base64` and `base64+zstd`: the zstd form mirrors the pinned Agave
+  `encode_ui_account` (level-0 stream, base64 frame, plain-base64 fallback on
+  compression failure) with `space` kept at the uncompressed length; every
+  other encoding stays `-32602`. Absent encoding still means base64 — a
+  documented deviation from Agave's legacy base58 `Binary` default. `zstd`
+  is pinned `=0.13.3`, already locked via the Agave stack (no new lockfile
+  nodes). Local gate: fmt/clippy/test green for bm-plugin-rpc →
+  [methods](fanout/rpc/src/methods.rs).
 - **Accepted Agave's positional wire form for address/hash RPC params** —
   `getAccountInfo`/`getBalance`/`isBlockhashValid` parsed only the named form
   (`[{"pubkey": ...}]`), but solana-cli and Agave clients send
