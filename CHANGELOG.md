@@ -26,6 +26,37 @@ commit can be pinned.
   harvested votes). Dashboard v16 was never changelogged; no Rust changes →
   [dashboard](ops/grafana/bm-dashboard.json).
 
+## 2026-08-30
+
+- **Landed the `bm-bridge` surface and connected `bm-stream` to it** —
+  `lib/bridge` is now the sync-only event bus (bm-neutral slot phases,
+  bounded per-subscriber channels with evict-on-overflow, never blocking the
+  replay path) plus a lock-free query view (committed/confirmed/root slots,
+  block height, capitalization, bounded recent-blockhash ring);
+  `fanout/stream` takes `Arc<Bridge>`: `Subscribe` serves slots-only filters
+  via a crossbeam→tokio forwarder (`interslot_updates` selects all phases vs
+  confirmed-gate/rooted), `GetSlot`/`GetBlockHeight`/`GetLatestBlockhash`/
+  `IsBlockhashValid`/`Ping`/`GetVersion` read the view, and everything
+  without a source (deshred, replay-info, non-slot filters, `from_slot`)
+  fails closed; no `lib/replay` observer hooks or `bin/bm` wiring yet, so
+  production subscriptions stay quiet → [bridge](lib/bridge/src/lib.rs).
+- **Scaffolded the two bm-bridge API plugins** — `fanout/rpc` (`bm-plugin-rpc`,
+  JSON-RPC 2.0 over axum HTTP: `getHealth`/`getVersion` stubs) and
+  `fanout/stream` (`bm-stream`, the Yellowstone `geyser.Geyser` gRPC contract
+  — bidirectional `Subscribe`/`SubscribeDeshred` subscription streams plus the
+  unary `SubscribeReplayInfo`, `Ping`, `GetLatestBlockhash`, `GetBlockHeight`,
+  `GetSlot`, `IsBlockhashValid`, and `GetVersion` methods, with every RPC
+  refusing until the bridge lands; the geyser proto plus a vendored
+  `solana-storage.proto` copied from the pinned agave rev are compiled by the
+  build script). Both run
+  tokio on a private per-plugin OS thread with a bounded-grace Drop-shutdown;
+  dependency pins resolve to existing Cargo.lock entries (the only lock
+  additions are the new workspace members; axum runs without its `json`
+  feature to avoid a new `serde_path_to_error` node). Also gave the empty
+  `lib/bridge` a minimal manifest so the workspace parses again, and added
+  `fanout/*` to workspace members. Local gate: build + smoke tests + clippy
+  clean for both plugins,   `cargo check -p bm` green.
+
 ## 2026-08-28
 
 - **The operator Makefile is local-only** — every D1 target and variable was

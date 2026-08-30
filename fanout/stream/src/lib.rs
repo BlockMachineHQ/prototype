@@ -1,0 +1,59 @@
+//! Yellowstone-shaped gRPC plugin for the bm bridge.
+//!
+//! This crate is the wire-in point between the bm replayer's streaming and
+//! query surfaces (`lib/bridge`) and gRPC clients. A dedicated plugin thread
+//! owns a private tokio runtime (see [`runtime`]) and serves the Yellowstone
+//! `geyser.Geyser` contract (`proto/geyser.proto`, plus its vendored
+//! `solana-storage.proto` dependency).
+//!
+//! Connection to the bridge: [`spawn`] takes the shared `Arc<Bridge>` handle.
+//! `Subscribe` serves **slot filters only** — each subscription gets a
+//! bounded crossbeam receiver from the bridge hub and a `spawn_blocking`
+//! forwarder hands events to the async response stream; every other filter
+//! kind is refused until bm has a retention source. The unary methods
+//! (`GetSlot`, `GetBlockHeight`, `GetLatestBlockhash`, `IsBlockhashValid`,
+//! `Ping`, `GetVersion`) read the bridge's lock-free query view.
+//! `SubscribeDeshred` and `SubscribeReplayInfo` stay refused (no data
+//! source). Slot phases map bm-neutral bridge vocabulary to Yellowstone
+//! statuses; bm's 52% gate (`CONFIRMED`) is not Solana's `confirmed`
+//! commitment.
+//!
+//! Containment contract: plugin code must never call the threads-only
+//! substrate's sync helpers (`solana-net-utils` panics inside a runtime) or
+//! take substrate locks; replayer state arrives via crossbeam channels and
+//! lock-free view reads from the bridge. Not yet wired into `bin/bm` — until
+//! replay observer hooks land, the bridge hub is fed only by tests and
+//! diagnostics, so production subscriptions stay quiet.
+
+mod runtime;
+mod server;
+mod service;
+
+/// Generated `geyser` contract types (plus the vendored `solana.storage`
+/// messages they reference). Public so integration tests, health checks, and
+/// future `bin/bm` wiring can use the client and update types.
+pub mod proto;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use bm_bridge::Bridge;
+
+pub use crate::runtime::PluginHandle;
+
+/// Spawn the gRPC streaming plugin server bound to `bind`, connected to
+/// `bridge`.
+///
+/// Binds synchronously (so `:0` ports resolve via [`PluginHandle::local_addr`])
+/// and serves on a dedicated plugin thread until `exit` is set or the returned
+/// handle is dropped.
+pub fn spawn(
+    bind: SocketAddr,
+    exit: Arc<AtomicBool>,
+    bridge: Arc<Bridge>,
+) -> std::io::Result<PluginHandle> {
+    let listener = std::net::TcpListener::bind(bind)?;
+    let addr = listener.local_addr()?;
+    runtime::spawn_server("bm-stream", listener, addr, exit, bridge, server::serve)
+}

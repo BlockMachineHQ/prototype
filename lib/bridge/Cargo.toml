@@ -1,0 +1,10 @@
+[package]
+name = "bm-bridge"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# Sync-only event-bus substrate: per-subscriber bounded channels (evict on
+# overflow, never block the replay hot path). Already resolved in Cargo.lock
+# by the shred/replay stack; this workspace pin must add no lockfile nodes.
+crossbeam-channel = { workspace = true }

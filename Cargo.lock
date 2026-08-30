@@ -798,6 +798,8 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "itoa",
  "matchit",
  "memchr",
@@ -806,6 +808,7 @@ dependencies = [
  "pin-project-lite",
  "serde_core",
  "sync_wrapper",
+ "tokio",
  "tower",
  "tower-layer",
  "tower-service",
@@ -1131,6 +1134,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bm-bridge"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+]
+
+[[package]]
 name = "bm-gossip"
 version = "0.1.0"
 dependencies = [
@@ -1148,6 +1158,18 @@ version = "0.1.0"
 dependencies = [
  "metrics",
  "tracing",
+]
+
+[[package]]
+name = "bm-plugin-rpc"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "ureq",
 ]
 
 [[package]]
@@ -1309,6 +1331,22 @@ dependencies = [
  "solana-pubkey 4.2.0",
  "tempfile",
  "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
+name = "bm-stream"
+version = "0.1.0"
+dependencies = [
+ "bm-bridge",
+ "bs58",
+ "prost",
+ "prost-types",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
  "tracing",
 ]
 
