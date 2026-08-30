@@ -222,30 +222,39 @@ pub(crate) fn dispatch(request: Request, bridge: &Bridge) -> Response {
                 );
             }
             match pubkey_field(params, "pubkey") {
-                Ok(pubkey) => Response::ok(
-                    id,
-                    json!({
-                        "context": { "slot": bridge.view.committed_slot() },
-                        "value": bridge.account(&pubkey).as_ref().map(account_value),
-                    }),
-                ),
+                Ok(pubkey) => match bridge.account(&pubkey) {
+                    Ok(account) => Response::ok(
+                        id,
+                        json!({
+                            "context": { "slot": bridge.view.committed_slot() },
+                            "value": account.as_ref().map(account_value),
+                        }),
+                    ),
+                    Err(error) => Response::error(
+                        id,
+                        RpcError::internal(format!(
+                            "account store read failed: {}",
+                            error.reason()
+                        )),
+                    ),
+                },
                 Err(error) => Response::error(id, error),
             }
         }
         "getBalance" => match pubkey_field(params, "pubkey") {
-            Ok(pubkey) => {
-                let lamports = bridge
-                    .account(&pubkey)
-                    .map(|account| account.lamports)
-                    .unwrap_or(0);
-                Response::ok(
+            Ok(pubkey) => match bridge.account(&pubkey) {
+                Ok(account) => Response::ok(
                     id,
                     json!({
                         "context": { "slot": bridge.view.committed_slot() },
-                        "value": lamports,
+                        "value": account.map(|account| account.lamports).unwrap_or(0),
                     }),
-                )
-            }
+                ),
+                Err(error) => Response::error(
+                    id,
+                    RpcError::internal(format!("account store read failed: {}", error.reason())),
+                ),
+            },
             Err(error) => Response::error(id, error),
         },
         _ => Response::error(id, RpcError::method_not_found()),
@@ -257,15 +266,23 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use bm_bridge::{AccountReader, BlockhashEntry};
+    use bm_bridge::{AccountReadError, AccountReader, BlockhashEntry};
 
     struct Fixed {
         account: Option<BridgeAccount>,
     }
 
     impl AccountReader for Fixed {
-        fn get(&self, _pubkey: &[u8; 32]) -> Option<BridgeAccount> {
-            self.account.clone()
+        fn get(&self, _pubkey: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {
+            Ok(self.account.clone())
+        }
+    }
+
+    struct Failing;
+
+    impl AccountReader for Failing {
+        fn get(&self, _pubkey: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {
+            Err(AccountReadError::Store("corrupt slab".to_owned()))
         }
     }
 
@@ -416,6 +433,47 @@ mod tests {
         let balance = result(
             request("getBalance", Some(json!([{ "pubkey": pubkey }]))),
             &bare,
+        );
+        assert_eq!(balance["value"], json!(0));
+    }
+
+    #[test]
+    fn store_read_failures_answer_internal_error_not_absence() {
+        // A failing reader must surface as an error for both account
+        // methods — never conflated with a nonexistent account.
+        let bridge = Bridge::new();
+        assert!(bridge.install_accounts(Arc::new(Failing)).is_ok());
+        let pubkey = bs58::encode([1; 32]).into_string();
+        assert_eq!(
+            error_code(
+                request("getAccountInfo", Some(json!([{ "pubkey": pubkey }]))),
+                &bridge
+            ),
+            -32603
+        );
+        assert_eq!(
+            error_code(
+                request("getBalance", Some(json!([{ "pubkey": pubkey.clone() }]))),
+                &bridge
+            ),
+            -32603
+        );
+
+        // Absence stays a plain result: null info, zero balance.
+        let absent = Bridge::new();
+        assert!(
+            absent
+                .install_accounts(Arc::new(Fixed { account: None }))
+                .is_ok()
+        );
+        let info = result(
+            request("getAccountInfo", Some(json!([{ "pubkey": pubkey }]))),
+            &absent,
+        );
+        assert_eq!(info["value"], Value::Null);
+        let balance = result(
+            request("getBalance", Some(json!([{ "pubkey": pubkey }]))),
+            &absent,
         );
         assert_eq!(balance["value"], json!(0));
     }

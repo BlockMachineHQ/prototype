@@ -853,27 +853,30 @@ fn may_persist_shutdown(
 /// single-writer/many-reader, so these reads take only the store-internal
 /// shard locks SVM loads already take (never driver/overlay/fork-choice
 /// locks) and reflect the last flushed slot — a bounded lag behind the
-/// committed frontier. A store read error is logged and served as `None`
-/// (fail-closed for the query, loud in the log for the operator).
+/// committed frontier. A store read error is logged and surfaced to the
+/// query as an error (distinct from account absence).
 struct StoreAccountReader {
     store: Arc<AccountsStore>,
 }
 
 impl bm_bridge::AccountReader for StoreAccountReader {
-    fn get(&self, pubkey: &[u8; 32]) -> Option<bm_bridge::BridgeAccount> {
+    fn get(
+        &self,
+        pubkey: &[u8; 32],
+    ) -> Result<Option<bm_bridge::BridgeAccount>, bm_bridge::AccountReadError> {
         let key = Pubkey::new_from_array(*pubkey);
         match self.store.get(&key) {
-            Ok(Some(view)) => Some(bm_bridge::BridgeAccount {
+            Ok(Some(view)) => Ok(Some(bm_bridge::BridgeAccount {
                 lamports: view.lamports,
                 rent_epoch: view.rent_epoch,
                 owner: view.owner.to_bytes(),
                 executable: view.executable,
                 data: view.data,
-            }),
-            Ok(None) => None,
+            })),
+            Ok(None) => Ok(None),
             Err(error) => {
                 tracing::warn!(%error, "bridge account read failed");
-                None
+                Err(bm_bridge::AccountReadError::Store(error.to_string()))
             }
         }
     }
