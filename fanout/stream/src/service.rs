@@ -1,0 +1,416 @@
+//! `geyser.Geyser` service implementation over the bm bridge.
+//!
+//! Slot subscriptions stream bridge hub events; unary queries read the
+//! bridge's lock-free view. Everything else is refused until bm has a data
+//! source for it. Phase mapping from bm-neutral bridge vocabulary:
+//!
+//! | bridge phase | Yellowstone status | meaning |
+//! |---|---|---|
+//! | `WindowComplete` | `SLOT_COMPLETED` | shred window completed the slot |
+//! | `Committed` | `SLOT_PROCESSED` | bm replayed and advanced its frontier |
+//! | `ConfirmedGate` | `SLOT_CONFIRMED` | bm's 52% gate — not Solana `confirmed` |
+//! | `Rooted` | `SLOT_FINALIZED` | slot became bm's root |
+//!
+//! MVP semantics (documented deviations from Yellowstone): only the first
+//! `SubscribeRequest` is honored (later filter updates and in-stream pings are
+//! ignored), the top-level `commitment` and `filter_by_commitment` fields are
+//! accepted but not applied (bm has one gate level), `interslot_updates`
+//! selects all-phases vs confirmed-gate/rooted-only, and `IsBlockhashValid`
+//! ignores its `commitment` field.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bm_bridge::{Bridge, BridgeEvent, RecvTimeoutError, SlotPhase, Subscription};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status};
+
+use crate::proto::geyser::geyser_server::Geyser;
+use crate::proto::geyser::subscribe_update::UpdateOneof;
+use crate::proto::geyser::{
+    CommitmentLevel, GetBlockHeightResponse, GetLatestBlockhashResponse, GetSlotResponse,
+    GetVersionResponse, IsBlockhashValidResponse, PongResponse, SlotStatus, SubscribeRequest,
+    SubscribeUpdate, SubscribeUpdateDeshred, SubscribeUpdateSlot,
+};
+
+/// Events buffered on the async side of the forwarder hop. The bridge
+/// subscription itself evicts at `bm_bridge::hub::DEFAULT_CAPACITY`, so this
+/// only smooths the crossbeam-to-tokio handoff.
+const FORWARD_CHANNEL_CAPACITY: usize = 256;
+
+/// Forwarder poll cadence; also the shutdown-flag check interval (mirrors the
+/// server's accept-poll cadence). Bounds how long a parked forwarder can
+/// outlive a shutdown signal.
+const FORWARD_POLL: Duration = Duration::from_millis(200);
+
+const DESHRED_NOT_WIRED: &str =
+    "deshred pre-execution stream has no source in bm; lands with shred-decode bridge hooks";
+const REPLAY_INFO_NOT_WIRED: &str =
+    "first_available needs block retention bm does not have; lands with a retention decision";
+
+pub(crate) struct GeyserService {
+    bridge: Arc<Bridge>,
+    /// Caller's global exit flag — the forwarder must observe this too, not
+    /// just the handle-private shutdown flag, or a parked forwarder would
+    /// outlive the runtime drop on the exit path.
+    exit: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl GeyserService {
+    pub(crate) fn new(
+        bridge: Arc<Bridge>,
+        exit: Arc<AtomicBool>,
+        shutdown: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            bridge,
+            exit,
+            shutdown,
+        }
+    }
+
+    /// Resolve a `CommitmentLevel` to the view's slot for it. Unspecified
+    /// commitment means `PROCESSED` (the committed frontier).
+    fn slot_for(&self, commitment: Option<i32>) -> Result<u64, Status> {
+        let level = match commitment {
+            None => CommitmentLevel::Processed,
+            Some(raw) => CommitmentLevel::try_from(raw)
+                .map_err(|_| Status::invalid_argument(format!("unknown commitment level {raw}")))?,
+        };
+        Ok(match level {
+            CommitmentLevel::Processed => self.bridge.view.committed_slot(),
+            CommitmentLevel::Confirmed => self.bridge.view.confirmed_slot(),
+            CommitmentLevel::Finalized => self.bridge.view.root_slot(),
+        })
+    }
+}
+
+/// Which slot filters a subscription honors.
+#[derive(Debug)]
+struct FilterPlan {
+    /// Filter names reported back on each update (every slots filter matches
+    /// every slot update).
+    names: Vec<String>,
+    /// `interslot_updates`: forward every observed phase instead of only
+    /// confirmed-gate/rooted.
+    interslot: bool,
+}
+
+fn unsupported(filter: &str) -> Status {
+    Status::invalid_argument(format!(
+        "{filter} subscriptions have no source in bm yet; they land with replay bridge hooks"
+    ))
+}
+
+/// Fail closed on every filter kind bm cannot serve: only slot filters have a
+/// live source (the bridge hub), and `from_slot` replay needs retained
+/// history bm does not keep.
+fn validate(request: &SubscribeRequest) -> Result<FilterPlan, Status> {
+    if !request.accounts.is_empty() {
+        return Err(unsupported("accounts"));
+    }
+    if !request.transactions.is_empty() {
+        return Err(unsupported("transactions"));
+    }
+    if !request.transactions_status.is_empty() {
+        return Err(unsupported("transactions_status"));
+    }
+    if !request.blocks.is_empty() {
+        return Err(unsupported("blocks"));
+    }
+    if !request.blocks_meta.is_empty() {
+        return Err(unsupported("blocks_meta"));
+    }
+    if !request.entry.is_empty() {
+        return Err(unsupported("entry"));
+    }
+    if !request.accounts_data_slice.is_empty() {
+        return Err(unsupported("accounts_data_slice"));
+    }
+    if request.from_slot.is_some() {
+        return Err(Status::invalid_argument(
+            "from_slot replay is not supported: bm retains no block history",
+        ));
+    }
+    if request.slots.is_empty() {
+        return Err(Status::invalid_argument(
+            "no supported filter: only slots filters are served",
+        ));
+    }
+    let names = request.slots.keys().cloned().collect();
+    let interslot = request
+        .slots
+        .values()
+        .any(|filter| filter.interslot_updates == Some(true));
+    Ok(FilterPlan { names, interslot })
+}
+
+fn phase_status(phase: SlotPhase) -> SlotStatus {
+    match phase {
+        SlotPhase::WindowComplete => SlotStatus::SlotCompleted,
+        SlotPhase::Committed => SlotStatus::SlotProcessed,
+        SlotPhase::ConfirmedGate => SlotStatus::SlotConfirmed,
+        SlotPhase::Rooted => SlotStatus::SlotFinalized,
+    }
+}
+
+fn phase_forwarded(phase: SlotPhase, interslot: bool) -> bool {
+    interslot || matches!(phase, SlotPhase::ConfirmedGate | SlotPhase::Rooted)
+}
+
+fn now_timestamp() -> prost_types::Timestamp {
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    prost_types::Timestamp {
+        seconds: since_epoch.as_secs() as i64,
+        nanos: since_epoch.subsec_nanos() as i32,
+    }
+}
+
+/// Sync forwarder bridging the crossbeam subscription to the async response
+/// stream. Runs on a `spawn_blocking` thread: parks on `recv_timeout`, hops
+/// each update through a bounded tokio mpsc, and exits when the client goes
+/// away, the bridge evicts the subscription, or either shutdown flag is set
+/// (checked on every poll timeout, bounding shutdown latency).
+fn forward_slot_events(
+    subscription: Subscription,
+    exit: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    plan: FilterPlan,
+    tx: mpsc::Sender<Result<SubscribeUpdate, Status>>,
+) {
+    loop {
+        match subscription.recv_timeout(FORWARD_POLL) {
+            Ok(BridgeEvent::Slot(event)) => {
+                if !phase_forwarded(event.phase, plan.interslot) {
+                    continue;
+                }
+                let update = SubscribeUpdate {
+                    filters: plan.names.clone(),
+                    created_at: Some(now_timestamp()),
+                    update_oneof: Some(UpdateOneof::Slot(SubscribeUpdateSlot {
+                        slot: event.slot,
+                        parent: event.parent,
+                        status: phase_status(event.phase) as i32,
+                        dead_error: None,
+                    })),
+                };
+                if tx.blocking_send(Ok(update)).is_err() {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if exit.load(Ordering::Relaxed) || shutdown.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                // Evicted for backlog or the bridge is gone: the client
+                // deserves to know why the stream ended.
+                let _ = tx.blocking_send(Err(Status::resource_exhausted(
+                    "subscription evicted: bridge event backlog exceeded",
+                )));
+                return;
+            }
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl Geyser for GeyserService {
+    type SubscribeStream = ReceiverStream<Result<SubscribeUpdate, Status>>;
+    type SubscribeDeshredStream =
+        tokio_stream::Iter<std::iter::Empty<Result<SubscribeUpdateDeshred, Status>>>;
+
+    async fn subscribe(
+        &self,
+        request: Request<tonic::Streaming<SubscribeRequest>>,
+    ) -> Result<Response<Self::SubscribeStream>, Status> {
+        let mut inbound = request.into_inner();
+        let first = inbound.message().await?;
+        let Some(first) = first else {
+            return Err(Status::cancelled(
+                "subscription closed before a SubscribeRequest arrived",
+            ));
+        };
+        let plan = validate(&first)?;
+        // Later request messages (filter updates, in-stream pings) are
+        // ignored: the plan is fixed at subscription start.
+        drop(inbound);
+
+        let subscription = self.bridge.hub.subscribe_default();
+        let (tx, rx) = mpsc::channel(FORWARD_CHANNEL_CAPACITY);
+        let exit = Arc::clone(&self.exit);
+        let shutdown = Arc::clone(&self.shutdown);
+        tokio::task::spawn_blocking(move || {
+            forward_slot_events(subscription, exit, shutdown, plan, tx)
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn subscribe_deshred(
+        &self,
+        _request: Request<tonic::Streaming<crate::proto::geyser::SubscribeDeshredRequest>>,
+    ) -> Result<Response<Self::SubscribeDeshredStream>, Status> {
+        Err(Status::unimplemented(DESHRED_NOT_WIRED))
+    }
+
+    async fn subscribe_replay_info(
+        &self,
+        _request: Request<crate::proto::geyser::SubscribeReplayInfoRequest>,
+    ) -> Result<Response<crate::proto::geyser::SubscribeReplayInfoResponse>, Status> {
+        Err(Status::unimplemented(REPLAY_INFO_NOT_WIRED))
+    }
+
+    async fn ping(
+        &self,
+        request: Request<crate::proto::geyser::PingRequest>,
+    ) -> Result<Response<PongResponse>, Status> {
+        Ok(Response::new(PongResponse {
+            count: request.into_inner().count,
+        }))
+    }
+
+    async fn get_latest_blockhash(
+        &self,
+        _request: Request<crate::proto::geyser::GetLatestBlockhashRequest>,
+    ) -> Result<Response<GetLatestBlockhashResponse>, Status> {
+        let entry = self
+            .bridge
+            .view
+            .latest_blockhash()
+            .ok_or_else(|| Status::not_found("no blockhash observed yet"))?;
+        Ok(Response::new(GetLatestBlockhashResponse {
+            slot: entry.slot,
+            blockhash: bs58::encode(entry.hash).into_string(),
+            last_valid_block_height: entry.last_valid_block_height,
+        }))
+    }
+
+    async fn get_block_height(
+        &self,
+        _request: Request<crate::proto::geyser::GetBlockHeightRequest>,
+    ) -> Result<Response<GetBlockHeightResponse>, Status> {
+        Ok(Response::new(GetBlockHeightResponse {
+            block_height: self.bridge.view.block_height(),
+        }))
+    }
+
+    async fn get_slot(
+        &self,
+        request: Request<crate::proto::geyser::GetSlotRequest>,
+    ) -> Result<Response<GetSlotResponse>, Status> {
+        let slot = self.slot_for(request.into_inner().commitment)?;
+        Ok(Response::new(GetSlotResponse { slot }))
+    }
+
+    async fn is_blockhash_valid(
+        &self,
+        request: Request<crate::proto::geyser::IsBlockhashValidRequest>,
+    ) -> Result<Response<IsBlockhashValidResponse>, Status> {
+        let request = request.into_inner();
+        let decoded = bs58::decode(&request.blockhash)
+            .into_vec()
+            .map_err(|error| {
+                Status::invalid_argument(format!("blockhash is not base58: {error}"))
+            })?;
+        let hash: [u8; 32] = decoded
+            .try_into()
+            .map_err(|_| Status::invalid_argument("blockhash must decode to 32 bytes"))?;
+        // The commitment field is not applied: the view's ring is the only
+        // blockhash source and spans every level bm tracks.
+        let checked_at = self.bridge.view.committed_slot();
+        let valid =
+            self.bridge.view.find_blockhash(&hash).is_some_and(|entry| {
+                self.bridge.view.block_height() <= entry.last_valid_block_height
+            });
+        Ok(Response::new(IsBlockhashValidResponse {
+            slot: checked_at,
+            valid,
+        }))
+    }
+
+    async fn get_version(
+        &self,
+        _request: Request<crate::proto::geyser::GetVersionRequest>,
+    ) -> Result<Response<GetVersionResponse>, Status> {
+        Ok(Response::new(GetVersionResponse {
+            version: concat!("bm-stream ", env!("CARGO_PKG_VERSION")).to_string(),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::proto::geyser::SubscribeRequestFilterSlots;
+
+    fn slots_request(interslot: Option<bool>) -> SubscribeRequest {
+        SubscribeRequest {
+            slots: HashMap::from([(
+                "client-a".to_string(),
+                SubscribeRequestFilterSlots {
+                    interslot_updates: interslot,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn validate_accepts_only_slot_filters() {
+        let plan = validate(&slots_request(Some(true))).expect("slots-only request");
+        assert_eq!(plan.names, ["client-a"]);
+        assert!(plan.interslot);
+
+        let plan = validate(&slots_request(None)).expect("slots-only request");
+        assert!(!plan.interslot);
+
+        let mut unsupported = SubscribeRequest::default();
+        unsupported.accounts.insert("x".into(), Default::default());
+        let status = validate(&unsupported).expect_err("accounts refused");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("accounts"));
+
+        let mut from_slot = slots_request(None);
+        from_slot.from_slot = Some(100);
+        let status = validate(&from_slot).expect_err("from_slot refused");
+        assert!(status.message().contains("from_slot"));
+
+        let status = validate(&SubscribeRequest::default()).expect_err("empty refused");
+        assert!(status.message().contains("only slots filters"));
+    }
+
+    #[test]
+    fn phase_mapping_covers_the_observed_lifecycle() {
+        assert_eq!(
+            phase_status(SlotPhase::WindowComplete),
+            SlotStatus::SlotCompleted
+        );
+        assert_eq!(
+            phase_status(SlotPhase::Committed),
+            SlotStatus::SlotProcessed
+        );
+        assert_eq!(
+            phase_status(SlotPhase::ConfirmedGate),
+            SlotStatus::SlotConfirmed
+        );
+        assert_eq!(phase_status(SlotPhase::Rooted), SlotStatus::SlotFinalized);
+    }
+
+    #[test]
+    fn default_subscription_forwards_only_gate_and_root() {
+        assert!(!phase_forwarded(SlotPhase::WindowComplete, false));
+        assert!(!phase_forwarded(SlotPhase::Committed, false));
+        assert!(phase_forwarded(SlotPhase::ConfirmedGate, false));
+        assert!(phase_forwarded(SlotPhase::Rooted, false));
+        assert!(phase_forwarded(SlotPhase::WindowComplete, true));
+    }
+}
