@@ -28,6 +28,17 @@ commit can be pinned.
 
 ## 2026-08-30
 
+- **Surfaced bridge account store errors to RPC clients** — audit follow-up:
+  `AccountReader::get` previously collapsed store read failures into `None`,
+  so `getAccountInfo`/`getBalance` answered a failing store read as a
+  nonexistent account (`null`/`0`). The trait now returns
+  `Result<Option<BridgeAccount>, AccountReadError>` (absence stays a valid
+  committed state; `AccountReadError::Store` carries the failure text), the
+  mmap-store reader in `bin/bm` logs and propagates it, and both account
+  methods answer `-32603` with "account store read failed: ..." while
+  absence keeps serving `null`/`0`. No-reader fail-closed behavior is
+  unchanged. Local gate: fmt/clippy/test green across the workspace →
+  [accounts](lib/bridge/src/accounts.rs), [methods](fanout/rpc/src/methods.rs).
 - **Aligned bridge blockhash validity with the replay window** — the audit of
   `1ce5a18`/`0b6f002` found two query-surface divergences from replay's check
   stage (replay unaffected): the view ring held 150 hashes where the driver's

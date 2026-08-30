@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bm_bridge::{AccountReader, Bridge, BridgeAccount};
+use bm_bridge::{AccountReadError, AccountReader, Bridge, BridgeAccount};
 use serde_json::Value;
 
 fn post(addr: SocketAddr, body: &str) -> String {
@@ -17,17 +17,22 @@ fn post(addr: SocketAddr, body: &str) -> String {
         .expect("response body")
 }
 
+/// Odd-first-byte pubkeys exist; `0x02`-prefixed keys simulate a store
+/// read failure.
 struct Fixed;
 
 impl AccountReader for Fixed {
-    fn get(&self, pubkey: &[u8; 32]) -> Option<BridgeAccount> {
-        (pubkey[0] & 1 == 1).then(|| BridgeAccount {
+    fn get(&self, pubkey: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {
+        if pubkey[0] == 2 {
+            return Err(AccountReadError::Store("corrupt slab".to_owned()));
+        }
+        Ok((pubkey[0] & 1 == 1).then(|| BridgeAccount {
             lamports: 5,
             rent_epoch: 0,
             owner: [2; 32],
             executable: false,
             data: vec![9, 9],
-        })
+        }))
     }
 }
 
@@ -87,6 +92,14 @@ fn health_version_and_bridge_queries_round_trip() {
     let response: Value = serde_json::from_str(&post(addr, &body)).unwrap();
     assert_eq!(response["result"]["value"], 5);
     assert_eq!(response["result"]["context"]["slot"], 77);
+
+    // A store read failure answers an internal error, not absence.
+    let failing = bs58::encode([2; 32]).into_string();
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":7,"method":"getAccountInfo","params":[{{"pubkey":"{failing}"}}]}}"#
+    );
+    let response: Value = serde_json::from_str(&post(addr, &body)).unwrap();
+    assert_eq!(response["error"]["code"], -32603);
 
     // Unknown method stays method-not-found.
     let response: Value = serde_json::from_str(&post(

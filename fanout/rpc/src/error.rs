@@ -5,6 +5,7 @@ use serde::Serialize;
 pub(crate) const PARSE_ERROR: i64 = -32700;
 pub(crate) const INVALID_PARAMS: i64 = -32602;
 pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
+pub(crate) const INTERNAL_ERROR: i64 = -32603;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct RpcError {
@@ -30,5 +31,9 @@ impl RpcError {
 
     pub(crate) fn method_not_found() -> Self {
         Self::new(METHOD_NOT_FOUND, "Method not found")
+    }
+
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
+        Self::new(INTERNAL_ERROR, message)
     }
 }
