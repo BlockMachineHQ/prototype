@@ -13,7 +13,10 @@
 //!
 //! Every other method is method-not-found: bm serves only what it has a
 //! source for. `params` accepts the positional array form (`[ {...} ]`) or
-//! the named object form; an absent `params` means defaults.
+//! the named object form; an absent `params` means defaults. Methods whose
+//! first parameter is an address or hash (`getAccountInfo`, `getBalance`,
+//! `isBlockhashValid`) also accept Agave's positional wire form
+//! `["<base58>", { ...config }]` — what solana-cli and Agave clients send.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -105,6 +108,28 @@ fn params_object(params: &Option<Value>) -> &Value {
     }
 }
 
+/// Positional-or-named extraction for a method whose first parameter is a
+/// base58 address/hash string (Agave wire form `["<base58>", { ...config }]`):
+/// returns the param text (if present) and the config object. The named forms
+/// `{ "field": ..., ...config }` and `[{ ... }]` keep the config in the same
+/// object that carries the field.
+fn value_and_config<'a>(params: &'a Option<Value>, field: &str) -> (Option<&'a str>, &'a Value) {
+    match params {
+        None => (None, &Value::Null),
+        Some(Value::Array(items)) => match items.first() {
+            Some(Value::String(text)) => (Some(text), items.get(1).unwrap_or(&Value::Null)),
+            first => (
+                first
+                    .and_then(Value::as_object)
+                    .and_then(|object| object.get(field))
+                    .and_then(Value::as_str),
+                first.unwrap_or(&Value::Null),
+            ),
+        },
+        Some(other) => (other.get(field).and_then(Value::as_str), other),
+    }
+}
+
 fn commitment_of(params: &Option<Value>) -> Result<Level, RpcError> {
     let object = params_object(params);
     match object.get("commitment") {
@@ -114,11 +139,9 @@ fn commitment_of(params: &Option<Value>) -> Result<Level, RpcError> {
 }
 
 fn pubkey_field(params: &Option<Value>, field: &str) -> Result<[u8; 32], RpcError> {
-    let object = params_object(params);
-    let text = object
-        .get(field)
-        .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::invalid_params(format!("missing required param `{field}`")))?;
+    let (text, _) = value_and_config(params, field);
+    let text =
+        text.ok_or_else(|| RpcError::invalid_params(format!("missing required param `{field}`")))?;
     let decoded = bs58::decode(text)
         .into_vec()
         .map_err(|error| RpcError::invalid_params(format!("`{field}` is not base58: {error}")))?;
@@ -168,8 +191,8 @@ pub(crate) fn dispatch(request: Request, bridge: &Bridge) -> Response {
             }
         }
         "isBlockhashValid" => {
-            let object = params_object(params);
-            let text = match object.get("blockhash").and_then(Value::as_str) {
+            let (text, _) = value_and_config(params, "blockhash");
+            let text = match text {
                 Some(text) => text,
                 None => {
                     return Response::error(
@@ -210,8 +233,8 @@ pub(crate) fn dispatch(request: Request, bridge: &Bridge) -> Response {
             )
         }
         "getAccountInfo" => {
-            let object = params_object(params);
-            if let Some(encoding) = object.get("encoding").and_then(Value::as_str)
+            let (_, config) = value_and_config(params, "pubkey");
+            if let Some(encoding) = config.get("encoding").and_then(Value::as_str)
                 && encoding != "base64"
             {
                 return Response::error(
@@ -476,6 +499,65 @@ mod tests {
             &absent,
         );
         assert_eq!(balance["value"], json!(0));
+    }
+
+    #[test]
+    fn positional_params_match_the_agave_wire_form() {
+        // solana-cli and Agave clients send `["<base58>", { ...config }]`, not
+        // the named form. All three address/hash methods must parse it.
+        let bridge = populated_bridge();
+        let pubkey = bs58::encode([1; 32]).into_string();
+
+        let info = result(
+            request(
+                "getAccountInfo",
+                Some(json!([pubkey, { "encoding": "base64" }])),
+            ),
+            &bridge,
+        );
+        assert_eq!(info["value"]["lamports"], json!(7));
+        assert_eq!(info["value"]["space"], json!(4));
+
+        // Config omitted entirely.
+        let balance = result(request("getBalance", Some(json!([pubkey]))), &bridge);
+        assert_eq!(balance["value"], json!(7));
+
+        let hash = bs58::encode([0xAB; 32]).into_string();
+        let valid = result(
+            request(
+                "isBlockhashValid",
+                Some(json!([hash, { "commitment": "processed" }])),
+            ),
+            &bridge,
+        );
+        assert_eq!(valid["value"], json!(true));
+
+        // The encoding guard still applies inside a positional config object.
+        assert_eq!(
+            error_code(
+                request(
+                    "getAccountInfo",
+                    Some(json!([pubkey, { "encoding": "jsonParsed" }])),
+                ),
+                &bridge,
+            ),
+            -32602
+        );
+
+        // Missing/invalid positional values stay invalid-params, never a panic
+        // or a wrong-method answer.
+        assert_eq!(
+            error_code(request("getAccountInfo", Some(json!([{}]))), &bridge),
+            -32602
+        );
+        assert_eq!(
+            error_code(request("getBalance", Some(json!([]))), &bridge),
+            -32602
+        );
+        assert_eq!(
+            error_code(request("isBlockhashValid", Some(json!(["!!!"]))), &bridge,),
+            -32602
+        );
     }
 
     #[test]

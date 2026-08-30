@@ -12,6 +12,16 @@ commit can be pinned.
 
 ## 2026-08-31
 
+- **Accepted Agave's positional wire form for address/hash RPC params** —
+  `getAccountInfo`/`getBalance`/`isBlockhashValid` parsed only the named form
+  (`[{"pubkey": ...}]`), but solana-cli and Agave clients send
+  `["<base58>", {...config}]`, so `solana account` against the plugin answered
+  `-32602 missing required param pubkey`. Param extraction now accepts the
+  positional string + config form alongside both named forms, the
+  `getAccountInfo` encoding guard reads the config in whichever position it
+  arrives, and missing/invalid positional values still answer `-32602`. Local
+  gate: fmt/clippy/test green for bm-plugin-rpc →
+  [methods](fanout/rpc/src/methods.rs).
 - **Restored a checkpoint-safe stop path with `make stop`** — ported the
   proven D1 `d1-stop` (`69fca45`) into the local operator Makefile after a
   terminal Ctrl+C on `make run` again tore down the `cargo | tee` pipeline
