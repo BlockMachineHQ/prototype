@@ -12,6 +12,18 @@ commit can be pinned.
 
 ## 2026-08-30
 
+- **Corrected audit-flagged doc claims (no behavior change)** — the bridge
+  hub's eviction comment no longer claims agave `EvictingSender`
+  backlog-drop semantics (agave drops the oldest message and keeps the
+  subscriber; the hub evicts the subscriber and preserves buffered events —
+  deliberately stricter); `bm-stream`'s build-dependency note no longer
+  claims a protoc-less vendored fallback (host `protoc`/`PROTOC` is
+  required, with the pinned agave `storage-proto` pattern named as the
+  explicit-dependency option); and the account-read recency prose in
+  `lib/bridge`, `bin/bm`, and `bm-plugin-rpc` now states the flush lag
+  honestly: the overlay's seal→flush backlog, normally about a slot but
+  multiple slots under burst, monitored by `bm_overlay_flush_backlog`.
+  Local gate: fmt/clippy/test green across the workspace.
 - **Surfaced bridge account store errors to RPC clients** — audit follow-up:
   `AccountReader::get` previously collapsed store read failures into `None`,
   so `getAccountInfo`/`getBalance` answered a failing store read as a

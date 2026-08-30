@@ -3,11 +3,13 @@
 //! The substrate publishes at replay cadence; publishing must never block the
 //! replay hot path, so each subscriber owns a private bounded channel and a
 //! subscriber that is full (or gone) is **evicted** — its sender is dropped
-//! and its receiver observes `Disconnected`. This mirrors the
-//! `solana-streamer::EvictingSender` backlog-drop semantics the shred stack
-//! already uses and Yellowstone's own slow-client drops. There is deliberately
-//! no slow-path: no unbounded queues, no per-event allocation beyond the
-//! channel slot.
+//! and its receiver observes `Disconnected`. This is deliberately stricter
+//! than `solana-streamer::EvictingSender` (which drops the oldest *message*
+//! and keeps the subscriber; the pinned agave
+//! `streamer/src/evicting_sender.rs` prefers newer messages) and matches
+//! Yellowstone's own slow-client drops: a too-slow consumer is terminated
+//! loudly rather than silently truncated. There is deliberately no slow-path:
+//! no unbounded queues, no per-event allocation beyond the channel slot.
 
 use std::sync::Mutex;
 use std::time::Duration;
