@@ -404,7 +404,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Seed the view from the driver so queries are correct immediately on a
     // reopen (before the first live commit): the frontier is both the
     // committed and the rooted tip, the root is always confirmed, and the
-    // newest blockhash is the front of the driver's recency window.
+    // full blockhash ring is seeded from the driver's restored recency
+    // window so pre-restart hashes validate exactly as replay's check stage
+    // sees them.
     let bridge = bm_bridge::Bridge::new();
     {
         let slot = driver.current_slot();
@@ -414,19 +416,22 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         bridge.view.set_root_slot(slot);
         bridge.view.set_block_height(height);
         bridge.view.set_capitalization(driver.capitalization());
-        if let Some(hash) = driver.last_blockhash() {
-            let mut bytes = [0u8; 32];
-            bytes.copy_from_slice(hash.as_ref());
-            bridge.view.push_blockhash(bm_bridge::BlockhashEntry {
-                hash: bytes,
-                slot,
-                // agave: last_valid_block_height = blockheight + MAX_PROCESSING_AGE.
-                last_valid_block_height: height.saturating_add(MAX_PROCESSING_AGE as u64),
-            });
-        }
+        let window: Vec<[u8; 32]> = driver
+            .recent_blockhash_window()
+            .iter()
+            .map(|hash| {
+                let mut bytes = [0u8; 32];
+                bytes.copy_from_slice(hash.as_ref());
+                bytes
+            })
+            .collect();
+        bridge
+            .view
+            .seed_blockhash_window(&window, slot, height, MAX_PROCESSING_AGE as u64);
         tracing::info!(
             slot,
             block_height = height,
+            blockhashes = window.len(),
             "bridge view seeded from driver"
         );
     }

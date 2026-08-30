@@ -1773,6 +1773,21 @@ impl ReplayDriver {
         self.recent_blockhashes.lock().unwrap().front().copied()
     }
 
+    /// The full recency window, newest-first (front ==
+    /// [`ReplayDriver::last_blockhash`]). Holds up to `MAX_PROCESSING_AGE + 1`
+    /// hashes — the same window the check stage validates against
+    /// (`age <= MAX_PROCESSING_AGE`). Read once at startup to seed the
+    /// bridge view; the live path keeps using `last_blockhash()`/the mutex
+    /// directly.
+    pub fn recent_blockhash_window(&self) -> Vec<Hash> {
+        self.recent_blockhashes
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect()
+    }
+
     /// Cumulative WS1 vote-timestamp-filter nanoseconds since the last call,
     /// swapped to 0. Emitted at the feed's metrics cadence.
     pub fn take_vote_timestamp_ns(&self) -> u64 {
@@ -4952,6 +4967,20 @@ mod tests {
             validate_test_window(1_000_000, &hashes, &hashes[..MAX_RECENT_BLOCKHASHES]).is_ok()
         );
         assert!(validate_test_window(u64::MAX, &hashes, &hashes[..MAX_RECENT_BLOCKHASHES]).is_ok());
+    }
+
+    #[test]
+    fn recent_blockhash_window_exposes_the_restored_window_newest_first() {
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let window = driver.recent_blockhash_window();
+        assert_eq!(
+            window.as_slice(),
+            &[driver.last_blockhash().expect("restored hash")],
+            "front of the restored window is the newest hash"
+        );
+        drop(cache);
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

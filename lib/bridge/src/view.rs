@@ -16,10 +16,13 @@ use std::collections::VecDeque;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Bounded recent-blockhash ring depth. Mirrors the cluster's processable
-/// blockhash window (150 slots) that the driver's `recent_blockhashes`
-/// deque also retains.
-pub const BLOCKHASH_RING_CAPACITY: usize = 150;
+/// Bounded recent-blockhash ring depth. The driver's validity window holds
+/// `MAX_PROCESSING_AGE + 1 = 151` hashes (`age <= MAX_PROCESSING_AGE`, agave
+/// `blockhash_queue.rs:108`; the driver's `finalize_slot` truncates to the
+/// same length), so the ring must retain 151 entries: at 150 it would answer
+/// the oldest still-valid hash as invalid one slot before replay's check
+/// stage expires it.
+pub const BLOCKHASH_RING_CAPACITY: usize = 151;
 
 /// One blockhash observation: the hash, the slot it became latest, and the
 /// last block height at which it is still valid for fee/nonce use.
@@ -98,6 +101,36 @@ impl BridgeView {
     /// [`BLOCKHASH_RING_CAPACITY`].
     pub fn push_blockhash(&self, entry: BlockhashEntry) {
         self.blockhashes.write().unwrap().push(entry);
+    }
+
+    /// Seed the ring from a restored recency window (startup only, before
+    /// the plugins spawn). `hashes_newest_first` is the driver's
+    /// `recent_blockhashes` window: the driver registers exactly one
+    /// blockhash per finalized slot, so the entry `i` slots below the
+    /// frontier registered at `frontier_slot - i`, at height
+    /// `frontier_height - i`, and carries `last_valid_block_height =
+    /// height + max_processing_age` (agave `bank.rs`: registration age 0).
+    /// Entries beyond [`BLOCKHASH_RING_CAPACITY`] are trimmed oldest-first
+    /// by [`BlockhashRing::push`].
+    pub fn seed_blockhash_window(
+        &self,
+        hashes_newest_first: &[[u8; 32]],
+        frontier_slot: u64,
+        frontier_height: u64,
+        max_processing_age: u64,
+    ) {
+        let mut ring = self.blockhashes.write().unwrap();
+        // Oldest-first so the newest window entry lands at the ring's back
+        // (`latest_blockhash`).
+        for (offset, hash) in hashes_newest_first.iter().enumerate().rev() {
+            ring.push(BlockhashEntry {
+                hash: *hash,
+                slot: frontier_slot.saturating_sub(offset as u64),
+                last_valid_block_height: frontier_height
+                    .saturating_sub(offset as u64)
+                    .saturating_add(max_processing_age),
+            });
+        }
     }
 
     // ── plugin-side readers (request cadence, no substrate locks) ─────
@@ -212,5 +245,76 @@ mod tests {
         let floor = BLOCKHASH_RING_CAPACITY as u64 + 9 - (BLOCKHASH_RING_CAPACITY as u64 - 1);
         assert!(view.find_blockhash(&[floor as u8; 32]).is_some());
         assert!(view.find_blockhash(&[(floor - 1) as u8; 32]).is_none());
+    }
+
+    #[test]
+    fn oldest_retained_blockhash_is_still_valid_at_the_boundary() {
+        // 151 hashes: slots 0..=150, each valid until slot + 150. At height
+        // 150 the oldest retained hash (slot 0, last_valid 150) must still
+        // be found — the replay check stage accepts age <= MAX_PROCESSING_AGE,
+        // so a 150-deep ring would false-negative it one slot early.
+        let view = BridgeView::new();
+        view.set_block_height(150);
+        for slot in 0..=150u64 {
+            view.push_blockhash(entry(slot, slot as u8));
+        }
+        let oldest = view
+            .find_blockhash(&[0u8; 32])
+            .expect("oldest valid hash retained");
+        assert_eq!(oldest.last_valid_block_height, 150);
+        assert!(view.block_height() <= oldest.last_valid_block_height);
+
+        // One more commit trims it: slot 0's hash is gone, slot 1 is the floor.
+        view.set_block_height(151);
+        view.push_blockhash(entry(151, 151u8));
+        assert!(view.find_blockhash(&[0u8; 32]).is_none());
+        assert!(view.find_blockhash(&[1u8; 32]).is_some());
+    }
+
+    #[test]
+    fn seed_blockhash_window_restores_the_full_validity_window() {
+        // Newest-first restored window: entry i registered at slot 500 - i,
+        // valid until (500 - i) + 150.
+        let window: Vec<[u8; 32]> = (0..=150u64).map(|i| [i as u8; 32]).collect();
+        let view = BridgeView::new();
+        view.set_block_height(500);
+        view.seed_blockhash_window(&window, 500, 500, 150);
+
+        let latest = view.latest_blockhash().expect("seeded ring");
+        assert_eq!(latest.hash, [0u8; 32]);
+        assert_eq!(latest.slot, 500);
+        assert_eq!(latest.last_valid_block_height, 650);
+
+        // The oldest restored hash (slot 350) is still valid at the frontier
+        // height — matching the driver's 151-hash window, so post-restart
+        // queries agree with replay's check stage instead of expiring every
+        // pre-restart hash.
+        let oldest = view
+            .find_blockhash(&[150u8; 32])
+            .expect("oldest restored hash retained");
+        assert_eq!(oldest.slot, 350);
+        assert_eq!(oldest.last_valid_block_height, 500);
+        assert!(view.block_height() <= oldest.last_valid_block_height);
+    }
+
+    #[test]
+    fn seed_blockhash_window_trims_beyond_ring_capacity() {
+        // A restored window longer than the ring keeps the newest entries:
+        // offsets 0..=150 retained, 151..=159 trimmed.
+        let window: Vec<[u8; 32]> = (0..160u64).map(|i| [i as u8; 32]).collect();
+        let view = BridgeView::new();
+        view.seed_blockhash_window(&window, 500, 500, 150);
+        assert_eq!(
+            view.latest_blockhash().expect("seeded ring").hash,
+            [0u8; 32]
+        );
+        assert!(
+            view.find_blockhash(&[159u8; 32]).is_none(),
+            "oldest beyond capacity trimmed"
+        );
+        assert!(
+            view.find_blockhash(&[150u8; 32]).is_some(),
+            "floor retained"
+        );
     }
 }

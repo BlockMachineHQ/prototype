@@ -28,6 +28,22 @@ commit can be pinned.
 
 ## 2026-08-30
 
+- **Aligned bridge blockhash validity with the replay window** — the audit of
+  `1ce5a18`/`0b6f002` found two query-surface divergences from replay's check
+  stage (replay unaffected): the view ring held 150 hashes where the driver's
+  validity window is `MAX_PROCESSING_AGE + 1 = 151` (`age <=
+  MAX_PROCESSING_AGE`), so `isBlockhashValid` false-negatived the oldest
+  still-valid hash one slot early; and startup seeding pushed only the
+  frontier hash, so after a clean reopen every pre-restart hash answered
+  invalid for ~150 slots while replay still accepted it.
+  `BLOCKHASH_RING_CAPACITY` is now 151, the driver exposes
+  `recent_blockhash_window()` (newest-first, up to 151 hashes), and
+  `BridgeView::seed_blockhash_window` seeds the full ring at startup,
+  deriving per-entry `slot`/`last_valid_block_height` positionally from the
+  driver's one-blockhash-per-finalized-slot invariant (`height +
+  MAX_PROCESSING_AGE` at registration age 0, matching the live commit path).
+  Local gate: fmt/clippy/test green across the workspace →
+  [view](lib/bridge/src/view.rs), [driver](lib/replay/src/driver.rs).
 - **Wired the bridge into the replayer substrate and spawned the API plugins**
   — `fork_choice::add_vote/insert` now return slots whose 52% latch fired
   (published as `ConfirmedGate` after the gate lock is released, from both the
