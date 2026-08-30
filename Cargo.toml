@@ -13,6 +13,10 @@ bm-metrics = { path = "lib/metrics" }
 bm-bridge = { path = "lib/bridge" }
 bm-shred = { path = "lib/shred" }
 bm-snapshot = { path = "lib/snapshot" }
+# JSON-RPC 2.0 query plugin over the bm bridge (fanout surface).
+bm-plugin-rpc = { path = "fanout/rpc" }
+# Yellowstone-shaped geyser.Geyser gRPC streaming plugin over the bm bridge.
+bm-stream = { path = "fanout/stream" }
 # Persistent mmap account store: an immutable snapshot append-vec base (built by
 # bm-snapshot at unpack: landed AVs + per-shard sorted location index) plus a
 # bounded slab/free-list delta the replay layer commits per-slot writebacks

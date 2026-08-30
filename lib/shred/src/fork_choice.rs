@@ -198,14 +198,20 @@ impl ForkChoice {
     /// by slot, and this links `slot` into the tree and propagates its
     /// accumulated weight up the now-known parent chain (latching confirmation
     /// along the way).
-    pub fn insert(&mut self, slot: Slot, parent: Slot) {
+    /// Returns the slots whose confirmation latched during this insert (the
+    /// bridge `ConfirmedGate` event source). Callers publish AFTER releasing
+    /// the fork-choice lock — publishing under it would nest the bridge's
+    /// subscriber mutex inside this one.
+    pub fn insert(&mut self, slot: Slot, parent: Slot) -> Vec<Slot> {
         if slot <= self.root || self.parents.contains_key(&slot) {
-            return;
+            return Vec::new();
         }
         self.parents.insert(slot, parent);
         self.children.entry(parent).or_default().insert(slot);
         self.children.entry(slot).or_default();
-        self.aggregate_up(slot);
+        let mut newly_confirmed = Vec::new();
+        self.aggregate_up(slot, &mut newly_confirmed);
+        newly_confirmed
     }
 
     /// Fold one `(voter, voted_slot)` harvested from a replayed or peeked block
@@ -215,15 +221,18 @@ impl ForkChoice {
     /// attested bank hash is intentionally NOT tracked here — fork choice is
     /// hash-agnostic (duplicate `(slot, hash)` handling is out of scope; the
     /// replay oracle verifies the hash post-replay).
-    pub fn add_vote(&mut self, voter: Pubkey, slot: Slot) {
+    /// Returns the slots whose confirmation latched while folding this vote
+    /// (the bridge `ConfirmedGate` event source). Callers publish AFTER
+    /// releasing the fork-choice lock.
+    pub fn add_vote(&mut self, voter: Pubkey, slot: Slot) -> Vec<Slot> {
         if slot <= self.root {
-            return;
+            return Vec::new();
         }
         if let Some(prev) = self.latest_vote.get(&voter)
             && prev.slot >= slot
         {
             // Older-or-equal vote: leave the latest-vote weight where it is.
-            return;
+            return Vec::new();
         }
 
         // agave credits ZERO stake to a vote whose slot's epoch has no stakes —
@@ -232,6 +241,7 @@ impl ForkChoice {
         // Harvested votes are raw network data (any tx can carry a vote
         // instruction naming an arbitrary slot), so an out-of-catalog epoch is
         // reachable input for this observer, not an internal invariant.
+        let mut newly_confirmed = Vec::new();
         let stake = match self.catalog.for_slot(slot) {
             Some(context) => context.stakes().get(&voter).copied().unwrap_or(0),
             None => {
@@ -244,7 +254,7 @@ impl ForkChoice {
             *entry = entry
                 .checked_sub(prev.stake)
                 .expect("latest fork-choice vote stake exceeds slot stake");
-            self.aggregate_up(prev.slot);
+            self.aggregate_up(prev.slot, &mut newly_confirmed);
         }
 
         self.latest_vote.insert(voter, LatestVote { slot, stake });
@@ -252,7 +262,8 @@ impl ForkChoice {
         *entry = entry
             .checked_add(stake)
             .expect("fork-choice slot stake overflow");
-        self.aggregate_up(slot);
+        self.aggregate_up(slot, &mut newly_confirmed);
+        newly_confirmed
     }
 
     /// The confirmed child of `parent` (the unique child whose subtree the
@@ -400,7 +411,7 @@ impl ForkChoice {
     /// its block, in which case the weight waits in `stake_at`/`subtree[from]`
     /// until `insert` links it and re-aggregates. O(ancestor depth); bounded
     /// because the feed only feeds votes within a small window above the frontier.
-    fn aggregate_up(&mut self, from: Slot) {
+    fn aggregate_up(&mut self, from: Slot, newly_confirmed: &mut Vec<Slot>) {
         let mut cur = Some(from);
         while let Some(s) = cur {
             let own = self.stake_at.get(&s).copied().unwrap_or(0);
@@ -440,6 +451,7 @@ impl ForkChoice {
                     .is_some_and(|kids| kids.iter().any(|c| *c != s && self.confirmed.contains(c)));
                 if !sibling_confirmed {
                     self.confirmed.insert(s);
+                    newly_confirmed.push(s);
                 }
             }
             if s == self.root {
@@ -508,11 +520,32 @@ mod tests {
         let mut fc = ForkChoice::new(100, stakes, total);
         fc.insert(101, 100);
         for i in 0..5u8 {
-            fc.add_vote(pk(i), 101); // 50 stake < 52
+            assert!(fc.add_vote(pk(i), 101).is_empty()); // 50 stake < 52
         }
         assert_eq!(fc.confirmed_child(100), None);
-        fc.add_vote(pk(5), 101); // 60 stake > 52 → confirmed
+        // The 6th voter crosses the threshold: the latch reports 101 exactly
+        // once, on the vote that crossed it.
+        assert_eq!(fc.add_vote(pk(5), 101), vec![101]); // 60 stake > 52
         assert_eq!(fc.confirmed_child(100), Some(101));
+        assert!(fc.is_confirmed(101));
+        // Later votes for the same subtree do not re-report the latch.
+        assert!(fc.add_vote(pk(6), 101).is_empty());
+    }
+
+    #[test]
+    fn insert_reports_vote_before_block_confirmations() {
+        let (stakes, total) = stakes_10();
+        let mut fc = ForkChoice::new(100, stakes, total);
+        // 6 voters vote for 103 before its block exists; the weight parks in
+        // stake_at until insert links the chain and re-aggregates.
+        for i in 0..6u8 {
+            assert!(fc.add_vote(pk(i), 103).is_empty());
+        }
+        assert!(fc.insert(101, 100).is_empty());
+        assert!(fc.insert(102, 101).is_empty());
+        // Linking 103 re-aggregates: subtree(103) = 60 via its parked votes,
+        // and the walk up reports every latching ancestor in chain order.
+        assert_eq!(fc.insert(103, 102), vec![103, 102, 101]);
         assert!(fc.is_confirmed(101));
     }
 

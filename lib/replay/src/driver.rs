@@ -1766,6 +1766,13 @@ impl ReplayDriver {
         self.block_height.load(Ordering::Relaxed)
     }
 
+    /// The newest registered blockhash (front of the recency window), if any —
+    /// the value agave's `bank.last_blockhash()` returns at the frontier. The
+    /// window is empty only before the first slot of a pristine chain.
+    pub fn last_blockhash(&self) -> Option<Hash> {
+        self.recent_blockhashes.lock().unwrap().front().copied()
+    }
+
     /// Cumulative WS1 vote-timestamp-filter nanoseconds since the last call,
     /// swapped to 0. Emitted at the feed's metrics cadence.
     pub fn take_vote_timestamp_ns(&self) -> u64 {

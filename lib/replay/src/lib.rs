@@ -31,7 +31,10 @@ pub use driver::{
     BankHashSeed, DriverSeed, EPOCH_SOURCE_CHECKPOINT_SECTION, EpochSource, EpochStakes,
     INFLATION_CHECKPOINT_SECTION, ReplayDriver, ResumeSeed,
 };
-pub use feed::{FeedExit, ReplayHarness, forward_prefilter_max, spawn_feed, spawn_spool_collector};
+pub use feed::{
+    FeedExit, ReplayHarness, forward_prefilter_max, publish_confirmed, spawn_feed,
+    spawn_spool_collector,
+};
 pub use overlay::{OverlayAccount, OverlayError, OverlayFlushWorker, OverlayStore};
 pub use stakes::{
     CHECKPOINT_SECTION as STAKES_CHECKPOINT_SECTION, ReplayStakesCache, ReplayStakesError,

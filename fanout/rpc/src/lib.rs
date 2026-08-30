@@ -1,15 +1,25 @@
-//! JSON-RPC 2.0 query plugin for the bm bridge (scaffold).
+//! JSON-RPC 2.0 query plugin for the bm bridge.
 //!
-//! This crate is the wire-in point between the bm replayer's future query
-//! surface (`lib/bridge`) and Solana-shaped RPC clients. Scaffold state: a
-//! dedicated plugin thread owns a private tokio runtime (see [`runtime`]) and
-//! serves JSON-RPC 2.0 over HTTP with `getHealth` and a `getVersion` stub.
-//! Method handlers will consume the bridge view once `lib/bridge` lands.
+//! This crate is the wire-in point between the bm replayer's query surface
+//! (`lib/bridge`) and Solana-shaped RPC clients. A dedicated plugin thread
+//! owns a private tokio runtime (see [`runtime`]) and serves JSON-RPC 2.0
+//! over HTTP: the bridge view backs `getSlot` / `getBlockHeight` /
+//! `getLatestBlockhash` / `isBlockhashValid`, the committed-account reader
+//! backs `getAccountInfo` / `getBalance`, and `getHealth` / `getVersion`
+//! are liveness. Everything else is method-not-found — bm serves only what
+//! it has a source for.
+//!
+//! Documented deviations from a Solana RPC: `confirmed` names bm's 52%
+//! duplicate-confirmation gate (not Solana's `confirmed` commitment);
+//! `processed` and `finalized` are the same value (bm's single irreversible
+//! commit is both the frontier and the root — they arrive together);
+//! `getBlockHeight` and the blockhash ring are level-agnostic; account reads
+//! reflect the last flushed slot, a bounded lag behind the frontier.
 //!
 //! Containment contract: plugin code must never call the threads-only
 //! substrate's sync helpers (`solana-net-utils` panics inside a runtime) or
-//! take substrate locks; replayer state arrives via crossbeam channels from
-//! the bridge. Not yet wired into `bin/bm`.
+//! take substrate locks; replayer state arrives via the bridge's lock-free
+//! view and its installed account reader only.
 
 mod error;
 mod methods;
@@ -20,15 +30,21 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use bm_bridge::Bridge;
+
 pub use crate::runtime::PluginHandle;
 
-/// Spawn the RPC plugin server bound to `bind`.
+/// Spawn the RPC plugin server bound to `bind`, connected to `bridge`.
 ///
 /// Binds synchronously (so `:0` ports resolve via [`PluginHandle::local_addr`])
 /// and serves on a dedicated plugin thread until `exit` is set or the returned
 /// handle is dropped.
-pub fn spawn(bind: SocketAddr, exit: Arc<AtomicBool>) -> std::io::Result<PluginHandle> {
+pub fn spawn(
+    bind: SocketAddr,
+    exit: Arc<AtomicBool>,
+    bridge: Arc<Bridge>,
+) -> std::io::Result<PluginHandle> {
     let listener = std::net::TcpListener::bind(bind)?;
     let addr = listener.local_addr()?;
-    runtime::spawn_server("bm-plugin-rpc", listener, addr, exit, server::serve)
+    runtime::spawn_server("bm-plugin-rpc", listener, addr, exit, bridge, server::serve)
 }

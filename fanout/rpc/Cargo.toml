@@ -4,6 +4,16 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+# The bridge this plugin connects to: lock-free query view + the installed
+# committed-account reader. Sync-only, threads-only; this crate's async
+# runtime never crosses back into the substrate.
+bm-bridge = { workspace = true }
+# Base58 encoding of pubkeys and blockhashes. Already pinned in the workspace
+# (snapshot discovery uses it); resolves to the existing lockfile node.
+bs58 = { workspace = true }
+# Base64 account-data encoding for getAccountInfo. Already resolved in
+# Cargo.lock transitively (0.22.1); this `=` pin adds no lockfile nodes.
+base64 = "=0.22.1"
 # Plugin-edge serving stack for the bm-bridge query layer. Every crate below is
 # already resolved transitively in Cargo.lock via the Agave 4.2.1 stack; these
 # `=` pins resolve to those existing entries and must add no lockfile nodes
@@ -21,5 +31,6 @@ serde_json = "=1.0.151"
 tracing = { workspace = true }
 
 [dev-dependencies]
+bm-bridge = { workspace = true }
 serde_json = "=1.0.151"
 ureq = { workspace = true }

@@ -5,10 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::State;
 use axum::extract::rejection::StringRejection;
 use axum::response::IntoResponse;
 use axum::routing::post;
 use serde_json::Value;
+
+use bm_bridge::Bridge;
 
 use crate::error::RpcError;
 use crate::methods;
@@ -23,8 +26,9 @@ pub(crate) async fn serve(
     listener: tokio::net::TcpListener,
     exit: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    bridge: Arc<Bridge>,
 ) {
-    let app = Router::new().route("/", post(handle));
+    let app = Router::new().route("/", post(handle)).with_state(bridge);
     let server = axum::serve(listener, app);
     tokio::select! {
         result = server => {
@@ -52,15 +56,18 @@ async fn signal_then_grace(exit: Arc<AtomicBool>, shutdown: Arc<AtomicBool>) {
     tokio::time::sleep(SHUTDOWN_GRACE).await;
 }
 
-/// Parse the request body as a single JSON-RPC 2.0 request (no batch support
-/// in the scaffold) and dispatch it. Malformed bodies answer with the
-/// JSON-RPC parse error rather than axum's extractor error shape. The body is
-/// serialized with serde_json directly (axum runs without its `json` feature
-/// to keep Cargo.lock free of new nodes).
-async fn handle(body: Result<String, StringRejection>) -> impl IntoResponse {
+/// Parse the request body as a single JSON-RPC 2.0 request (no batch support)
+/// and dispatch it. Malformed bodies answer with the JSON-RPC parse error
+/// rather than axum's extractor error shape. The body is serialized with
+/// serde_json directly (axum runs without its `json` feature to keep
+/// Cargo.lock free of new nodes).
+async fn handle(
+    State(bridge): State<Arc<Bridge>>,
+    body: Result<String, StringRejection>,
+) -> impl IntoResponse {
     let response = match body {
         Ok(body) => match serde_json::from_str::<methods::Request>(&body) {
-            Ok(request) => methods::dispatch(request),
+            Ok(request) => methods::dispatch(request, &bridge),
             Err(_) => methods::Response::error(Value::Null, RpcError::parse_error()),
         },
         Err(_) => methods::Response::error(Value::Null, RpcError::parse_error()),

@@ -1,7 +1,26 @@
-//! JSON-RPC 2.0 envelope types and the scaffold method table.
+//! JSON-RPC 2.0 envelope types and the bridge-backed method table.
+//!
+//! Served methods and their sources (see `lib/bridge`):
+//!
+//! | method | source |
+//! |---|---|
+//! | `getHealth` / `getVersion` | plugin liveness |
+//! | `getSlot` | view slot for the requested commitment level |
+//! | `getBlockHeight` | view block height (level-agnostic) |
+//! | `getLatestBlockhash` | view blockhash ring |
+//! | `isBlockhashValid` | view blockhash ring + height |
+//! | `getAccountInfo` / `getBalance` | installed committed-account reader |
+//!
+//! Every other method is method-not-found: bm serves only what it has a
+//! source for. `params` accepts the positional array form (`[ {...} ]`) or
+//! the named object form; an absent `params` means defaults.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use bm_bridge::{Bridge, BridgeAccount};
 
 use crate::error::RpcError;
 
@@ -10,7 +29,6 @@ pub(crate) struct Request {
     #[allow(dead_code)]
     jsonrpc: Option<String>,
     method: String,
-    #[allow(dead_code)]
     params: Option<Value>,
     id: Value,
 }
@@ -45,16 +63,373 @@ impl Response {
     }
 }
 
-/// Scaffold dispatch: two liveness methods; every bridge-backed method
-/// (`getSlot`, `getAccountInfo`, …) lands with `lib/bridge`.
-pub(crate) fn dispatch(request: Request) -> Response {
+/// Commitment level resolved from a request's `commitment` field. Unspecified
+/// means `processed`. `confirmed` names bm's 52% gate (documented deviation —
+/// not Solana's `confirmed`); `finalized` is bm's root, which equals the
+/// processed frontier (single irreversible commit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Processed,
+    Confirmed,
+    Finalized,
+}
+
+impl Level {
+    fn parse(value: &Value) -> Result<Self, RpcError> {
+        match value.as_str() {
+            Some("processed") => Ok(Level::Processed),
+            Some("confirmed") => Ok(Level::Confirmed),
+            Some("finalized") => Ok(Level::Finalized),
+            other => Err(RpcError::invalid_params(format!(
+                "unsupported commitment {other:?}: expected processed/confirmed/finalized"
+            ))),
+        }
+    }
+
+    fn slot(self, bridge: &Bridge) -> u64 {
+        match self {
+            Level::Processed => bridge.view.committed_slot(),
+            Level::Confirmed => bridge.view.confirmed_slot(),
+            Level::Finalized => bridge.view.root_slot(),
+        }
+    }
+}
+
+/// Positional-or-named params: pull the params object whether the client sent
+/// `[ {...} ]` or `{...}` (or nothing).
+fn params_object(params: &Option<Value>) -> &Value {
+    match params {
+        None => &Value::Null,
+        Some(Value::Array(items)) => items.first().unwrap_or(&Value::Null),
+        Some(other) => other,
+    }
+}
+
+fn commitment_of(params: &Option<Value>) -> Result<Level, RpcError> {
+    let object = params_object(params);
+    match object.get("commitment") {
+        None | Some(Value::Null) => Ok(Level::Processed),
+        Some(value) => Level::parse(value),
+    }
+}
+
+fn pubkey_field(params: &Option<Value>, field: &str) -> Result<[u8; 32], RpcError> {
+    let object = params_object(params);
+    let text = object
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params(format!("missing required param `{field}`")))?;
+    let decoded = bs58::decode(text)
+        .into_vec()
+        .map_err(|error| RpcError::invalid_params(format!("`{field}` is not base58: {error}")))?;
+    decoded
+        .try_into()
+        .map_err(|_| RpcError::invalid_params(format!("`{field}` must decode to 32 bytes")))
+}
+
+fn account_value(account: &BridgeAccount) -> Value {
+    json!({
+        "lamports": account.lamports,
+        "owner": bs58::encode(account.owner).into_string(),
+        "data": [BASE64.encode(&account.data), "base64"],
+        "executable": account.executable,
+        "rentEpoch": account.rent_epoch,
+        "space": account.data.len(),
+    })
+}
+
+pub(crate) fn dispatch(request: Request, bridge: &Bridge) -> Response {
     let id = request.id;
-    match request.method.as_str() {
+    let method = request.method.as_str();
+    let params = &request.params;
+    match method {
         "getHealth" => Response::ok(id, json!("ok")),
-        "getVersion" => Response::ok(
-            id,
-            json!({ "bm-plugin-rpc": env!("CARGO_PKG_VERSION"), "scaffold": true }),
-        ),
+        "getVersion" => Response::ok(id, json!({ "bm-plugin-rpc": env!("CARGO_PKG_VERSION") })),
+        "getSlot" => match commitment_of(params) {
+            Ok(level) => Response::ok(id, json!(level.slot(bridge))),
+            Err(error) => Response::error(id, error),
+        },
+        "getBlockHeight" => Response::ok(id, json!(bridge.view.block_height())),
+        "getLatestBlockhash" => {
+            let context = json!({ "slot": bridge.view.committed_slot() });
+            match bridge.view.latest_blockhash() {
+                Some(entry) => Response::ok(
+                    id,
+                    json!({
+                        "context": context,
+                        "value": {
+                            "slot": entry.slot,
+                            "blockhash": bs58::encode(entry.hash).into_string(),
+                            "lastValidBlockHeight": entry.last_valid_block_height,
+                        }
+                    }),
+                ),
+                None => Response::ok(id, json!({ "context": context, "value": null })),
+            }
+        }
+        "isBlockhashValid" => {
+            let object = params_object(params);
+            let text = match object.get("blockhash").and_then(Value::as_str) {
+                Some(text) => text,
+                None => {
+                    return Response::error(
+                        id,
+                        RpcError::invalid_params("missing required param `blockhash`"),
+                    );
+                }
+            };
+            let decoded = match bs58::decode(text).into_vec() {
+                Ok(decoded) => decoded,
+                Err(error) => {
+                    return Response::error(
+                        id,
+                        RpcError::invalid_params(format!("blockhash is not base58: {error}")),
+                    );
+                }
+            };
+            let hash: [u8; 32] = match decoded.try_into() {
+                Ok(hash) => hash,
+                Err(_) => {
+                    return Response::error(
+                        id,
+                        RpcError::invalid_params("blockhash must decode to 32 bytes"),
+                    );
+                }
+            };
+            let height = bridge.view.block_height();
+            let valid = bridge
+                .view
+                .find_blockhash(&hash)
+                .is_some_and(|entry| height <= entry.last_valid_block_height);
+            Response::ok(
+                id,
+                json!({
+                    "context": { "slot": bridge.view.committed_slot() },
+                    "value": valid,
+                }),
+            )
+        }
+        "getAccountInfo" => {
+            let object = params_object(params);
+            if let Some(encoding) = object.get("encoding").and_then(Value::as_str)
+                && encoding != "base64"
+            {
+                return Response::error(
+                    id,
+                    RpcError::invalid_params(format!(
+                        "unsupported encoding {encoding:?}: only base64 is served"
+                    )),
+                );
+            }
+            match pubkey_field(params, "pubkey") {
+                Ok(pubkey) => Response::ok(
+                    id,
+                    json!({
+                        "context": { "slot": bridge.view.committed_slot() },
+                        "value": bridge.account(&pubkey).as_ref().map(account_value),
+                    }),
+                ),
+                Err(error) => Response::error(id, error),
+            }
+        }
+        "getBalance" => match pubkey_field(params, "pubkey") {
+            Ok(pubkey) => {
+                let lamports = bridge
+                    .account(&pubkey)
+                    .map(|account| account.lamports)
+                    .unwrap_or(0);
+                Response::ok(
+                    id,
+                    json!({
+                        "context": { "slot": bridge.view.committed_slot() },
+                        "value": lamports,
+                    }),
+                )
+            }
+            Err(error) => Response::error(id, error),
+        },
         _ => Response::error(id, RpcError::method_not_found()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use bm_bridge::{AccountReader, BlockhashEntry};
+
+    struct Fixed {
+        account: Option<BridgeAccount>,
+    }
+
+    impl AccountReader for Fixed {
+        fn get(&self, _pubkey: &[u8; 32]) -> Option<BridgeAccount> {
+            self.account.clone()
+        }
+    }
+
+    fn request(method: &str, params: Option<Value>) -> Request {
+        serde_json::from_str(
+            &serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn result(request: Request, bridge: &Bridge) -> Value {
+        match dispatch(request, bridge) {
+            Response {
+                result: Some(value),
+                error: None,
+                ..
+            } => value,
+            other => panic!("expected ok result, got {other:?}"),
+        }
+    }
+
+    fn error_code(request: Request, bridge: &Bridge) -> i64 {
+        match dispatch(request, bridge) {
+            Response {
+                error: Some(error), ..
+            } => error.code,
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    fn populated_bridge() -> Arc<Bridge> {
+        let bridge = Bridge::new();
+        bridge.view.set_committed_slot(42);
+        bridge.view.set_confirmed_slot(41);
+        bridge.view.set_root_slot(40);
+        bridge.view.set_block_height(1000);
+        bridge.view.set_capitalization(1_000_000);
+        bridge.view.push_blockhash(BlockhashEntry {
+            hash: [0xAB; 32],
+            slot: 42,
+            last_valid_block_height: 1150,
+        });
+        assert!(
+            bridge
+                .install_accounts(Arc::new(Fixed {
+                    account: Some(BridgeAccount {
+                        lamports: 7,
+                        rent_epoch: 3,
+                        owner: [9; 32],
+                        executable: false,
+                        data: vec![1, 2, 3, 4],
+                    })
+                }))
+                .is_ok()
+        );
+        bridge
+    }
+
+    #[test]
+    fn get_slot_maps_commitment_levels_to_view_slots() {
+        let bridge = populated_bridge();
+        assert_eq!(result(request("getSlot", None), &bridge), json!(42));
+        assert_eq!(
+            result(
+                request("getSlot", Some(json!([{ "commitment": "confirmed" }]))),
+                &bridge
+            ),
+            json!(41)
+        );
+        assert_eq!(
+            result(
+                request("getSlot", Some(json!({ "commitment": "finalized" }))),
+                &bridge
+            ),
+            json!(40)
+        );
+        assert_eq!(
+            error_code(
+                request("getSlot", Some(json!([{ "commitment": "weird" }]))),
+                &bridge
+            ),
+            -32602
+        );
+    }
+
+    #[test]
+    fn blockhash_methods_serve_the_ring() {
+        let bridge = populated_bridge();
+        let latest = result(request("getLatestBlockhash", None), &bridge);
+        assert_eq!(latest["value"]["slot"], json!(42));
+        assert_eq!(latest["value"]["lastValidBlockHeight"], json!(1150));
+        assert_eq!(
+            latest["value"]["blockhash"],
+            json!(bs58::encode([0xAB; 32]).into_string())
+        );
+
+        let hash = bs58::encode([0xAB; 32]).into_string();
+        let valid = result(
+            request("isBlockhashValid", Some(json!([{ "blockhash": hash }]))),
+            &bridge,
+        );
+        assert_eq!(valid["value"], json!(true));
+        let other = bs58::encode([0xCD; 32]).into_string();
+        let invalid = result(
+            request("isBlockhashValid", Some(json!([{ "blockhash": other }]))),
+            &bridge,
+        );
+        assert_eq!(invalid["value"], json!(false));
+    }
+
+    #[test]
+    fn account_methods_serve_committed_reads() {
+        let bridge = populated_bridge();
+        let pubkey = bs58::encode([1; 32]).into_string();
+        let info = result(
+            request(
+                "getAccountInfo",
+                Some(json!([{ "pubkey": pubkey, "encoding": "base64" }])),
+            ),
+            &bridge,
+        );
+        assert_eq!(info["value"]["lamports"], json!(7));
+        assert_eq!(info["value"]["space"], json!(4));
+        assert_eq!(
+            info["value"]["data"],
+            json!([BASE64.encode([1, 2, 3, 4]), "base64"])
+        );
+
+        let balance = result(
+            request("getBalance", Some(json!([{ "pubkey": pubkey }]))),
+            &bridge,
+        );
+        assert_eq!(balance["value"], json!(7));
+
+        // A fresh bridge with no reader fails closed: null info, zero balance.
+        let bare = Bridge::new();
+        let info = result(
+            request("getAccountInfo", Some(json!([{ "pubkey": pubkey }]))),
+            &bare,
+        );
+        assert_eq!(info["value"], Value::Null);
+        let balance = result(
+            request("getBalance", Some(json!([{ "pubkey": pubkey }]))),
+            &bare,
+        );
+        assert_eq!(balance["value"], json!(0));
+    }
+
+    #[test]
+    fn unknown_methods_stay_not_found() {
+        let bridge = populated_bridge();
+        assert_eq!(error_code(request("getBlock", None), &bridge), -32601);
+        assert_eq!(
+            error_code(
+                request("getAccountInfo", Some(json!([{ "pubkey": "!!!" }]))),
+                &bridge
+            ),
+            -32602
+        );
     }
 }
