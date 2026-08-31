@@ -4,6 +4,14 @@
 Current behavior and limits are defined by `lib/shred/src/window.rs`,
 `lib/shred/src/repair.rs`, `lib/shred/src/decode.rs`, and their tests.
 
+> **Tentative target interaction (2026-08-31):**
+> [`agave-observer-bank-parity.md`](agave-observer-bank-parity.md) removes the
+> custom 52% replay gate and requires block identity plus multiple RAM-only
+> processed forks above the durable state. Zone-H/root anchoring, completion
+> ownership, repair targeting, and the memory budget will need redesign before
+> that proposal can land. The historical as-built behavior below remains current
+> until then.
+
 The design was implemented in `70fbede` and host-validated by the ~19 h
 2026-07-05 soak
 ([`docs/reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md`](../reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md)):

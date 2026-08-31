@@ -200,6 +200,14 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
   monotone `write_version`, `is_startup: false`, and sysvar/reward writes
   included. Tx/block/entry subscriptions and deshred/replay-info streams
   remain refused — bm has no retention source for them.
+- [ ] Review the tentative
+  [Agave observer-bank parity design](docs/design/agave-observer-bank-parity.md).
+  It proposes removing bm's custom 52% replay gate, keeping processed forks in
+  RAM, reproducing Agave's HSF+Tower `processed` and exact-hash >2/3
+  `confirmed` banks, optimistically applying confirmed ancestry to the
+  single-version delta, and failing terminal on a later root violation. This is
+  not an approved implementation target and does not change the current bridge,
+  fork-choice, persistence, or acceptance behavior above.
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies

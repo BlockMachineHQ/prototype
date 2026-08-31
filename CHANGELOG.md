@@ -12,6 +12,13 @@ commit can be pinned.
 
 ## 2026-08-31
 
+- **Recorded a tentative Agave processed/confirmed observer-bank design** — the
+  proposal removes bm's historical custom 52% replay gate from the target
+  architecture, keeps processed forks RAM-only, ports the minimum pinned-Agave
+  HSF/Tower and exact-hash >2/3 confirmation state machines, and preserves the
+  single-version delta through an optimistic confirmed-commit plus terminal
+  root-violation contract. It is documentation only and remains unapproved for
+  implementation → [design](docs/design/agave-observer-bank-parity.md).
 - **Wired account subscriptions over the Yellowstone stream plugin** —
   `Subscribe` now serves `accounts` filters instead of refusing them with
   "no source in bm yet". The driver stashes each slot's net CHANGED write-set
