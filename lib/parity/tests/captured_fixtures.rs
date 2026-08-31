@@ -70,7 +70,48 @@ fn captured_duplicate_shred_proofs_are_wellformed() {
         assert!(d["chunk_len"].as_u64().expect("chunk_len") > 0);
         assert!(d["num_chunks"].as_u64().expect("num_chunks") >= 1);
         assert!(
-            d["chunk_index"].as_u64().expect("chunk_index") < d["num_chunks"].as_u64().unwrap()
+            d["chunk_index"].as_u64().expect("chunk_index")
+                < d["num_chunks"].as_u64().expect("num_chunks")
         );
+    }
+}
+
+#[test]
+fn captured_classified_conflict_sample_is_wellformed() {
+    let events = load_lines("a1-classified-shred-conflicts-sample.ndjson");
+    assert!(events.len() >= 500, "expected a real sample");
+    let valid_classes = [
+        "data_conflict",
+        "code_same_fec",
+        "code_recomposed",
+        "uncapped",
+    ];
+    let mut kinds = std::collections::HashSet::new();
+    for e in &events {
+        let class = e["class"].as_str().expect("class");
+        assert!(valid_classes.contains(&class), "class {class}");
+        kinds.insert(e["shred_type"].as_str().expect("shred_type").to_string());
+        assert!(e["slot"].as_u64().expect("field") > 0);
+        assert!(e["digest"].as_str().expect("digest").len() == 16);
+        if e["shred_type"] == "data" {
+            // Data conflicts carry the version discriminators: a chained
+            // merkle root and (when parseable) the parent slot.
+            assert!(e["merkle_root"].is_string());
+        }
+    }
+    assert!(
+        kinds.contains("data") && kinds.contains("code"),
+        "sample covers both variants: {kinds:?}"
+    );
+
+    let slots = load_lines("a1-classified-conflict-slots-sample.ndjson");
+    assert!(slots.len() >= 200);
+    for s in &slots {
+        let data_keys = s["data_conflict_keys"].as_u64().expect("field");
+        let two = s["data_two_version_keys"].as_u64().expect("two");
+        let many = s["data_many_version_keys"].as_u64().expect("many");
+        assert!(two + many >= data_keys);
+        // The corpus finding: no slot's data conflicts are proof-backed.
+        assert!(!s["proof_backed"].as_bool().unwrap());
     }
 }
