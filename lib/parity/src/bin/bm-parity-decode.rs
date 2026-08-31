@@ -123,9 +123,10 @@ fn decode_one(file: &Path, out_dir: &Path) -> Result<Counters, Box<dyn std::erro
     let mut conflicts_f = conflicts_f;
 
     let mut c = Counters::default();
-    // One digest per distinct (slot, shred index); a second distinct digest
-    // for the same key is a conflicting-version candidate.
-    let mut seen: HashMap<(u64, u32), u64> = HashMap::new();
+    // One digest per distinct ShredId (slot, shred index, data/code); a
+    // second distinct digest for the same identity is a
+    // conflicting-version candidate.
+    let mut seen: HashMap<(u64, u32, bool), u64> = HashMap::new();
 
     for_each_udp_packet(file, |p| {
         c.packets += 1;
