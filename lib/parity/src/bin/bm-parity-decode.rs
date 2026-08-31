@@ -180,7 +180,11 @@ fn decode_one(file: &Path, out_dir: &Path) -> Result<Counters, Box<dyn std::erro
                     return;
                 };
                 c.shred_parsed += 1;
-                let key = (shred.slot(), shred.index());
+                // Agave's shred identity is ShredId(slot, index, ShredType)
+                // (ledger/src/shred.rs); two payloads for one identity are
+                // conflicting-version candidates.
+                let is_data = shred.is_data();
+                let key = (shred.slot(), shred.index(), is_data);
                 let mut hasher = DefaultHasher::new();
                 p.payload.hash(&mut hasher);
                 let digest = hasher.finish();
@@ -190,6 +194,7 @@ fn decode_one(file: &Path, out_dir: &Path) -> Result<Counters, Box<dyn std::erro
                             "ts_us": p.ts_us,
                             "slot": key.0,
                             "shred_index": key.1,
+                            "shred_type": if is_data { "data" } else { "code" },
                             "stream": format!("{:?}", p.stream),
                             "src": format!("{}.{}.{}.{}", p.src[0], p.src[1], p.src[2], p.src[3]),
                         });
