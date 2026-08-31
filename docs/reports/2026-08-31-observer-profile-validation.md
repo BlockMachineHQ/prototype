@@ -1,0 +1,75 @@
+# Observer-profile validation on the reference host (sahil)
+
+> Status: leg-2 restart in progress at authoring time; evidence sections
+> below are updated as the leg completes. This is the gate-1 evidence
+> document for the deterministic zero-stake no-voting observer profile
+> (docs/design/agave-observer-bank-parity.md, "Parity contract").
+
+## Host and binary
+
+- `sahil-server`, 16 vCPU, 64 GB RAM, 2 TB disk (borrowed external host,
+  operator-provided 2026-08-31).
+- Agave `4.2.1 (src:c4b48df9)` — **upstream**, not the bm fork `3e51643`.
+  The fork's only delta is the Bank-free `shred::recover` export, a
+  library-surface addition with no validator-behavior effect; recorded as a
+  provenance note, not a deviation. Gate-1 may require a fork-rev rebuild
+  for the final matched-window runs.
+- Launch: `--no-voting --no-xdp --no-port-check`, gossip entrypoints,
+  private RPC :8100, Yellowstone geyser :8101 (config `~/yellowstone.json`,
+  an external consumer reattaches after restarts), identity
+  `TRoVPcwgGaXT8PeuN2KT6t1YFH3nKQEssd7RGgKCgXx`, ledger
+  `~/.agave/ledger`, `RUST_LOG="info,solana_metrics=off"`.
+- Leg-1 ran 06:14:57Z→15:36Z with `--log -` into a tmux pane (history
+  flooded by Yellowstone contact-info replay — per-slot `bank frozen` lines
+  unrecoverable for leg 1). Leg-2 relaunched 15:37Z with
+  `--log ~/observer/leg2.log` (launcher `~/observer/run-agave-leg2.sh`).
+
+## Empirical profile evidence
+
+1. **Leader-schedule absence (propagation vacuity).** `getLeaderSchedule`
+   filtered by the node identity returns `{}` for the current epoch: the
+   identity leads zero slots, so `progress_map`'s `is_leader_slot` is
+   always false and the propagation precondition is vacuous — the design's
+   required empirical check.
+2. **No Tower persistence on clean `--no-voting` exit.** After the leg-1
+   SIGTERM (clean exit, 15:36:21Z), no `tower.bin` or any tower artifact
+   exists in the ledger. Fresh-Tower-per-leg is therefore trivially
+   satisfied across clean restarts on this binary; the design's
+   "persisted Tower even when not voting" concern does not materialize
+   here. Leg-2's boot log captures the tower create path (below).
+3. **Processed/confirmed publication (leg 1).** RPC `getSlot` at ~250 ms:
+   processed and confirmed advance in lockstep at cluster cadence
+   (≈3.4 slots/s during catch-up), finalized trailing 32 slots. The poller
+   (`~/observer/slot_transitions.ndjson`, tmux `poll`) records the
+   transition sequence including the restart gap.
+4. **Restart discipline (leg 2).** Clean stop at 15:36:21Z; relaunch
+   15:37:00Z chose a fresh snapshot fetch (463 MB incremental from a
+   gossip peer) + full storage rebuild rather than ledger-only catch-up —
+   the standard Agave restart path; zero collisions reported throughout
+   the rebuild. [TO CONFIRM WHEN REPLAY STARTS: tower create line, first
+   `bank frozen` line, processed resumption timestamp, lockstep cadence.]
+5. **No Alpenglow crossing.** The pinned source asserts pre-Alpenglow in
+   `handle_votable_bank`; no such failure appeared in either leg.
+
+## Artifacts
+
+- `~/observer/slot_transitions.ndjson` — 250 ms poller trace (processed /
+  confirmed / finalized), covering the restart gap.
+- `~/observer/leg2.log` — file-logged leg-2 (snapshot fetch, rebuild, and
+  the replay-phase evidence once it starts).
+- `~/observer/run-agave-leg2.sh` — leg-2 launcher (provenance).
+- Trace tooling: `lib/parity::trace` (poller normalization, `bank frozen`
+  parsing, sequence diff).
+
+## Limitations
+
+- Poll-granularity transitions (250 ms) may miss sub-interval processed
+  switches; the per-slot authoritative record is the `bank frozen` log
+  line (slot → bank hash), with commitment levels joined from the poller.
+- Windows do not overlap the bm-side baseline captured earlier the same
+  day (bm window 12:49→13:35Z; reference leg 1 pane-trace lost, leg 2
+  boots after 15:37Z), so slot-level bm-vs-reference comparison is
+  deferred to the matched-window node-tier runs (Phases 3-5).
+- Stake-0 verification is indirect (leader-schedule absence + no vote
+  transmission with `--no-voting`); an explicit stake lookup was not
+  performed.

@@ -269,21 +269,27 @@ revisions; they do not make D1 an active runtime host.
   raw-capture window ran on P1 and A1 (passive tcpdump, manifests and carve
   summaries under `/home/bm/phase0-capture/20260831T1450Z/` on each host;
   see the [session report](docs/reports/2026-08-31-phase0-capture-and-harness.md));
-  A1's live-soak capture yields ~1,500-peer turbine shreds with ~55%
-  duplicate payloads, a 3,000-peer repair corpus, and 2,100-peer gossip
-  traffic carrying full vote transactions, while P1 confirms the F1 stream
-  is single-peer and deduplicated), the algorithm tier is seeded as
-  `lib/parity` (three verbatim vendored modules with upstream tests green,
-  documented HSF core-only cut, five differential fixtures green against
-  bm's ports; gate findings in `lib/parity/DEPENDENCIES.md`), the carving
-  CLI is `lib/carve` (streaming, bounded memory), and the node-tier
-  comparator exists in `lib/parity::trace`. The observer profile on the
-  borrowed host (`sahil`, upstream 4.2.1 `--no-voting`) has proven
-  leader-schedule absence and clean-exit tower non-persistence; its leg-2
-  file-logged restart was collecting transition traces unattended at
-  session end. Remaining: leg-2 trace analysis + profile report, fixture
-  carving depth (shred/gossip/vote decoding), and the bm-side node-tier
-  trace source.
+  the A1 corpus is fully decoded in `decoded/` there — 12.6M gossip vote
+  records carrying the full `(voter, slot, bank hash, root)` state bm's
+  runtime discards, 7.77M ShredId-keyed conflicting-payload candidates
+  (repair-fan-out-dominated, variant classification open), and 249k cluster
+  DuplicateShred proofs (36 distinct historical duplicate slots in leg 1) —
+  with first samples packaged in-repo
+  (`lib/parity/fixtures/captured/`). The algorithm tier is `lib/parity`
+  (three verbatim vendored modules with upstream tests green, documented
+  HSF core-only cut, five differential fixtures green against bm's ports;
+  gate findings in `lib/parity/DEPENDENCIES.md`), carving is
+  `lib/carve`/`bm-parity-decode`, and the node-tier comparator exists in
+  `lib/parity::trace` with bm's linear baseline extracted (8,697 slots,
+  zero discontinuities over the capture window). The observer profile on
+  the borrowed host (`sahil`, upstream 4.2.1 `--no-voting`) has proven
+  leader-schedule absence and clean-exit tower non-persistence
+  ([profile report](docs/reports/2026-08-31-observer-profile-validation.md));
+  its leg-2 file-logged restart was still completing its full-snapshot
+  storage rebuild at session handoff (poller and file log collecting
+  unattended). Remaining: leg-2 transition-trace analysis, conflict
+  classification (variant/proof-size aware), and matched-window node-tier
+  runs.
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies
