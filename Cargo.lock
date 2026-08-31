@@ -1164,6 +1164,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bm-parity"
+version = "0.1.0"
+dependencies = [
+ "ahash 0.8.12",
+ "bm-shred",
+ "log",
+ "serde",
+ "serde_json",
+ "solana-clock",
+ "solana-epoch-schedule",
+ "solana-hash",
+ "solana-pubkey 4.2.0",
+ "solana-runtime",
+ "trees",
+]
+
+[[package]]
 name = "bm-plugin-rpc"
 version = "0.1.0"
 dependencies = [

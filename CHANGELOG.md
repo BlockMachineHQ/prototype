@@ -12,6 +12,44 @@ commit can be pinned.
 
 ## 2026-08-31
 
+- **Stood up the Phase 0 algorithm-tier differential harness (`lib/parity`)** —
+  vendored the pinned-Agave (`3e51643`) consensus modules
+  `tree_diff`, `vote_stake_tracker`, and
+  `latest_validator_votes_for_frozen_banks` verbatim (their six upstream
+  unit tests pass unmodified) plus a documented core-only cut of
+  `HeaviestSubtreeForkChoice` (Bank/Tower-coupled items cut with inline
+  markers; pure methods re-homed; upstream test module excluded with the
+  rationale recorded). Five shared fixtures (descendant-vote confirmation,
+  sibling-fork defection latch, lower-slot tiebreak, subtract-on-change,
+  duplicate-slot versions) drive both the vendored modules and bm's
+  `fork_choice`/`vote_tally` ports with identical inputs, asserting
+  per-step subtree-weight equality and pinning bm's documented divergences
+  (52% latch, slot-only identity). `VersionedEpochStakes` is a parity-local
+  mirror because the upstream constructor is feature-gated behind
+  `dev-context-only-utils` (lockfile side effects); all compile-level
+  findings recorded for open gate 6 in `lib/parity/DEPENDENCIES.md`. Test
+  surface only — nothing wired into the runtime. Full local gate passed
+  (check, Clippy `-D warnings`, release tests) →
+  [design](docs/design/agave-observer-bank-parity.md).
+- **Executed the Phase 0 time-boxed fixture-capture window (passive interface
+  captures on P1 and A1)** — operator-approved one-hour budget, executed
+  within it. Four raw pcap legs per host under
+  `/home/bm/phase0-capture/20260831T1450Z/` on each host (manifests record
+  windows, filters, revisions, and the A1 live-bm context incl. metrics
+  snapshots `t0/t1/t2`): P1 captured the F1 Jito fanout on `udp/8001` with bm
+  stopped; A1 captured `udp/8001 + udp/9001 + udp/8002` (shreds, repair,
+  gossip) passively alongside its healthy `a8f18b4` soak (zero bank-hash
+  mismatches throughout). Effective coverage ~13:49Z→13:04Z plus
+  ~13:12Z→13:34Z true UTC per host (~37 min combined), all files
+  header-verified. No repo code changed (tcpdump used instead of capture
+  hooks); operational note: Debian tcpdump's privsep chroot breaks `-G`
+  rotation to absolute paths — `-Z root` is required. The capture also
+  surfaced a fresh instance of the missing-ALT fatal: the P1 `22e48a4`
+  run halted at `bank_slot=443139151` (11:23:54Z) — a fresh-snapshot
+  reproduction of blocker 3; quarantine artifact, log, and store metadata
+  preserved on P1 (`/home/bm/fatal-evidence/20260831-alt-slot443139151/`),
+  terminal store cleared by operator decision, and P1 relaunched as a clean
+  soak on `22e48a4` (tmux `bm-soak`).
 - **Revised the tentative Agave observer-bank parity design to revision 2**
   — applied a three-agent audit (bm-code verification, pinned-Agave
   verification at `3e51643`, adversarial grill) and recorded the operator

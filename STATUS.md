@@ -56,6 +56,22 @@ window with zero mismatch and prefetch faults; P1 lag moved `0 -> 2`, so the
 sample shows reduced memory headroom rather than a captured terminal tip-loss.
 See the [comparison report](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md).
 
+After that sample, the P1 `22e48a4` run halted fatally at `443139151`
+(`replay_fatal=true`, 2026-08-31T11:23:54Z) with the recurrent missing-ALT
+error ("Transaction loads an address lookup table account that doesn't exist").
+This is a fresh-snapshot reproduction of blocker 3 with the evidence sidecar
+landed; the 236 MB quarantine artifact, full run log, and store metadata are
+preserved on P1 at `/home/bm/fatal-evidence/20260831-alt-slot443139151/`. On
+2026-08-31 the operator decided to clear the terminal store after preservation
+and relaunch P1 as a clean soak (`22e48a4`, tmux `bm-soak`,
+`bm-20260831T150422Z.log`, `--fresh-snapshot` bootstrap in progress). The same
+day, the Phase 0 fixture-capture window (one-hour operator budget) passively
+captured raw F1 shred traffic on P1 and shreds+repair+gossip alongside the
+healthy A1 `a8f18b4` soak into `/home/bm/phase0-capture/20260831T1450Z/` on
+each host (manifests and bm metrics snapshots included; no repo code changed).
+This is the deadline-critical Phase 0 asset ahead of the 2026-09-05 Jito
+ShredStream shutdown.
+
 The 2026-08-22 through 2026-08-23 D1 run bootstrapped from a fresh snapshot,
 passed self-check, and ran exact replay for about 19 hours 46 minutes. A direct
 `SIGINT` published a clean checkpoint at slot `441110728`. Candidate `69fca45`
@@ -118,8 +134,11 @@ bar before `main` can be called fully gated.
    2026-08-23 same-store resume added 238 exact matches before a second clean
    stop. The 48-hour acceptance duration remains explicitly waived, not passed.
 3. [ ] **Classify the recurrent missing/inactive-ALT fatal.** The diagnostic
-   sidecar and lifecycle coverage are landed. Fresh-snapshot reproduction,
-   physical-absence versus inactivity classification, and any causal fix remain.
+   sidecar and lifecycle coverage are landed. Fresh-snapshot reproduction
+   occurred on 2026-08-31 (P1 `22e48a4`, slot `443139151`, evidence preserved
+   on P1 at `/home/bm/fatal-evidence/20260831-alt-slot443139151/`);
+   physical-absence versus inactivity classification and any causal fix
+   remain.
 4. [ ] **Diagnose the zero-subtree-stake confirmation stall.** Explain why child
    `438454330` retained zero stake for 12,040 seconds and preserve the accepted
    and rejected vote-weight trail before assigning causality.
@@ -246,7 +265,17 @@ revisions; they do not make D1 an active runtime host.
   two-tier differential oracle (algorithm-exact vendored-module tests plus
   shared fixtures; node-tier transition-exact comparison). Fixture capture
   is the time-critical leg; no observer-bank runtime architecture begins
-  until the profile and oracle are reliable.
+  until the profile and oracle are reliable. Progress 2026-08-31: the
+  raw-capture window ran on P1 and A1 (passive tcpdump, manifests under
+  `/home/bm/phase0-capture/20260831T1450Z/` on each host; Jito stream is
+  deduplicated upstream so duplicate-version fixtures must come from
+  window-reject/repair mining, the observer host, or synthesis), and the
+  algorithm tier is seeded as `lib/parity` (three verbatim vendored modules
+  with upstream tests green, documented HSF core-only cut, five differential
+  fixtures green against bm's ports; gate findings in
+  `lib/parity/DEPENDENCIES.md`). Remaining: observer-profile validation on
+  the approved external host, fixture carving from the captures, and the
+  node-tier comparator.
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies
