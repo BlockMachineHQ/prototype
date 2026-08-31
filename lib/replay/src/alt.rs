@@ -410,7 +410,7 @@ mod tests {
         data: Vec<u8>,
     ) -> (StoreAddressLoader, std::path::PathBuf, Arc<OverlayStore>) {
         let dir = temp_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         base.commit_slot(
             1,
             &[AccountWrite {
@@ -647,7 +647,7 @@ mod tests {
     #[test]
     fn post_snapshot_create_is_visible_in_hot_and_after_flush_in_delta() {
         let dir = temp_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (overlay, _worker) = OverlayStore::spawn(base, 0);
         let overlay = Arc::new(overlay);
 
@@ -711,7 +711,7 @@ mod tests {
     #[test]
     fn extension_written_this_slot_activates_next_slot() {
         let dir = temp_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (overlay, _worker) = OverlayStore::spawn(base, 0);
         let overlay = Arc::new(overlay);
 
@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn deactivation_cooldown_follows_slot_hashes() {
         let dir = temp_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (overlay, _worker) = OverlayStore::spawn(base, 0);
         let overlay = Arc::new(overlay);
 
@@ -824,7 +824,7 @@ mod tests {
     #[test]
     fn close_tombstone_hides_table_immediately_and_durably() {
         let dir = temp_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (overlay, _worker) = OverlayStore::spawn(base, 0);
         let overlay = Arc::new(overlay);
 
