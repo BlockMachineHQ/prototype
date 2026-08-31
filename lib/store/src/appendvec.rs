@@ -49,6 +49,24 @@ fn read_pubkey(buf: &[u8], off: usize) -> [u8; 32] {
         .expect("bounds-checked by caller")
 }
 
+/// Read only the lamports field from a record header.
+pub(crate) fn lamports_at(buf: &[u8], off: usize) -> Result<u64, &'static str> {
+    let field = off.checked_add(48).ok_or("lamports offset overflow")?;
+    if field.checked_add(8).is_none_or(|end| end > buf.len()) {
+        return Err("lamports field out of bounds");
+    }
+    Ok(read_u64(buf, field))
+}
+
+/// Read only the owner field from a record header.
+pub(crate) fn owner_at(buf: &[u8], off: usize) -> Result<[u8; 32], &'static str> {
+    let field = off.checked_add(64).ok_or("owner offset overflow")?;
+    if field.checked_add(32).is_none_or(|end| end > buf.len()) {
+        return Err("owner field out of bounds");
+    }
+    Ok(read_pubkey(buf, field))
+}
+
 /// Decode the record whose `StoredMeta` starts at `off`. Errors carry a
 /// `&'static str` reason — `Base::get` wraps into `StoreError::Malformed`.
 pub fn parse_at(buf: &[u8], off: usize) -> Result<AvRecord<'_>, &'static str> {
@@ -84,4 +102,37 @@ pub fn parse_at(buf: &[u8], off: usize) -> Result<AvRecord<'_>, &'static str> {
         executable,
         data: &buf[data_start..data_end],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_fields_do_not_require_data_bytes() {
+        let mut header = [0u8; 96];
+        header[48..56].copy_from_slice(&42u64.to_le_bytes());
+        header[64..96].copy_from_slice(&[7u8; 32]);
+
+        assert_eq!(lamports_at(&header, 0), Ok(42));
+        assert_eq!(owner_at(&header, 0), Ok([7u8; 32]));
+        assert!(matches!(
+            parse_at(&header, 0),
+            Err("record header out of bounds")
+        ));
+    }
+
+    #[test]
+    fn header_fields_check_their_own_bounds() {
+        assert_eq!(
+            lamports_at(&[0u8; 55], 0),
+            Err("lamports field out of bounds")
+        );
+        assert_eq!(owner_at(&[0u8; 95], 0), Err("owner field out of bounds"));
+        assert_eq!(
+            lamports_at(&[], usize::MAX),
+            Err("lamports offset overflow")
+        );
+        assert_eq!(owner_at(&[], usize::MAX), Err("owner offset overflow"));
+    }
 }
