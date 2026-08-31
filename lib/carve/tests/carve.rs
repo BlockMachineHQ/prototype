@@ -15,15 +15,15 @@ fn sll2_udp_record(
     payload: &[u8],
 ) -> Vec<u8> {
     let mut rec = Vec::new();
-    // SLL2 header
-    rec.extend_from_slice(&0u16.to_be_bytes()); // protocol = 0 (not linux-internal)
+    // SLL2 header (libpcap layout): protocol @0 big-endian, reserved @2,
+    // if_index @4, hatype @8, pkttype @10, halen @11, addr @12.
+    rec.extend_from_slice(&0x0800u16.to_be_bytes()); // ETH_P_IP
     rec.extend_from_slice(&0u16.to_be_bytes()); // reserved
-    rec.extend_from_slice(&0u16.to_be_bytes()); // interface index
+    rec.extend_from_slice(&2u32.to_be_bytes()); // interface index
     rec.extend_from_slice(&1u16.to_be_bytes()); // ARPHRD_ETHER
     rec.push(0); // packet type: incoming
-    rec.push(0); // link-layer address length
-    rec.extend_from_slice(&[0u8; 8]);
-    rec.extend_from_slice(&0x0800u16.to_be_bytes()); // IPv4
+    rec.push(6); // link-layer address length (ETH_ALEN)
+    rec.extend_from_slice(&[0xbc, 0x0f, 0xfe, 0x3d, 0xa3, 0xaa, 0, 0]);
 
     // IPv4 header (20 bytes, no options)
     let udp_len = 8 + payload.len();

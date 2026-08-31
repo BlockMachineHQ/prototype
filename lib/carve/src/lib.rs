@@ -181,12 +181,13 @@ pub fn carve_bytes(data: &[u8], file: &str) -> Result<CarveSummary, CarveError> 
         }
         off = rec + incl_len;
         let rec = &data[rec..rec + incl_len];
-        // SLL2 (20 bytes): proto(2) reserved(2) if(2) arphrd(2) pkttype(1)
-        // addrlen(1) addr(8) protocol(2)
-        if rec.len() < 20 || u16_at(rec, 0) != 0 {
+        // SLL2 (20 bytes, libpcap pcap/sll.h): sll2_protocol (offset 0,
+        // ALWAYS big-endian), sll2_reserved (2), sll2_if_index (4),
+        // sll2_hatype (2), sll2_pkttype (1), sll2_halen (1), sll2_addr (8).
+        if rec.len() < 20 {
             continue;
         }
-        let eth_proto = u16_at(rec, 18);
+        let eth_proto = u16::from_be_bytes([rec[0], rec[1]]);
         if eth_proto != 0x0800 {
             continue; // not IPv4
         }
