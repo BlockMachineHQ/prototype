@@ -5,6 +5,7 @@
 #   make gate        # local release gate
 #   make run         # run bm locally (release, BM_FLAGS; logs to ~/.blockmachine/logs/)
 #   make stop        # signal bm directly, wait, verify its clean checkpoint
+#   make bench       # head-to-head Yellowstone slot-stream bench (BENCH_* vars)
 # ─────────────────────────────────────────────────────────────────────
 
 .DEFAULT_GOAL := help
@@ -33,6 +34,22 @@ STREAM_BIND  ?= 0.0.0.0:8101
 SHRED_RAM_SLOTS  ?= 2048
 SHRED_RAM_BYTES  ?= 2147483648
 READ_CACHE_BYTES ?= 4294967296
+
+# ── Fanout bench (bm-bench) ─────────────────────────────────────────
+# Head-to-head Yellowstone slot-stream comparison (bin/bench). A: sahil's
+# Agave + Yellowstone; B: bm on A1 :8101 (open per ops/hosts/nftables.conf).
+# x-tokens are never defaulted here: export A_X_TOKEN/B_X_TOKEN to reach
+# endpoints that require one (the binary reads them from the environment).
+BENCH_A_ENDPOINT ?= grpc://159.195.206.123:8101
+BENCH_B_ENDPOINT ?= grpc://152.53.162.73:8101
+BENCH_A_LABEL    ?= agave
+BENCH_B_LABEL    ?= bm
+BENCH_DURATION   ?= 60
+BENCH_FLAGS ?= --a-endpoint $(BENCH_A_ENDPOINT) \
+	--b-endpoint $(BENCH_B_ENDPOINT) \
+	--a-label $(BENCH_A_LABEL) \
+	--b-label $(BENCH_B_LABEL) \
+	--duration $(BENCH_DURATION)
 
 # ── Local state dirs (CLI defaults, overridable) ────────────────────
 LOGS_DIR     ?= ~/.blockmachine/logs
@@ -63,7 +80,7 @@ EXTRA_FLAGS ?=
 # escalates — a checkpoint stop can legitimately take tens of seconds.
 STOP_TIMEOUT ?= 900
 
-.PHONY: help all build run stop test clean fmt-check check clippy gate
+.PHONY: help all build run stop bench test clean fmt-check check clippy gate
 
 help: ## show this help
 	@awk 'BEGIN { FS = ":.*## " } \
@@ -136,6 +153,9 @@ stop: ## signal bm directly (one SIGINT), wait, verify its clean checkpoint
 	[ ! -e "$$db/state.bin.tmp" ] || { echo "ERROR: temporary checkpoint remains at $$db/state.bin.tmp"; exit 1; }; \
 	echo "$$exit_line"; \
 	echo "clean checkpoint verified: $$db/state.bin"
+
+bench: ## run bm-bench slot-stream comparison (endpoints/labels/duration via BENCH_*)
+	cargo run -p bm-bench --release --locked -- $(BENCH_FLAGS)
 
 test: ## cargo test (release, locked)
 	ulimit -n 65536 && cargo test --workspace --release --locked

@@ -1,0 +1,32 @@
+[package]
+name = "bm-bench"
+version.workspace = true
+edition.workspace = true
+
+# Head-to-head Yellowstone slot-stream bench (see src/lib.rs). A standalone
+# client tool: it never links the bm substrate, only the stream plugin's
+# public generated GeyserClient — both endpoints get byte-identical
+# SubscribeRequests, which is the apples-to-apples guarantee.
+
+[dependencies]
+# Reuses the vendored Yellowstone-shaped geyser contract and its generated
+# client (fanout/stream/src/proto.rs). No new lockfile nodes: every crate
+# below is already resolved at these exact versions.
+bm-stream = { workspace = true }
+# Private multi-thread runtime for the two collector tasks plus the window
+# loop. Same pins bm-stream resolves.
+tokio = { version = "=1.53.1", features = [
+    "rt-multi-thread",
+    "net",
+    "time",
+    "macros",
+    "sync",
+] }
+tonic = "=0.14.6"
+tokio-stream = "=0.1.19"
+clap = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+# Integration fixture: two in-process bm-stream servers over live bridges.
+bm-bridge = { workspace = true }

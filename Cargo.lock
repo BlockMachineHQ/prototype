@@ -1137,6 +1137,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bm-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bm-bridge",
+ "bm-stream",
+ "clap",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+]
+
+[[package]]
 name = "bm-bridge"
 version = "0.1.0"
 dependencies = [
