@@ -12,6 +12,20 @@ commit can be pinned.
 
 ## 2026-08-31
 
+- **Carved the Phase 0 captures and stood up the node-tier trace tools** —
+  `lib/carve` (bm-carve CLI) streams the 2026-08-31 pcaps with bounded
+  memory and classifies shred/repair/gossip streams; two parser bugs were
+  found against the live captures (SLL2 protocol offset/order, IP/UDP
+  network-order fields) and fixed. Results: P1's F1 stream is single-peer
+  at ~24 ppm duplicates (no conflicting versions possible), while A1's
+  live-soak capture holds ~1,500-peer turbine shreds with ~55% duplicate
+  payloads, a 3,000-peer repair corpus, and 2,100-peer gossip traffic
+  carrying full vote transactions. `lib/parity::trace` normalizes the sahil
+  observer poller ndjson and `bank frozen` logs and diffs transition
+  sequences. Observer profile on `sahil`: leader-schedule absence proven
+  (vacuous propagation precondition), no tower persisted on clean
+  `--no-voting` exit; leg-2 file-logged restart collecting traces →
+  [report](docs/reports/2026-08-31-phase0-capture-and-harness.md).
 - **Stood up the Phase 0 algorithm-tier differential harness (`lib/parity`)** —
   vendored the pinned-Agave (`3e51643`) consensus modules
   `tree_diff`, `vote_stake_tracker`, and

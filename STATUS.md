@@ -266,16 +266,24 @@ revisions; they do not make D1 an active runtime host.
   shared fixtures; node-tier transition-exact comparison). Fixture capture
   is the time-critical leg; no observer-bank runtime architecture begins
   until the profile and oracle are reliable. Progress 2026-08-31: the
-  raw-capture window ran on P1 and A1 (passive tcpdump, manifests under
-  `/home/bm/phase0-capture/20260831T1450Z/` on each host; Jito stream is
-  deduplicated upstream so duplicate-version fixtures must come from
-  window-reject/repair mining, the observer host, or synthesis), and the
-  algorithm tier is seeded as `lib/parity` (three verbatim vendored modules
-  with upstream tests green, documented HSF core-only cut, five differential
-  fixtures green against bm's ports; gate findings in
-  `lib/parity/DEPENDENCIES.md`). Remaining: observer-profile validation on
-  the approved external host, fixture carving from the captures, and the
-  node-tier comparator.
+  raw-capture window ran on P1 and A1 (passive tcpdump, manifests and carve
+  summaries under `/home/bm/phase0-capture/20260831T1450Z/` on each host;
+  see the [session report](docs/reports/2026-08-31-phase0-capture-and-harness.md));
+  A1's live-soak capture yields ~1,500-peer turbine shreds with ~55%
+  duplicate payloads, a 3,000-peer repair corpus, and 2,100-peer gossip
+  traffic carrying full vote transactions, while P1 confirms the F1 stream
+  is single-peer and deduplicated), the algorithm tier is seeded as
+  `lib/parity` (three verbatim vendored modules with upstream tests green,
+  documented HSF core-only cut, five differential fixtures green against
+  bm's ports; gate findings in `lib/parity/DEPENDENCIES.md`), the carving
+  CLI is `lib/carve` (streaming, bounded memory), and the node-tier
+  comparator exists in `lib/parity::trace`. The observer profile on the
+  borrowed host (`sahil`, upstream 4.2.1 `--no-voting`) has proven
+  leader-schedule absence and clean-exit tower non-persistence; its leg-2
+  file-logged restart was collecting transition traces unattended at
+  session end. Remaining: leg-2 trace analysis + profile report, fixture
+  carving depth (shred/gossip/vote decoding), and the bm-side node-tier
+  trace source.
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies
