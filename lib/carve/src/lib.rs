@@ -294,8 +294,11 @@ pub fn carve_file(path: &Path) -> Result<CarveSummary, CarveError> {
     carve_file_opts(path, CarveOptions::default())
 }
 
-/// [`carve_file`] with explicit options.
-pub fn carve_file_opts(path: &Path, opts: CarveOptions) -> Result<CarveSummary, CarveError> {
+/// Stream every parsed IPv4/UDP datagram in a classic pcap
+/// (LINKTYPE_LINUX_SLL2) to `f` without retaining anything. Shared by the
+/// summarizing [`carve_file_opts`] and the protocol-decoding consumers in
+/// bm-parity.
+pub fn for_each_udp_packet<F: FnMut(Packet)>(path: &Path, mut f: F) -> Result<(), CarveError> {
     let mut reader = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
     let mut hdr = [0u8; 24];
     if let Err(e) = reader.read_exact(&mut hdr) {
@@ -305,7 +308,6 @@ pub fn carve_file_opts(path: &Path, opts: CarveOptions) -> Result<CarveSummary, 
         });
     }
     let endian = parse_global_header(&hdr)?;
-    let mut folder = Folder::new(path.to_string_lossy().as_ref(), opts.keep_packets);
     let mut rec_hdr = [0u8; 16];
     let mut buf = Vec::new();
     loop {
@@ -328,9 +330,16 @@ pub fn carve_file_opts(path: &Path, opts: CarveOptions) -> Result<CarveSummary, 
             Err(e) => return Err(e.into()),
         }
         if let Some(packet) = parse_record(ts_sec, ts_usec, &buf) {
-            folder.fold(packet);
+            f(packet);
         }
     }
+    Ok(())
+}
+
+/// [`carve_file`] with explicit options.
+pub fn carve_file_opts(path: &Path, opts: CarveOptions) -> Result<CarveSummary, CarveError> {
+    let mut folder = Folder::new(path.to_string_lossy().as_ref(), opts.keep_packets);
+    for_each_udp_packet(path, |packet| folder.fold(packet))?;
     Ok(folder.finish())
 }
 

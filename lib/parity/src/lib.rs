@@ -41,6 +41,7 @@
 //! divergences, never silently ignored.
 
 pub mod fixtures;
+pub mod gossip_decode;
 pub mod stake_table;
 pub mod trace;
 #[rustfmt::skip]

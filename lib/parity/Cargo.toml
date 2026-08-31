@@ -11,19 +11,37 @@ edition = "2024"
 
 [dependencies]
 ahash = "=0.8.12"
+bm-carve = { path = "../carve" }
 bm-shred = { workspace = true }
 log = "=0.4.33"
 serde = { workspace = true }
 serde_json = "=1.0.151"
+# Gossip packet decoding (Phase 0 fixture carving): the public
+# `gossip_decode_to_effects` API lives behind solana-gossip's `conformance`
+# feature (adds protosol 9.0.1; prost is already in-tree via fanout/stream).
+# Chosen over mirroring the pub(crate) Protocol/CrdsData accessors; see
+# DEPENDENCIES.md.
+solana-gossip = { version = "=4.2.1", features = ["agave-unstable-api", "conformance"] }
+protosol = "=9.0.1"
 solana-clock = { workspace = true }
 solana-epoch-schedule = { workspace = true }
 solana-hash = { workspace = true }
 solana-pubkey = { workspace = true }
+solana-transaction = { workspace = true }
+solana-vote = { workspace = true }
+solana-ledger = { workspace = true }
+wincode = { workspace = true }
 
 [dev-dependencies]
 # Sole vendored-test surface: upstream vote_stake_tracker tests read
 # solana_runtime::commitment::VOTE_THRESHOLD_SIZE. Default features only —
 # dev-context-only-utils would add lockfile entries and is deliberately not
 # enabled (see DEPENDENCIES.md).
+solana-instruction = { workspace = true }
+solana-keypair = { workspace = true }
+solana-message = { workspace = true }
 solana-runtime = "=4.2.1"
+solana-signer = { workspace = true }
+solana-vote-interface = "=6.0.3"
+solana-vote-program = { workspace = true }
 trees = "=0.4.2"
