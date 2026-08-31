@@ -4604,7 +4604,7 @@ mod tests {
             "bm-replay-driver-stakes-test-{}-{nanos}-{seq}",
             std::process::id()
         ));
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let rent = Rent::default();
         let rent_data = bincode::serialize(&rent).unwrap();
         let stake_history_data = bincode::serialize(&StakeHistory::default()).unwrap();

@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn inspect_captures_first_seen_writable_only() {
         let dir = temp_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (overlay, _worker) = OverlayStore::spawn(base, 0);
         let vote_pubkey = Pubkey::new_unique();
         let cb = StoreCallback::new(
@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn callback_uses_leader_schedule_epoch_stakes() {
         let dir = temp_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (overlay, _worker) = OverlayStore::spawn(base, 0);
         let vote_pubkey = Pubkey::new_unique();
         // Bank epoch E and Agave's leader-schedule epoch E+1 intentionally use

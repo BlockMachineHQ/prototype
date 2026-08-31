@@ -3144,7 +3144,7 @@ mod tests {
             "bm-replay-feed-test-{}-{nanos}-{seq}",
             std::process::id()
         ));
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let rent = Rent::default();
         let rent_data = bincode::serialize(&rent).unwrap();
         let recent_blockhashes_data = vec![0u8; crate::sysvars::RECENT_BLOCKHASHES_LEN];

@@ -507,7 +507,7 @@ where
     bm_metrics::set_phase(bm_metrics::Phase::StoreOpen);
     bm_metrics::set_stage(bm_metrics::stage::STORE_OPEN, true);
     let open_start = std::time::Instant::now();
-    let store = AccountsStore::open(&db_dir)?;
+    let store = AccountsStore::open(&db_dir, &[])?;
     bm_metrics::set_stage(bm_metrics::stage::STORE_OPEN, false);
     ::metrics::gauge!(metrics::BASE_MMAP_MS).set(open_start.elapsed().as_millis() as f64);
     Ok(store)
@@ -570,7 +570,7 @@ pub fn load_manifest_seed(extract_dir: &Path) -> anyhow::Result<ManifestSeed> {
 /// caller must perform a fresh network snapshot bootstrap.
 pub fn open_store(extract_dir: &Path) -> anyhow::Result<Option<AccountsStore>> {
     let db_dir = extract_dir.join("db");
-    match AccountsStore::open(&db_dir) {
+    match AccountsStore::open(&db_dir, &[]) {
         Ok(store) => Ok(Some(store)),
         Err(bm_store::StoreError::FreshSnapshotRequired { reason, .. }) => {
             tracing::warn!(%reason, "existing store is not reusable; forcing a fresh network snapshot");
