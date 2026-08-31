@@ -1346,6 +1346,7 @@ dependencies = [
 name = "bm-stream"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bm-bridge",
  "bs58",
  "prost",

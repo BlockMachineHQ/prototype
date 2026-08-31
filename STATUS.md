@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-08-30.
+**Last updated:** 2026-08-31.
 
 ## Current state
 
@@ -189,9 +189,17 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
   (`ConfirmedGate` = bm's 52% gate, not Solana `confirmed`; processed ==
   finalized because bm's single irreversible commit is both frontier and
   root), unary view queries, and flush-lagged committed-account reads over
-  `--rpc-bind`/`--stream-bind` (opt-in, loopback defaults). Account/tx/block
-  subscriptions and deshred/replay-info streams remain refused — bm has no
-  retention source for them.
+  `--rpc-bind`/`--stream-bind` (opt-in, loopback defaults).
+- [x] Wire account subscriptions over the stream plugin (2026-08-31): the
+  driver stashes each committed slot's net changed write-set at freeze (the
+  same net delta the accounts-lt-hash fold computes; byte-unchanged accounts
+  excluded), the feed publishes it to a dedicated bounded accounts hub at
+  commit cadence, and `geyser.Geyser` account filters (pubkey/owner/memcmp/
+  datasize/lamports) are served from it. Documented deviations: net per-slot
+  updates (not per-transaction), no `txn_signature`, a bridge-assigned global
+  monotone `write_version`, `is_startup: false`, and sysvar/reward writes
+  included. Tx/block/entry subscriptions and deshred/replay-info streams
+  remain refused — bm has no retention source for them.
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies

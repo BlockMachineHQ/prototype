@@ -1,4 +1,4 @@
-//! Slot-lifecycle event bus: bounded, sync-only, evict-on-overflow.
+//! Bounded sync-only event bus: evict-on-overflow.
 //!
 //! The substrate publishes at replay cadence; publishing must never block the
 //! replay hot path, so each subscriber owns a private bounded channel and a
@@ -10,6 +10,11 @@
 //! Yellowstone's own slow-client drops: a too-slow consumer is terminated
 //! loudly rather than silently truncated. There is deliberately no slow-path:
 //! no unbounded queues, no per-event allocation beyond the channel slot.
+//!
+//! Generic over the event type so the small slot-lifecycle events and the
+//! large `Arc`-backed account batches can run on independent hubs with
+//! independent backlog capacities (an account batch must not be able to
+//! squeeze a slot-event backlog, and vice versa).
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -20,9 +25,7 @@ use crossbeam_channel::{Receiver, Sender};
 /// error without a direct crossbeam-channel dependency.
 pub use crossbeam_channel::RecvTimeoutError;
 
-use crate::event::BridgeEvent;
-
-/// Default per-subscriber backlog when the caller does not pick one.
+/// Default per-subscriber backlog for slot-lifecycle events.
 ///
 /// Slot events are small and arrive at slot cadence (a handful per slot), so
 /// this is minutes of backlog headroom before eviction.
@@ -33,27 +36,40 @@ pub const DEFAULT_CAPACITY: usize = 8192;
 /// The subscriber registry locks only inside [`BridgeHub::publish`] /
 /// [`BridgeHub::subscribe`] at event cadence — the same discipline the metrics
 /// registry uses (never a hot-path lock).
-#[derive(Debug, Default)]
-pub struct BridgeHub {
-    subscribers: Mutex<Vec<SubscriberEntry>>,
+#[derive(Debug)]
+pub struct BridgeHub<T> {
+    subscribers: Mutex<Vec<SubscriberEntry<T>>>,
+    _event: std::marker::PhantomData<T>,
+}
+
+/// Unconditional so `Bridge`'s `Default` derive stays bound-free (tests use
+/// it with unset optional wiring).
+impl<T> Default for BridgeHub<T> {
+    fn default() -> Self {
+        Self {
+            subscribers: Mutex::new(Vec::new()),
+            _event: std::marker::PhantomData,
+        }
+    }
 }
 
 #[derive(Debug)]
-struct SubscriberEntry {
-    sender: Sender<BridgeEvent>,
+struct SubscriberEntry<T> {
+    sender: Sender<T>,
 }
 
-impl BridgeHub {
+impl<T: Send + Clone> BridgeHub<T> {
     pub fn new() -> Self {
         Self {
             subscribers: Mutex::new(Vec::new()),
+            _event: std::marker::PhantomData,
         }
     }
 
     /// Register a subscriber with a private bounded channel of `capacity`
     /// pending events. Panics if `capacity` is zero — capacity is a
     /// programmer-supplied constant, not runtime input.
-    pub fn subscribe(&self, capacity: usize) -> Subscription {
+    pub fn subscribe(&self, capacity: usize) -> Subscription<T> {
         assert!(capacity > 0, "bridge subscription capacity must be > 0");
         let (sender, receiver) = crossbeam_channel::bounded(capacity);
         self.subscribers
@@ -64,7 +80,7 @@ impl BridgeHub {
     }
 
     /// Register a subscriber with [`DEFAULT_CAPACITY`] backlog.
-    pub fn subscribe_default(&self) -> Subscription {
+    pub fn subscribe_default(&self) -> Subscription<T> {
         self.subscribe(DEFAULT_CAPACITY)
     }
 
@@ -73,14 +89,15 @@ impl BridgeHub {
     /// Non-blocking by construction: a full or disconnected subscriber is
     /// evicted (its receiver observes `Disconnected`) instead of delaying the
     /// publisher.
-    pub fn publish(&self, event: BridgeEvent) {
+    pub fn publish(&self, event: T) {
         self.subscribers
             .lock()
             .unwrap()
-            .retain(|entry| entry.sender.try_send(event).is_ok());
+            .retain(|entry| entry.sender.try_send(event.clone()).is_ok());
     }
 
-    /// Current live subscriber count (diagnostics/tests).
+    /// Current live subscriber count (diagnostics/tests; also the replay
+    /// feed's gate for building account batches nobody would read).
     pub fn subscriber_count(&self) -> usize {
         self.subscribers.lock().unwrap().len()
     }
@@ -93,16 +110,16 @@ impl BridgeHub {
 /// [`RecvTimeoutError::Disconnected`]; the plugin terminates the client
 /// stream on that signal.
 #[derive(Debug)]
-pub struct Subscription {
-    receiver: Receiver<BridgeEvent>,
+pub struct Subscription<T> {
+    receiver: Receiver<T>,
 }
 
-impl Subscription {
+impl<T> Subscription<T> {
     /// Receive the next event, parking up to `timeout`.
     ///
     /// `Err(Timeout)` means keep polling; `Err(Disconnected)` means the
     /// subscription is gone (evicted for backlog, or the bridge shut down).
-    pub fn recv_timeout(&self, timeout: Duration) -> Result<BridgeEvent, RecvTimeoutError> {
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
         self.receiver.recv_timeout(timeout)
     }
 }
@@ -112,13 +129,13 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::event::{SlotEvent, SlotPhase};
+    use crate::event::{BridgeEvent, SlotEvent, SlotPhase};
 
     const TICK: Duration = Duration::from_millis(100);
 
     #[test]
     fn publish_delivers_to_every_subscriber_in_order() {
-        let hub = BridgeHub::new();
+        let hub: BridgeHub<BridgeEvent> = BridgeHub::new();
         let a = hub.subscribe_default();
         let b = hub.subscribe_default();
 
@@ -145,7 +162,7 @@ mod tests {
 
     #[test]
     fn full_subscriber_is_evicted_without_blocking_the_publisher() {
-        let hub = BridgeHub::new();
+        let hub: BridgeHub<BridgeEvent> = BridgeHub::new();
         let slow = hub.subscribe(1);
         let fast = hub.subscribe_default();
 
@@ -194,7 +211,7 @@ mod tests {
 
     #[test]
     fn dropped_subscription_is_swept_on_next_publish() {
-        let hub = BridgeHub::new();
+        let hub: BridgeHub<BridgeEvent> = BridgeHub::new();
         {
             let _gone = hub.subscribe_default();
         }
@@ -206,6 +223,6 @@ mod tests {
     #[test]
     #[should_panic(expected = "capacity must be > 0")]
     fn zero_capacity_fails_loud() {
-        BridgeHub::new().subscribe(0);
+        BridgeHub::<BridgeEvent>::new().subscribe(0);
     }
 }
