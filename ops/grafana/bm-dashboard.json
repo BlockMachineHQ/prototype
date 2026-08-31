@@ -285,7 +285,7 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "(((max(bm_phase{instance=\"$instance\"}) or vector(9)) < bool 9) * -1) + (((max(bm_phase{instance=\"$instance\"}) or vector(9)) == bool 9) * (((max(up{instance=\"$instance\",job=\"bm\"}) == bool 1) or vector(0)) * ((sum(rate(bm_prefilter_heartbeat_total{instance=\"$instance\"}[$__rate_interval])) > bool 0) or vector(0)) * ((sum(rate(bm_sigverify_heartbeat_total{instance=\"$instance\"}[$__rate_interval])) > bool 0) or vector(0)) * ((sum(rate(bm_decode_heartbeat_total{instance=\"$instance\"}[$__rate_interval])) > bool 0) or vector(0)) * ((sum(rate(bm_repair_heartbeat_total{instance=\"$instance\"}[$__rate_interval])) > bool 0) or (vector(1) unless sum(bm_repair_heartbeat_total{instance=\"$instance\"}))) * ((sum(rate(bm_votelistener_heartbeat_total{instance=\"$instance\"}[$__rate_interval])) > bool 0) or vector(0)) * ((sum(rate(bm_replay_heartbeat_total{instance=\"$instance\"}[$__rate_interval])) > bool 0) or vector(0))))",
+     "expr": "(((max(bm_phase{instance=\"$instance\"}) or vector(9)) < bool 9) * -1) + (((max(bm_phase{instance=\"$instance\"}) or vector(9)) == bool 9) * (((max(up{instance=\"$instance\"}) == bool 1) or vector(0)) * ((sum(rate(bm_prefilter_heartbeat_total{instance=\"$instance\"}[$__rate_interval])) > bool 0) or vector(0)) * ((sum(rate(bm_sigverify_heartbeat_total{instance=\"$instance\"}[$__rate_interval])) > bool 0) or vector(0)) * ((sum(rate(bm_decode_heartbeat_total{instance=\"$instance\"}[$__rate_interval])) > bool 0) or vector(0)) * ((sum(rate(bm_repair_heartbeat_total{instance=\"$instance\"}[$__rate_interval])) > bool 0) or (vector(1) unless sum(bm_repair_heartbeat_total{instance=\"$instance\"}))) * ((sum(rate(bm_votelistener_heartbeat_total{instance=\"$instance\"}[$__rate_interval])) > bool 0) or vector(0)) * ((sum(rate(bm_replay_heartbeat_total{instance=\"$instance\"}[$__rate_interval])) > bool 0) or vector(0))))",
      "legendFormat": "pipeline_health",
      "refId": "A"
     }
@@ -2816,7 +2816,7 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "((max(up{instance=\"$instance\",job=\"bm\"}) == bool 1) * 3 - 2) or (vector(-1) unless max(up{instance=\"$instance\",job=\"bm\"}))",
+       "expr": "((max(up{instance=\"$instance\"}) == bool 1) * 3 - 2) or (vector(-1) unless max(up{instance=\"$instance\"}))",
        "legendFormat": "metrics scrape",
        "refId": "J"
       },
@@ -8724,7 +8724,7 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "(max(up{instance=\"$instance\",job=\"bm\"}) == bool 1) or vector(0)",
+       "expr": "(max(up{instance=\"$instance\"}) == bool 1) or vector(0)",
        "legendFormat": "prometheus scrape",
        "refId": "A"
       },
