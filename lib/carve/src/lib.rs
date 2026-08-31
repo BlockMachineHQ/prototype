@@ -1,22 +1,29 @@
 //! Offline carving of the Phase 0 passive interface captures into fixture
 //! evidence: parse raw pcap files (classic pcap, `LINUX_SLL2` link type as
 //! produced by the 2026-08-31 P1/A1 tcpdump legs), classify UDP payloads by
-//! the bm ingress ports, and emit per-stream summaries plus a sampled raw
-//! payload corpus for offline fixture crafting.
+//! the bm ingress ports, and emit per-stream summaries plus (optionally) a
+//! raw payload corpus for offline fixture crafting.
 //!
 //! Deliberately dependency-free: pcap/SLL2/IP/UDP headers are small fixed
-//! layouts and hand-rolled here so the tool can run anywhere the captures
-//! live (P1/A1) without pulling a packet-crates dependency into the lock.
+//! layouts and hand-rolled here so the tool builds in seconds anywhere the
+//! captures live (P1/A1) without pulling a packet-crates dependency into
+//! the lock. [`carve_file`] streams the pcap and aggregates with bounded
+//! memory (the captures are multi-GB and P1 runs a memory-pressured soak
+//! alongside); duplicate-payload accounting uses 64-bit payload digests and
+//! is therefore probabilistic (collision probability is negligible for
+//! counting evidence, but it is not a byte-identity proof).
+//!
 //! Deep protocol decoding (shred framing, gossip vote transactions) is the
 //! next iteration; this cut answers the carving questions that gate it:
 //! what arrived, at what rate, in what sizes, from whom, and with how much
-//! byte-level duplication.
+//! duplication.
 //!
 //! Capture provenance convention: manifests written next to the pcaps name
 //! host, filter, window, and the bm runtime state; see
 //! `docs/reports/` and STATUS.md for the 2026-08-31 session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::Path;
 
@@ -68,15 +75,16 @@ pub struct StreamStats {
     pub packets: u64,
     pub bytes: u64,
     pub distinct_peers: usize,
-    /// Payload sizes observed (min/max) and the count of payloads that are
-    /// byte-identical to an earlier payload in the same stream (dedup
+    /// Payload sizes observed (min/max) and the count of payloads whose
+    /// 64-bit digest matched an earlier payload in the same stream (dedup
     /// evidence: upstream proxies deduplicate the Jito stream).
     pub min_payload: Option<usize>,
     pub max_payload: usize,
     pub duplicate_payloads: u64,
 }
 
-/// Carve result for one pcap file.
+/// Carve result for one pcap file. `packets` is populated only when
+/// [`CarveOptions::keep_packets`] is set.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CarveSummary {
     pub file: String,
@@ -87,11 +95,18 @@ pub struct CarveSummary {
 /// Port layout used for classification (P1/A1 2026-08-31 captures).
 pub const CAPTURE_PORTS: (u16, u16, u16) = (8001, 9001, 8002);
 
+/// Carving options: `keep_packets` retains every parsed datagram (fine for
+/// small files and tests); the default aggregates with bounded memory.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CarveOptions {
+    pub keep_packets: bool,
+}
+
 #[derive(Debug)]
 pub enum CarveError {
     Io(std::io::Error),
     Truncated(&'static str),
-    Unsupported { magic: u32, endian: bool },
+    Unsupported { magic: u32 },
     UnsupportedLinkType(u16),
 }
 
@@ -100,8 +115,8 @@ impl std::fmt::Display for CarveError {
         match self {
             CarveError::Io(e) => write!(f, "io error: {e}"),
             CarveError::Truncated(what) => write!(f, "truncated pcap: {what}"),
-            CarveError::Unsupported { magic, endian } => {
-                write!(f, "unsupported pcap magic {magic:08x} (endian={endian})")
+            CarveError::Unsupported { magic } => {
+                write!(f, "unsupported pcap magic {magic:08x}")
             }
             CarveError::UnsupportedLinkType(t) => write!(f, "unsupported link type {t}"),
         }
@@ -116,144 +131,227 @@ impl From<std::io::Error> for CarveError {
     }
 }
 
-/// Parse a classic pcap file (LINKTYPE_LINUX_SLL2, IPv4/UDP records only;
-/// anything else in the file is skipped).
-pub fn carve_file(path: &Path) -> Result<CarveSummary, CarveError> {
-    let mut data = Vec::new();
-    std::fs::File::open(path)?.read_to_end(&mut data)?;
-    carve_bytes(&data, path.to_string_lossy().as_ref())
+/// Byte-order of a classic pcap file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcapEndian {
+    Big,
+    Little,
 }
 
-/// Byte-level pcap parser; also exercised by the synthetic-pcap unit test.
-pub fn carve_bytes(data: &[u8], file: &str) -> Result<CarveSummary, CarveError> {
-    if data.len() < 24 {
+/// Validate a classic pcap global header (24 bytes): magic, and
+/// LINKTYPE_LINUX_SLL2 (276).
+pub fn parse_global_header(hdr: &[u8]) -> Result<PcapEndian, CarveError> {
+    if hdr.len() < 24 {
         return Err(CarveError::Truncated("global header"));
     }
-    let be = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-    let le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-    let (magic, endian) = match le(&data[0..4]) {
-        0xa1b2c3d4 => (0xa1b2c3d4, false),
-        m => match be(&data[0..4]) {
-            0xa1b2c3d4 => (m, true),
-            _ => {
-                return Err(CarveError::Unsupported {
-                    magic: m,
-                    endian: true,
-                });
-            }
-        },
+    let le = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let be = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let endian = match (le, be) {
+        (0xa1b2c3d4, _) => PcapEndian::Little,
+        (_, 0xa1b2c3d4) => PcapEndian::Big,
+        _ => return Err(CarveError::Unsupported { magic: le }),
     };
-    let _ = magic;
-    let u16_at = |b: &[u8], i: usize| -> u16 {
-        if endian {
-            u16::from_be_bytes([b[i], b[i + 1]])
-        } else {
-            u16::from_le_bytes([b[i], b[i + 1]])
-        }
+    let u32_at = |i: usize| match endian {
+        PcapEndian::Big => u32::from_be_bytes([hdr[i], hdr[i + 1], hdr[i + 2], hdr[i + 3]]),
+        PcapEndian::Little => u32::from_le_bytes([hdr[i], hdr[i + 1], hdr[i + 2], hdr[i + 3]]),
     };
-    let u32_at = |b: &[u8], i: usize| -> u32 {
-        if endian {
-            u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
-        } else {
-            u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
-        }
-    };
-    // Global header: magic(4) ver(4) thiszone(4) sigfigs(4) snaplen(4) linktype(4)
-    let linktype = (u32_at(data, 20) & 0xffff) as u16;
+    let linktype = (u32_at(20) & 0xffff) as u16;
     if linktype != 276 {
-        // LINKTYPE_LINUX_SLL2
         return Err(CarveError::UnsupportedLinkType(linktype));
     }
+    Ok(endian)
+}
 
+/// Decode one pcap record header (16 bytes) in the file's byte order:
+/// `(ts_sec, ts_usec, incl_len, orig_len)`.
+pub fn parse_record_header(hdr: &[u8; 16], endian: PcapEndian) -> (u64, u64, usize, usize) {
+    let u32_at = |b: &[u8]| match endian {
+        PcapEndian::Big => u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+        PcapEndian::Little => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+    };
+    (
+        u32_at(&hdr[0..4]) as u64,
+        u32_at(&hdr[4..8]) as u64,
+        u32_at(&hdr[8..12]) as usize,
+        u32_at(&hdr[12..16]) as usize,
+    )
+}
+
+/// Parse one SLL2 record (the `incl_len` bytes of one captured packet) into
+/// a [`Packet`], or `None` when it is not IPv4/UDP. IPv4 and UDP header
+/// fields are always big-endian (network order), independent of the pcap
+/// file's own endianness.
+pub fn parse_record(ts_sec: u64, ts_usec: u64, rec: &[u8]) -> Option<Packet> {
+    // SLL2 (20 bytes, libpcap pcap/sll.h): sll2_protocol (offset 0, ALWAYS
+    // big-endian), sll2_reserved (2), sll2_if_index (4), sll2_hatype (2),
+    // sll2_pkttype (1), sll2_halen (1), sll2_addr (8).
+    if rec.len() < 20 {
+        return None;
+    }
+    if u16::from_be_bytes([rec[0], rec[1]]) != 0x0800 {
+        return None; // not IPv4
+    }
+    let ip = &rec[20..];
+    if ip.len() < 20 || ip[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = (ip[0] & 0xf) as usize * 4;
+    if ip.len() < ihl + 8 {
+        return None;
+    }
+    let be16 = |b: &[u8], i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
+    let total_len = be16(ip, 2) as usize;
+    if total_len < ihl + 8 || ip.len() < total_len {
+        return None;
+    }
+    if ip[9] != 17 {
+        return None; // not UDP
+    }
+    let udp = &ip[ihl..total_len];
+    let src_port = be16(udp, 0);
+    let dst_port = be16(udp, 2);
+    let udp_len = be16(udp, 4) as usize;
+    if udp_len < 8 || udp_len > udp.len() {
+        return None;
+    }
     let (shred, repair, gossip) = CAPTURE_PORTS;
-    let mut packets = Vec::new();
-    let mut off = 24usize;
-    while off + 16 <= data.len() {
-        let ts_sec = u32_at(data, off) as u64;
-        let ts_usec = u32_at(data, off + 4) as u64;
-        let incl_len = u32_at(data, off + 8) as usize;
-        let _orig_len = u32_at(data, off + 12);
-        let rec = off + 16;
-        if rec + incl_len > data.len() {
-            // Truncated tail segment: the 2026-08-31 P1 leg-1 file was closed
-            // by tcpdump cleanly, but treat torn tails as data-end.
-            break;
+    Some(Packet {
+        stream: Stream::classify(src_port, dst_port, shred, repair, gossip),
+        ts_us: ts_sec * 1_000_000 + ts_usec,
+        src: [ip[12], ip[13], ip[14], ip[15]],
+        dst: [ip[16], ip[17], ip[18], ip[19]],
+        src_port,
+        dst_port,
+        payload: udp[8..udp_len].to_vec(),
+    })
+}
+
+/// Incremental aggregation state (kept private; peers and digest sets are
+/// finalized into [`CarveSummary::streams`]).
+#[derive(Default)]
+struct Folder {
+    summary: CarveSummary,
+    peers: HashMap<Stream, HashSet<[u8; 4]>>,
+    digests: HashMap<Stream, HashSet<u64>>,
+    keep_packets: bool,
+}
+
+impl Folder {
+    fn new(file: &str, keep_packets: bool) -> Self {
+        Self {
+            summary: CarveSummary {
+                file: file.to_string(),
+                ..Default::default()
+            },
+            keep_packets,
+            ..Default::default()
         }
-        off = rec + incl_len;
-        let rec = &data[rec..rec + incl_len];
-        // SLL2 (20 bytes, libpcap pcap/sll.h): sll2_protocol (offset 0,
-        // ALWAYS big-endian), sll2_reserved (2), sll2_if_index (4),
-        // sll2_hatype (2), sll2_pkttype (1), sll2_halen (1), sll2_addr (8).
-        if rec.len() < 20 {
-            continue;
+    }
+
+    fn fold(&mut self, packet: Packet) {
+        let stream = packet.stream;
+        let len = packet.payload.len();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        packet.payload.hash(&mut hasher);
+        let digest = hasher.finish();
+        {
+            let st = self
+                .summary
+                .streams
+                .entry(format!("{stream:?}"))
+                .or_default();
+            st.packets += 1;
+            st.bytes += len as u64;
+            st.max_payload = st.max_payload.max(len);
+            st.min_payload = Some(st.min_payload.map_or(len, |m| m.min(len)));
         }
-        let eth_proto = u16::from_be_bytes([rec[0], rec[1]]);
-        if eth_proto != 0x0800 {
-            continue; // not IPv4
+        if !self.digests.entry(stream).or_default().insert(digest) {
+            self.summary
+                .streams
+                .get_mut(&format!("{stream:?}"))
+                .expect("stats entry created above")
+                .duplicate_payloads += 1;
         }
-        let ip = &rec[20..];
-        if ip.len() < 20 || ip[0] >> 4 != 4 {
-            continue;
+        self.peers.entry(stream).or_default().insert(packet.src);
+        if self.keep_packets {
+            self.summary.packets.push(packet);
         }
-        let ihl = (ip[0] & 0xf) as usize * 4;
-        if ip.len() < ihl + 8 {
-            continue;
+    }
+
+    fn finish(mut self) -> CarveSummary {
+        for (stream, peers) in self.peers {
+            if let Some(st) = self.summary.streams.get_mut(&format!("{stream:?}")) {
+                st.distinct_peers = peers.len();
+            }
         }
-        // IPv4/UDP header fields are always network (big-endian) order,
-        // independent of the pcap file's own endianness.
-        let be16 = |b: &[u8], i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
-        let total_len = be16(ip, 2) as usize;
-        if total_len < ihl + 8 || rec.len() - 20 < total_len {
-            continue;
-        }
-        if ip[9] != 17 {
-            continue; // not UDP
-        }
-        let udp = &ip[ihl..total_len];
-        let src_port = be16(udp, 0);
-        let dst_port = be16(udp, 2);
-        let udp_len = be16(udp, 4) as usize;
-        if udp_len < 8 || udp_len > udp.len() {
-            continue;
-        }
-        let payload = udp[8..udp_len].to_vec();
-        packets.push(Packet {
-            stream: Stream::classify(src_port, dst_port, shred, repair, gossip),
-            ts_us: ts_sec * 1_000_000 + ts_usec,
-            src: [ip[12], ip[13], ip[14], ip[15]],
-            dst: [ip[16], ip[17], ip[18], ip[19]],
-            src_port,
-            dst_port,
-            payload,
+        self.summary
+    }
+}
+
+/// Parse a classic pcap file (LINKTYPE_LINUX_SLL2, IPv4/UDP records only)
+/// with bounded memory.
+pub fn carve_file(path: &Path) -> Result<CarveSummary, CarveError> {
+    carve_file_opts(path, CarveOptions::default())
+}
+
+/// [`carve_file`] with explicit options.
+pub fn carve_file_opts(path: &Path, opts: CarveOptions) -> Result<CarveSummary, CarveError> {
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    let mut hdr = [0u8; 24];
+    if let Err(e) = reader.read_exact(&mut hdr) {
+        return Err(match e.kind() {
+            std::io::ErrorKind::UnexpectedEof => CarveError::Truncated("global header"),
+            _ => e.into(),
         });
     }
-
-    let mut streams: HashMap<String, StreamStats> = HashMap::new();
-    let mut seen: HashMap<Stream, std::collections::HashSet<Vec<u8>>> = HashMap::new();
-    let mut peers: HashMap<Stream, std::collections::HashSet<[u8; 4]>> = HashMap::new();
-    for p in &packets {
-        let st = streams.entry(format!("{:?}", p.stream)).or_default();
-        st.packets += 1;
-        st.bytes += p.payload.len() as u64;
-        st.max_payload = st.max_payload.max(p.payload.len());
-        st.min_payload = Some(
-            st.min_payload
-                .map_or(p.payload.len(), |m| m.min(p.payload.len())),
-        );
-        peers.entry(p.stream).or_default().insert(p.src);
-        if !seen.entry(p.stream).or_default().insert(p.payload.clone()) {
-            st.duplicate_payloads += 1;
+    let endian = parse_global_header(&hdr)?;
+    let mut folder = Folder::new(path.to_string_lossy().as_ref(), opts.keep_packets);
+    let mut rec_hdr = [0u8; 16];
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_exact(&mut rec_hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
+        }
+        let (ts_sec, ts_usec, incl_len, _orig_len) = parse_record_header(&rec_hdr, endian);
+        if incl_len > 1 << 24 {
+            return Err(CarveError::Truncated("implausible record length"));
+        }
+        buf.clear();
+        buf.resize(incl_len, 0);
+        match reader.read_exact(&mut buf) {
+            Ok(()) => {}
+            // Torn tail segment (a capture killed mid-write): keep what was
+            // folded so far.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
+        }
+        if let Some(packet) = parse_record(ts_sec, ts_usec, &buf) {
+            folder.fold(packet);
         }
     }
-    for (stream, peers) in peers {
-        if let Some(st) = streams.get_mut(&format!("{stream:?}")) {
-            st.distinct_peers = peers.len();
-        }
-    }
+    Ok(folder.finish())
+}
 
-    Ok(CarveSummary {
-        file: file.to_string(),
-        packets,
-        streams,
-    })
+/// Whole-buffer variant (used by tests and small-file callers). Records are
+/// parsed with the same record parser as the streaming path.
+pub fn carve_bytes(data: &[u8], file: &str) -> Result<CarveSummary, CarveError> {
+    let endian = parse_global_header(data)?;
+    let mut folder = Folder::new(file, true);
+    let mut off = 24usize;
+    while off + 16 <= data.len() {
+        let mut hdr = [0u8; 16];
+        hdr.copy_from_slice(&data[off..off + 16]);
+        let (ts_sec, ts_usec, incl_len, _) = parse_record_header(&hdr, endian);
+        let rec = off + 16;
+        if rec + incl_len > data.len() {
+            break; // torn tail
+        }
+        if let Some(packet) = parse_record(ts_sec, ts_usec, &data[rec..rec + incl_len]) {
+            folder.fold(packet);
+        }
+        off = rec + incl_len;
+    }
+    Ok(folder.finish())
 }
