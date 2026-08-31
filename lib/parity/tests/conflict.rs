@@ -290,6 +290,88 @@ fn two_block_versions_yield_deduplicated_classified_conflicts() {
 }
 
 #[test]
+fn direction_aware_decode_excludes_host_outbound_and_mines_misdirected_shreds() {
+    let slot = 700u64;
+    let parent = 699u64;
+    let [(v1_data, _), (v2_data, _)] = shred_versions(slot, parent);
+    let host = [10, 0, 0, 2];
+    let f1 = [159, 195, 49, 63];
+    let peer = [141, 98, 219, 8];
+
+    let mut records = Vec::new();
+    // Inbound version-1 shreds correctly addressed to the shred port.
+    for shred in &v1_data {
+        records.push(sll2_udp_record(
+            2000,
+            0,
+            peer,
+            host,
+            1,
+            8001,
+            shred.payload(),
+        ));
+    }
+    // The host's OWN outbound gossip to a peer's gossip port (peer port
+    // 8001): must not count as turbine traffic.
+    records.push(sll2_udp_record(
+        2000,
+        1,
+        host,
+        peer,
+        8002,
+        8001,
+        &[0xEE; 900],
+    ));
+    // A misdirected shred feed on the gossip port: version 2 arriving at
+    // udp/8002 — mined as a conflict against version 1, counted as
+    // misdirected rather than a gossip decode failure.
+    records.push(sll2_udp_record(
+        2000,
+        2,
+        f1,
+        host,
+        1,
+        8002,
+        v2_data[0].payload(),
+    ));
+    // A genuine inbound gossip failure stays a failure.
+    records.push(sll2_udp_record(
+        2000,
+        3,
+        peer,
+        host,
+        8002,
+        8002,
+        &[0x99; 64],
+    ));
+
+    let bytes = pcap(&records);
+    let dir = std::env::temp_dir().join(format!("bm-parity-conflict-dir-{slot}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pcap_path = dir.join("direction.pcap");
+    std::fs::write(&pcap_path, &bytes).unwrap();
+
+    let opts = bm_parity::conflict::DecodeOptions { host: Some(host) };
+    let counters = bm_parity::conflict::decode_capture_opts(&pcap_path, &dir, &opts).unwrap();
+
+    assert_eq!(counters.host_outbound, 1);
+    assert_eq!(counters.turbine_shreds, v1_data.len() as u64);
+    assert_eq!(counters.shred_parse_failed, 0);
+    assert_eq!(counters.misdirected_shreds, 1);
+    assert_eq!(counters.gossip_decode_failed, 1);
+    // The misdirected version-2 shred conflicts with version 1.
+    assert_eq!(counters.conflict_events, 1);
+    assert_eq!(counters.conflict_keys_data, 1);
+    let events_text =
+        std::fs::read_to_string(dir.join("direction.shred_conflicts.ndjson")).unwrap();
+    let event: serde_json::Value =
+        serde_json::from_str(events_text.lines().next().unwrap()).unwrap();
+    assert_eq!(event["class"], "data_conflict");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn duplicate_shred_proofs_join_per_slot_and_back_data_conflicts() {
     let slot = 600u64;
     let parent = 599u64;

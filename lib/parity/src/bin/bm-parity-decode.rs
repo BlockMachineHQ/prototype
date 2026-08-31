@@ -2,7 +2,8 @@
 //! duplicate-shred proofs, and variant/proof-size-classified shred-version
 //! conflicts (see `bm_parity::conflict` for the classification contract).
 //!
-//! `bm-parity-decode <pcap>... --out-dir DIR` writes per-input files:
+//! `bm-parity-decode [--host-ip HOST] <pcap>... --out-dir DIR` writes
+//! per-input files:
 //!
 //! - `votes.ndjson` — recovered gossip votes with the FULL
 //!   `(from, vote_account, slot, bank hash, root, wallclock)` state bm's
@@ -22,23 +23,34 @@
 
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
+use std::str::FromStr;
 
-use bm_parity::conflict::decode_capture;
+use bm_parity::conflict::{DecodeOptions, decode_capture_opts};
 
 fn main() {
     let mut out_dir = PathBuf::from(".");
+    let mut host: Option<[u8; 4]> = None;
     let mut files = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        let mut value = || args.next().expect("flag needs a value");
         match arg.as_str() {
-            "--out-dir" => out_dir = PathBuf::from(args.next().expect("--out-dir needs a value")),
+            "--out-dir" => out_dir = PathBuf::from(value()),
+            // Capture host's IPv4: direction-aware stream classification
+            // (the host's own outbound packets are excluded from mining).
+            "--host-ip" => {
+                let ip = std::net::Ipv4Addr::from_str(&value())
+                    .expect("--host-ip must be an IPv4 address");
+                host = Some(ip.octets());
+            }
             _ => files.push(PathBuf::from(arg)),
         }
     }
     if files.is_empty() {
-        eprintln!("usage: bm-parity-decode [--out-dir DIR] <pcap-file>...");
+        eprintln!("usage: bm-parity-decode [--out-dir DIR] [--host-ip HOST] <pcap-file>...");
         std::process::exit(2);
     }
+    let opts = DecodeOptions { host };
     std::fs::create_dir_all(&out_dir).expect("create out dir");
     // Append: repeated invocations over the same out-dir accumulate
     // summaries instead of clobbering earlier runs.
@@ -50,7 +62,7 @@ fn main() {
             .expect("open summary"),
     );
     for file in files {
-        match decode_capture(&file, &out_dir) {
+        match decode_capture_opts(&file, &out_dir, &opts) {
             Ok(counters) => {
                 let mut row = serde_json::Map::new();
                 row.insert(

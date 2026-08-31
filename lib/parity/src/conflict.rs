@@ -143,6 +143,9 @@ pub struct SlotConflictSummary {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ConflictCounters {
     pub packets: u64,
+    /// Packets sent BY the capture host (when `--host-ip` is given): the
+    /// host's own outbound gossip/repair traffic, excluded from mining.
+    pub host_outbound: u64,
     pub min_ts_us: Option<u64>,
     pub max_ts_us: Option<u64>,
     pub gossip_packets: u64,
@@ -152,6 +155,10 @@ pub struct ConflictCounters {
     /// Valid gossip packets that are not push/pull (pings, prunes, pull
     /// requests) — previously overcounted as failures.
     pub gossip_non_push_pull: u64,
+    /// Inbound packets on the gossip port that failed gossip decode but
+    /// parse as shreds — a shred feed misdirected to the gossip port (the
+    /// A1 capture's F1 stream; fed to conflict mining).
+    pub misdirected_shreds: u64,
     pub votes: u64,
     pub dup_shreds: u64,
     pub shred_packets: u64,
@@ -366,6 +373,30 @@ pub fn decode_capture(
     file: &Path,
     out_dir: &Path,
 ) -> Result<ConflictCounters, Box<dyn std::error::Error>> {
+    decode_capture_opts(file, out_dir, &DecodeOptions::default())
+}
+
+/// Direction-aware decode options.
+///
+/// Interface captures on `any` see both directions, and port-based stream
+/// classification alone misreads them: peers' gossip ports are commonly
+/// udp/8001, so the capture host's OUTBOUND gossip to peers looks like
+/// inbound turbine shreds (the 2026-08-31 A1 capture's "turbine" stream
+/// was exactly that), and a shred feed misdirected to the gossip port
+/// looks like failed gossip. With `host` set, packets sourced from the
+/// host are counted as `host_outbound` and skipped; everything else is
+/// inbound and classified by destination port.
+#[derive(Debug, Clone, Default)]
+pub struct DecodeOptions {
+    /// Capture host's IPv4 address.
+    pub host: Option<[u8; 4]>,
+}
+
+pub fn decode_capture_opts(
+    file: &Path,
+    out_dir: &Path,
+    opts: &DecodeOptions,
+) -> Result<ConflictCounters, Box<dyn std::error::Error>> {
     let stem = file
         .file_name()
         .map(|n| n.to_string_lossy().trim_end_matches(".pcap").to_string())
@@ -392,6 +423,10 @@ pub fn decode_capture(
         c.packets += 1;
         c.min_ts_us = Some(c.min_ts_us.map_or(p.ts_us, |m| m.min(p.ts_us)));
         c.max_ts_us = Some(c.max_ts_us.map_or(p.ts_us, |m| m.max(p.ts_us)));
+        if opts.host == Some(p.src) {
+            c.host_outbound += 1;
+            return;
+        }
         match p.stream {
             Stream::Gossip => {
                 c.gossip_packets += 1;
@@ -439,7 +474,19 @@ pub fn decode_capture(
                         c.gossip_non_push_pull += 1;
                     }
                     crate::gossip_decode::DecodedGossip::Invalid => {
-                        c.gossip_decode_failed += 1;
+                        // A shred misdirected to the gossip port parses as
+                        // one; mine it and count it as what it is.
+                        if let Some(shred) = parse_wire_shred(&p.payload) {
+                            c.misdirected_shreds += 1;
+                            if let Some(event) =
+                                classifier.on_shred(&shred, p.stream, p.src, p.ts_us)
+                            {
+                                let line = serde_json::to_value(&event).expect("event serializes");
+                                writeln!(conflicts_f, "{line}").ok();
+                            }
+                        } else {
+                            c.gossip_decode_failed += 1;
+                        }
                     }
                 }
             }
