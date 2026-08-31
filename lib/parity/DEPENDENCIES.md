@@ -28,6 +28,25 @@ only by its own package entry (no dependency identity changes):
   `commitment::VOTE_THRESHOLD_SIZE` read by the verbatim upstream
   `vote_stake_tracker` test).
 
+## Gossip decoding: the `conformance` feature decision
+
+Recovering gossip votes with full `(voter, slot, hash, root)` from the
+captures requires decoding wire `Protocol` packets, but the entire surface
+(`Protocol`, `deserialize_protocol`, `CrdsValue::data()`,
+`Vote::transaction()`) is `pub(crate)` in solana-gossip 4.2.1. The public
+`gossip_decode_to_effects` API (returning protosol structs whose
+`GossipVote.transaction` bytes are a wincode `Transaction`) lives behind
+solana-gossip's `conformance` feature. bm-parity enables it; the lockfile
+cost is **protosol 9.0.1 plus prost/prost-derive 0.11.9** (anza-published
+pure data crates; prost 0.14.4 was already in-tree via fanout/stream, so
+both versions now coexist). The alternative — mirroring the `Protocol`
+enum plus `PruneData`/`CrdsData`/`ContactInfo` shapes locally with wincode
+derives — was rejected as unmaintainable. Feature unification means
+workspace-wide test builds compile solana-gossip with `conformance`
+(unreferenced code is link-time dead; runtime behavior unchanged). **Gate-6
+note:** if the final cut vendors the consensus modules without this decode
+path, drop the feature and the protosol/prost 0.11.9 lock entries.
+
 ## The `VersionedEpochStakes` construction blocker
 
 HSF's `add_votes`/`generate_update_operations`/`merge` consume
