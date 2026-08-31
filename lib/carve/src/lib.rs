@@ -199,7 +199,10 @@ pub fn carve_bytes(data: &[u8], file: &str) -> Result<CarveSummary, CarveError> 
         if ip.len() < ihl + 8 {
             continue;
         }
-        let total_len = u16_at(ip, 2) as usize;
+        // IPv4/UDP header fields are always network (big-endian) order,
+        // independent of the pcap file's own endianness.
+        let be16 = |b: &[u8], i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
+        let total_len = be16(ip, 2) as usize;
         if total_len < ihl + 8 || rec.len() - 20 < total_len {
             continue;
         }
@@ -207,9 +210,9 @@ pub fn carve_bytes(data: &[u8], file: &str) -> Result<CarveSummary, CarveError> 
             continue; // not UDP
         }
         let udp = &ip[ihl..total_len];
-        let src_port = u16_at(udp, 0);
-        let dst_port = u16_at(udp, 2);
-        let udp_len = u16_at(udp, 4) as usize;
+        let src_port = be16(udp, 0);
+        let dst_port = be16(udp, 2);
+        let udp_len = be16(udp, 4) as usize;
         if udp_len < 8 || udp_len > udp.len() {
             continue;
         }
