@@ -220,13 +220,33 @@ revisions; they do not make D1 an active runtime host.
   included. Tx/block/entry subscriptions and deshred/replay-info streams
   remain refused — bm has no retention source for them.
 - [ ] Review the tentative
-  [Agave observer-bank parity design](docs/design/agave-observer-bank-parity.md).
-  It proposes removing bm's custom 52% replay gate, keeping processed forks in
-  RAM, reproducing Agave's HSF+Tower `processed` and exact-hash >2/3
-  `confirmed` banks, optimistically applying confirmed ancestry to the
-  single-version delta, and failing terminal on a later root violation. This is
-  not an approved implementation target and does not change the current bridge,
-  fork-choice, persistence, or acceptance behavior above.
+  [Agave observer-bank parity design](docs/design/agave-observer-bank-parity.md),
+  revised 2026-08-31 after a three-agent audit (bm-code, pinned-Agave, and
+  adversarial). It proposes removing bm's custom 52% replay gate, keeping
+  processed forks in RAM, reproducing Agave's HSF+Tower `processed` and
+  exact-hash >2/3 `confirmed` banks, a rooted-only durable delta with a RAM
+  confirmed chain (no optimistic durable commit), block-identity work
+  sequenced first on the current runtime, slot-keyed confirmed visibility
+  matching pinned Agave, and failing terminal on a later root violation. The
+  audit cleared the Agave citations, thresholds, and Phase 0 profile
+  viability; the recorded operator decisions and remaining review gates
+  (post-09-05 ingress, drop-vs-halt taxonomy, retention caps, subscription
+  cadence, vendored cut) live in the design document. On 2026-08-31 the
+  operator authorized Phase 0 execution; the observer-bank runtime phases
+  remain gated on Phase 0 acceptance and the open review gates, and current
+  bridge, fork-choice, persistence, and acceptance behavior is unchanged
+  until then.
+- [ ] Execute Phase 0 of the
+  [Agave observer-bank parity design](docs/design/agave-observer-bank-parity.md)
+  (2026-08-31 operator decision; starts the next session): validate the
+  deterministic zero-stake no-voting observer profile in pinned Agave
+  `3e51643` (fresh Tower file per leg, empirical propagation check), capture
+  sibling/duplicate/fork fixtures before the 2026-09-05 Jito ShredStream
+  shutdown or from a named post-deadline ingress source, and stand up the
+  two-tier differential oracle (algorithm-exact vendored-module tests plus
+  shared fixtures; node-tier transition-exact comparison). Fixture capture
+  is the time-critical leg; no observer-bank runtime architecture begins
+  until the profile and oracle are reliable.
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies

@@ -12,6 +12,21 @@ commit can be pinned.
 
 ## 2026-08-31
 
+- **Revised the tentative Agave observer-bank parity design to revision 2**
+  — applied a three-agent audit (bm-code verification, pinned-Agave
+  verification at `3e51643`, adversarial grill) and recorded the operator
+  decisions: rooted-only durable delta with a RAM confirmed chain replacing
+  the optimistic confirmed commit (resolves the missing-rooted-state and
+  unsatisfiable-shutdown holes), block-identity/window work sequenced first
+  on the current 52%-gate runtime, and slot-keyed confirmed visibility
+  matching pinned Agave (the stricter exact-hash freeze gate was dropped).
+  Added specs revision 1 lacked: retention caps with eviction and re-fetch,
+  drop-vs-halt taxonomy, gossip-fed root aggregation for the shutdown drain,
+  epoch-stake handling under boundary stalls, bank-hash-oracle fate,
+  subscription cadence, repair exclusion replacement, and a two-tier Phase 0
+  differential oracle with fixture capture time-boxed by the 2026-09-05
+  ingress deadline. Documentation only; implementation remains gated →
+  [design](docs/design/agave-observer-bank-parity.md).
 - **Replaced the active D1-only host model with P1 tests and A1 soaks** — added
   evidence-backed P1/A1 machine summaries and a shared standing procedure,
   moved the common firewall source to `ops/hosts`, retired D1 to historical
