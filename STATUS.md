@@ -285,11 +285,15 @@ revisions; they do not make D1 an active runtime host.
   the borrowed host (`sahil`, upstream 4.2.1 `--no-voting`) has proven
   leader-schedule absence and clean-exit tower non-persistence
   ([profile report](docs/reports/2026-08-31-observer-profile-validation.md));
-  its leg-2 file-logged restart was still completing its full-snapshot
-  storage rebuild at session handoff (poller and file log collecting
-  unattended). Remaining: leg-2 transition-trace analysis, conflict
-  classification (variant/proof-size aware), and matched-window node-tier
-  runs.
+  its leg-2 file-logged restart completed the 456k-slot storage rebuild and
+  then **died hard at 90% of accounts-index generation** (no log line;
+  OOM-killer signature on the 64-GB host — unproven, kernel logs
+  unreadable), with a leg-3 retry running unattended and the poller/file
+  log collecting. If the retry dies at the same point, the observer
+  profile's restart path does not fit a 64-GB-class host with Yellowstone
+  loaded — an operator constraint for the matched-window runs. Remaining:
+  leg-3 transition-trace analysis, conflict classification
+  (variant/proof-size aware), and matched-window node-tier runs.
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies

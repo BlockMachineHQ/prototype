@@ -46,17 +46,29 @@
    15:37:00Z chose a fresh snapshot fetch (463 MB incremental from a
    gossip peer) + full storage rebuild rather than ledger-only catch-up —
    the standard Agave restart path; zero collisions reported throughout
-   the rebuild. [TO CONFIRM WHEN REPLAY STARTS: tower create line, first
-   `bank frozen` line, processed resumption timestamp, lockstep cadence.]
+   the rebuild (456,072 storage slots). At 19:13:36Z, ~90% through
+   accounts-index generation (417,293/456,072), the process **died without
+   any log line** — a hard-kill signature consistent with the OOM killer
+   (the same host's morning steady-state RSS was 46.5 GiB of 64 GiB, and
+   Yellowstone consumers were attached during index build; kernel logs are
+   not readable by this user, so OOM remains the unproven prime
+   suspect). The full log is preserved as
+   `~/observer/leg2-died-at-index-417k.log`. A leg-3 retry with the same
+   launcher started 19:49:09Z and completes unattended; if it dies at the
+   same point, the finding stands that **the observer profile's restart
+   path does not fit a 64-GB-class host with Yellowstone loaded** — an
+   operator-relevant constraint for the matched-window node-tier runs
+   (and an independent data point for the design's memory-envelope gate).
 5. **No Alpenglow crossing.** The pinned source asserts pre-Alpenglow in
-   `handle_votable_bank`; no such failure appeared in either leg.
+   `handle_votable_bank`; no such failure appeared in any leg.
 
 ## Artifacts
 
 - `~/observer/slot_transitions.ndjson` — 250 ms poller trace (processed /
   confirmed / finalized), covering the restart gap.
-- `~/observer/leg2.log` — file-logged leg-2 (snapshot fetch, rebuild, and
-  the replay-phase evidence once it starts).
+- `~/observer/leg2.log` — file-logged leg-2/leg-3 (snapshot fetch, rebuild,
+  and the replay-phase evidence once it starts);
+  `~/observer/leg2-died-at-index-417k.log` preserves the leg-2 hard kill.
 - `~/observer/run-agave-leg2.sh` — leg-2 launcher (provenance).
 - Trace tooling: `lib/parity::trace` (poller normalization, `bank frozen`
   parsing, sequence diff).
