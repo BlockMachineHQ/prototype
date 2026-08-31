@@ -344,6 +344,17 @@ fn direction_aware_decode_excludes_host_outbound_and_mines_misdirected_shreds() 
         8002,
         &[0x99; 64],
     ));
+    // A peer's gossip sourced from ITS udp/8001 to our gossip port:
+    // destination-port classification must keep it gossip, not turbine.
+    records.push(sll2_udp_record(
+        2000,
+        4,
+        peer,
+        host,
+        8001,
+        8002,
+        &[0x77; 64],
+    ));
 
     let bytes = pcap(&records);
     let dir = std::env::temp_dir().join(format!("bm-parity-conflict-dir-{slot}"));
@@ -359,7 +370,7 @@ fn direction_aware_decode_excludes_host_outbound_and_mines_misdirected_shreds() 
     assert_eq!(counters.turbine_shreds, v1_data.len() as u64);
     assert_eq!(counters.shred_parse_failed, 0);
     assert_eq!(counters.misdirected_shreds, 1);
-    assert_eq!(counters.gossip_decode_failed, 1);
+    assert_eq!(counters.gossip_decode_failed, 2);
     // The misdirected version-2 shred conflicts with version 1.
     assert_eq!(counters.conflict_events, 1);
     assert_eq!(counters.conflict_keys_data, 1);

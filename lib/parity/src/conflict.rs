@@ -423,11 +423,25 @@ pub fn decode_capture_opts(
         c.packets += 1;
         c.min_ts_us = Some(c.min_ts_us.map_or(p.ts_us, |m| m.min(p.ts_us)));
         c.max_ts_us = Some(c.max_ts_us.map_or(p.ts_us, |m| m.max(p.ts_us)));
-        if opts.host == Some(p.src) {
-            c.host_outbound += 1;
-            return;
-        }
-        match p.stream {
+        // Direction-aware: the host's own outbound traffic is excluded, and
+        // inbound traffic is classified by DESTINATION port — peers' gossip
+        // commonly sources from udp/8001, which the symmetric port
+        // heuristic would misread as turbine shreds.
+        let stream = if let Some(host) = opts.host {
+            if p.src == host {
+                c.host_outbound += 1;
+                return;
+            }
+            match p.dst_port {
+                8001 => Stream::Shred,
+                9001 => Stream::Repair,
+                8002 => Stream::Gossip,
+                _ => Stream::Other,
+            }
+        } else {
+            p.stream
+        };
+        match stream {
             Stream::Gossip => {
                 c.gossip_packets += 1;
                 match decode_gossip_packet_detail(&p.payload) {
