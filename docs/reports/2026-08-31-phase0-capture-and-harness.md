@@ -81,6 +81,59 @@ Findings:
 Duplicate accounting uses 64-bit payload digests (probabilistic; suitable
 for counting evidence, not byte-identity proof).
 
+## Deep decode of the A1 corpus
+
+`bm-parity-decode` (commit `260a3e6`) decoded all four A1 legs into
+`decoded/` beside the pcaps (~37 minutes of capture total):
+
+| Leg | Vote records | Shred-conflict candidates | DuplicateShred proofs |
+|---|---:|---:|---:|
+| seg (12:49→13:04Z) | 5,271,765 | 3,193,123 | 100,830 |
+| leg2 (13:12→13:22Z) | 3,016,798 | 2,079,177 | 67,480 |
+| leg3a (13:23→13:33Z) | 3,638,335 | 2,036,136 | 67,880 |
+| leg3b (13:33→13:34Z) | 673,950 | 457,483 | 12,731 |
+| **total** | **12,600,848** | **7,765,919** | **248,921** |
+
+Findings and caveats:
+
+1. **Vote records** carry the full `(from node, vote account, slot, bank
+   hash, proposed root, wallclock)` state bm's runtime listener discards —
+   the gossip-vote fixture source for Phases 3-5. Records are unverified
+   (signature checks are offline tooling's choice). CRDS pull responses
+   legitimately deliver stale historical votes (e.g. slot 360.8M observed
+   in the window sample), so fixture tooling must window-filter.
+2. **Shred-conflict candidates** are raw `(slot, shred index)` keys where
+   two distinct payload digests arrived — NOT yet classified conflicts: the
+   key omits the shred variant (data/coding), and leg-1 analysis shows all
+   events in the Repair stream concentrated in 2,840 slots with roughly one
+   event per peer per key (repair fan-out returning different bytes per
+   peer, e.g. differently-composed coding sets). Variant-aware keying and
+   payload-level classification are the recorded follow-up before any of
+   these count as duplicate-version evidence.
+3. **DuplicateShred proofs** are the cluster's own dissemination (36
+   distinct historical slots in leg 1, zero overlap with the conflict
+   candidates) — direct evidence of real duplicate slots, decoupled from
+   bm's intake.
+4. Decode counters overcount failures by design (non-push/pull gossip
+   pings/prunes count as `gossip_decode_failed`; repair requests count as
+   `shred_parse_failed`) — to be split in a follow-up.
+
+First samples are packaged in-repo as fixtures with provenance
+(`lib/parity/fixtures/captured/`, commit `5c00a93`), with well-formedness
+smoke tests.
+
+## bm node-tier baseline (A1 soak log)
+
+bm's `slot replayed` INFO lines over the capture window
+(12:49:00→13:35:00Z, `bm_baseline_transitions.ndjson` beside the pcaps):
+**8,697 slots, 443155334→443164030, zero discontinuities** — the current
+single-fork 52%-gate semantics produce a strictly linear transition
+sequence at ~3.25 slots/s. This is the structural baseline the
+observer-bank phases will be measured against; slot-level comparison
+against the sahil reference trace is impossible in this session (the
+reference was down/booting during the bm window) and is deferred to the
+matched-window node-tier runs.
+
 ## Algorithm tier
 
 `lib/parity` (bm-parity): three verbatim vendored pinned-Agave `3e51643`
