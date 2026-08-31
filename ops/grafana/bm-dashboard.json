@@ -78,7 +78,7 @@
  "timezone": "",
  "title": "BlockMachine bm — substrate health & fidelity",
  "uid": "bm-substrate",
- "version": 16,
+ "version": 17,
  "weekStart": "",
  "panels": [
   {
@@ -673,47 +673,47 @@
      "mappings": [],
      "thresholds": {
       "mode": "absolute",
-      "steps": [
-       {
-        "color": "green",
-        "value": null
-       },
-       {
-        "color": "yellow",
-        "value": 30
-       },
-       {
-        "color": "red",
-        "value": 120
-       }
-      ]
+       "steps": [
+        {
+         "color": "green",
+         "value": null
+        },
+        {
+         "color": "yellow",
+         "value": 30
+        },
+        {
+         "color": "red",
+         "value": 180
+        }
+       ]
+      },
+      "unit": "s"
      },
-     "unit": "s"
+     "overrides": []
     },
-    "overrides": []
-   },
-   "options": {
-    "colorMode": "value",
-    "graphMode": "area",
-    "justifyMode": "auto",
-    "orientation": "auto",
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ],
-     "fields": "",
-     "values": false
-    },
-    "textMode": "auto"
-   },
-   "targets": [
-    {
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${DS_PROMETHEUS}"
+    "options": {
+     "colorMode": "value",
+     "graphMode": "area",
+     "justifyMode": "auto",
+     "orientation": "auto",
+     "reduceOptions": {
+      "calcs": [
+       "lastNotNull"
+      ],
+      "fields": "",
+      "values": false
      },
-     "editorMode": "code",
-     "expr": "max(bm_replay_frontier_stall_seconds{instance=\"$instance\"})",
+     "textMode": "auto"
+    },
+    "targets": [
+     {
+      "datasource": {
+       "type": "prometheus",
+       "uid": "${DS_PROMETHEUS}"
+      },
+      "editorMode": "code",
+      "expr": "max(bm_replay_frontier_stall_seconds{instance=\"$instance\"})",
      "legendFormat": "stall",
      "refId": "A"
     }
@@ -721,8 +721,8 @@
   },
   {
    "type": "stat",
-   "title": "Prefetch faults",
-   "description": "take_slot reads that faulted to disk for a not-yet-promoted Zone-H slot (frontier-anchored shred ring). MUST stay 0 — sustained nonzero means --shred-ram-slots (K) is too small for the current lag and the resident working set is starving, the leading indicator of the shred-window death-spiral. See docs/design/frontier-anchored-shred-ring.md.",
+    "title": "Prefetch faults (1h)",
+    "description": "take_slot reads that faulted to disk for a not-yet-promoted Zone-H slot (frontier-anchored shred ring), in the last hour — MUST stay 0; sustained nonzero means --shred-ram-slots (K) is too small for the current lag and the resident working set is starving, the leading indicator of the shred-window death-spiral. Windowed so historical accepted faults self-clear; the cumulative counter is bm_shred_prefetch_faults_total. See docs/design/frontier-anchored-shred-ring.md.",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -778,8 +778,8 @@
       "uid": "${DS_PROMETHEUS}"
      },
      "editorMode": "code",
-     "expr": "sum(bm_shred_prefetch_faults_total{instance=\"$instance\"})",
-     "legendFormat": "prefetch_faults",
+      "expr": "sum(increase(bm_shred_prefetch_faults_total{instance=\"$instance\"}[1h]))",
+      "legendFormat": "prefetch_faults_1h",
      "refId": "A"
     }
    ]
@@ -1316,27 +1316,43 @@
        }
       ]
      },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "parent stall"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "red"
+      {
+       "matcher": {
+        "id": "byName",
+        "options": "parent stall"
+       },
+       "properties": [
+        {
+         "id": "color",
+         "value": {
+          "mode": "fixed",
+          "fixedColor": "red"
+         }
+        },
+        {
+         "id": "custom.axisPlacement",
+         "value": "right"
+        },
+        {
+         "id": "custom.axisLabel",
+         "value": "stall flag"
+        },
+        {
+         "id": "custom.axisSoftMin",
+         "value": 0
+        },
+        {
+         "id": "custom.axisSoftMax",
+         "value": 1
         }
-       }
-      ]
-     }
-    ]
-   },
-   "options": {
-    "legend": {
-     "calcs": [
-      "lastNotNull",
+       ]
+      }
+     ]
+    },
+    "options": {
+     "legend": {
+      "calcs": [
+       "lastNotNull",
       "mean"
      ],
      "displayMode": "table",
@@ -1688,23 +1704,23 @@
       "showPoints": "never",
       "spanNulls": true
      },
-     "mappings": [],
-     "thresholds": {
-      "mode": "absolute",
-      "steps": [
-       {
-        "color": "green",
-        "value": null
-       }
-      ]
+       "mappings": [],
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+         {
+          "color": "green",
+          "value": null
+         }
+        ]
+       },
+       "unit": "none"
+      },
+      "overrides": []
      },
-     "unit": "ms"
-    },
-    "overrides": []
-   },
-   "options": {
-    "legend": {
-     "calcs": [
+     "options": {
+      "legend": {
+       "calcs": [
       "lastNotNull",
       "mean"
      ],
@@ -2310,7 +2326,23 @@
        }
       ]
      }
-    ]
+    ,
+{
+       "matcher": {
+        "id": "byName",
+        "options": "oldest pending age"
+       },
+       "properties": [
+       {
+        "id": "custom.axisPlacement",
+        "value": "right"
+       },
+       {
+        "id": "custom.axisLabel",
+        "value": "age (slots)"
+       }
+       ]
+      }]
    },
    "options": {
     "legend": {
@@ -2450,23 +2482,39 @@
        }
       ]
      },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "flush error"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "red"
+      {
+       "matcher": {
+        "id": "byName",
+        "options": "flush error"
+       },
+       "properties": [
+        {
+         "id": "color",
+         "value": {
+          "mode": "fixed",
+          "fixedColor": "red"
+         }
+        },
+        {
+         "id": "custom.axisPlacement",
+         "value": "right"
+        },
+        {
+         "id": "custom.axisLabel",
+         "value": "flush error"
+        },
+        {
+         "id": "custom.axisSoftMin",
+         "value": 0
+        },
+        {
+         "id": "custom.axisSoftMax",
+         "value": 1
         }
-       }
-      ]
-     }
-    ]
-   },
+       ]
+      }
+     ]
+    },
    "options": {
     "legend": {
      "calcs": [
@@ -2527,6 +2575,67 @@
    },
    "id": 1029,
    "panels": [
+    {
+     "type": "stat",
+     "title": "Spool seed slots",
+     "description": "Slots the spool pre-collected during the snapshot download \u2014 the handoff head start before replay begins.",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "gridPos": {
+      "h": 4,
+      "w": 6,
+      "x": 0,
+      "y": 95
+     },
+     "id": 1086,
+     "fieldConfig": {
+      "defaults": {
+       "color": {
+        "mode": "thresholds"
+       },
+       "mappings": [],
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+         {
+          "color": "green",
+          "value": null
+         }
+        ]
+       },
+       "unit": "none"
+      },
+      "overrides": []
+     },
+     "options": {
+      "colorMode": "value",
+      "graphMode": "none",
+      "justifyMode": "auto",
+      "orientation": "auto",
+      "reduceOptions": {
+       "calcs": [
+        "lastNotNull"
+       ],
+       "fields": "",
+       "values": false
+      },
+      "textMode": "auto"
+     },
+     "targets": [
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "max(bm_spool_seed_slots{instance=\"$instance\"})",
+       "legendFormat": "seed_slots",
+       "refId": "A"
+      }
+     ]
+    },
     {
      "type": "state-timeline",
      "title": "Stage lanes — bootstrap lifecycle + runtime workers",
@@ -2853,8 +2962,8 @@
     },
     {
      "type": "timeseries",
-     "title": "Extract throughput",
-     "description": "Streaming-extract rates: decompressed MB/s, accounts/s, append-vecs/s. Aligned under download to confirm decode/land/scatter overlap the fetch.",
+      "title": "Extract throughput",
+      "description": "Streaming-extract rates: decompressed MB/s, accounts/s, append-vecs/s. Aligned under download to confirm decode/land/scatter overlap the fetch. accounts/s rides the right axis — its scale otherwise flattens MB/s and append-vecs/s.",
      "datasource": {
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
@@ -2890,7 +2999,24 @@
        },
        "unit": "none"
       },
-      "overrides": []
+      "overrides": [
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "accounts/s"
+        },
+        "properties": [
+        {
+         "id": "custom.axisPlacement",
+         "value": "right"
+        },
+        {
+         "id": "custom.axisLabel",
+         "value": "accounts/s"
+        }
+        ]
+       }
+      ]
      },
      "options": {
       "legend": {
@@ -3656,7 +3782,23 @@
          }
         ]
        }
-      ]
+      ,
+{
+         "matcher": {
+          "id": "byName",
+          "options": "slot_pubkeys"
+         },
+         "properties": [
+         {
+          "id": "custom.axisPlacement",
+          "value": "right"
+         },
+         {
+          "id": "custom.axisLabel",
+          "value": "leader keys"
+         }
+         ]
+        }]
      },
      "options": {
       "legend": {
@@ -3742,7 +3884,17 @@
        "expr": "sum(rate(bm_decode_ignored_total{instance=\"$instance\"}[$__rate_interval]))",
        "legendFormat": "decode_ignored/s",
        "refId": "G"
-      }
+      },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "max(bm_sigverify_slot_pubkeys{instance=\"$instance\"})",
+        "legendFormat": "slot_pubkeys",
+        "refId": "H"
+       }
      ]
     },
     {
@@ -3848,7 +4000,7 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "clamp_min((max(bm_replay_first_gap_above_frontier{instance=\"$instance\"}) > 0) - max(bm_replay_executed_frontier{instance=\"$instance\"}), 0)",
+        "expr": "clamp_min(max(bm_replay_first_gap_above_frontier{instance=\"$instance\"}) - max(bm_replay_executed_frontier{instance=\"$instance\"}), 0)",
        "legendFormat": "first_gap_distance",
        "refId": "B"
       },
@@ -3992,8 +4144,8 @@
         "uid": "${DS_PROMETHEUS}"
        },
        "editorMode": "code",
-       "expr": "sum(rate(bm_decode_completed_total{instance=\"$instance\"}[$__rate_interval])) + sum(rate(bm_repair_completed_total{instance=\"$instance\"}[$__rate_interval]))",
-       "legendFormat": "total/s",
+        "expr": "sum(rate(bm_decode_completed_total{instance=\"$instance\"}[$__rate_interval])) + (sum(rate(bm_repair_completed_total{instance=\"$instance\"}[$__rate_interval])) or vector(0))",
+        "legendFormat": "total/s",
        "refId": "A"
       },
       {
@@ -4606,6 +4758,104 @@
    "panels": [
     {
      "type": "timeseries",
+     "title": "Repair target selection mix /s",
+     "description": "What repair asks for, by target class: candidate slots, unknown frontier-probe slots, missing WindowIndex shreds, and HighestWindowIndex requests (rates). Compare against sent/tick and budget in 'Repair budget, peers & flow'.",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "gridPos": {
+      "h": 7,
+      "w": 12,
+      "x": 0,
+      "y": 141
+     },
+     "id": 1087,
+     "fieldConfig": {
+      "defaults": {
+       "color": {
+        "mode": "palette-classic"
+       },
+       "custom": {
+        "drawStyle": "line",
+        "fillOpacity": 10,
+        "lineWidth": 2,
+        "showPoints": "never",
+        "spanNulls": true
+       },
+       "mappings": [],
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+         {
+          "color": "green",
+          "value": null
+         }
+        ]
+       },
+       "unit": "ops"
+      },
+      "overrides": []
+     },
+     "options": {
+      "legend": {
+       "calcs": [
+        "lastNotNull"
+       ],
+       "displayMode": "list",
+       "placement": "bottom",
+       "showLegend": true
+      },
+      "tooltip": {
+       "mode": "multi",
+       "sort": "desc"
+      }
+     },
+     "targets": [
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "sum(rate(bm_repair_target_slots_total{instance=\"$instance\"}[$__rate_interval]))",
+       "legendFormat": "target_slots/s",
+       "refId": "A"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "sum(rate(bm_repair_target_unknown_slots_total{instance=\"$instance\"}[$__rate_interval]))",
+       "legendFormat": "unknown_slots/s",
+       "refId": "B"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "sum(rate(bm_repair_target_missing_shreds_total{instance=\"$instance\"}[$__rate_interval]))",
+       "legendFormat": "missing_shreds/s",
+       "refId": "C"
+      },
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "sum(rate(bm_repair_target_highest_requests_total{instance=\"$instance\"}[$__rate_interval]))",
+       "legendFormat": "highest_requests/s",
+       "refId": "D"
+      }
+     ]
+    },
+    {
+     "type": "timeseries",
      "title": "Repair effectiveness — when we ask, does it land?",
      "description": "Response hit-rate (responses/requests) and expired-fraction (timed-out/requests). High hit-rate + low expired = effective repair, independent of source.",
      "datasource": {
@@ -4970,7 +5220,27 @@
        "expr": "sum(rate(bm_repair_window_errors_total{instance=\"$instance\"}[$__rate_interval]))",
        "legendFormat": "window_errors/s",
        "refId": "F"
-      }
+      },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "sum(rate(bm_repair_pings_total{instance=\"$instance\"}[$__rate_interval]))",
+        "legendFormat": "pings/s",
+        "refId": "G"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "sum(rate(bm_repair_pongs_total{instance=\"$instance\"}[$__rate_interval]))",
+        "legendFormat": "pongs/s",
+        "refId": "H"
+       }
      ]
     },
     {
@@ -5212,6 +5482,74 @@
    "panels": [
     {
      "type": "timeseries",
+     "title": "Unknown-epoch harvested votes /s",
+     "description": "Harvested votes credited zero stake because the voted slot's epoch has no stake context (agave unknown-epoch parity; raw harvested votes can name arbitrary slots). Sustained nonzero during a confirmation stall is diagnostic input for the zero-subtree-stake stall blocker.",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${DS_PROMETHEUS}"
+     },
+     "gridPos": {
+      "h": 7,
+      "w": 12,
+      "x": 0,
+      "y": 156
+     },
+     "id": 1088,
+     "fieldConfig": {
+      "defaults": {
+       "color": {
+        "mode": "palette-classic"
+       },
+       "custom": {
+        "drawStyle": "line",
+        "fillOpacity": 10,
+        "lineWidth": 2,
+        "showPoints": "never",
+        "spanNulls": true
+       },
+       "mappings": [],
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+         {
+          "color": "green",
+          "value": null
+         }
+        ]
+       },
+       "unit": "ops"
+      },
+      "overrides": []
+     },
+     "options": {
+      "legend": {
+       "calcs": [
+        "lastNotNull"
+       ],
+       "displayMode": "list",
+       "placement": "bottom",
+       "showLegend": true
+      },
+      "tooltip": {
+       "mode": "multi",
+       "sort": "desc"
+      }
+     },
+     "targets": [
+      {
+       "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+       },
+       "editorMode": "code",
+       "expr": "sum(rate(bm_forkchoice_unknown_epoch_votes_total{instance=\"$instance\"}[$__rate_interval]))",
+       "legendFormat": "unknown_epoch_votes/s",
+       "refId": "A"
+      }
+     ]
+    },
+    {
+     "type": "timeseries",
      "title": "Fork-choice - duplicate-confirmation lead & gate",
      "description": "Heaviest tip minus the 52% duplicate-confirmed latch tip, tracked slots, and gate-waiting. This latch is not Solana's conventional ~2/3 confirmed commitment.",
      "datasource": {
@@ -5249,7 +5587,32 @@
        },
        "unit": "none"
       },
-      "overrides": []
+      "overrides": [
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "gate_waiting"
+        },
+        "properties": [
+        {
+         "id": "custom.axisPlacement",
+         "value": "right"
+        },
+        {
+         "id": "custom.axisLabel",
+         "value": "gate flag"
+        },
+        {
+         "id": "custom.axisSoftMin",
+         "value": 0
+        },
+        {
+         "id": "custom.axisSoftMax",
+         "value": 1
+        }
+        ]
+       }
+      ]
      },
      "options": {
       "legend": {
@@ -6004,7 +6367,57 @@
        "expr": "sum(rate(bm_replay_feed_dispatch_ns_total{instance=\"$instance\"}[$__rate_interval])) / 1e6",
        "legendFormat": "feed_dispatch",
        "refId": "I"
-      }
+      },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "sum(rate(bm_replay_execute_check_ns_total{instance=\"$instance\"}[$__rate_interval])) / 1e6",
+        "legendFormat": "execute_check",
+        "refId": "J"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "sum(rate(bm_replay_commit_collect_ns_total{instance=\"$instance\"}[$__rate_interval])) / 1e6",
+        "legendFormat": "commit_collect",
+        "refId": "K"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "sum(rate(bm_replay_entry_locks_ns_total{instance=\"$instance\"}[$__rate_interval])) / 1e6",
+        "legendFormat": "entry_locks",
+        "refId": "L"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "sum(rate(bm_replay_oracle_reconcile_ns_total{instance=\"$instance\"}[$__rate_interval])) / 1e6",
+        "legendFormat": "oracle_reconcile",
+        "refId": "M"
+       },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "sum(rate(bm_replay_housekeeping_ns_total{instance=\"$instance\"}[$__rate_interval])) / 1e6",
+        "legendFormat": "housekeeping",
+        "refId": "N"
+       }
      ]
     },
     {
@@ -6046,7 +6459,28 @@
        },
        "unit": "percentunit"
       },
-      "overrides": []
+      "overrides": [
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "avg_load_latency"
+        },
+        "properties": [
+        {
+         "id": "unit",
+         "value": "µs"
+        },
+        {
+         "id": "custom.axisPlacement",
+         "value": "right"
+        },
+        {
+         "id": "custom.axisLabel",
+         "value": "avg load (µs)"
+        }
+        ]
+       }
+      ]
      },
      "options": {
       "legend": {
@@ -6082,7 +6516,17 @@
        "expr": "sum(rate(bm_replay_feed_dispatch_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_execute_ns_total{instance=\"$instance\"}[$__rate_interval])) > 0)",
        "legendFormat": "feed_dispatch_fraction",
        "refId": "B"
-      }
+      },
+       {
+        "datasource": {
+         "type": "prometheus",
+         "uid": "${DS_PROMETHEUS}"
+        },
+        "editorMode": "code",
+        "expr": "sum(rate(bm_replay_svm_load_ns_total{instance=\"$instance\"}[$__rate_interval])) / clamp_min(sum(rate(bm_replay_svm_load_count_total{instance=\"$instance\"}[$__rate_interval])), 1) / 1e3",
+        "legendFormat": "avg_load_latency",
+        "refId": "C"
+       }
      ]
     },
     {
@@ -6893,7 +7337,24 @@
        },
        "unit": "none"
       },
-      "overrides": []
+      "overrides": [
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "hot_accounts"
+        },
+        "properties": [
+        {
+         "id": "custom.axisPlacement",
+         "value": "right"
+        },
+        {
+         "id": "custom.axisLabel",
+         "value": "hot accounts"
+        }
+        ]
+       }
+      ]
      },
      "options": {
       "legend": {

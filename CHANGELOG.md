@@ -10,6 +10,22 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-08-31
+
+- **Grafana dashboard v17 lands the metrics-audit fixes** — a full audit
+  verified all 173 emitted metrics are cataloged, described, and type-consistent
+  with the dashboard referencing them verbatim; v17 then fixes the always-empty
+  blocking-gap expression (panel 1030), windows the prefetch-faults stat to
+  `increase()[1h]` so accepted historical faults no longer latch it red (1062),
+  aligns the frontier-stall red threshold with `STALL_WEDGE_TIMEOUT=180s`
+  (1009), adds the missing repair-series fallback to slot completion rate
+  (1031), moves six scale-mixing series to right axes (parent-stall and
+  flush-error flags, extract accounts/s, overlay hot-accounts, fork-choice
+  gate flag, fidelity oldest-age), and surfaces 15 previously dashboard-absent
+  metrics including two new panels (repair target selection mix, unknown-epoch
+  harvested votes). Dashboard v16 was never changelogged; no Rust changes →
+  [dashboard](ops/grafana/bm-dashboard.json).
+
 ## 2026-08-28
 
 - **The operator Makefile is local-only** — every D1 target and variable was
