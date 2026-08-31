@@ -14,13 +14,13 @@ ahash = "=0.8.12"
 bm-shred = { workspace = true }
 log = "=0.4.33"
 serde = { workspace = true }
+serde_json = "=1.0.151"
 solana-clock = { workspace = true }
 solana-epoch-schedule = { workspace = true }
 solana-hash = { workspace = true }
 solana-pubkey = { workspace = true }
 
 [dev-dependencies]
-serde_json = "=1.0.151"
 # Sole vendored-test surface: upstream vote_stake_tracker tests read
 # solana_runtime::commitment::VOTE_THRESHOLD_SIZE. Default features only —
 # dev-context-only-utils would add lockfile entries and is deliberately not

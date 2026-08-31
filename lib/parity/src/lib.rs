@@ -40,8 +40,10 @@
 //! conflicting block versions — STATUS P0-10) are asserted as expected
 //! divergences, never silently ignored.
 
+pub mod carve;
 pub mod fixtures;
 pub mod stake_table;
+pub mod trace;
 #[rustfmt::skip]
 #[allow(clippy::all)]
 pub mod vendored;
