@@ -7,14 +7,15 @@
 //! `solana-storage.proto` dependency).
 //!
 //! Connection to the bridge: [`spawn`] takes the shared `Arc<Bridge>` handle.
-//! `Subscribe` serves **slot filters only** — each subscription gets a
-//! bounded crossbeam receiver from the bridge hub and a `spawn_blocking`
-//! forwarder hands events to the async response stream; every other filter
-//! kind is refused until bm has a retention source. The unary methods
-//! (`GetSlot`, `GetBlockHeight`, `GetLatestBlockhash`, `IsBlockhashValid`,
-//! `Ping`, `GetVersion`) read the bridge's lock-free query view.
-//! `SubscribeDeshred` and `SubscribeReplayInfo` stay refused (no data
-//! source). Slot phases map bm-neutral bridge vocabulary to Yellowstone
+//! `Subscribe` serves **slot filters and account filters** — a subscription
+//! gets bounded crossbeam receivers from the bridge hub (slot lifecycle)
+//! and/or the accounts hub (net per-slot account-update batches), and
+//! `spawn_blocking` forwarders hand events to the async response stream;
+//! every other filter kind is refused until bm has a retention source. The
+//! unary methods (`GetSlot`, `GetBlockHeight`, `GetLatestBlockhash`,
+//! `IsBlockhashValid`, `Ping`, `GetVersion`) read the bridge's lock-free
+//! query view. `SubscribeDeshred` and `SubscribeReplayInfo` stay refused (no
+//! data source). Slot phases map bm-neutral bridge vocabulary to Yellowstone
 //! statuses; bm's 52% gate (`CONFIRMED`) is not Solana's `confirmed`
 //! commitment.
 //!
@@ -26,6 +27,7 @@
 //! events and the view; the gossip vote listener publishes `ConfirmedGate`
 //! latches.
 
+mod account_filters;
 mod runtime;
 mod server;
 mod service;

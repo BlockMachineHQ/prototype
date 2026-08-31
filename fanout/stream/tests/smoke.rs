@@ -1,7 +1,8 @@
 //! End-to-end smoke tests over a real socket: spawn with a live bridge,
 //! gRPC connect, and assert the served contract — slot subscriptions stream
-//! bridge events, unary queries read the bridge view, and everything without
-//! a data source fails closed.
+//! bridge events, account subscriptions stream net write-set batches, unary
+//! queries read the bridge view, and everything without a data source fails
+//! closed.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -9,13 +10,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use bm_bridge::{BlockhashEntry, Bridge, BridgeEvent, SlotEvent, SlotPhase};
+use bm_bridge::{AccountUpdate, BlockhashEntry, Bridge, BridgeEvent, SlotEvent, SlotPhase};
 use bm_stream::proto::geyser::geyser_client::GeyserClient;
 use bm_stream::proto::geyser::subscribe_update::UpdateOneof;
 use bm_stream::proto::geyser::{
     CommitmentLevel, GetBlockHeightRequest, GetLatestBlockhashRequest, GetSlotRequest,
     GetVersionRequest, IsBlockhashValidRequest, PingRequest, SlotStatus, SubscribeDeshredRequest,
-    SubscribeReplayInfoRequest, SubscribeRequest, SubscribeRequestFilterSlots,
+    SubscribeReplayInfoRequest, SubscribeRequest, SubscribeRequestFilterAccounts,
+    SubscribeRequestFilterAccountsFilter, SubscribeRequestFilterSlots,
 };
 use tokio_stream::iter as stream_iter;
 use tonic::{Code, Request};
@@ -39,12 +41,25 @@ fn seed(bridge: &Bridge) {
 /// Block until the plugin's server side has registered a hub subscriber, so
 /// subsequent publishes cannot race the subscription.
 fn wait_for_subscriber(bridge: &Bridge) {
+    wait_for(
+        || bridge.hub.subscriber_count(),
+        "plugin never subscribed to the hub",
+    );
+}
+
+/// Same for the accounts hub (an accounts-only subscription registers there
+/// and not on the slot hub).
+fn wait_for_account_subscriber(bridge: &Bridge) {
+    wait_for(
+        || bridge.accounts_hub.subscriber_count(),
+        "plugin never subscribed to the accounts hub",
+    );
+}
+
+fn wait_for(count: impl Fn() -> usize, message: &str) {
     let deadline = Instant::now() + DEADLINE;
-    while bridge.hub.subscriber_count() == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "plugin never subscribed to the hub"
-        );
+    while count() == 0 {
+        assert!(Instant::now() < deadline, "{message}");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -243,18 +258,43 @@ fn unsupported_surfaces_fail_closed() {
                 .await
                 .expect("gRPC connect");
 
-            let mut accounts = SubscribeRequest::default();
-            accounts
-                .accounts
-                .insert("x".to_string(), Default::default());
+            // Accounts filters are served now — but their unsupported
+            // sub-conditions still fail closed at subscribe time.
+            let mut token_state = SubscribeRequest::default();
+            token_state.accounts.insert(
+                "x".to_string(),
+                SubscribeRequestFilterAccounts {
+                    filters: vec![SubscribeRequestFilterAccountsFilter {
+                        filter: Some(
+                            bm_stream::proto::geyser::subscribe_request_filter_accounts_filter::Filter::TokenAccountState(true),
+                        ),
+                    }],
+                    ..Default::default()
+                },
+            );
             let status = client
-                .subscribe(Request::new(stream_iter(vec![accounts])))
+                .subscribe(Request::new(stream_iter(vec![token_state])))
                 .await
-                .expect_err("accounts filter refused")
+                .expect_err("token_account_state refused")
                 .message()
                 .to_string();
             assert!(
-                status.contains("accounts"),
+                status.contains("token_account_state"),
+                "message names the condition: {status}"
+            );
+
+            let mut transactions = SubscribeRequest::default();
+            transactions
+                .transactions
+                .insert("x".to_string(), Default::default());
+            let status = client
+                .subscribe(Request::new(stream_iter(vec![transactions])))
+                .await
+                .expect_err("transactions filter refused")
+                .message()
+                .to_string();
+            assert!(
+                status.contains("transactions"),
                 "message names the filter: {status}"
             );
 
@@ -312,6 +352,150 @@ fn unsupported_surfaces_fail_closed() {
                 .expect_err("no blockhash observed yet")
                 .code();
             assert_eq!(missing, Code::NotFound);
+        });
+    }
+
+    drop(handle);
+    assert!(!exit.load(Ordering::Relaxed));
+}
+
+#[test]
+fn account_subscriptions_stream_net_write_sets() {
+    let exit = Arc::new(AtomicBool::new(false));
+    let bridge = Bridge::new();
+    seed(&bridge);
+    let handle = bm_stream::spawn(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        Arc::clone(&exit),
+        Arc::clone(&bridge),
+    )
+    .expect("spawn bm-stream plugin");
+    let addr = handle.local_addr();
+
+    let owner = [7; 32];
+    let other_owner = [8; 32];
+
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async move {
+            let mut client = GeyserClient::connect(format!("http://{addr}"))
+                .await
+                .expect("gRPC connect");
+
+            // Owner-filtered accounts-only subscription. No slots filter:
+            // this exercises the accounts-only path (no slot-hub
+            // subscription, no slot updates on the wire).
+            let mut request = SubscribeRequest::default();
+            request.accounts.insert(
+                "owned".to_string(),
+                SubscribeRequestFilterAccounts {
+                    owner: vec![bs58::encode(owner).into_string()],
+                    ..Default::default()
+                },
+            );
+            let response = client
+                .subscribe(Request::new(stream_iter(vec![request])))
+                .await
+                .expect("accounts-only subscribe accepted");
+            let mut stream = response.into_inner();
+
+            let publisher = std::thread::spawn({
+                let bridge = Arc::clone(&bridge);
+                move || {
+                    wait_for_account_subscriber(&bridge);
+                    // Slot 12's net delta: two changed accounts, only the
+                    // owner-matching one is deliverable.
+                    let mut batch = vec![
+                        AccountUpdate {
+                            pubkey: [1; 32],
+                            lamports: 5,
+                            owner,
+                            executable: false,
+                            rent_epoch: 3,
+                            data: std::sync::Arc::from(vec![9, 9, 9].into_boxed_slice()),
+                            write_version: 0,
+                        },
+                        AccountUpdate {
+                            pubkey: [2; 32],
+                            lamports: 6,
+                            owner: other_owner,
+                            executable: false,
+                            rent_epoch: 0,
+                            data: std::sync::Arc::from(vec![1].into_boxed_slice()),
+                            write_version: 0,
+                        },
+                    ];
+                    bridge.publish_account_updates(12, &mut batch);
+                    // Slot 13: another owner-matching update — versions are
+                    // global and keep advancing across batches.
+                    let mut next = vec![AccountUpdate {
+                        pubkey: [3; 32],
+                        lamports: 7,
+                        owner,
+                        executable: true,
+                        rent_epoch: 4,
+                        data: std::sync::Arc::from(vec![].into_boxed_slice()),
+                        write_version: 0,
+                    }];
+                    bridge.publish_account_updates(13, &mut next);
+                }
+            });
+
+            // The matching update from slot 12.
+            let update = tokio::time::timeout(DEADLINE, stream.message())
+                .await
+                .expect("update within deadline")
+                .expect("stream still open")
+                .expect("update ok");
+            assert_eq!(update.filters, ["owned"]);
+            assert!(update.created_at.is_some());
+            match update.update_oneof.expect("oneof set") {
+                UpdateOneof::Account(account) => {
+                    assert_eq!(account.slot, 12);
+                    assert!(!account.is_startup);
+                    let info = account.account.expect("account info");
+                    assert_eq!(info.pubkey, vec![1u8; 32]);
+                    assert_eq!(info.lamports, 5);
+                    assert_eq!(info.owner, owner.to_vec());
+                    assert!(!info.executable);
+                    assert_eq!(info.rent_epoch, 3);
+                    assert_eq!(info.data, vec![9, 9, 9]);
+                    assert_eq!(info.write_version, 0);
+                    assert_eq!(info.txn_signature, None, "no per-tx attribution");
+                }
+                other => panic!("expected an account update, got {other:?}"),
+            }
+
+            // The matching update from slot 13 carries the next version.
+            let update = tokio::time::timeout(DEADLINE, stream.message())
+                .await
+                .expect("update within deadline")
+                .expect("stream still open")
+                .expect("update ok");
+            match update.update_oneof.expect("oneof set") {
+                UpdateOneof::Account(account) => {
+                    assert_eq!(account.slot, 13);
+                    let info = account.account.expect("account info");
+                    assert_eq!(info.pubkey, vec![3u8; 32]);
+                    assert!(info.executable);
+                    // Versions are stamped at publish for the WHOLE batch
+                    // (slot 12 took 0 and 1; its second update was filtered
+                    // but still consumed a version), so this is 2 — global
+                    // and monotone, identical for every subscriber.
+                    assert_eq!(info.write_version, 2);
+                }
+                other => panic!("expected an account update, got {other:?}"),
+            }
+
+            // The non-matching owner from slot 12 never arrives; nothing else
+            // was published.
+            let quiet = tokio::time::timeout(Duration::from_millis(300), stream.message()).await;
+            assert!(quiet.is_err(), "filtered update never delivered");
+
+            publisher.join().expect("publisher thread");
         });
     }
 

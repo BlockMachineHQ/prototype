@@ -1,12 +1,13 @@
 //! bm-neutral replayer event vocabulary.
 //!
-//! These are the events the substrate can emit today without new retention
-//! machinery: slot lifecycle phases observed around the replay commit
-//! sequence (`lib/replay/src/feed.rs`). Richer updates (accounts,
-//! transactions, blocks, entries) require replay recording/retention that bm
-//! deliberately does not have yet and stay out of the enum until a data
-//! source exists. Wire-vocabulary mapping (Yellowstone `SlotStatus`, JSON-RPC
-//! notifications) is the plugins' job.
+//! These are the slot-lifecycle events the substrate emits around the replay
+//! commit sequence (`lib/replay/src/feed.rs`). Committed-account updates have
+//! their own event type and hub ([`crate::account_batch`],
+//! [`crate::Bridge::accounts_hub`]); richer updates (transactions, blocks,
+//! entries) still require replay recording/retention that bm deliberately
+//! does not have and stay out until a data source exists. Wire-vocabulary
+//! mapping (Yellowstone `SlotStatus`, JSON-RPC notifications) is the plugins'
+//! job.
 
 use std::fmt;
 

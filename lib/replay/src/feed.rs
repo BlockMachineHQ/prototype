@@ -1593,10 +1593,11 @@ pub fn publish_confirmed(bridge: &Bridge, newly_confirmed: &[Slot]) {
 }
 
 /// Publish a commit: view writes first (so a client that just saw the event
-/// reads a view that already includes the slot), then the events. bm commits
-/// ONLY a confirmed child and can never roll a commit back, so one commit is
-/// simultaneously the processed-frontier advance and the root advance — the
-/// `Committed` and `Rooted` phases fire together by construction.
+/// reads a view that already includes the slot), then the slot's net account
+/// updates, then the slot-lifecycle events. bm commits ONLY a confirmed child
+/// and can never roll a commit back, so one commit is simultaneously the
+/// processed-frontier advance and the root advance — the `Committed` and
+/// `Rooted` phases fire together by construction.
 fn publish_commit(
     bridge: &Bridge,
     slot: Slot,
@@ -1619,6 +1620,7 @@ fn publish_commit(
         slot,
         last_valid_block_height: height.saturating_add(MAX_PROCESSING_AGE as u64),
     });
+    publish_account_updates(bridge, slot, driver);
     bridge.hub.publish(BridgeEvent::Slot(SlotEvent::with_parent(
         slot,
         parent,
@@ -1629,6 +1631,43 @@ fn publish_commit(
         parent,
         SlotPhase::Rooted,
     )));
+}
+
+/// Convert the driver's stashed net changed write-set into bridge account
+/// updates and publish them to the accounts hub. Gated on live subscribers so
+/// the default no-plugin configuration pays nothing per slot; a subscriber
+/// that arrives mid-slot simply sees its first batch one commit later.
+fn publish_account_updates(bridge: &Bridge, slot: Slot, driver: &ReplayDriver) {
+    if bridge.accounts_hub.subscriber_count() == 0 {
+        return;
+    }
+    let stashed = driver
+        .take_slot_write_delta()
+        .expect("commit must follow its slot's freeze: no net write-set stashed");
+    let mut updates = bridge_account_updates(stashed);
+    bridge.publish_account_updates(slot, &mut updates);
+}
+
+/// Field-for-field conversion from the driver's write-set entries to the
+/// bridge's bm-neutral account updates. The one per-slot data copy lives here:
+/// the driver's `Arc<Vec<u8>>` stays inside the replay substrate, and
+/// everything downstream shares the produced `Arc<[u8]>`.
+fn bridge_account_updates(
+    stashed: Vec<(Pubkey, solana_account::AccountSharedData)>,
+) -> Vec<bm_bridge::AccountUpdate> {
+    use solana_account::ReadableAccount;
+    stashed
+        .into_iter()
+        .map(|(pubkey, account)| bm_bridge::AccountUpdate {
+            pubkey: pubkey.to_bytes(),
+            lamports: account.lamports(),
+            owner: account.owner().to_bytes(),
+            executable: account.executable(),
+            rent_epoch: account.rent_epoch(),
+            data: std::sync::Arc::from(account.data().to_vec().into_boxed_slice()),
+            write_version: 0,
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3841,5 +3880,78 @@ mod tests {
             BridgeEvent::Slot(SlotEvent::with_parent(42, 41, SlotPhase::Rooted))
         );
         assert!(sub.recv_timeout(Duration::from_millis(50)).is_err());
+    }
+
+    #[test]
+    fn commit_publishes_account_updates_before_slot_events() {
+        let (driver, _worker, _dir, _last) = replay_test_driver();
+        let bridge = bridge_for_tests();
+        let outcome = SlotOutcome {
+            entry_count: 1,
+            tx_count: 0,
+            profile: SlotProfile::default(),
+            computed_hash: Hash::new_unique(),
+            blockhash: Hash::new_unique(),
+            votes: Vec::new(),
+            dag_job: None,
+        };
+        // A subscriber on the accounts hub (a slot-only subscriber must not
+        // trigger the account path).
+        let accounts_sub = bridge
+            .accounts_hub
+            .subscribe(bm_bridge::ACCOUNTS_HUB_CAPACITY);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let account =
+            solana_account::AccountSharedData::new(7, 5, &Pubkey::new_from_array([9; 32]));
+        driver
+            .apply_writes(2, vec![(Pubkey::new_from_array([2; 32]), account)], None)
+            .unwrap();
+        driver
+            .finalize_slot(2, 1, Hash::new_unique(), &pool)
+            .unwrap();
+
+        publish_commit(&bridge, 42, 41, &outcome, &driver);
+
+        // The account batch is observable alongside the slot events; the
+        // batch carries the committed slot's number and a stamped write
+        // version.
+        let batch = accounts_sub
+            .recv_timeout(Duration::from_millis(100))
+            .expect("account batch published");
+        assert_eq!(batch.slot, 42);
+        assert_eq!(batch.updates[0].pubkey, [2; 32]);
+        assert_eq!(batch.updates[0].lamports, 7);
+        assert_eq!(batch.updates[0].owner, [9; 32]);
+        assert_eq!(&batch.updates[0].data[..], &[0u8; 5][..]);
+        assert_eq!(batch.updates[0].write_version, 0);
+        // finalize also wrote this slot's SlotHashes + SlotHistory sysvars —
+        // sysvar writes are real committed account updates and are included
+        // by design (documented stream-plugin deviation). Sorted by pubkey,
+        // the test account ([2; ...]) sorts first.
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch.updates[1].owner.as_slice(), sysvar::id().as_ref());
+        assert_eq!(batch.updates[2].owner.as_slice(), sysvar::id().as_ref());
+    }
+
+    #[test]
+    fn bridge_account_updates_maps_every_field() {
+        use solana_account::WritableAccount;
+        let pubkey = Pubkey::new_from_array([2; 32]);
+        let owner = Pubkey::new_from_array([9; 32]);
+        let mut account = solana_account::AccountSharedData::new(11, 3, &owner);
+        account.set_executable(true);
+        account.set_rent_epoch(77);
+        account.data_as_mut_slice().copy_from_slice(&[8, 9, 10]);
+
+        let updates = bridge_account_updates(vec![(pubkey, account)]);
+        assert_eq!(updates.len(), 1);
+        let update = &updates[0];
+        assert_eq!(update.pubkey, [2; 32]);
+        assert_eq!(update.lamports, 11);
+        assert_eq!(update.owner, [9; 32]);
+        assert!(update.executable);
+        assert_eq!(update.rent_epoch, 77);
+        assert_eq!(&update.data[..], &[8, 9, 10]);
+        assert_eq!(update.write_version, 0, "assigned by the bridge at publish");
     }
 }

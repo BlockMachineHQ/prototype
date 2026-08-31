@@ -12,6 +12,10 @@ bm-bridge = { workspace = true }
 # IsBlockhashValid. Already pinned in the workspace (snapshot discovery uses
 # it); resolves to the existing lockfile node.
 bs58 = { workspace = true }
+# Account-filter memcmp base64 decoding. Same `=0.22.1` pin bm-rpc already
+# resolves in Cargo.lock; must add no lockfile nodes (verify with
+# `git diff Cargo.lock`).
+base64 = "=0.22.1"
 # Plugin-edge gRPC serving stack for the bm-bridge streaming layer. Every crate
 # below is already resolved transitively in Cargo.lock via the Agave 4.2.1
 # stack; these `=` pins resolve to those existing entries and must add no

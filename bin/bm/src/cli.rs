@@ -365,9 +365,9 @@ pub struct CliArgs {
     pub rpc_bind: Option<SocketAddr>,
 
     /// Opt-in TCP bind for the Yellowstone-shaped `geyser.Geyser` gRPC
-    /// streaming plugin (slots-only subscriptions + unary view queries on a
-    /// private plugin thread). Bare `--stream-bind` uses the loopback default;
-    /// omitting the flag leaves the plugin off.
+    /// streaming plugin (slot + account subscriptions and unary view queries
+    /// on a private plugin thread). Bare `--stream-bind` uses the loopback
+    /// default; omitting the flag leaves the plugin off.
     #[arg(
         long,
         env = "BM_STREAM_BIND",
