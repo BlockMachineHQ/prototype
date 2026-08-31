@@ -2521,7 +2521,7 @@ mod tests {
     #[test]
     fn delete_tombstone_hides_base_until_flush_is_durable() {
         let dir = temp_store_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let owner = Pubkey::new_unique();
         let pubkey = Pubkey::new_unique();
         base.commit_slot(
@@ -2580,7 +2580,7 @@ mod tests {
     #[test]
     fn seal_emits_one_flush_per_slot_with_telescoped_writes() {
         let dir = temp_store_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let owner = Pubkey::new_unique();
         let pk = Pubkey::new_unique();
 
@@ -2615,7 +2615,7 @@ mod tests {
     #[test]
     fn flushed_account_seeds_read_cache_and_leaves_hot_map() {
         let dir = temp_store_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let owner = Pubkey::new_unique();
         let pk_a = Pubkey::new_unique();
         let pk_b = Pubkey::new_unique();
@@ -2696,7 +2696,7 @@ mod tests {
     #[test]
     fn flushed_account_leaves_hot_map_without_read_cache() {
         let dir = temp_store_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let owner = Pubkey::new_unique();
         let pubkey = Pubkey::new_unique();
         let (overlay, flush_rx) = overlay_without_worker(base.clone());

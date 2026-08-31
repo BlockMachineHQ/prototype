@@ -40,6 +40,8 @@ pub enum StoreError {
     /// processes mutating one mmap store corrupt it — refuse, never share.
     #[error("store at {dir} is locked by another process")]
     Locked { dir: std::path::PathBuf },
+    #[error("configured owner set has {count} entries; maximum is 65535")]
+    TooManyOwners { count: usize },
 }
 
 impl From<bincode::Error> for StoreError {

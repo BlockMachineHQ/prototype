@@ -11,11 +11,13 @@
 //! durably marks the store dirty before changing delta state. An unclean reopen
 //! is rejected so the caller replaces the derived store from a fresh snapshot.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use bincode::Options;
 use serde::{Deserialize, Serialize};
@@ -45,11 +47,13 @@ use crate::error::{Result, StoreError};
 /// file uses a streamed fixed header.
 /// v10: clean-shutdown-only persistence; periodic COW generations, crash restore,
 /// store identity, and durable poisoning are removed. Existing stores rebuild.
-pub(crate) const SCHEMA_VERSION: u32 = 10;
+/// v11: delta locations carry configured owner ids and state persists the exact
+/// owner set those dense ids reference. Existing stores rebuild.
+pub(crate) const SCHEMA_VERSION: u32 = 11;
 
 const STATE_FILE: &str = "state.bin";
 const STATE_TMP_FILE: &str = "state.bin.tmp";
-const STATE_MAGIC: [u8; 8] = *b"BMSTAT10";
+const STATE_MAGIC: [u8; 8] = *b"BMSTAT11";
 const STATE_HEADER_LEN: usize = 60;
 /// Created before the first canonical mutation and removed only after the final
 /// shutdown checkpoint is durable.
@@ -178,6 +182,11 @@ impl From<&Checkpoint> for StoredCheckpoint {
 #[derive(Serialize, Deserialize)]
 struct StoredState {
     bank_slot: u64,
+    #[serde(
+        serialize_with = "serialize_pubkeys",
+        deserialize_with = "deserialize_pubkeys"
+    )]
+    owner_set: Vec<Pubkey>,
     checkpoint: Option<StoredCheckpoint>,
     delta: DeltaSnapshot,
 }
@@ -185,6 +194,8 @@ struct StoredState {
 #[derive(Serialize)]
 struct StoredStateRef<'a> {
     bank_slot: u64,
+    #[serde(serialize_with = "serialize_pubkeys")]
+    owner_set: &'a [Pubkey],
     checkpoint: Option<&'a StoredCheckpoint>,
     delta: DeltaSnapshotRef<'a>,
 }
@@ -289,7 +300,11 @@ pub struct AccountsStore {
     base: Option<Base>,
     base_count: u64,
     delta: Delta,
+    owner_set: Vec<Pubkey>,
+    owner_ids: HashMap<Pubkey, u16>,
     bank_slot: AtomicU64,
+    last_commit: Mutex<Instant>,
+    owner_index_update_ns: AtomicU64,
     /// Set immediately on any reconciled bank-hash mismatch. The process must
     /// not persist divergent in-RAM state at shutdown.
     refuse_persist: AtomicBool,
@@ -311,7 +326,9 @@ impl AccountsStore {
     /// Open (or create) a store rooted at `dir`. Returns an empty store
     /// (`bank_slot() == 0`) for a directory that was never bootstrapped.
     /// Fails with [`StoreError::Locked`] if another process holds the store.
-    pub fn open(dir: &Path) -> Result<Self> {
+    pub fn open(dir: &Path, owners: &[Pubkey]) -> Result<Self> {
+        let owner_set = normalize_owner_set(owners)?;
+        let owner_ids = owner_id_map(&owner_set);
         fs::create_dir_all(dir)?;
         fs::create_dir_all(meta_dir(dir))?;
         fs::create_dir_all(delta_dir(dir))?;
@@ -384,6 +401,7 @@ impl AccountsStore {
                     reason: "shutdown checkpoint is incompatible or corrupt",
                 }
             })?;
+            let stored_owner_set = state.owner_set;
             let delta = Delta::restore(&delta_dir(dir), state.delta).map_err(|error| {
                 tracing::error!(%error, "stored delta is not reusable");
                 StoreError::FreshSnapshotRequired {
@@ -391,6 +409,22 @@ impl AccountsStore {
                     reason: "shutdown checkpoint delta is incomplete or corrupt",
                 }
             })?;
+            if stored_owner_set != owner_set {
+                let started = Instant::now();
+                let report = delta.remap_owner_ids(&owner_ids).map_err(|error| {
+                    tracing::error!(%error, "delta owner-id remap failed");
+                    StoreError::FreshSnapshotRequired {
+                        dir: dir.to_path_buf(),
+                        reason: "shutdown checkpoint owner ids could not be remapped",
+                    }
+                })?;
+                tracing::info!(
+                    entries_scanned = report.scanned,
+                    ids_changed = report.changed,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "remapped delta owner ids"
+                );
+            }
             (state.bank_slot, state.checkpoint, delta)
         } else {
             let bank_slot = bootstrap_bank_slot(dir)?;
@@ -402,7 +436,11 @@ impl AccountsStore {
             base,
             base_count,
             delta,
+            owner_set,
+            owner_ids,
             bank_slot: AtomicU64::new(bank_slot),
+            last_commit: Mutex::new(Instant::now()),
+            owner_index_update_ns: AtomicU64::new(0),
             refuse_persist: AtomicBool::new(false),
             dirty_marked: AtomicBool::new(false),
             lifecycle: AtomicU8::new(0),
@@ -414,6 +452,22 @@ impl AccountsStore {
 
     pub fn bank_slot(&self) -> Slot {
         self.bank_slot.load(Ordering::Relaxed)
+    }
+
+    pub fn completed_store_slot(&self) -> Slot {
+        self.bank_slot.load(Ordering::Acquire)
+    }
+
+    pub fn last_commit_age(&self) -> Duration {
+        self.last_commit.lock().unwrap().elapsed()
+    }
+
+    pub fn take_owner_index_update_ns(&self) -> u64 {
+        self.owner_index_update_ns.swap(0, Ordering::Relaxed)
+    }
+
+    pub fn owner_set(&self) -> &[Pubkey] {
+        &self.owner_set
     }
 
     /// Record a reconciled bank-hash mismatch before the feed declares its fatal
@@ -689,7 +743,15 @@ impl AccountsStore {
                 write.executable,
                 write.data,
             );
-            let prev = self.delta.put(write.pubkey.as_array(), &encoded, 0)?;
+            let owner_lookup = Instant::now();
+            let owner_id = self.owner_ids.get(&write.owner).copied().unwrap_or(0);
+            self.owner_index_update_ns.fetch_add(
+                owner_lookup.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                Ordering::Relaxed,
+            );
+            let prev = self
+                .delta
+                .put(write.pubkey.as_array(), &encoded, owner_id)?;
             let present_before = match prev {
                 Some(live) => live,
                 None => self.base_contains(&write.pubkey),
@@ -699,7 +761,8 @@ impl AccountsStore {
             }
         }
 
-        self.bank_slot.store(bank_slot, Ordering::Relaxed);
+        *self.last_commit.lock().unwrap() = Instant::now();
+        self.bank_slot.store(bank_slot, Ordering::Release);
         if let Some(cp) = checkpoint {
             *self.checkpoint.lock().unwrap() = Some(StoredCheckpoint::from(cp));
             self.lifecycle.store(1, Ordering::Release);
@@ -818,6 +881,7 @@ impl AccountsStore {
         let checkpoint = self.checkpoint.lock().unwrap();
         let state = StoredStateRef {
             bank_slot,
+            owner_set: &self.owner_set,
             checkpoint: checkpoint.as_ref(),
             delta: self.delta.snapshot_ref(),
         };
@@ -850,6 +914,50 @@ impl AccountsStore {
         self.dirty_marked.store(false, Ordering::Release);
         Ok(())
     }
+}
+
+fn normalize_owner_set(owners: &[Pubkey]) -> Result<Vec<Pubkey>> {
+    let mut owners = owners.to_vec();
+    owners.sort_unstable();
+    owners.dedup();
+    if owners.len() > u16::MAX as usize {
+        return Err(StoreError::TooManyOwners {
+            count: owners.len(),
+        });
+    }
+    Ok(owners)
+}
+
+fn owner_id_map(owners: &[Pubkey]) -> HashMap<Pubkey, u16> {
+    owners
+        .iter()
+        .enumerate()
+        .map(|(index, owner)| {
+            (
+                *owner,
+                u16::try_from(index + 1).expect("normalized owner set fits u16 ids"),
+            )
+        })
+        .collect()
+}
+
+fn serialize_pubkeys<S>(owners: &[Pubkey], serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    owners
+        .iter()
+        .map(Pubkey::to_bytes)
+        .collect::<Vec<_>>()
+        .serialize(serializer)
+}
+
+fn deserialize_pubkeys<'de, D>(deserializer: D) -> std::result::Result<Vec<Pubkey>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<[u8; 32]>::deserialize(deserializer)
+        .map(|owners| owners.into_iter().map(Pubkey::new_from_array).collect())
 }
 
 fn bootstrap_bank_slot(dir: &Path) -> Result<Slot> {
@@ -1055,7 +1163,7 @@ mod tests {
     #[test]
     fn open_creates_empty_store() {
         let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         assert_eq!(store.bank_slot(), 0);
         assert_eq!(store.len(), 0);
         assert!(store.is_empty());
@@ -1064,11 +1172,11 @@ mod tests {
     #[test]
     fn schema_mismatch_errors() {
         let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         persist(&store);
         drop(store);
         fs::write(meta_dir(dir.path()).join("version"), 99u32.to_le_bytes()).unwrap();
-        match AccountsStore::open(dir.path()) {
+        match AccountsStore::open(dir.path(), &[]) {
             Err(StoreError::FreshSnapshotRequired { .. }) => {}
             Err(other) => panic!("expected fresh-snapshot refusal, got {other:?}"),
             Ok(_) => panic!("old schema must not open"),
@@ -1079,12 +1187,12 @@ mod tests {
     #[test]
     fn older_schema_store_fails_open() {
         let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         persist(&store);
         drop(store);
-        for old in [6u32, 7u32, 8u32, 9u32] {
+        for old in [6u32, 7u32, 8u32, 9u32, 10u32] {
             fs::write(meta_dir(dir.path()).join("version"), old.to_le_bytes()).unwrap();
-            match AccountsStore::open(dir.path()) {
+            match AccountsStore::open(dir.path(), &[]) {
                 Err(StoreError::FreshSnapshotRequired { .. }) => {}
                 Err(other) => panic!("expected fresh-snapshot refusal, got {other:?}"),
                 Ok(_) => panic!("old schema must not open"),
@@ -1093,16 +1201,84 @@ mod tests {
     }
 
     #[test]
+    fn owner_set_round_trips_and_remaps_delta_ids() {
+        let dir = tempdir().unwrap();
+        let owner_a = Pubkey::new_from_array([2u8; 32]);
+        let owner_b = Pubkey::new_from_array([1u8; 32]);
+        let pubkey = Pubkey::new_from_array([7u8; 32]);
+        let store = AccountsStore::open(dir.path(), &[owner_a, owner_a]).unwrap();
+        assert_eq!(store.owner_set(), &[owner_a]);
+        store
+            .commit_slot(
+                1,
+                &[AccountWrite {
+                    pubkey,
+                    lamports: 1,
+                    rent_epoch: 0,
+                    owner: owner_a,
+                    executable: false,
+                    data: b"owner-a",
+                }],
+                &[],
+                Some(&checkpoint()),
+            )
+            .unwrap();
+        persist(&store);
+        drop(store);
+
+        let reopened = AccountsStore::open(dir.path(), &[owner_a, owner_b]).unwrap();
+        assert_eq!(reopened.owner_set(), &[owner_b, owner_a]);
+        let collected = reopened
+            .delta
+            .collect_owner_shard(pubkey.as_array()[0] as usize, 2, &[])
+            .unwrap();
+        assert_eq!(collected.delta.len(), 1);
+        assert_eq!(collected.delta[0].pubkey, pubkey);
+    }
+
+    #[test]
+    fn freshness_watermarks_advance_on_successful_commit() {
+        let dir = tempdir().unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        let age_before = store.last_commit_age();
+        store.commit_slot(42, &[], &[], None).unwrap();
+
+        assert_eq!(store.completed_store_slot(), 42);
+        assert!(store.last_commit_age() < age_before);
+        let _recorded_lookup_time = store.take_owner_index_update_ns();
+        assert_eq!(store.take_owner_index_update_ns(), 0);
+    }
+
+    #[test]
+    fn owner_set_limit_is_checked_after_deduplication() {
+        let repeated = vec![Pubkey::new_from_array([9u8; 32]); u16::MAX as usize + 1];
+        assert_eq!(normalize_owner_set(&repeated).unwrap().len(), 1);
+
+        let unique: Vec<_> = (0..=u16::MAX as u32)
+            .map(|value| {
+                let mut bytes = [0u8; 32];
+                bytes[..4].copy_from_slice(&value.to_le_bytes());
+                Pubkey::new_from_array(bytes)
+            })
+            .collect();
+        assert!(matches!(
+            normalize_owner_set(&unique),
+            Err(StoreError::TooManyOwners { count }) if count == u16::MAX as usize + 1
+        ));
+    }
+
+    #[test]
     fn get_missing_returns_none() {
         let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         assert!(store.get(&Pubkey::new_unique()).unwrap().is_none());
     }
 
     #[test]
     fn commit_slot_writes_and_deletes() {
         let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         let owner_a = Pubkey::new_unique();
         let owner_b = Pubkey::new_unique();
         let pk_a = Pubkey::new_unique();
@@ -1171,7 +1347,7 @@ mod tests {
     #[test]
     fn bounded_delta_account_index_counts_without_retaining_account_data() {
         let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         let owner = Pubkey::new_unique();
         let first = Pubkey::new_unique();
         let second = Pubkey::new_unique();
@@ -1220,7 +1396,7 @@ mod tests {
     #[test]
     fn accounts_by_owner_overlays_delta_and_skips_tombstones() {
         let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         let stake_owner = Pubkey::new_unique();
         let vote_owner = Pubkey::new_unique();
         let other_owner = Pubkey::new_unique();
@@ -1267,7 +1443,7 @@ mod tests {
     #[test]
     fn zero_lamport_write_deletes() {
         let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         let pk = Pubkey::new_unique();
         store
             .commit_slot(
@@ -1319,7 +1495,7 @@ mod tests {
             sections: vec![("oracle".to_string(), b"oracle-blob".to_vec())],
         };
         {
-            let store = AccountsStore::open(dir.path()).unwrap();
+            let store = AccountsStore::open(dir.path(), &[]).unwrap();
             assert_eq!(store.checkpoint_slot(), None);
             store
                 .commit_slot(
@@ -1340,7 +1516,7 @@ mod tests {
             persist(&store);
         }
 
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         assert_eq!(store.bank_slot(), 42);
         assert_eq!(store.checkpoint_slot(), Some(42));
         assert_eq!(store.lt_hash_blob().unwrap(), checkpoint.lt_hash);
@@ -1436,7 +1612,7 @@ mod tests {
         write_base_registry(dir.path(), &[av_name]).unwrap();
         write_bootstrap_meta(dir.path(), 100).unwrap();
 
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         assert_eq!(store.bank_slot(), 100);
         assert_eq!(store.len(), 1500);
         for (pk, lam, _off) in &planned {
@@ -1477,7 +1653,7 @@ mod tests {
         assert_eq!(store.len(), 1499);
         persist(&store);
         drop(store);
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         assert!(store.get(&pk0).unwrap().is_none());
         assert_eq!(store.len(), 1499);
     }
@@ -1570,7 +1746,7 @@ mod tests {
         let key = Pubkey::new_unique();
         let owner = Pubkey::new_unique();
         {
-            let store = AccountsStore::open(dir.path()).unwrap();
+            let store = AccountsStore::open(dir.path(), &[]).unwrap();
             store
                 .commit_slot(
                     10,
@@ -1590,7 +1766,7 @@ mod tests {
             assert_eq!(store.get(&key).unwrap().unwrap().modification_slot, 10);
             persist(&store);
         }
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         assert_eq!(store.bank_slot(), 20);
         assert_eq!(store.get(&key).unwrap().unwrap().modification_slot, 10);
     }
@@ -1598,7 +1774,7 @@ mod tests {
     #[test]
     fn deleting_delta_only_account_removes_index_key() {
         let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         let key = Pubkey::new_unique();
         store
             .commit_slot(
@@ -1621,11 +1797,11 @@ mod tests {
         persist(&store);
         drop(store);
 
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         assert!(store.delta.index_snapshot().is_empty());
         assert_eq!(store.len(), 0);
         drop(store);
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         assert!(store.delta.index_snapshot().is_empty());
         assert_eq!(store.len(), 0);
     }
@@ -1636,7 +1812,7 @@ mod tests {
         let owner = Pubkey::new_unique();
         let mut keys = Vec::new();
         {
-            let store = AccountsStore::open(dir.path()).unwrap();
+            let store = AccountsStore::open(dir.path(), &[]).unwrap();
             for i in 0..2000u64 {
                 let pk = Pubkey::new_unique();
                 keys.push((pk, i));
@@ -1664,7 +1840,7 @@ mod tests {
             store.persist_on_shutdown().unwrap();
         }
 
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         assert_eq!(store.len(), 2000);
         for (pk, i) in &keys {
             let view = store.get(pk).unwrap().expect("present after reopen");
@@ -1678,7 +1854,7 @@ mod tests {
     fn state_envelope_rejects_payload_corruption() {
         let dir = tempdir().unwrap();
         {
-            let store = AccountsStore::open(dir.path()).unwrap();
+            let store = AccountsStore::open(dir.path(), &[]).unwrap();
             store.commit_slot(1, &[], &[], None).unwrap();
             persist(&store);
         }
@@ -1688,7 +1864,7 @@ mod tests {
         bytes[STATE_HEADER_LEN] ^= 0x80;
         fs::write(&path, bytes).unwrap();
         assert!(matches!(
-            AccountsStore::open(dir.path()),
+            AccountsStore::open(dir.path(), &[]),
             Err(StoreError::FreshSnapshotRequired { .. })
         ));
         assert!(
@@ -1696,7 +1872,7 @@ mod tests {
             "a failed clean-state validation must not reclassify the next open as unclean"
         );
         assert!(matches!(
-            AccountsStore::open(dir.path()),
+            AccountsStore::open(dir.path(), &[]),
             Err(StoreError::FreshSnapshotRequired { .. })
         ));
     }
@@ -1705,7 +1881,7 @@ mod tests {
     fn missing_clean_checkpoint_state_requires_fresh_snapshot() {
         let dir = tempdir().unwrap();
         {
-            let store = AccountsStore::open(dir.path()).unwrap();
+            let store = AccountsStore::open(dir.path(), &[]).unwrap();
             store
                 .commit_slot(10, &[], &[], Some(&checkpoint()))
                 .unwrap();
@@ -1713,7 +1889,7 @@ mod tests {
         }
         fs::remove_file(dir.path().join(STATE_FILE)).unwrap();
         assert!(matches!(
-            AccountsStore::open(dir.path()),
+            AccountsStore::open(dir.path(), &[]),
             Err(StoreError::FreshSnapshotRequired { .. })
         ));
     }
@@ -1722,7 +1898,7 @@ mod tests {
     fn state_header_rejects_truncation_and_trailing_bytes() {
         let dir = tempdir().unwrap();
         {
-            let store = AccountsStore::open(dir.path()).unwrap();
+            let store = AccountsStore::open(dir.path(), &[]).unwrap();
             store.commit_slot(1, &[], &[], None).unwrap();
             persist(&store);
         }
@@ -1741,7 +1917,7 @@ mod tests {
     #[test]
     fn clean_shutdown_clears_dirty_marker() {
         let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());
         store.commit_slot(1, &[], &[], None).unwrap();
         assert!(delta_dir(dir.path()).join(DIRTY_FILE).exists());
@@ -1753,18 +1929,18 @@ mod tests {
     fn read_only_clean_reopen_remains_reusable() {
         let dir = tempdir().unwrap();
         {
-            let store = AccountsStore::open(dir.path()).unwrap();
+            let store = AccountsStore::open(dir.path(), &[]).unwrap();
             store
                 .commit_slot(10, &[], &[], Some(&checkpoint()))
                 .unwrap();
             store.persist_on_shutdown().unwrap();
         }
         {
-            let store = AccountsStore::open(dir.path()).unwrap();
+            let store = AccountsStore::open(dir.path(), &[]).unwrap();
             assert_eq!(store.bank_slot(), 10);
             assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());
         }
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         assert_eq!(store.bank_slot(), 10);
     }
 
@@ -1772,19 +1948,19 @@ mod tests {
     fn fatal_before_first_mutation_invalidates_clean_resume() {
         let dir = tempdir().unwrap();
         {
-            let store = AccountsStore::open(dir.path()).unwrap();
+            let store = AccountsStore::open(dir.path(), &[]).unwrap();
             store
                 .commit_slot(10, &[], &[], Some(&checkpoint()))
                 .unwrap();
             store.persist_on_shutdown().unwrap();
         }
         {
-            let store = AccountsStore::open(dir.path()).unwrap();
+            let store = AccountsStore::open(dir.path(), &[]).unwrap();
             assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());
             store.record_fatal_exit().unwrap();
         }
         assert!(matches!(
-            AccountsStore::open(dir.path()),
+            AccountsStore::open(dir.path(), &[]),
             Err(StoreError::FreshSnapshotRequired { .. })
         ));
     }
@@ -1792,7 +1968,7 @@ mod tests {
     #[test]
     fn shutdown_without_new_checkpoint_stays_dirty() {
         let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         store.commit_slot(1, &[], &[], None).unwrap();
         assert!(matches!(
             store.persist_on_shutdown(),
@@ -1800,7 +1976,7 @@ mod tests {
         ));
         drop(store);
         assert!(matches!(
-            AccountsStore::open(dir.path()),
+            AccountsStore::open(dir.path(), &[]),
             Err(StoreError::FreshSnapshotRequired { .. })
         ));
     }
@@ -1809,19 +1985,19 @@ mod tests {
     fn crash_after_clean_resume_requires_fresh_snapshot() {
         let dir = tempdir().unwrap();
         {
-            let store = AccountsStore::open(dir.path()).unwrap();
+            let store = AccountsStore::open(dir.path(), &[]).unwrap();
             store
                 .commit_slot(10, &[], &[], Some(&checkpoint()))
                 .unwrap();
             store.persist_on_shutdown().unwrap();
         }
         {
-            let store = AccountsStore::open(dir.path()).unwrap();
+            let store = AccountsStore::open(dir.path(), &[]).unwrap();
             store.commit_slot(11, &[], &[], None).unwrap();
             // Drop with dirty present: model a crash outside the clean path.
         }
         assert!(matches!(
-            AccountsStore::open(dir.path()),
+            AccountsStore::open(dir.path(), &[]),
             Err(StoreError::FreshSnapshotRequired { .. })
         ));
     }
@@ -1829,7 +2005,7 @@ mod tests {
     #[test]
     fn mismatch_refuses_shutdown_checkpoint() {
         let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         store
             .commit_slot(10, &[], &[], Some(&checkpoint()))
             .unwrap();
@@ -1845,7 +2021,7 @@ mod tests {
     #[test]
     fn checkpoint_closes_store_and_late_mismatch_redirties_it() {
         let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         store
             .commit_slot(10, &[], &[], Some(&checkpoint()))
             .unwrap();
@@ -1859,7 +2035,7 @@ mod tests {
             .unwrap();
         drop(store);
         assert!(matches!(
-            AccountsStore::open(dir.path()),
+            AccountsStore::open(dir.path(), &[]),
             Err(StoreError::FreshSnapshotRequired { .. })
         ));
     }
@@ -1867,7 +2043,7 @@ mod tests {
     #[test]
     fn empty_running_state_cannot_close_store() {
         let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         let mut invalid = checkpoint();
         invalid.running_state.clear();
         assert!(matches!(
@@ -1881,21 +2057,21 @@ mod tests {
     fn mismatch_before_first_mutation_requires_fresh_snapshot() {
         let dir = tempdir().unwrap();
         {
-            let store = AccountsStore::open(dir.path()).unwrap();
+            let store = AccountsStore::open(dir.path(), &[]).unwrap();
             store
                 .commit_slot(10, &[], &[], Some(&checkpoint()))
                 .unwrap();
             store.persist_on_shutdown().unwrap();
         }
         {
-            let store = AccountsStore::open(dir.path()).unwrap();
+            let store = AccountsStore::open(dir.path(), &[]).unwrap();
             assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());
             store
                 .record_bank_hash_mismatch(10, [1; 32], [2; 32])
                 .unwrap();
         }
         assert!(matches!(
-            AccountsStore::open(dir.path()),
+            AccountsStore::open(dir.path(), &[]),
             Err(StoreError::FreshSnapshotRequired { .. })
         ));
     }
@@ -1906,7 +2082,7 @@ mod tests {
 
         for _ in 0..16 {
             let dir = tempdir().unwrap();
-            let store = Arc::new(AccountsStore::open(dir.path()).unwrap());
+            let store = Arc::new(AccountsStore::open(dir.path(), &[]).unwrap());
             store
                 .commit_slot(10, &[], &[], Some(&checkpoint()))
                 .unwrap();
@@ -1930,7 +2106,7 @@ mod tests {
             drop(store);
 
             assert!(matches!(
-                AccountsStore::open(dir.path()),
+                AccountsStore::open(dir.path(), &[]),
                 Err(StoreError::FreshSnapshotRequired { .. })
             ));
         }
@@ -1939,14 +2115,14 @@ mod tests {
     #[test]
     fn exclusive_lock_refuses_second_opener() {
         let dir = tempdir().unwrap();
-        let first = AccountsStore::open(dir.path()).unwrap();
-        match AccountsStore::open(dir.path()) {
+        let first = AccountsStore::open(dir.path(), &[]).unwrap();
+        match AccountsStore::open(dir.path(), &[]) {
             Err(StoreError::Locked { dir: locked }) => assert_eq!(locked, dir.path()),
             Err(other) => panic!("expected Locked, got {other:?}"),
             Ok(_) => panic!("second opener must not share the store"),
         }
         persist(&first);
         drop(first);
-        AccountsStore::open(dir.path()).unwrap();
+        AccountsStore::open(dir.path(), &[]).unwrap();
     }
 }
