@@ -598,6 +598,13 @@ pub struct ReplayDriver {
     /// Where `capture_fatal_evidence` writes the quarantine artifact. `None`
     /// until main wires the run directory; capture then no-ops (logged).
     fatal_evidence_dir: Mutex<Option<std::path::PathBuf>>,
+    /// Bridge account-batch source: this slot's net CHANGED write-set, stashed
+    /// at freeze (`mix_slot_delta` computes it for the lattice anyway — the
+    /// stash is a move, not a copy) and taken by the feed's commit publish.
+    /// `None` between the take and the next freeze. Mutex only for interior
+    /// mutability under `&self`; the feed thread is the sole accessor (freeze
+    /// → commit are serial per slot).
+    slot_write_delta: Mutex<Option<Vec<(Pubkey, AccountSharedData)>>>,
 }
 
 /// The failing-transaction context preserved for the fatal-evidence artifact
@@ -995,6 +1002,7 @@ impl ReplayDriver {
             recent_blockhashes: Mutex::new(recent_blockhashes),
             fatal_capture: Mutex::new(None),
             fatal_evidence_dir: Mutex::new(None),
+            slot_write_delta: Mutex::new(None),
         }
     }
 
@@ -3859,22 +3867,37 @@ impl ReplayDriver {
         let _ = self.apply_writes(slot, writes, None)?;
 
         // Freeze: fold this slot's net account delta into the lattice ONCE (agave
-        // update_accounts_lt_hash), then assemble the bank hash from it.
-        let mut guard = lock_recover(&self.bankhash);
-        let bh = &mut *guard;
-        Self::mix_slot_delta(bh, pool);
-        let bank_hash = bankhash::bank_hash(
-            &parent_hash,
-            signature_count,
-            &last_blockhash,
-            &bh.accumulator,
-            &self.hard_forks,
-            slot,
-            parent_slot,
-        );
-        bh.bank_hashes.insert(slot, bank_hash);
-        bh.bank_hashes
-            .retain(|chained, _| *chained + CHAIN_RETAIN >= slot);
+        // update_accounts_lt_hash), then assemble the bank hash from it. The
+        // fold's net changed write-set is stashed for the feed's commit-time
+        // bridge publish (a move; taken at `publish_commit` — see
+        // `take_slot_write_delta`). The stash write deliberately happens with
+        // the bank-hash lock released — never nest the two.
+        let changed = {
+            let mut guard = lock_recover(&self.bankhash);
+            let bh = &mut *guard;
+            let changed = Self::mix_slot_delta(bh, pool);
+            let bank_hash = bankhash::bank_hash(
+                &parent_hash,
+                signature_count,
+                &last_blockhash,
+                &bh.accumulator,
+                &self.hard_forks,
+                slot,
+                parent_slot,
+            );
+            bh.bank_hashes.insert(slot, bank_hash);
+            bh.bank_hashes
+                .retain(|chained, _| *chained + CHAIN_RETAIN >= slot);
+            changed
+        };
+        *self.slot_write_delta.lock().unwrap() = Some(changed);
+        // The hash was chained above; re-read it for the return without
+        // re-deriving (the insert is authoritative).
+        let bank_hash = lock_recover(&self.bankhash)
+            .bank_hashes
+            .get(&slot)
+            .copied()
+            .expect("bank hash just chained for this slot");
         Ok(bank_hash)
     }
 
@@ -3972,7 +3995,7 @@ impl ReplayDriver {
     /// a cheap Arc-backed clone). `None` for the non-SVM sysvar/fee/incinerator/
     /// reward writes, which never pass through the SVM: those read the parent
     /// from the overlay, outside the lock (a handful per slot).
-    fn apply_writes(
+    pub(crate) fn apply_writes(
         &self,
         slot: Slot,
         writes: Vec<(Pubkey, AccountSharedData)>,
@@ -4103,7 +4126,18 @@ impl ReplayDriver {
     /// cannot change the result — the same property agave's own parallelism
     /// relies on. This was the dominant serial cost inside `finalize_slot`
     /// (~24 ms/slot on the feed thread, 2026-07-14 live sample).
-    fn mix_slot_delta(bh: &mut BankHashState, pool: &rayon::ThreadPool) {
+    ///
+    /// Returns the slot's net CHANGED write-set (created, deleted, or
+    /// byte-modified accounts — the exact accounts the lattice just mixed),
+    /// sorted by pubkey for deterministic downstream consumption: the bridge
+    /// account-batch source. Unchanged (loaded-but-byte-equal) accounts are
+    /// excluded, mirroring agave's skip, so a store that wrote nothing
+    /// observable yields an empty vec. The return is a move of state this
+    /// function already consumed — zero added hot-path cost.
+    fn mix_slot_delta(
+        bh: &mut BankHashState,
+        pool: &rayon::ThreadPool,
+    ) -> Vec<(Pubkey, AccountSharedData)> {
         let slot_final = std::mem::take(&mut bh.slot_final);
         let slot_initial = std::mem::take(&mut bh.slot_initial);
         // WS1: mirror committed vote-program writes into the resident
@@ -4118,7 +4152,7 @@ impl ReplayDriver {
         }
         // Agave works chunks of 128 pubkeys = 4 KiB (accounts_lt_hash.rs:107).
         const CHUNK_SIZE: usize = 128;
-        let items: Vec<(Pubkey, AccountSharedData)> = slot_final.into_iter().collect();
+        let mut items: Vec<(Pubkey, AccountSharedData)> = slot_final.into_iter().collect();
         let delta = pool.install(|| {
             items
                 .par_iter()
@@ -4144,6 +4178,24 @@ impl ReplayDriver {
                 })
         });
         bh.accumulator.mix_in_delta(&delta);
+        // Same skip rule as the lattice fold: alive-before AND byte-equal now
+        // did not observably change, so it is not an account update.
+        items.retain(|(pubkey, curr)| {
+            !slot_initial
+                .get(pubkey)
+                .and_then(|prev| prev.as_ref())
+                .is_some_and(|prev| accounts_equal(prev, curr))
+        });
+        items.sort_unstable_by_key(|(pubkey, _)| *pubkey);
+        items
+    }
+
+    /// Take the stashed net changed write-set of the slot being committed.
+    /// `None` means no freeze stashed a delta since the last take — a commit
+    /// always follows its slot's freeze, so a `None` at publish time is a
+    /// sequencing bug the caller fails loud on.
+    pub fn take_slot_write_delta(&self) -> Option<Vec<(Pubkey, AccountSharedData)>> {
+        self.slot_write_delta.lock().unwrap().take()
     }
 }
 
@@ -4684,6 +4736,70 @@ mod tests {
             )
             .unwrap();
         (driver, cache, worker, dir)
+    }
+
+    #[test]
+    fn finalize_stashes_net_changed_write_set_for_the_bridge() {
+        let (driver, _cache, _worker, _dir) = stake_cache_test_driver();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+
+        let a = Pubkey::new_from_array([2; 32]);
+        let b = Pubkey::new_from_array([3; 32]);
+        let owner = Pubkey::new_from_array([9; 32]);
+        let created = AccountSharedData::new(42, 4, &owner);
+        let closed = AccountSharedData::default();
+
+        // Slot 2: create `a`, close `b` (zero-lamport write is a change).
+        driver
+            .apply_writes(2, vec![(a, created.clone()), (b, closed)], None)
+            .unwrap();
+        driver
+            .finalize_slot(2, 1, Hash::new_unique(), &pool)
+            .unwrap();
+        let delta = driver.take_slot_write_delta().expect("freeze stashed");
+        // Sorted by pubkey: [2;32] and [3;32] sort before the sysvar ids; the
+        // finalize path additionally wrote SlotHashes/SlotHistory (sysvar
+        // writes are real committed account updates — included by design).
+        assert_eq!(delta[0].0, a);
+        assert_eq!(delta[0].1.lamports(), 42);
+        assert_eq!(delta[1].0, b);
+        assert_eq!(delta[1].1.lamports(), 0, "closed account net state");
+        assert!(delta.len() >= 3, "sysvar writes present: {:?}", delta);
+        assert!(
+            delta[2..]
+                .iter()
+                .all(|(_, account)| account.owner() == &sysvar::id())
+        );
+
+        // Seal between slots, exactly as the feed's commit sequence does.
+        driver.seal_slot(2).unwrap();
+
+        // Slot 3: rewrite `a` byte-identical (unchanged -> EXCLUDED, the same
+        // skip rule the lattice fold applies) and change `b` (included).
+        let changed_b = AccountSharedData::new(5, 4, &owner);
+        driver
+            .apply_writes(3, vec![(a, created), (b, changed_b.clone())], None)
+            .unwrap();
+        driver
+            .finalize_slot(3, 2, Hash::new_unique(), &pool)
+            .unwrap();
+        let delta = driver.take_slot_write_delta().expect("freeze stashed");
+        let keys: Vec<Pubkey> = delta.iter().map(|(pubkey, _)| *pubkey).collect();
+        assert!(
+            !keys.contains(&a),
+            "byte-identical rewrite is not an update"
+        );
+        let b_entry = delta
+            .iter()
+            .find(|(pubkey, _)| *pubkey == b)
+            .expect("changed account included");
+        assert_eq!(b_entry.1.lamports(), 5);
+
+        // The stash is a take: a second read without a new freeze is None.
+        assert!(driver.take_slot_write_delta().is_none());
     }
 
     #[test]

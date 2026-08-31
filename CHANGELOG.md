@@ -12,6 +12,29 @@ commit can be pinned.
 
 ## 2026-08-31
 
+- **Wired account subscriptions over the Yellowstone stream plugin** —
+  `Subscribe` now serves `accounts` filters instead of refusing them with
+  "no source in bm yet". The driver stashes each slot's net CHANGED write-set
+  at freeze (`mix_slot_delta` returns the consumed delta it previously
+  dropped — a move, zero added hot-path cost; byte-unchanged accounts
+  excluded by the same rule the accounts-lt-hash fold applies), the feed's
+  commit publish converts it once and broadcasts it on a new dedicated
+  bounded accounts hub (64-batch backlog, independent eviction so a slow
+  account consumer cannot squeeze slot-event delivery), and the plugin
+  compiles pubkey/owner/memcmp(bytes/base58/base64)/datasize/lamports
+  filters once per subscription and delivers net per-slot updates tagged
+  with every matching filter name. Documented deviations: net per-slot state
+  (not per-transaction), no `txn_signature` (`nonempty_txn_signature`
+  matches nothing), bridge-assigned global monotone `write_version`,
+  `is_startup: false`, sysvar/reward writes included;
+  `token_account_state`/`cuckoo_accounts_filter` still fail closed. The
+  no-plugin default pays nothing (the publish is gated on live subscribers);
+  `base64` is pinned `=0.22.1`, already locked via bm-rpc (no new lockfile
+  nodes beyond bm-stream's dependency edge). Local gate: fmt/clippy/test
+  green for bm-bridge, bm-replay, bm-stream →
+  [account_batch](lib/bridge/src/account_batch.rs),
+  [account_filters](fanout/stream/src/account_filters.rs),
+  [service](fanout/stream/src/service.rs).
 - **Served Agave's `base64+zstd` account encoding** — solana-cli 4.x clients
   request `base64+zstd` by default for `getAccountInfo`, so after the
   positional-params fix `solana account` advanced to

@@ -1,8 +1,10 @@
 //! `geyser.Geyser` service implementation over the bm bridge.
 //!
-//! Slot subscriptions stream bridge hub events; unary queries read the
-//! bridge's lock-free view. Everything else is refused until bm has a data
-//! source for it. Phase mapping from bm-neutral bridge vocabulary:
+//! Slot subscriptions stream bridge hub events; account subscriptions stream
+//! the net per-slot account-update batches from the bridge's accounts hub;
+//! unary queries read the bridge's lock-free view. Everything else is refused
+//! until bm has a data source for it. Phase mapping from bm-neutral bridge
+//! vocabulary:
 //!
 //! | bridge phase | Yellowstone status | meaning |
 //! |---|---|---|
@@ -17,6 +19,13 @@
 //! accepted but not applied (bm has one gate level), `interslot_updates`
 //! selects all-phases vs confirmed-gate/rooted-only, and `IsBlockhashValid`
 //! ignores its `commitment` field.
+//!
+//! Account-subscription deviations: updates are the slot's NET post-state per
+//! changed account (not per-transaction post-states), carry no
+//! `txn_signature` (so `nonempty_txn_signature` filters match nothing), use a
+//! bridge-assigned global monotone `write_version` (not agave's per-account
+//! storage version), always set `is_startup: false`, and include sysvar and
+//! reward writes (they are part of the committed net write-set).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,12 +36,14 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
+use crate::account_filters::AccountFilter;
 use crate::proto::geyser::geyser_server::Geyser;
 use crate::proto::geyser::subscribe_update::UpdateOneof;
 use crate::proto::geyser::{
     CommitmentLevel, GetBlockHeightResponse, GetLatestBlockhashResponse, GetSlotResponse,
     GetVersionResponse, IsBlockhashValidResponse, PongResponse, SlotStatus, SubscribeRequest,
-    SubscribeUpdate, SubscribeUpdateDeshred, SubscribeUpdateSlot,
+    SubscribeUpdate, SubscribeUpdateAccount, SubscribeUpdateAccountInfo, SubscribeUpdateDeshred,
+    SubscribeUpdateSlot,
 };
 
 /// Events buffered on the async side of the forwarder hop. The bridge
@@ -88,15 +99,27 @@ impl GeyserService {
     }
 }
 
-/// Which slot filters a subscription honors.
+/// What a subscription serves, fixed at its start.
 #[derive(Debug)]
 struct FilterPlan {
-    /// Filter names reported back on each update (every slots filter matches
-    /// every slot update).
-    names: Vec<String>,
+    /// Slot-filter names reported back on each slot update (every slots
+    /// filter matches every slot update).
+    slot_names: Vec<String>,
     /// `interslot_updates`: forward every observed phase instead of only
     /// confirmed-gate/rooted.
     interslot: bool,
+    /// Compiled account filters (name + matcher).
+    accounts: Vec<AccountFilter>,
+}
+
+impl FilterPlan {
+    fn serves_slots(&self) -> bool {
+        !self.slot_names.is_empty()
+    }
+
+    fn serves_accounts(&self) -> bool {
+        !self.accounts.is_empty()
+    }
 }
 
 fn unsupported(filter: &str) -> Status {
@@ -105,12 +128,14 @@ fn unsupported(filter: &str) -> Status {
     ))
 }
 
-/// Fail closed on every filter kind bm cannot serve: only slot filters have a
-/// live source (the bridge hub), and `from_slot` replay needs retained
-/// history bm does not keep.
+/// Fail closed on every filter kind bm cannot serve: slots come from the
+/// bridge hub and accounts from the bridge accounts hub (the replay feed's
+/// net per-slot write-set); everything else has no source, and `from_slot`
+/// replay needs retained history bm does not keep.
 fn validate(request: &SubscribeRequest) -> Result<FilterPlan, Status> {
-    if !request.accounts.is_empty() {
-        return Err(unsupported("accounts"));
+    let mut accounts = Vec::with_capacity(request.accounts.len());
+    for (name, filter) in &request.accounts {
+        accounts.push(AccountFilter::compile(name, filter)?);
     }
     if !request.transactions.is_empty() {
         return Err(unsupported("transactions"));
@@ -135,17 +160,22 @@ fn validate(request: &SubscribeRequest) -> Result<FilterPlan, Status> {
             "from_slot replay is not supported: bm retains no block history",
         ));
     }
-    if request.slots.is_empty() {
-        return Err(Status::invalid_argument(
-            "no supported filter: only slots filters are served",
-        ));
-    }
-    let names = request.slots.keys().cloned().collect();
+    let slot_names: Vec<String> = request.slots.keys().cloned().collect();
     let interslot = request
         .slots
         .values()
         .any(|filter| filter.interslot_updates == Some(true));
-    Ok(FilterPlan { names, interslot })
+    let plan = FilterPlan {
+        slot_names,
+        interslot,
+        accounts,
+    };
+    if !plan.serves_slots() && !plan.serves_accounts() {
+        return Err(Status::invalid_argument(
+            "no supported filter: only slots and accounts filters are served",
+        ));
+    }
+    Ok(plan)
 }
 
 fn phase_status(phase: SlotPhase) -> SlotStatus {
@@ -171,26 +201,28 @@ fn now_timestamp() -> prost_types::Timestamp {
     }
 }
 
-/// Sync forwarder bridging the crossbeam subscription to the async response
-/// stream. Runs on a `spawn_blocking` thread: parks on `recv_timeout`, hops
-/// each update through a bounded tokio mpsc, and exits when the client goes
-/// away, the bridge evicts the subscription, or either shutdown flag is set
-/// (checked on every poll timeout, bounding shutdown latency).
+/// Sync forwarder bridging the crossbeam slot subscription to the async
+/// response stream. Runs on a `spawn_blocking` thread: parks on
+/// `recv_timeout`, hops each update through a bounded tokio mpsc, and exits
+/// when the client goes away, the bridge evicts the subscription, or either
+/// shutdown flag is set (checked on every poll timeout, bounding shutdown
+/// latency).
 fn forward_slot_events(
-    subscription: Subscription,
+    subscription: Subscription<BridgeEvent>,
     exit: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
-    plan: FilterPlan,
+    names: Vec<String>,
+    interslot: bool,
     tx: mpsc::Sender<Result<SubscribeUpdate, Status>>,
 ) {
     loop {
         match subscription.recv_timeout(FORWARD_POLL) {
             Ok(BridgeEvent::Slot(event)) => {
-                if !phase_forwarded(event.phase, plan.interslot) {
+                if !phase_forwarded(event.phase, interslot) {
                     continue;
                 }
                 let update = SubscribeUpdate {
-                    filters: plan.names.clone(),
+                    filters: names.clone(),
                     created_at: Some(now_timestamp()),
                     update_oneof: Some(UpdateOneof::Slot(SubscribeUpdateSlot {
                         slot: event.slot,
@@ -220,6 +252,69 @@ fn forward_slot_events(
     }
 }
 
+/// Accounts-side forwarder: one blocking thread per subscription parking on
+/// the accounts-hub receiver. Each net update in a batch is evaluated against
+/// every compiled filter and delivered once, tagged with the names of every
+/// matching filter (Yellowstone delivery semantics). `data` is copied per
+/// delivered update — the protobuf message owns its bytes; the bridge's
+/// shared `Arc` copy is never cloned wholesale.
+fn forward_account_events(
+    subscription: bm_bridge::Subscription<bm_bridge::AccountBatch>,
+    exit: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    filters: Vec<AccountFilter>,
+    tx: mpsc::Sender<Result<SubscribeUpdate, Status>>,
+) {
+    loop {
+        match subscription.recv_timeout(FORWARD_POLL) {
+            Ok(batch) => {
+                for update in batch.updates.iter() {
+                    let matched: Vec<String> = filters
+                        .iter()
+                        .filter(|filter| filter.matches(update))
+                        .map(|filter| filter.name().to_owned())
+                        .collect();
+                    if matched.is_empty() {
+                        continue;
+                    }
+                    let message = SubscribeUpdate {
+                        filters: matched,
+                        created_at: Some(now_timestamp()),
+                        update_oneof: Some(UpdateOneof::Account(SubscribeUpdateAccount {
+                            account: Some(SubscribeUpdateAccountInfo {
+                                pubkey: update.pubkey.to_vec(),
+                                lamports: update.lamports,
+                                owner: update.owner.to_vec(),
+                                executable: update.executable,
+                                rent_epoch: update.rent_epoch,
+                                data: update.data.to_vec(),
+                                write_version: update.write_version,
+                                txn_signature: None,
+                            }),
+                            slot: batch.slot,
+                            is_startup: false,
+                        })),
+                    };
+                    if tx.blocking_send(Ok(message)).is_err() {
+                        return;
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if exit.load(Ordering::Relaxed) || shutdown.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = tx.blocking_send(Err(Status::resource_exhausted(
+                    "subscription evicted: account batch backlog exceeded",
+                )));
+                return;
+            }
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl Geyser for GeyserService {
     type SubscribeStream = ReceiverStream<Result<SubscribeUpdate, Status>>;
@@ -242,13 +337,32 @@ impl Geyser for GeyserService {
         // ignored: the plan is fixed at subscription start.
         drop(inbound);
 
-        let subscription = self.bridge.hub.subscribe_default();
         let (tx, rx) = mpsc::channel(FORWARD_CHANNEL_CAPACITY);
-        let exit = Arc::clone(&self.exit);
-        let shutdown = Arc::clone(&self.shutdown);
-        tokio::task::spawn_blocking(move || {
-            forward_slot_events(subscription, exit, shutdown, plan, tx)
-        });
+        if plan.serves_slots() {
+            let subscription = self.bridge.hub.subscribe_default();
+            let exit = Arc::clone(&self.exit);
+            let shutdown = Arc::clone(&self.shutdown);
+            let names = plan.slot_names.clone();
+            let interslot = plan.interslot;
+            let tx = tx.clone();
+            tokio::task::spawn_blocking(move || {
+                forward_slot_events(subscription, exit, shutdown, names, interslot, tx)
+            });
+        }
+        if plan.serves_accounts() {
+            // Bounded multi-batch backlog with its own eviction — an account
+            // consumer must not be able to squeeze slot-event delivery.
+            let subscription = self
+                .bridge
+                .accounts_hub
+                .subscribe(bm_bridge::ACCOUNTS_HUB_CAPACITY);
+            let exit = Arc::clone(&self.exit);
+            let shutdown = Arc::clone(&self.shutdown);
+            let filters = plan.accounts;
+            tokio::task::spawn_blocking(move || {
+                forward_account_events(subscription, exit, shutdown, filters, tx)
+            });
+        }
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 
@@ -349,6 +463,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::proto::geyser::SubscribeRequestFilterAccounts;
     use crate::proto::geyser::SubscribeRequestFilterSlots;
 
     fn slots_request(interslot: Option<bool>) -> SubscribeRequest {
@@ -364,20 +479,48 @@ mod tests {
         }
     }
 
+    fn accounts_request(filter: SubscribeRequestFilterAccounts) -> SubscribeRequest {
+        SubscribeRequest {
+            accounts: HashMap::from([("accts".to_string(), filter)]),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn validate_accepts_only_slot_filters() {
+    fn validate_accepts_slots_and_accounts() {
         let plan = validate(&slots_request(Some(true))).expect("slots-only request");
-        assert_eq!(plan.names, ["client-a"]);
+        assert_eq!(plan.slot_names, ["client-a"]);
         assert!(plan.interslot);
+        assert!(plan.serves_slots());
+        assert!(!plan.serves_accounts());
 
         let plan = validate(&slots_request(None)).expect("slots-only request");
         assert!(!plan.interslot);
 
-        let mut unsupported = SubscribeRequest::default();
-        unsupported.accounts.insert("x".into(), Default::default());
-        let status = validate(&unsupported).expect_err("accounts refused");
+        let plan = validate(&accounts_request(SubscribeRequestFilterAccounts::default()))
+            .expect("accounts-only request");
+        assert!(!plan.serves_slots());
+        assert!(plan.serves_accounts());
+        assert_eq!(plan.accounts[0].name(), "accts");
+
+        let mut mixed = slots_request(None);
+        mixed.accounts.insert("accts".into(), Default::default());
+        let plan = validate(&mixed).expect("mixed request");
+        assert!(plan.serves_slots() && plan.serves_accounts());
+    }
+
+    #[test]
+    fn validate_refuses_unsupported_kinds() {
+        let mut unsupported_request = SubscribeRequest {
+            slots: HashMap::from([("s".into(), Default::default())]),
+            ..Default::default()
+        };
+        unsupported_request
+            .transactions
+            .insert("x".into(), Default::default());
+        let status = validate(&unsupported_request).expect_err("transactions refused");
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert!(status.message().contains("accounts"));
+        assert!(status.message().contains("transactions"));
 
         let mut from_slot = slots_request(None);
         from_slot.from_slot = Some(100);
@@ -385,7 +528,14 @@ mod tests {
         assert!(status.message().contains("from_slot"));
 
         let status = validate(&SubscribeRequest::default()).expect_err("empty refused");
-        assert!(status.message().contains("only slots filters"));
+        assert!(status.message().contains("only slots and accounts filters"));
+
+        let status = validate(&accounts_request(SubscribeRequestFilterAccounts {
+            nonempty_txn_signature: Some(true),
+            ..Default::default()
+        }))
+        .expect("nonempty_txn_signature accepted (matches nothing)");
+        assert!(!status.serves_slots());
     }
 
     #[test]
