@@ -12,6 +12,17 @@ commit can be pinned.
 
 ## 2026-08-31
 
+- **Replaced the active D1-only host model with P1 tests and A1 soaks** — added
+  evidence-backed P1/A1 machine summaries and a shared standing procedure,
+  moved the common firewall source to `ops/hosts`, retired D1 to historical
+  context, removed A1's obsolete snapshot-provider Makefile entry, and recorded
+  the bounded P1/A1 bm plus Agave/Yellowstone memory-pressure sample. The sample
+  found continuous reclaim on 32-GB-class P1 versus mostly reclaim-free
+  64-GB-class A1 while preserving the observer-bank proposal's controlled-
+  comparison caveat. Local `make gate` passed 351 tests plus formatting,
+  locked checks, Clippy, doc-tests, and the release build →
+  [procedure](docs/development/hosts.md),
+  [evidence](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md).
 - **Recorded a tentative Agave processed/confirmed observer-bank design** — the
   proposal removes bm's historical custom 52% replay gate from the target
   architecture, keeps processed forks RAM-only, ports the minimum pinned-Agave
@@ -77,10 +88,10 @@ commit can be pinned.
 - **Enabled the API plugins by default in `make run` and opened their ports in
   the D1 firewall source** — the operator Makefile now passes
   `--rpc-bind`/`--stream-bind` on `0.0.0.0:8100/:8101` (overridable via
-  `RPC_BIND`/`STREAM_BIND`), and `ops/d1/nftables.conf` accepts TCP 8100/8101
+  `RPC_BIND`/`STREAM_BIND`), and the host firewall source accepts TCP 8100/8101
   from any source. CLI bare-flag loopback defaults are unchanged; applying the
   ruleset on D1 remains a separately approved firewall action →
-  [Makefile](Makefile), [nftables.conf](ops/d1/nftables.conf).
+  [Makefile](Makefile), [nftables.conf](ops/hosts/nftables.conf).
 - **Grafana dashboard v17 lands the metrics-audit fixes** — a full audit
   verified all 173 emitted metrics are cataloged, described, and type-consistent
   with the dashboard referencing them verbatim; v17 then fixes the always-empty

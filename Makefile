@@ -12,10 +12,8 @@
 # Recipes use bash features (PIPESTATUS in run); /bin/sh may be dash.
 SHELL := /bin/bash
 
-# ── Ingress hosts (bm-infra) ────────────────────────────────────────
-# A1: snapshot provider. F1: shred ingress — Jito fanout forwarded
-# directly to JITO_BIND below.
-A1_HOST ?= bm-eu-a1
+# ── Ingress host (bm-infra) ─────────────────────────────────────────
+# F1: shred ingress — Jito fanout forwarded directly to JITO_BIND below.
 F1_HOST ?= bm-eu-f1
 F1_IP   ?= 159.195.49.63
 

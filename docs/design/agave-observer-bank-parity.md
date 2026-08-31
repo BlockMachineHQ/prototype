@@ -432,6 +432,21 @@ status-cache state, and exact-hash vote trackers. Required limits and metrics:
 - RSS, PSS, and read-cache residency; and
 - replay CPU and slots per second.
 
+The current planning envelope is the 64-GB-class A1 soak host. It replaces the
+earlier 32-GiB design constraint but is not a hard process-RSS ceiling. P1 remains
+useful for tests and pressure diagnostics; it is not the acceptance-soak
+envelope. The implementation must reserve headroom for the mmap-backed account
+surface and read cache rather than treating nominal observer-bank allocations as
+the complete process footprint.
+
+The bounded 2026-08-31 sample found P1 bm continuously direct-reclaiming page
+cache while A1 bm usually avoided reclaim. The operator has also observed higher
+major-page-fault pressure as slot timing falls from the historical 400 ms regime
+toward 200 ms. The sample does not isolate slot time as the cause, so each
+shorter-slot and observer-bank acceptance run must measure reclaim, major faults,
+read-cache residency, lag, and fanout load together. See the
+[P1/A1/Agave comparison](../reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md).
+
 ## Performance thesis
 
 The design preserves the thesis by retaining only Agave's state-transition,
@@ -466,4 +481,5 @@ This proposal remains tentative until the operator separately accepts:
 2. optimistic confirmed-to-delta persistence and its fatal-on-violation contract;
 3. rooted-only reusable checkpoint publication;
 4. the exact vendored source cut after compile-level dependency analysis; and
-5. the memory cap for retained observer banks under a stalled root.
+5. the retained-observer-bank cap and total-process headroom within the
+   64-GB-class planning envelope under a stalled root.

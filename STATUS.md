@@ -15,15 +15,16 @@ behavior is defined by Rust code and tests.
 | Branch | Role | State |
 |---|---|---|
 | `main` | Current Agave 4.2.1 baseline | Promoted from the accepted `v0.1-cleanup @ c2b3a38` base under an explicit early-promotion override. Runtime candidate `69fca45` clean-resumed the D1 checkpoint, added 238 exact matches, and clean-stopped through the corrected operator path. The local gate is green (300 tests), but the 48-hour and remaining correctness gates are not satisfied. |
-| `v0.1-fanout` | Active development line | Rebased onto the promoted `main` baseline during the 2026-08-23 branch archival. This is the only maintained development branch. |
+| `v0.1-spec-replay` | Active development line | Extends the fanout implementation at `28e1532`. Commit `bec9489` records the tentative Agave observer-bank parity proposal; it is not implementation authorization. The local gate is green (351 tests). |
 
 The operator selected `v0.1-cleanup @ c2b3a38`, rather than `v0.1`, as the
 Agave 4.2.1 migration base. On 2026-08-23 the operator explicitly overrode the
 remaining acceptance gates and selected the line for promotion. This is recorded
 as an override, not as a full gate pass.
 
-All other branch refs and their linked worktrees were retired on 2026-08-23.
-History already merged into `main` remains reachable there. The stacked legacy
+The pre-fanout branch refs and their linked worktrees were retired on 2026-08-23.
+History already merged into `main` remains reachable there. `v0.1-fanout` is the
+immediate predecessor of the active line. The stacked legacy
 `wip` and ops history is preserved at
 `archive/pre-v0.1-fanout-legacy @ ea2f565`; the final uncommitted frontier notes
 were committed and preserved separately at
@@ -43,6 +44,17 @@ history to timestamps, inflation, rewards, and PoH parameters and archives the
 reduced execution limits. Cost admission remains a P0-3 gap, and shred intake
 still uses legacy superset receive caps. Commit `5d8af88` adds bounded ALT fatal
 evidence and lifecycle diagnostics.
+
+The 2026-08-31 read-only host sample compared live bm on P1 and A1 with Agave
+4.2.1 plus Yellowstone on an external matched 64-GB-class host. P1 bm ran from
+clean `22e48a4` with a fresh snapshot and 4-GiB read cache; A1 ran from
+`a8f18b4` with an existing Makefile override selecting an 8-GiB cache and
+omitting `--fresh-snapshot`. Over 60 seconds P1 continuously direct-reclaimed
+page cache (447 major faults/s, 13.5k scanned pages/s) while A1 usually avoided
+reclaim (203 major faults/s). Both advanced at cluster cadence in the bounded
+window with zero mismatch and prefetch faults; P1 lag moved `0 -> 2`, so the
+sample shows reduced memory headroom rather than a captured terminal tip-loss.
+See the [comparison report](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md).
 
 The 2026-08-22 through 2026-08-23 D1 run bootstrapped from a fresh snapshot,
 passed self-check, and ran exact replay for about 19 hours 46 minutes. A direct
@@ -64,10 +76,10 @@ pipeline, prevented checkpoint publication, and left the 528 GiB store dirty.
 That store is terminal and must not be reopened or reused. See the
 [terminal report](docs/reports/2026-08-21-d1-gossip-slot-port-rss-stop.md).
 
-The current D1 extraction is clean and closed at slot `441110966`. It is not
-authorized for another reopen. Any failed, dirty, incompatible, or interrupted
-future use makes it terminal and requires a fresh path. The earlier 2026-08-16
-dirty store and 2026-08-19 diagnostic paths were removed.
+The historical D1 extraction is clean and closed at slot `441110966`. It is not
+authorized for another reopen and is outside the active P1/A1 workflow. The
+separate dirty D1 store remains terminal. The earlier 2026-08-16 dirty store and
+2026-08-19 diagnostic paths were removed.
 
 The v0.1 runtime product tree is byte-identical to historical schema-v10
 implementation `fda733e` across `Cargo.toml`, `Cargo.lock`, `bin/`, `lib/`, and
@@ -111,9 +123,11 @@ bar before `main` can be called fully gated.
 4. [ ] **Diagnose the zero-subtree-stake confirmation stall.** Explain why child
    `438454330` retained zero stake for 12,040 seconds and preserve the accepted
    and rejected vote-weight trail before assigning causality.
-5. [ ] **Make the 32-GiB stall envelope safe.** Bound protected Zone-H memory
-   during an indefinite confirmation stall and prove spill/promotion recovery
-   without OOM, prefetch faults, or block starvation.
+5. [ ] **Prove the 64-GB-class memory envelope under stalls and shorter slots.**
+   Bound protected Zone-H and future observer-bank memory during an indefinite
+   confirmation/root stall, preserve read-cache headroom, and prove recovery
+   without OOM, prefetch faults, block starvation, or sustained reclaim-driven
+   tip loss. This planning envelope is not a hard RSS ceiling.
 6. [ ] **Close block/FEC identity for the observed invalid-entry fatal.** Carry
    canonical block/Merkle/FEC identity through receive, recovery, completion,
    repair, fork choice, and take, and reject conflicts deterministically.
@@ -144,7 +158,8 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | SIMD-0392 | Guarded | bm fails closed if SIMD-0392 is active because its reward adjustment is not ported. |
 | COMMISSION | Open | The Agave 4.2.1 inflation-commission extension of `custom_commission_collector` is not ported. |
 | SHRED-CAPS | Open | Shred intake retains legacy superset receive caps rather than enforcing historical reduced caps. |
-| D1-STATE | Operational | A clean 531 GiB extraction is closed at slot `441110966`; reuse requires new authorization. The separate 2026-08-21 store remains terminal/dirty. |
+| MEMORY | Open | The design envelope is now the 64-GB-class A1 host, not the earlier 32-GiB target or a hard RSS ceiling. The bounded P1/A1 sample found continuous reclaim on P1 and materially more headroom on A1; stall and shorter-slot acceptance remain open. |
+| D1-STATE | Historical | A clean 531 GiB extraction is closed at slot `441110966`; the separate 2026-08-21 store is terminal/dirty. Both are outside active standing access. |
 | INGRESS | Deadline | Jito ShredStream is scheduled to shut down on 2026-09-05, so later runtime validation needs another available source. |
 
 The authoritative baseline definitions for P0-1 through P0-10 remain in the
@@ -167,7 +182,7 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
 - [x] Complete a sustained current-mainnet evidence window without an artificial
   resource stop; promotion used an explicit duration override before 48 hours.
 
-### D1 runtime acceptance
+### Runtime acceptance
 
 - [ ] Clear or deterministically contain the urgent correctness blockers.
 - [x] Prove the supported stop path publishes a reusable clean checkpoint.
@@ -178,6 +193,10 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
 - [x] Cleanly stop, reopen, obtain at least 128 new exact matches within two
   hours, and cleanly stop again.
 - [x] Review the evidence and make a separate explicit override decision.
+
+P1 is the test and non-soak diagnostic host. A1 is the sustained-soak and
+acceptance host. Historical D1 passes above remain evidence for their named
+revisions; they do not make D1 an active runtime host.
 
 ### Follow-on work
 
@@ -212,21 +231,25 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
 
 ## Dependencies
 
-- D1 is the operator-managed Debian host `bm-eu-d1`; `snapshot` is a historical
-  SSH alias, not its canonical name. Current machine facts and provenance live in
-  [`docs/machines/bm-eu-d1.md`](docs/machines/bm-eu-d1.md).
-- Repository-owned D1 configuration is limited to
-  [`ops/d1/nftables.conf`](ops/d1/nftables.conf). Remote-machine usage rules live
-  in [`CLAUDE.md`](CLAUDE.md#remote-development-machines).
-- Snapshot and shred/telemetry inputs are external dependencies. When available,
-  A1 and F1 are the default `bm-infra` resources for running `bm` on D1; their
-  interfaces and ownership are summarized in
-  [`docs/machines/bm-eu-d1.md`](docs/machines/bm-eu-d1.md#default-bm-infra-resources).
+- P1 is the 32-GB-class test/diagnostic host and A1 is the 64-GB-class sustained
+  soak host. Machine facts live in
+  [`docs/machines/bm-eu-p1.md`](docs/machines/bm-eu-p1.md) and
+  [`docs/machines/bm-eu-a1.md`](docs/machines/bm-eu-a1.md); standing procedure
+  and exclusions live in [`CLAUDE.md`](CLAUDE.md#remote-development-machines)
+  and [`docs/development/hosts.md`](docs/development/hosts.md).
+- Repository-owned P1/A1 firewall configuration is
+  [`ops/hosts/nftables.conf`](ops/hosts/nftables.conf). Applying it is outside
+  standing host access.
+- Snapshot inputs and F1 shred/telemetry are external dependencies. A1 is a bm
+  runtime host, not the current pinned snapshot provider.
+- D1 and its `snapshot` alias are historical evidence context only. Its closed
+  stores remain governed by the D1 state entry above.
 - Jito announced ShredStream shutdown for 2026-09-05. Future validation must name
   an ingress source that is available at run time.
 
 ## Evidence
 
+- [P1/A1 bm and Agave memory-pressure sample](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md)
 - [D1 Agave 4.2.1 clean-resume override](docs/reports/2026-08-23-d1-agave-421-clean-resume-override.md)
 - [Agave 4.2.1 migration design](docs/design/agave-4.2.1-migration.md)
 - [D1 gossip slot-port terminal report](docs/reports/2026-08-21-d1-gossip-slot-port-rss-stop.md)
