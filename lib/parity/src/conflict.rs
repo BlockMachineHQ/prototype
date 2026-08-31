@@ -25,6 +25,10 @@
 //! `DuplicateShred` proofs (count, distinct provers, chunk bytes — the
 //! proof-size signal). Digests are 64-bit and probabilistic, as everywhere
 //! in the carving tooling: counting evidence, not byte-identity proof.
+//!
+//! Intake is byte-compatible with the runtime: datagrams are sliced to the
+//! canonical shred payload before parsing (see [`parse_wire_shred`]), so
+//! trailing repair nonces or forwarder padding never reach the digest.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +42,36 @@ use serde::{Deserialize, Serialize};
 use crate::gossip_decode::{DuplicateShredRecord, decode_gossip_packet_detail, extract_records};
 use solana_ledger::shred::{Shred, ShredId, ShredType};
 use solana_pubkey::Pubkey;
+
+/// Canonical merkle shred payload sizes from the pinned Agave wire layout
+/// (`ledger/src/shred/wire.rs::get_shred_size`, const-asserted 1203/1228 at
+/// `3e51643`). Runtime intake (`layout::get_shred` /
+/// `get_shred_and_repair_nonce` in bm's decode/repair) slices each datagram
+/// to its canonical shred before parsing: trailing bytes — the repair
+/// nonce, forwarder padding — are not part of the shred and must not reach
+/// the digest (the A1 captures carry canonical shreds plus trailing bytes
+/// on both streams; exact-size parse alone rejects 100% of turbine
+/// datagrams).
+const DATA_SHRED_PAYLOAD: usize = 1203;
+const CODE_SHRED_PAYLOAD: usize = 1228;
+
+/// Intake-compatible shred parse: exact-size first, then canonical slices
+/// for longer datagrams. Deterministic outcome (the variant byte at the
+/// shred head rejects a wrong-sized slice), matching the pinned
+/// `get_shred_size` slicing.
+pub fn parse_wire_shred(payload: &[u8]) -> Option<Shred> {
+    if let Ok(shred) = Shred::new_from_serialized_shred(payload.to_vec()) {
+        return Some(shred);
+    }
+    for len in [DATA_SHRED_PAYLOAD, CODE_SHRED_PAYLOAD] {
+        if len < payload.len()
+            && let Ok(shred) = Shred::new_from_serialized_shred(payload[..len].to_vec())
+        {
+            return Some(shred);
+        }
+    }
+    None
+}
 
 /// Upper bound on retained `(ShredId, digest)` dedup entries. Real corpora
 /// stay well under this; past the cap, deduplication degrades and events
@@ -411,7 +445,7 @@ pub fn decode_capture(
             }
             Stream::Shred | Stream::Repair => {
                 c.shred_packets += 1;
-                let Ok(shred) = Shred::new_from_serialized_shred(p.payload.clone()) else {
+                let Some(shred) = parse_wire_shred(&p.payload) else {
                     if p.stream == Stream::Shred {
                         c.shred_parse_failed += 1;
                     } else {

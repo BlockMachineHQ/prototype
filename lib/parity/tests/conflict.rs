@@ -148,6 +148,20 @@ fn two_block_versions_yield_deduplicated_classified_conflicts() {
             v2_data[0].payload(),
         ));
     }
+    // Repair-nonce shape: the same shred with 4 trailing nonce bytes — the
+    // canonical slice parses it and the digest dedups against the unpadded
+    // version (trailing bytes never reach the digest).
+    let mut padded = v2_data[0].payload().to_vec();
+    padded.extend_from_slice(&[0x2a, 0, 0, 0]);
+    records.push(sll2_udp_record(
+        1000,
+        150,
+        repair_peer,
+        host,
+        50020,
+        9001,
+        &padded,
+    ));
     // Retransmission of the first version — same digest, no event.
     records.push(sll2_udp_record(
         1000,
@@ -194,7 +208,7 @@ fn two_block_versions_yield_deduplicated_classified_conflicts() {
     assert_eq!(counters.turbine_shreds, v1_total + 1); // + retransmission
     assert_eq!(
         counters.repair_shreds,
-        v2_total + 2, // + two fan-out repeats
+        v2_total + 3, // + two fan-out repeats and the nonce-padded copy
     );
     assert_eq!(counters.shred_parse_failed, 0);
     assert_eq!(counters.repair_non_shred, 1);
