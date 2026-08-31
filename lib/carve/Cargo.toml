@@ -1,0 +1,12 @@
+[package]
+name = "bm-carve"
+version = "0.1.0"
+edition = "2024"
+# Phase 0 offline carving CLI for the 2026-08-31 passive captures
+# (docs/design/agave-observer-bank-parity.md, "Phase 0"). Deliberately
+# dependency-minimal (serde only) so it builds in seconds on the capture
+# hosts without pulling the solana stack.
+
+[dependencies]
+serde = { workspace = true }
+serde_json = "=1.0.151"

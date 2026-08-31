@@ -1,13 +1,12 @@
 //! Carving CLI: summarize Phase 0 passive captures.
 //!
-//! `bm-parity <pcap-file>...` prints one JSON `CarveSummary` per file
-//! (packet-level records omitted from stdout; per-stream stats only) and,
-//! with `--packets`, includes every parsed datagram. Run where the captures
-//! live; summaries are small enough to copy anywhere.
+//! `bm-carve [--packets] <pcap-file>...` prints one JSON `CarveSummary` per
+//! file (per-stream stats only; `--packets` includes every parsed datagram).
+//! Run where the captures live; summaries are small enough to copy anywhere.
 
 use std::path::PathBuf;
 
-use bm_parity::carve::carve_file;
+use bm_carve::carve_file;
 
 fn main() {
     let mut with_packets = false;
@@ -19,7 +18,7 @@ fn main() {
         }
     }
     if files.is_empty() {
-        eprintln!("usage: bm-parity [--packets] <pcap-file>...");
+        eprintln!("usage: bm-carve [--packets] <pcap-file>...");
         std::process::exit(2);
     }
     let mut failed = false;

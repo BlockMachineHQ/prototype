@@ -3,7 +3,7 @@
 //! IPv4/UDP records for each ingress stream and asserts classification,
 //! timestamps, payload bytes, and duplicate accounting.
 
-use bm_parity::carve::{Stream, carve_bytes};
+use bm_carve::{Stream, carve_bytes};
 
 fn sll2_udp_record(
     ts_sec: u32,
