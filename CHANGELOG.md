@@ -659,6 +659,23 @@ commit can be pinned.
 
 ## 2026-08-31
 
+- **Landed `bm-bench`, a head-to-head Yellowstone slot-stream bench** — new
+  `bin/bench` crate (plus `make bench` with the A=agave/B=bm endpoint
+  defaults) that subscribes to slots on two `geyser.Geyser` endpoints with
+  one byte-identical request (reusing bm-stream's public generated
+  `GeyserClient`, so no new lockfile nodes beyond the crate itself), gates
+  the window on both streams going live, stamps arrivals on the bench's own
+  monotonic clock (server `created_at` is never compared across hosts), and
+  prints per-status common/first-count/median/mean/p95/max delta tables,
+  coverage (A-only/B-only), slot progression, and a head-to-head winner on a
+  chosen primary status (default `processed`). A 20 s local smoke against
+  live agave+Yellowstone (sahil) and bm-on-A1 streams ran clean and
+  declared agave the processed winner (54/54 common slots, median 1.44 s
+  ahead; bm's `finalized` arrives ~8 s earlier by its root semantics).
+  Offline integration test drives two in-process bm-stream servers with a
+  fixed 40 ms stagger and asserts the verdict; local gate green, 363 tests
+  (12 new) → [crate](bin/bench), [collector](bin/bench/src/collect.rs),
+  [report](bin/bench/src/report.rs).
 - **Carved the Phase 0 captures and stood up the node-tier trace tools** —
   `lib/carve` (bm-carve CLI) streams the 2026-08-31 pcaps with bounded
   memory and classifies shred/repair/gossip streams; two parser bugs were
