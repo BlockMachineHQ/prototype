@@ -26,7 +26,7 @@ use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize, Serializer};
 use solana_pubkey::Pubkey;
 
-use crate::base::SHARD_COUNT;
+use crate::base::{IndexEntry, SHARD_COUNT};
 use crate::encode;
 use crate::error::{Result, StoreError};
 use crate::store::AccountView;
@@ -94,10 +94,12 @@ enum Loc {
         slot: u32,
         size: u32,
         class: u16,
+        owner_id: u16,
         slot_size: u32,
     },
     Tomb,
 }
+const _: () = assert!(std::mem::size_of::<Loc>() == 24);
 
 impl Loc {
     fn offset(&self) -> Option<usize> {
@@ -284,6 +286,7 @@ impl AllocState {
         &mut self,
         segments: &RwLock<HashMap<u32, Arc<Segment>>>,
         record_len: usize,
+        owner_id: u16,
     ) -> Result<(u32, usize, Loc)> {
         self.allocations += 1;
         match placement_of(record_len) {
@@ -302,6 +305,7 @@ impl AllocState {
                         slot: 0,
                         size: record_len as u32,
                         class: DEDICATED,
+                        owner_id,
                         slot_size: record_len as u32,
                     },
                 ))
@@ -323,6 +327,7 @@ impl AllocState {
                         slot,
                         size: record_len as u32,
                         class,
+                        owner_id,
                         slot_size,
                     },
                 ))
@@ -396,6 +401,7 @@ impl AllocState {
             slot,
             size,
             class,
+            owner_id: _,
             slot_size,
         } = loc
         else {
@@ -509,6 +515,16 @@ pub(crate) struct DeltaStats {
     pub occupied_slot_bytes: u64,
     pub allocations: u64,
     pub reused: u64,
+}
+
+pub(crate) struct OwnerShardCollect {
+    pub delta: Vec<AccountView>,
+    pub surviving_base: Vec<IndexEntry>,
+}
+
+pub(crate) struct OwnerRemapReport {
+    pub scanned: usize,
+    pub changed: usize,
 }
 
 pub(crate) struct Delta {
@@ -767,10 +783,15 @@ impl Delta {
     }
 
     /// Allocate, write, and publish one current account value.
-    pub(crate) fn put(&self, pubkey: &[u8; 32], record: &[u8]) -> Result<Option<bool>> {
+    pub(crate) fn put(
+        &self,
+        pubkey: &[u8; 32],
+        record: &[u8],
+        owner_id: u16,
+    ) -> Result<Option<bool>> {
         let (seg_arc, off, loc) = {
             let mut state = self.alloc.lock().unwrap();
-            let (seg, off, loc) = state.alloc(&self.segments, record.len())?;
+            let (seg, off, loc) = state.alloc(&self.segments, record.len(), owner_id)?;
             let arc = self
                 .segments
                 .read()
@@ -858,6 +879,152 @@ impl Delta {
             executable: rec.executable,
             data: rec.data.to_vec(),
         }))
+    }
+
+    /// Collect one owner's delta values and surviving immutable-base nominations
+    /// against one shard view. Record bytes are copied while the shard lock is
+    /// held because an old slot may be recycled as soon as that lock is released.
+    pub(crate) fn collect_owner_shard(
+        &self,
+        shard: usize,
+        owner_id: u16,
+        base: &[IndexEntry],
+    ) -> Result<OwnerShardCollect> {
+        assert!(owner_id != 0, "owner id zero is not queryable");
+        assert!(shard < SHARD_COUNT, "invalid delta shard");
+        let index = self.index[shard].read().unwrap();
+        let segments = self.segments.read().unwrap();
+        let mut delta = Vec::new();
+        let mut surviving_base = Vec::new();
+
+        for (pubkey, loc) in index.iter() {
+            let Loc::Live {
+                seg,
+                size,
+                owner_id: entry_owner_id,
+                ..
+            } = *loc
+            else {
+                continue;
+            };
+            if entry_owner_id != owner_id {
+                continue;
+            }
+            let off = loc.offset().expect("live loc has offset");
+            let segment = segments.get(&seg).ok_or_else(|| {
+                StoreError::Corrupt(format!("delta index references missing segment {seg}"))
+            })?;
+            let rec = encode::read_record(segment.read(off, size as usize)).map_err(|reason| {
+                StoreError::Malformed {
+                    context: "delta record",
+                    reason: reason.into(),
+                }
+            })?;
+            delta.push(AccountView {
+                pubkey: Pubkey::new_from_array(*pubkey),
+                modification_slot: rec.modification_slot,
+                lamports: rec.lamports,
+                rent_epoch: rec.rent_epoch,
+                owner: Pubkey::new_from_array(rec.owner),
+                executable: rec.executable,
+                data: rec.data.to_vec(),
+            });
+        }
+
+        for entry in base {
+            assert_eq!(
+                entry.pubkey[0] as usize, shard,
+                "base nomination in wrong shard"
+            );
+            if !index.contains_key(&entry.pubkey) {
+                surviving_base.push(*entry);
+            }
+        }
+        Ok(OwnerShardCollect {
+            delta,
+            surviving_base,
+        })
+    }
+
+    /// Return every retained tombstone. Tombstones carry no owner identity and
+    /// remain a separate load-bearing input to durable stakes-cache seeding.
+    pub(crate) fn tombstones(&self) -> Vec<Pubkey> {
+        self.index
+            .iter()
+            .flat_map(|shard| {
+                let shard = shard.read().unwrap();
+                shard
+                    .iter()
+                    .filter_map(|(pubkey, loc)| {
+                        matches!(loc, Loc::Tomb).then(|| Pubkey::new_from_array(*pubkey))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Rewrite dense owner ids before replay when the configured owner set
+    /// differs from the clean checkpoint's set.
+    pub(crate) fn remap_owner_ids(
+        &self,
+        owners: &HashMap<Pubkey, u16>,
+    ) -> Result<OwnerRemapReport> {
+        let mut scanned = 0usize;
+        let mut changed = 0usize;
+        for shard in &self.index {
+            let mut index = shard.write().unwrap();
+            let mut live: Vec<_> = index
+                .iter()
+                .filter_map(|(pubkey, loc)| match *loc {
+                    Loc::Live { seg, slot, .. } => Some((*pubkey, seg, slot)),
+                    Loc::Tomb => None,
+                })
+                .collect();
+            live.sort_unstable_by_key(|(_, seg, slot)| (*seg, *slot));
+
+            for (pubkey, seg, _) in live {
+                let loc = index.get_mut(&pubkey).expect("collected live entry exists");
+                let Loc::Live {
+                    size,
+                    owner_id,
+                    slot,
+                    slot_size,
+                    ..
+                } = loc
+                else {
+                    unreachable!("collected entry remains live while write lock held")
+                };
+                if *size < encode::HEADER_LEN as u32 {
+                    return Err(StoreError::Corrupt(format!(
+                        "delta record shorter than header for {}",
+                        Pubkey::new_from_array(pubkey)
+                    )));
+                }
+                let segment = self
+                    .segments
+                    .read()
+                    .unwrap()
+                    .get(&seg)
+                    .cloned()
+                    .ok_or_else(|| {
+                        StoreError::Corrupt(format!("delta index references missing segment {seg}"))
+                    })?;
+                let off = *slot as usize * *slot_size as usize;
+                let owner = Pubkey::new_from_array(
+                    segment
+                        .read(off + 24, 32)
+                        .try_into()
+                        .expect("fixed owner length"),
+                );
+                let new_id = owners.get(&owner).copied().unwrap_or(0);
+                scanned += 1;
+                if *owner_id != new_id {
+                    *owner_id = new_id;
+                    changed += 1;
+                }
+            }
+        }
+        Ok(OwnerRemapReport { scanned, changed })
     }
 
     pub(crate) fn stats(&self) -> DeltaStats {
@@ -987,6 +1154,67 @@ mod tests {
         }
     }
 
+    fn base_entry(pubkey: [u8; 32]) -> IndexEntry {
+        IndexEntry {
+            pubkey,
+            av_index: 0,
+            _pad: 0,
+            offset: 0,
+        }
+    }
+
+    #[test]
+    fn loc_layout_is_priced_at_twenty_four_bytes() {
+        assert_eq!(std::mem::size_of::<Loc>(), 24);
+    }
+
+    #[test]
+    fn owner_collect_shadows_base_and_remaps_ids() {
+        let dir = tempdir().unwrap();
+        let d = Delta::create_with_capacity(dir.path(), 64 * 1024).unwrap();
+        let live_owner = [3u8; 32];
+        let other_owner = [
+            3u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 1,
+        ];
+        let deleted = [
+            3u8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 2,
+        ];
+        let base_only = [
+            3u8, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 3,
+        ];
+
+        d.put(&live_owner, &record(7, 8), 1).unwrap();
+        d.put(&other_owner, &record(8, 8), 2).unwrap();
+        d.tombstone(&deleted);
+        let base = [
+            base_entry(live_owner),
+            base_entry(other_owner),
+            base_entry(deleted),
+            base_entry(base_only),
+        ];
+
+        let collected = d.collect_owner_shard(3, 1, &base).unwrap();
+        assert_eq!(collected.delta.len(), 1);
+        assert_eq!(collected.delta[0].pubkey.as_array(), &live_owner);
+        assert_eq!(collected.surviving_base.len(), 1);
+        assert_eq!(collected.surviving_base[0].pubkey, base_only);
+        assert_eq!(d.tombstones(), vec![Pubkey::new_from_array(deleted)]);
+
+        let owners = HashMap::from([
+            (Pubkey::new_from_array([7u8; 32]), 2),
+            (Pubkey::new_from_array([8u8; 32]), 1),
+        ]);
+        let report = d.remap_owner_ids(&owners).unwrap();
+        assert_eq!(report.scanned, 2);
+        assert_eq!(report.changed, 2);
+        let remapped = d.collect_owner_shard(3, 2, &[]).unwrap();
+        assert_eq!(remapped.delta.len(), 1);
+        assert_eq!(remapped.delta[0].pubkey.as_array(), &live_owner);
+    }
+
     #[test]
     fn size_class_boundaries() {
         // Fine 64B granularity through 1 KiB, then powers of two.
@@ -1030,7 +1258,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let d = Delta::create_with_capacity(dir.path(), 64 * 1024).unwrap();
         let pk = [3u8; 32];
-        d.put(&pk, &record(7, 10)).unwrap();
+        d.put(&pk, &record(7, 10), 1).unwrap();
         assert_eq!(found_data(&d, &pk).unwrap(), vec![7u8; 10]);
         d.tombstone(&pk);
         assert!(matches!(
@@ -1046,13 +1274,13 @@ mod tests {
         let d = Delta::create_with_capacity(dir.path(), 64 * 1024).unwrap();
 
         let churn = [2u8; 32];
-        d.put(&churn, &record(0, 100)).unwrap();
+        d.put(&churn, &record(0, 100), 1).unwrap();
         let cap_after_first = d.stats().capacity_bytes;
 
         // Rewrite the same hot key thousands of times. With in-place reuse the
         // capacity must plateau (not grow linearly with writes).
         for i in 0..5000u32 {
-            d.put(&churn, &record((i % 251) as u8, 100)).unwrap();
+            d.put(&churn, &record((i % 251) as u8, 100), 1).unwrap();
         }
         assert_eq!(found_data(&d, &churn).unwrap().len(), 100);
         let cap_final = d.stats().capacity_bytes;
@@ -1071,7 +1299,7 @@ mod tests {
         let d = Delta::create_with_capacity(dir.path(), 4 * 1024).unwrap();
         let keys: Vec<[u8; 32]> = (0..16u8).map(|i| [i; 32]).collect();
         for pk in &keys {
-            d.put(pk, &record(pk[0], 600)).unwrap();
+            d.put(pk, &record(pk[0], 600), 1).unwrap();
         }
         let segs_before = d.stats().segments;
         assert!(segs_before > 1, "expected multiple segments");
@@ -1091,7 +1319,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let d = Arc::new(Delta::create_with_capacity(dir.path(), 128 * 1024).unwrap());
         let key = [9u8; 32];
-        d.put(&key, &record(0, 200)).unwrap();
+        d.put(&key, &record(0, 200), 1).unwrap();
 
         let stop = Arc::new(AtomicBool::new(false));
         let readers: Vec<_> = (0..4)
@@ -1114,7 +1342,7 @@ mod tests {
 
         for i in 0..20_000u32 {
             let v = (i % 251) as u8;
-            d.put(&key, &record(v, 200)).unwrap();
+            d.put(&key, &record(v, 200), 1).unwrap();
         }
         stop.store(true, Ordering::Relaxed);
         for r in readers {
@@ -1131,14 +1359,14 @@ mod tests {
                 let mut pk = [0u8; 32];
                 pk[0] = i;
                 pk[1] = i.wrapping_mul(3);
-                d.put(&pk, &record(i, (i % 40) as usize + 8)).unwrap();
+                d.put(&pk, &record(i, (i % 40) as usize + 8), 1).unwrap();
             }
             // Overwrite some to leave freed slots (which restore must rebuild).
             for i in 0..50u8 {
                 let mut pk = [0u8; 32];
                 pk[0] = i;
                 pk[1] = i.wrapping_mul(3);
-                d.put(&pk, &record(i, (i % 40) as usize + 8)).unwrap();
+                d.put(&pk, &record(i, (i % 40) as usize + 8), 1).unwrap();
             }
             d.add_extra_len(200);
             d.flush_segments().unwrap();
@@ -1156,7 +1384,7 @@ mod tests {
         // A post-restore write must succeed (free-list / bump both usable).
         let mut pk = [0u8; 32];
         pk[0] = 201;
-        d.put(&pk, &record(5, 32)).unwrap();
+        d.put(&pk, &record(5, 32), 1).unwrap();
         assert_eq!(found_data(&d, &pk).unwrap().len(), 32);
     }
 
@@ -1166,10 +1394,10 @@ mod tests {
         let d = Delta::create_with_capacity(dir.path(), 4 * 1024).unwrap();
         let pk = [1u8; 32];
         let big = 2 * 1024 * 1024; // > 1 MiB max slab class
-        d.put(&pk, &record(7, big)).unwrap();
+        d.put(&pk, &record(7, big), 1).unwrap();
         assert_eq!(found_data(&d, &pk).unwrap().len(), big);
         // Overwriting frees the dedicated segment and makes a new one.
-        d.put(&pk, &record(8, big)).unwrap();
+        d.put(&pk, &record(8, big), 1).unwrap();
         assert_eq!(found_data(&d, &pk).unwrap()[0], 8);
     }
 }
