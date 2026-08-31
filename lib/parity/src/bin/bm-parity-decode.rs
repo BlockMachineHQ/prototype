@@ -57,8 +57,14 @@ fn main() {
         std::process::exit(2);
     }
     std::fs::create_dir_all(&out_dir).expect("create out dir");
+    // Append: repeated invocations over the same out-dir accumulate
+    // summaries instead of clobbering earlier runs.
     let mut summary = BufWriter::new(
-        std::fs::File::create(out_dir.join("summary.ndjson")).expect("create summary"),
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(out_dir.join("summary.ndjson"))
+            .expect("open summary"),
     );
     for file in files {
         match decode_one(&file, &out_dir) {
