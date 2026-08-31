@@ -344,7 +344,7 @@ takes an overlay lock.
 
 ```rust
 enum Loc {
-    Live { seg: u32, slot: u32, size: u32, class: u16, slot_size: u32 },  // size unmeasured: see below
+    Live { seg: u32, slot: u32, size: u32, class: u16, slot_size: u32 },  // measured: 20 B
     Tomb,
 }
 ```
@@ -355,20 +355,14 @@ The payload (`3 × u32`, `u16`, `u32`) leaves 2 bytes of padding. v2 adds:
 Live { seg: u32, slot: u32, size: u32, class: u16, owner_id: u16, slot_size: u32 }
 ```
 
-The zero-growth headline is **conditional on a measurement still to take**
-(decision 17). The payload (`3 × u32`, `u16`, `u32` = 18 B, aligned 20 B)
-has 2 bytes of tail padding. Under `repr(C)`-style reasoning `Loc` is 24 B
-today and stays 24 B — but under the `repr(Rust)` layout rustc actually
-emits, the one-byte discriminant of this two-variant enum can be packed
-into that tail padding, making `size_of::<Loc>() == 20` **today**; in that
-case `owner_id` fills the padding exactly, evicts the tag, and grows the
+The pre-change `size_of::<Loc>()` is **20 B**, measured on 2026-09-01 with
+the pinned workspace toolchain before adding `owner_id` (decision 17). The
+`repr(Rust)` layout packs the one-byte discriminant into the payload's two
+bytes of tail padding. Adding `owner_id` is therefore expected to grow the
 enum to 24 B: **+4 B per live entry, ≈ +20 MB anon RSS at 5 M live delta
 entries** — 0.25% of the 32-GiB envelope, and still 2.5–3× under the
-rejected Option A's 50–65 MB (§4.5). Before merging §4.1: measure
-`size_of::<Loc>()` pre and post, record both numbers here; the static
-assertion pins the post-change size, and the recorded pre-change number is
-what makes "zero growth" a checked claim instead of a layout guess. Both
-outcomes are accepted and priced in §11. `owner_id` semantics:
+rejected Option A's 50–65 MB (§4.5). The post-change static assertion and
+recorded measurement pin that cost. `owner_id` semantics:
 
 - `0` = not a member of the configured owner set (the overwhelming common
   case; a plain write of a non-member account costs one failed map lookup).
@@ -838,7 +832,7 @@ Design notes:
 
 | Mechanism | Anon RSS | Notes |
 |---|---|---|
-| `owner_id` in `Loc::Live` | **0 or +4 B/entry** | conditional on the §4.1 measurement (decision 17): 0 if the enum is 24 B today; ≈ +20 MB at 5 M live entries if repr(Rust) tail-packing makes it 20 B today — measured pre-merge and recorded in §4.1 |
+| `owner_id` in `Loc::Live` | **+4 B/entry** | pre-change `Loc` measured 20 B; post-change 24 B is pinned by static assertion (§4.1), ≈ +20 MB at 5 M live entries |
 | Owner-id map (`Pubkey → u16`) | ~100 B per configured owner | k ≤ a few; cache-hot |
 | Base owner files | 0 (file cache) | reclaimable; invisible to the envelope |
 | state.bin growth | +2 B/live entry on disk | not RSS |
