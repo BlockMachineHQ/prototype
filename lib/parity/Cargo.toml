@@ -38,6 +38,7 @@ wincode = { workspace = true }
 # dev-context-only-utils would add lockfile entries and is deliberately not
 # enabled (see DEPENDENCIES.md).
 solana-instruction = { workspace = true }
+solana-entry = { workspace = true }
 solana-keypair = { workspace = true }
 solana-message = { workspace = true }
 solana-runtime = "=4.2.1"

@@ -54,19 +54,48 @@ pub struct DuplicateShredRecord {
     pub chunk: Vec<u8>,
 }
 
+/// Outcome of decoding one captured gossip payload: the push/pull CRDS
+/// values, a valid packet carrying some other message (ping, pong, prune,
+/// pull request — not decode failures), or an invalid payload.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DecodedGossip {
+    Values(Vec<GossipCrdsValue>),
+    NonPushPull,
+    Invalid,
+}
+
+/// Classify decoded gossip effects. Split out from the byte-level entry
+/// point so the push/pull-versus-other-versus-invalid mapping is testable
+/// without crafting signed wire packets.
+pub fn classify_gossip_effects(effects: GossipEffects) -> DecodedGossip {
+    if !effects.valid {
+        return DecodedGossip::Invalid;
+    }
+    let Some(msg) = effects.msg.and_then(|m| m.msg) else {
+        return DecodedGossip::Invalid;
+    };
+    match msg {
+        Msg::PushMessage(m) => DecodedGossip::Values(m.values),
+        Msg::PullResponse(m) => DecodedGossip::Values(m.values),
+        _ => DecodedGossip::NonPushPull,
+    }
+}
+
 /// Decode one captured gossip payload into its CRDS values. Returns `None`
 /// for invalid payloads or non-push/pull messages (pings, prunes).
 pub fn decode_gossip_packet(payload: &[u8]) -> Option<Vec<GossipCrdsValue>> {
-    let effects: GossipEffects = solana_gossip::gossip_decode_to_effects(payload);
-    if !effects.valid {
-        return None;
-    }
-    let msg = effects.msg?.msg?;
-    match msg {
-        Msg::PushMessage(m) => Some(m.values),
-        Msg::PullResponse(m) => Some(m.values),
+    match decode_gossip_packet_detail(payload) {
+        DecodedGossip::Values(values) => Some(values),
         _ => None,
     }
+}
+
+/// Byte-level decode with the failure reason split: pings/prunes/pull
+/// requests are legitimate non-push/pull gossip traffic, not decode
+/// failures (the pre-split counter overcounted them).
+pub fn decode_gossip_packet_detail(payload: &[u8]) -> DecodedGossip {
+    let effects: GossipEffects = solana_gossip::gossip_decode_to_effects(payload);
+    classify_gossip_effects(effects)
 }
 
 /// Extract vote records and duplicate-shred proofs from decoded CRDS

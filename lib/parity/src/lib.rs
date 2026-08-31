@@ -40,6 +40,7 @@
 //! conflicting block versions — STATUS P0-10) are asserted as expected
 //! divergences, never silently ignored.
 
+pub mod conflict;
 pub mod fixtures;
 pub mod gossip_decode;
 pub mod stake_table;

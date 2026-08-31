@@ -18,8 +18,14 @@
 //!
 //! bm-side transition traces plug in through the same
 //! [`TransitionTrace`] type once the observer-bank runtime publishes them
-//! (Phases 3-5); until then the comparator's reference-side baseline diff
+//! (Phases 3-5); until then [`parse_bm_slot_replayed_log`] extracts the
+//! current single-fork 52%-gate sequence from bm's `slot replayed` INFO
+//! lines (emitted at `lib/replay/src/feed.rs` after a slot's single
+//! irreversible commit), and the comparator's reference-side baseline diff
 //! documents the current 52%-gate semantics against the reference profile.
+//! bm's sequence carries no commitment of its own: the matched-window CLI
+//! diffs it against each reference level separately, with the processed
+//! and confirmed diffs being the Phase 3-5 parity targets.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -37,7 +43,7 @@ pub enum Commitment {
 }
 
 impl Commitment {
-    fn key(&self) -> &'static str {
+    pub fn key(&self) -> &'static str {
         match self {
             Commitment::Processed => "processed",
             Commitment::Confirmed => "confirmed",
@@ -68,6 +74,16 @@ impl TransitionTrace {
             .get(c.key())
             .map(|v| v.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Build a single-sequence trace (one commitment filled): the shape
+    /// bm's single-gate sequence takes when diffed against one reference
+    /// level.
+    pub fn single(source: &str, seq: Vec<SlotTransition>, c: Commitment) -> Self {
+        TransitionTrace {
+            source: source.to_string(),
+            transitions: BTreeMap::from([(c.key().to_string(), seq)]),
+        }
     }
 }
 
@@ -116,6 +132,72 @@ pub fn parse_poller_ndjson(path: &Path) -> std::io::Result<TransitionTrace> {
         }
     }
     Ok(trace)
+}
+
+/// Parse bm `slot replayed` INFO lines (`tracing` format: message then
+/// `slot=N` field, timestamps optionally wrapped in ANSI escapes as `tee`
+/// writes them). Every occurrence is preserved in log order; store reopens
+/// can legitimately re-log a slot, and the comparator's common-prefix
+/// semantics handle it.
+pub fn parse_bm_slot_replayed_log(text: &str) -> Vec<SlotTransition> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        // Strip ANSI first: the tracing field separator (`slot=`) is
+        // itself interrupted by color codes in `tee`d logs.
+        let stripped = ansi_stripped(line);
+        let Some(marker) = stripped.find("slot replayed") else {
+            continue;
+        };
+        let after = &stripped[marker + "slot replayed".len()..];
+        let Some(slot_field) = after.find("slot=") else {
+            continue;
+        };
+        let digits: String = after[slot_field + "slot=".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let Ok(slot) = digits.parse::<u64>() else {
+            continue;
+        };
+        let ts = stripped
+            .find(|c: char| c.is_ascii_digit())
+            .map(|i| {
+                stripped[i..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .unwrap_or_default();
+        out.push(SlotTransition { ts, slot });
+    }
+    out
+}
+
+/// Strip ANSI CSI/escape sequences (log files piped through `tee` keep
+/// the subscriber's color codes).
+fn ansi_stripped(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // Skip CSI ... final byte (0x40-0x7e) and two-byte escapes.
+            match chars.next() {
+                Some('[') => {
+                    for f in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&f) {
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {}
+                None => break,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// One frozen bank observed on the reference Agave.

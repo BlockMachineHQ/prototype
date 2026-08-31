@@ -1183,6 +1183,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solana-clock",
+ "solana-entry",
  "solana-epoch-schedule",
  "solana-gossip",
  "solana-hash",
