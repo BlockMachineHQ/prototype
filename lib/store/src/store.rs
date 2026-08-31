@@ -689,7 +689,7 @@ impl AccountsStore {
                 write.executable,
                 write.data,
             );
-            let prev = self.delta.put(write.pubkey.as_array(), &encoded)?;
+            let prev = self.delta.put(write.pubkey.as_array(), &encoded, 0)?;
             let present_before = match prev {
                 Some(live) => live,
                 None => self.base_contains(&write.pubkey),
