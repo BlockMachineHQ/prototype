@@ -324,6 +324,19 @@ pub struct CliArgs {
     )]
     pub read_cache_bytes: usize,
 
+    /// Program owners to index for getProgramAccounts. Repeatable; stake and
+    /// vote are always included. Adding an owner requires one full base pass on
+    /// the next start and about 48 bytes per matching base account on disk.
+    /// Owners outside this set are not queryable; add the flag and restart.
+    #[arg(
+        long,
+        env = "GPA_INDEX",
+        value_delimiter = ',',
+        value_parser = parse_pubkey,
+        help_heading = "Storage",
+    )]
+    pub gpa_index: Vec<Pubkey>,
+
     // ---- Spool bootstrap (parallel snapshot+TVU). On the network-fetch path,
     //      TVU spools live turbine into the shred window while the snapshot
     //      downloads. Zero RPC: the leader schedule comes from the manifest's
@@ -514,5 +527,24 @@ mod tests {
         let peer = args.snapshot_peer.expect("pinned");
         assert_eq!(peer.pubkey.to_string(), pubkey);
         assert!(args.snapshot_peer_only);
+    }
+
+    #[test]
+    fn gpa_index_accepts_repeated_and_comma_delimited_owners() {
+        let first = Pubkey::new_unique();
+        let second = Pubkey::new_unique();
+        let args = parse(&[
+            "--gpa-index",
+            &format!("{first},{second}"),
+            "--gpa-index",
+            &first.to_string(),
+        ])
+        .unwrap();
+        assert_eq!(args.gpa_index, vec![first, second, first]);
+    }
+
+    #[test]
+    fn gpa_index_rejects_non_base58_pubkeys() {
+        assert!(parse(&["--gpa-index", "not-a-pubkey"]).is_err());
     }
 }

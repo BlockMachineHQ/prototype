@@ -141,6 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         repair_validators,
         replay_exec_threads,
         read_cache_bytes,
+        gpa_index: _,
         leader_window_behind,
         leader_window_ahead,
         metrics_bind,
