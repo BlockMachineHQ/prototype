@@ -67,6 +67,7 @@ const RESUME_MARKER_FILE: &str = "resume_checkpoint";
 const LOCK_FILE: &str = "lock";
 
 /// Owned read result. `data` is copied out of the mmap (no decompress).
+#[derive(Clone)]
 pub struct AccountView {
     pub pubkey: Pubkey,
     pub modification_slot: Slot,
