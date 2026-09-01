@@ -141,7 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         repair_validators,
         replay_exec_threads,
         read_cache_bytes,
-        gpa_index: _,
+        gpa_index,
         leader_window_behind,
         leader_window_ahead,
         metrics_bind,
@@ -360,6 +360,31 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             (store, spool)
         };
 
+    let mut owner_set = vec![solana_sdk_ids::stake::id(), solana_sdk_ids::vote::id()];
+    owner_set.extend(gpa_index);
+    owner_set.sort_unstable();
+    owner_set.dedup();
+
+    // Snapshot owns bootstrap/probe opens. Reopen here with the replay process's
+    // full configured owner set before any replay or flush worker exists.
+    drop(store);
+    let store = AccountsStore::open(&extract_dir.join("db"), &owner_set)?;
+    let converge = store.converge_owner_indexes(&owner_set)?;
+    for owner in &converge.owners {
+        tracing::info!(
+            owner = %owner.owner,
+            disposition = ?owner.disposition,
+            entries = owner.entries,
+            duration_ms = owner.duration_ms,
+            "owner index converged"
+        );
+    }
+    tracing::info!(
+        owners = converge.owners.len(),
+        pruned = converge.pruned,
+        duration_ms = converge.duration_ms,
+        "owner-index convergence complete"
+    );
     let store = Arc::new(store);
     let bank_slot = store.bank_slot();
     tracing::info!(bank_slot, accounts = store.len(), "snapshot store ready",);
