@@ -28,6 +28,7 @@ use crate::base::{self, Base, BaseRecord, IndexEntry};
 use crate::delta::{Delta, DeltaSnapshot, DeltaSnapshotRef, DeltaStats, Lookup};
 use crate::encode;
 use crate::error::{Result, StoreError};
+use crate::owner_index::{self, ConvergeReport, OwnerIndex};
 
 /// Bumped on any incompatible change to the on-disk layout (base index format,
 /// delta record/state format). `open` errors on mismatch — the store is a
@@ -299,9 +300,12 @@ pub struct AccountsStore {
     dir: PathBuf,
     base: Option<Base>,
     base_count: u64,
+    bootstrap_slot: Slot,
+    store_id: [u8; 32],
     delta: Delta,
     owner_set: Vec<Pubkey>,
     owner_ids: HashMap<Pubkey, u16>,
+    owner_indexes: Mutex<Option<HashMap<Pubkey, OwnerIndex>>>,
     bank_slot: AtomicU64,
     last_commit: Mutex<Instant>,
     owner_index_update_ns: AtomicU64,
@@ -366,6 +370,7 @@ impl AccountsStore {
             }
             Err(e) => return Err(e.into()),
         }
+        let store_id = owner_index::load_or_create_store_id(&meta_dir(dir))?;
 
         let base = Base::load(dir).map_err(|error| {
             tracing::error!(%error, "snapshot base is not reusable");
@@ -375,6 +380,7 @@ impl AccountsStore {
             }
         })?;
         let base_count = base.as_ref().map_or(0, Base::count);
+        let bootstrap_slot = bootstrap_bank_slot(dir)?;
 
         let state_path = dir.join(STATE_FILE);
         let state_exists = match fs::metadata(&state_path) {
@@ -427,7 +433,7 @@ impl AccountsStore {
             }
             (state.bank_slot, state.checkpoint, delta)
         } else {
-            let bank_slot = bootstrap_bank_slot(dir)?;
+            let bank_slot = bootstrap_slot;
             let delta = Delta::create(&delta_dir(dir))?;
             (bank_slot, None, delta)
         };
@@ -435,9 +441,12 @@ impl AccountsStore {
             dir: dir.to_path_buf(),
             base,
             base_count,
+            bootstrap_slot,
+            store_id,
             delta,
             owner_set,
             owner_ids,
+            owner_indexes: Mutex::new(None),
             bank_slot: AtomicU64::new(bank_slot),
             last_commit: Mutex::new(Instant::now()),
             owner_index_update_ns: AtomicU64::new(0),
@@ -468,6 +477,63 @@ impl AccountsStore {
 
     pub fn owner_set(&self) -> &[Pubkey] {
         &self.owner_set
+    }
+
+    pub fn converge_owner_indexes(&self, owners: &[Pubkey]) -> Result<ConvergeReport> {
+        let owners = normalize_owner_set(owners)?;
+        if owners != self.owner_set {
+            return Err(StoreError::Corrupt(
+                "owner-index convergence set differs from store owner set".into(),
+            ));
+        }
+        let (report, indexes) = owner_index::converge(
+            &self.dir,
+            self.base.as_ref(),
+            &owners,
+            self.bootstrap_slot,
+            self.base_count,
+            self.store_id,
+        )?;
+        *self.owner_indexes.lock().unwrap() = Some(indexes);
+        Ok(report)
+    }
+
+    pub fn indexed_accounts_by_owner(&self, owner: &Pubkey) -> Result<Vec<(Pubkey, AccountView)>> {
+        let owner_id = self
+            .owner_ids
+            .get(owner)
+            .copied()
+            .ok_or(StoreError::UnindexedOwner { owner: *owner })?;
+        let indexes = self.owner_indexes.lock().unwrap();
+        let indexes = indexes.as_ref().ok_or(StoreError::OwnerIndexesNotReady)?;
+        let owner_index = indexes.get(owner);
+        if self.base.is_some() && owner_index.is_none() {
+            return Err(StoreError::Corrupt(format!(
+                "converged owner index missing configured owner {owner}"
+            )));
+        }
+
+        let mut out = Vec::new();
+        for shard in 0..base::SHARD_COUNT {
+            let nominations = owner_index
+                .map(|index| index.entries_for_shard(shard as u8))
+                .unwrap_or_default();
+            let collected = self
+                .delta
+                .collect_owner_shard(shard, owner_id, &nominations)?;
+            out.extend(collected.delta.into_iter().map(|view| (view.pubkey, view)));
+            if let Some(base) = &self.base {
+                for entry in collected.surviving_base {
+                    let view = base.get_at(&entry)?;
+                    out.push((view.pubkey, view));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delta_tombstones(&self) -> Vec<Pubkey> {
+        self.delta.tombstones()
     }
 
     /// Record a reconciled bank-hash mismatch before the feed declares its fatal
@@ -1612,7 +1678,21 @@ mod tests {
         write_base_registry(dir.path(), &[av_name]).unwrap();
         write_bootstrap_meta(dir.path(), 100).unwrap();
 
-        let store = AccountsStore::open(dir.path(), &[]).unwrap();
+        let owner = Pubkey::new_from_array(owner);
+        let store = AccountsStore::open(dir.path(), &[owner]).unwrap();
+        let report = store.converge_owner_indexes(&[owner]).unwrap();
+        assert_eq!(report.owners.len(), 1);
+        assert_eq!(
+            report.owners[0].disposition,
+            owner_index::OwnerIndexDisposition::Built
+        );
+        assert_eq!(report.owners[0].entries, 1500);
+        assert_eq!(store.indexed_accounts_by_owner(&owner).unwrap().len(), 1500);
+        let kept = store.converge_owner_indexes(&[owner]).unwrap();
+        assert_eq!(
+            kept.owners[0].disposition,
+            owner_index::OwnerIndexDisposition::Kept
+        );
         assert_eq!(store.bank_slot(), 100);
         assert_eq!(store.len(), 1500);
         for (pk, lam, _off) in &planned {
@@ -1622,7 +1702,7 @@ mod tests {
                 .expect("base account present");
             assert_eq!(view.modification_slot, 100);
             assert_eq!(view.lamports, *lam);
-            assert_eq!(view.owner.as_array(), &owner);
+            assert_eq!(view.owner, owner);
         }
         // A delta write shadows the base; a delete tombstones it.
         let (pk0, _, _) = planned[0];
@@ -1634,7 +1714,7 @@ mod tests {
                     pubkey: pk0,
                     lamports: 777,
                     rent_epoch: 0,
-                    owner: Pubkey::new_from_array(owner),
+                    owner,
                     executable: false,
                     data: b"shadow",
                 }],
@@ -1646,14 +1726,17 @@ mod tests {
         assert_eq!(view.modification_slot, 101);
         assert_eq!(view.lamports, 777);
         assert_eq!(store.len(), 1500); // overwrote a base account, no net change
+        assert_eq!(store.indexed_accounts_by_owner(&owner).unwrap().len(), 1500);
 
         store.commit_slot(102, &[], &[pk0], None).unwrap();
         assert!(store.get(&pk0).unwrap().is_none());
         assert_eq!(store.delta.index_snapshot(), vec![(pk0.to_bytes(), false)]);
         assert_eq!(store.len(), 1499);
+        assert_eq!(store.indexed_accounts_by_owner(&owner).unwrap().len(), 1499);
         persist(&store);
         drop(store);
-        let store = AccountsStore::open(dir.path(), &[]).unwrap();
+        let store = AccountsStore::open(dir.path(), &[owner]).unwrap();
+        store.converge_owner_indexes(&[owner]).unwrap();
         assert!(store.get(&pk0).unwrap().is_none());
         assert_eq!(store.len(), 1499);
     }
