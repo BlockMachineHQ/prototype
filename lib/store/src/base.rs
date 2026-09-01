@@ -402,6 +402,105 @@ impl Base {
         self.count
     }
 
+    pub(crate) fn build_owner_entries(&self, owners: &[Pubkey]) -> Result<Vec<Vec<IndexEntry>>> {
+        let positions: std::collections::HashMap<[u8; 32], usize> = owners
+            .iter()
+            .enumerate()
+            .map(|(index, owner)| (owner.to_bytes(), index))
+            .collect();
+        let per_shard: Vec<Vec<Vec<IndexEntry>>> = self
+            .shards
+            .par_iter()
+            .map(|shard| {
+                let mut matches = vec![Vec::new(); owners.len()];
+                let entries: &[IndexEntry] = match &shard.mmap {
+                    Some(mmap) => bytemuck::cast_slice(&mmap[..]),
+                    None => return Ok(matches),
+                };
+                for entry in entries {
+                    let append_vec =
+                        self.append_vecs
+                            .get(entry.av_index as usize)
+                            .ok_or_else(|| {
+                                StoreError::Corrupt(format!(
+                                    "base entry av_index {} out of range",
+                                    entry.av_index
+                                ))
+                            })?;
+                    let offset = usize::try_from(entry.offset).map_err(|_| {
+                        StoreError::Corrupt("base entry offset exceeds usize".into())
+                    })?;
+                    if appendvec::lamports_at(&append_vec.mmap, offset).map_err(|reason| {
+                        StoreError::Malformed {
+                            context: "base appendvec lamports",
+                            reason: reason.into(),
+                        }
+                    })? == 0
+                    {
+                        continue;
+                    }
+                    let owner =
+                        appendvec::owner_at(&append_vec.mmap, offset).map_err(|reason| {
+                            StoreError::Malformed {
+                                context: "base appendvec owner",
+                                reason: reason.into(),
+                            }
+                        })?;
+                    if let Some(index) = positions.get(&owner) {
+                        matches[*index].push(*entry);
+                    }
+                }
+                Ok(matches)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut out = vec![Vec::new(); owners.len()];
+        for shard in per_shard {
+            for (owner, mut entries) in shard.into_iter().enumerate() {
+                out[owner].append(&mut entries);
+            }
+        }
+        for entries in &mut out {
+            entries.sort_unstable_by_key(|entry| entry.pubkey);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn get_at(&self, entry: &IndexEntry) -> Result<AccountView> {
+        let append_vec = self
+            .append_vecs
+            .get(entry.av_index as usize)
+            .ok_or_else(|| {
+                StoreError::Corrupt(format!(
+                    "base entry av_index {} out of range",
+                    entry.av_index
+                ))
+            })?;
+        let offset = usize::try_from(entry.offset)
+            .map_err(|_| StoreError::Corrupt("base entry offset exceeds usize".into()))?;
+        let rec = appendvec::parse_at(&append_vec.mmap, offset).map_err(|reason| {
+            StoreError::Malformed {
+                context: "base appendvec",
+                reason: reason.into(),
+            }
+        })?;
+        if rec.pubkey != entry.pubkey {
+            return Err(StoreError::Corrupt(
+                "base index pubkey disagrees with appendvec record".into(),
+            ));
+        }
+        let pubkey = Pubkey::new_from_array(rec.pubkey);
+        Ok(AccountView {
+            pubkey,
+            modification_slot: append_vec.modification_slot,
+            lamports: rec.lamports,
+            rent_epoch: rec.rent_epoch,
+            owner: Pubkey::new_from_array(rec.owner),
+            executable: rec.executable,
+            data: rec.data.to_vec(),
+        })
+    }
+
     pub(crate) fn contains(&self, pubkey: &Pubkey) -> bool {
         let arr = pubkey.as_array();
         self.shards[arr[0] as usize].get(arr).is_some()
