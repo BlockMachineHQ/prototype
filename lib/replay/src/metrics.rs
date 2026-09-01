@@ -198,6 +198,7 @@ pub const OVERLAY_DELTA_OCCUPIED_SLOT_BYTES: &str = "bm_overlay_delta_occupied_s
 pub const OVERLAY_DELTA_ALLOCATIONS: &str = "bm_overlay_delta_allocations_total";
 pub const OVERLAY_DELTA_REUSED_ALLOCATIONS: &str = "bm_overlay_delta_reused_allocations_total";
 pub const OVERLAY_FLUSH_COMMIT_NS: &str = "bm_overlay_flush_commit_ns_total";
+pub const OWNER_INDEX_UPDATE_NS: &str = "bm_owner_index_update_ns_total";
 pub const STORE_DISK_AVAILABLE_BYTES: &str = "bm_store_disk_available_bytes";
 pub const REPLAY_VOTE_TIMESTAMP_NS: &str = "bm_replay_vote_timestamp_ns_total";
 // ---- overlay read path (Phase 0 hot-vs-base split + W2 read-cache effect) ----
@@ -720,6 +721,10 @@ pub fn describe() {
     describe_counter!(
         OVERLAY_FLUSH_COMMIT_NS,
         "Nanoseconds committing flushed slots into the mutable delta; detects storage sliding before backlog explodes"
+    );
+    describe_counter!(
+        OWNER_INDEX_UPDATE_NS,
+        "Nanoseconds resolving configured owner ids for durable account writes"
     );
     describe_gauge!(
         STORE_DISK_AVAILABLE_BYTES,
