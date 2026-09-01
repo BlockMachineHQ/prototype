@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-08-31.
+**Last updated:** 2026-09-01.
 
 ## Current state
 
@@ -15,7 +15,7 @@ behavior is defined by Rust code and tests.
 | Branch | Role | State |
 |---|---|---|
 | `main` | Current Agave 4.2.1 baseline | Promoted from the accepted `v0.1-cleanup @ c2b3a38` base under an explicit early-promotion override. Runtime candidate `69fca45` clean-resumed the D1 checkpoint, added 238 exact matches, and clean-stopped through the corrected operator path. The local gate is green (300 tests), but the 48-hour and remaining correctness gates are not satisfied. |
-| `v0.1-spec-replay` | Active development line | Extends the fanout implementation at `28e1532`. Commit `bec9489` records the tentative Agave observer-bank parity proposal; it is not implementation authorization. The local gate is green (351 tests). |
+| `v0.1-spec-replay` | Active development line | Extends the fanout implementation at `28e1532`. Phase 0 tooling and the Phase 1 block-identity core landed 2026-09-01 (`4900277`…`c97debd`): variant/proof-size conflict classification, matched-window trace tooling, per-FEC-set merkle-root identity, bounded multi-version sibling retention with stalled-primary promotion, and the root-aware feed completion policy. The local gate is green (378 tests); the Phase 1 slice is not yet soaked (both soaks left running untouched — operator rollout decision). |
 
 The operator selected `v0.1-cleanup @ c2b3a38`, rather than `v0.1`, as the
 Agave 4.2.1 migration base. On 2026-08-23 the operator explicitly overrode the
@@ -167,10 +167,10 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | P0-4 | Guarded | Only a successfully published clean-shutdown checkpoint is reusable. Crash, fatal, OOM, interrupted publication, or dirty state requires a fresh snapshot. The corrected stop wrapper passed live checkpoint publication. |
 | P0-5 | Open | Downloaded snapshot identity and account state are trusted rather than cryptographically verified. |
 | P0-6 | Partial | Supported Tower-era transitions are implemented or guarded, but a live generated/restored `1007 -> 1008` transition and clean reopen remain unproved. |
-| P0-7 | Open | Completion trimming can strand a complete block permanently. |
+| P0-7 | Partial | The poisoned-boundary strand is fixed on `v0.1-spec-replay` (`c97debd`): a conflicting version that completes over a stalled primary is promoted, so a short/poisoned `last_index` can no longer strand the slot. Head-sharing later-set versions stay retained-but-incomplete until Phase 2; the slice is not yet soaked. |
 | P0-8 | Fixed | Destructive shred cleanup is confined to an owned, protected window child. |
 | P0-9 | Partial | Major fatal/feed/flush paths are supervised, but not every mandatory receiver, prefilter, sigverify, decode, feed, tip, vote-listener, repair, and flush worker reports typed termination. |
-| P0-10 | Open | Slot-only identity cannot represent conflicting block/FEC versions. The invalid-entry fatal remains unclassified. |
+| P0-10 | Partial | Slot-only identity cannot represent conflicting block/FEC versions. Per-version identity (per-FEC-set merkle roots) and bounded sibling retention landed on `v0.1-spec-replay` (`c97debd`, unsoaked); repair-selection identity and HSF-coupled duplicate handling remain. The invalid-entry fatal is still unclassified. |
 | ALT | Open | A transaction can fail fatally because an address lookup table is absent or inactive. Evidence capture is landed; root cause and causal fix are open. |
 | SLOT-TIME | Validated | Historical 350/300/250/200 ms behavior exact-matched current mainnet across a sustained fresh run and same-store restart. |
 | STOP | Fixed | The supported D1 stop wrapper signals bm directly and verified exit-zero checkpoint publication on the 2026-08-23 resumed leg. |
@@ -179,7 +179,7 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | SHRED-CAPS | Open | Shred intake retains legacy superset receive caps rather than enforcing historical reduced caps. |
 | MEMORY | Open | The design envelope is now the 64-GB-class A1 host, not the earlier 32-GiB target or a hard RSS ceiling. The bounded P1/A1 sample found continuous reclaim on P1 and materially more headroom on A1; stall and shorter-slot acceptance remain open. |
 | D1-STATE | Historical | A clean 531 GiB extraction is closed at slot `441110966`; the separate 2026-08-21 store is terminal/dirty. Both are outside active standing access. |
-| INGRESS | Deadline | Jito ShredStream is scheduled to shut down on 2026-09-05, so later runtime validation needs another available source. |
+| INGRESS | Deadline | Jito ShredStream is scheduled to shut down on 2026-09-05, so later runtime validation needs another available source. Found 2026-09-01: F1 has been delivering A1's feed to the GOSSIP port — `bm_decode_inserted_total=0`; that soak runs entirely off repair — so A1 loses nothing at the shutdown while the misdirection stands unfixed (operator decision). |
 
 The authoritative baseline definitions for P0-1 through P0-10 remain in the
 [implementation-gap audit](docs/reports/2026-07-13-full-implementation-audit.md).
@@ -257,43 +257,51 @@ revisions; they do not make D1 an active runtime host.
   until then.
 - [ ] Execute Phase 0 of the
   [Agave observer-bank parity design](docs/design/agave-observer-bank-parity.md)
-  (2026-08-31 operator decision; starts the next session): validate the
+  (2026-08-31 operator decision): validate the
   deterministic zero-stake no-voting observer profile in pinned Agave
   `3e51643` (fresh Tower file per leg, empirical propagation check), capture
   sibling/duplicate/fork fixtures before the 2026-09-05 Jito ShredStream
   shutdown or from a named post-deadline ingress source, and stand up the
   two-tier differential oracle (algorithm-exact vendored-module tests plus
-  shared fixtures; node-tier transition-exact comparison). Fixture capture
-  is the time-critical leg; no observer-bank runtime architecture begins
-  until the profile and oracle are reliable. Progress 2026-08-31: the
-  raw-capture window ran on P1 and A1 (passive tcpdump, manifests and carve
-  summaries under `/home/bm/phase0-capture/20260831T1450Z/` on each host;
-  see the [session report](docs/reports/2026-08-31-phase0-capture-and-harness.md));
-  the A1 corpus is fully decoded in `decoded/` there — 12.6M gossip vote
-  records carrying the full `(voter, slot, bank hash, root)` state bm's
-  runtime discards, 7.77M ShredId-keyed conflicting-payload candidates
-  (repair-fan-out-dominated, variant classification open), and 249k cluster
-  DuplicateShred proofs (36 distinct historical duplicate slots in leg 1) —
-  with first samples packaged in-repo
-  (`lib/parity/fixtures/captured/`). The algorithm tier is `lib/parity`
-  (three verbatim vendored modules with upstream tests green, documented
-  HSF core-only cut, five differential fixtures green against bm's ports;
-  gate findings in `lib/parity/DEPENDENCIES.md`), carving is
-  `lib/carve`/`bm-parity-decode`, and the node-tier comparator exists in
-  `lib/parity::trace` with bm's linear baseline extracted (8,697 slots,
-  zero discontinuities over the capture window). The observer profile on
-  the borrowed host (`sahil`, upstream 4.2.1 `--no-voting`) has proven
-  leader-schedule absence and clean-exit tower non-persistence
-  ([profile report](docs/reports/2026-08-31-observer-profile-validation.md));
-  its leg-2 file-logged restart completed the 456k-slot storage rebuild and
-  then **died hard at 90% of accounts-index generation** (no log line;
-  OOM-killer signature on the 64-GB host — unproven, kernel logs
-  unreadable), with a leg-3 retry running unattended and the poller/file
-  log collecting. If the retry dies at the same point, the observer
-  profile's restart path does not fit a 64-GB-class host with Yellowstone
-  loaded — an operator constraint for the matched-window runs. Remaining:
-  leg-3 transition-trace analysis, conflict classification
-  (variant/proof-size aware), and matched-window node-tier runs.
+  shared fixtures; node-tier transition-exact comparison). Progress
+  2026-08-31: raw captures on P1 and A1 (manifests and carve summaries
+  under `/home/bm/phase0-capture/20260831T1450Z/`; [session
+  report](docs/reports/2026-08-31-phase0-capture-and-harness.md)), the A1
+  corpus decoded, the algorithm tier (`lib/parity`) green, and the
+  observer profile's leader-schedule absence plus tower non-persistence
+  proven ([profile
+  report](docs/reports/2026-08-31-observer-profile-validation.md)).
+  Progress 2026-09-01 ([completion
+  report](docs/reports/2026-09-01-phase0-classification-and-node-tier.md)):
+  the A1 corpus is direction- and variant-aware classified
+  (`decoded-classified/`) — **zero data-shred identities with more than
+  one chained merkle root** (every digest conflict is same-block transport
+  re-serialization; the only genuine duplicate-slot evidence is the
+  cluster's own 447k DuplicateShred proofs over 36 slots), the true
+  inbound vote corpus is 2.38M records (the 12.6M reading was mostly A1's
+  own outbound echoes), and the capture exposed **F1 delivering A1's feed
+  to the gossip port** with `bm_decode_inserted_total=0` — the A1 soak
+  replays entirely off repair. Leg-3 was stopped by operator decision and
+  leg-4 (Yellowstone removed) **OOM-died at the same ~91% of
+  accounts-index generation — kernel `oom_kill 2` recorded, cgroup limits
+  ruled out — so a fresh-snapshot observer restart does not fit a 64-GB
+  host**; the strict pinned-observer matched window is blocked on an
+  operator host decision. A 33-minute matched window against the public
+  mainnet RPC validated the node-tier harness end to end: bm replayed
+  every reference-observed slot, 6,327 transitions with zero
+  discontinuities, gate lag median 7 slots (3-19). Phase 0 acceptance
+  remains operator review gate 1.
+- [ ] Execute Phase 1 (block identity and multi-version survival) on the
+  current 52%-gate runtime (2026-08-31 sequencing decision). Core landed
+  2026-09-01 at `c97debd`: per-FEC-set merkle-root identity through
+  parse/window/completion, bounded sibling retention replacing the
+  first-wins drop (data and coding), stalled-primary promotion (P0-7
+  core), and the root-aware feed policy (sibling evidence instead of the
+  ambiguous-parent fatal; one-version-two-parents corruption still
+  halts). Recorded remainder: dead/skip determination and repair
+  exclusion off the 52% latch onto duplicate-confirmed and popularity
+  evidence (needs vendored HSF state), sibling FEC recovery and
+  head-sharing versions, and the soak rollout (operator decision).
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies

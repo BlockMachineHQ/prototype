@@ -10,6 +10,45 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-09-01
+
+- **Landed the Phase 1 block-identity core on the 52%-gate runtime** —
+  per-FEC-set merkle-root identity through parse/window/completion
+  (`SlotComplete` carries the completed version's set-0 root), bounded
+  sibling retention replacing the first-wins drop (4 versions / 8 MiB per
+  slot, counted evictions; coding shreds can no longer pollute a primary
+  Reed-Solomon set), promotion of a completed sibling over a stalled
+  primary (the P0-7 poisoned-boundary strand fix), and the root-aware
+  feed policy: a differing set-0 root is sibling evidence
+  (`bm_replay_sibling_completions_total`), never a halt;
+  one-version-two-parents corruption still halts. Window sibling
+  observability (`bm_shred_sibling_*`). Gate green, 378 tests; commits
+  `4f877da`→`c97debd`; recorded remainder (repair exclusion off the
+  latch, sibling FEC recovery, head-sharing versions) and the soak
+  rollout are open (commits `4900277`→`c97debd`) →
+  [design](docs/design/agave-observer-bank-parity.md).
+- **Closed the Phase 0 remainder: classified the A1 corpus, exposed the
+  F1 misdirection, and validated the matched-window harness** —
+  direction-/variant-aware `bm-parity-decode` (`--host-ip`) re-decoded
+  the four A1 legs: zero data-shred identities with >1 chained merkle
+  root (all 12.65M digest conflicts are same-block transport
+  re-serialization — 181k many-version identities vs 116 two-version in
+  `seg`; the only genuine duplicate-slot evidence is the cluster's own
+  447k DuplicateShred proofs over 36 slots), the true inbound vote
+  corpus is 2.38M records, and `misdirected_shreds`=20.7M with live
+  `bm_decode_inserted_total=0` proves **F1 delivers A1's feed to the
+  gossip port and the A1 soak replays entirely off repair**. Observer
+  leg-4 (Yellowstone removed per operator) OOM-died at the same ~91% of
+  accounts-index generation as leg-2 — kernel `oom_kill 2`, no cgroup
+  limit — a fresh-snapshot observer restart does not fit a 64-GB host
+  (operator host decision pending). A 33-minute matched window against
+  the public mainnet RPC ran the node-tier harness end to end: bm
+  replayed every reference-observed slot, 6,327 transitions, zero
+  discontinuities, gate lag median 7 slots (3-19). New tools:
+  `bm-parity-trace`, `lib/parity::conflict`; classified samples in
+  `lib/parity/fixtures/captured/` →
+  [report](docs/reports/2026-09-01-phase0-classification-and-node-tier.md).
+
 ## 2026-08-31
 
 - **Carved the Phase 0 captures and stood up the node-tier trace tools** —

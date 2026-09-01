@@ -1,9 +1,13 @@
 # Observer-profile validation on the reference host (sahil)
 
-> Status: leg-2 restart in progress at authoring time; evidence sections
-> below are updated as the leg completes. This is the gate-1 evidence
-> document for the deterministic zero-stake no-voting observer profile
-> (docs/design/agave-observer-bank-parity.md, "Parity contract").
+> Status: **restart path closed by evidence** — leg-3 (Yellowstone loaded)
+> and leg-4 (Yellowstone removed by operator decision) were both
+> hard-killed at ~90% of accounts-index generation; the kernel's
+> `memory.events` for the user slice records `oom_kill 2` (leg-2 + leg-4),
+> proving the OOM-killer cause and ruling out Yellowstone. See item 6.
+> This is the gate-1 evidence document for the deterministic zero-stake
+> no-voting observer profile (docs/design/agave-observer-bank-parity.md,
+> "Parity contract").
 
 ## Host and binary
 
@@ -61,14 +65,40 @@
    (and an independent data point for the design's memory-envelope gate).
 5. **No Alpenglow crossing.** The pinned source asserts pre-Alpenglow in
    `handle_votable_bank`; no such failure appeared in any leg.
+6. **The restart path is OOM-closed on 64 GB, Yellowstone-independent
+   (2026-09-01).** Leg-3 (same launcher, Yellowstone still loaded) was
+   stopped by operator decision at 21:46Z during storage rebuild
+   (247k/456k slots; log preserved as
+   `~/observer/leg3-partial-20260831T2146Z.log`). Leg-4 relaunched 21:49Z
+   **without the geyser plugin** (launcher `run-agave-leg4.sh`, log
+   `leg4.log`): fresh full-snapshot download (~120 GB), storage rebuild
+   completed (445,318 storages, 0 collisions), then accounts-index
+   generation died silently at **407,093/445,318 (~91.4%) at 02:56:31Z**
+   — the same phase and progress band as leg-2's 417,293/456,072. Host
+   memory at the next sample: ~60 GB free, RSS gone. Decisive evidence:
+   `/sys/fs/cgroup/user.slice/user-1001.slice/memory.events` shows
+   `oom_kill 2` (the two legs), while every user-level `memory.max` is
+   `max` (no cgroup limit) — the kills were global kernel OOM decisions
+   during index generation, not Yellowstone memory and not a cgroup
+   ceiling. Kernel logs remain unreadable for this user; the cgroup
+   counter is the authoritative record. Consequence: a fresh-snapshot
+   restart of this observer profile does not fit a 64-GB-class host —
+   the matched-window reference needs an operator decision (larger host,
+   a pre-built ledger leg that never restarts, or a smaller/incremental
+   snapshot path). Recorded against design open gate 1.
 
 ## Artifacts
 
 - `~/observer/slot_transitions.ndjson` — 250 ms poller trace (processed /
-  confirmed / finalized), covering the restart gap.
+  confirmed / finalized). NOTE: the file was truncated at the leg-2
+  launcher (it begins 15:35:49Z); leg-1 rows covering the morning window
+  are lost.
 - `~/observer/leg2.log` — file-logged leg-2/leg-3 (snapshot fetch, rebuild,
   and the replay-phase evidence once it starts);
-  `~/observer/leg2-died-at-index-417k.log` preserves the leg-2 hard kill.
+  `~/observer/leg2-died-at-index-417k.log` preserves the leg-2 hard kill;
+  `~/observer/leg4.log` and `run-agave-leg4.sh` preserve leg-4 (no
+  Yellowstone); `~/observer/leg3-partial-20260831T2146Z.log` preserves the
+  operator-stopped leg-3.
 - `~/observer/run-agave-leg2.sh` — leg-2 launcher (provenance).
 - Trace tooling: `lib/parity::trace` (poller normalization, `bank frozen`
   parsing, sequence diff).
