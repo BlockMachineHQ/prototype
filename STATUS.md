@@ -139,9 +139,23 @@ bar before `main` can be called fully gated.
    on P1 at `/home/bm/fatal-evidence/20260831-alt-slot443139151/`);
    physical-absence versus inactivity classification and any causal fix
    remain.
-4. [ ] **Diagnose the zero-subtree-stake confirmation stall.** Explain why child
-   `438454330` retained zero stake for 12,040 seconds and preserve the accepted
-   and rejected vote-weight trail before assigning causality.
+4. [ ] **Diagnose the zero-subtree-stake confirmation stall.** Classified
+    at the mechanism level 2026-09-01
+    ([evidence report](docs/reports/2026-09-01-blocker4-stall-evidence.md)):
+    the P1 `22e48a4` fresh-snapshot run wedged at child `443212937` because
+    its backfilled frontier arrived 53 minutes after the cluster confirmed
+    that slot — the gossip-vote supply was structurally empty (all live
+    votes out-of-window during catch-up; the confirming votes gone from
+    CRDS), the in-block vote chain was cut by a window gap at exactly 938,
+    and the designed harvest heal never lifted the subtree despite the
+    window later completing the region with byte-exact majority versions
+    (proven against finalized RPC blocks — a wrong-version/duplicate-slot
+    cause is refuted). Remaining: an instrumented repro of the
+    harvest-path gating failure; fix direction is the observer-bank vote
+    machinery plus P0-2. The run itself died 09:14Z Sep 1 when a
+    session-started build triggered the OOM killer on the 32-GB host
+    (recorded lesson: no builds on a bm host while its run is live); its
+    store is terminal-dirty and the dead-run window is preserved on P1.
 5. [ ] **Prove the 64-GB-class memory envelope under stalls and shorter slots.**
    Bound protected Zone-H and future observer-bank memory during an indefinite
    confirmation/root stall, preserve read-cache headroom, and prove recovery

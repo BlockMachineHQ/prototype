@@ -12,6 +12,20 @@ commit can be pinned.
 
 ## 2026-09-01
 
+- **Classified blocker 4's zero-subtree-stake stall at the mechanism
+  level** — the wedged P1 fresh-snapshot run was caught live, its vote
+  trail captured, and its dead-run window decoded byte-level: P1's window
+  held the cluster's exact majority versions (three spilled slots match
+  finalized RPC blocks on parent/tx-count/signature), the cluster
+  confirmed the wedge slot 53 minutes before P1's backfilled frontier
+  arrived (gossip votes structurally unavailable; in-block chain cut by a
+  gap at the exact child), and the designed harvest heal failed to lift
+  the subtree for 14 h — the remaining repro target. The run's 09:14Z
+  death was a session build triggering the OOM killer (lesson recorded);
+  F1's A1 feed fix was verified live (`bm_decode_inserted_total`
+  0→climbing on the unmodified soak) →
+  [report](docs/reports/2026-09-01-blocker4-stall-evidence.md).
+
 - **Landed the Phase 1 block-identity core on the 52%-gate runtime** —
   per-FEC-set merkle-root identity through parse/window/completion
   (`SlotComplete` carries the completed version's set-0 root), bounded
