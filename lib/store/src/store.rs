@@ -1336,6 +1336,77 @@ mod tests {
     }
 
     #[test]
+    fn indexed_owner_matches_point_lookup_oracle_under_churn() {
+        let dir = tempdir().unwrap();
+        let owner_p = Pubkey::new_from_array([1u8; 32]);
+        let owner_q = Pubkey::new_from_array([2u8; 32]);
+        let unindexed = Pubkey::new_from_array([3u8; 32]);
+        let store = AccountsStore::open(dir.path(), &[owner_p, owner_q]).unwrap();
+        store.converge_owner_indexes(&[owner_p, owner_q]).unwrap();
+        let keys: Vec<_> = (0..64u8)
+            .map(|value| {
+                let mut bytes = [0u8; 32];
+                bytes[0] = value;
+                bytes[31] = value.wrapping_mul(17);
+                Pubkey::new_from_array(bytes)
+            })
+            .collect();
+        let owners = [owner_p, owner_q, unindexed];
+        let mut state = 0x1234_5678u64;
+        for slot in 1..=512u64 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let key = keys[(state as usize) % keys.len()];
+            if state % 5 == 0 {
+                store.commit_slot(slot, &[], &[key], None).unwrap();
+            } else {
+                let owner = owners[((state >> 8) as usize) % owners.len()];
+                let data = state.to_le_bytes();
+                store
+                    .commit_slot(
+                        slot,
+                        &[AccountWrite {
+                            pubkey: key,
+                            lamports: state | 1,
+                            rent_epoch: state >> 32,
+                            owner,
+                            executable: state & 1 != 0,
+                            data: &data,
+                        }],
+                        &[],
+                        None,
+                    )
+                    .unwrap();
+            }
+        }
+
+        let mut expected = Vec::new();
+        for key in &keys {
+            if store
+                .get(key)
+                .unwrap()
+                .is_some_and(|view| view.owner == owner_p && view.lamports > 0)
+            {
+                expected.push(*key);
+            }
+        }
+        expected.sort_unstable();
+        let mut actual: Vec<_> = store
+            .indexed_accounts_by_owner(&owner_p)
+            .unwrap()
+            .into_iter()
+            .map(|(pubkey, _)| pubkey)
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        assert!(matches!(
+            store.indexed_accounts_by_owner(&unindexed),
+            Err(StoreError::UnindexedOwner { .. })
+        ));
+    }
+
+    #[test]
     fn get_missing_returns_none() {
         let dir = tempdir().unwrap();
         let store = AccountsStore::open(dir.path(), &[]).unwrap();
@@ -1680,19 +1751,68 @@ mod tests {
         write_bootstrap_meta(dir.path(), 100).unwrap();
 
         let owner = Pubkey::new_from_array(owner);
-        let store = AccountsStore::open(dir.path(), &[owner]).unwrap();
-        let report = store.converge_owner_indexes(&[owner]).unwrap();
-        assert_eq!(report.owners.len(), 1);
+        let empty_owner = Pubkey::new_from_array([8u8; 32]);
+        let owners = [owner, empty_owner];
+        let store = AccountsStore::open(dir.path(), &owners).unwrap();
+        let report = store.converge_owner_indexes(&owners).unwrap();
+        assert_eq!(report.owners.len(), 2);
+        let populated = report
+            .owners
+            .iter()
+            .find(|report| report.owner == owner)
+            .unwrap();
         assert_eq!(
-            report.owners[0].disposition,
+            populated.disposition,
             owner_index::OwnerIndexDisposition::Built
         );
-        assert_eq!(report.owners[0].entries, 1500);
-        assert_eq!(store.indexed_accounts_by_owner(&owner).unwrap().len(), 1500);
-        let kept = store.converge_owner_indexes(&[owner]).unwrap();
+        assert_eq!(populated.entries, 1500);
         assert_eq!(
-            kept.owners[0].disposition,
-            owner_index::OwnerIndexDisposition::Kept
+            report
+                .owners
+                .iter()
+                .find(|report| report.owner == empty_owner)
+                .unwrap()
+                .entries,
+            0
+        );
+        assert_eq!(store.indexed_accounts_by_owner(&owner).unwrap().len(), 1500);
+        assert!(
+            store
+                .indexed_accounts_by_owner(&empty_owner)
+                .unwrap()
+                .is_empty()
+        );
+
+        let owner_dir = dir.path().join("owner_index");
+        fs::write(owner_dir.join("stray.idx"), b"stray").unwrap();
+        fs::write(owner_dir.join("abandoned.idx.tmp"), b"tmp").unwrap();
+        let populated_path = fs::read_dir(&owner_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension().is_some_and(|ext| ext == "idx")
+                    && fs::metadata(path).unwrap().len() > 132
+            })
+            .unwrap();
+        let mut corrupt = fs::read(&populated_path).unwrap();
+        corrupt[132] ^= 1;
+        fs::write(&populated_path, corrupt).unwrap();
+        let healed = store.converge_owner_indexes(&owners).unwrap();
+        assert_eq!(healed.pruned, 2);
+        assert_eq!(
+            healed
+                .owners
+                .iter()
+                .find(|report| report.owner == owner)
+                .unwrap()
+                .disposition,
+            owner_index::OwnerIndexDisposition::Built
+        );
+        let kept = store.converge_owner_indexes(&owners).unwrap();
+        assert!(
+            kept.owners
+                .iter()
+                .all(|report| report.disposition == owner_index::OwnerIndexDisposition::Kept)
         );
         assert_eq!(store.bank_slot(), 100);
         assert_eq!(store.len(), 1500);
@@ -1736,8 +1856,8 @@ mod tests {
         assert_eq!(store.indexed_accounts_by_owner(&owner).unwrap().len(), 1499);
         persist(&store);
         drop(store);
-        let store = AccountsStore::open(dir.path(), &[owner]).unwrap();
-        store.converge_owner_indexes(&[owner]).unwrap();
+        let store = AccountsStore::open(dir.path(), &owners).unwrap();
+        store.converge_owner_indexes(&owners).unwrap();
         assert!(store.get(&pk0).unwrap().is_none());
         assert_eq!(store.len(), 1499);
     }
