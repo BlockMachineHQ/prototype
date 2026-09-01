@@ -955,9 +955,8 @@ impl Delta {
                 let shard = shard.read().unwrap();
                 shard
                     .iter()
-                    .filter_map(|(pubkey, loc)| {
-                        matches!(loc, Loc::Tomb).then(|| Pubkey::new_from_array(*pubkey))
-                    })
+                    .filter(|(_, loc)| matches!(loc, Loc::Tomb))
+                    .map(|(pubkey, _)| Pubkey::new_from_array(*pubkey))
                     .collect::<Vec<_>>()
             })
             .collect()
