@@ -1332,7 +1332,7 @@ mod tests {
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
             let key = keys[(state as usize) % keys.len()];
-            if state % 5 == 0 {
+            if state.is_multiple_of(5) {
                 store.commit_slot(slot, &[], &[key], None).unwrap();
             } else {
                 let owner = owners[((state >> 8) as usize) % owners.len()];
