@@ -493,6 +493,20 @@ impl ShredWindow {
         self.inner.lock().unwrap().incomplete_above_root.len() as u64
     }
 
+    /// The parent slot of a COMPLETE, untaken slot still held by the window —
+    /// the recovery source for a feed-side completion-map hole (blocker 4:
+    /// a slot evicted from the feed's map loses its fork-choice edge even
+    /// though the window still holds it complete). `None` when the slot is
+    /// absent, incomplete, or carries no parent yet.
+    pub fn completed_slot_parent(&self, slot: Slot) -> Option<Slot> {
+        let inner = self.inner.lock().unwrap();
+        let meta = inner.slots.get(&slot)?;
+        if !meta.is_complete() {
+            return None;
+        }
+        meta.parent_slot
+    }
+
     /// Sibling-version observability (Phase 1 / P0-10): cumulative counters
     /// and the live byte gauge for conflicting block versions retained by
     /// the window.
@@ -2484,6 +2498,55 @@ mod tests {
         let slots: Vec<_> = targets.iter().map(|t| t.slot).collect();
         // 101 (probe, just above root) then 105 then 140 — strictly ascending.
         assert_eq!(slots, vec![101, 105, 140]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn completed_slot_parent_reports_only_complete_untaken_slots() {
+        let dir = temp_dir();
+        let (window, complete_data, _) = test_window_with_shreds(&dir, 20, 19, true, 0);
+        let (_, partial_data, _) = build_shreds(21, 20, false, 0);
+        for shred in &complete_data {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        window.insert_payload(partial_data[0].payload()).unwrap();
+        assert_eq!(window.completed_slot_parent(20), Some(19));
+        // Partially received: no parent available via the recovery path.
+        assert_eq!(window.completed_slot_parent(21), None);
+        // Absent slot.
+        assert_eq!(window.completed_slot_parent(22), None);
+        // Taken slots leave the window.
+        window.take_slot(20).unwrap().unwrap();
+        assert_eq!(window.completed_slot_parent(20), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The 2026-09-01 blocker-4 wedge shape: the child directly above the
+    /// frontier is complete, the NEXT slot never received a single shred
+    /// (no window meta), and the only known-incomplete slots sit far away
+    /// at the live tip. The probe must discover the meta-less gap slot.
+    #[test]
+    fn repair_targets_probe_discovers_metaless_gap_above_frontier_child() {
+        let dir = temp_dir();
+        // Root 565; child 566 complete; 567 has NO shreds at all; 568
+        // complete; the only incomplete slot is far away at 443_000_000.
+        let window = ShredWindow::open(&dir, ram_only(8192), 565).unwrap();
+        for slot in [566u64, 568] {
+            let (_, data, _) = build_shreds(slot, slot - 1, true, 0);
+            for shred in &data {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+        }
+        let (_, far, _) = build_shreds(443_000_000, 442_999_999, false, 0);
+        window.insert_payload(far[0].payload()).unwrap();
+
+        let targets = window.repair_targets(2, 16, 4, &[565u64]);
+        let slots: Vec<_> = targets.iter().map(|t| t.slot).collect();
+        assert_eq!(
+            slots.first(),
+            Some(&567),
+            "the meta-less gap directly above the frontier child must be probed first: {slots:?}"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

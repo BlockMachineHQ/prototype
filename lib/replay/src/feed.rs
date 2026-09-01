@@ -77,7 +77,19 @@ const LOG_CADENCE: Duration = Duration::from_secs(10);
 /// seed gap that gates parent-contiguous progress. 8192 covers a long download
 /// with margin; only a replay that falls permanently behind real-time (a
 /// separate go/no-go failure) would exceed it.
-const MAX_BUFFERED_SLOTS: usize = 8192;
+/// Feed-side completion map bound. The map mirrors the shred window's span
+/// above the replay root (one `(slot, parent)` pair per completed slot, a few
+/// dozen bytes each) and MUST be large enough to hold every completion of a
+/// catch-up: completions are single-shot (the window signals a slot once), so
+/// an evicted entry's fork-choice edge and vote harvest are lost permanently —
+/// the 2026-09-01 blocker-4 wedge class (99 evictions during a burst left
+/// `443467567` a permanent hole; descendant weights dead-ended at the orphaned
+/// parent and the gate starved with the slot complete on disk and invisible to
+/// repair). Sized far above any real window span (57k slots observed on a
+/// ~56k-slot catch-up; a multi-day stall might reach a few hundred thousand)
+/// while keeping the worst-case map at a few tens of MB. Eviction of the
+/// HIGHEST slots remains the last-resort backstop, not a routine event.
+const MAX_BUFFERED_SLOTS: usize = 1 << 19;
 const REPLAY_VERIFY_THREADS: usize = 4;
 /// Cores held back from the auto-sized `bmReplayExec` pool for gossip / shred
 /// ingest / repair / the verify pool, so parallel execution doesn't starve them.
@@ -387,11 +399,26 @@ impl HarvestState {
         &mut self,
         frontier: Slot,
         window: &ShredWindow,
-        slots: &BTreeMap<Slot, Slot>,
+        slots: &mut BTreeMap<Slot, Slot>,
         fork_choice: &Mutex<ForkChoice>,
         bridge: &Bridge,
     ) -> u64 {
         let hi = frontier.saturating_add(HARVEST_WINDOW);
+        // Blocker-4 self-heal: a completion-map hole (an entry lost to a past
+        // eviction — completions are single-shot) permanently orphans the tree
+        // above it and starves the gate while the window still holds the slot
+        // complete. Pull each in-window gap's parent back from the window so
+        // the relink below re-inserts the edge. Bounded to the 128-slot
+        // harvest window per pass.
+        for slot in frontier.saturating_add(1)..=hi {
+            if slots.contains_key(&slot) {
+                continue;
+            }
+            if let Some(parent) = window.completed_slot_parent(slot) {
+                tracing::info!(slot, parent, "healed completion-map hole from window state");
+                slots.insert(slot, parent);
+            }
+        }
         let window_slots: Vec<(Slot, Slot)> = slots
             .range(frontier.saturating_add(1)..=hi)
             .map(|(&slot, &parent)| (slot, parent))
@@ -3907,6 +3934,71 @@ mod tests {
 
     fn bridge_for_tests() -> Arc<Bridge> {
         Bridge::new()
+    }
+
+    /// Blocker-4 regression: a completion evicted from the feed's map (the
+    /// single-shot completion channel never re-delivers) leaves the window
+    /// still holding the slot complete. The harvest pass must pull the hole's
+    /// parent back from window state and relink the fork-choice edge so
+    /// descendant weights reach the frontier's child again.
+    #[test]
+    fn harvest_pass_heals_completion_map_hole_from_window_state() {
+        use solana_entry::entry::Entry;
+        use solana_hash::Hash;
+        use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+
+        let dir = std::env::temp_dir().join(format!("bm-heal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let window = bm_shred::ShredWindow::open(
+            &dir,
+            bm_shred::WindowConfig {
+                ram_slots: 4096,
+                ram_bytes: 0,
+            },
+            565,
+        )
+        .unwrap();
+        let keypair = solana_keypair::Keypair::new();
+        for (slot, parent) in [(566u64, 565u64), (567, 566), (568, 567)] {
+            let shredder = Shredder::new(slot, parent, 0, 0).unwrap();
+            let entries = vec![Entry::new(&Hash::default(), slot, Vec::new())];
+            let (data, _) = shredder.entries_to_merkle_shreds_for_tests(
+                &keypair,
+                &entries,
+                true,
+                Hash::default(),
+                0,
+                0,
+                &ReedSolomonCache::default(),
+                &mut ProcessShredsStats::default(),
+            );
+            for shred in &data {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+        }
+
+        // The feed map lost 567 (a past eviction): only 566 and 568 remain.
+        let mut slots = std::collections::BTreeMap::from([(566u64, 565u64), (568, 567)]);
+        let mut stakes = std::collections::HashMap::new();
+        let voter = solana_keypair::Keypair::new().pubkey();
+        stakes.insert(voter, 100);
+        let fork_choice = std::sync::Mutex::new(bm_shred::ForkChoice::new(565, stakes, 100));
+        let bridge = bridge_for_tests();
+        let mut harvest = HarvestState::new(window.clone());
+        harvest.run_or_request(565, &window, &mut slots, &fork_choice, &bridge);
+
+        // The hole is healed from window state and the edge relinked: 568's
+        // subtree weight now propagates through 567 down to the frontier's
+        // child 566 (zero only because no votes were cast — the structural
+        // dead-end is what mattered).
+        assert_eq!(slots.get(&567), Some(&566), "hole healed from window state");
+        {
+            let fc = fork_choice.lock().unwrap();
+            assert!(fc.contains_slot(567), "edge re-inserted into fork choice");
+        }
+        drop(harvest);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1260,6 +1260,7 @@ dependencies = [
  "solana-last-restart-slot",
  "solana-lattice-hash",
  "solana-leader-schedule",
+ "solana-ledger",
  "solana-loader-v3-interface",
  "solana-message",
  "solana-nonce",
