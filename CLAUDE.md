@@ -107,6 +107,7 @@ and patches must not change as a side effect of another task.
 | Replay scheduling and execution | `lib/replay/src/feed.rs`, `driver.rs`, `scheduler.rs` |
 | Bank hash and vote oracle | `lib/replay/src/bankhash.rs`, `oracle.rs` |
 | Persistence/restart contract | `lib/store/src/store.rs`, `bin/bm/src/main.rs` |
+| GPA owner identity, base indexes, convergence, and seeding | `lib/store/src/owner_index.rs`, `delta.rs`, `store.rs`, `bin/bm/src/main.rs` |
 | Snapshot discovery/extract | `lib/snapshot/src/`, `bin/bm/src/main.rs` |
 | Shred/FEC/window/completion and repair | `lib/shred/src/window.rs`, `decode.rs`, `repair.rs` |
 | Epoch transitions/artifacts | `lib/replay/src/driver.rs`, `bin/bm/src/epoch_source.rs` |
