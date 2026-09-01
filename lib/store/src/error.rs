@@ -42,6 +42,10 @@ pub enum StoreError {
     Locked { dir: std::path::PathBuf },
     #[error("configured owner set has {count} entries; maximum is 65535")]
     TooManyOwners { count: usize },
+    #[error("owner {owner} is not in the configured GPA index set")]
+    UnindexedOwner { owner: solana_pubkey::Pubkey },
+    #[error("owner indexes have not converged for this store open")]
+    OwnerIndexesNotReady,
 }
 
 impl From<bincode::Error> for StoreError {

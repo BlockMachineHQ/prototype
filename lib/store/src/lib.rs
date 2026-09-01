@@ -20,10 +20,12 @@ mod base;
 mod delta;
 mod encode;
 mod error;
+mod owner_index;
 mod store;
 
 pub use base::{BaseRecord, IndexEntry};
 pub use error::{Result, StoreError};
+pub use owner_index::{ConvergeReport, OwnerIndexDisposition, OwnerIndexReport};
 pub use store::{
     AccountLocation, AccountView, AccountWrite, AccountsStore, Checkpoint, DeltaAccountIndexEntry,
     DeltaTierStats, accounts_dir, write_base_registry, write_base_shard_index,
