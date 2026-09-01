@@ -82,7 +82,7 @@ use bm_snapshot::manifest::{
     EpochScheduleSeed, FeeRateGovernorSeed, InflationSeed, LiveStakesSeed, ManifestSeed,
     TimingSeed,
 };
-use bm_store::IndexEntry;
+use bm_store::{AccountsStore, IndexEntry};
 use solana_account::{Account, AccountSharedData, ReadableAccount, WritableAccount};
 use solana_clock::{Clock, Epoch, Slot};
 use solana_entry::entry::Entry;
@@ -1177,11 +1177,14 @@ fn run_leg(
     reference: Option<&LegReport>,
     exec_threads: usize,
 ) -> LegReport {
-    let store = Arc::new(
-        bm_snapshot::open_store(extract_dir)
-            .unwrap()
-            .expect("fixture store must be reusable"),
-    );
+    let probe = bm_snapshot::open_store(extract_dir)
+        .unwrap()
+        .expect("fixture store must be reusable");
+    drop(probe);
+    let owners = [solana_sdk_ids::stake::id(), solana_sdk_ids::vote::id()];
+    let store = AccountsStore::open(&extract_dir.join("db"), &owners).unwrap();
+    store.converge_owner_indexes(&owners).unwrap();
+    let store = Arc::new(store);
     let bank_slot = store.bank_slot();
     assert_ne!(bank_slot, 0, "fixture store must open populated");
     let duplicate = if bank_slot == SNAPSHOT_SLOT {
@@ -1216,6 +1219,7 @@ fn run_leg(
         bank_slot,
         0, // read cache disabled
         None,
+        true,
     )
     .unwrap();
     assert_eq!(

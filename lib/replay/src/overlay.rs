@@ -875,40 +875,6 @@ impl OverlayStore {
         self.inner.get_with_location_impl(pubkey)
     }
 
-    /// Every account currently resolvable through the overlay whose owner is one
-    /// of `owners`: the hot write buffer shadows the base store (max-slot wins,
-    /// hot deletes excluded). A full walk — used once per epoch by the
-    /// epoch-boundary reward + stakes recompute to enumerate stake / vote
-    /// accounts, never on the hot path. Runs on the feed thread between slots, so
-    /// no stage_commit races it.
-    pub fn accounts_by_owner(
-        &self,
-        owners: &[Pubkey],
-    ) -> StoreResult<Vec<(Pubkey, AccountSharedData)>> {
-        let owners_set: HashSet<Pubkey> = owners.iter().copied().collect();
-        let mut seen: HashSet<Pubkey> = HashSet::new();
-        let mut out: Vec<(Pubkey, AccountSharedData)> = Vec::new();
-        {
-            let hot = self.inner.writes.read().unwrap();
-            for (pk, entry) in hot.entries.iter() {
-                seen.insert(*pk);
-                if let HotEntry::Account(acct) = entry
-                    && owners_set.contains(acct.account.owner())
-                {
-                    out.push((*pk, acct.account.clone()));
-                }
-                // HotEntry::Deleted → seen (shadows base), excluded.
-            }
-        }
-        for (pk, view) in self.inner.base.accounts_by_owner(owners)? {
-            if seen.contains(&pk) {
-                continue;
-            }
-            out.push((pk, account_from_view(view).account));
-        }
-        Ok(out)
-    }
-
     /// Swap the read-path counters to 0 and return the delta since the last
     /// call. Emitted at the feed's log cadence (not per read) so the hot path
     /// stays an atomic add. See [`ReadStats`].

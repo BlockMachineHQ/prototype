@@ -155,6 +155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         replay_exec_threads,
         read_cache_bytes,
         gpa_index,
+        gpa_seed_cross_check,
         leader_window_behind,
         leader_window_ahead,
         metrics_bind,
@@ -438,6 +439,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         bank_slot,
         read_cache_bytes,
         spool.as_ref().map(|spool| &spool.epoch_stake_catalog),
+        gpa_seed_cross_check,
     )?;
 
     // ---- Bridge: the API plugins' single substrate surface.
@@ -1263,6 +1265,7 @@ fn init_replay(
     bank_slot: Slot,
     read_cache_bytes: usize,
     spool_catalog: Option<&bm_shred::EpochStakeCatalog>,
+    gpa_seed_cross_check: bool,
 ) -> Result<ReplayInit, Box<dyn std::error::Error + Send + Sync>> {
     let bootstrap = bm_snapshot::load_bootstrap_status_cache(
         extract_dir,
@@ -1680,9 +1683,58 @@ fn init_replay(
         )
         .into());
     }
-    let durable_stake_delta = store
-        .delta_accounts()
-        .map_err(|error| format!("scan durable stake-cache delta: {error}"))?;
+    let durable_stake_delta = {
+        let owners = [solana_sdk_ids::stake::id(), solana_sdk_ids::vote::id()];
+        let mut live = Vec::new();
+        for owner in owners {
+            live.extend(store.indexed_accounts_by_owner(&owner).map_err(|error| {
+                format!("scan indexed durable stake-cache owner {owner}: {error}")
+            })?);
+        }
+        let tombstones = store.delta_tombstones();
+        if gpa_seed_cross_check {
+            let legacy_live = store
+                .accounts_by_owner(&owners)
+                .map_err(|error| format!("cross-check legacy stake-cache owner scan: {error}"))?;
+            let legacy_delta = store
+                .delta_accounts()
+                .map_err(|error| format!("cross-check legacy stake-cache delta scan: {error}"))?;
+            let account_map = |accounts: Vec<(Pubkey, AccountView)>| {
+                accounts
+                    .into_iter()
+                    .map(|(pubkey, view)| {
+                        (
+                            pubkey,
+                            (
+                                view.modification_slot,
+                                view.lamports,
+                                view.rent_epoch,
+                                view.owner,
+                                view.executable,
+                                view.data,
+                            ),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            };
+            if account_map(live.clone()) != account_map(legacy_live) {
+                return Err("GPA stake-cache live-member cross-check failed".into());
+            }
+            let indexed_tombstones: std::collections::BTreeSet<_> =
+                tombstones.iter().copied().collect();
+            let legacy_tombstones: std::collections::BTreeSet<_> =
+                legacy_delta.tombstones.into_iter().collect();
+            if indexed_tombstones != legacy_tombstones {
+                return Err("GPA stake-cache tombstone cross-check failed".into());
+            }
+            tracing::info!(
+                live_accounts = live.len(),
+                tombstones = tombstones.len(),
+                "GPA stake-cache seed cross-check passed"
+            );
+        }
+        Some((live, tombstones))
+    };
 
     let (overlay_store, overlay_flush) =
         bm_replay::OverlayStore::spawn(store.clone(), read_cache_bytes);
@@ -1699,27 +1751,27 @@ fn init_replay(
     // transaction + hot-tier + bounded delta index) beside the store — a NEW
     // sidecar file; the store itself stays dirty and is never reopened.
     driver.set_fatal_evidence_dir(extract_dir.to_path_buf());
-    let live_count = durable_stake_delta.live.len();
-    let tombstone_count = durable_stake_delta.tombstones.len();
-    driver.initialize_stakes_cache_from_durable_delta(
-        durable_stake_delta
-            .live
-            .into_iter()
-            .map(|(pubkey, view)| (pubkey, account_from_view(view))),
-        durable_stake_delta.tombstones,
-        stakes_checkpoint.as_deref(),
-    )?;
+    if let Some((live, tombstones)) = durable_stake_delta {
+        let live_count = live.len();
+        let tombstone_count = tombstones.len();
+        driver.initialize_stakes_cache_from_durable_delta(
+            live.into_iter()
+                .map(|(pubkey, view)| (pubkey, account_from_view(view))),
+            tombstones,
+            stakes_checkpoint.as_deref(),
+        )?;
+        let (vote_accounts, stake_accounts) = driver
+            .stakes_cache_counts()
+            .expect("initialized replay stake cache must report counts");
+        tracing::info!(
+            live_delta_accounts = live_count,
+            delta_tombstones = tombstone_count,
+            vote_accounts,
+            stake_accounts,
+            "replay stake cache restored from manifest base plus durable delta",
+        );
+    }
     driver.initialize_status_cache(status_cache, root_parent_slot, blockhash_ages)?;
-    let (vote_accounts, stake_accounts) = driver
-        .stakes_cache_counts()
-        .expect("initialized replay stake cache must report counts");
-    tracing::info!(
-        live_delta_accounts = live_count,
-        delta_tombstones = tombstone_count,
-        vote_accounts,
-        stake_accounts,
-        "replay stake cache restored from manifest base plus durable delta",
-    );
     driver.refresh_sysvar_cache(bank_slot);
     tracing::info!(
         bank_slot,
