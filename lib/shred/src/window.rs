@@ -1631,6 +1631,12 @@ impl WindowInner {
                 .resident_bytes
                 .saturating_sub(meta.store.resident_bytes());
         }
+        // Sibling retention dies with the slot; its bytes leave the gauge.
+        for sibling in &meta.siblings {
+            self.sibling_bytes = self
+                .sibling_bytes
+                .saturating_sub(sibling.bytes + sibling.coding_bytes);
+        }
     }
 
     fn remove_slot_locations(&mut self, locations: &[(u32, ShredLocation)]) -> Result<()> {
