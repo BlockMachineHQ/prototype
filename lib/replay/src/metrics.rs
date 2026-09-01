@@ -25,6 +25,9 @@ pub const REPLAY_ENTRIES: &str = "bm_replay_entries_total";
 pub const REPLAY_TRANSACTIONS: &str = "bm_replay_transactions_total";
 pub const REPLAY_COMPLETED_SEEN: &str = "bm_replay_completed_seen_total";
 pub const REPLAY_STALE_SETS: &str = "bm_replay_stale_sets_total";
+/// Sibling block-version completions: a slot completing whose set-0 merkle
+/// root differs from its first-completed version (Phase 1 / P0-10 evidence).
+pub const REPLAY_SIBLING_COMPLETIONS: &str = "bm_replay_sibling_completions_total";
 pub const REPLAY_BUFFERED_DROPPED: &str = "bm_replay_buffered_dropped_total";
 pub const REPLAY_HEARTBEAT: &str = "bm_replay_heartbeat_total";
 pub const REPLAY_TAKE_SLOT_NS: &str = "bm_replay_take_slot_ns_total";
@@ -190,6 +193,10 @@ pub fn describe() {
         "SlotComplete signals the feed observed (ingest rate)"
     );
     describe_counter!(REPLAY_STALE_SETS, "Completions for already-replayed slots");
+    describe_counter!(
+        REPLAY_SIBLING_COMPLETIONS,
+        "Completions of a conflicting block version (differing set-0 merkle root) of an already-completed slot"
+    );
     describe_counter!(
         REPLAY_BUFFERED_DROPPED,
         "Buffered reorder hints dropped past the cap (replay permanently behind)"

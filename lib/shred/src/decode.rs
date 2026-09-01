@@ -18,7 +18,8 @@ use crate::metrics::{
     REPAIR_COMPLETION_DROPPED, REPAIR_INSERTED, REPAIR_WINDOW_ERRORS, WINDOW_BYTES,
     WINDOW_COMPLETE_SLOTS, WINDOW_INCOMPLETE_SLOTS, WINDOW_PENDING_PROMOTIONS,
     WINDOW_PREFETCH_FAULTS, WINDOW_PROMOTIONS, WINDOW_RECOVERED, WINDOW_RESIDENT_BYTES,
-    WINDOW_RESIDENT_SLOTS, WINDOW_SPAN_SLOTS,
+    WINDOW_RESIDENT_SLOTS, WINDOW_SIBLING_BYTES, WINDOW_SIBLING_COMPLETIONS, WINDOW_SIBLING_DROPS,
+    WINDOW_SIBLING_PROMOTIONS, WINDOW_SIBLING_SHREDS, WINDOW_SIBLING_SLOTS, WINDOW_SPAN_SLOTS,
 };
 use crate::window::{InsertResult, ShredWindow, SlotComplete, WindowError};
 
@@ -99,6 +100,12 @@ fn run(
     let g_window_resident_slots = gauge!(WINDOW_RESIDENT_SLOTS);
     let m_window_promotions = counter!(WINDOW_PROMOTIONS);
     let m_window_prefetch_faults = counter!(WINDOW_PREFETCH_FAULTS);
+    let m_sibling_slots = counter!(WINDOW_SIBLING_SLOTS);
+    let m_sibling_shreds = counter!(WINDOW_SIBLING_SHREDS);
+    let m_sibling_drops = counter!(WINDOW_SIBLING_DROPS);
+    let m_sibling_completions = counter!(WINDOW_SIBLING_COMPLETIONS);
+    let m_sibling_promotions = counter!(WINDOW_SIBLING_PROMOTIONS);
+    let g_sibling_bytes = gauge!(WINDOW_SIBLING_BYTES);
     let g_window_pending_promotions = gauge!(WINDOW_PENDING_PROMOTIONS);
     let m_repair_inserted = counter!(REPAIR_INSERTED);
     let m_repair_completed = counter!(REPAIR_COMPLETED);
@@ -126,6 +133,7 @@ fn run(
             let resident_slots = window.resident_slots();
             let promotions = window.promotions_total();
             let prefetch_faults = window.prefetch_faults_total();
+            let siblings = window.sibling_stats();
             g_completion_depth.set(downstream.len() as f64);
             g_window_bytes.set(disk_bytes as f64);
             m_window_recovered.absolute(recovered);
@@ -136,6 +144,12 @@ fn run(
             g_window_resident_slots.set(resident_slots as f64);
             m_window_promotions.absolute(promotions);
             m_window_prefetch_faults.absolute(prefetch_faults);
+            m_sibling_slots.absolute(siblings.slots);
+            m_sibling_shreds.absolute(siblings.shreds);
+            m_sibling_drops.absolute(siblings.drops);
+            m_sibling_completions.absolute(siblings.completions);
+            m_sibling_promotions.absolute(siblings.promotions);
+            g_sibling_bytes.set(siblings.bytes as f64);
             g_window_pending_promotions.set(window.pending_promotions() as f64);
             tracing::info!(
                 window_bytes = disk_bytes,
@@ -146,6 +160,10 @@ fn run(
                 span_slots = span,
                 promotions,
                 prefetch_faults,
+                sibling_slots = siblings.slots,
+                sibling_shreds = siblings.shreds,
+                sibling_drops = siblings.drops,
+                sibling_bytes = siblings.bytes,
                 "shred window"
             );
             last_log = Instant::now();

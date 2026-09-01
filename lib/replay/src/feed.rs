@@ -53,10 +53,10 @@ use crate::metrics::{
     REPLAY_HARVEST_VOTES_NS, REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT,
     REPLAY_HOUSEKEEPING_NS, REPLAY_LAG_SLOTS, REPLAY_ORACLE_RECONCILE_NS,
     REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS,
-    REPLAY_SANITIZE_VERIFY_NS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES,
-    REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
-    REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, STORE_DISK_AVAILABLE_BYTES,
-    TIP_SLOTS_PER_SEC,
+    REPLAY_SANITIZE_VERIFY_NS, REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC,
+    REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS,
+    REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS,
+    STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -678,6 +678,10 @@ impl SlotProfile {
 struct FeedStats {
     completed_slots_seen: u64,
     stale_sets: u64,
+    /// Completions of a slot whose set-0 merkle root differs from the
+    /// first-completed version's — conflicting block versions surfacing
+    /// as evidence (Phase 1 / P0-10), never a halt on this runtime.
+    sibling_completions: u64,
     slots_replayed: u64,
     entries_replayed: u64,
     transactions_replayed: u64,
@@ -699,6 +703,7 @@ impl FeedStats {
         Self {
             completed_slots_seen: 0,
             stale_sets: 0,
+            sibling_completions: 0,
             slots_replayed: 0,
             entries_replayed: 0,
             transactions_replayed: 0,
@@ -891,6 +896,10 @@ fn run(
     // slot the window completed while the snapshot downloaded. Empty on a plain
     // (serial) start.
     let mut slots: BTreeMap<Slot, Slot> = initial;
+    // First-completed set-0 merkle root per slot — the version identity the
+    // sibling-completion policy compares against (spool-seeded slots learn
+    // their reference root from the first live completion).
+    let mut slot_roots: BTreeMap<Slot, Hash> = BTreeMap::new();
     let (mut dag, async_profiles) = DagState::new();
     let mut stats = FeedStats::new(driver.current_slot(), async_profiles);
 
@@ -965,7 +974,12 @@ fn run(
     // blocking on the live stream. With a spool seed nothing is usually ready yet
     // (the `[S, T0]` seed gap gates progress until repair fills it), but a seed
     // with no gap replays immediately rather than stalling until the next signal.
-    trim_slots(&mut slots, driver.current_slot(), &mut stats);
+    trim_slots(
+        &mut slots,
+        &mut slot_roots,
+        driver.current_slot(),
+        &mut stats,
+    );
     match replay_ready_slots(
         &mut slots,
         &window,
@@ -1057,28 +1071,49 @@ fn run(
 
                 let slot = complete.slot;
                 let mut newly_confirmed = Vec::new();
+                // Root-aware completion classification: a completion whose
+                // set-0 merkle root differs from the first-completed
+                // version's is a conflicting block version (Phase 1 /
+                // P0-10) — evidence, never a halt on this runtime. The
+                // same version reporting two parents remains corruption.
+                let mut sibling_evidence = false;
                 if let Some(parent_slot) = slots.get(&slot) {
-                    if *parent_slot != complete.parent_slot {
-                        tracing::error!(
-                            slot,
-                            first = *parent_slot,
-                            second = complete.parent_slot,
-                            "replay feed halted — slot reported two parents (ambiguous chain)"
-                        );
-                        fatal_halt(&exit, &fatal, "ambiguous_parent");
-                        flush_metrics(
-                            &mut stats,
-                            &slots,
-                            driver,
-                            &oracle,
-                            &fork_choice,
-                            &tip,
-                            &mut dag,
-                        );
-                        return FeedExit::Fatal;
+                    match classify_completion(
+                        slot_roots.get(&slot).copied(),
+                        *parent_slot,
+                        complete.parent_slot,
+                        complete.merkle_root,
+                    ) {
+                        CompletionClass::Record => {
+                            slot_roots.insert(slot, complete.merkle_root);
+                        }
+                        CompletionClass::SiblingEvidence => {
+                            sibling_evidence = true;
+                        }
+                        CompletionClass::CorruptAmbiguousParent => {
+                            tracing::error!(
+                                slot,
+                                first = *parent_slot,
+                                second = complete.parent_slot,
+                                root = %complete.merkle_root,
+                                "replay feed halted — one block version reported two parents (corrupt version)"
+                            );
+                            fatal_halt(&exit, &fatal, "ambiguous_parent");
+                            flush_metrics(
+                                &mut stats,
+                                &slots,
+                                driver,
+                                &oracle,
+                                &fork_choice,
+                                &tip,
+                                &mut dag,
+                            );
+                            return FeedExit::Fatal;
+                        }
                     }
                 } else {
                     slots.insert(slot, complete.parent_slot);
+                    slot_roots.insert(slot, complete.merkle_root);
                     newly_confirmed.extend(
                         fork_choice
                             .lock()
@@ -1086,9 +1121,22 @@ fn run(
                             .insert(slot, complete.parent_slot),
                     );
                 }
+                if sibling_evidence {
+                    stats.sibling_completions += 1;
+                    tracing::warn!(
+                        slot,
+                        sibling_root = %complete.merkle_root,
+                        "sibling block version completed for an already-seen slot"
+                    );
+                }
                 publish_confirmed(&bridge, &newly_confirmed);
 
-                trim_slots(&mut slots, driver.current_slot(), &mut stats);
+                trim_slots(
+                    &mut slots,
+                    &mut slot_roots,
+                    driver.current_slot(),
+                    &mut stats,
+                );
                 match replay_ready_slots(
                     &mut slots,
                     &window,
@@ -2720,10 +2768,46 @@ fn verify_ticks(
     Ok(())
 }
 
-fn trim_slots(slots: &mut BTreeMap<Slot, Slot>, current_slot: Slot, stats: &mut FeedStats) {
+/// How a completion of an already-seen slot classifies against the first
+/// recorded version (Phase 1 / P0-10 policy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompletionClass {
+    /// Same version (or the first observation of a spool-seeded slot):
+    /// record the root, run the normal path.
+    Record,
+    /// A conflicting block version (differing set-0 merkle root): evidence,
+    /// never a halt on this single-fork runtime.
+    SiblingEvidence,
+    /// One version reporting two parents: corruption — the retained fatal.
+    CorruptAmbiguousParent,
+}
+
+fn classify_completion(
+    first_root: Option<Hash>,
+    first_parent: Slot,
+    parent: Slot,
+    root: Hash,
+) -> CompletionClass {
+    match first_root {
+        // Spool-seeded slot learning its reference root: any first root is
+        // the recorded version.
+        None => CompletionClass::Record,
+        Some(first) if first != root => CompletionClass::SiblingEvidence,
+        Some(_) if first_parent != parent => CompletionClass::CorruptAmbiguousParent,
+        Some(_) => CompletionClass::Record,
+    }
+}
+
+fn trim_slots(
+    slots: &mut BTreeMap<Slot, Slot>,
+    slot_roots: &mut BTreeMap<Slot, Hash>,
+    current_slot: Slot,
+    stats: &mut FeedStats,
+) {
     // O(log n + kept) split instead of an O(n) retain — this runs per received
     // completion against a buffer of up to MAX_BUFFERED_SLOTS entries.
     *slots = slots.split_off(&(current_slot + 1));
+    *slot_roots = slot_roots.split_off(&(current_slot + 1));
     // On overflow drop the HIGHEST (furthest-ahead) slots, never the lowest.
     // Under confirmation gating the feed holds completed slots above the frontier
     // longer while their child confirms; the lowest of those is exactly the next
@@ -2733,7 +2817,9 @@ fn trim_slots(slots: &mut BTreeMap<Slot, Slot>, current_slot: Slot, stats: &mut 
     // ever recovers. A buffer this deep means replay has fallen catastrophically
     // behind real time — a separate go/no-go failure.
     while slots.len() > MAX_BUFFERED_SLOTS {
-        slots.pop_last();
+        if let Some((slot, _)) = slots.pop_last() {
+            slot_roots.remove(&slot);
+        }
         stats.buffered_slots_dropped += 1;
     }
 }
@@ -2917,6 +3003,7 @@ fn emit_log(
     counter!(REPLAY_TRANSACTIONS).increment(stats.transactions_replayed);
     counter!(REPLAY_COMPLETED_SEEN).increment(stats.completed_slots_seen);
     counter!(REPLAY_STALE_SETS).increment(stats.stale_sets);
+    counter!(REPLAY_SIBLING_COMPLETIONS).increment(stats.sibling_completions);
     counter!(REPLAY_BUFFERED_DROPPED).increment(stats.buffered_slots_dropped);
     counter!(REPLAY_TAKE_SLOT_NS).increment(stats.profile.take_slot_ns);
     counter!(REPLAY_PREPARE_SLOT_NS).increment(stats.profile.prepare_slot_ns);
@@ -3953,5 +4040,47 @@ mod tests {
         assert_eq!(update.rent_epoch, 77);
         assert_eq!(&update.data[..], &[8, 9, 10]);
         assert_eq!(update.write_version, 0, "assigned by the bridge at publish");
+    }
+
+    #[test]
+    fn completion_classification_is_root_aware() {
+        use super::{CompletionClass, classify_completion};
+
+        let root_a = Hash::new_unique();
+        let root_b = Hash::new_unique();
+
+        // Spool-seeded slot (no root recorded yet): the first observed root
+        // becomes the reference, whatever parent it carries.
+        assert_eq!(
+            classify_completion(None, 10, 10, root_a),
+            CompletionClass::Record
+        );
+        assert_eq!(
+            classify_completion(None, 10, 11, root_a),
+            CompletionClass::Record
+        );
+
+        // Same version, same parent: the normal path.
+        assert_eq!(
+            classify_completion(Some(root_a), 10, 10, root_a),
+            CompletionClass::Record
+        );
+
+        // Conflicting version (differing root): sibling evidence, never a
+        // halt — with either parent value.
+        assert_eq!(
+            classify_completion(Some(root_a), 10, 10, root_b),
+            CompletionClass::SiblingEvidence
+        );
+        assert_eq!(
+            classify_completion(Some(root_a), 10, 11, root_b),
+            CompletionClass::SiblingEvidence
+        );
+
+        // One version, two parents: corruption — the retained fatal.
+        assert_eq!(
+            classify_completion(Some(root_a), 10, 11, root_a),
+            CompletionClass::CorruptAmbiguousParent
+        );
     }
 }

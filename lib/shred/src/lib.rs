@@ -22,7 +22,7 @@ pub use fork_choice::ForkChoice;
 pub use prefilter::ShredFilterState;
 pub use sigverify::SharedSlotPubkeys;
 pub use socket::TvuIngress;
-pub use window::{ShredWindow, SlotComplete, WindowConfig, WindowError};
+pub use window::{ShredWindow, SiblingStats, SlotComplete, WindowConfig, WindowError};
 
 /// Re-export so binaries can construct `SlotPubkeys` without depending on
 /// `solana-ledger` directly. The map is keyed by absolute slot, valued by
