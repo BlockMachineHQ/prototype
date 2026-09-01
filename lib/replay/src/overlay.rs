@@ -1394,6 +1394,10 @@ impl OverlayStore {
         self.inner.flush_commit_ns.swap(0, Ordering::Relaxed)
     }
 
+    pub fn take_owner_index_update_ns(&self) -> u64 {
+        self.inner.base.take_owner_index_update_ns()
+    }
+
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.hot_len() == 0
