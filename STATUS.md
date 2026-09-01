@@ -16,6 +16,7 @@ behavior is defined by Rust code and tests.
 |---|---|---|
 | `main` | Current Agave 4.2.1 baseline | Promoted from the accepted `v0.1-cleanup @ c2b3a38` base under an explicit early-promotion override. Runtime candidate `69fca45` clean-resumed the D1 checkpoint, added 238 exact matches, and clean-stopped through the corrected operator path. The local gate is green (300 tests), but the 48-hour and remaining correctness gates are not satisfied. |
 | `v0.1-fanout` | Active development line | Rebased onto the promoted `main` baseline during the 2026-08-23 branch archival. This is the only maintained development branch. |
+| `v0.1-gpa` | GPA integration line | Schema-v11 Stage A owner identity, durable base indexes, configured convergence, freshness watermarks, and indexed stakes seeding are implemented with the local gate green (314 tests). The line must rebase onto `v0.1-fanout` before the fanout RPC binding lands. |
 
 The operator selected `v0.1-cleanup @ c2b3a38`, rather than `v0.1`, as the
 Agave 4.2.1 migration base. On 2026-08-23 the operator explicitly overrode the
@@ -69,11 +70,12 @@ authorized for another reopen. Any failed, dirty, incompatible, or interrupted
 future use makes it terminal and requires a fresh path. The earlier 2026-08-16
 dirty store and 2026-08-19 diagnostic paths were removed.
 
-The v0.1 runtime product tree is byte-identical to historical schema-v10
+The `main` runtime product tree is byte-identical to historical schema-v10
 implementation `fda733e` across `Cargo.toml`, `Cargo.lock`, `bin/`, `lib/`, and
-the bm Grafana dashboard. Schema v10 publishes one reusable checkpoint only
-after a clean shutdown; every crash, fatal exit, mismatch, interrupted final
-publication, dirty store, or old schema requires a fresh network snapshot.
+the bm Grafana dashboard. The `v0.1-gpa` development line uses schema v11 and
+refuses every schema-v10 store. Its next D1 run therefore requires a fresh
+snapshot and fresh runtime path; the existing closed extraction remains
+non-reusable independently of the schema change.
 
 ## Targets to meet
 
@@ -144,7 +146,7 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | SIMD-0392 | Guarded | bm fails closed if SIMD-0392 is active because its reward adjustment is not ported. |
 | COMMISSION | Open | The Agave 4.2.1 inflation-commission extension of `custom_commission_collector` is not ported. |
 | SHRED-CAPS | Open | Shred intake retains legacy superset receive caps rather than enforcing historical reduced caps. |
-| D1-STATE | Operational | A clean 531 GiB extraction is closed at slot `441110966`; reuse requires new authorization. The separate 2026-08-21 store remains terminal/dirty. |
+| D1-STATE | Operational | A clean schema-v10 531 GiB extraction is closed at slot `441110966`; it is incompatible with the GPA line's schema v11 and remains unauthorized for reuse. The separate 2026-08-21 store remains terminal/dirty. |
 | INGRESS | Deadline | Jito ShredStream is scheduled to shut down on 2026-09-05, so later runtime validation needs another available source. |
 
 The authoritative baseline definitions for P0-1 through P0-10 remain in the

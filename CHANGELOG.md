@@ -10,6 +10,17 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-09-01
+
+- **GPA Stage A makes configured owners durable store citizens** — schema v11
+  persists dense delta owner IDs and normalized owner sets, builds identity-bound
+  checksummed base owner files, remaps changed sets, refuses unindexed owners,
+  exposes freshness watermarks, and rewires startup stakes seeding through the
+  indexed durable merge plus the mandatory tombstone scan; the legacy walk
+  remains available only for the first-run cross-check, and the full local gate
+  passes with 314 tests →
+  [design](docs/design/gpa-owner-index.md).
+
 ## 2026-08-31
 
 - **Wired account subscriptions over the Yellowstone stream plugin** —
