@@ -1,0 +1,106 @@
+# Epoch-1027 clean halt — SIMD-0392 activation at slot 443664000
+
+2026-09-02. Event window 09:36Z; fix landed at `21f4570` on
+`v0.1-spec-replay`.
+
+## What happened
+
+Both overnight runs (P1 commitments canary `a5f7f59`,
+A1 Phase 1 soak `db3ae38`) stopped at the same instant with **clean,
+intentional halts** — no crash, mismatch, or dirty state:
+
+```
+WARN bm_replay::driver: reward feature requires unimplemented partition
+     adjustment or collector accounting new_epoch=1027
+     boundary_slot=443664000 feature_id=BY4JhHLahVzS9ynfDz4exzGPbVXhFmJvEyMWsXbDBqME
+WARN bm_replay::feed: replay reached an EPOCH BOUNDARY whose required
+     structural state is unavailable ... Halting CLEANLY at the last valid slot
+INFO bm: store checkpoint persisted (clean exit) bank_slot=443663999
+[bm] exited status=0
+```
+
+- P1 log `/home/bm/.blockmachine/logs/bm-20260902T060908Z.log`:
+  37,619 matched / 0 mismatched / 0 drops, checkpoint at `443663999`,
+  exit 0. Terminal accounting at the halt: 37,665 computed, 31 unreconciled
+  (oldest `443656150`, oracle lag — not divergence).
+- A1 log `/home/bm/.blockmachine/logs/bm-20260902T052842Z.log`:
+  44,807 matched / 0 mismatched / 0 drops, checkpoint at `443663999`,
+  exit 0. The A1 Phase 1 soak accumulated ~4h08m at tip (05:28–09:36Z).
+- Both checkpoints are **clean and reusable** (schema v10, exit-zero
+  publication). Both stores stopped BEFORE any boundary mutation — the guard
+  runs ahead of epoch publication, stake-cache activation, gate-account
+  writes, and reward calculation, so the parent state at `443663999` is
+  intact.
+
+## Root cause
+
+`443664000` is the first slot of epoch 1027 and the activation slot of
+feature `BY4JhHLahVzS9ynfDz4exzGPbVXhFmJvEyMWsXbDBqME` — pinned Agave's
+`relax_post_exec_min_balance_check` (SIMD-0392). bm's
+`active_unported_reward_feature` fail-closed guard listed it, so
+`advance_epoch` returned `Ok(false)` and the feed clean-halted exactly as
+designed. Finalized mainnet state shows the feature account activating at
+`443664000`; `custom_commission_collector` has no account (absent), so the
+boundary needed only SIMD-0392, not the SIMD-0232 inflation collector.
+
+SIMD-0392's reward semantics were the gap: rent-increase protection that
+caps delegated stake at distribution (lamports cannot be both rent reserve
+and delegation), i.e. three behaviors bm did not implement —
+calculation-time `delegation_may_need_adjustment` item emission (including
+adjustment-only items for stakes whose vote account is missing),
+distribution-time capping against then-current lamports with immediate
+deactivation at zero, and restore-path reproduction of the adjusted item
+set.
+
+## Fix (`21f4570`)
+
+- `lib/replay/src/rewards.rs`: verbatim ports of
+  `redeem_stake_rewards`'s adjustment branch (saturating, uncapped
+  delegation advance; `needs_adjustment || payout` emission with unadvanced
+  credits on the adjustment-only path),
+  `delegation_may_need_adjustment` (inflation_rewards/mod.rs:177-194), and
+  `adjust_delegation_for_rent` (distribution.rs:55-76, the cap +
+  immediate `deactivation_epoch` at zero).
+- `lib/replay/src/driver.rs`: `begin_partitioned_rewards` and
+  `restore_partitioned_rewards_if_active` share the exact selection —
+  per-account lamports/rent-minimum predicates against the ACTIVATED
+  boundary rent, the missing-vote adjustment-only branch
+  (calculation.rs:569-617); `distribute_partitioned_epoch_rewards` now adds
+  the reward BEFORE capping, against current lamports and the activated rent
+  (the legacy delegation assertion remains only on the pre-feature path).
+- `lib/replay/src/features.rs`: the fail-closed reward guard now names
+  `custom_commission_collector` — its inflation-commission destination
+  (`vote_state.inflation_rewards_collector()`) is unported while its FEE
+  path is ported; absent on mainnet, so it does not block epoch 1027.
+- `bin/bm/src/boundary_test.rs`: the integrated fixture's CCC gate is
+  replaced by `relax_post_exec_min_balance_check` (crossing CCC was
+  unfaithful coverage), adding an over-delegated validator (payout + cap),
+  an orphan stake (adjustment-only item, no lamport/credit movement), cap
+  assertions against the activated (SIMD-0437) rent across both boundaries,
+  and the legacy fee-path assertions. Run A vs run B (restart while rewards
+  are Active, then mid-epoch) hash equality proves restore-path parity of
+  the adjusted item set.
+
+Gate: 35 suites green, clippy `-D warnings`, both release builds.
+
+## Recovery plan
+
+1. P1 (test host): pull `21f4570`, `make gate`, resume the existing clean
+   checkpoint (no fresh snapshot — the transition itself must be crossed),
+   require the `443664000` boundary block to exact-match and continue
+   through all reward partitions with zero mismatch/fatal/drop.
+2. A1 (soak host): hold its `db3ae38` checkpoint and ~4h-at-tip soak
+   evidence; roll to the fixed revision only after P1 acceptance (the
+   48-hour acceptance clock restarts on the fixed line either way).
+3. Evidence for the crossing: boundary block exact match, per-partition
+   matches, and ideally a clean stop while rewards are Active + same-store
+   resume (the fixture covers this class locally; live confirmation where
+   the run allows).
+
+## Notes
+
+- The halted stores are the highest-confidence record of the transition's
+  parent state; A1's is preserved untouched as part of its Phase 1 evidence.
+- `CHANGELOG.md`'s older claim that "the SIMD-0232 path" was ported refers
+  to the transaction-fee collector only; the inflation side remains open
+  (STATUS.md COMMISSION row, now guarded fail-closed at reward boundaries).

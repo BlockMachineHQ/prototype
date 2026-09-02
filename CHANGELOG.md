@@ -10,6 +10,27 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-09-02 (session 2)
+
+- **Diagnosed the twin overnight clean halts as the epoch-1027 SIMD-0392
+  activation** (feature `BY4Jh…` = `relax_post_exec_min_balance_check`,
+  boundary slot `443664000`): both P1 (`a5f7f59`, 37,619 matched) and A1
+  (`db3ae38`, 44,807 matched, ~4h at tip) exited zero with reusable
+  checkpoints at `443663999` and no boundary mutation →
+  [report](docs/reports/2026-09-02-epoch-1027-simd-0392-clean-halt.md).
+- **Landed the SIMD-0392 partitioned-reward delegation adjustment
+  (`21f4570`)** — verbatim ports of `delegation_may_need_adjustment`,
+  the `redeem_stake_rewards` adjustment branch (saturating/uncapped at
+  calculation; adjustment-only items with unadvanced credits), and the
+  distribution-time `adjust_delegation_for_rent` cap (current lamports,
+  activated rent, immediate deactivation at zero); begin/restore share the
+  exact selection including the missing-vote branch; the fail-closed reward
+  guard now names `custom_commission_collector` (inflation side unported);
+  the integrated boundary fixture swaps its CCC gate for SIMD-0392 with an
+  over-delegated validator + orphan adjustment-only stake and proves the
+  Active-rewards restart reproduces the adjusted item set (35 suites, gate
+  green).
+
 ## 2026-09-02
 
 - **Landed the cluster `confirmed` commitment (agave optimistic-confirmation
