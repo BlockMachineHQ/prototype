@@ -684,6 +684,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )));
     tracing::info!("fork choice ready");
 
+    // Cluster optimistic-confirmation tracker (agave `confirmed` semantics):
+    // exact-(slot, bank hash) >2/3 tallies over successfully replayed votes
+    // and verified gossip votes, published slot-keyed once bm holds the
+    // committed slot. Session-local RAM state (the observer-bank design's RAM
+    // confirmed chain): a restart re-seeds visibility at the checkpoint slot
+    // and re-crosses from live votes.
+    let commitment = Arc::new(Mutex::new(bm_replay::commitment::CommitmentTracker::new(
+        bank_slot,
+        epoch_stake_catalog.clone(),
+    )));
+
     // Agave-parity gossip vote listener: 100 ms CRDS drain, full tx
     // sigverify, and the epoch-authorized-voter signer check before a vote may
     // weight fork choice. It starts only in phase 5 (fork choice does not exist
