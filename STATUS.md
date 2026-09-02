@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-01.
+**Last updated:** 2026-09-02.
 
 ## Current state
 
@@ -15,7 +15,7 @@ behavior is defined by Rust code and tests.
 | Branch | Role | State |
 |---|---|---|
 | `main` | Current Agave 4.2.1 baseline | Promoted from the accepted `v0.1-cleanup @ c2b3a38` base under an explicit early-promotion override. Runtime candidate `69fca45` clean-resumed the D1 checkpoint, added 238 exact matches, and clean-stopped through the corrected operator path. The local gate is green (300 tests), but the 48-hour and remaining correctness gates are not satisfied. |
-| `v0.1-spec-replay` | Active development line | Extends the fanout implementation at `28e1532`. Phase 0 tooling and the Phase 1 block-identity core landed 2026-09-01 (`4900277`…`c97debd`): variant/proof-size conflict classification, matched-window trace tooling, per-FEC-set merkle-root identity, bounded multi-version sibling retention with stalled-primary promotion, and the root-aware feed completion policy. The local gate is green (378 tests); the Phase 1 slice is not yet soaked (both soaks left running untouched — operator rollout decision). |
+| `v0.1-spec-replay` | Active development line | Extends the fanout implementation at `28e1532`. Phase 0 tooling and the Phase 1 block-identity core landed 2026-09-01 (`4900277`…`c97debd`); the blocker-4 feed-completion fix landed and was accepted on the P1 canary 2026-09-02 (`db3ae38`, [report](docs/reports/2026-09-02-blocker4-fix-p1-canary-acceptance.md)) — tip reached and held with zero mismatch/fatal/drop while two burst excursions self-healed. The local gate is green (378 tests). The Phase 1 soak is rolling to A1 (64-GB class, 8-GiB read-cache profile) from a fresh snapshot; the `a8f18b4` A1 soak was clean-stopped with a verified checkpoint. |
 
 The operator selected `v0.1-cleanup @ c2b3a38`, rather than `v0.1`, as the
 Agave 4.2.1 migration base. On 2026-08-23 the operator explicitly overrode the
@@ -139,23 +139,16 @@ bar before `main` can be called fully gated.
    on P1 at `/home/bm/fatal-evidence/20260831-alt-slot443139151/`);
    physical-absence versus inactivity classification and any causal fix
    remain.
-4. [ ] **Diagnose the zero-subtree-stake confirmation stall.** Classified
-    at the mechanism level 2026-09-01
-    ([evidence report](docs/reports/2026-09-01-blocker4-stall-evidence.md)):
-    the P1 `22e48a4` fresh-snapshot run wedged at child `443212937` because
-    its backfilled frontier arrived 53 minutes after the cluster confirmed
-    that slot — the gossip-vote supply was structurally empty (all live
-    votes out-of-window during catch-up; the confirming votes gone from
-    CRDS), the in-block vote chain was cut by a window gap at exactly 938,
-    and the designed harvest heal never lifted the subtree despite the
-    window later completing the region with byte-exact majority versions
-    (proven against finalized RPC blocks — a wrong-version/duplicate-slot
-    cause is refuted). Remaining: an instrumented repro of the
-    harvest-path gating failure; fix direction is the observer-bank vote
-    machinery plus P0-2. The run itself died 09:14Z Sep 1 when a
-    session-started build triggered the OOM killer on the 32-GB host
-    (recorded lesson: no builds on a bm host while its run is live); its
-    store is terminal-dirty and the dead-run window is preserved on P1.
+4. [x] **Diagnose the zero-subtree-stake confirmation stall.** Root-caused,
+    fixed (`db3ae38`), and accepted on the P1 canary 2026-09-02
+    ([fix-acceptance report](docs/reports/2026-09-02-blocker4-fix-p1-canary-acceptance.md)):
+    single-shot completions evicted at the old 8,192-slot feed-map cap lost
+    fork-choice edges permanently; the frontier later dead-ended at the hole
+    while the window held every slot complete. The map now mirrors the
+    window span (1<<19) and the harvest pass re-links in-window holes from
+    window state. The canary reproduced the burst conditions live — two
+    transient post-tip lag excursions self-healed (14,350 heals, zero
+    drops, zero mismatch, no wedge) through 4h44m+ at tip.
 5. [ ] **Prove the 64-GB-class memory envelope under stalls and shorter slots.**
    Bound protected Zone-H and future observer-bank memory during an indefinite
    confirmation/root stall, preserve read-cache headroom, and prove recovery
@@ -191,7 +184,7 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | SIMD-0392 | Guarded | bm fails closed if SIMD-0392 is active because its reward adjustment is not ported. |
 | COMMISSION | Open | The Agave 4.2.1 inflation-commission extension of `custom_commission_collector` is not ported. |
 | SHRED-CAPS | Open | Shred intake retains legacy superset receive caps rather than enforcing historical reduced caps. |
-| MEMORY | Open | The design envelope is now the 64-GB-class A1 host, not the earlier 32-GiB target or a hard RSS ceiling. The bounded P1/A1 sample found continuous reclaim on P1 and materially more headroom on A1; stall and shorter-slot acceptance remain open. |
+| MEMORY | Open | Target support is the 64-GB machine class — A1 and the sahil-class hosts running Agave (operator decision 2026-09-02). 32-GB P1 page-thrashes on long soaks and eventually lags ([sample](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md)); P1 remains the test/diagnostic host. Stall and shorter-slot acceptance on the 64-GB class remain open (blocker 5). |
 | D1-STATE | Historical | A clean 531 GiB extraction is closed at slot `441110966`; the separate 2026-08-21 store is terminal/dirty. Both are outside active standing access. |
 | INGRESS | Deadline | Jito ShredStream is scheduled to shut down on 2026-09-05, so later runtime validation needs another available source. Found 2026-09-01: F1 has been delivering A1's feed to the GOSSIP port — `bm_decode_inserted_total=0`; that soak runs entirely off repair — so A1 loses nothing at the shutdown while the misdirection stands unfixed (operator decision). |
 
@@ -306,16 +299,17 @@ revisions; they do not make D1 an active runtime host.
   discontinuities, gate lag median 7 slots (3-19). Phase 0 acceptance
   remains operator review gate 1.
 - [ ] Execute Phase 1 (block identity and multi-version survival) on the
-  current 52%-gate runtime (2026-08-31 sequencing decision). Core landed
-  2026-09-01 at `c97debd`: per-FEC-set merkle-root identity through
-  parse/window/completion, bounded sibling retention replacing the
-  first-wins drop (data and coding), stalled-primary promotion (P0-7
-  core), and the root-aware feed policy (sibling evidence instead of the
-  ambiguous-parent fatal; one-version-two-parents corruption still
-  halts). Recorded remainder: dead/skip determination and repair
-  exclusion off the 52% latch onto duplicate-confirmed and popularity
-  evidence (needs vendored HSF state), sibling FEC recovery and
-  head-sharing versions, and the soak rollout (operator decision).
+   current 52%-gate runtime (2026-08-31 sequencing decision). Core landed
+   2026-09-01 at `c97debd`: per-FEC-set merkle-root identity through
+   parse/window/completion, bounded sibling retention replacing the
+   first-wins drop (data and coding), stalled-primary promotion (P0-7
+   core), and the root-aware feed policy (sibling evidence instead of the
+   ambiguous-parent fatal; one-version-two-parents corruption still
+   halts). Blocker-4 feed-completion fix landed and canary-accepted at
+   `db3ae38` (2026-09-02). Recorded remainder: dead/skip determination
+   and repair exclusion off the 52% latch onto duplicate-confirmed and
+   popularity evidence (needs vendored HSF state), sibling FEC recovery
+   and head-sharing versions, and the A1 soak (rolling, fresh snapshot).
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies

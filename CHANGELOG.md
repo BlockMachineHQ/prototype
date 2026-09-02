@@ -10,6 +10,24 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-09-02
+
+- **Fixed and canary-accepted blocker 4 (zero-subtree-stake stall)** —
+  root cause: single-shot completions evicted at the 8,192-slot feed-map
+  cap lost fork-choice edges; the fix sizes the map to the window span
+  (1<<19) and re-links in-window holes from authoritative window state. The
+  P1 canary (`db3ae38`) reproduced the burst conditions live: two transient
+  post-tip lag excursions (peak ≈ 2,307 slots) self-healed (14,350 heals,
+  `buffered_slots_dropped=0`), tip held 4h44m+ with
+  `bankhash_matched=77,647 / mismatched=0`, no wedge-class stall →
+  [report](docs/reports/2026-09-02-blocker4-fix-p1-canary-acceptance.md).
+- **Rolled the Phase 1 soak to A1 (64-GB class)** — operator set the
+  support envelope at the 64-GB machine class (A1 + sahil-class Agave;
+  32-GB P1 thrashes on long soaks). The healthy `a8f18b4` A1 soak was
+  clean-stopped through `make stop` (exit 0, verified checkpoint), the
+  Phase 0 parity-run worktree detached, and the checkout moved to
+  `db3ae38` for a fresh-snapshot soak under the 8-GiB read-cache profile.
+
 ## 2026-09-01
 
 - **Classified blocker 4's zero-subtree-stake stall at the mechanism
