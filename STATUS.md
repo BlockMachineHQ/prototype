@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-02.
+**Last updated:** 2026-09-03.
 
 ## Current state
 
@@ -346,8 +346,17 @@ revisions; they do not make D1 an active runtime host.
     `cost_tracker` resolved as direct pinned-crate consumption.
     Recorded remainder: HSF-coupled duplicate/dead-bank evidence and
     repair-selection identity (with the Phase 3 vendored-HSF runtime
-    state), head-sharing later-set versions (Phase 2), and the A1
-    fresh-snapshot soak (running on `6b4e5dd` since 2026-09-02).
+    state), head-sharing later-set versions (Phase 2), and the A1 soak.
+    Soak state: the fresh `6b4e5dd` soak (~9h at tip, zero mismatch/drop)
+    was clean-stopped 2026-09-03 and A1 rotated onto the branch head
+    `1fcef18` (Phase 1 remainder + `BranchLocalState` Phase 2 groundwork),
+    resuming from checkpoint `443806000`; the P1 `baabdd5` canary (24k+
+    slots, zero mismatch, heavy repair exercise) continues as the
+    diagnostic-side run. sahil leg-5: index-generation OOM recurs
+    deterministically at ~91-92% (4 attempts; the transient build, not the
+    capped resident index); now retrying with `--accounts-index-limit
+    minimal` — strict pinned-observer matched window remains blocked on a
+    surviving observer bootstrap.
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies

@@ -1,5 +1,30 @@
 # bm — changelog
 
+## 2026-09-03 (session 5)
+
+- **Landed the Phase 2 state-split groundwork (`1fcef18`)** — the nine
+  mutable-per-slot fields on `ReplayDriver` (capitalization, block height,
+  reward status, processor slot view, sysvars, bank-hash/LT-hash state,
+  vote-timestamp cost, blockhash queue, write-set stash) moved verbatim
+  into a grouped `BranchLocalState` with unchanged synchronization
+  primitives — a behavior-neutral regrouping that observer banks will hold
+  per branch. Gate green.
+- **Rotated A1 onto the branch head** — clean-stopped the healthy
+  `6b4e5dd` soak (checkpoint verified), gated `1fcef18`, resumed from
+  `443806000` at ~6 slots/s with zero mismatch; P1's `baabdd5` canary
+  (24k+ slots, `bankhash_mismatched=0`, `buffered_slots_dropped=0`,
+  heavy repair/completion exercise of the new intake slices) served as the
+  pre-rotation evidence window and continues running.
+- **sahil index-generation OOM is deterministic, not cache-dependent** —
+  leg-5 OOM'd twice more at the same ~91-92% band (417k/456k, then
+  429k/469k) despite `--accounts-index-limit 25GB` and a clear-cache
+  restart; the transient index BUILD (not the capped resident index)
+  outgrows 64 GB. Switched the script to `--accounts-index-limit minimal`
+  (maximum disk-backed index; poller performance irrelevant) and
+  relaunched — if that also OOMs, remaining paths need operator-side
+  action (passwordless sudo is unavailable for a swapfile, or a larger
+  host).
+
 Chronological trail of landed work and validation events, newest first. Deep
 evidence lives in the per-event reports under `docs/reports/`; this file is the
 at-a-glance index. Going forward each new entry is **date + one line + link**.
