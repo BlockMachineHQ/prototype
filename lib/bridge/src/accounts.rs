@@ -5,6 +5,11 @@
 //! account/context queries use [`crate::BankSnapshot`] and its separate
 //! [`crate::BankAccountReader`] contract instead. An owned `BridgeAccount`
 //! alone is not a commitment-consistent snapshot.
+//!
+//! [`ProgramAccountReader`] separately exposes indexed-owner traversal of the
+//! durable store with explicit freshness watermarks; it is not a bank snapshot.
+
+use std::time::Duration;
 
 /// An owned committed-account snapshot served across the bridge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +54,78 @@ pub trait AccountReader: Send + Sync {
     /// `Err` when the underlying store read failed. Implementations must
     /// not conflate the two.
     fn get(&self, pubkey: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramAccountFilter {
+    DataSize(u64),
+    Memcmp { offset: u64, bytes: Vec<u8> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramAccountDataSlice {
+    pub offset: u64,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeProgramAccount {
+    pub pubkey: [u8; 32],
+    pub modification_slot: u64,
+    pub account: BridgeAccount,
+    /// Full account data length before `dataSlice` projection.
+    pub space: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramAccountVisitResult {
+    pub accounts_visited: u64,
+    pub completed: bool,
+    pub completed_store_slot: u64,
+    pub last_commit_age: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramAccountFreshness {
+    pub completed_store_slot: u64,
+    pub last_commit_age: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramAccountReadError {
+    Unavailable,
+    UnindexedOwner { owner: [u8; 32] },
+    InvalidFilter(String),
+    Store(String),
+}
+
+impl ProgramAccountReadError {
+    pub fn reason(&self) -> &str {
+        match self {
+            ProgramAccountReadError::Unavailable => "program-account reader is not installed",
+            ProgramAccountReadError::UnindexedOwner { .. } => {
+                "program owner is not in the configured GPA index set"
+            }
+            ProgramAccountReadError::InvalidFilter(reason)
+            | ProgramAccountReadError::Store(reason) => reason,
+        }
+    }
+}
+
+/// Indexed, callback-based program-account source. Implementations must invoke
+/// the visitor without holding bridge or store locks.
+pub trait ProgramAccountReader: Send + Sync {
+    fn freshness(&self) -> ProgramAccountFreshness;
+
+    fn visit(
+        &self,
+        owner: &[u8; 32],
+        filters: &[ProgramAccountFilter],
+        data_slice: Option<ProgramAccountDataSlice>,
+        max_result_bytes: Option<usize>,
+        should_continue: &mut dyn FnMut() -> bool,
+        visitor: &mut dyn FnMut(BridgeProgramAccount) -> bool,
+    ) -> Result<ProgramAccountVisitResult, ProgramAccountReadError>;
 }
 
 #[cfg(test)]

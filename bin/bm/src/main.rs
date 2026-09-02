@@ -488,6 +488,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     publish_bootstrap_bank(&driver, &bridge)?;
     let bank_capture = bank_capture::start(&bridge, &bank_capture)?;
+    // GPA traverses the durable owner indexes with store freshness watermarks.
+    let account_reader = Arc::new(StoreAccountReader {
+        store: Arc::clone(overlay_store.base()),
+    });
+    assert!(
+        bridge.install_program_accounts(account_reader).is_ok(),
+        "the bridge program-account reader is installed exactly once, at startup"
+    );
     // Opt-in API plugins (default off; bare flags use loopback defaults).
     // Binds resolve here so `:0` picks report real ports; the handles are held
     // for the process life and Drop-join their plugin threads at exit.
@@ -1014,6 +1022,94 @@ fn publish_bootstrap_bank(
         bridge.publish_bank(commitment, bank.clone(), None)?;
     }
     Ok(())
+}
+
+struct StoreAccountReader {
+    store: Arc<AccountsStore>,
+}
+
+impl bm_bridge::ProgramAccountReader for StoreAccountReader {
+    fn freshness(&self) -> bm_bridge::ProgramAccountFreshness {
+        bm_bridge::ProgramAccountFreshness {
+            completed_store_slot: self.store.completed_store_slot(),
+            last_commit_age: self.store.last_commit_age(),
+        }
+    }
+
+    fn visit(
+        &self,
+        owner: &[u8; 32],
+        filters: &[bm_bridge::ProgramAccountFilter],
+        data_slice: Option<bm_bridge::ProgramAccountDataSlice>,
+        max_result_bytes: Option<usize>,
+        should_continue: &mut dyn FnMut() -> bool,
+        visitor: &mut dyn FnMut(bm_bridge::BridgeProgramAccount) -> bool,
+    ) -> Result<bm_bridge::ProgramAccountVisitResult, bm_bridge::ProgramAccountReadError> {
+        let owner = Pubkey::new_from_array(*owner);
+        let filters: Vec<_> = filters
+            .iter()
+            .map(|filter| match filter {
+                bm_bridge::ProgramAccountFilter::DataSize(size) => {
+                    bm_store::GpaFilter::DataSize(*size)
+                }
+                bm_bridge::ProgramAccountFilter::Memcmp { offset, bytes } => {
+                    bm_store::GpaFilter::Memcmp {
+                        offset: *offset,
+                        bytes: bytes.clone(),
+                    }
+                }
+            })
+            .collect();
+        let data_slice = data_slice.map(|slice| bm_store::GpaDataSlice {
+            offset: slice.offset,
+            length: slice.length,
+        });
+        let result = self
+            .store
+            .visit_indexed_accounts_by_owner(
+                &owner,
+                &filters,
+                data_slice,
+                max_result_bytes,
+                should_continue,
+                |account| {
+                    visitor(bm_bridge::BridgeProgramAccount {
+                        pubkey: account.pubkey.to_bytes(),
+                        modification_slot: account.modification_slot,
+                        account: bm_bridge::BridgeAccount {
+                            lamports: account.lamports,
+                            rent_epoch: account.rent_epoch,
+                            owner: account.owner.to_bytes(),
+                            executable: account.executable,
+                            data: account.data,
+                        },
+                        space: account.space,
+                    })
+                },
+            )
+            .map_err(|error| {
+                let bridge_error = match error {
+                    bm_store::StoreError::UnindexedOwner { owner } => {
+                        bm_bridge::ProgramAccountReadError::UnindexedOwner {
+                            owner: owner.to_bytes(),
+                        }
+                    }
+                    bm_store::StoreError::GpaFilterLimit { .. }
+                    | bm_store::StoreError::MalformedGpaFilter { .. } => {
+                        bm_bridge::ProgramAccountReadError::InvalidFilter(error.to_string())
+                    }
+                    _ => bm_bridge::ProgramAccountReadError::Store(error.to_string()),
+                };
+                tracing::warn!(error = %bridge_error.reason(), "bridge program-account read failed");
+                bridge_error
+            })?;
+        Ok(bm_bridge::ProgramAccountVisitResult {
+            accounts_visited: result.accounts_visited,
+            completed: result.completed,
+            completed_store_slot: result.completed_store_slot,
+            last_commit_age: result.last_commit_age,
+        })
+    }
 }
 
 /// Live TVU spool started during the snapshot download (network-fetch path
