@@ -16,7 +16,7 @@ behavior is defined by Rust code and tests.
 |---|---|---|
 | `main` | Current Agave 4.2.1 baseline | Promoted from the accepted `v0.1-cleanup @ c2b3a38` base under an explicit early-promotion override. Runtime candidate `69fca45` clean-resumed the D1 checkpoint, added 238 exact matches, and clean-stopped through the corrected operator path. The local gate is green (300 tests), but the 48-hour and remaining correctness gates are not satisfied. |
 | `v0.1-fanout` | Active development line | Rebased onto the promoted `main` baseline during the 2026-08-23 branch archival. This is the only maintained development branch. |
-| `v0.1-gpa` | GPA integration line | Rebased onto `v0.1-fanout`. Schema-v11 Stage A owner identity, durable base indexes, configured convergence, freshness watermarks, and indexed stakes seeding are landed through `58152bf`; the merge-time owner-index locality fix is D1-validated. Stage B (indexed GPA query engine, bridge program-account reader, and `getProgramAccounts` binding) is implemented as an uncommitted 12-file diff on `58152bf`, with the full local gate green (371 tests) and dependency pins unchanged. On 2026-09-02 the operator overrode the clean-v11 landing gate: land and push Stage B first, replace the running D1 witness with a fresh Stage-B run, and keep the clean-v11 cycle open as pending acceptance. |
+| `v0.1-gpa` | GPA integration line | Rebased onto `v0.1-fanout`. Schema-v11 Stage A owner identity, durable base indexes, configured convergence, freshness watermarks, and indexed stakes seeding are landed through `f21cb54`; the merge-time owner-index locality fix is D1-validated. Stage B landed as the indexed store engine (`8235118`), bridge program-account reader (`dc5fe5f`), and `getProgramAccounts` binding (`4c4d894`), with the post-rebase full local gate green (371 tests) and dependency pins unchanged. On 2026-09-02 the operator overrode the clean-v11 landing gate: land and push Stage B first, replace the running D1 witness with a fresh Stage-B run, and keep the clean-v11 cycle open as pending acceptance. |
 
 The operator selected `v0.1-cleanup @ c2b3a38`, rather than `v0.1`, as the
 Agave 4.2.1 migration base. On 2026-08-23 the operator explicitly overrode the
@@ -203,11 +203,11 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
   monotone `write_version`, `is_startup: false`, and sysvar/reward writes
   included. Tx/block/entry subscriptions and deshred/replay-info streams
   remain refused — bm has no retention source for them.
-- [ ] Land Stage B under the 2026-09-02 operator override: commit the store
-  engine, bridge reader plus bm wiring, RPC binding, and docs as coherent
-  steps; rebase onto `origin/v0.1-gpa` (the three remote GPA design commits
-  are patch-identical duplicates of local commits and should auto-skip), run
-  the full gate, verify dependency pins remain unchanged, and push.
+- [x] Land Stage B under the 2026-09-02 operator override: store engine
+  `8235118`, bridge reader plus bm wiring `dc5fe5f`, and RPC binding `4c4d894`;
+  rebase onto `origin/v0.1-gpa` skipped the three patch-identical GPA design
+  commits, the post-rebase full gate passed, and dependency pins stayed
+  unchanged.
 - [ ] Replace the running D1 witness with a fresh Stage-B validation run:
   signal PID `4136723` and escalate to `SIGKILL` if the non-polling legacy scan
   does not stop; preserve `logs/`, delete only the terminal `store/`, rebuild
