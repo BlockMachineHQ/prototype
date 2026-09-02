@@ -1287,6 +1287,17 @@ commit can be pinned.
   `db3ae38` for a fresh-snapshot soak under the 8-GiB read-cache profile.
 ## 2026-09-02
 
+- **SIMD-0392 activated on mainnet and halted the first Stage-B fresh run** —
+  the approved D1 turnover completed (witness disposed, Stage B deployed and
+  launched), the fresh bootstrap reproduced merge-time owner indexes
+  (`Kept`), and the run then failed closed at driver init: the snapshot epoch
+  (slot `443785056`) reports `relax_post_exec_min_balance_check` active —
+  activated between slots `443676151` and `443785056` that same day. Every
+  future fresh snapshot trips the guard until the reward port lands; no
+  pre-activation archive exists on D1/A1/F1, and the 529 GiB interrupted
+  store is terminal →
+  [halt report](docs/reports/2026-09-02-d1-gpa-stageb-simd0392-halt.md).
+
 - **GPA Stage B serves configured indexed owners through `getProgramAccounts`**
   — the store now traverses current base-plus-delta owner members with
   Agave-pinned dataSize/memcmp/dataSlice semantics, exact shadow/tombstone

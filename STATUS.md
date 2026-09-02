@@ -1571,16 +1571,19 @@ revisions; they do not make D1 an active runtime host.
   rebase onto `origin/v0.1-gpa` skipped the three patch-identical GPA design
   commits, the post-rebase full gate passed, and dependency pins stayed
   unchanged.
-- [ ] Replace the running D1 witness with a fresh Stage-B validation run:
-  signal PID `4136723` and escalate to `SIGKILL` if the non-polling legacy scan
-  does not stop; preserve `logs/`, delete only the terminal `store/`, rebuild
-  release-locked, and relaunch the same fresh-snapshot command without
-  `--gpa-seed-cross-check`. Curl-validate vote-owner GPA, memcmp/dataSize,
-  `dataSlice` with full `space`, unindexed owner `-32010`, refused
-  `withContext`/oversized filters `-32602`, `minContextSlot` `-32016`, the
-  64 MiB result cap and single-flight refusal `-32012`, and health while GPA
-  runs. Binding choices are 64 MiB, 32 slots, and 30 seconds;
-  `tokenAccountState`, base58 result encoding, and `jsonParsed` remain refused.
+- [ ] Replace the D1 witness with a fresh Stage-B validation run. Partially
+  executed 2026-09-02: the witness had already been killed (137, no
+  checkpoint), its terminal store deleted, Stage B deployed and launched —
+  but the run halted fail-closed on the newly active SIMD-0392 guard before
+  RPC opened, and no pre-activation archive exists on D1/A1/F1. The launch,
+  curl validation, and cycle now wait on the SIMD-0392 port and a
+  post-2026-09-05 ingress source. On the first post-port run, curl-validate
+  vote-owner GPA, memcmp/dataSize, `dataSlice` with full `space`, unindexed
+  owner `-32010`, refused `withContext`/oversized filters `-32602`,
+  `minContextSlot` `-32016`, the 64 MiB result cap and single-flight refusal
+  `-32012`, and health while GPA runs. Binding choices are 64 MiB, 32 slots,
+  and 30 seconds; `tokenAccountState`, base58 result encoding, and
+  `jsonParsed` remain refused.
 - [ ] Complete the still-open clean schema-v11 cycle on the fresh Stage-B run:
   at least 128 exact matches, clean stop, same-store reopen, at least 128 new
   exact matches, and clean stop; then record the dated evidence and update the
@@ -1608,6 +1611,7 @@ revisions; they do not make D1 an active runtime host.
 ## Evidence
 
 - [P1/A1 bm and Agave memory-pressure sample](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md)
+- [D1 GPA Stage-B SIMD-0392 halt](docs/reports/2026-09-02-d1-gpa-stageb-simd0392-halt.md)
 - [D1 GPA schema-v11 witness abort handoff](docs/reports/2026-09-02-d1-gpa-v11-witness-abort.md)
 - [D1 Agave 4.2.1 clean-resume override](docs/reports/2026-08-23-d1-agave-421-clean-resume-override.md)
 - [Agave 4.2.1 migration design](docs/design/agave-4.2.1-migration.md)
