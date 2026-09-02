@@ -1117,6 +1117,13 @@ commit can be pinned.
 
 ## 2026-09-02 (GPA line)
 
+- **Retired the legacy full-walk seeding path (design decision 16)** — with the
+  clean schema-v11 cycle passed, `delta_accounts()`, `accounts_by_owner()`,
+  base `scan_owned`, `DeltaAccountScan`, and `--gpa-seed-cross-check` are
+  deleted (`0ee4a80`); the indexed owner-unit seeding is the only path and the
+  §15.1 post-seed cache-state property tests are the permanent oracle. Full
+  gate green with 434 tests.
+
 - **GPA feature acceptance passed: the clean schema-v11 cycle completed live on
   D1** — on the merged line (`59c4984`), a fresh post-SIMD-0392 extraction
   (slot `443798060`) replayed to tip with zero reconciled mismatch, published

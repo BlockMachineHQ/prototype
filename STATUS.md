@@ -1570,9 +1570,11 @@ revisions; they do not make D1 an active runtime host.
   [cycle report](docs/reports/2026-09-02-d1-gpa-stageb-clean-v11-cycle.md).
   Binding choices: 64 MiB, 32 slots, 30 seconds; `tokenAccountState`, base58
   result encoding, and `jsonParsed` remain refused.
-- [ ] Retire the `delta_accounts()` legacy walk and `--gpa-seed-cross-check`
-  per design decision 16, now unblocked by the passed cycle; the §15.1
-  post-seed cache-state property test stays as the permanent oracle.
+- [x] Retire the `delta_accounts()` legacy walk and `--gpa-seed-cross-check`
+  per design decision 16 (`0ee4a80`, 2026-09-02, unblocked by the passed
+  cycle): `accounts_by_owner`, base `scan_owned`, and `DeltaAccountScan` went
+  with it; the §15.1 post-seed cache-state property tests remain the permanent
+  oracle and the full gate stays green (434 tests).
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies
