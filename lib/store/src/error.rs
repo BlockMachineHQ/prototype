@@ -46,6 +46,12 @@ pub enum StoreError {
     UnindexedOwner { owner: solana_pubkey::Pubkey },
     #[error("owner indexes have not converged for this store open")]
     OwnerIndexesNotReady,
+    #[error("GPA query has {count} filters; maximum is 4")]
+    GpaFilterLimit { count: usize },
+    #[error("malformed GPA filter: {reason}")]
+    MalformedGpaFilter { reason: &'static str },
+    #[error("GPA accumulated results exceed the {limit} byte limit")]
+    GpaResultLimit { limit: usize },
 }
 
 impl From<bincode::Error> for StoreError {

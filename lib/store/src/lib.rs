@@ -30,6 +30,7 @@ pub use owner_index::{
 };
 pub use store::{
     AccountLocation, AccountView, AccountWrite, AccountsStore, Checkpoint, DeltaAccountIndexEntry,
-    DeltaTierStats, accounts_dir, snapshot_owner_index_writer, write_base_registry,
-    write_base_shard_index, write_bootstrap_meta,
+    DeltaTierStats, GpaAccount, GpaAccountSource, GpaDataSlice, GpaFilter, GpaVisitResult,
+    accounts_dir, snapshot_owner_index_writer, write_base_registry, write_base_shard_index,
+    write_bootstrap_meta,
 };

@@ -88,6 +88,45 @@ pub enum AccountLocation {
     Absent,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GpaFilter {
+    DataSize(u64),
+    Memcmp { offset: u64, bytes: Vec<u8> },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GpaDataSlice {
+    pub offset: u64,
+    pub length: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpaAccountSource {
+    Delta,
+    Base,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GpaAccount {
+    pub pubkey: Pubkey,
+    pub modification_slot: Slot,
+    pub lamports: u64,
+    pub rent_epoch: u64,
+    pub owner: Pubkey,
+    pub executable: bool,
+    pub space: u64,
+    pub data: Vec<u8>,
+    pub source: GpaAccountSource,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GpaVisitResult {
+    pub accounts_visited: u64,
+    pub completed: bool,
+    pub completed_store_slot: Slot,
+    pub last_commit_age: Duration,
+}
+
 /// Current post-snapshot delta state for rebuilding derived replay caches.
 pub struct DeltaAccountScan {
     pub live: Vec<(Pubkey, AccountView)>,
@@ -517,20 +556,26 @@ impl AccountsStore {
             .get(owner)
             .copied()
             .ok_or(StoreError::UnindexedOwner { owner: *owner })?;
-        let indexes = self.owner_indexes.lock().unwrap();
-        let indexes = indexes.as_ref().ok_or(StoreError::OwnerIndexesNotReady)?;
-        let owner_index = indexes.get(owner);
-        if self.base.is_some() && owner_index.is_none() {
-            return Err(StoreError::Corrupt(format!(
-                "converged owner index missing configured owner {owner}"
-            )));
+        {
+            let indexes = self.owner_indexes.lock().unwrap();
+            let indexes = indexes.as_ref().ok_or(StoreError::OwnerIndexesNotReady)?;
+            if self.base.is_some() && !indexes.contains_key(owner) {
+                return Err(StoreError::Corrupt(format!(
+                    "converged owner index missing configured owner {owner}"
+                )));
+            }
         }
 
         let mut out = Vec::new();
         for shard in 0..base::SHARD_COUNT {
-            let nominations = owner_index
-                .map(|index| index.entries_for_shard(shard as u8))
-                .unwrap_or_default();
+            let nominations = {
+                let indexes = self.owner_indexes.lock().unwrap();
+                let indexes = indexes.as_ref().ok_or(StoreError::OwnerIndexesNotReady)?;
+                indexes
+                    .get(owner)
+                    .map(|index| index.entries_for_shard(shard as u8))
+                    .unwrap_or_default()
+            };
             let collected = self
                 .delta
                 .collect_owner_shard(shard, owner_id, &nominations)?;
@@ -543,6 +588,102 @@ impl AccountsStore {
             }
         }
         Ok(out)
+    }
+
+    /// Visit current durable accounts for one configured owner. Order is
+    /// unspecified. Returning `false` from `visitor` stops traversal cleanly.
+    pub fn visit_indexed_accounts_by_owner(
+        &self,
+        owner: &Pubkey,
+        filters: &[GpaFilter],
+        data_slice: Option<GpaDataSlice>,
+        max_result_bytes: Option<usize>,
+        mut should_continue: impl FnMut() -> bool,
+        mut visitor: impl FnMut(GpaAccount) -> bool,
+    ) -> Result<GpaVisitResult> {
+        validate_gpa_filters(filters)?;
+        let owner_id = self
+            .owner_ids
+            .get(owner)
+            .copied()
+            .ok_or(StoreError::UnindexedOwner { owner: *owner })?;
+        {
+            let indexes = self.owner_indexes.lock().unwrap();
+            let indexes = indexes.as_ref().ok_or(StoreError::OwnerIndexesNotReady)?;
+            if self.base.is_some() && !indexes.contains_key(owner) {
+                return Err(StoreError::Corrupt(format!(
+                    "converged owner index missing configured owner {owner}"
+                )));
+            }
+        }
+
+        let mut accounts_visited = 0u64;
+        let mut completed = true;
+        let mut budget = GpaBudget::new(max_result_bytes);
+        'shards: for shard in 0..base::SHARD_COUNT {
+            // Nominations and delta membership are resolved against one shard
+            // lock hold, so a concurrent commit cannot make a key miss or emit
+            // from both tiers. Delta bytes are projected into owned values
+            // before that lock is released; callbacks never run under it.
+            let nominations = {
+                let indexes = self.owner_indexes.lock().unwrap();
+                let indexes = indexes.as_ref().ok_or(StoreError::OwnerIndexesNotReady)?;
+                indexes
+                    .get(owner)
+                    .map(|index| index.entries_for_shard(shard as u8))
+                    .unwrap_or_default()
+            };
+            let collected = self.delta.collect_gpa_shard(
+                shard,
+                owner_id,
+                &nominations,
+                GpaQuery {
+                    owner: *owner,
+                    filters,
+                    data_slice,
+                },
+                &mut should_continue,
+                &mut budget,
+            )?;
+            if !collected.completed {
+                completed = false;
+                break;
+            }
+            for account in collected.delta {
+                if !should_continue() {
+                    completed = false;
+                    break 'shards;
+                }
+                accounts_visited += 1;
+                if !visitor(account) {
+                    completed = false;
+                    break 'shards;
+                }
+            }
+            if let Some(base) = &self.base {
+                for entry in collected.surviving_base {
+                    if !should_continue() {
+                        completed = false;
+                        break 'shards;
+                    }
+                    if let Some(account) =
+                        base.get_at_for_gpa(&entry, *owner, filters, data_slice, &mut budget)?
+                    {
+                        accounts_visited += 1;
+                        if !visitor(account) {
+                            completed = false;
+                            break 'shards;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(GpaVisitResult {
+            accounts_visited,
+            completed,
+            completed_store_slot: self.completed_store_slot(),
+            last_commit_age: self.last_commit_age(),
+        })
     }
 
     pub fn delta_tombstones(&self) -> Vec<Pubkey> {
@@ -995,6 +1136,139 @@ impl AccountsStore {
     }
 }
 
+fn validate_gpa_filters(filters: &[GpaFilter]) -> Result<()> {
+    if filters.len() > 4 {
+        return Err(StoreError::GpaFilterLimit {
+            count: filters.len(),
+        });
+    }
+    for filter in filters {
+        if let GpaFilter::Memcmp { offset, bytes } = filter {
+            if bytes.len() > 128 {
+                return Err(StoreError::MalformedGpaFilter {
+                    reason: "memcmp byte length exceeds 128",
+                });
+            }
+            let len = u64::try_from(bytes.len()).map_err(|_| StoreError::MalformedGpaFilter {
+                reason: "memcmp byte length exceeds u64",
+            })?;
+            offset
+                .checked_add(len)
+                .ok_or(StoreError::MalformedGpaFilter {
+                    reason: "memcmp offset plus byte length overflows u64",
+                })?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct GpaAccountFields<'a> {
+    pub pubkey: Pubkey,
+    pub modification_slot: Slot,
+    pub lamports: u64,
+    pub rent_epoch: u64,
+    pub owner: Pubkey,
+    pub executable: bool,
+    pub data: &'a [u8],
+    pub source: GpaAccountSource,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GpaQuery<'a> {
+    pub owner: Pubkey,
+    pub filters: &'a [GpaFilter],
+    pub data_slice: Option<GpaDataSlice>,
+}
+
+pub(crate) struct GpaBudget {
+    limit: Option<usize>,
+    used: usize,
+}
+
+impl GpaBudget {
+    fn new(limit: Option<usize>) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    pub fn charge(&mut self, projected_data_len: usize) -> Result<()> {
+        let added = std::mem::size_of::<GpaAccount>().saturating_add(projected_data_len);
+        self.used = self.used.saturating_add(added);
+        if self.limit.is_some_and(|limit| self.used > limit) {
+            return Err(StoreError::GpaResultLimit {
+                limit: self.limit.unwrap(),
+            });
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn project_gpa_account(
+    fields: GpaAccountFields<'_>,
+    filters: &[GpaFilter],
+    data_slice: Option<GpaDataSlice>,
+    budget: &mut GpaBudget,
+) -> Result<Option<GpaAccount>> {
+    if fields.lamports == 0 {
+        return Ok(None);
+    }
+    if filters.iter().any(
+        |filter| matches!(filter, GpaFilter::DataSize(size) if *size != fields.data.len() as u64),
+    ) {
+        return Ok(None);
+    }
+    for filter in filters {
+        if let GpaFilter::Memcmp { offset, bytes } = filter {
+            let Ok(start) = usize::try_from(*offset) else {
+                return Ok(None);
+            };
+            let Some(end) = start.checked_add(bytes.len()) else {
+                return Ok(None);
+            };
+            if fields.data.get(start..end) != Some(bytes.as_slice()) {
+                return Ok(None);
+            }
+        }
+    }
+    let projected = match data_slice {
+        None => fields.data,
+        Some(slice) => {
+            let Ok(start) = usize::try_from(slice.offset) else {
+                budget.charge(0)?;
+                return Ok(Some(GpaAccount {
+                    pubkey: fields.pubkey,
+                    modification_slot: fields.modification_slot,
+                    lamports: fields.lamports,
+                    rent_epoch: fields.rent_epoch,
+                    owner: fields.owner,
+                    executable: fields.executable,
+                    space: fields.data.len() as u64,
+                    data: Vec::new(),
+                    source: fields.source,
+                }));
+            };
+            if start >= fields.data.len() {
+                &[]
+            } else {
+                let length = usize::try_from(slice.length).unwrap_or(usize::MAX);
+                let end = start.saturating_add(length).min(fields.data.len());
+                &fields.data[start..end]
+            }
+        }
+    };
+    budget.charge(projected.len())?;
+    Ok(Some(GpaAccount {
+        pubkey: fields.pubkey,
+        modification_slot: fields.modification_slot,
+        lamports: fields.lamports,
+        rent_epoch: fields.rent_epoch,
+        owner: fields.owner,
+        executable: fields.executable,
+        space: fields.data.len() as u64,
+        data: projected.to_vec(),
+        source: fields.source,
+    }))
+}
+
 fn normalize_owner_set(owners: &[Pubkey]) -> Result<Vec<Pubkey>> {
     let mut owners = owners.to_vec();
     owners.sort_unstable();
@@ -1239,6 +1513,27 @@ mod tests {
         }
     }
 
+    fn gpa(
+        store: &AccountsStore,
+        owner: &Pubkey,
+        filters: &[GpaFilter],
+        data_slice: Option<GpaDataSlice>,
+    ) -> Result<(Vec<GpaAccount>, GpaVisitResult)> {
+        let mut accounts = Vec::new();
+        let result = store.visit_indexed_accounts_by_owner(
+            owner,
+            filters,
+            data_slice,
+            None,
+            || true,
+            |account| {
+                accounts.push(account);
+                true
+            },
+        )?;
+        Ok((accounts, result))
+    }
+
     #[test]
     fn open_creates_empty_store() {
         let dir = tempdir().unwrap();
@@ -1416,6 +1711,306 @@ mod tests {
             store.indexed_accounts_by_owner(&unindexed),
             Err(StoreError::UnindexedOwner { .. })
         ));
+    }
+
+    #[test]
+    fn gpa_filters_slices_and_admission() {
+        let dir = tempdir().unwrap();
+        let owner = Pubkey::new_from_array([1u8; 32]);
+        let unindexed = Pubkey::new_from_array([2u8; 32]);
+        let store = AccountsStore::open(dir.path(), &[owner]).unwrap();
+        assert!(matches!(
+            gpa(&store, &unindexed, &[], None),
+            Err(StoreError::UnindexedOwner { .. })
+        ));
+        assert!(matches!(
+            gpa(&store, &owner, &[], None),
+            Err(StoreError::OwnerIndexesNotReady)
+        ));
+        store.converge_owner_indexes(&[owner]).unwrap();
+
+        let first = Pubkey::new_from_array([3u8; 32]);
+        let second = Pubkey::new_from_array([4u8; 32]);
+        store
+            .commit_slot(
+                9,
+                &[
+                    AccountWrite {
+                        pubkey: first,
+                        lamports: 10,
+                        rent_epoch: 7,
+                        owner,
+                        executable: true,
+                        data: b"abcdef",
+                    },
+                    AccountWrite {
+                        pubkey: second,
+                        lamports: 20,
+                        rent_epoch: 8,
+                        owner,
+                        executable: false,
+                        data: b"abcxyz",
+                    },
+                ],
+                &[],
+                None,
+            )
+            .unwrap();
+
+        let filters = [
+            GpaFilter::DataSize(6),
+            GpaFilter::Memcmp {
+                offset: 3,
+                bytes: b"def".to_vec(),
+            },
+        ];
+        let (accounts, result) = gpa(
+            &store,
+            &owner,
+            &filters,
+            Some(GpaDataSlice {
+                offset: 4,
+                length: 99,
+            }),
+        )
+        .unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].pubkey, first);
+        assert_eq!(accounts[0].data, b"ef");
+        assert_eq!(accounts[0].space, 6);
+        assert_eq!(accounts[0].source, GpaAccountSource::Delta);
+        assert_eq!(result.accounts_visited, 1);
+        assert!(result.completed);
+        assert_eq!(result.completed_store_slot, 9);
+
+        let (at_end, _) = gpa(
+            &store,
+            &owner,
+            &[GpaFilter::Memcmp {
+                offset: 0,
+                bytes: b"abcdef".to_vec(),
+            }],
+            Some(GpaDataSlice {
+                offset: 6,
+                length: 1,
+            }),
+        )
+        .unwrap();
+        assert_eq!(at_end[0].data, b"");
+        assert_eq!(at_end[0].space, 6);
+        let (past_end, _) = gpa(
+            &store,
+            &owner,
+            &[],
+            Some(GpaDataSlice {
+                offset: u64::MAX,
+                length: u64::MAX,
+            }),
+        )
+        .unwrap();
+        assert!(past_end.iter().all(|account| account.data.is_empty()));
+
+        let five = vec![GpaFilter::DataSize(6); 5];
+        assert!(matches!(
+            gpa(&store, &owner, &five, None),
+            Err(StoreError::GpaFilterLimit { count: 5 })
+        ));
+        assert!(matches!(
+            gpa(
+                &store,
+                &owner,
+                &[GpaFilter::Memcmp {
+                    offset: u64::MAX,
+                    bytes: vec![1],
+                }],
+                None,
+            ),
+            Err(StoreError::MalformedGpaFilter { .. })
+        ));
+        assert!(matches!(
+            store.visit_indexed_accounts_by_owner(&owner, &[], None, Some(1), || true, |_| true,),
+            Err(StoreError::GpaResultLimit { limit: 1 })
+        ));
+        assert!(matches!(
+            gpa(
+                &store,
+                &owner,
+                &[GpaFilter::Memcmp {
+                    offset: 0,
+                    bytes: vec![1; 129],
+                }],
+                None,
+            ),
+            Err(StoreError::MalformedGpaFilter { .. })
+        ));
+    }
+
+    #[test]
+    fn gpa_owner_transitions_tombstones_and_early_stop() {
+        let dir = tempdir().unwrap();
+        let owner = Pubkey::new_from_array([1u8; 32]);
+        let other = Pubkey::new_from_array([2u8; 32]);
+        let store = AccountsStore::open(dir.path(), &[owner, other]).unwrap();
+        store.converge_owner_indexes(&[owner, other]).unwrap();
+        let moved_away = Pubkey::new_from_array([3u8; 32]);
+        let moved_in = Pubkey::new_from_array([4u8; 32]);
+        let deleted = Pubkey::new_from_array([5u8; 32]);
+        store
+            .commit_slot(
+                1,
+                &[
+                    AccountWrite {
+                        pubkey: moved_away,
+                        lamports: 1,
+                        rent_epoch: 0,
+                        owner,
+                        executable: false,
+                        data: b"away-old",
+                    },
+                    AccountWrite {
+                        pubkey: moved_in,
+                        lamports: 1,
+                        rent_epoch: 0,
+                        owner: other,
+                        executable: false,
+                        data: b"in-old",
+                    },
+                    AccountWrite {
+                        pubkey: deleted,
+                        lamports: 1,
+                        rent_epoch: 0,
+                        owner,
+                        executable: false,
+                        data: b"deleted",
+                    },
+                ],
+                &[],
+                None,
+            )
+            .unwrap();
+        store
+            .commit_slot(
+                2,
+                &[
+                    AccountWrite {
+                        pubkey: moved_away,
+                        lamports: 1,
+                        rent_epoch: 0,
+                        owner: other,
+                        executable: false,
+                        data: b"away-new",
+                    },
+                    AccountWrite {
+                        pubkey: moved_in,
+                        lamports: 1,
+                        rent_epoch: 0,
+                        owner,
+                        executable: false,
+                        data: b"in-new",
+                    },
+                ],
+                &[deleted],
+                None,
+            )
+            .unwrap();
+        // A zero-lamport write follows the same tombstone path and remains absent.
+        store
+            .commit_slot(
+                3,
+                &[AccountWrite {
+                    pubkey: deleted,
+                    lamports: 0,
+                    rent_epoch: 0,
+                    owner,
+                    executable: false,
+                    data: b"ignored",
+                }],
+                &[],
+                None,
+            )
+            .unwrap();
+
+        let (accounts, _) = gpa(&store, &owner, &[], None).unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].pubkey, moved_in);
+        let stopped = store
+            .visit_indexed_accounts_by_owner(&owner, &[], None, None, || true, |_| false)
+            .unwrap();
+        assert_eq!(stopped.accounts_visited, 1);
+        assert!(!stopped.completed);
+    }
+
+    #[test]
+    fn gpa_delta_projection_survives_concurrent_overwrite() {
+        use std::sync::{Arc, mpsc};
+
+        let dir = tempdir().unwrap();
+        let owner = Pubkey::new_from_array([1u8; 32]);
+        let key = Pubkey::new_from_array([7u8; 32]);
+        let store = Arc::new(AccountsStore::open(dir.path(), &[owner]).unwrap());
+        store.converge_owner_indexes(&[owner]).unwrap();
+        store
+            .commit_slot(
+                1,
+                &[AccountWrite {
+                    pubkey: key,
+                    lamports: 1,
+                    rent_epoch: 0,
+                    owner,
+                    executable: false,
+                    data: b"old-projected-bytes",
+                }],
+                &[],
+                None,
+            )
+            .unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (written_tx, written_rx) = mpsc::sync_channel(0);
+        let writer_store = Arc::clone(&store);
+        let writer = std::thread::spawn(move || {
+            entered_rx.recv().unwrap();
+            writer_store
+                .commit_slot(
+                    2,
+                    &[AccountWrite {
+                        pubkey: key,
+                        lamports: 2,
+                        rent_epoch: 0,
+                        owner,
+                        executable: false,
+                        data: b"new-bytes-reusing-slot",
+                    }],
+                    &[],
+                    None,
+                )
+                .unwrap();
+            written_tx.send(()).unwrap();
+        });
+        let result = store
+            .visit_indexed_accounts_by_owner(
+                &owner,
+                &[],
+                Some(GpaDataSlice {
+                    offset: 4,
+                    length: 9,
+                }),
+                None,
+                || true,
+                |account| {
+                    entered_tx.send(()).unwrap();
+                    written_rx.recv().unwrap();
+                    assert_eq!(account.data, b"projected");
+                    true
+                },
+            )
+            .unwrap();
+        writer.join().unwrap();
+        assert_eq!(result.accounts_visited, 1);
+        assert_eq!(
+            store.get(&key).unwrap().unwrap().data,
+            b"new-bytes-reusing-slot"
+        );
     }
 
     #[test]
@@ -1788,6 +2383,22 @@ mod tests {
             0
         );
         assert_eq!(store.indexed_accounts_by_owner(&owner).unwrap().len(), 1500);
+        let (base_accounts, _) = gpa(
+            &store,
+            &owner,
+            &[GpaFilter::DataSize(0)],
+            Some(GpaDataSlice {
+                offset: 0,
+                length: 0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(base_accounts.len(), 66);
+        assert!(
+            base_accounts
+                .iter()
+                .all(|account| account.source == GpaAccountSource::Base && account.data.is_empty())
+        );
         assert!(
             store
                 .indexed_accounts_by_owner(&empty_owner)
@@ -1860,12 +2471,30 @@ mod tests {
         assert_eq!(view.lamports, 777);
         assert_eq!(store.len(), 1500); // overwrote a base account, no net change
         assert_eq!(store.indexed_accounts_by_owner(&owner).unwrap().len(), 1500);
+        let (shadowed, _) = gpa(&store, &owner, &[], None).unwrap();
+        assert_eq!(shadowed.len(), 1500);
+        assert_eq!(
+            shadowed
+                .iter()
+                .filter(|account| account.pubkey == pk0)
+                .count(),
+            1
+        );
+        let replacement = shadowed
+            .iter()
+            .find(|account| account.pubkey == pk0)
+            .unwrap();
+        assert_eq!(replacement.source, GpaAccountSource::Delta);
+        assert_eq!(replacement.data, b"shadow");
 
         store.commit_slot(102, &[], &[pk0], None).unwrap();
         assert!(store.get(&pk0).unwrap().is_none());
         assert_eq!(store.delta.index_snapshot(), vec![(pk0.to_bytes(), false)]);
         assert_eq!(store.len(), 1499);
         assert_eq!(store.indexed_accounts_by_owner(&owner).unwrap().len(), 1499);
+        let (after_delete, _) = gpa(&store, &owner, &[], None).unwrap();
+        assert_eq!(after_delete.len(), 1499);
+        assert!(after_delete.iter().all(|account| account.pubkey != pk0));
         persist(&store);
         drop(store);
         let store = AccountsStore::open(dir.path(), &owners).unwrap();
