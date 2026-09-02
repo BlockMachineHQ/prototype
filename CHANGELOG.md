@@ -10,57 +10,300 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-09-02 (session 4)
+
+- **Recorded the observer-bank execution decisions and opened the phase 2-6
+  work line** — operator accepted design review gates 3-5 (drop-vs-halt
+  taxonomy; retention caps 8,192 banks / 512 depth / 8 GiB delta-union /
+  15-min drain timeout, tunable on A1 evidence; root-cadence subscriptions),
+  authorized phases 2-6 with P1-canary→A1-rotation per landing, one-shot
+  52%-latch removal at Phase 3, and full P1/A1/sahil authorization; sahil
+  leg-5 restarted fresh by the operator (`./run-agave.sh`,
+  `--accounts-index-limit 25GB`, no cgroup caps; repeat-OOM fallback is
+  clear-cache + restart). Recorded in `STATUS.md` and the design doc's gate
+  list (open gates: 1, 2, 6).
+- **Vendored `tower_vote_state` verbatim** (`core/src/consensus/
+  tower_vote_state.rs` from pinned `3e51643`) into `bm-parity` with all 7
+  upstream tests passing unmodified; `solana-vote-program` moved from dev to
+  regular dependency (no lockfile identity change); `DEPENDENCIES.md` updated
+  with the cut and the cost_tracker scoping (needs block_cost_limits +
+  transaction_cost → usage_cost → cost_model; solana-metrics already pinned).
+- **Fixed a gate break from `9f95cc4`** — the stream crate's doc comment
+  started a line with `>2/3`, tripping new clippy `doc_lazy_continuation`
+  lints; reflowed. Gate green: 410 tests workspace-wide (first run had 3
+  transient DNS failures in entrypoint-resolution tests; clean re-run
+  passed).
+- **Moved repair exclusion off the 52% latch onto duplicate-confirmed
+  popularity evidence** (Phase 1 remainder slice) — `ForkChoice` gained
+  `duplicate_confirmed_chain_from_root()`/`duplicate_confirmed_child()`
+  (live `stake_voted_subtree >= (total_stake * DUPLICATE_THRESHOLD)` per
+  upstream `repair/repair_weight.rs:754-830`; `>=` vs the latch's strict
+  `>`; out-of-catalog epochs saturate to never-popular so no-stake-evidence
+  slots stay repairable), and repair now snapshots that popularity chain
+  instead of the latch chain for provably-skipped gap exclusion and probe
+  anchoring. Repair exclusion now tracks the live cluster view through
+  harvest outages that stall the latch and survives the Phase 3 latch
+  removal. bm-shred 71 tests green (3 new: live-vs-latch divergence, exact
+  52/100 `>=` boundary, dead-child/gap stepping); full gate green.
+- **Resolved `cost_tracker` vendoring as direct consumption** —
+  `solana-cost-model` (git-pinned to the same `3e51643` fork) already
+  exposes `cost_tracker`/`transaction_cost` behind `agave-unstable-api`,
+  now declared explicitly on the workspace entry instead of inherited via
+  feature unification (lockfile unchanged); Phase 2 wires per-bank
+  `CostTracker::try_add` admission from the crate directly. Recorded in
+  `lib/parity/DEPENDENCIES.md`.
+- **Relaunched sahil leg-5** after its first attempt died tmux-and-all (log
+  lost with the pane; script logs to stdout): relaunched in tmux `observer`
+  with `PATH` fixed for the non-interactive shell (`~/.cargo/bin`) and
+  output teed to `~/observer/leg5.log`; bootstrap healthy, snapshot fetch
+  under way.
+- **Landed sibling FEC recovery** (Phase 1 remainder, P0-10): sibling
+  versions now carry their own per-erasure-set `FecBatch` state — data and
+  coding shreds of a conflicting version buffer into that version's set,
+  learn `num_data` from its coding headers/DATA_COMPLETE flag, and trigger
+  the same unlocked Reed-Solomon decode as the primary when the set becomes
+  recoverable. A holed conflicting version completes from its own coding
+  and can rescue a stalled primary through the existing P0-7 promotion;
+  recovered shreds are root-validated against the version tag (a foreign-
+  root reconstruction is skipped loudly); coding-byte retention accounting
+  releases when buffers resolve. 2 new window tests (recovery-completes-
+  promotes-serves; sub-recoverable sibling coding is inert and the primary
+  recovers only from its own pieces). bm-shred 73 tests, full gate green.
+
+## 2026-09-02 (session 3)
+
+- **Reconciled handoff documentation with live state** — corrected the false
+  present-tense `fda733e` byte-identity claim in `STATUS.md` (it held only for
+  the original `v0.1` baseline; `main @ 1c1bb4a` and the active line diverged
+  by the Agave 4.2.1 migration — the schema-v10 clean-checkpoint-reuse
+  contract is the durable invariant), marked Phase 0 executed and the
+  SIMD-0392 live epoch-1027 crossing complete, clarified the A1
+  checkpoint-resume/spent-store sequence, and recorded the current serving
+  semantics (cluster `confirmed`/`finalized` distinct from the transitional
+  52% `ConfirmedGate`; `processed` still names the committed frontier),
+  including matching RPC/stream crate doc comments (`df8a7c4`/`2d2e1c6`
+  behavior) and the observer-bank design doc's phase/gate state. Read-only
+  host snapshot recorded: P1 (checkout `a15dc93`, docs-only past `21f4570`;
+  running process launched 12:04Z resuming `443663999` — binaries embed no
+  git revision, legs are identified by launch log and checkpoint) catching up
+  at `443701777`, 75,322 matched, zero mismatch/drop/fatal; A1 `6b4e5dd`
+  soak at tip `443716834`, 13,719 matched, zero mismatch/drop/fatal, 10.43M
+  decode- vs 1.78M repair-inserted.
+
+## 2026-09-02 (session 2)
+
+- **Diagnosed the twin overnight clean halts as the epoch-1027 SIMD-0392
+  activation** (feature `BY4Jh…` = `relax_post_exec_min_balance_check`,
+  boundary slot `443664000`): both P1 (`a5f7f59`, 37,619 matched) and A1
+  (`db3ae38`, 44,807 matched, ~4h at tip) exited zero with reusable
+  checkpoints at `443663999` and no boundary mutation →
+  [report](docs/reports/2026-09-02-epoch-1027-simd-0392-clean-halt.md).
+- **Accepted the epoch-1027 crossing live on P1** — checkpoint resume at
+  `443663999`, SIMD-0392 activated at the boundary, 1,151,634 stake reward
+  items over 375 partitions computed and distributed with zero mismatch,
+  drop, or fatal through and beyond the distribution window.
+- **Fixed an oracle-checkpoint version break (`6b4e5dd`)** — `df8a7c4`
+  changed the checkpoint-embedded `SlotConfirm` layout while the version
+  stayed 2, making `db3ae38`-era checkpoints undecodable (hit live resuming
+  A1; store went dirty → fresh relaunch). v3 now names the current layout;
+  the bump discipline is documented on the constant.
+- **Landed the SIMD-0392 partitioned-reward delegation adjustment
+  (`21f4570`)** — verbatim ports of `delegation_may_need_adjustment`,
+  the `redeem_stake_rewards` adjustment branch (saturating/uncapped at
+  calculation; adjustment-only items with unadvanced credits), and the
+  distribution-time `adjust_delegation_for_rent` cap (current lamports,
+  activated rent, immediate deactivation at zero); begin/restore share the
+  exact selection including the missing-vote branch; the fail-closed reward
+  guard now names `custom_commission_collector` (inflation side unported);
+  the integrated boundary fixture swaps its CCC gate for SIMD-0392 with an
+  over-delegated validator + orphan adjustment-only stake and proves the
+  Active-rewards restart reproduces the adjusted item set (35 suites, gate
+  green).
+
 ## 2026-09-02
 
-- **SIMD-0392 activated on mainnet and halted the first Stage-B fresh run** —
-  the approved D1 turnover completed (witness disposed, Stage B deployed and
-  launched), the fresh bootstrap reproduced merge-time owner indexes
-  (`Kept`), and the run then failed closed at driver init: the snapshot epoch
-  (slot `443785056`) reports `relax_post_exec_min_balance_check` active —
-  activated between slots `443676151` and `443785056` that same day. Every
-  future fresh snapshot trips the guard until the reward port lands; no
-  pre-activation archive exists on D1/A1/F1, and the 529 GiB interrupted
-  store is terminal →
-  [halt report](docs/reports/2026-09-02-d1-gpa-stageb-simd0392-halt.md).
-
-- **GPA Stage B serves configured indexed owners through `getProgramAccounts`**
-  — the store now traverses current base-plus-delta owner members with
-  Agave-pinned dataSize/memcmp/dataSlice semantics, exact shadow/tombstone
-  handling, cooperative cancellation, and a pre-allocation result budget. The
-  bridge exposes an owned callback surface, and RPC runs one scan at a time on
-  a blocking lane with 64 MiB result, 32-slot lag, and 30-second commit-age
-  limits; unindexed owners fail closed and health remains responsive. The
-  post-rebase full gate passes with 371 tests and unchanged dependency pins.
-  This landed under an explicit operator override before the clean schema-v11
-  D1 cycle; fresh-run curl and stop/reopen evidence remain pending →
-  [design](docs/design/gpa-owner-index.md).
-
-- **GPA owner indexes now ride the snapshot winner merge instead of randomly
-  rereading the landed base** — the first schema-v11 D1 attempt at `fd427c1`
-  exceeded 11 TiB of physical reads without publishing an owner file because
-  `build_owner_entries` followed pubkey order into scattered append-vec pages.
-  Fresh extraction now carries a dense configured-owner tag in existing
-  transient row padding, emits only live winning locations into bounded
-  owner-grouped fragments, and streams canonical checksummed `BMOWNIDX` files
-  before bootstrap publication; the old exact walk remains the fallback for a
-  newly configured, missing, or corrupt index. Owner transitions, tombstone
-  winners, empty owners, cross-shard ordering, canonical-format equivalence,
-  and more than 64 owners are covered, and the full local gate passes →
-  [design](docs/design/gpa-owner-index.md).
+- **Landed the cluster `confirmed` commitment (agave optimistic-confirmation
+  parity)** — `SlotConfirm` latches both agave thresholds from one
+  distinct-voter tally (52% duplicate + >2/3 supermajority, truncated
+  VoteStakeTracker crossing); the new `CommitmentTracker`
+  (lib/replay/commitment.rs) tallies exact-`(slot, bank hash)` votes from
+  successfully replayed votes and verified gossip votes, publishes
+  slot-keyed only once bm holds the committed slot (catch-up crossings
+  immediate, tip crossings pending until the commit flushes ascending).
+  Gossip vote verification now retains the attested bank hash. RPC/stream
+  `confirmed` resolves to the cluster-confirmed tip (52% ConfirmedGate
+  remains a separate transitional phase). Live on the P1 canary mid-catch-up:
+  `bm_replay_cluster_confirmed_total` climbing, lag 0, RPC serving
+  `getSlot(confirmed)` (`df8a7c4`).
+- **Validated the cluster commitments at the node tier (40-minute matched
+  window, P1 vs public mainnet RPC)** — processed containment 2025/2025,
+  confirmed 2023/2025 with immediate reconvergence, time-aligned lead
+  median +1 slot (p95 +4) for confirmed; finalized 3-7 slots behind, never
+  ahead; plus an algorithm-tier differential tying `SlotConfirm`'s
+  two-threshold crossings to the vendored `VoteStakeTracker` →
+  [report](docs/reports/2026-09-02-cluster-commitments-landed.md).
+- **Landed the cluster `finalized` commitment (supermajority-root
+  aggregation)** — agave `get_highest_super_majority_root` semantics:
+  vote-account Tower roots (gossip-carried) weighted by delegated stake,
+  descending-root cumulative >2/3 crossing, clamped to bm's committed
+  frontier. RPC/stream `finalized` resolves to it; gauges
+  `bm_replay_cluster_finalized_{tip,lag_slots}` (`2d2e1c6`).
+- **Fixed and canary-accepted blocker 4 (zero-subtree-stake stall)** —
+  root cause: single-shot completions evicted at the 8,192-slot feed-map
+  cap lost fork-choice edges; the fix sizes the map to the window span
+  (1<<19) and re-links in-window holes from authoritative window state. The
+  P1 canary (`db3ae38`) reproduced the burst conditions live: two transient
+  post-tip lag excursions (peak ≈ 2,307 slots) self-healed (14,350 heals,
+  `buffered_slots_dropped=0`), tip held 4h44m+ with
+  `bankhash_matched=77,647 / mismatched=0`, no wedge-class stall →
+  [report](docs/reports/2026-09-02-blocker4-fix-p1-canary-acceptance.md).
+- **Rolled the Phase 1 soak to A1 (64-GB class)** — operator set the
+  support envelope at the 64-GB machine class (A1 + sahil-class Agave;
+  32-GB P1 thrashes on long soaks). The healthy `a8f18b4` A1 soak was
+  clean-stopped through `make stop` (exit 0, verified checkpoint), the
+  Phase 0 parity-run worktree detached, and the checkout moved to
+  `db3ae38` for a fresh-snapshot soak under the 8-GiB read-cache profile.
 
 ## 2026-09-01
 
-- **GPA Stage A makes configured owners durable store citizens** — schema v11
-  persists dense delta owner IDs and normalized owner sets, builds identity-bound
-  checksummed base owner files, remaps changed sets, refuses unindexed owners,
-  exposes freshness watermarks, and rewires startup stakes seeding through the
-  indexed durable merge plus the mandatory tombstone scan; the legacy walk
-  remains available only for the first-run cross-check, and the full local gate
-  passes with 314 tests →
-  [design](docs/design/gpa-owner-index.md).
+- **Classified blocker 4's zero-subtree-stake stall at the mechanism
+  level** — the wedged P1 fresh-snapshot run was caught live, its vote
+  trail captured, and its dead-run window decoded byte-level: P1's window
+  held the cluster's exact majority versions (three spilled slots match
+  finalized RPC blocks on parent/tx-count/signature), the cluster
+  confirmed the wedge slot 53 minutes before P1's backfilled frontier
+  arrived (gossip votes structurally unavailable; in-block chain cut by a
+  gap at the exact child), and the designed harvest heal failed to lift
+  the subtree for 14 h — the remaining repro target. The run's 09:14Z
+  death was a session build triggering the OOM killer (lesson recorded);
+  F1's A1 feed fix was verified live (`bm_decode_inserted_total`
+  0→climbing on the unmodified soak) →
+  [report](docs/reports/2026-09-01-blocker4-stall-evidence.md).
+
+- **Landed the Phase 1 block-identity core on the 52%-gate runtime** —
+  per-FEC-set merkle-root identity through parse/window/completion
+  (`SlotComplete` carries the completed version's set-0 root), bounded
+  sibling retention replacing the first-wins drop (4 versions / 8 MiB per
+  slot, counted evictions; coding shreds can no longer pollute a primary
+  Reed-Solomon set), promotion of a completed sibling over a stalled
+  primary (the P0-7 poisoned-boundary strand fix), and the root-aware
+  feed policy: a differing set-0 root is sibling evidence
+  (`bm_replay_sibling_completions_total`), never a halt;
+  one-version-two-parents corruption still halts. Window sibling
+  observability (`bm_shred_sibling_*`). Gate green, 378 tests; commits
+  `4f877da`→`c97debd`; recorded remainder (repair exclusion off the
+  latch, sibling FEC recovery, head-sharing versions) and the soak
+  rollout are open (commits `4900277`→`c97debd`) →
+  [design](docs/design/agave-observer-bank-parity.md).
+- **Closed the Phase 0 remainder: classified the A1 corpus, exposed the
+  F1 misdirection, and validated the matched-window harness** —
+  direction-/variant-aware `bm-parity-decode` (`--host-ip`) re-decoded
+  the four A1 legs: zero data-shred identities with >1 chained merkle
+  root (all 12.65M digest conflicts are same-block transport
+  re-serialization — 181k many-version identities vs 116 two-version in
+  `seg`; the only genuine duplicate-slot evidence is the cluster's own
+  447k DuplicateShred proofs over 36 slots), the true inbound vote
+  corpus is 2.38M records, and `misdirected_shreds`=20.7M with live
+  `bm_decode_inserted_total=0` proves **F1 delivers A1's feed to the
+  gossip port and the A1 soak replays entirely off repair**. Observer
+  leg-4 (Yellowstone removed per operator) OOM-died at the same ~91% of
+  accounts-index generation as leg-2 — kernel `oom_kill 2`, no cgroup
+  limit — a fresh-snapshot observer restart does not fit a 64-GB host
+  (operator host decision pending). A 33-minute matched window against
+  the public mainnet RPC ran the node-tier harness end to end: bm
+  replayed every reference-observed slot, 6,327 transitions, zero
+  discontinuities, gate lag median 7 slots (3-19). New tools:
+  `bm-parity-trace`, `lib/parity::conflict`; classified samples in
+  `lib/parity/fixtures/captured/` →
+  [report](docs/reports/2026-09-01-phase0-classification-and-node-tier.md).
 
 ## 2026-08-31
 
+- **Carved the Phase 0 captures and stood up the node-tier trace tools** —
+  `lib/carve` (bm-carve CLI) streams the 2026-08-31 pcaps with bounded
+  memory and classifies shred/repair/gossip streams; two parser bugs were
+  found against the live captures (SLL2 protocol offset/order, IP/UDP
+  network-order fields) and fixed. Results: P1's F1 stream is single-peer
+  at ~24 ppm duplicates (no conflicting versions possible), while A1's
+  live-soak capture holds ~1,500-peer turbine shreds with ~55% duplicate
+  payloads, a 3,000-peer repair corpus, and 2,100-peer gossip traffic
+  carrying full vote transactions. `lib/parity::trace` normalizes the sahil
+  observer poller ndjson and `bank frozen` logs and diffs transition
+  sequences. Observer profile on `sahil`: leader-schedule absence proven
+  (vacuous propagation precondition), no tower persisted on clean
+  `--no-voting` exit; leg-2 file-logged restart collecting traces →
+  [report](docs/reports/2026-08-31-phase0-capture-and-harness.md).
+- **Stood up the Phase 0 algorithm-tier differential harness (`lib/parity`)** —
+  vendored the pinned-Agave (`3e51643`) consensus modules
+  `tree_diff`, `vote_stake_tracker`, and
+  `latest_validator_votes_for_frozen_banks` verbatim (their six upstream
+  unit tests pass unmodified) plus a documented core-only cut of
+  `HeaviestSubtreeForkChoice` (Bank/Tower-coupled items cut with inline
+  markers; pure methods re-homed; upstream test module excluded with the
+  rationale recorded). Five shared fixtures (descendant-vote confirmation,
+  sibling-fork defection latch, lower-slot tiebreak, subtract-on-change,
+  duplicate-slot versions) drive both the vendored modules and bm's
+  `fork_choice`/`vote_tally` ports with identical inputs, asserting
+  per-step subtree-weight equality and pinning bm's documented divergences
+  (52% latch, slot-only identity). `VersionedEpochStakes` is a parity-local
+  mirror because the upstream constructor is feature-gated behind
+  `dev-context-only-utils` (lockfile side effects); all compile-level
+  findings recorded for open gate 6 in `lib/parity/DEPENDENCIES.md`. Test
+  surface only — nothing wired into the runtime. Full local gate passed
+  (check, Clippy `-D warnings`, release tests) →
+  [design](docs/design/agave-observer-bank-parity.md).
+- **Executed the Phase 0 time-boxed fixture-capture window (passive interface
+  captures on P1 and A1)** — operator-approved one-hour budget, executed
+  within it. Four raw pcap legs per host under
+  `/home/bm/phase0-capture/20260831T1450Z/` on each host (manifests record
+  windows, filters, revisions, and the A1 live-bm context incl. metrics
+  snapshots `t0/t1/t2`): P1 captured the F1 Jito fanout on `udp/8001` with bm
+  stopped; A1 captured `udp/8001 + udp/9001 + udp/8002` (shreds, repair,
+  gossip) passively alongside its healthy `a8f18b4` soak (zero bank-hash
+  mismatches throughout). Effective coverage ~13:49Z→13:04Z plus
+  ~13:12Z→13:34Z true UTC per host (~37 min combined), all files
+  header-verified. No repo code changed (tcpdump used instead of capture
+  hooks); operational note: Debian tcpdump's privsep chroot breaks `-G`
+  rotation to absolute paths — `-Z root` is required. The capture also
+  surfaced a fresh instance of the missing-ALT fatal: the P1 `22e48a4`
+  run halted at `bank_slot=443139151` (11:23:54Z) — a fresh-snapshot
+  reproduction of blocker 3; quarantine artifact, log, and store metadata
+  preserved on P1 (`/home/bm/fatal-evidence/20260831-alt-slot443139151/`),
+  terminal store cleared by operator decision, and P1 relaunched as a clean
+  soak on `22e48a4` (tmux `bm-soak`).
+- **Revised the tentative Agave observer-bank parity design to revision 2**
+  — applied a three-agent audit (bm-code verification, pinned-Agave
+  verification at `3e51643`, adversarial grill) and recorded the operator
+  decisions: rooted-only durable delta with a RAM confirmed chain replacing
+  the optimistic confirmed commit (resolves the missing-rooted-state and
+  unsatisfiable-shutdown holes), block-identity/window work sequenced first
+  on the current 52%-gate runtime, and slot-keyed confirmed visibility
+  matching pinned Agave (the stricter exact-hash freeze gate was dropped).
+  Added specs revision 1 lacked: retention caps with eviction and re-fetch,
+  drop-vs-halt taxonomy, gossip-fed root aggregation for the shutdown drain,
+  epoch-stake handling under boundary stalls, bank-hash-oracle fate,
+  subscription cadence, repair exclusion replacement, and a two-tier Phase 0
+  differential oracle with fixture capture time-boxed by the 2026-09-05
+  ingress deadline. Documentation only; implementation remains gated →
+  [design](docs/design/agave-observer-bank-parity.md).
+- **Replaced the active D1-only host model with P1 tests and A1 soaks** — added
+  evidence-backed P1/A1 machine summaries and a shared standing procedure,
+  moved the common firewall source to `ops/hosts`, retired D1 to historical
+  context, removed A1's obsolete snapshot-provider Makefile entry, and recorded
+  the bounded P1/A1 bm plus Agave/Yellowstone memory-pressure sample. The sample
+  found continuous reclaim on 32-GB-class P1 versus mostly reclaim-free
+  64-GB-class A1 while preserving the observer-bank proposal's controlled-
+  comparison caveat. Local `make gate` passed 351 tests plus formatting,
+  locked checks, Clippy, doc-tests, and the release build →
+  [procedure](docs/development/hosts.md),
+  [evidence](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md).
+- **Recorded a tentative Agave processed/confirmed observer-bank design** — the
+  proposal removes bm's historical custom 52% replay gate from the target
+  architecture, keeps processed forks RAM-only, ports the minimum pinned-Agave
+  HSF/Tower and exact-hash >2/3 confirmation state machines, and preserves the
+  single-version delta through an optimistic confirmed-commit plus terminal
+  root-violation contract. It is documentation only and remains unapproved for
+  implementation → [design](docs/design/agave-observer-bank-parity.md).
 - **Wired account subscriptions over the Yellowstone stream plugin** —
   `Subscribe` now serves `accounts` filters instead of refusing them with
   "no source in bm yet". The driver stashes each slot's net CHANGED write-set
@@ -119,10 +362,10 @@ commit can be pinned.
 - **Enabled the API plugins by default in `make run` and opened their ports in
   the D1 firewall source** — the operator Makefile now passes
   `--rpc-bind`/`--stream-bind` on `0.0.0.0:8100/:8101` (overridable via
-  `RPC_BIND`/`STREAM_BIND`), and `ops/d1/nftables.conf` accepts TCP 8100/8101
+  `RPC_BIND`/`STREAM_BIND`), and the host firewall source accepts TCP 8100/8101
   from any source. CLI bare-flag loopback defaults are unchanged; applying the
   ruleset on D1 remains a separately approved firewall action →
-  [Makefile](Makefile), [nftables.conf](ops/d1/nftables.conf).
+  [Makefile](Makefile), [nftables.conf](ops/hosts/nftables.conf).
 - **Grafana dashboard v17 lands the metrics-audit fixes** — a full audit
   verified all 173 emitted metrics are cataloged, described, and type-consistent
   with the dashboard referencing them verbatim; v17 then fixes the always-empty

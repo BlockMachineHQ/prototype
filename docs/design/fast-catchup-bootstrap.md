@@ -197,8 +197,9 @@ The superseded design proposed that when the store became ready at `S`:
   store-ready path then drops the RPC dep (manifest schedule). This dependency
   was removed; current bootstrap makes zero RPC calls.
 - **Historical host firewall note.** D1 identity and safety are summarized in
-  `docs/machines/bm-eu-d1.md`; its repository firewall source is
-  `ops/d1/nftables.conf`. Do not reuse an old interactive firewall command.
+  `docs/machines/bm-eu-d1.md`. The repository firewall source was later
+  generalized to `ops/hosts/nftables.conf`; do not reuse an old interactive
+  firewall command.
 - **Disk**: size for the spool (≥ full download window of data shreds) — ties
   directly to the "attach more disks" plan; ideally the shred window on a separate
   NVMe from the account store to avoid read/write contention during the hand-off.

@@ -30,17 +30,20 @@ use thiserror::Error;
 
 use crate::ReplayTransaction;
 use crate::alt::StoreAddressLoader;
+use crate::commitment::CommitmentTracker;
 use crate::driver::{EntryExec, ReplayDriver, SanitizeParams};
 use crate::locks::{EntryLocks, LockError, critical_path_dag_ns};
 use crate::metrics::{
     BANKHASH_CLUSTER_ONLY, BANKHASH_COMPUTED, BANKHASH_COMPUTED_UNRECONCILED,
     BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED, BANKHASH_OLDEST_UNRECONCILED,
     BANKHASH_PENDING, BANKHASH_RECONCILED, BM_FATAL, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO,
-    CATCHUP_SECONDS, FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE,
-    FORKCHOICE_HEAVIEST_TIP, FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS,
-    FORKCHOICE_UNKNOWN_EPOCH_VOTES, OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_HIT,
-    OVERLAY_BASE_CACHE_MISS, OVERLAY_BASE_CACHE_SEED, OVERLAY_DELTA_ALIVE_BYTES,
-    OVERLAY_DELTA_ALLOCATIONS, OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
+    CATCHUP_SECONDS, CLUSTER_CONFIRMED_LAG_SLOTS, CLUSTER_CONFIRMED_PENDING, CLUSTER_CONFIRMED_TIP,
+    CLUSTER_CONFIRMED_TOTAL, CLUSTER_FINALIZED_LAG_SLOTS, CLUSTER_FINALIZED_TIP,
+    FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE, FORKCHOICE_HEAVIEST_TIP,
+    FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS, FORKCHOICE_UNKNOWN_EPOCH_VOTES,
+    OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_HIT, OVERLAY_BASE_CACHE_MISS,
+    OVERLAY_BASE_CACHE_SEED, OVERLAY_DELTA_ALIVE_BYTES, OVERLAY_DELTA_ALLOCATIONS,
+    OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
     OVERLAY_DELTA_REUSED_ALLOCATIONS, OVERLAY_DELTA_SEGMENTS, OVERLAY_FLUSH_BACKLOG,
     OVERLAY_FLUSH_COMMIT_NS, OVERLAY_FLUSH_ERROR, OVERLAY_GET_BASE, OVERLAY_GET_HOT,
     OVERLAY_HOT_ACCOUNTS, OWNER_INDEX_UPDATE_NS, REPLAY_APPLY_WRITES_CALLS, REPLAY_APPLY_WRITES_NS,
@@ -53,10 +56,10 @@ use crate::metrics::{
     REPLAY_HARVEST_VOTES_NS, REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT,
     REPLAY_HOUSEKEEPING_NS, REPLAY_LAG_SLOTS, REPLAY_ORACLE_RECONCILE_NS,
     REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS,
-    REPLAY_SANITIZE_VERIFY_NS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES,
-    REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
-    REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, STORE_DISK_AVAILABLE_BYTES,
-    TIP_SLOTS_PER_SEC,
+    REPLAY_SANITIZE_VERIFY_NS, REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC,
+    REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS,
+    REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS,
+    STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -77,7 +80,19 @@ const LOG_CADENCE: Duration = Duration::from_secs(10);
 /// seed gap that gates parent-contiguous progress. 8192 covers a long download
 /// with margin; only a replay that falls permanently behind real-time (a
 /// separate go/no-go failure) would exceed it.
-const MAX_BUFFERED_SLOTS: usize = 8192;
+/// Feed-side completion map bound. The map mirrors the shred window's span
+/// above the replay root (one `(slot, parent)` pair per completed slot, a few
+/// dozen bytes each) and MUST be large enough to hold every completion of a
+/// catch-up: completions are single-shot (the window signals a slot once), so
+/// an evicted entry's fork-choice edge and vote harvest are lost permanently —
+/// the 2026-09-01 blocker-4 wedge class (99 evictions during a burst left
+/// `443467567` a permanent hole; descendant weights dead-ended at the orphaned
+/// parent and the gate starved with the slot complete on disk and invisible to
+/// repair). Sized far above any real window span (57k slots observed on a
+/// ~56k-slot catch-up; a multi-day stall might reach a few hundred thousand)
+/// while keeping the worst-case map at a few tens of MB. Eviction of the
+/// HIGHEST slots remains the last-resort backstop, not a routine event.
+const MAX_BUFFERED_SLOTS: usize = 1 << 19;
 const REPLAY_VERIFY_THREADS: usize = 4;
 /// Cores held back from the auto-sized `bmReplayExec` pool for gossip / shred
 /// ingest / repair / the verify pool, so parallel execution doesn't starve them.
@@ -387,11 +402,26 @@ impl HarvestState {
         &mut self,
         frontier: Slot,
         window: &ShredWindow,
-        slots: &BTreeMap<Slot, Slot>,
+        slots: &mut BTreeMap<Slot, Slot>,
         fork_choice: &Mutex<ForkChoice>,
         bridge: &Bridge,
     ) -> u64 {
         let hi = frontier.saturating_add(HARVEST_WINDOW);
+        // Blocker-4 self-heal: a completion-map hole (an entry lost to a past
+        // eviction — completions are single-shot) permanently orphans the tree
+        // above it and starves the gate while the window still holds the slot
+        // complete. Pull each in-window gap's parent back from the window so
+        // the relink below re-inserts the edge. Bounded to the 128-slot
+        // harvest window per pass.
+        for slot in frontier.saturating_add(1)..=hi {
+            if slots.contains_key(&slot) {
+                continue;
+            }
+            if let Some(parent) = window.completed_slot_parent(slot) {
+                tracing::info!(slot, parent, "healed completion-map hole from window state");
+                slots.insert(slot, parent);
+            }
+        }
         let window_slots: Vec<(Slot, Slot)> = slots
             .range(frontier.saturating_add(1)..=hi)
             .map(|(&slot, &parent)| (slot, parent))
@@ -678,6 +708,10 @@ impl SlotProfile {
 struct FeedStats {
     completed_slots_seen: u64,
     stale_sets: u64,
+    /// Completions of a slot whose set-0 merkle root differs from the
+    /// first-completed version's — conflicting block versions surfacing
+    /// as evidence (Phase 1 / P0-10), never a halt on this runtime.
+    sibling_completions: u64,
     slots_replayed: u64,
     entries_replayed: u64,
     transactions_replayed: u64,
@@ -699,6 +733,7 @@ impl FeedStats {
         Self {
             completed_slots_seen: 0,
             stale_sets: 0,
+            sibling_completions: 0,
             slots_replayed: 0,
             entries_replayed: 0,
             transactions_replayed: 0,
@@ -794,6 +829,7 @@ pub fn spawn_feed(
     initial: BTreeMap<Slot, Slot>,
     tip: Arc<AtomicU64>,
     fork_choice: Arc<Mutex<ForkChoice>>,
+    commitment: Arc<Mutex<CommitmentTracker>>,
     bridge: Arc<Bridge>,
     exit: Arc<AtomicBool>,
     fatal: Arc<AtomicBool>,
@@ -814,6 +850,7 @@ pub fn spawn_feed(
                     initial,
                     tip,
                     fork_choice,
+                    commitment,
                     bridge,
                     exit,
                     fatal,
@@ -857,6 +894,7 @@ fn run(
     initial: BTreeMap<Slot, Slot>,
     tip: Arc<AtomicU64>,
     fork_choice: Arc<Mutex<ForkChoice>>,
+    commitment: Arc<Mutex<CommitmentTracker>>,
     bridge: Arc<Bridge>,
     exit: Arc<AtomicBool>,
     fatal: Arc<AtomicBool>,
@@ -891,6 +929,10 @@ fn run(
     // slot the window completed while the snapshot downloaded. Empty on a plain
     // (serial) start.
     let mut slots: BTreeMap<Slot, Slot> = initial;
+    // First-completed set-0 merkle root per slot — the version identity the
+    // sibling-completion policy compares against (spool-seeded slots learn
+    // their reference root from the first live completion).
+    let mut slot_roots: BTreeMap<Slot, Hash> = BTreeMap::new();
     let (mut dag, async_profiles) = DagState::new();
     let mut stats = FeedStats::new(driver.current_slot(), async_profiles);
 
@@ -965,7 +1007,12 @@ fn run(
     // blocking on the live stream. With a spool seed nothing is usually ready yet
     // (the `[S, T0]` seed gap gates progress until repair fills it), but a seed
     // with no gap replays immediately rather than stalling until the next signal.
-    trim_slots(&mut slots, driver.current_slot(), &mut stats);
+    trim_slots(
+        &mut slots,
+        &mut slot_roots,
+        driver.current_slot(),
+        &mut stats,
+    );
     match replay_ready_slots(
         &mut slots,
         &window,
@@ -977,6 +1024,7 @@ fn run(
         &mut stats,
         &mut oracle,
         &fork_choice,
+        &commitment,
         &mut harvest,
         &mut dag,
         &bridge,
@@ -1057,28 +1105,49 @@ fn run(
 
                 let slot = complete.slot;
                 let mut newly_confirmed = Vec::new();
+                // Root-aware completion classification: a completion whose
+                // set-0 merkle root differs from the first-completed
+                // version's is a conflicting block version (Phase 1 /
+                // P0-10) — evidence, never a halt on this runtime. The
+                // same version reporting two parents remains corruption.
+                let mut sibling_evidence = false;
                 if let Some(parent_slot) = slots.get(&slot) {
-                    if *parent_slot != complete.parent_slot {
-                        tracing::error!(
-                            slot,
-                            first = *parent_slot,
-                            second = complete.parent_slot,
-                            "replay feed halted — slot reported two parents (ambiguous chain)"
-                        );
-                        fatal_halt(&exit, &fatal, "ambiguous_parent");
-                        flush_metrics(
-                            &mut stats,
-                            &slots,
-                            driver,
-                            &oracle,
-                            &fork_choice,
-                            &tip,
-                            &mut dag,
-                        );
-                        return FeedExit::Fatal;
+                    match classify_completion(
+                        slot_roots.get(&slot).copied(),
+                        *parent_slot,
+                        complete.parent_slot,
+                        complete.merkle_root,
+                    ) {
+                        CompletionClass::Record => {
+                            slot_roots.insert(slot, complete.merkle_root);
+                        }
+                        CompletionClass::SiblingEvidence => {
+                            sibling_evidence = true;
+                        }
+                        CompletionClass::CorruptAmbiguousParent => {
+                            tracing::error!(
+                                slot,
+                                first = *parent_slot,
+                                second = complete.parent_slot,
+                                root = %complete.merkle_root,
+                                "replay feed halted — one block version reported two parents (corrupt version)"
+                            );
+                            fatal_halt(&exit, &fatal, "ambiguous_parent");
+                            flush_metrics(
+                                &mut stats,
+                                &slots,
+                                driver,
+                                &oracle,
+                                &fork_choice,
+                                &tip,
+                                &mut dag,
+                            );
+                            return FeedExit::Fatal;
+                        }
                     }
                 } else {
                     slots.insert(slot, complete.parent_slot);
+                    slot_roots.insert(slot, complete.merkle_root);
                     newly_confirmed.extend(
                         fork_choice
                             .lock()
@@ -1086,9 +1155,22 @@ fn run(
                             .insert(slot, complete.parent_slot),
                     );
                 }
+                if sibling_evidence {
+                    stats.sibling_completions += 1;
+                    tracing::warn!(
+                        slot,
+                        sibling_root = %complete.merkle_root,
+                        "sibling block version completed for an already-seen slot"
+                    );
+                }
                 publish_confirmed(&bridge, &newly_confirmed);
 
-                trim_slots(&mut slots, driver.current_slot(), &mut stats);
+                trim_slots(
+                    &mut slots,
+                    &mut slot_roots,
+                    driver.current_slot(),
+                    &mut stats,
+                );
                 match replay_ready_slots(
                     &mut slots,
                     &window,
@@ -1100,6 +1182,7 @@ fn run(
                     &mut stats,
                     &mut oracle,
                     &fork_choice,
+                    &commitment,
                     &mut harvest,
                     &mut dag,
                     &bridge,
@@ -1169,6 +1252,7 @@ fn run(
                     &mut stats,
                     &mut oracle,
                     &fork_choice,
+                    &commitment,
                     &mut harvest,
                     &mut dag,
                     &bridge,
@@ -1221,6 +1305,7 @@ fn run(
                     &mut stats,
                     &mut oracle,
                     &fork_choice,
+                    &commitment,
                     &mut harvest,
                     &mut dag,
                     &bridge,
@@ -1275,6 +1360,7 @@ fn run(
                     &mut stats,
                     &mut oracle,
                     &fork_choice,
+                    &commitment,
                     &mut harvest,
                     &mut dag,
                     &bridge,
@@ -1598,12 +1684,17 @@ pub fn publish_confirmed(bridge: &Bridge, newly_confirmed: &[Slot]) {
 /// and can never roll a commit back, so one commit is simultaneously the
 /// processed-frontier advance and the root advance — the `Committed` and
 /// `Rooted` phases fire together by construction.
+///
+/// The commit is also bm's frozen-bank analog for the cluster-confirmation
+/// tracker: any pending exact-hash >2/3 crossings at/below this slot become
+/// VISIBLE now (agave `notify_or_defer` publishes on freeze).
 fn publish_commit(
     bridge: &Bridge,
     slot: Slot,
     parent: Slot,
     outcome: &SlotOutcome,
     driver: &ReplayDriver,
+    commitment: &Mutex<CommitmentTracker>,
 ) {
     let height = driver.block_height();
     let mut hash = [0u8; 32];
@@ -1626,11 +1717,65 @@ fn publish_commit(
         parent,
         SlotPhase::Committed,
     )));
+    let newly_visible = commitment.lock().unwrap().note_committed(slot);
+    publish_cluster_confirmed(bridge, &newly_visible, commitment);
     bridge.hub.publish(BridgeEvent::Slot(SlotEvent::with_parent(
         slot,
         parent,
         SlotPhase::Rooted,
     )));
+}
+
+/// Publish a cluster supermajority-root advance (agave `finalized`
+/// semantics from vote-account root aggregation): advance the view's
+/// cluster-finalized tip (monotone max) and emit the tip gauge.
+pub fn publish_cluster_finalized(
+    bridge: &Bridge,
+    slot: Slot,
+    commitment: &Mutex<CommitmentTracker>,
+) {
+    bridge.view.advance_cluster_finalized_slot(slot);
+    let tracker = commitment.lock().unwrap();
+    ::metrics::gauge!(CLUSTER_FINALIZED_TIP).set(tracker.finalized_slot() as f64);
+    ::metrics::gauge!(CLUSTER_FINALIZED_LAG_SLOTS).set(
+        bridge
+            .view
+            .committed_slot()
+            .saturating_sub(tracker.finalized_slot()) as f64,
+    );
+    tracing::info!(slot, "cluster finalized (supermajority root)");
+}
+
+/// Publish cluster-optimistically-confirmed slots (agave `confirmed`
+/// semantics): advance the view's cluster-confirmed tip (monotone max), emit
+/// one `SlotPhase::Confirmed` event per slot (ascending from both callers),
+/// and emit the event-driven commitment metrics. `slots` must be non-empty.
+pub fn publish_cluster_confirmed(
+    bridge: &Bridge,
+    slots: &[Slot],
+    commitment: &Mutex<CommitmentTracker>,
+) {
+    if slots.is_empty() {
+        return;
+    }
+    let (tip, pending) = {
+        let tracker = commitment.lock().unwrap();
+        (tracker.confirmed_slot(), tracker.pending_len())
+    };
+    let tip = tip.unwrap_or(0);
+    for &slot in slots {
+        bridge.view.advance_cluster_confirmed_slot(slot);
+        bridge.hub.publish(BridgeEvent::Slot(SlotEvent::new(
+            slot,
+            SlotPhase::Confirmed,
+        )));
+        tracing::info!(slot, "cluster optimistically confirmed (exact hash >2/3)");
+    }
+    let frontier = bridge.view.committed_slot();
+    ::metrics::counter!(CLUSTER_CONFIRMED_TOTAL).increment(slots.len() as u64);
+    ::metrics::gauge!(CLUSTER_CONFIRMED_TIP).set(tip as f64);
+    ::metrics::gauge!(CLUSTER_CONFIRMED_PENDING).set(pending as f64);
+    ::metrics::gauge!(CLUSTER_CONFIRMED_LAG_SLOTS).set(frontier.saturating_sub(tip) as f64);
 }
 
 /// Convert the driver's stashed net changed write-set into bridge account
@@ -1682,6 +1827,7 @@ fn replay_ready_slots(
     stats: &mut FeedStats,
     oracle: &mut Oracle,
     fork_choice: &Mutex<ForkChoice>,
+    commitment: &Mutex<CommitmentTracker>,
     harvest: &mut HarvestState,
     dag: &mut DagState,
     bridge: &Bridge,
@@ -1775,7 +1921,7 @@ fn replay_ready_slots(
             "slot replayed"
         );
         let reconcile_start = Instant::now();
-        reconcile_oracle(slot, &outcome, oracle, driver)?;
+        reconcile_oracle(slot, &outcome, oracle, driver, commitment, bridge)?;
         stats.profile.oracle_reconcile_ns = stats
             .profile
             .oracle_reconcile_ns
@@ -1801,7 +1947,7 @@ fn replay_ready_slots(
             fc.set_root(slot);
             harvest.frontier_advanced(slot, &fc);
         }
-        publish_commit(bridge, slot, parent, &outcome, driver);
+        publish_commit(bridge, slot, parent, &outcome, driver, commitment);
         stats.profile.housekeeping_ns = stats
             .profile
             .housekeeping_ns
@@ -1916,24 +2062,40 @@ fn harvest_votes_inline(
 /// proceed past a frozen bank whose hash fails verification (agave's verify is
 /// likewise silent on success — the running match count lands in the periodic
 /// summary line, not a per-slot log).
+///
+/// The same successfully-executed votes also feed the cluster-confirmation
+/// tracker (agave `confirmed` semantics: exact `(slot, hash)` >2/3 tallies
+/// count replayed + verified-gossip votes). A crossing on a slot bm already
+/// committed publishes immediately; the just-replayed slot's own crossing
+/// (its attestations live in LATER blocks) pends until that commit.
 fn reconcile_oracle(
     slot: Slot,
     outcome: &SlotOutcome,
     oracle: &mut Oracle,
     driver: &ReplayDriver,
+    commitment: &Mutex<CommitmentTracker>,
+    bridge: &Bridge,
 ) -> Result<(), ReplayFeedError> {
     if let Some(r) = oracle.observe_computed(slot, outcome.computed_hash) {
         check_reconcile(r, oracle, |slot, computed, cluster| {
             record_store_mismatch(driver, slot, computed, cluster)
         })?;
     }
-    for (voter, voted_slot, hash) in &outcome.votes {
-        if let Some(r) = oracle.observe_cluster_vote(*voter, *voted_slot, *hash) {
-            check_reconcile(r, oracle, |slot, computed, cluster| {
-                record_store_mismatch(driver, slot, computed, cluster)
-            })?;
+    let mut newly_visible = Vec::new();
+    {
+        let mut tracker = commitment.lock().unwrap();
+        for (voter, voted_slot, hash) in &outcome.votes {
+            if let Some(r) = oracle.observe_cluster_vote(*voter, *voted_slot, *hash) {
+                check_reconcile(r, oracle, |slot, computed, cluster| {
+                    record_store_mismatch(driver, slot, computed, cluster)
+                })?;
+            }
+            if let Some(visible) = tracker.observe_vote(*voter, *voted_slot, *hash) {
+                newly_visible.push(visible);
+            }
         }
     }
+    publish_cluster_confirmed(bridge, &newly_visible, commitment);
     Ok(())
 }
 
@@ -2720,10 +2882,46 @@ fn verify_ticks(
     Ok(())
 }
 
-fn trim_slots(slots: &mut BTreeMap<Slot, Slot>, current_slot: Slot, stats: &mut FeedStats) {
+/// How a completion of an already-seen slot classifies against the first
+/// recorded version (Phase 1 / P0-10 policy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompletionClass {
+    /// Same version (or the first observation of a spool-seeded slot):
+    /// record the root, run the normal path.
+    Record,
+    /// A conflicting block version (differing set-0 merkle root): evidence,
+    /// never a halt on this single-fork runtime.
+    SiblingEvidence,
+    /// One version reporting two parents: corruption — the retained fatal.
+    CorruptAmbiguousParent,
+}
+
+fn classify_completion(
+    first_root: Option<Hash>,
+    first_parent: Slot,
+    parent: Slot,
+    root: Hash,
+) -> CompletionClass {
+    match first_root {
+        // Spool-seeded slot learning its reference root: any first root is
+        // the recorded version.
+        None => CompletionClass::Record,
+        Some(first) if first != root => CompletionClass::SiblingEvidence,
+        Some(_) if first_parent != parent => CompletionClass::CorruptAmbiguousParent,
+        Some(_) => CompletionClass::Record,
+    }
+}
+
+fn trim_slots(
+    slots: &mut BTreeMap<Slot, Slot>,
+    slot_roots: &mut BTreeMap<Slot, Hash>,
+    current_slot: Slot,
+    stats: &mut FeedStats,
+) {
     // O(log n + kept) split instead of an O(n) retain — this runs per received
     // completion against a buffer of up to MAX_BUFFERED_SLOTS entries.
     *slots = slots.split_off(&(current_slot + 1));
+    *slot_roots = slot_roots.split_off(&(current_slot + 1));
     // On overflow drop the HIGHEST (furthest-ahead) slots, never the lowest.
     // Under confirmation gating the feed holds completed slots above the frontier
     // longer while their child confirms; the lowest of those is exactly the next
@@ -2733,7 +2931,9 @@ fn trim_slots(slots: &mut BTreeMap<Slot, Slot>, current_slot: Slot, stats: &mut 
     // ever recovers. A buffer this deep means replay has fallen catastrophically
     // behind real time — a separate go/no-go failure.
     while slots.len() > MAX_BUFFERED_SLOTS {
-        slots.pop_last();
+        if let Some((slot, _)) = slots.pop_last() {
+            slot_roots.remove(&slot);
+        }
         stats.buffered_slots_dropped += 1;
     }
 }
@@ -2917,6 +3117,7 @@ fn emit_log(
     counter!(REPLAY_TRANSACTIONS).increment(stats.transactions_replayed);
     counter!(REPLAY_COMPLETED_SEEN).increment(stats.completed_slots_seen);
     counter!(REPLAY_STALE_SETS).increment(stats.stale_sets);
+    counter!(REPLAY_SIBLING_COMPLETIONS).increment(stats.sibling_completions);
     counter!(REPLAY_BUFFERED_DROPPED).increment(stats.buffered_slots_dropped);
     counter!(REPLAY_TAKE_SLOT_NS).increment(stats.profile.take_slot_ns);
     counter!(REPLAY_PREPARE_SLOT_NS).increment(stats.profile.prepare_slot_ns);
@@ -3823,6 +4024,71 @@ mod tests {
         Bridge::new()
     }
 
+    /// Blocker-4 regression: a completion evicted from the feed's map (the
+    /// single-shot completion channel never re-delivers) leaves the window
+    /// still holding the slot complete. The harvest pass must pull the hole's
+    /// parent back from window state and relink the fork-choice edge so
+    /// descendant weights reach the frontier's child again.
+    #[test]
+    fn harvest_pass_heals_completion_map_hole_from_window_state() {
+        use solana_entry::entry::Entry;
+        use solana_hash::Hash;
+        use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+
+        let dir = std::env::temp_dir().join(format!("bm-heal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let window = bm_shred::ShredWindow::open(
+            &dir,
+            bm_shred::WindowConfig {
+                ram_slots: 4096,
+                ram_bytes: 0,
+            },
+            565,
+        )
+        .unwrap();
+        let keypair = solana_keypair::Keypair::new();
+        for (slot, parent) in [(566u64, 565u64), (567, 566), (568, 567)] {
+            let shredder = Shredder::new(slot, parent, 0, 0).unwrap();
+            let entries = vec![Entry::new(&Hash::default(), slot, Vec::new())];
+            let (data, _) = shredder.entries_to_merkle_shreds_for_tests(
+                &keypair,
+                &entries,
+                true,
+                Hash::default(),
+                0,
+                0,
+                &ReedSolomonCache::default(),
+                &mut ProcessShredsStats::default(),
+            );
+            for shred in &data {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+        }
+
+        // The feed map lost 567 (a past eviction): only 566 and 568 remain.
+        let mut slots = std::collections::BTreeMap::from([(566u64, 565u64), (568, 567)]);
+        let mut stakes = std::collections::HashMap::new();
+        let voter = solana_keypair::Keypair::new().pubkey();
+        stakes.insert(voter, 100);
+        let fork_choice = std::sync::Mutex::new(bm_shred::ForkChoice::new(565, stakes, 100));
+        let bridge = bridge_for_tests();
+        let mut harvest = HarvestState::new(window.clone());
+        harvest.run_or_request(565, &window, &mut slots, &fork_choice, &bridge);
+
+        // The hole is healed from window state and the edge relinked: 568's
+        // subtree weight now propagates through 567 down to the frontier's
+        // child 566 (zero only because no votes were cast — the structural
+        // dead-end is what mattered).
+        assert_eq!(slots.get(&567), Some(&566), "hole healed from window state");
+        {
+            let fc = fork_choice.lock().unwrap();
+            assert!(fc.contains_slot(567), "edge re-inserted into fork choice");
+        }
+        drop(harvest);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn publish_confirmed_advances_tip_and_emits_gate_events() {
         let bridge = bridge_for_tests();
@@ -3858,7 +4124,11 @@ mod tests {
             dag_job: None,
         };
         let sub = bridge.hub.subscribe_default();
-        publish_commit(&bridge, 42, 41, &outcome, &driver);
+        let tracker = Mutex::new(crate::commitment::CommitmentTracker::new(
+            driver.current_slot(),
+            driver.epoch_stake_catalog(),
+        ));
+        publish_commit(&bridge, 42, 41, &outcome, &driver, &tracker);
 
         let height = driver.block_height();
         assert_eq!(bridge.view.committed_slot(), 42);
@@ -3911,7 +4181,11 @@ mod tests {
             .finalize_slot(2, 1, Hash::new_unique(), &pool)
             .unwrap();
 
-        publish_commit(&bridge, 42, 41, &outcome, &driver);
+        let tracker = Mutex::new(crate::commitment::CommitmentTracker::new(
+            driver.current_slot(),
+            driver.epoch_stake_catalog(),
+        ));
+        publish_commit(&bridge, 42, 41, &outcome, &driver, &tracker);
 
         // The account batch is observable alongside the slot events; the
         // batch carries the committed slot's number and a stamped write
@@ -3954,5 +4228,47 @@ mod tests {
         assert_eq!(update.rent_epoch, 77);
         assert_eq!(&update.data[..], &[8, 9, 10]);
         assert_eq!(update.write_version, 0, "assigned by the bridge at publish");
+    }
+
+    #[test]
+    fn completion_classification_is_root_aware() {
+        use super::{CompletionClass, classify_completion};
+
+        let root_a = Hash::new_unique();
+        let root_b = Hash::new_unique();
+
+        // Spool-seeded slot (no root recorded yet): the first observed root
+        // becomes the reference, whatever parent it carries.
+        assert_eq!(
+            classify_completion(None, 10, 10, root_a),
+            CompletionClass::Record
+        );
+        assert_eq!(
+            classify_completion(None, 10, 11, root_a),
+            CompletionClass::Record
+        );
+
+        // Same version, same parent: the normal path.
+        assert_eq!(
+            classify_completion(Some(root_a), 10, 10, root_a),
+            CompletionClass::Record
+        );
+
+        // Conflicting version (differing root): sibling evidence, never a
+        // halt — with either parent value.
+        assert_eq!(
+            classify_completion(Some(root_a), 10, 10, root_b),
+            CompletionClass::SiblingEvidence
+        );
+        assert_eq!(
+            classify_completion(Some(root_a), 10, 11, root_b),
+            CompletionClass::SiblingEvidence
+        );
+
+        // One version, two parents: corruption — the retained fatal.
+        assert_eq!(
+            classify_completion(Some(root_a), 10, 11, root_a),
+            CompletionClass::CorruptAmbiguousParent
+        );
     }
 }

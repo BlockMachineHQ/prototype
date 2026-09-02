@@ -5,6 +5,15 @@
 > and its tests. Historical implementation steps and host measurements below
 > are not current instructions, sizing guidance, or authorization.
 >
+> **Tentative target extension (2026-08-31):**
+> [`agave-observer-bank-parity.md`](agave-observer-bank-parity.md) preserves this
+> single-version durable store but proposes RAM-only copy-on-write observer banks
+> above it. Processed forks would never enter the store. Exact Agave-confirmed
+> ancestry would enter the delta optimistically under a fatal-on-root-violation
+> contract, and only rooted state could publish a reusable checkpoint. The
+> historical non-goal of all fork machinery remains true for `bm-store` itself,
+> not for the proposed replay layer. The proposal is unapproved.
+>
 > **2026-08-16 schema-v10 `v0.1` baseline:** the current store is the
 > immutable snapshot append-vec base plus the bounded slab/free-list delta and one
 > checksummed clean-shutdown state file plus a tiny sentinel that distinguishes

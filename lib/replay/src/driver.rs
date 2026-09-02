@@ -812,9 +812,9 @@ impl ReplayDriver {
         }
         assert!(
             features::active_unported_reward_feature(&feature_set).is_none(),
-            "a 4.2.1 reward-semantics feature is active in the snapshot epoch, but bm has not \
-             ported its partitioned-reward adjustment and collector accounting; refusing instead \
-             of reconstructing a different reward plan"
+            "a 4.2.1 inflation commission-collector feature is active in the snapshot epoch, but \
+             bm has not ported its collector accounting; refusing instead of reconstructing a \
+             different reward plan"
         );
         let new_warmup_cooldown_rate_epoch =
             feature_set.new_warmup_cooldown_rate_epoch(&epoch_schedule);
@@ -1424,13 +1424,46 @@ impl ReplayDriver {
         let new_rate = feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
         let use_fixed_point_stake_math =
             feature_set.is_active(&agave_feature_set::upgrade_bpf_stake_program_to_v5_1::id());
+        // SIMD-0392 restore parity (agave `recalculate_stake_rewards` →
+        // `redeem_delegation_rewards` reads the same feature flags and the
+        // restored bank's rent): the recalculated item set must reproduce the
+        // fresh calculation exactly, or the resumed distribution diverges.
+        let adjust_delegations_for_rent =
+            feature_set.is_active(&agave_feature_set::relax_post_exec_min_balance_check::id());
+        let rent = self.epoch_ctx().rent.clone();
         let mut all_stake_rewards = Vec::new();
-        for (stake_pubkey, (_account, state)) in cache.stake_accounts() {
+        for (stake_pubkey, (account, state)) in cache.stake_accounts() {
             let StakeStateV2::Stake(_meta, stake, _flags) = &state else {
                 continue;
             };
             let vote_pubkey = stake.delegation.voter_pubkey;
             let Some(vote_account) = distribution_vote_accounts.get(&vote_pubkey) else {
+                // SIMD-0392 adjustment-only item for a vote account absent from
+                // the distribution snapshot (agave calculation.rs:569-617) —
+                // identical to the fresh-boundary branch.
+                if adjust_delegations_for_rent {
+                    let status = crate::stakes::delegation_activation_status(
+                        &stake.delegation,
+                        rewarded_epoch,
+                        &history,
+                        new_rate,
+                        use_fixed_point_stake_math,
+                    );
+                    if rewards::delegation_may_need_adjustment(
+                        stake.delegation.stake,
+                        stake.delegation.stake,
+                        account.lamports(),
+                        rent.minimum_balance(account.data().len()),
+                        status,
+                    ) {
+                        all_stake_rewards.push(StakeRewardItem {
+                            stake_pubkey,
+                            new_stake: *stake,
+                            stake_reward: 0,
+                            commission_bps: 0,
+                        });
+                    }
+                }
                 continue;
             };
             let vote_state = vote_account.vote_state_view();
@@ -1453,6 +1486,9 @@ impl ReplayDriver {
                 &history,
                 new_rate,
                 use_fixed_point_stake_math,
+                account.lamports(),
+                rent.minimum_balance(account.data().len()),
+                adjust_delegations_for_rent,
             ) else {
                 continue;
             };
@@ -1578,7 +1614,7 @@ impl ReplayDriver {
                 boundary_slot,
                 %feature_id,
                 pending = pending_features.contains(&feature_id),
-                "reward feature requires unimplemented partition adjustment or collector accounting",
+                "reward feature requires unimplemented inflation commission-collector accounting",
             );
             return Ok(false);
         }
@@ -2731,18 +2767,23 @@ impl ReplayDriver {
             .collect();
         // Agave 4.2.1 removed the reward minimum-delegation filter. Every cached
         // stake delegation participates in both the points denominator and the
-        // reward pass.
-        let stake_accounts: Vec<(Pubkey, StakeStateV2)> = cache
-            .stake_accounts()
-            .into_iter()
-            .map(|(pubkey, (_account, state))| (pubkey, state))
-            .collect();
+        // reward pass. The ACCOUNT is retained: SIMD-0392's adjustment predicate
+        // needs each stake's current lamports and rent minimum
+        // (agave calculation.rs:562-566 `StakeAccount::lamports/data_len`).
+        let stake_accounts: Vec<(Pubkey, (solana_account::AccountSharedData, StakeStateV2))> =
+            cache.stake_accounts().into_iter().collect();
         let stake_history = cache.history();
         let new_rate = feature_set.new_warmup_cooldown_rate_epoch(&self.epoch_schedule);
         let use_fixed_point_stake_math =
             feature_set.is_active(&agave_feature_set::upgrade_bpf_stake_program_to_v5_1::id());
         let commission_in_bps =
             feature_set.is_active(&agave_feature_set::commission_rate_in_basis_points::id());
+        // SIMD-0392 (agave calculation.rs:541 `adjust_delegations_for_rent`,
+        // read from the boundary bank's post-activation feature set).
+        let adjust_delegations_for_rent =
+            feature_set.is_active(&agave_feature_set::relax_post_exec_min_balance_check::id());
+        // The boundary bank's post-activation rent (agave `self.rent_collector.rent`).
+        let rent = ec.rent.clone();
 
         // E2b — `delay_commission_updates` (agave calculation.rs:487-492). When
         // active, the reward split uses each vote account's commission from a
@@ -2812,7 +2853,7 @@ impl ReplayDriver {
         // Total points across all stake delegations (agave
         // calculate_reward_points_partitioned).
         let mut total_points: u128 = 0;
-        for (_pk, state) in &stake_accounts {
+        for (_pk, (_account, state)) in &stake_accounts {
             let StakeStateV2::Stake(_m, stake, _f) = state else {
                 continue;
             };
@@ -2878,17 +2919,47 @@ impl ReplayDriver {
         // delegation and a diverging hashed `num_partitions`.
         let mut all_stake_rewards: Vec<StakeRewardItem> = Vec::new();
         let mut commissions: HashMap<Pubkey, u64> = HashMap::new();
-        let redeemable: &[(Pubkey, StakeStateV2)] = if total_points == 0 {
-            &[]
-        } else {
-            &stake_accounts
-        };
-        for (pk, state) in redeemable {
+        let redeemable: &[(Pubkey, (solana_account::AccountSharedData, StakeStateV2))] =
+            if total_points == 0 {
+                &[]
+            } else {
+                &stake_accounts
+            };
+        for (pk, (account, state)) in redeemable {
             let StakeStateV2::Stake(_m, stake, _f) = state else {
                 continue;
             };
             let vote_pubkey = stake.delegation.voter_pubkey;
             let Some(va) = vote_accounts.get(&vote_pubkey) else {
+                // SIMD-0392 (agave calculation.rs:569-617): with no vote
+                // account there is no payout, but the delegation may still
+                // need a rent cap at distribution — emit an adjustment-only
+                // item carrying the UNMODIFIED stake (no credits advance, no
+                // commission). Predicated exactly as agave:
+                // `delegation_may_need_adjustment(stake, stake, lamports, min)`.
+                if adjust_delegations_for_rent {
+                    let status = crate::stakes::delegation_activation_status(
+                        &stake.delegation,
+                        rewarded_epoch,
+                        &stake_history,
+                        new_rate,
+                        use_fixed_point_stake_math,
+                    );
+                    if rewards::delegation_may_need_adjustment(
+                        stake.delegation.stake,
+                        stake.delegation.stake,
+                        account.lamports(),
+                        rent.minimum_balance(account.data().len()),
+                        status,
+                    ) {
+                        all_stake_rewards.push(StakeRewardItem {
+                            stake_pubkey: *pk,
+                            new_stake: *stake,
+                            stake_reward: 0,
+                            commission_bps: 0,
+                        });
+                    }
+                }
                 continue;
             };
             let vsv = va.vote_state_view();
@@ -2916,6 +2987,9 @@ impl ReplayDriver {
                 &stake_history,
                 new_rate,
                 use_fixed_point_stake_math,
+                account.lamports(),
+                rent.minimum_balance(account.data().len()),
+                adjust_delegations_for_rent,
             ) else {
                 continue;
             };
@@ -3107,6 +3181,13 @@ impl ReplayDriver {
         );
         let distribution_end = active.distribution_starting_block_height + num_partition_blocks;
         let partition_index = (block_height - active.distribution_starting_block_height) as usize;
+        // SIMD-0392 (agave distribution.rs:326-329, read per distribution block
+        // from the current bank's feature snapshot; constant intra-epoch).
+        let adjust_delegations_for_rent = self
+            .epoch_ctx()
+            .feature_set
+            .is_active(&agave_feature_set::relax_post_exec_min_balance_check::id());
+        let rent = self.epoch_ctx().rent.clone();
 
         let mut writes: Vec<(Pubkey, AccountSharedData)> = Vec::new();
         let mut distributed: u64 = 0;
@@ -3139,16 +3220,39 @@ impl ReplayDriver {
                         item.stake_pubkey
                     );
                 };
-                assert_eq!(
-                    old_stake.delegation.stake.saturating_add(item.stake_reward),
-                    item.new_stake.delegation.stake,
-                    "stake reward assertion (agave distribution.rs:212)"
-                );
+                // agave adds the reward lamports FIRST, then either caps the
+                // delegation against the account's CURRENT post-reward lamports
+                // and CURRENT rent minimum (SIMD-0392, distribution.rs:254-283)
+                // or asserts the legacy invariant (distribution.rs:274-282).
+                // The account may have been funded between the boundary
+                // calculation and this distribution block, so the cap must be
+                // recomputed here — never at calculation time.
                 if acct.checked_add_lamports(item.stake_reward).is_err() {
                     burned = burned
                         .checked_add(item.stake_reward)
                         .expect("burned stake rewards overflow");
                     continue;
+                }
+                let mut new_stake = item.new_stake;
+                if adjust_delegations_for_rent {
+                    let minimum_balance = rent.minimum_balance(acct.data().len());
+                    // The rewarded epoch is right before the distribution epoch
+                    // (agave distribution.rs:261-262).
+                    let rewarded_epoch = self.epoch_schedule.get_epoch(slot).saturating_sub(1);
+                    rewards::adjust_delegation_for_rent(
+                        &mut new_stake.delegation,
+                        rewarded_epoch,
+                        item.new_stake.delegation.stake,
+                        acct.lamports(),
+                        minimum_balance,
+                    );
+                } else {
+                    assert_eq!(
+                        old_stake.delegation.stake.saturating_add(item.stake_reward),
+                        item.new_stake.delegation.stake,
+                        "stake reward delegation must be consistent with the updated stake \
+                         account lamport balance (agave distribution.rs:278-282)"
+                    );
                 }
                 // Agave stores the new stake state IN PLACE (`account.set_state`,
                 // partitioned_epoch_rewards/distribution.rs:219-225): bincode into
@@ -3158,7 +3262,7 @@ impl ReplayDriver {
                 // the account and diverge the accounts lattice hash on the first
                 // nonempty reward partition. A failed in-place write burns the
                 // reward, exactly as agave (distribution.rs:288-294).
-                let new_state = StakeStateV2::Stake(meta, item.new_stake, flags);
+                let new_state = StakeStateV2::Stake(meta, new_stake, flags);
                 if let Err(error) = serialize_stake_state_in_place(&mut acct, &new_state) {
                     tracing::error!(
                         stake_pubkey = %item.stake_pubkey,

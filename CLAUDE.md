@@ -17,7 +17,7 @@ When sources disagree, use this order:
 1. Rust code and tests define runtime behavior.
 2. `Cargo.toml`, `Cargo.lock`, explicit revisions, and hashes define dependency
    identity.
-3. `ops/d1/` defines the repository-owned D1 configuration surface.
+3. `ops/hosts/` defines the repository-owned remote-host configuration surface.
 4. `STATUS.md` defines current state, targets, observed failures, ordering, and
    acceptance gates.
 5. Dated reports provide evidence only for the revision and conditions they name.
@@ -45,37 +45,37 @@ higher-authority source.
 
 ## Remote development machines
 
-D1 is the operator-managed Debian development host `bm-eu-d1`, not a generally
-available sandbox. Read `docs/development/d1-host.md` and
-`docs/machines/bm-eu-d1.md` before proposing machine work. Never infer access
-from historical `ssh snapshot` commands or the alias `snapshot`; the canonical
-name is `bm-eu-d1`. A1 and F1 are external `bm-infra` resources summarized in
-`docs/machines/bm-eu-d1.md`, not development hosts available to this repository.
-When available, they are the default snapshot and shred-forwarding resources for
-running `bm` on D1; their default status does not grant access or prove readiness.
+The active operator-managed Debian hosts are `bm-eu-p1` for tests and non-soak
+diagnostics and `bm-eu-a1` for sustained soaks. Read
+`docs/development/hosts.md` and both active machine summaries before host work.
+`bm-eu-d1` and the alias `snapshot` are historical evidence context only. F1 is
+an external shred-forwarding dependency, not a development host.
 
-Bounded read-only D1 inspection is allowed by default. This includes SSH and
-non-mutating inspection of files, logs, configuration, process status, and
-machine state. It excludes secrets, material data transfer or resource use,
-tests or soaks, and opening or reusing runtime state.
+Bounded read-only inspection of P1 and A1 is allowed by default. Standing access
+also permits work in `/home/bm/prototype` on its checked-out task branch:
 
-Obtain explicit operator approval in the current session before:
+- P1: `git pull`, `make gate`, and tmux-managed `make run`/`make stop` for tests
+  and non-soak diagnostics as required;
+- A1: the same checkout/gate operations and sustained tmux soaks without a fixed
+  duration; a healthy soak may remain running after an explicit handoff; and
+- normal Makefile snapshot, ingress, disk, network, and
+  `/home/bm/.blockmachine` runtime-data effects.
 
-- intentionally modifying or writing D1 state, transferring snapshots or other
-  material data, consuming material D1 disk/network/CPU, starting, stopping,
-  signaling, or restarting a D1 process, changing its firewall, installing or
-  changing packages/services, or running a host test or soak;
-- forcing a fresh snapshot or reopening, deleting, moving, or reusing D1 runtime
-  state.
+Inspect revision, worktree, tmux, and the exact running executable first. Never
+pull, gate, build, or replace a checkout while its bm binary is running. Use
+`make stop` only from the same unchanged checkout when the task calls for ending
+the run; never signal the tmux pipeline or escalate after a timeout.
 
-Approval must name the outcome, branch or revision, commands or scripts,
-paths and input sources, duration and resource bounds, process/network/data-state
-effects, evidence, exclusions, and stop conditions. Approval for one action does
-not imply another, and prior-session approval does not carry forward.
+Standing access excludes secrets, package/service changes, firewall application,
+host administration, non-default endpoints, unrelated work, and material
+transfers outside the normal run flow. Those actions require a separate operator
+decision naming the outcome, revision, commands, paths, inputs, effects,
+evidence, exclusions, and stop conditions.
 
-Reuse is clean-only. A dirty, interrupted, fatal, mismatched, or incompatible
-store is a stop condition and requires an approved fresh path. In particular,
-the terminal store recorded in `STATUS.md` must not be reopened or reused.
+Reuse is clean-only. A dirty, interrupted, fatal, mismatched, incompatible, or
+unclassified store is a stop condition. Do not reopen, delete, move, repair, or
+replace it without a new operator decision. The historical D1 stores recorded in
+`STATUS.md` remain closed and are outside standing access.
 
 ## MVP discipline
 
@@ -112,8 +112,8 @@ and patches must not change as a side effect of another task.
 | Epoch transitions/artifacts | `lib/replay/src/driver.rs`, `bin/bm/src/epoch_source.rs` |
 | Rust dependencies and Agave patch | `Cargo.toml`, `Cargo.lock` |
 | Product dashboard | `ops/grafana/bm-dashboard.json` |
-| D1 firewall | `ops/d1/nftables.conf` |
-| D1 procedure, machine facts, and default A1/F1 resources | `docs/development/d1-host.md`, `docs/machines/bm-eu-d1.md` |
+| P1/A1 firewall | `ops/hosts/nftables.conf` |
+| Remote-host procedure and machine facts | `docs/development/hosts.md`, `docs/machines/bm-eu-p1.md`, `docs/machines/bm-eu-a1.md` |
 | Current state, targets, blockers, problems, and gates | `STATUS.md` |
 | Landed changes and validation history | `CHANGELOG.md` |
 | Revision-specific runtime evidence | `docs/reports/` |
@@ -128,8 +128,8 @@ assume a hard-coded path or branch is current.
 - `STATUS.md`: current state, targets, urgent blockers, known problems, and
   milestone gates.
 - `CHANGELOG.md`: newest-first record of landed changes and validation events.
-- `docs/development/`: current D1 procedure and safety policy.
-- `docs/machines/`: D1 facts and its default external `bm-infra` resources.
+- `docs/development/`: current P1/A1 procedure and safety policy.
+- `docs/machines/`: active P1/A1 facts and historical D1 identity.
 - `docs/design/`: rationale for current or proposed designs. A proposal requires
   operator approval before implementation.
 - `docs/reference/`: external background, not bm implementation truth.

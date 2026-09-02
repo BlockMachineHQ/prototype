@@ -30,8 +30,10 @@ use solana_hash::Hash;
 use solana_inflation::Inflation;
 use solana_pubkey::Pubkey;
 use solana_stake_interface::stake_history::StakeHistory;
-use solana_stake_interface::state::{Delegation, Stake, StakeStateV2};
+use solana_stake_interface::state::{Delegation, Stake, StakeActivationStatus, StakeStateV2};
 use solana_vote::vote_state_view::VoteStateView;
+
+use crate::stakes::delegation_activation_status;
 
 /// agave `inflation_rewards/points.rs:19-23` — a rewards round as lamports to be
 /// awarded (`rewards`) over the total `points` they're split across.
@@ -280,9 +282,18 @@ pub struct RedeemedRewards {
     pub stake: Stake,
 }
 
-/// Verbatim port of agave `mod.rs:31-126` `redeem_rewards` + `redeem_stake_rewards`.
-/// Returns `None` when there are no credits to redeem (agave returns
-/// `Err(StakeError::NoCreditsToRedeem)`), else the split + the mutated `Stake`.
+/// Verbatim port of agave `mod.rs:31-126` `redeem_rewards` + `redeem_stake_rewards`
+/// (as of the 4.2.1 pin, which adds SIMD-0392 `adjust_delegations_for_rent`).
+/// Returns `None` when agave returns `Err(StakeError::NoCreditsToRedeem)`, else
+/// the split + the mutated `Stake`.
+///
+/// SIMD-0392 branch (agave mod.rs:114-168): when `adjust_delegations_for_rent`
+/// is active, the delegation is advanced by a SATURATING add and left UNCAPPED —
+/// the rent cap is applied at DISTRIBUTION time against the account's then-
+/// current lamports (distribution.rs:55-76). An item is emitted when the
+/// delegation may need adjustment even with no payout (credits then stay
+/// unadvanced); a payout emits an item even when no adjustment is needed.
+/// The pre-feature branch keeps the legacy `+=` and payout-only emission.
 #[allow(clippy::too_many_arguments)]
 pub fn redeem_rewards(
     rewarded_epoch: Epoch,
@@ -293,12 +304,24 @@ pub fn redeem_rewards(
     stake_history: &StakeHistory,
     new_rate_activation_epoch: Option<Epoch>,
     use_fixed_point_stake_math: bool,
+    current_lamports: u64,
+    minimum_lamports: u64,
+    adjust_delegations_for_rent: bool,
 ) -> Option<RedeemedRewards> {
     let StakeStateV2::Stake(_meta, stake, _flags) = stake_state else {
         return None;
     };
     let mut stake = *stake;
-    let calculated = calculate_stake_rewards(
+    // agave mod.rs:116-122: the activation status of the REWARDED epoch feeds
+    // the adjustment predicate (fully-inactive stake is never adjusted).
+    let status = delegation_activation_status(
+        &stake.delegation,
+        rewarded_epoch,
+        stake_history,
+        new_rate_activation_epoch,
+        use_fixed_point_stake_math,
+    );
+    let maybe_rewards = calculate_stake_rewards(
         rewarded_epoch,
         &stake,
         point_value,
@@ -307,15 +330,100 @@ pub fn redeem_rewards(
         stake_history,
         new_rate_activation_epoch,
         use_fixed_point_stake_math,
-    )?;
-    // agave mod.rs:119-124: apply the credits + staker reward to the Stake.
-    stake.credits_observed = calculated.new_credits_observed;
-    stake.delegation.stake += calculated.staker_rewards;
-    Some(RedeemedRewards {
-        staker_rewards: calculated.staker_rewards,
-        voter_rewards: calculated.voter_rewards,
-        stake,
-    })
+    );
+    // agave mod.rs:132-144: credits advance exactly when a payout item exists.
+    if let Some(calculated) = &maybe_rewards {
+        stake.credits_observed = calculated.new_credits_observed;
+    }
+
+    let staker_rewards = maybe_rewards
+        .as_ref()
+        .map(|c| c.staker_rewards)
+        .unwrap_or(0);
+    if adjust_delegations_for_rent {
+        // agave mod.rs:146-164.
+        let new_delegation_with_rewards = stake.delegation.stake.saturating_add(staker_rewards);
+        let needs_adjustment = delegation_may_need_adjustment(
+            stake.delegation.stake,
+            new_delegation_with_rewards,
+            current_lamports.saturating_add(staker_rewards),
+            minimum_lamports,
+            status,
+        );
+        if needs_adjustment || maybe_rewards.is_some() {
+            stake.delegation.stake = new_delegation_with_rewards;
+            let voter_rewards = maybe_rewards.map(|c| c.voter_rewards).unwrap_or(0);
+            Some(RedeemedRewards {
+                staker_rewards,
+                voter_rewards,
+                stake,
+            })
+        } else {
+            None
+        }
+    } else {
+        // agave mod.rs:165-168: legacy behavior — only a payout produces an item.
+        let calculated = maybe_rewards?;
+        stake.delegation.stake += calculated.staker_rewards;
+        Some(RedeemedRewards {
+            staker_rewards: calculated.staker_rewards,
+            voter_rewards: calculated.voter_rewards,
+            stake,
+        })
+    }
+}
+
+/// Verbatim port of agave `mod.rs:171-194` `delegation_may_need_adjustment`:
+/// SIMD-0392's calculation-time predicate. Fully-inactive stake never adjusts;
+/// otherwise the delegation needs adjusting when capping
+/// `new_delegation_with_rewards` at `lamports_with_rewards - minimum_lamports`
+/// would change it. The actual cap is applied at distribution.
+pub fn delegation_may_need_adjustment(
+    current_delegation: u64,
+    new_delegation_with_rewards: u64,
+    lamports_with_rewards: u64,
+    minimum_lamports: u64,
+    status: StakeActivationStatus,
+) -> bool {
+    if status.effective == 0 && status.activating == 0 {
+        return false;
+    }
+
+    let new_delegation = std::cmp::min(
+        new_delegation_with_rewards,
+        lamports_with_rewards.saturating_sub(minimum_lamports),
+    );
+
+    new_delegation != current_delegation
+}
+
+/// Verbatim port of agave `distribution.rs:55-76` `adjust_delegation_for_rent`:
+/// the distribution-time SIMD-0392 cap. Caps the pre-computed
+/// `new_delegation_with_rewards` at the account's CURRENT post-reward lamports
+/// minus the CURRENT rent minimum (the account may have been funded between
+/// calculation and distribution), and records an immediate deactivation when
+/// the delegation drops to zero.
+pub fn adjust_delegation_for_rent(
+    delegation: &mut Delegation,
+    rewarded_epoch: Epoch,
+    new_delegation_with_rewards: u64,
+    lamports_with_rewards: u64,
+    minimum_lamports: u64,
+) {
+    let new_delegation = std::cmp::min(
+        new_delegation_with_rewards,
+        lamports_with_rewards.saturating_sub(minimum_lamports),
+    );
+
+    if new_delegation != delegation.stake {
+        delegation.stake = new_delegation;
+        // Deactivate stake if needed. This deactivation is immediate,
+        // unlike a requested deactivation which happens at the next epoch
+        // boundary
+        if new_delegation == 0 {
+            delegation.deactivation_epoch = rewarded_epoch;
+        }
+    }
 }
 
 /// The point total for one stake against its vote account — agave
@@ -519,6 +627,9 @@ mod tests {
             &stake_history,
             Some(0),
             false,
+            u64::MAX,
+            0,
+            false,
         )
         .unwrap();
         let fixed_redeemed = redeem_rewards(
@@ -530,6 +641,9 @@ mod tests {
             &stake_history,
             Some(0),
             true,
+            u64::MAX,
+            0,
+            false,
         )
         .unwrap();
         assert_eq!(u128::from(legacy_redeemed.staker_rewards), legacy_points);
@@ -612,6 +726,312 @@ mod tests {
         assert_eq!(
             delayed_commission_bps(&snapshot, &rewarded, &live_only, 999),
             999
+        );
+    }
+
+    // ---- SIMD-0392 (`relax_post_exec_min_balance_check`) ports ----
+    // Vectors mirror agave `inflation_rewards/mod.rs` tests
+    // (`test_delegation_may_need_adjustment*`) and
+    // `partitioned_epoch_rewards/distribution.rs`
+    // (`rent_adjusted_stake_delegation_calculations`).
+
+    fn active_status() -> StakeActivationStatus {
+        StakeActivationStatus {
+            effective: 1,
+            activating: 0,
+            deactivating: 0,
+        }
+    }
+
+    fn inactive_status() -> StakeActivationStatus {
+        StakeActivationStatus {
+            effective: 0,
+            activating: 0,
+            deactivating: 0,
+        }
+    }
+
+    #[test]
+    fn delegation_may_need_adjustment_predicate() {
+        // reward growth changes the delegation (min(110, 950) = 110 != 100)
+        assert!(delegation_may_need_adjustment(
+            100,
+            110,
+            1_000,
+            50,
+            active_status()
+        ));
+        // reward exactly absorbed by the cap: min(110, 150-50) = 100 == current
+        // → delegation unchanged at distribution
+        assert!(!delegation_may_need_adjustment(
+            100,
+            110,
+            150,
+            50,
+            active_status()
+        ));
+        // minimum exceeds lamports: saturating_sub floors at 0, delegation
+        // non-zero → capped to 0 → adjustment
+        assert!(delegation_may_need_adjustment(
+            100,
+            110,
+            40,
+            50,
+            active_status()
+        ));
+        // fully-inactive stake never adjusts, even when over-delegated
+        assert!(!delegation_may_need_adjustment(
+            100,
+            110,
+            40,
+            50,
+            inactive_status()
+        ));
+        // activating (not yet effective) stake still adjusts
+        assert!(delegation_may_need_adjustment(
+            100,
+            110,
+            40,
+            50,
+            StakeActivationStatus {
+                effective: 0,
+                activating: 1,
+                deactivating: 0,
+            }
+        ));
+        // zero reward, unchanged delegation, still over the cap
+        assert!(delegation_may_need_adjustment(
+            100,
+            100,
+            120,
+            50,
+            active_status()
+        ));
+    }
+
+    /// Distribution-time cap (agave `adjust_delegation_for_rent`,
+    /// distribution.rs:55-76): cap to post-reward lamports minus current
+    /// minimum, immediate deactivation at zero.
+    #[test]
+    fn distribution_cap_and_immediate_deactivation() {
+        // cap applies
+        let mut delegation = Delegation::new(&Pubkey::new_unique(), 100, 0);
+        adjust_delegation_for_rent(&mut delegation, 7, 110, 150, 50);
+        assert_eq!(delegation.stake, 100); // min(110, 150-50) = 100 — no change
+        // over-delegated: min(110, 120-50) = 70
+        let mut delegation = Delegation::new(&Pubkey::new_unique(), 100, 0);
+        adjust_delegation_for_rent(&mut delegation, 7, 110, 120, 50);
+        assert_eq!(delegation.stake, 70);
+        assert_eq!(delegation.deactivation_epoch, Epoch::MAX); // not zeroed
+        // cap to zero deactivates immediately at the rewarded epoch
+        let mut delegation = Delegation::new(&Pubkey::new_unique(), 100, 0);
+        adjust_delegation_for_rent(&mut delegation, 7, 110, 60, 50);
+        assert_eq!(delegation.stake, 10);
+        let mut delegation = Delegation::new(&Pubkey::new_unique(), 100, 0);
+        adjust_delegation_for_rent(&mut delegation, 7, 110, 50, 50);
+        assert_eq!(delegation.stake, 0);
+        assert_eq!(delegation.deactivation_epoch, 7);
+        // minimum above lamports: saturating floor 0
+        let mut delegation = Delegation::new(&Pubkey::new_unique(), 100, 0);
+        adjust_delegation_for_rent(&mut delegation, 7, 110, 40, 50);
+        assert_eq!(delegation.stake, 0);
+        assert_eq!(delegation.deactivation_epoch, 7);
+    }
+
+    fn adjust_stake_state(delegation_stake: u64, lamports_hint: u64) -> (StakeStateV2, u64) {
+        (
+            StakeStateV2::Stake(
+                Meta::default(),
+                Stake {
+                    // Bootstrap delegation (activation_epoch == Epoch::MAX):
+                    // fully effective immediately, no stake-history dependency —
+                    // the same fixture shape the driver's zero-points test uses.
+                    delegation: Delegation::new(
+                        &Pubkey::new_unique(),
+                        delegation_stake,
+                        Epoch::MAX,
+                    ),
+                    credits_observed: 0,
+                },
+                StakeFlags::empty(),
+            ),
+            lamports_hint,
+        )
+    }
+
+    /// agave mod.rs:146-168 — under `adjust_delegations_for_rent`:
+    /// - a payout emits an item even with no adjustment needed (delegation
+    ///   advanced by a SATURATING add, UNCAPPED at calculation);
+    /// - no payout + no adjustment → None;
+    /// - no payout + adjustment needed → Some with 0 rewards and UNCHANGED
+    ///   credits and delegation (the cap lands at distribution).
+    #[test]
+    fn redeem_with_rent_adjustment_branches() {
+        // Bootstrap delegation: fully effective without history.
+        let stake_history = StakeHistory::default();
+        let vote_state = || DelegatedVoteState {
+            credits: 5,
+            epoch_credits_iter: Box::new(std::iter::once((1, 5, 0))),
+        };
+        let point_value = PointValue {
+            rewards: 10,
+            points: 500, // 100 stake * 5 credits = 500 points → reward = 10
+        };
+
+        // (1) payout, delegation well under the rent-backed maximum: item with
+        // delegation UNCAPPED (100 + 10 = 110, lamports 1_000, minimum 50).
+        let (state, lamports) = adjust_stake_state(100, 1_000);
+        let redeemed = redeem_rewards(
+            1,
+            &state,
+            0,
+            vote_state(),
+            &point_value,
+            &stake_history,
+            Some(0),
+            false,
+            lamports,
+            50,
+            true,
+        )
+        .expect("payout item under adjustment");
+        assert_eq!(redeemed.staker_rewards, 10);
+        assert_eq!(redeemed.stake.delegation.stake, 110);
+        assert_eq!(redeemed.stake.credits_observed, 5);
+
+        // (2) payout with the reward exactly absorbed by the rent cap
+        // (min(110, 150-50) = 100 == current): the calculation-time
+        // delegation is STILL 110 — the cap lands only at distribution —
+        // credits advanced, item emitted on the payout alone.
+        let (state, lamports) = adjust_stake_state(100, 150);
+        let redeemed = redeem_rewards(
+            1,
+            &state,
+            0,
+            vote_state(),
+            &point_value,
+            &stake_history,
+            Some(0),
+            false,
+            lamports,
+            50,
+            true,
+        )
+        .expect("payout item despite needed adjustment");
+        assert_eq!(redeemed.stake.delegation.stake, 110);
+        assert_eq!(redeemed.stake.credits_observed, 5);
+
+        // (3) no payout (no new credits), no adjustment → None.
+        let (state, lamports) = adjust_stake_state(100, 1_000);
+        let delinquent = DelegatedVoteState {
+            credits: 0,
+            epoch_credits_iter: Box::new(std::iter::empty()),
+        };
+        assert!(
+            redeem_rewards(
+                1,
+                &state,
+                0,
+                delinquent,
+                &point_value,
+                &stake_history,
+                Some(0),
+                false,
+                lamports,
+                50,
+                true,
+            )
+            .is_none()
+        );
+
+        // (4) no payout, over-delegated → adjustment-only item: zero rewards,
+        // credits UNADVANCED, delegation UNCHANGED.
+        let (state, lamports) = adjust_stake_state(100, 120);
+        let delinquent = DelegatedVoteState {
+            credits: 0,
+            epoch_credits_iter: Box::new(std::iter::empty()),
+        };
+        let redeemed = redeem_rewards(
+            1,
+            &state,
+            0,
+            delinquent,
+            &point_value,
+            &stake_history,
+            Some(0),
+            false,
+            lamports,
+            50,
+            true,
+        )
+        .expect("adjustment-only item");
+        assert_eq!(redeemed.staker_rewards, 0);
+        assert_eq!(redeemed.voter_rewards, 0);
+        assert_eq!(redeemed.stake.delegation.stake, 100);
+        assert_eq!(redeemed.stake.credits_observed, 0);
+    }
+
+    /// The pre-feature branch is unchanged: no payout → None even when
+    /// over-delegated (no adjustment-only items exist without SIMD-0392).
+    #[test]
+    fn redeem_legacy_branch_stays_payout_only() {
+        let stake_history = StakeHistory::default();
+        let (state, lamports) = adjust_stake_state(100, 120);
+        let delinquent = DelegatedVoteState {
+            credits: 0,
+            epoch_credits_iter: Box::new(std::iter::empty()),
+        };
+        assert!(
+            redeem_rewards(
+                1,
+                &state,
+                0,
+                delinquent,
+                &PointValue {
+                    rewards: 10,
+                    points: 500
+                },
+                &stake_history,
+                Some(0),
+                false,
+                lamports,
+                50,
+                false,
+            )
+            .is_none()
+        );
+    }
+
+    /// A stake account whose delegation is already at the rent-backed maximum
+    /// (e.g. an account funded between a prior cap and this epoch) produces no
+    /// adjustment-only item — mirrors the restore path dropping
+    /// already-distributed accounts.
+    #[test]
+    fn delegation_at_maximum_needs_no_adjustment() {
+        let stake_history = StakeHistory::default();
+        let (state, lamports) = adjust_stake_state(50, 100); // delegation == lamports - minimum
+        let delinquent = DelegatedVoteState {
+            credits: 0,
+            epoch_credits_iter: Box::new(std::iter::empty()),
+        };
+        assert!(
+            redeem_rewards(
+                1,
+                &state,
+                0,
+                delinquent,
+                &PointValue {
+                    rewards: 10,
+                    points: 500
+                },
+                &stake_history,
+                Some(0),
+                false,
+                lamports,
+                50,
+                true,
+            )
+            .is_none()
         );
     }
 }

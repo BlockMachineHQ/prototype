@@ -10,6 +10,17 @@ The historical design below explains why exact-slot vote tallying was replaced
 by subtree-weight selection. Its branch names, implementation steps, defaults,
 and file inventories may describe an older revision and must not override code.
 
+> **Tentative target supersession (2026-08-31):**
+> [`agave-observer-bank-parity.md`](agave-observer-bank-parity.md) proposes
+> removing this custom 52% subtree latch as a replay, persistence, commitment,
+> and root gate. The target instead replays competing banks in RAM and ports
+> Agave's HSF plus Tower selection for `processed`, exact-hash >2/3 tracking for
+> `confirmed`, and supermajority-root evidence for `finalized`. The historical
+> claims below that a replay observer can omit Tower while matching Agave
+> `processed`, and that a strict 52% tally makes conflicting confirmations
+> structurally impossible, are not valid for that target. This proposal remains
+> unapproved and does not change current runtime behavior.
+
 > **As-built corrections (updated 2026-07-14; audit baseline:
 > `../reports/2026-07-13-full-implementation-audit.md`):**
 > - The confirmation gate still counts **raw, execution-unverified vote

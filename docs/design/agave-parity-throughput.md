@@ -59,6 +59,15 @@
 > slot N's committed writes). Speculation is therefore off the table on fidelity
 > grounds; the plan below was intended to reach the target without it, but the
 > 5/s gate remains open.
+>
+> **Tentative target extension (2026-08-31):**
+> [`agave-observer-bank-parity.md`](agave-observer-bank-parity.md) proposes the
+> separate-fork speculative replay that Agave actually performs. That does not
+> revive the retired cross-slot speculation of dependent transactions on one
+> linear chain: every child still reads a frozen parent, while sibling banks are
+> isolated. Historical throughput measurements here remain evidence for the
+> linear replayer only and do not predict the memory or throughput cost of the
+> proposed observer-bank layer.
 
 ## Historical throughput record
 

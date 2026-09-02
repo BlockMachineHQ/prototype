@@ -70,6 +70,19 @@ pub const WINDOW_PROMOTIONS: &str = "bm_shred_promotions_total";
 /// `take_slot` reads that faulted to disk for a not-yet-promoted Zone-H slot
 /// (a promotion race). Nonzero ⇒ `--shred-ram-slots` too small for the lag.
 pub const WINDOW_PREFETCH_FAULTS: &str = "bm_shred_prefetch_faults_total";
+// ---- sibling-version retention (Phase 1 / P0-10) ----
+/// Slots that ever retained a conflicting block version.
+pub const WINDOW_SIBLING_SLOTS: &str = "bm_shred_sibling_slots_total";
+/// Conflicting-version shreds retained.
+pub const WINDOW_SIBLING_SHREDS: &str = "bm_shred_sibling_shreds_total";
+/// Conflicting-version shreds dropped at the retention caps.
+pub const WINDOW_SIBLING_DROPS: &str = "bm_shred_sibling_drops_total";
+/// Sibling versions that assembled completely.
+pub const WINDOW_SIBLING_COMPLETIONS: &str = "bm_shred_sibling_completions_total";
+/// Siblings promoted into the primary accumulation (P0-7 rescues).
+pub const WINDOW_SIBLING_PROMOTIONS: &str = "bm_shred_sibling_promotions_total";
+/// Bytes currently held for retained siblings.
+pub const WINDOW_SIBLING_BYTES: &str = "bm_shred_sibling_bytes";
 
 // ---- repair ----
 pub const REPAIR_REQUESTS: &str = "bm_repair_requests_total";

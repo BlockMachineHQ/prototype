@@ -25,6 +25,9 @@ pub const REPLAY_ENTRIES: &str = "bm_replay_entries_total";
 pub const REPLAY_TRANSACTIONS: &str = "bm_replay_transactions_total";
 pub const REPLAY_COMPLETED_SEEN: &str = "bm_replay_completed_seen_total";
 pub const REPLAY_STALE_SETS: &str = "bm_replay_stale_sets_total";
+/// Sibling block-version completions: a slot completing whose set-0 merkle
+/// root differs from its first-completed version (Phase 1 / P0-10 evidence).
+pub const REPLAY_SIBLING_COMPLETIONS: &str = "bm_replay_sibling_completions_total";
 pub const REPLAY_BUFFERED_DROPPED: &str = "bm_replay_buffered_dropped_total";
 pub const REPLAY_HEARTBEAT: &str = "bm_replay_heartbeat_total";
 pub const REPLAY_TAKE_SLOT_NS: &str = "bm_replay_take_slot_ns_total";
@@ -70,8 +73,7 @@ pub const BM_FATAL: &str = "bm_fatal";
 // ---- vote-driven fork choice (confirmation-gated selection) ----
 pub const FORKCHOICE_CONFIRMED_TIP: &str = "bm_forkchoice_confirmed_tip";
 pub const FORKCHOICE_TRACKED_SLOTS: &str = "bm_forkchoice_tracked_slots";
-pub const REPLAY_GATE_WAITING: &str = "bm_replay_gate_waiting";
-// Gate-progress diagnostics — why the frontier is (or isn't) releasing. Sampled
+pub const REPLAY_GATE_WAITING: &str = "bm_replay_gate_waiting"; // Gate-progress diagnostics — why the frontier is (or isn't) releasing. Sampled
 // every cadence (not only on the 180s wedge warning).
 pub const FORKCHOICE_HEAVIEST_TIP: &str = "bm_forkchoice_heaviest_tip";
 pub const FORKCHOICE_THRESHOLD_STAKE: &str = "bm_forkchoice_threshold_stake";
@@ -84,6 +86,19 @@ pub const FORKCHOICE_UNKNOWN_EPOCH_VOTES: &str = "bm_forkchoice_unknown_epoch_vo
 pub const REPLAY_HARVEST_WINDOW_BUFFERED: &str = "bm_replay_harvest_window_buffered";
 pub const REPLAY_FIRST_GAP_ABOVE_FRONTIER: &str = "bm_replay_first_gap_above_frontier";
 pub const REPLAY_FRONTIER_STALL_SECONDS: &str = "bm_replay_frontier_stall_seconds";
+
+// ---- cluster optimistic confirmation (agave `confirmed` semantics) ----
+// Exact-`(slot, hash)` >2/3 crossings published by the commitment tracker,
+// event-driven at publication (both the feed's commit path and the gossip
+// vote listener publish).
+pub const CLUSTER_CONFIRMED_TOTAL: &str = "bm_replay_cluster_confirmed_total";
+pub const CLUSTER_CONFIRMED_TIP: &str = "bm_replay_cluster_confirmed_tip";
+pub const CLUSTER_CONFIRMED_PENDING: &str = "bm_replay_cluster_confirmed_pending";
+/// committed frontier − cluster-confirmed tip: how far Solana's `confirmed`
+/// trails bm's own frontier (positive while votes lag; 0 when caught up).
+pub const CLUSTER_CONFIRMED_LAG_SLOTS: &str = "bm_replay_cluster_confirmed_lag_slots";
+pub const CLUSTER_FINALIZED_TIP: &str = "bm_replay_cluster_finalized_tip";
+pub const CLUSTER_FINALIZED_LAG_SLOTS: &str = "bm_replay_cluster_finalized_lag_slots";
 
 // ---- epoch boundary (feature transitions) ----
 /// Core-BPF migration/upgrade failures at an epoch boundary. agave
@@ -191,6 +206,10 @@ pub fn describe() {
         "SlotComplete signals the feed observed (ingest rate)"
     );
     describe_counter!(REPLAY_STALE_SETS, "Completions for already-replayed slots");
+    describe_counter!(
+        REPLAY_SIBLING_COMPLETIONS,
+        "Completions of a conflicting block version (differing set-0 merkle root) of an already-completed slot"
+    );
     describe_counter!(
         REPLAY_BUFFERED_DROPPED,
         "Buffered reorder hints dropped past the cap (replay permanently behind)"
@@ -300,6 +319,30 @@ pub fn describe() {
     describe_gauge!(
         FORKCHOICE_CONFIRMED_TIP,
         "Highest slot the cluster has duplicate-confirmed (52% stake) on the canonical chain from the replay frontier"
+    );
+    describe_counter!(
+        CLUSTER_CONFIRMED_TOTAL,
+        "Slots whose exact (slot, bank hash) crossed >2/3 of epoch stake (agave confirmed)"
+    );
+    describe_gauge!(
+        CLUSTER_CONFIRMED_TIP,
+        "Highest published cluster-optimistically-confirmed slot (agave confirmed)"
+    );
+    describe_gauge!(
+        CLUSTER_CONFIRMED_PENDING,
+        "Exact-hash >2/3 crossings awaiting their slot's commit"
+    );
+    describe_gauge!(
+        CLUSTER_CONFIRMED_LAG_SLOTS,
+        "Committed frontier minus cluster-confirmed tip"
+    );
+    describe_gauge!(
+        CLUSTER_FINALIZED_TIP,
+        "Highest supermajority-root slot (agave finalized), clamped to the committed frontier"
+    );
+    describe_gauge!(
+        CLUSTER_FINALIZED_LAG_SLOTS,
+        "Committed frontier minus cluster-finalized tip"
     );
     describe_gauge!(
         FORKCHOICE_TRACKED_SLOTS,

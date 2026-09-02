@@ -584,15 +584,22 @@ fn send_repair_requests(
     stats: &mut RepairStats,
     now: Instant,
 ) {
-    // Snapshot the confirmed canonical chain (lock fork choice briefly, clone a
-    // small Vec, release) so `repair_targets` can skip cluster-skipped gaps and
-    // anchor forward probing above the confirmed tip — instead of re-probing every
-    // skipped slot number forever. The two locks never nest: we drop fork choice
-    // before `repair_targets` takes the window lock.
+    // Snapshot the duplicate-confirmed popularity chain (lock fork choice
+    // briefly, clone a small Vec, release) so `repair_targets` can skip
+    // cluster-skipped gaps and anchor forward probing above the popular tip —
+    // instead of re-probing every skipped slot number forever. This is the
+    // Agave-evidence basis (live `stake_voted_subtree >= DUPLICATE_THRESHOLD`
+    // per `repair/repair_weight.rs`), NOT bm's 52% commit latch: repair
+    // exclusion keeps working through harvest outages that stall the latch
+    // and survives the Phase 3 latch removal. The two locks never nest: we
+    // drop fork choice before `repair_targets` takes the window lock.
     // (The old heaviest_chain_from_root() walk here was dead weight: its result
     // was ignored by repair_targets, and the walk is O(lag-depth) tree hops under
     // the mutex the feed contends — removed by the 2026-07-09 audit.)
-    let confirmed_chain = fork_choice.lock().unwrap().confirmed_chain_from_root();
+    let confirmed_chain = fork_choice
+        .lock()
+        .unwrap()
+        .duplicate_confirmed_chain_from_root();
     let targets = window.repair_targets(
         config.max_target_slots,
         MAX_MISSING_PER_SLOT,

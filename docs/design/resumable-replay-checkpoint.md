@@ -28,3 +28,14 @@ instructions for current work.
 
 Current acceptance state and P0-4 live only in `STATUS.md`. An acceptance gate
 does not authorize a host fault test, deployment, stop, restart, or soak.
+
+## Tentative observer-bank extension
+
+[`agave-observer-bank-parity.md`](agave-observer-bank-parity.md) proposes keeping
+processed forks in RAM, applying exact Agave-confirmed ancestry to the
+single-version delta optimistically, and retaining durable pending-root evidence.
+Under that proposal a reusable checkpoint may publish only after every confirmed
+delta commit reaches the matching supermajority root. A confirmation violation
+or shutdown timeout before that condition makes the extraction non-reusable and
+requires a fresh snapshot. This is a tentative target, not the current schema-v10
+contract or implementation authorization.

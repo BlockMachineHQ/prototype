@@ -73,7 +73,7 @@ fn delegation_effective_stake(
 }
 
 #[inline]
-fn delegation_activation_status(
+pub(crate) fn delegation_activation_status(
     delegation: &Delegation,
     epoch: Epoch,
     stake_history: &StakeHistory,

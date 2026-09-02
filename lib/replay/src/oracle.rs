@@ -49,8 +49,17 @@ use solana_vote::vote_parser;
 
 /// Named schema-v8 store checkpoint section carrying pending oracle state.
 pub const CHECKPOINT_SECTION: &str = "bankhash_oracle_v1";
-const CHECKPOINT_VERSION: u32 = 2;
-const LEGACY_CHECKPOINT_VERSION: u32 = 1;
+/// v3 = the `SlotConfirm` layout carrying `optimistically_confirmed`
+/// (introduced by the cluster-confirmed commitment work). NOTE: that field
+/// landed while the version still read 2, so v2 blobs split into two
+/// incompatible layouts: pre-`df8a7c4` v2 checkpoints (without the field,
+/// e.g. the `db3ae38` A1 soak) fail decode with a bincode enum-tag error —
+/// a spent store class, not a supported resume — while post-`df8a7c4` v2
+/// blobs decode as v2. Any change to a checkpoint-embedded type MUST bump
+/// this version.
+const CHECKPOINT_VERSION: u32 = 3;
+const LEGACY_CHECKPOINT_VERSION: u32 = 2;
+const LEGACY_CHECKPOINT_VERSION_1: u32 = 1;
 /// Late votes remain eligible for exact reconciliation across this many
 /// executed slots. On overflow the computed hash is dropped EXPLICITLY and
 /// counted — never silently as the old replay-root prune did (audit P0-1).
@@ -317,19 +326,21 @@ impl Oracle {
         let version: u32 = bincode::deserialize_from(&mut std::io::Cursor::new(blob))
             .map_err(|error| format!("decode oracle checkpoint version: {error}"))?;
         match version {
-            CHECKPOINT_VERSION => {
+            CHECKPOINT_VERSION | LEGACY_CHECKPOINT_VERSION => {
+                // v3 and the post-df8a7c4 v2 blobs share the current
+                // `OracleCheckpoint` layout (see CHECKPOINT_VERSION).
                 let saved: OracleCheckpoint = bincode::deserialize(blob)
-                    .map_err(|error| format!("decode v2 oracle checkpoint: {error}"))?;
+                    .map_err(|error| format!("decode v2/v3 oracle checkpoint: {error}"))?;
                 Self::restore_v2(saved, current_slot, stake_catalog)
             }
-            LEGACY_CHECKPOINT_VERSION => {
+            LEGACY_CHECKPOINT_VERSION_1 => {
                 let saved: OracleCheckpointV1 = bincode::deserialize(blob)
                     .map_err(|error| format!("decode v1 oracle checkpoint: {error}"))?;
                 Self::restore_v1(saved, current_slot, stake_catalog, legacy_stake_weights)
             }
             version => Err(format!(
-                "oracle checkpoint version {version} is neither {LEGACY_CHECKPOINT_VERSION} nor \
-                 {CHECKPOINT_VERSION}"
+                "oracle checkpoint version {version} is neither {LEGACY_CHECKPOINT_VERSION_1} \
+                 nor {LEGACY_CHECKPOINT_VERSION} nor {CHECKPOINT_VERSION}"
             )),
         }
     }
@@ -474,16 +485,19 @@ impl Oracle {
         let context = self.stake_catalog.for_slot(slot)?;
         let stake = context.stakes().get(&voter).copied().unwrap_or(0);
         let threshold = threshold_stake(context.total_stake().get());
+        let supermajority = bm_shred::vote_tally::supermajority_stake(context.total_stake().get());
 
         // Fold the vote into the shared per-slot tally. `newly_confirmed` is
         // agave's strict-greater crossing (> 52% is a strict majority, so the
         // first hash to cross is uniquely the cluster's confirmed hash);
         // `new_candidate_hash` flags a slot accruing votes for >1 distinct hash.
-        let outcome = self
-            .cluster
-            .entry(slot)
-            .or_default()
-            .add(voter, hash, stake, threshold);
+        // The >2/3 crossing is reported for the commitment tracker; this
+        // reconciliation instrument itself still keys on 52%.
+        let outcome =
+            self.cluster
+                .entry(slot)
+                .or_default()
+                .add(voter, hash, stake, threshold, supermajority);
 
         if outcome.new_candidate_hash {
             self.stats.cluster_disagreements += 1;
@@ -763,7 +777,7 @@ mod tests {
 
         let blob = oracle.checkpoint_blob();
         let saved: OracleCheckpoint = bincode::deserialize(&blob).unwrap();
-        assert_eq!(saved.version, 2);
+        assert_eq!(saved.version, CHECKPOINT_VERSION);
         assert_eq!(saved.epoch_fingerprints.len(), 2);
 
         let mut restored = Oracle::restore_with_catalog(&blob, 32, catalog, None).unwrap();
@@ -837,7 +851,7 @@ mod tests {
         let (stakes, total) = stakes_10();
         let catalog = static_stake_catalog(stakes.clone(), total).unwrap();
         let blob = bincode::serialize(&OracleCheckpointV1 {
-            version: LEGACY_CHECKPOINT_VERSION,
+            version: LEGACY_CHECKPOINT_VERSION_1,
             cluster: HashMap::new(),
             computed: HashMap::from([(5, h(7))]),
             reconciled: HashSet::new(),
@@ -884,7 +898,7 @@ mod tests {
         let mut legacy_map = stakes.clone();
         legacy_map.insert(pk(200), 0);
         let blob = bincode::serialize(&OracleCheckpointV1 {
-            version: LEGACY_CHECKPOINT_VERSION,
+            version: LEGACY_CHECKPOINT_VERSION_1,
             cluster: HashMap::new(),
             computed: HashMap::from([(5, h(7))]),
             reconciled: HashSet::new(),
@@ -933,7 +947,7 @@ mod tests {
         let catalog = two_epoch_catalog();
         let context = catalog.get(0).unwrap();
         let blob = bincode::serialize(&OracleCheckpointV1 {
-            version: LEGACY_CHECKPOINT_VERSION,
+            version: LEGACY_CHECKPOINT_VERSION_1,
             cluster: HashMap::new(),
             computed: HashMap::from([(31, h(7)), (32, h(8))]),
             reconciled: HashSet::new(),

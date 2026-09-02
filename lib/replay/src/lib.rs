@@ -6,6 +6,7 @@ pub(crate) type ReplayTransaction =
     >;
 
 pub mod bankhash;
+pub mod commitment;
 pub mod driver;
 pub mod feed;
 pub mod metrics;
@@ -32,8 +33,8 @@ pub use driver::{
     INFLATION_CHECKPOINT_SECTION, ReplayDriver, ResumeSeed,
 };
 pub use feed::{
-    FeedExit, ReplayHarness, forward_prefilter_max, publish_confirmed, spawn_feed,
-    spawn_spool_collector,
+    FeedExit, ReplayHarness, forward_prefilter_max, publish_cluster_confirmed,
+    publish_cluster_finalized, publish_confirmed, spawn_feed, spawn_spool_collector,
 };
 pub use overlay::{OverlayAccount, OverlayError, OverlayFlushWorker, OverlayStore};
 pub use stakes::{

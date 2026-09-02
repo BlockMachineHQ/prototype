@@ -81,11 +81,11 @@ supervision of every remaining stage is still open under P0-9.
 
 Current targets, blockers, known problems, and acceptance state live only in
 [`STATUS.md`](STATUS.md). Roadmap entries and unchecked gates are not instructions
-to modify D1 or run a host test or soak.
+to operate a remote host outside the standing rules in `CLAUDE.md`.
 
 ## Status and branches
 
-[`STATUS.md`](STATUS.md) is the single owner of current branch heads, D1 runtime
+[`STATUS.md`](STATUS.md) is the single owner of current branch heads, runtime
 acceptance, targets, blockers, and known-problem dispositions. Do not
 infer current runtime state from this stable README. Agent authority, source
 routing, and remote-machine rules are described in
@@ -116,12 +116,12 @@ clean checkpoint, `bm` resumes it. A dirty, interrupted, mismatched, or incompat
 store fails closed with a fresh-snapshot requirement; it is not replaced
 automatically. The operator must explicitly authorize and select the fresh path.
 
-D1 work is separate from local development. Read the
-[`D1 safety guide`](docs/development/d1-host.md) and
-[`machine summary`](docs/machines/bm-eu-d1.md) first. Bounded read-only SSH
-inspection is allowed by default. Writes, modifications, material transfers,
-process operations, tests, and soaks require explicit operator approval in the
-current session under the [remote-machine rules](CLAUDE.md#remote-development-machines).
+Remote-host work is separate from local development. Read the
+[`host safety guide`](docs/development/hosts.md),
+[`P1 summary`](docs/machines/bm-eu-p1.md), and
+[`A1 summary`](docs/machines/bm-eu-a1.md) first. P1 is the test/diagnostic host;
+A1 is the soak host. The exact standing scope and exclusions live in the
+[remote-machine rules](CLAUDE.md#remote-development-machines).
 
 ## Observability
 
@@ -144,11 +144,14 @@ lib/store/          mmap AccountsStore: snapshot append-vec base + bounded slab/
 lib/shred/          TVU substrate + FEC + repair + frontier-anchored resident shred ring
 lib/replay/         solana-svm replay, bank hash, fees, sysvars, vote oracle
 lib/metrics/        Prometheus recorder + std-only HTTP responder
+lib/bridge/         commitment-aware view and subscription handoff
+fanout/rpc/         JSON-RPC serving plugin
+fanout/stream/      Yellowstone-compatible gRPC serving plugin
 ```
 
-The core workspace has no gRPC server or wire/protobuf crate. A future
-Yellowstone product line requires a separate operator product decision and must
-not be inferred from archived serving plans.
+The workspace also contains `lib/bridge` plus the `fanout/rpc` and
+`fanout/stream` serving plugins. Their current capability and commitment
+deviations live in `STATUS.md`; archived serving plans are not authority.
 
 The retired snapshot-free `shred-probe` / `fork-probe` diagnostics and
 `lib/rpc` were deleted on the zero-RPC line; their design and reception evidence
@@ -164,9 +167,9 @@ See [`CLAUDE.md`](CLAUDE.md) for the code source map and agent policy.
   validation events.
 - [`CLAUDE.md`](CLAUDE.md) — agent policy, remote-machine rules, and the
   code/config source map.
-- [`docs/development/d1-host.md`](docs/development/d1-host.md) — D1 safety and
-  approval procedure; machine facts live in
-  [`docs/machines/bm-eu-d1.md`](docs/machines/bm-eu-d1.md).
+- [`docs/development/hosts.md`](docs/development/hosts.md) — P1/A1 safety and
+  standing procedure; machine facts live in
+  [`docs/machines/`](docs/machines/).
 - [`docs/reports/2026-07-13-full-implementation-audit.md`](docs/reports/2026-07-13-full-implementation-audit.md)
   — the authoritative **baseline** gap register: 10 original confirmed P0
   findings, subsystem inventories, and the doc-truth ledger. Current dispositions

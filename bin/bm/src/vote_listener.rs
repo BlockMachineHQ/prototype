@@ -55,11 +55,13 @@ use std::time::Duration;
 
 use ::metrics::counter;
 use bm_bridge::Bridge;
+use bm_replay::commitment::CommitmentTracker;
 use bm_shred::fork_choice::HARVEST_WINDOW;
 use bm_shred::{EpochStakeCatalog, ForkChoice};
 use solana_clock::Slot;
 use solana_gossip::cluster_info::ClusterInfo;
 use solana_gossip::crds::Cursor;
+use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use solana_sanitize::Sanitize;
 use solana_transaction::Transaction;
@@ -79,12 +81,22 @@ pub fn spawn(
     cluster_info: Arc<ClusterInfo>,
     epoch_stake_catalog: EpochStakeCatalog,
     fork_choice: Arc<Mutex<ForkChoice>>,
+    commitment: Arc<Mutex<CommitmentTracker>>,
     bridge: Arc<Bridge>,
     exit: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     Builder::new()
         .name("bmVoteListener".into())
-        .spawn(move || run(cluster_info, epoch_stake_catalog, fork_choice, bridge, exit))
+        .spawn(move || {
+            run(
+                cluster_info,
+                epoch_stake_catalog,
+                fork_choice,
+                commitment,
+                bridge,
+                exit,
+            )
+        })
         .expect("spawn gossip vote listener")
 }
 
@@ -92,6 +104,7 @@ fn run(
     cluster_info: Arc<ClusterInfo>,
     epoch_stake_catalog: EpochStakeCatalog,
     fork_choice: Arc<Mutex<ForkChoice>>,
+    commitment: Arc<Mutex<CommitmentTracker>>,
     bridge: Arc<Bridge>,
     exit: Arc<AtomicBool>,
 ) {
@@ -121,8 +134,11 @@ fn run(
             // Verify + parse OUTSIDE the fork-choice lock (sigverify is the
             // expensive part — the same parse-first-lock-last rule
             // harvest_votes follows so the repair thread's 10 Hz tick is never
-            // held behind crypto work).
-            let verified: Vec<(Pubkey, Slot)> = votes
+            // held behind crypto work). The verified triple carries the
+            // attested bank hash for the cluster-confirmation tracker (the
+            // observer-bank design's parsing change: gossip vote verification
+            // retains slot, hash — not slot alone).
+            let verified: Vec<(Pubkey, Slot, Hash, Option<Slot>)> = votes
                 .iter()
                 .filter_map(|tx| match verify_vote(tx, &epoch_stake_catalog) {
                     Ok(vote) => Some(vote),
@@ -132,7 +148,7 @@ fn run(
                     }
                 })
                 .collect();
-            apply_votes(&fork_choice, &bridge, &verified, &mut stats);
+            apply_votes(&fork_choice, &commitment, &bridge, &verified, &mut stats);
             stats.flush();
         }
         sleep_interruptible(POLL_INTERVAL, &exit);
@@ -155,10 +171,14 @@ enum VoteReject {
 /// agave-order verification of one gossip vote tx: full sigverify
 /// (`verify_votes`), then parse + authorized-voter-is-signer
 /// (`filter_verified_votes`, `cluster_info_vote_listener.rs:530-559`).
+/// Returns the `(vote_account, last_voted_slot, attested_bank_hash)` triple —
+/// the same shape the replayed-vote path extracts — so one verified source
+/// feeds both subtree weights (slot) and the exact-hash confirmation tally
+/// (slot + hash).
 fn verify_vote(
     tx: &Transaction,
     epoch_stake_catalog: &EpochStakeCatalog,
-) -> Result<(Pubkey, Slot), VoteReject> {
+) -> Result<(Pubkey, Slot, Hash, Option<Slot>), VoteReject> {
     // Agave `perf::sigverify::ed25519_verify` first builds a sanitized tx view,
     // rejects non-simple votes, then verifies signatures. Reproduce the
     // reachable legacy-Transaction checks here: sanitized shape, 1-2 sigs,
@@ -181,7 +201,18 @@ fn verify_vote(
     }
     let (vote_pubkey, vote, _switch_proof, _signature) =
         vote_parser::parse_vote_transaction(tx).ok_or(VoteReject::ParseFailed)?;
-    let slot = vote.last_voted_slot().ok_or(VoteReject::ParseFailed)?;
+    let (slot, hash) = vote.last_voted_slot_hash().ok_or(VoteReject::ParseFailed)?;
+    // The Tower root the vote carries (TowerSync/VoteStateUpdate `root`;
+    // pre-Tower `Vote` instructions have none) feeds the finalized
+    // commitment's root aggregation.
+    let root = match &vote {
+        solana_vote::vote_transaction::VoteTransaction::TowerSync(tower_sync) => tower_sync.root,
+        solana_vote::vote_transaction::VoteTransaction::VoteStateUpdate(update)
+        | solana_vote::vote_transaction::VoteTransaction::CompactVoteStateUpdate(update) => {
+            update.root
+        }
+        solana_vote::vote_transaction::VoteTransaction::Vote(_) => None,
+    };
     let context = epoch_stake_catalog
         .for_slot(slot)
         .ok_or(VoteReject::UnsupportedEpoch)?;
@@ -193,7 +224,7 @@ fn verify_vote(
     if !keys.any(|(i, key)| tx.message.is_signer(i) && key == authorized) {
         return Err(VoteReject::Unauthorized);
     }
-    Ok((vote_pubkey, slot))
+    Ok((vote_pubkey, slot, hash, root))
 }
 
 /// Feed verified votes through the window gate under ONE fork-choice lock per
@@ -202,10 +233,16 @@ fn verify_vote(
 /// fires are published as `ConfirmedGate` bridge events AFTER the lock is
 /// released — this thread and the feed's harvest path are the two gate
 /// observers, which is why the view's confirmed tip advances monotonically.
+///
+/// In-window votes also feed the cluster-confirmation tracker (exact-hash
+/// two-thirds supermajority, agave `confirmed`) under its own lock; a
+/// crossing on a slot bm already committed publishes a Confirmed event
+/// immediately.
 fn apply_votes(
     fork_choice: &Mutex<ForkChoice>,
+    commitment: &Mutex<CommitmentTracker>,
     bridge: &Bridge,
-    verified: &[(Pubkey, Slot)],
+    verified: &[(Pubkey, Slot, Hash, Option<Slot>)],
     stats: &mut TickStats,
 ) {
     if verified.is_empty() {
@@ -216,7 +253,7 @@ fn apply_votes(
         let mut fc = fork_choice.lock().unwrap();
         let root = fc.root();
         let hi = root.saturating_add(HARVEST_WINDOW);
-        for &(voter, slot) in verified {
+        for &(voter, slot, _hash, _root) in verified {
             if slot > root && slot <= hi {
                 newly_confirmed.extend(fc.add_vote(voter, slot));
                 stats.applied += 1;
@@ -226,6 +263,23 @@ fn apply_votes(
         }
     }
     bm_replay::publish_confirmed(bridge, &newly_confirmed);
+    let mut cluster_visible = Vec::new();
+    let mut newly_finalized = None;
+    {
+        let mut tracker = commitment.lock().unwrap();
+        for &(voter, slot, hash, root) in verified {
+            if let Some(visible) = tracker.observe_vote(voter, slot, hash) {
+                cluster_visible.push(visible);
+            }
+            if let Some(finalized) = tracker.observe_root(voter, root, slot) {
+                newly_finalized = Some(finalized);
+            }
+        }
+    }
+    bm_replay::publish_cluster_confirmed(bridge, &cluster_visible, commitment);
+    if let Some(slot) = newly_finalized {
+        bm_replay::publish_cluster_finalized(bridge, slot, commitment);
+    }
 }
 
 #[derive(Default)]
@@ -275,22 +329,33 @@ mod tests {
     use solana_vote::vote_transaction::new_tower_sync_transaction;
     use solana_vote_program::vote_state::TowerSync;
 
-    /// A signed TowerSync vote tx naming `slot`, with the node as fee payer and
-    /// `authorized_voter` signing — the shape mainnet gossip votes carry.
+    /// A signed TowerSync vote tx naming `(slot, bank_hash)`, with the node as
+    /// fee payer and `authorized_voter` signing — the shape mainnet gossip
+    /// votes carry.
     fn vote_tx(
         node: &Keypair,
         vote_account: &Keypair,
         authorized_voter: &Keypair,
         slot: Slot,
+        bank_hash: Hash,
     ) -> Transaction {
         new_tower_sync_transaction(
-            TowerSync::new_from_slot(slot, Hash::new_unique()),
+            TowerSync::new_from_slot(slot, bank_hash),
             Hash::new_unique(), // recent blockhash
             node,
             vote_account,
             authorized_voter,
             None, // no switch proof
         )
+    }
+
+    fn attested(bank_hash: Hash) -> Hash {
+        bank_hash
+    }
+
+    /// The default attested bank hash for `slot` in these tests.
+    fn slot_hash(slot: Slot) -> Hash {
+        Hash::new_from_array([slot as u8; 32])
     }
 
     fn test_epoch_schedule() -> EpochSchedule {
@@ -332,11 +397,16 @@ mod tests {
         let (node, vote_account, voter) = (Keypair::new(), Keypair::new(), Keypair::new());
         let epoch = 3;
         let slot = epoch_schedule.get_first_slot_in_epoch(epoch) + 1;
-        let tx = vote_tx(&node, &vote_account, &voter, slot);
+        let tx = vote_tx(&node, &vote_account, &voter, slot, slot_hash(slot));
         let catalog = catalog_with_context(&epoch_schedule, epoch, &vote_account, &voter);
         assert_eq!(
             verify_vote(&tx, &catalog),
-            Ok((vote_account.pubkey(), slot))
+            Ok((
+                vote_account.pubkey(),
+                slot,
+                attested(slot_hash(slot)),
+                Some(slot - 31)
+            ))
         );
     }
 
@@ -346,7 +416,7 @@ mod tests {
         let (node, vote_account, voter) = (Keypair::new(), Keypair::new(), Keypair::new());
         let epoch = 3;
         let slot = epoch_schedule.get_first_slot_in_epoch(epoch) + 1;
-        let mut tx = vote_tx(&node, &vote_account, &voter, slot);
+        let mut tx = vote_tx(&node, &vote_account, &voter, slot, slot_hash(slot));
         // Flip a byte in the first signature: ed25519 verification must fail.
         let mut bytes: [u8; 64] = tx.signatures[0].as_ref().try_into().unwrap();
         bytes[0] ^= 0x01;
@@ -361,7 +431,7 @@ mod tests {
         let (node, vote_account, voter) = (Keypair::new(), Keypair::new(), Keypair::new());
         let epoch = 3;
         let slot = epoch_schedule.get_first_slot_in_epoch(epoch) + 1;
-        let tx = vote_tx(&node, &vote_account, &voter, slot);
+        let tx = vote_tx(&node, &vote_account, &voter, slot, slot_hash(slot));
         // The epoch map names a DIFFERENT authorized voter: the signer check fails.
         let other = Keypair::new();
         let catalog = catalog_with_context(&epoch_schedule, epoch, &vote_account, &other);
@@ -392,13 +462,30 @@ mod tests {
             ))
             .unwrap();
 
-        let next_tx = vote_tx(&node, &vote_account, &epoch_n_plus_one_voter, next_slot);
+        let next_tx = vote_tx(
+            &node,
+            &vote_account,
+            &epoch_n_plus_one_voter,
+            next_slot,
+            slot_hash(next_slot),
+        );
         assert_eq!(
             verify_vote(&next_tx, &catalog),
-            Ok((vote_account.pubkey(), next_slot))
+            Ok((
+                vote_account.pubkey(),
+                next_slot,
+                attested(slot_hash(next_slot)),
+                Some(next_slot - 31)
+            ))
         );
 
-        let stale_tx = vote_tx(&node, &vote_account, &epoch_n_voter, next_slot);
+        let stale_tx = vote_tx(
+            &node,
+            &vote_account,
+            &epoch_n_voter,
+            next_slot,
+            slot_hash(next_slot),
+        );
         assert_eq!(
             verify_vote(&stale_tx, &catalog),
             Err(VoteReject::Unauthorized)
@@ -411,7 +498,7 @@ mod tests {
         let (node, vote_account, voter) = (Keypair::new(), Keypair::new(), Keypair::new());
         let known_epoch = 3;
         let far_slot = epoch_schedule.get_first_slot_in_epoch(known_epoch + 2);
-        let tx = vote_tx(&node, &vote_account, &voter, far_slot);
+        let tx = vote_tx(&node, &vote_account, &voter, far_slot, slot_hash(far_slot));
         let catalog = catalog_with_context(&epoch_schedule, known_epoch, &vote_account, &voter);
         assert_eq!(
             verify_vote(&tx, &catalog),
@@ -425,7 +512,7 @@ mod tests {
         let (node, vote_account, voter) = (Keypair::new(), Keypair::new(), Keypair::new());
         let epoch = 3;
         let slot = epoch_schedule.get_first_slot_in_epoch(epoch) + 1;
-        let mut tx = vote_tx(&node, &vote_account, &voter, slot);
+        let mut tx = vote_tx(&node, &vote_account, &voter, slot, slot_hash(slot));
         // A validly signed legacy tx whose first instruction is a vote but which
         // carries a second instruction is NOT an agave simple vote.
         tx.message
@@ -447,7 +534,13 @@ mod tests {
         let slot = epoch_schedule.get_first_slot_in_epoch(epoch) + 1;
         // Reusing one key as fee payer + authorized voter gives a valid simple
         // vote requiring exactly one signature.
-        let mut tx = vote_tx(&node_and_voter, &vote_account, &node_and_voter, slot);
+        let mut tx = vote_tx(
+            &node_and_voter,
+            &vote_account,
+            &node_and_voter,
+            slot,
+            slot_hash(slot),
+        );
         assert_eq!(tx.message.header.num_required_signatures, 1);
         // Transaction::sanitize permits extra signatures and Transaction::verify
         // zips them against account keys. Make the extra signature valid for the
@@ -464,31 +557,60 @@ mod tests {
 
     #[test]
     fn window_gate_applies_near_votes_and_drops_far_ones() {
-        // 10 voters × 10 stake, threshold 52: 6 in-window votes confirm the child.
+        // 10 voters × 10 stake, threshold 52: 6 in-window votes confirm the
+        // child. The cluster-confirmation tracker (frontier = root = 100,
+        // supermajority cutoff 66) additionally needs 7 distinct voters on the
+        // same (slot, hash) to publish a `Confirmed` event.
         let voters: Vec<Pubkey> = (0..10u8).map(|b| Pubkey::new_from_array([b; 32])).collect();
         let stakes: HashMap<Pubkey, u64> = voters.iter().map(|pk| (*pk, 10)).collect();
         let root = 100;
-        let fc = Mutex::new(ForkChoice::new(root, stakes, 100));
+        let fc = Mutex::new(ForkChoice::new(root, stakes.clone(), 100));
         fc.lock().unwrap().insert(101, 100);
 
-        let mut stats = TickStats::default();
-        // 6 votes inside the window, 2 far above it (live-tip votes during
-        // catch-up), 1 at/below root (stale).
-        let mut votes: Vec<(Pubkey, Slot)> = voters[..6].iter().map(|pk| (*pk, 101)).collect();
-        votes.push((voters[6], root + HARVEST_WINDOW + 1));
-        votes.push((voters[7], root + 10_000));
-        votes.push((voters[8], root));
-        let bridge = Bridge::new();
-        let sub = bridge.hub.subscribe_default();
-        apply_votes(&fc, &bridge, &votes, &mut stats);
+        let catalog =
+            bm_shred::EpochStakeCatalog::new(EpochSchedule::custom(Slot::MAX, Slot::MAX, false));
+        catalog
+            .publish(
+                EpochStakeContext::new(
+                    0,
+                    voters
+                        .iter()
+                        .map(|pk| EpochStakeRecord {
+                            vote_pubkey: *pk,
+                            stake: 10,
+                            authorized_voter: *pk,
+                        })
+                        .collect(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let commitment = Mutex::new(CommitmentTracker::new(root, catalog));
 
-        assert_eq!(stats.applied, 6);
+        let mut stats = TickStats::default();
+        // 7 voters inside the window attesting (101, H101), 2 far above it
+        // (live-tip votes during catch-up), 1 at/below root (stale).
+        let hash_101 = Hash::new_from_array([101; 32]);
+        let mut votes: Vec<(Pubkey, Slot, Hash, Option<Slot>)> = voters[..7]
+            .iter()
+            .map(|pk| (*pk, 101, hash_101, Some(99)))
+            .collect();
+        votes.push((voters[7], root + HARVEST_WINDOW + 1, hash_101, Some(99)));
+        votes.push((voters[8], root + 10_000, hash_101, Some(99)));
+        votes.push((voters[9], root, hash_101, Some(99)));
+        let bridge = Bridge::new();
+        // Model the startup seed (main.rs): the snapshot root is confirmed.
+        bridge.view.advance_cluster_confirmed_slot(root);
+        let sub = bridge.hub.subscribe_default();
+        apply_votes(&fc, &commitment, &bridge, &votes, &mut stats);
+
+        assert_eq!(stats.applied, 7);
         assert_eq!(stats.out_of_window, 3);
         let fc = fc.lock().unwrap();
-        assert_eq!(fc.subtree_stake(101), 60);
+        assert_eq!(fc.subtree_stake(101), 70);
         assert!(fc.is_confirmed(101));
         // The far votes were dropped, not parked: no latest-vote poisoning —
-        // voters 6/7 can still confirm near-frontier slots via block harvest.
+        // voters 7/8 can still confirm near-frontier slots via block harvest.
         assert_eq!(fc.subtree_stake(root + 10_000), 0);
         drop(fc);
 
@@ -498,6 +620,20 @@ mod tests {
         assert_eq!(
             sub.recv_timeout(Duration::from_millis(100)).unwrap(),
             BridgeEvent::Slot(SlotEvent::new(101, SlotPhase::ConfirmedGate))
+        );
+        // The 7th voter crossed the exact-hash >2/3 tally; slot 101 is not
+        // committed (tracker frontier = 100) so the crossing PENDS — no
+        // `Confirmed` event yet.
+        assert!(sub.recv_timeout(Duration::from_millis(50)).is_err());
+        assert_eq!(bridge.view.cluster_confirmed_slot(), 100);
+        // Committing 101 flushes the pending crossing: one `Confirmed` event,
+        // view advanced.
+        let visible = commitment.lock().unwrap().note_committed(101);
+        bm_replay::publish_cluster_confirmed(&bridge, &visible, &commitment);
+        assert_eq!(bridge.view.cluster_confirmed_slot(), 101);
+        assert_eq!(
+            sub.recv_timeout(Duration::from_millis(100)).unwrap(),
+            BridgeEvent::Slot(SlotEvent::new(101, SlotPhase::Confirmed))
         );
         assert!(sub.recv_timeout(Duration::from_millis(50)).is_err());
     }
