@@ -195,6 +195,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let extract_dir = ledger_dir.join("extracted");
     let shreds_dir = shreds_dir.unwrap_or_else(|| ledger_dir.join("shreds"));
     let repair_enabled = repair;
+    let mut owner_set = vec![solana_sdk_ids::stake::id(), solana_sdk_ids::vote::id()];
+    owner_set.extend(gpa_index);
+    owner_set.sort_unstable();
+    owner_set.dedup();
 
     // Held through probe, optional destructive bootstrap, and steady-state use.
     // AccountsStore's inner db lock cannot cover the fresh-bootstrap gap because
@@ -219,7 +223,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tracing::warn!("operator requested a fresh network snapshot");
         None
     } else {
-        bm_snapshot::open_store(&extract_dir)?
+        bm_snapshot::open_store(&extract_dir, &owner_set)?
     };
     let force_network_snapshot = probe.is_none();
     metrics::set_stage(metrics::stage::STORE_OPEN, false);
@@ -244,7 +248,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 "matching snapshot archive pair present; skipping gossip + download",
             );
             metrics::set_phase(metrics::Phase::Extract);
-            (bm_snapshot::unpack(&archive_paths, &extract_dir)?, None)
+            (
+                bm_snapshot::unpack(&archive_paths, &extract_dir, &owner_set)?,
+                None,
+            )
         } else {
             drop(probe.take());
             metrics::set_phase(metrics::Phase::Gossip);
@@ -320,6 +327,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .name("bmSnapFetch".into())
                 .spawn({
                     let extract_dir = extract_dir.clone();
+                    let owner_set = owner_set.clone();
                     move || {
                         bm_snapshot::fetch_and_unpack(
                             snapshot_pair,
@@ -327,6 +335,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             snapshot_connect_timeout,
                             snapshot_min_peer_kbps,
                             Some(manifest_tx),
+                            &owner_set,
                         )
                     }
                 })?;
@@ -375,11 +384,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .map_err(|_| "snapshot fetch thread panicked")??;
             (store, spool)
         };
-
-    let mut owner_set = vec![solana_sdk_ids::stake::id(), solana_sdk_ids::vote::id()];
-    owner_set.extend(gpa_index);
-    owner_set.sort_unstable();
-    owner_set.dedup();
 
     // Snapshot owns bootstrap/probe opens. Reopen here with the replay process's
     // full configured owner set before any replay or flush worker exists.

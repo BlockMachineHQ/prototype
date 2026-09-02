@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -40,6 +40,98 @@ pub struct ConvergeReport {
 pub(crate) struct OwnerIndex {
     mmap: Mmap,
     count: usize,
+}
+
+/// Bootstrap-only streaming writer for one canonical owner index. Snapshot
+/// extraction feeds this shard-sized slices so it never retains the complete
+/// owner payload in memory.
+pub struct SnapshotOwnerIndexWriter {
+    path: PathBuf,
+    tmp: PathBuf,
+    file: BufWriter<File>,
+    owner: Pubkey,
+    bootstrap_slot: Slot,
+    base_count: u64,
+    store_id: [u8; 32],
+    hasher: blake3::Hasher,
+    count: u64,
+    last_pubkey: Option<[u8; 32]>,
+}
+
+impl SnapshotOwnerIndexWriter {
+    pub(crate) fn create(
+        db: &Path,
+        owner: Pubkey,
+        bootstrap_slot: Slot,
+        base_count: u64,
+    ) -> Result<Self> {
+        let meta = db.join("meta");
+        fs::create_dir_all(&meta)?;
+        let store_id = load_or_create_store_id(&meta)?;
+        let dir = db.join("owner_index");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(owner_filename(&owner));
+        let tmp = tmp_path(&path);
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        let mut file = BufWriter::with_capacity(1024 * 1024, file);
+        file.write_all(&[0u8; HEADER_LEN])?;
+        Ok(Self {
+            path,
+            tmp,
+            file,
+            owner,
+            bootstrap_slot,
+            base_count,
+            store_id,
+            hasher: blake3::Hasher::new(),
+            count: 0,
+            last_pubkey: None,
+        })
+    }
+
+    pub fn append(&mut self, entries: &[IndexEntry]) -> Result<()> {
+        for entry in entries {
+            if self.last_pubkey.is_some_and(|last| last >= entry.pubkey) {
+                return Err(StoreError::Corrupt(
+                    "snapshot owner index entries are not strictly ordered".into(),
+                ));
+            }
+            self.last_pubkey = Some(entry.pubkey);
+        }
+        let payload = bytemuck::cast_slice(entries);
+        self.file.write_all(payload)?;
+        self.hasher.update(payload);
+        self.count = self
+            .count
+            .checked_add(entries.len() as u64)
+            .ok_or_else(|| StoreError::Corrupt("owner index count overflow".into()))?;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<u64> {
+        let mut header = [0u8; HEADER_LEN];
+        fill_header(
+            &mut header,
+            self.owner,
+            self.bootstrap_slot,
+            self.base_count,
+            self.store_id,
+            self.count,
+            self.hasher.finalize().as_bytes(),
+        );
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&header)?;
+        self.file.flush()?;
+        self.file.get_ref().sync_all()?;
+        drop(self.file);
+        fs::rename(&self.tmp, &self.path)?;
+        File::open(self.path.parent().expect("owner index has parent"))?.sync_all()?;
+        Ok(self.count)
+    }
 }
 
 impl OwnerIndex {
@@ -192,14 +284,15 @@ fn write_index(
     let payload = bytemuck::cast_slice(entries);
     let checksum = blake3::hash(payload);
     let mut header = [0u8; HEADER_LEN];
-    header[0..8].copy_from_slice(&MAGIC);
-    header[8..12].copy_from_slice(&VERSION.to_le_bytes());
-    header[12..20].copy_from_slice(&(entries.len() as u64).to_le_bytes());
-    header[20..28].copy_from_slice(&bootstrap_slot.to_le_bytes());
-    header[28..36].copy_from_slice(&base_count.to_le_bytes());
-    header[36..68].copy_from_slice(owner.as_array());
-    header[68..100].copy_from_slice(&store_id);
-    header[100..132].copy_from_slice(checksum.as_bytes());
+    fill_header(
+        &mut header,
+        owner,
+        bootstrap_slot,
+        base_count,
+        store_id,
+        entries.len() as u64,
+        checksum.as_bytes(),
+    );
 
     let mut file = OpenOptions::new()
         .create(true)
@@ -213,6 +306,25 @@ fn write_index(
     fs::rename(&tmp, path)?;
     File::open(path.parent().expect("owner index has parent"))?.sync_all()?;
     Ok(())
+}
+
+fn fill_header(
+    header: &mut [u8; HEADER_LEN],
+    owner: Pubkey,
+    bootstrap_slot: Slot,
+    base_count: u64,
+    store_id: [u8; 32],
+    count: u64,
+    checksum: &[u8; 32],
+) {
+    header[0..8].copy_from_slice(&MAGIC);
+    header[8..12].copy_from_slice(&VERSION.to_le_bytes());
+    header[12..20].copy_from_slice(&count.to_le_bytes());
+    header[20..28].copy_from_slice(&bootstrap_slot.to_le_bytes());
+    header[28..36].copy_from_slice(&base_count.to_le_bytes());
+    header[36..68].copy_from_slice(owner.as_array());
+    header[68..100].copy_from_slice(&store_id);
+    header[100..132].copy_from_slice(checksum);
 }
 
 fn load_validated(
@@ -350,5 +462,32 @@ mod tests {
         bytes[HEADER_LEN] ^= 1;
         fs::write(&path, bytes).unwrap();
         assert!(load_validated(&path, owner, 42, 1, [7u8; 32]).is_err());
+    }
+
+    #[test]
+    fn snapshot_writer_matches_canonical_format_and_rejects_disorder() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("db");
+        let owner = Pubkey::new_unique();
+        let entries = [entry(1, 1), entry(1, 2), entry(9, 3)];
+
+        let mut writer = SnapshotOwnerIndexWriter::create(&db, owner, 42, 3).unwrap();
+        writer.append(&entries[..1]).unwrap();
+        writer.append(&entries[1..]).unwrap();
+        assert_eq!(writer.finish().unwrap(), 3);
+
+        let store_id: [u8; 32] = fs::read(db.join("meta/store_id"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let canonical = db.join("owner_index").join(owner_filename(&owner));
+        let expected = db.join("expected.idx");
+        write_index(&expected, owner, 42, 3, store_id, &entries).unwrap();
+        assert_eq!(fs::read(&canonical).unwrap(), fs::read(expected).unwrap());
+        load_validated(&canonical, owner, 42, 3, store_id).unwrap();
+
+        let mut disordered =
+            SnapshotOwnerIndexWriter::create(&db, Pubkey::new_unique(), 42, 3).unwrap();
+        assert!(disordered.append(&[entries[1], entries[0]]).is_err());
     }
 }

@@ -234,7 +234,11 @@ struct LocalPair {
 /// The compressed archives are deleted afterward. Used only for the
 /// already-downloaded local-archive bootstrap path; the network path uses
 /// [`fetch_and_unpack`], which never lands the archive.
-pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<AccountsStore> {
+pub fn unpack(
+    archive_paths: &[PathBuf],
+    extract_dir: &Path,
+    owners: &[Pubkey],
+) -> anyhow::Result<AccountsStore> {
     anyhow::ensure!(
         !archive_paths.is_empty(),
         "at least one snapshot archive is required"
@@ -245,7 +249,8 @@ pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<A
         "extracting snapshot",
     );
 
-    let store = extract_attempt(extract_dir, |tx| {
+    let owners = normalize_owner_set(owners)?;
+    let store = extract_attempt(extract_dir, &owners, |tx| {
         let mut selected = None;
         for archive_path in archive_paths {
             // Local archives are identified by their filename: bind each
@@ -297,7 +302,9 @@ pub fn fetch_and_unpack(
     connect_timeout: Duration,
     min_kbps: u64,
     manifest_tx: Option<crossbeam_channel::Sender<CapturedManifest>>,
+    owners: &[Pubkey],
 ) -> anyhow::Result<AccountsStore> {
+    let owners = normalize_owner_set(owners)?;
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(connect_timeout)
         .timeout_read(Duration::from_secs(30))
@@ -329,7 +336,7 @@ pub fn fetch_and_unpack(
             of = ranked.len(),
             "streaming snapshot from peer",
         );
-        let attempt = extract_attempt(extract_dir, |tx| {
+        let attempt = extract_attempt(extract_dir, &owners, |tx| {
             // Full from this ranked peer; both archives feed one scatter
             // consumer, merge dedups max-slot across them.
             let full = fetch::open_stream(&agent, *addr, &full_filename, min_kbps, "full")?;
@@ -553,7 +560,11 @@ fn stream_latest_incremental(
 /// Starts by wiping `<db>` + `rows/` so a retry (or a crash-restart leftover)
 /// always builds on a clean slate; the bank slot is only written at the very
 /// end, so a half-built store is never mistaken for a complete one.
-fn extract_attempt<F>(extract_dir: &Path, feed: F) -> anyhow::Result<AccountsStore>
+fn extract_attempt<F>(
+    extract_dir: &Path,
+    owners: &[Pubkey],
+    feed: F,
+) -> anyhow::Result<AccountsStore>
 where
     F: FnOnce(
         &crossbeam_channel::Sender<(Slot, u64, Vec<u8>)>,
@@ -570,7 +581,7 @@ where
     // if the consumer falls behind.
     let (tx, rx) = bounded::<(Slot, u64, Vec<u8>)>(8);
 
-    let scatter = av::Store::init(&rows_dir, &accounts_dir, &db_dir)?;
+    let scatter = av::Store::init(&rows_dir, &accounts_dir, &db_dir, owners)?;
     let writer = thread::Builder::new()
         .name("bm-snap-scatter".into())
         .spawn(move || scatter.run(rx))?;
@@ -603,7 +614,7 @@ where
 
     bm_metrics::set_phase(bm_metrics::Phase::BaseIndex);
     bm_metrics::set_stage(bm_metrics::stage::BASE_INDEX, true);
-    let kept = merge::finalize(&rows_dir, &db_dir)?;
+    let kept = merge::finalize(&rows_dir, &db_dir, owners, bank_slot)?;
     bm_store::write_base_registry(&db_dir, &registry)?;
     bm_metrics::set_stage(bm_metrics::stage::BASE_INDEX, false);
     ::metrics::gauge!(metrics::BASE_ACCOUNTS_KEPT).set(kept as f64);
@@ -668,7 +679,7 @@ where
     bm_metrics::set_phase(bm_metrics::Phase::StoreOpen);
     bm_metrics::set_stage(bm_metrics::stage::STORE_OPEN, true);
     let open_start = std::time::Instant::now();
-    let store = AccountsStore::open(&db_dir, &builtin_owner_set())?;
+    let store = AccountsStore::open(&db_dir, owners)?;
     bm_metrics::set_stage(bm_metrics::stage::STORE_OPEN, false);
     ::metrics::gauge!(metrics::BASE_MMAP_MS).set(open_start.elapsed().as_millis() as f64);
     Ok(store)
@@ -748,9 +759,9 @@ fn write_image_verified(
 
 /// Reopen a previously-built store. `None` means reuse is forbidden and the
 /// caller must perform a fresh network snapshot bootstrap.
-pub fn open_store(extract_dir: &Path) -> anyhow::Result<Option<AccountsStore>> {
+pub fn open_store(extract_dir: &Path, owners: &[Pubkey]) -> anyhow::Result<Option<AccountsStore>> {
     let db_dir = extract_dir.join("db");
-    match AccountsStore::open(&db_dir, &builtin_owner_set()) {
+    match AccountsStore::open(&db_dir, owners) {
         Ok(store) => {
             if store.bank_slot() != 0 {
                 let stamp_path = db_dir.join("meta").join(IMAGE_VERIFIED_FILE);
@@ -785,8 +796,17 @@ pub fn open_store(extract_dir: &Path) -> anyhow::Result<Option<AccountsStore>> {
     }
 }
 
-fn builtin_owner_set() -> [solana_pubkey::Pubkey; 2] {
-    [solana_sdk_ids::stake::id(), solana_sdk_ids::vote::id()]
+fn normalize_owner_set(owners: &[Pubkey]) -> anyhow::Result<Vec<Pubkey>> {
+    let mut owners = owners.to_vec();
+    owners.sort_unstable();
+    owners.dedup();
+    anyhow::ensure!(
+        owners.len() <= u16::MAX as usize,
+        "configured owner count {} exceeds {}",
+        owners.len(),
+        u16::MAX,
+    );
+    Ok(owners)
 }
 
 #[cfg(test)]
@@ -1440,18 +1460,18 @@ mod tests {
     fn read_only_open_does_not_make_store_dirty() {
         let dir = tempfile::tempdir().unwrap();
         let extract = dir.path().join("extracted");
-        let store = open_store(&extract).unwrap().expect("new empty store");
+        let store = open_store(&extract, &[]).unwrap().expect("new empty store");
         drop(store);
-        assert!(open_store(&extract).unwrap().is_some());
+        assert!(open_store(&extract, &[]).unwrap().is_some());
     }
 
     #[test]
     fn mutated_store_without_checkpoint_requests_fresh_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let extract = dir.path().join("extracted");
-        let store = open_store(&extract).unwrap().expect("new empty store");
+        let store = open_store(&extract, &[]).unwrap().expect("new empty store");
         store.commit_slot(1, &[], &[], None).unwrap();
         drop(store);
-        assert!(open_store(&extract).unwrap().is_none());
+        assert!(open_store(&extract, &[]).unwrap().is_none());
     }
 }
