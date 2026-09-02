@@ -143,10 +143,10 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | ALT | Open | A transaction can fail fatally because an address lookup table is absent or inactive. Evidence capture is landed; root cause and causal fix are open. |
 | SLOT-TIME | Validated | Historical 350/300/250/200 ms behavior exact-matched current mainnet across a sustained fresh run and same-store restart. |
 | STOP | Fixed | The supported D1 stop wrapper signals bm directly and verified exit-zero checkpoint publication on the 2026-08-23 resumed leg. |
-| SIMD-0392 | Guarded | bm fails closed if SIMD-0392 is active because its reward adjustment is not ported. |
+| SIMD-0392 | Active blocker | SIMD-0392 (`relax_post_exec_min_balance_check`) activated on mainnet between slots `443676151` and `443785056` on 2026-09-02. The Stage-B fresh run halted fail-closed at driver init on the unported reward feature, and every future fresh snapshot trips the same guard. The partitioned-reward port (likely sharing scope with COMMISSION at the same epoch boundary) is now the critical path for any future fresh-snapshot run. No pre-activation archive exists on D1/A1/F1 → [halt report](docs/reports/2026-09-02-d1-gpa-stageb-simd0392-halt.md). |
 | COMMISSION | Open | The Agave 4.2.1 inflation-commission extension of `custom_commission_collector` is not ported. |
 | SHRED-CAPS | Open | Shred intake retains legacy superset receive caps rather than enforcing historical reduced caps. |
-| D1-STATE | Operational | A clean schema-v10 531 GiB extraction is closed at slot `441110966`; it is incompatible with the GPA line's schema v11 and remains unauthorized for reuse. The separate 2026-08-21 store remains terminal/dirty. The 2026-09-02 schema-v11 Stage A run (`58152bf`, `--gpa-seed-cross-check`, PID `4136723`) was healthy but still inside the legacy witness scan at session handoff after 4h55m (3.01 TiB physical reads, about 25.0 GiB RSS and climbing, no cross-check marker). The operator authorized aborting it for a fresh Stage-B run. Once killed mid-bootstrap its `store/` is terminal/dirty and must not be reopened; preserve its `logs/` as evidence. |
+| D1-STATE | Operational | A clean schema-v10 531 GiB extraction is closed at slot `441110966`; it is incompatible with the GPA line's schema v11 and remains unauthorized for reuse. The separate 2026-08-21 store remains terminal/dirty. The 2026-09-02 schema-v11 Stage A run (`58152bf`, `--gpa-seed-cross-check`, PID `4136723`) was healthy but still inside the legacy witness scan at session handoff after 4h55m (3.01 TiB physical reads, about 25.0 GiB RSS and climbing, no cross-check marker).   The operator authorized aborting it for a fresh Stage-B run. Once killed mid-bootstrap its `store/` is terminal/dirty and must not be reopened; preserve its `logs/` as evidence. The 2026-09-02 approved Stage-B attempt (`7f0638d`, run path `gpa-v11-stage-b`) disposed of that store, bootstrapped cleanly from a fresh snapshot (slot `443785056`, owner indexes `Kept`), and halted fail-closed in about 33 minutes on the newly active SIMD-0392 guard; its 529 GiB store is terminal (no checkpoint), deletion pending, logs preserved → [halt report](docs/reports/2026-09-02-d1-gpa-stageb-simd0392-halt.md). |
 | INGRESS | Deadline | Jito ShredStream is scheduled to shut down on 2026-09-05, so later runtime validation needs another available source. |
 | GPA-COLD-BUILD | Locality fix validated | The first schema-v11 D1 attempt at `fd427c1` had read more than 11 TiB after two hours without publishing a stake/vote owner file. At `58152bf`, D1 completed the winner merge in 119 seconds, published canonical owner files before store open, validated stake `1,432,111` and vote `6,854` entries as `Kept`, and observed zero prefetch faults. The optional `--gpa-seed-cross-check` legacy witness did not complete before the 2026-09-02 operator abort decision; indexed-vs-legacy seeding equality therefore rests on local tests until that path is retired or revalidated. |
 
@@ -208,16 +208,19 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
   rebase onto `origin/v0.1-gpa` skipped the three patch-identical GPA design
   commits, the post-rebase full gate passed, and dependency pins stayed
   unchanged.
-- [ ] Replace the running D1 witness with a fresh Stage-B validation run:
-  signal PID `4136723` and escalate to `SIGKILL` if the non-polling legacy scan
-  does not stop; preserve `logs/`, delete only the terminal `store/`, rebuild
-  release-locked, and relaunch the same fresh-snapshot command without
-  `--gpa-seed-cross-check`. Curl-validate vote-owner GPA, memcmp/dataSize,
-  `dataSlice` with full `space`, unindexed owner `-32010`, refused
-  `withContext`/oversized filters `-32602`, `minContextSlot` `-32016`, the
-  64 MiB result cap and single-flight refusal `-32012`, and health while GPA
-  runs. Binding choices are 64 MiB, 32 slots, and 30 seconds;
-  `tokenAccountState`, base58 result encoding, and `jsonParsed` remain refused.
+- [ ] Replace the D1 witness with a fresh Stage-B validation run. Partially
+  executed 2026-09-02: the witness had already been killed (137, no
+  checkpoint), its terminal store deleted, Stage B deployed and launched —
+  but the run halted fail-closed on the newly active SIMD-0392 guard before
+  RPC opened, and no pre-activation archive exists on D1/A1/F1. The launch,
+  curl validation, and cycle now wait on the SIMD-0392 port and a
+  post-2026-09-05 ingress source. On the first post-port run, curl-validate
+  vote-owner GPA, memcmp/dataSize, `dataSlice` with full `space`, unindexed
+  owner `-32010`, refused `withContext`/oversized filters `-32602`,
+  `minContextSlot` `-32016`, the 64 MiB result cap and single-flight refusal
+  `-32012`, and health while GPA runs. Binding choices are 64 MiB, 32 slots,
+  and 30 seconds; `tokenAccountState`, base58 result encoding, and
+  `jsonParsed` remain refused.
 - [ ] Complete the still-open clean schema-v11 cycle on the fresh Stage-B run:
   at least 128 exact matches, clean stop, same-store reopen, at least 128 new
   exact matches, and clean stop; then record the dated evidence and update the
@@ -241,6 +244,7 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
 
 ## Evidence
 
+- [D1 GPA Stage-B SIMD-0392 halt](docs/reports/2026-09-02-d1-gpa-stageb-simd0392-halt.md)
 - [D1 GPA schema-v11 witness abort handoff](docs/reports/2026-09-02-d1-gpa-v11-witness-abort.md)
 - [D1 Agave 4.2.1 clean-resume override](docs/reports/2026-08-23-d1-agave-421-clean-resume-override.md)
 - [Agave 4.2.1 migration design](docs/design/agave-4.2.1-migration.md)
