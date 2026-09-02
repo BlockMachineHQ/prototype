@@ -744,9 +744,9 @@ impl Delta {
     }
 
     /// Snapshot every delta index key with whether it is live (`true`) or a
-    /// tombstone (`false`). Used by the store's owner-filtered full scan to know
-    /// which base pubkeys are shadowed by the delta. Each shard is locked briefly;
-    /// the returned keys are read back through `get` (race-safe) by the caller.
+    /// tombstone (`false`). Test-only inspector for asserting index state
+    /// directly; production reads go through the owner-scoped paths.
+    #[cfg(test)]
     pub(crate) fn index_snapshot(&self) -> Vec<([u8; 32], bool)> {
         let mut out = Vec::new();
         for shard in &self.index {
