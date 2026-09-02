@@ -34,10 +34,14 @@ pub mod hub;
 pub mod view;
 
 pub use crate::account_batch::{AccountBatch, AccountUpdate};
-pub use crate::accounts::{AccountReadError, AccountReader, BridgeAccount};
 pub use crate::bank::{
     BankAccountReader, BankBlockhash, BankCapture, BankError, BankIdentity, BankSelection,
     BankSnapshot, BankTransition, Commitment,
+};
+pub use crate::accounts::{
+    AccountReadError, AccountReader, BridgeAccount, BridgeProgramAccount, ProgramAccountDataSlice,
+    ProgramAccountFilter, ProgramAccountFreshness, ProgramAccountReadError, ProgramAccountReader,
+    ProgramAccountVisitResult,
 };
 pub use crate::event::{BridgeEvent, SlotEvent, SlotPhase};
 pub use crate::hub::{BridgeHub, RecvTimeoutError, Subscription};
@@ -85,6 +89,7 @@ pub struct Bridge {
     /// `Default` derive stays available for tests, which simply leave it
     /// unset and read `None`).
     accounts: OnceLock<Arc<dyn AccountReader>>,
+    program_accounts: OnceLock<Arc<dyn ProgramAccountReader>>,
 }
 
 impl std::fmt::Debug for Bridge {
@@ -111,6 +116,7 @@ impl Bridge {
             serving_stopped: AtomicBool::new(false),
             write_version: AtomicU64::new(0),
             accounts: OnceLock::new(),
+            program_accounts: OnceLock::new(),
         })
     }
 
@@ -175,5 +181,38 @@ impl Bridge {
             Some(reader) => reader.get(pubkey),
             None => Ok(None),
         }
+    }
+
+    pub fn install_program_accounts(
+        &self,
+        reader: Arc<dyn ProgramAccountReader>,
+    ) -> Result<(), Arc<dyn ProgramAccountReader>> {
+        self.program_accounts.set(reader)
+    }
+
+    pub fn visit_program_accounts(
+        &self,
+        owner: &[u8; 32],
+        filters: &[ProgramAccountFilter],
+        data_slice: Option<ProgramAccountDataSlice>,
+        max_result_bytes: Option<usize>,
+        should_continue: &mut dyn FnMut() -> bool,
+        visitor: &mut dyn FnMut(BridgeProgramAccount) -> bool,
+    ) -> Result<ProgramAccountVisitResult, ProgramAccountReadError> {
+        match self.program_accounts.get() {
+            Some(reader) => reader.visit(
+                owner,
+                filters,
+                data_slice,
+                max_result_bytes,
+                should_continue,
+                visitor,
+            ),
+            None => Err(ProgramAccountReadError::Unavailable),
+        }
+    }
+
+    pub fn program_account_freshness(&self) -> Option<ProgramAccountFreshness> {
+        self.program_accounts.get().map(|reader| reader.freshness())
     }
 }
