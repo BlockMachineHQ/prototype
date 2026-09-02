@@ -25,6 +25,13 @@ commit can be pinned.
   remains a separate transitional phase). Live on the P1 canary mid-catch-up:
   `bm_replay_cluster_confirmed_total` climbing, lag 0, RPC serving
   `getSlot(confirmed)` (`df8a7c4`).
+- **Validated the cluster commitments at the node tier (40-minute matched
+  window, P1 vs public mainnet RPC)** — processed containment 2025/2025,
+  confirmed 2023/2025 with immediate reconvergence, time-aligned lead
+  median +1 slot (p95 +4) for confirmed; finalized 3-7 slots behind, never
+  ahead; plus an algorithm-tier differential tying `SlotConfirm`'s
+  two-threshold crossings to the vendored `VoteStakeTracker` →
+  [report](docs/reports/2026-09-02-cluster-commitments-landed.md).
 - **Landed the cluster `finalized` commitment (supermajority-root
   aggregation)** — agave `get_highest_super_majority_root` semantics:
   vote-account Tower roots (gossip-carried) weighted by delegated stake,
