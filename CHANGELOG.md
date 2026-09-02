@@ -1270,6 +1270,18 @@ commit can be pinned.
   `db3ae38` for a fresh-snapshot soak under the 8-GiB read-cache profile.
 ## 2026-09-02
 
+- **GPA Stage B serves configured indexed owners through `getProgramAccounts`**
+  — the store now traverses current base-plus-delta owner members with
+  Agave-pinned dataSize/memcmp/dataSlice semantics, exact shadow/tombstone
+  handling, cooperative cancellation, and a pre-allocation result budget. The
+  bridge exposes an owned callback surface, and RPC runs one scan at a time on
+  a blocking lane with 64 MiB result, 32-slot lag, and 30-second commit-age
+  limits; unindexed owners fail closed and health remains responsive. The
+  post-rebase full gate passes with 371 tests and unchanged dependency pins.
+  This landed under an explicit operator override before the clean schema-v11
+  D1 cycle; fresh-run curl and stop/reopen evidence remain pending →
+  [design](docs/design/gpa-owner-index.md).
+
 - **GPA owner indexes now ride the snapshot winner merge instead of randomly
   rereading the landed base** — the first schema-v11 D1 attempt at `fd427c1`
   exceeded 11 TiB of physical reads without publishing an owner file because
