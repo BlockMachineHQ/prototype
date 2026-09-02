@@ -29,7 +29,10 @@ use solana_pubkey::Pubkey;
 use crate::base::{IndexEntry, SHARD_COUNT};
 use crate::encode;
 use crate::error::{Result, StoreError};
-use crate::store::AccountView;
+use crate::store::{
+    AccountView, GpaAccount, GpaAccountFields, GpaAccountSource, GpaBudget, GpaQuery,
+    project_gpa_account,
+};
 
 /// Target capacity for a fresh slab segment; the real capacity is this rounded
 /// down to a whole number of the class's slots (at least one slot). A dedicated
@@ -522,6 +525,12 @@ pub(crate) struct OwnerShardCollect {
     pub surviving_base: Vec<IndexEntry>,
 }
 
+pub(crate) struct GpaShardCollect {
+    pub delta: Vec<GpaAccount>,
+    pub surviving_base: Vec<IndexEntry>,
+    pub completed: bool,
+}
+
 pub(crate) struct OwnerRemapReport {
     pub scanned: usize,
     pub changed: usize,
@@ -943,6 +952,100 @@ impl Delta {
         Ok(OwnerShardCollect {
             delta,
             surviving_base,
+        })
+    }
+
+    pub(crate) fn collect_gpa_shard(
+        &self,
+        shard: usize,
+        owner_id: u16,
+        base: &[IndexEntry],
+        query: GpaQuery<'_>,
+        should_continue: &mut dyn FnMut() -> bool,
+        budget: &mut GpaBudget,
+    ) -> Result<GpaShardCollect> {
+        assert!(owner_id != 0, "owner id zero is not queryable");
+        assert!(shard < SHARD_COUNT, "invalid delta shard");
+        let index = self.index[shard].read().unwrap();
+        let mut delta = Vec::new();
+        let mut surviving_base = Vec::new();
+        let mut completed = true;
+
+        for (pubkey, loc) in index.iter() {
+            if !should_continue() {
+                completed = false;
+                break;
+            }
+            let Loc::Live {
+                seg,
+                size,
+                owner_id: entry_owner_id,
+                ..
+            } = *loc
+            else {
+                continue;
+            };
+            if entry_owner_id != owner_id {
+                continue;
+            }
+            let off = loc.offset().expect("live loc has offset");
+            let segment = self
+                .segments
+                .read()
+                .unwrap()
+                .get(&seg)
+                .cloned()
+                .ok_or_else(|| {
+                    StoreError::Corrupt(format!("delta index references missing segment {seg}"))
+                })?;
+            let rec = encode::read_record(segment.read(off, size as usize)).map_err(|reason| {
+                StoreError::Malformed {
+                    context: "delta record",
+                    reason: reason.into(),
+                }
+            })?;
+            let record_owner = Pubkey::new_from_array(rec.owner);
+            if record_owner != query.owner {
+                return Err(StoreError::Corrupt(format!(
+                    "delta owner id for {} references account owned by {record_owner}",
+                    query.owner
+                )));
+            }
+            if let Some(account) = project_gpa_account(
+                GpaAccountFields {
+                    pubkey: Pubkey::new_from_array(*pubkey),
+                    modification_slot: rec.modification_slot,
+                    lamports: rec.lamports,
+                    rent_epoch: rec.rent_epoch,
+                    owner: record_owner,
+                    executable: rec.executable,
+                    data: rec.data,
+                    source: GpaAccountSource::Delta,
+                },
+                query.filters,
+                query.data_slice,
+                budget,
+            )? {
+                delta.push(account);
+            }
+        }
+        for entry in base {
+            if !completed || !should_continue() {
+                completed = false;
+                break;
+            }
+            assert_eq!(
+                entry.pubkey[0] as usize, shard,
+                "base nomination in wrong shard"
+            );
+            if !index.contains_key(&entry.pubkey) {
+                surviving_base.push(*entry);
+            }
+        }
+        Ok(GpaShardCollect {
+            delta,
+            surviving_base,
+            completed,
         })
     }
 
