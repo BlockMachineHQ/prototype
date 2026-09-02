@@ -97,7 +97,8 @@ impl GeyserService {
             // confirmed tip (exact-(slot, hash) >2/3 votes), not bm's local
             // 52% gate.
             CommitmentLevel::Confirmed => self.bridge.view.cluster_confirmed_slot(),
-            CommitmentLevel::Finalized => self.bridge.view.root_slot(),
+            // agave `finalized` semantics: the supermajority-root tip.
+            CommitmentLevel::Finalized => self.bridge.view.cluster_finalized_slot(),
         })
     }
 }

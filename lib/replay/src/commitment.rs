@@ -71,6 +71,33 @@ pub struct CommitmentStats {
     pub pending_publications: u64,
 }
 
+/// Stake-weighted vote-account root aggregation — the port of agave's
+/// `AggregateCommitmentService`/`get_highest_super_majority_root`
+/// (`core/src/commitment_service.rs:54-66, 246-319`): every vote account
+/// contributes its CURRENT root slot once, weighted by delegated stake;
+/// sorting roots descending and accumulating stake, the first root where
+/// cumulative stake exceeds `VOTE_THRESHOLD_SIZE` (2/3) is the finalized
+/// slot. bm's observer deviation (documented): stakes are snapshotted from
+/// each voter's last observed vote epoch rather than the replayed bank's
+/// vote-account table, and only gossip-carried roots feed the aggregation
+/// (full coverage at tip — every voting validator gossips every vote);
+/// the published value is clamped to bm's committed frontier, matching
+/// agave's in-BankForks finalized resolution.
+#[derive(Default)]
+struct RootAggregation {
+    /// Latest observed root per vote account (roots are monotone per
+    /// account; an older root never overwrites a newer one).
+    roots: HashMap<Pubkey, Slot>,
+    /// Delegated stake per account, snapshotted at its last observed vote.
+    stakes: HashMap<Pubkey, u64>,
+    /// Total epoch stake at the last observed vote (the crossing
+    /// denominator).
+    total_stake: u64,
+    /// Highest supermajority root observed so far (unclamped; the public
+    /// getter clamps to the committed frontier).
+    supermajority_root: Slot,
+}
+
 pub struct CommitmentTracker {
     /// Per-slot distinct-voter tallies, held until the >2/3 crossing latches
     /// (then dropped — both latches are monotone, the tally is dead weight).
@@ -84,6 +111,8 @@ pub struct CommitmentTracker {
     pending: BTreeSet<Slot>,
     /// bm's committed frontier — the frozen-bank visibility watermark.
     committed_frontier: Slot,
+    /// Vote-account root aggregation backing the finalized commitment.
+    roots: RootAggregation,
     stake_catalog: EpochStakeCatalog,
     stats: CommitmentStats,
 }
@@ -95,6 +124,7 @@ impl CommitmentTracker {
             confirmed: BTreeMap::new(),
             pending: BTreeSet::new(),
             committed_frontier,
+            roots: RootAggregation::default(),
             stake_catalog,
             stats: CommitmentStats::default(),
         }
@@ -171,6 +201,71 @@ impl CommitmentTracker {
         }
         self.prune_confirmed();
         visible
+    }
+
+    /// Fold one vote account's observed Tower root (agave
+    /// `TowerSync.root` / `VoteStateUpdate.root`) into the root aggregation.
+    /// `voted_slot` names the vote that carried the root and resolves the
+    /// stake context. Returns the newly advanced (already frontier-clamped)
+    /// finalized slot, if it advanced. A `None` root (a pre-Tower vote)
+    /// refreshes the account's stake snapshot but contributes no root.
+    pub fn observe_root(
+        &mut self,
+        voter: Pubkey,
+        root: Option<Slot>,
+        voted_slot: Slot,
+    ) -> Option<Slot> {
+        let context = self.stake_catalog.for_slot(voted_slot)?;
+        self.roots.total_stake = context.total_stake().get();
+        self.roots
+            .stakes
+            .insert(voter, context.stakes().get(&voter).copied().unwrap_or(0));
+        let root = root?;
+        let prev = self.roots.roots.get(&voter).copied();
+        if prev.is_some_and(|p| p >= root) {
+            return None;
+        }
+        self.roots.roots.insert(voter, root);
+        let advanced = self.recompute_supermajority_root();
+        advanced.filter(|&slot| slot <= self.committed_frontier)
+    }
+
+    /// `get_highest_super_majority_root`: roots sorted descending, the first
+    /// root whose cumulative stake strictly exceeds 2/3 of total. Returns the
+    /// newly advanced unclamped root when it moved.
+    fn recompute_supermajority_root(&mut self) -> Option<Slot> {
+        let mut rooted_stake: Vec<(Slot, u64)> = self
+            .roots
+            .roots
+            .iter()
+            .filter_map(|(voter, root)| self.roots.stakes.get(voter).map(|stake| (*root, *stake)))
+            .collect();
+        let total = self.roots.total_stake;
+        rooted_stake.sort_by(|a, b| a.0.cmp(&b.0).reverse());
+        let mut stake_sum = 0u64;
+        let mut highest = 0u64;
+        for (root, stake) in rooted_stake {
+            stake_sum = stake_sum.saturating_add(stake);
+            if (stake_sum as f64 / total.max(1) as f64)
+                > bm_shred::vote_tally::SUPERMAJORITY_THRESHOLD
+            {
+                highest = root;
+                break;
+            }
+        }
+        if highest > self.roots.supermajority_root {
+            self.roots.supermajority_root = highest;
+            Some(highest)
+        } else {
+            None
+        }
+    }
+
+    /// The visible finalized slot: the supermajority root, clamped to bm's
+    /// committed frontier (agave resolves finalized within its bank forks;
+    /// bm never serves a slot it has not committed).
+    pub fn finalized_slot(&self) -> Slot {
+        self.roots.supermajority_root.min(self.committed_frontier)
     }
 
     /// The highest VISIBLE confirmed slot (crossed AND committed), if any.
@@ -415,5 +510,66 @@ mod tests {
         }
         assert_eq!(tracker.confirmed_slot(), None);
         assert!(!tracker.confirmed.contains_key(&101));
+    }
+
+    #[test]
+    fn supermajority_root_crosses_at_two_thirds() {
+        // 10 voters × 10 stake (total 100): the descending-root accumulation
+        // crosses 2/3 at the 7th account (70 > 66.67).
+        let mut tracker = CommitmentTracker::new(200, catalog_10());
+        // 6 accounts rooted at 150: 60 stake, below 2/3.
+        for i in 0..6u8 {
+            let advanced = tracker.observe_root(pk(i), Some(150), 190);
+            assert_eq!(advanced, None);
+        }
+        assert_eq!(tracker.finalized_slot(), 0);
+        // The 7th account roots at 120: sorted descending, 150×6 + 120×1 = 70
+        // stake — the crossing root is 120 (the one that tipped the sum).
+        assert_eq!(tracker.observe_root(pk(6), Some(120), 190), Some(120));
+        assert_eq!(tracker.finalized_slot(), 120);
+        // An 8th account rooting at 130 does not LOWER the finalized tip; the
+        // aggregation keeps the highest crossed root (150×6 + 130 + 120 = 85
+        // crosses at 130 now — it advances, monotone).
+        assert_eq!(tracker.observe_root(pk(7), Some(130), 190), Some(130));
+        assert_eq!(tracker.finalized_slot(), 130);
+    }
+
+    #[test]
+    fn root_moving_backwards_is_ignored() {
+        let mut tracker = CommitmentTracker::new(200, catalog_10());
+        for i in 0..7u8 {
+            tracker.observe_root(pk(i), Some(150), 190);
+        }
+        assert_eq!(tracker.finalized_slot(), 150);
+        // A stale replayed vote carries an older root: ignored.
+        assert_eq!(tracker.observe_root(pk(0), Some(90), 190), None);
+        assert_eq!(tracker.finalized_slot(), 150);
+    }
+
+    #[test]
+    fn finalized_is_clamped_to_the_committed_frontier() {
+        // Gossip roots for slots bm has not committed yet (catch-up or a
+        // replay stall) may not surface as finalized beyond bm's frontier.
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        for i in 0..7u8 {
+            // The unclamped root crossing is not published while it sits
+            // above bm's frontier, regardless of which vote tipped it.
+            assert_eq!(tracker.observe_root(pk(i), Some(150), 190), None);
+        }
+        assert_eq!(tracker.finalized_slot(), 100);
+        // bm commits through 150: the aggregation's root becomes visible.
+        tracker.note_committed(150);
+        assert_eq!(tracker.finalized_slot(), 150);
+    }
+
+    #[test]
+    fn none_root_refreshes_stake_but_contributes_no_root() {
+        let mut tracker = CommitmentTracker::new(200, catalog_10());
+        // A pre-Tower Vote instruction: no root, but the account's stake
+        // snapshot still updates (it will root later).
+        assert_eq!(tracker.observe_root(pk(0), None, 190), None);
+        assert!(tracker.roots.roots.is_empty());
+        assert_eq!(tracker.observe_root(pk(0), Some(150), 190), None);
+        assert_eq!(tracker.roots.roots.get(&pk(0)), Some(&150));
     }
 }

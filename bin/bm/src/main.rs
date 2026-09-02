@@ -416,6 +416,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         bridge.view.set_committed_slot(slot);
         bridge.view.set_confirmed_slot(slot);
         bridge.view.advance_cluster_confirmed_slot(slot);
+        bridge.view.advance_cluster_finalized_slot(slot);
         bridge.view.set_root_slot(slot);
         bridge.view.set_block_height(height);
         bridge.view.set_capitalization(driver.capitalization());

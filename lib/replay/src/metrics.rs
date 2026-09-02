@@ -97,6 +97,8 @@ pub const CLUSTER_CONFIRMED_PENDING: &str = "bm_replay_cluster_confirmed_pending
 /// committed frontier − cluster-confirmed tip: how far Solana's `confirmed`
 /// trails bm's own frontier (positive while votes lag; 0 when caught up).
 pub const CLUSTER_CONFIRMED_LAG_SLOTS: &str = "bm_replay_cluster_confirmed_lag_slots";
+pub const CLUSTER_FINALIZED_TIP: &str = "bm_replay_cluster_finalized_tip";
+pub const CLUSTER_FINALIZED_LAG_SLOTS: &str = "bm_replay_cluster_finalized_lag_slots";
 
 // ---- epoch boundary (feature transitions) ----
 /// Core-BPF migration/upgrade failures at an epoch boundary. agave
@@ -316,6 +318,30 @@ pub fn describe() {
     describe_gauge!(
         FORKCHOICE_CONFIRMED_TIP,
         "Highest slot the cluster has duplicate-confirmed (52% stake) on the canonical chain from the replay frontier"
+    );
+    describe_counter!(
+        CLUSTER_CONFIRMED_TOTAL,
+        "Slots whose exact (slot, bank hash) crossed >2/3 of epoch stake (agave confirmed)"
+    );
+    describe_gauge!(
+        CLUSTER_CONFIRMED_TIP,
+        "Highest published cluster-optimistically-confirmed slot (agave confirmed)"
+    );
+    describe_gauge!(
+        CLUSTER_CONFIRMED_PENDING,
+        "Exact-hash >2/3 crossings awaiting their slot's commit"
+    );
+    describe_gauge!(
+        CLUSTER_CONFIRMED_LAG_SLOTS,
+        "Committed frontier minus cluster-confirmed tip"
+    );
+    describe_gauge!(
+        CLUSTER_FINALIZED_TIP,
+        "Highest supermajority-root slot (agave finalized), clamped to the committed frontier"
+    );
+    describe_gauge!(
+        CLUSTER_FINALIZED_LAG_SLOTS,
+        "Committed frontier minus cluster-finalized tip"
     );
     describe_gauge!(
         FORKCHOICE_TRACKED_SLOTS,

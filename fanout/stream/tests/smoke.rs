@@ -29,6 +29,7 @@ fn seed(bridge: &Bridge) {
     bridge.view.set_committed_slot(11);
     bridge.view.set_confirmed_slot(10);
     bridge.view.advance_cluster_confirmed_slot(10);
+    bridge.view.advance_cluster_finalized_slot(9);
     bridge.view.set_root_slot(9);
     bridge.view.set_block_height(42);
     bridge.view.set_capitalization(1_000);

@@ -59,6 +59,10 @@ pub struct BridgeView {
     /// `(slot, bank hash)` crossed >2/3 of epoch stake (agave `confirmed`
     /// semantics) among slots bm holds committed.
     cluster_confirmed_slot: AtomicU64,
+    /// The cluster supermajority-root tip (agave `finalized` semantics):
+    /// the highest vote-account root slot supported by >2/3 of stake,
+    /// clamped to bm's committed frontier.
+    cluster_finalized_slot: AtomicU64,
     /// bm's root (maps to `FINALIZED`).
     root_slot: AtomicU64,
     block_height: AtomicU64,
@@ -94,6 +98,13 @@ impl BridgeView {
     /// thread, so this must be a compare-and-swap style update.
     pub fn advance_cluster_confirmed_slot(&self, slot: u64) {
         self.cluster_confirmed_slot
+            .fetch_max(slot, Ordering::Relaxed);
+    }
+
+    /// Monotone cluster-finalized advance (root aggregation publishes from
+    /// the gossip vote-listener thread).
+    pub fn advance_cluster_finalized_slot(&self, slot: u64) {
+        self.cluster_finalized_slot
             .fetch_max(slot, Ordering::Relaxed);
     }
 
@@ -161,6 +172,12 @@ impl BridgeView {
     /// semantics). `0` until a crossing publishes.
     pub fn cluster_confirmed_slot(&self) -> u64 {
         self.cluster_confirmed_slot.load(Ordering::Relaxed)
+    }
+
+    /// The cluster supermajority-root tip (agave `finalized` semantics).
+    /// `0` until the aggregation publishes.
+    pub fn cluster_finalized_slot(&self) -> u64 {
+        self.cluster_finalized_slot.load(Ordering::Relaxed)
     }
 
     /// bm's root slot. `0` until a slot roots.
