@@ -29,7 +29,10 @@ use solana_pubkey::Pubkey;
 
 use crate::appendvec;
 use crate::error::{Result, StoreError};
-use crate::store::AccountView;
+use crate::store::{
+    AccountView, GpaAccount, GpaAccountFields, GpaAccountSource, GpaDataSlice, GpaFilter,
+    project_gpa_account,
+};
 
 pub(crate) const SHARD_COUNT: usize = 256;
 
@@ -511,6 +514,59 @@ impl Base {
             executable: rec.executable,
             data: rec.data.to_vec(),
         })
+    }
+
+    pub(crate) fn get_at_for_gpa(
+        &self,
+        entry: &IndexEntry,
+        owner: Pubkey,
+        filters: &[GpaFilter],
+        data_slice: Option<GpaDataSlice>,
+        budget: &mut crate::store::GpaBudget,
+    ) -> Result<Option<GpaAccount>> {
+        let append_vec = self
+            .append_vecs
+            .get(entry.av_index as usize)
+            .ok_or_else(|| {
+                StoreError::Corrupt(format!(
+                    "base entry av_index {} out of range",
+                    entry.av_index
+                ))
+            })?;
+        let offset = usize::try_from(entry.offset)
+            .map_err(|_| StoreError::Corrupt("base entry offset exceeds usize".into()))?;
+        let rec = appendvec::parse_at(&append_vec.mmap, offset).map_err(|reason| {
+            StoreError::Malformed {
+                context: "base appendvec",
+                reason: reason.into(),
+            }
+        })?;
+        if rec.pubkey != entry.pubkey {
+            return Err(StoreError::Corrupt(
+                "base index pubkey disagrees with appendvec record".into(),
+            ));
+        }
+        let record_owner = Pubkey::new_from_array(rec.owner);
+        if record_owner != owner {
+            return Err(StoreError::Corrupt(format!(
+                "base owner index nomination for {owner} references account owned by {record_owner}"
+            )));
+        }
+        project_gpa_account(
+            GpaAccountFields {
+                pubkey: Pubkey::new_from_array(rec.pubkey),
+                modification_slot: append_vec.modification_slot,
+                lamports: rec.lamports,
+                rent_epoch: rec.rent_epoch,
+                owner: record_owner,
+                executable: rec.executable,
+                data: rec.data,
+                source: GpaAccountSource::Base,
+            },
+            filters,
+            data_slice,
+            budget,
+        )
     }
 
     pub(crate) fn contains(&self, pubkey: &Pubkey) -> bool {
