@@ -10,6 +10,21 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-09-02
+
+- **GPA owner indexes now ride the snapshot winner merge instead of randomly
+  rereading the landed base** — the first schema-v11 D1 attempt at `fd427c1`
+  exceeded 11 TiB of physical reads without publishing an owner file because
+  `build_owner_entries` followed pubkey order into scattered append-vec pages.
+  Fresh extraction now carries a dense configured-owner tag in existing
+  transient row padding, emits only live winning locations into bounded
+  owner-grouped fragments, and streams canonical checksummed `BMOWNIDX` files
+  before bootstrap publication; the old exact walk remains the fallback for a
+  newly configured, missing, or corrupt index. Owner transitions, tombstone
+  winners, empty owners, cross-shard ordering, canonical-format equivalence,
+  and more than 64 owners are covered, and the full local gate passes →
+  [design](docs/design/gpa-owner-index.md).
+
 ## 2026-09-01
 
 - **GPA Stage A makes configured owners durable store citizens** — schema v11

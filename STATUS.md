@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-08-31.
+**Last updated:** 2026-09-02.
 
 ## Current state
 
@@ -16,7 +16,7 @@ behavior is defined by Rust code and tests.
 |---|---|---|
 | `main` | Current Agave 4.2.1 baseline | Promoted from the accepted `v0.1-cleanup @ c2b3a38` base under an explicit early-promotion override. Runtime candidate `69fca45` clean-resumed the D1 checkpoint, added 238 exact matches, and clean-stopped through the corrected operator path. The local gate is green (300 tests), but the 48-hour and remaining correctness gates are not satisfied. |
 | `v0.1-fanout` | Active development line | Rebased onto the promoted `main` baseline during the 2026-08-23 branch archival. This is the only maintained development branch. |
-| `v0.1-gpa` | GPA integration line | Schema-v11 Stage A owner identity, durable base indexes, configured convergence, freshness watermarks, and indexed stakes seeding are implemented with the local gate green (314 tests). The line must rebase onto `v0.1-fanout` before the fanout RPC binding lands. |
+| `v0.1-gpa` | GPA integration line | Rebased onto `v0.1-fanout`. Schema-v11 Stage A owner identity, durable base indexes, configured convergence, freshness watermarks, and indexed stakes seeding are implemented with the local gate green. A first D1 attempt exposed severe random-read amplification in post-extraction owner-index construction; fresh extraction now carries configured owner identity through the winner merge and publishes canonical owner files without that second base walk. The clean-v11 runtime cycle still gates the query layer. |
 
 The operator selected `v0.1-cleanup @ c2b3a38`, rather than `v0.1`, as the
 Agave 4.2.1 migration base. On 2026-08-23 the operator explicitly overrode the
@@ -148,6 +148,7 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | SHRED-CAPS | Open | Shred intake retains legacy superset receive caps rather than enforcing historical reduced caps. |
 | D1-STATE | Operational | A clean schema-v10 531 GiB extraction is closed at slot `441110966`; it is incompatible with the GPA line's schema v11 and remains unauthorized for reuse. The separate 2026-08-21 store remains terminal/dirty. |
 | INGRESS | Deadline | Jito ShredStream is scheduled to shut down on 2026-09-05, so later runtime validation needs another available source. |
+| GPA-COLD-BUILD | Fix pending runtime validation | The first schema-v11 D1 attempt at `fd427c1` had read more than 11 TiB after two hours without publishing a stake/vote owner file: the pubkey-ordered winner index caused random append-vec header faults. The integration line now emits owner entries from the extraction winner merge and retains the old walk only as restart/new-owner/corruption fallback. A fresh D1 run must validate the fix before Stage B. |
 
 The authoritative baseline definitions for P0-1 through P0-10 remain in the
 [implementation-gap audit](docs/reports/2026-07-13-full-implementation-audit.md).
@@ -202,6 +203,9 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
   monotone `write_version`, `is_startup: false`, and sysvar/reward writes
   included. Tx/block/entry subscriptions and deshred/replay-info streams
   remain refused — bm has no retention source for them.
+- [ ] Complete the clean schema-v11 GPA Stage A D1 cycle (fresh extraction,
+  clean stop, reopen, at least 128 new exact matches, clean stop) before landing
+  the GPA query engine or RPC binding.
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies

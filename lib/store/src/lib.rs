@@ -25,9 +25,11 @@ mod store;
 
 pub use base::IndexEntry;
 pub use error::{Result, StoreError};
-pub use owner_index::{ConvergeReport, OwnerIndexDisposition, OwnerIndexReport};
+pub use owner_index::{
+    ConvergeReport, OwnerIndexDisposition, OwnerIndexReport, SnapshotOwnerIndexWriter,
+};
 pub use store::{
     AccountLocation, AccountView, AccountWrite, AccountsStore, Checkpoint, DeltaAccountIndexEntry,
-    DeltaTierStats, accounts_dir, write_base_registry, write_base_shard_index,
-    write_bootstrap_meta,
+    DeltaTierStats, accounts_dir, snapshot_owner_index_writer, write_base_registry,
+    write_base_shard_index, write_bootstrap_meta,
 };
