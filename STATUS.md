@@ -16,7 +16,7 @@ behavior is defined by Rust code and tests.
 |---|---|---|
 | `main` | Current Agave 4.2.1 baseline | Promoted from the accepted `v0.1-cleanup @ c2b3a38` base under an explicit early-promotion override. Runtime candidate `69fca45` clean-resumed the D1 checkpoint, added 238 exact matches, and clean-stopped through the corrected operator path. The local gate is green (300 tests), but the 48-hour and remaining correctness gates are not satisfied. |
 | `v0.1-fanout` | Active development line | Rebased onto the promoted `main` baseline during the 2026-08-23 branch archival. This is the only maintained development branch. |
-| `v0.1-gpa` | GPA integration line | Rebased onto `v0.1-fanout`. Schema-v11 Stage A owner identity, durable base indexes, configured convergence, freshness watermarks, and indexed stakes seeding are implemented with the local gate green. A first D1 attempt exposed severe random-read amplification in post-extraction owner-index construction; fresh extraction now carries configured owner identity through the winner merge and publishes canonical owner files without that second base walk. The clean-v11 runtime cycle still gates the query layer. |
+| `v0.1-gpa` | GPA integration line | Rebased onto `v0.1-fanout`. Schema-v11 Stage A owner identity, durable base indexes, configured convergence, freshness watermarks, and indexed stakes seeding are landed through `58152bf`; the merge-time owner-index locality fix is D1-validated. Stage B (indexed GPA query engine, bridge program-account reader, and `getProgramAccounts` binding) is implemented as an uncommitted 12-file diff on `58152bf`, with the full local gate green (371 tests) and dependency pins unchanged. On 2026-09-02 the operator overrode the clean-v11 landing gate: land and push Stage B first, replace the running D1 witness with a fresh Stage-B run, and keep the clean-v11 cycle open as pending acceptance. |
 
 The operator selected `v0.1-cleanup @ c2b3a38`, rather than `v0.1`, as the
 Agave 4.2.1 migration base. On 2026-08-23 the operator explicitly overrode the
@@ -146,9 +146,9 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | SIMD-0392 | Guarded | bm fails closed if SIMD-0392 is active because its reward adjustment is not ported. |
 | COMMISSION | Open | The Agave 4.2.1 inflation-commission extension of `custom_commission_collector` is not ported. |
 | SHRED-CAPS | Open | Shred intake retains legacy superset receive caps rather than enforcing historical reduced caps. |
-| D1-STATE | Operational | A clean schema-v10 531 GiB extraction is closed at slot `441110966`; it is incompatible with the GPA line's schema v11 and remains unauthorized for reuse. The separate 2026-08-21 store remains terminal/dirty. |
+| D1-STATE | Operational | A clean schema-v10 531 GiB extraction is closed at slot `441110966`; it is incompatible with the GPA line's schema v11 and remains unauthorized for reuse. The separate 2026-08-21 store remains terminal/dirty. The 2026-09-02 schema-v11 Stage A run (`58152bf`, `--gpa-seed-cross-check`, PID `4136723`) was healthy but still inside the legacy witness scan at session handoff after 4h55m (3.01 TiB physical reads, about 25.0 GiB RSS and climbing, no cross-check marker). The operator authorized aborting it for a fresh Stage-B run. Once killed mid-bootstrap its `store/` is terminal/dirty and must not be reopened; preserve its `logs/` as evidence. |
 | INGRESS | Deadline | Jito ShredStream is scheduled to shut down on 2026-09-05, so later runtime validation needs another available source. |
-| GPA-COLD-BUILD | Fix pending runtime validation | The first schema-v11 D1 attempt at `fd427c1` had read more than 11 TiB after two hours without publishing a stake/vote owner file: the pubkey-ordered winner index caused random append-vec header faults. The integration line now emits owner entries from the extraction winner merge and retains the old walk only as restart/new-owner/corruption fallback. A fresh D1 run must validate the fix before Stage B. |
+| GPA-COLD-BUILD | Locality fix validated | The first schema-v11 D1 attempt at `fd427c1` had read more than 11 TiB after two hours without publishing a stake/vote owner file. At `58152bf`, D1 completed the winner merge in 119 seconds, published canonical owner files before store open, validated stake `1,432,111` and vote `6,854` entries as `Kept`, and observed zero prefetch faults. The optional `--gpa-seed-cross-check` legacy witness did not complete before the 2026-09-02 operator abort decision; indexed-vs-legacy seeding equality therefore rests on local tests until that path is retired or revalidated. |
 
 The authoritative baseline definitions for P0-1 through P0-10 remain in the
 [implementation-gap audit](docs/reports/2026-07-13-full-implementation-audit.md).
@@ -203,9 +203,25 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
   monotone `write_version`, `is_startup: false`, and sysvar/reward writes
   included. Tx/block/entry subscriptions and deshred/replay-info streams
   remain refused — bm has no retention source for them.
-- [ ] Complete the clean schema-v11 GPA Stage A D1 cycle (fresh extraction,
-  clean stop, reopen, at least 128 new exact matches, clean stop) before landing
-  the GPA query engine or RPC binding.
+- [ ] Land Stage B under the 2026-09-02 operator override: commit the store
+  engine, bridge reader plus bm wiring, RPC binding, and docs as coherent
+  steps; rebase onto `origin/v0.1-gpa` (the three remote GPA design commits
+  are patch-identical duplicates of local commits and should auto-skip), run
+  the full gate, verify dependency pins remain unchanged, and push.
+- [ ] Replace the running D1 witness with a fresh Stage-B validation run:
+  signal PID `4136723` and escalate to `SIGKILL` if the non-polling legacy scan
+  does not stop; preserve `logs/`, delete only the terminal `store/`, rebuild
+  release-locked, and relaunch the same fresh-snapshot command without
+  `--gpa-seed-cross-check`. Curl-validate vote-owner GPA, memcmp/dataSize,
+  `dataSlice` with full `space`, unindexed owner `-32010`, refused
+  `withContext`/oversized filters `-32602`, `minContextSlot` `-32016`, the
+  64 MiB result cap and single-flight refusal `-32012`, and health while GPA
+  runs. Binding choices are 64 MiB, 32 slots, and 30 seconds;
+  `tokenAccountState`, base58 result encoding, and `jsonParsed` remain refused.
+- [ ] Complete the still-open clean schema-v11 cycle on the fresh Stage-B run:
+  at least 128 exact matches, clean stop, same-store reopen, at least 128 new
+  exact matches, and clean stop; then record the dated evidence and update the
+  tracker and changelog.
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies
@@ -225,6 +241,7 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
 
 ## Evidence
 
+- [D1 GPA schema-v11 witness abort handoff](docs/reports/2026-09-02-d1-gpa-v11-witness-abort.md)
 - [D1 Agave 4.2.1 clean-resume override](docs/reports/2026-08-23-d1-agave-421-clean-resume-override.md)
 - [Agave 4.2.1 migration design](docs/design/agave-4.2.1-migration.md)
 - [D1 gossip slot-port terminal report](docs/reports/2026-08-21-d1-gossip-slot-port-rss-stop.md)
