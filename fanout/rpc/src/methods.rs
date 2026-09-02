@@ -10,6 +10,7 @@
 //! | `getLatestBlockhash` | view blockhash ring |
 //! | `isBlockhashValid` | view blockhash ring + height |
 //! | `getAccountInfo` / `getBalance` | installed committed-account reader |
+//! | `getProgramAccounts` | configured durable owner index + committed store |
 //!
 //! Every other method is method-not-found: bm serves only what it has a
 //! source for. `params` accepts the positional array form (`[ {...} ]`) or
@@ -21,15 +22,28 @@
 //! stream, plain-base64 fallback on compression failure); every other
 //! encoding is invalid params. An absent encoding means base64 — a
 //! documented deviation, as Agave defaults to the legacy base58 `Binary`.
+//! GPA is a weakly-live durable-tail scan, so `withContext` is refused rather
+//! than claiming a bank snapshot. It admits one request at a time, fails stale
+//! stores at 32 slots/30 seconds, and caps accumulated projected results at
+//! 64 MiB before base64/JSON expansion.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use bm_bridge::{Bridge, BridgeAccount};
+use bm_bridge::{
+    Bridge, BridgeAccount, BridgeProgramAccount, ProgramAccountDataSlice, ProgramAccountFilter,
+    ProgramAccountReadError,
+};
 
 use crate::error::RpcError;
+
+const GPA_MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
+const GPA_MAX_STORE_LAG_SLOTS: u64 = 32;
+const GPA_MAX_COMMIT_AGE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Request {
@@ -38,6 +52,16 @@ pub(crate) struct Request {
     method: String,
     params: Option<Value>,
     id: Value,
+}
+
+impl Request {
+    pub(crate) fn is_program_accounts(&self) -> bool {
+        self.method == "getProgramAccounts"
+    }
+
+    pub(crate) fn id(&self) -> Value {
+        self.id.clone()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -197,6 +221,10 @@ fn encoding_of(config: &Value) -> Result<Encoding, RpcError> {
 }
 
 fn account_value(account: &BridgeAccount, encoding: Encoding) -> Value {
+    account_value_with_space(account, account.data.len() as u64, encoding)
+}
+
+fn account_value_with_space(account: &BridgeAccount, space: u64, encoding: Encoding) -> Value {
     let (data, tag) = encoding.encode(&account.data);
     json!({
         "lamports": account.lamports,
@@ -204,11 +232,286 @@ fn account_value(account: &BridgeAccount, encoding: Encoding) -> Value {
         "data": [data, tag],
         "executable": account.executable,
         "rentEpoch": account.rent_epoch,
-        "space": account.data.len(),
+        "space": space,
     })
 }
 
+fn parse_u64_field(value: &Value, field: &str) -> Result<u64, RpcError> {
+    value
+        .as_u64()
+        .ok_or_else(|| RpcError::invalid_params(format!("`{field}` must be an unsigned integer")))
+}
+
+fn optional_bool(config: &Value, field: &str, default: bool) -> Result<bool, RpcError> {
+    match config.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| RpcError::invalid_params(format!("`{field}` must be a boolean"))),
+    }
+}
+
+fn program_filters(config: &Value) -> Result<Vec<ProgramAccountFilter>, RpcError> {
+    let Some(values) = config.get("filters").filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let values = values
+        .as_array()
+        .ok_or_else(|| RpcError::invalid_params("`filters` must be an array"))?;
+    if values.len() > 4 {
+        return Err(RpcError::invalid_params(
+            "getProgramAccounts accepts at most 4 filters",
+        ));
+    }
+    values
+        .iter()
+        .map(|filter| {
+            let object = filter
+                .as_object()
+                .ok_or_else(|| RpcError::invalid_params("each filter must be an object"))?;
+            if object.len() != 1 {
+                return Err(RpcError::invalid_params(
+                    "each filter must contain exactly one filter kind",
+                ));
+            }
+            if let Some(size) = filter.get("dataSize") {
+                return Ok(ProgramAccountFilter::DataSize(parse_u64_field(
+                    size, "dataSize",
+                )?));
+            }
+            let memcmp = filter
+                .get("memcmp")
+                .ok_or_else(|| RpcError::invalid_params("unsupported program-account filter"))?;
+            let offset = parse_u64_field(
+                memcmp
+                    .get("offset")
+                    .ok_or_else(|| RpcError::invalid_params("memcmp is missing `offset`"))?,
+                "memcmp.offset",
+            )?;
+            let bytes_value = memcmp
+                .get("bytes")
+                .ok_or_else(|| RpcError::invalid_params("memcmp is missing `bytes`"))?;
+            let bytes = match bytes_value {
+                Value::String(text) => match memcmp.get("encoding") {
+                    None | Some(Value::Null) => bs58::decode(text).into_vec().map_err(|error| {
+                        RpcError::invalid_params(format!("memcmp bytes are not base58: {error}"))
+                    })?,
+                    Some(Value::String(encoding)) if encoding == "base58" => {
+                        bs58::decode(text).into_vec().map_err(|error| {
+                            RpcError::invalid_params(format!(
+                                "memcmp bytes are not base58: {error}"
+                            ))
+                        })?
+                    }
+                    Some(Value::String(encoding)) if encoding == "base64" => {
+                        BASE64.decode(text).map_err(|error| {
+                            RpcError::invalid_params(format!(
+                                "memcmp bytes are not base64: {error}"
+                            ))
+                        })?
+                    }
+                    other => {
+                        return Err(RpcError::invalid_params(format!(
+                            "unsupported memcmp encoding {other:?}"
+                        )));
+                    }
+                },
+                Value::Array(values) => values
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_u64()
+                            .and_then(|byte| u8::try_from(byte).ok())
+                            .ok_or_else(|| {
+                                RpcError::invalid_params(
+                                    "memcmp byte arrays must contain integers from 0 through 255",
+                                )
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                _ => {
+                    return Err(RpcError::invalid_params(
+                        "memcmp `bytes` must be a string or byte array",
+                    ));
+                }
+            };
+            if bytes.len() > 128 {
+                return Err(RpcError::invalid_params("memcmp decoded bytes exceed 128"));
+            }
+            offset.checked_add(bytes.len() as u64).ok_or_else(|| {
+                RpcError::invalid_params("memcmp offset plus byte length overflows u64")
+            })?;
+            Ok(ProgramAccountFilter::Memcmp { offset, bytes })
+        })
+        .collect()
+}
+
+fn program_data_slice(config: &Value) -> Result<Option<ProgramAccountDataSlice>, RpcError> {
+    let Some(slice) = config.get("dataSlice").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    Ok(Some(ProgramAccountDataSlice {
+        offset: parse_u64_field(
+            slice
+                .get("offset")
+                .ok_or_else(|| RpcError::invalid_params("dataSlice is missing `offset`"))?,
+            "dataSlice.offset",
+        )?,
+        length: parse_u64_field(
+            slice
+                .get("length")
+                .ok_or_else(|| RpcError::invalid_params("dataSlice is missing `length`"))?,
+            "dataSlice.length",
+        )?,
+    }))
+}
+
+fn keyed_account_value(account: BridgeProgramAccount, encoding: Encoding) -> Value {
+    json!({
+        "pubkey": bs58::encode(account.pubkey).into_string(),
+        "account": account_value_with_space(&account.account, account.space, encoding),
+    })
+}
+
+fn gpa_store_is_fresh(bridge: &Bridge) -> bool {
+    let Some(freshness) = bridge.program_account_freshness() else {
+        return false;
+    };
+    bridge
+        .view
+        .committed_slot()
+        .saturating_sub(freshness.completed_store_slot)
+        <= GPA_MAX_STORE_LAG_SLOTS
+        && freshness.last_commit_age <= GPA_MAX_COMMIT_AGE
+}
+
+fn get_program_accounts(
+    params: &Option<Value>,
+    bridge: &Bridge,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Value, RpcError> {
+    let (owner_text, config) = value_and_config(params, "programId");
+    let owner_text =
+        owner_text.ok_or_else(|| RpcError::invalid_params("missing required param `programId`"))?;
+    let decoded = bs58::decode(owner_text)
+        .into_vec()
+        .map_err(|error| RpcError::invalid_params(format!("`programId` is not base58: {error}")))?;
+    let owner: [u8; 32] = decoded
+        .try_into()
+        .map_err(|_| RpcError::invalid_params("`programId` must decode to 32 bytes"))?;
+    let encoding = encoding_of(config)?;
+    if let Some(commitment) = config.get("commitment").filter(|value| !value.is_null()) {
+        Level::parse(commitment)?;
+    }
+    let filters = program_filters(config)?;
+    let data_slice = program_data_slice(config)?;
+    let with_context = optional_bool(config, "withContext", false)?;
+    if with_context {
+        return Err(RpcError::invalid_params(
+            "withContext is unavailable: bm GPA is a weakly-live durable-tail scan, not a bank snapshot",
+        ));
+    }
+    let sort_results = optional_bool(config, "sortResults", true)?;
+    let freshness = bridge
+        .program_account_freshness()
+        .ok_or_else(|| RpcError::scan("program-account reader is not installed"))?;
+    if !gpa_store_is_fresh(bridge) {
+        return Err(RpcError::scan(
+            "program-account store is stale: maximum lag is 32 slots and maximum commit age is 30 seconds",
+        ));
+    }
+    if let Some(minimum) = config
+        .get("minContextSlot")
+        .filter(|value| !value.is_null())
+    {
+        let minimum = parse_u64_field(minimum, "minContextSlot")?;
+        if freshness.completed_store_slot < minimum {
+            return Err(RpcError::min_context_slot(freshness.completed_store_slot));
+        }
+    }
+
+    let mut accounts = Vec::new();
+    let stale = AtomicBool::new(false);
+    let result = bridge.visit_program_accounts(
+        &owner,
+        &filters,
+        data_slice,
+        Some(GPA_MAX_RESULT_BYTES),
+        &mut || {
+            let fresh = gpa_store_is_fresh(bridge);
+            stale.fetch_or(!fresh, Ordering::Relaxed);
+            fresh && !cancelled()
+        },
+        &mut |account| {
+            accounts.push(account);
+            !cancelled()
+        },
+    );
+    let result = match result {
+        Ok(result) => result,
+        Err(ProgramAccountReadError::UnindexedOwner { .. }) => {
+            return Err(RpcError::key_excluded(format!(
+                "program owner {owner_text} is not indexed; add --gpa-index and restart"
+            )));
+        }
+        Err(ProgramAccountReadError::InvalidFilter(reason)) => {
+            return Err(RpcError::invalid_params(reason));
+        }
+        Err(error) => return Err(RpcError::scan(error.reason())),
+    };
+    if !result.completed {
+        if stale.load(Ordering::Relaxed) {
+            return Err(RpcError::scan(
+                "program-account store became stale during the scan",
+            ));
+        }
+        return Err(RpcError::scan("program-account scan cancelled"));
+    }
+    if sort_results {
+        if cancelled() {
+            return Err(RpcError::scan("program-account scan cancelled"));
+        }
+        if !gpa_store_is_fresh(bridge) {
+            return Err(RpcError::scan(
+                "program-account store became stale during response construction",
+            ));
+        }
+        accounts.sort_unstable_by_key(|account| account.pubkey);
+    }
+    if !gpa_store_is_fresh(bridge) {
+        return Err(RpcError::scan(
+            "program-account store became stale during response construction",
+        ));
+    }
+    let mut encoded_accounts = Vec::with_capacity(accounts.len());
+    for account in accounts {
+        if cancelled() {
+            return Err(RpcError::scan("program-account scan cancelled"));
+        }
+        if !gpa_store_is_fresh(bridge) {
+            return Err(RpcError::scan(
+                "program-account store became stale during response construction",
+            ));
+        }
+        encoded_accounts.push(keyed_account_value(account, encoding));
+    }
+    if !gpa_store_is_fresh(bridge) {
+        return Err(RpcError::scan(
+            "program-account store became stale during response construction",
+        ));
+    }
+    Ok(json!(encoded_accounts))
+}
+
 pub(crate) fn dispatch(request: Request, bridge: &Bridge) -> Response {
+    dispatch_cancellable(request, bridge, &|| false)
+}
+
+pub(crate) fn dispatch_cancellable(
+    request: Request,
+    bridge: &Bridge,
+    cancelled: &dyn Fn() -> bool,
+) -> Response {
     let id = request.id;
     let method = request.method.as_str();
     let params = &request.params;
@@ -321,6 +624,10 @@ pub(crate) fn dispatch(request: Request, bridge: &Bridge) -> Response {
             },
             Err(error) => Response::error(id, error),
         },
+        "getProgramAccounts" => match get_program_accounts(params, bridge, cancelled) {
+            Ok(value) => Response::ok(id, value),
+            Err(error) => Response::error(id, error),
+        },
         _ => Response::error(id, RpcError::method_not_found()),
     }
 }
@@ -330,7 +637,10 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use bm_bridge::{AccountReadError, AccountReader, BlockhashEntry};
+    use bm_bridge::{
+        AccountReadError, AccountReader, BlockhashEntry, ProgramAccountFreshness,
+        ProgramAccountReader, ProgramAccountVisitResult,
+    };
 
     struct Fixed {
         account: Option<BridgeAccount>,
@@ -339,6 +649,83 @@ mod tests {
     impl AccountReader for Fixed {
         fn get(&self, _pubkey: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {
             Ok(self.account.clone())
+        }
+    }
+
+    struct FixedProgram;
+
+    impl ProgramAccountReader for FixedProgram {
+        fn freshness(&self) -> ProgramAccountFreshness {
+            ProgramAccountFreshness {
+                completed_store_slot: 39,
+                last_commit_age: std::time::Duration::from_millis(5),
+            }
+        }
+
+        fn visit(
+            &self,
+            owner: &[u8; 32],
+            filters: &[ProgramAccountFilter],
+            data_slice: Option<ProgramAccountDataSlice>,
+            _max_result_bytes: Option<usize>,
+            should_continue: &mut dyn FnMut() -> bool,
+            visitor: &mut dyn FnMut(BridgeProgramAccount) -> bool,
+        ) -> Result<ProgramAccountVisitResult, ProgramAccountReadError> {
+            if owner[0] == 0 {
+                return Err(ProgramAccountReadError::UnindexedOwner { owner: *owner });
+            }
+            let mut visited = 0;
+            let mut completed = true;
+            for (pubkey, full_data) in [([2; 32], b"abcxyz".as_slice()), ([1; 32], b"abcdef")] {
+                if !should_continue() {
+                    completed = false;
+                    break;
+                }
+                let matches = filters.iter().all(|filter| match filter {
+                    ProgramAccountFilter::DataSize(size) => *size == full_data.len() as u64,
+                    ProgramAccountFilter::Memcmp { offset, bytes } => {
+                        usize::try_from(*offset).ok().and_then(|start| {
+                            full_data.get(start..start.saturating_add(bytes.len()))
+                        }) == Some(bytes.as_slice())
+                    }
+                });
+                if !matches {
+                    continue;
+                }
+                let data = match data_slice {
+                    None => full_data.to_vec(),
+                    Some(slice) => usize::try_from(slice.offset)
+                        .ok()
+                        .and_then(|start| full_data.get(start..))
+                        .map(|tail| {
+                            let length = usize::try_from(slice.length).unwrap_or(usize::MAX);
+                            tail[..tail.len().min(length)].to_vec()
+                        })
+                        .unwrap_or_default(),
+                };
+                visited += 1;
+                if !visitor(BridgeProgramAccount {
+                    pubkey,
+                    modification_slot: 38,
+                    account: BridgeAccount {
+                        lamports: 7,
+                        rent_epoch: 3,
+                        owner: *owner,
+                        executable: false,
+                        data,
+                    },
+                    space: full_data.len() as u64,
+                }) {
+                    completed = false;
+                    break;
+                }
+            }
+            Ok(ProgramAccountVisitResult {
+                accounts_visited: visited,
+                completed,
+                completed_store_slot: 39,
+                last_commit_age: std::time::Duration::from_millis(5),
+            })
         }
     }
 
@@ -406,6 +793,11 @@ mod tests {
                         data: vec![1, 2, 3, 4],
                     })
                 }))
+                .is_ok()
+        );
+        assert!(
+            bridge
+                .install_program_accounts(Arc::new(FixedProgram))
                 .is_ok()
         );
         bridge
@@ -646,6 +1038,120 @@ mod tests {
                 -32602
             );
         }
+    }
+
+    #[test]
+    fn program_accounts_filters_projects_and_preserves_space() {
+        let bridge = populated_bridge();
+        let owner = bs58::encode([8; 32]).into_string();
+        let memcmp = bs58::encode(b"def").into_string();
+        let value = result(
+            request(
+                "getProgramAccounts",
+                Some(json!([owner.clone(), {
+                    "encoding": "base64",
+                    "filters": [
+                        { "dataSize": 6 },
+                        { "memcmp": { "offset": 3, "bytes": memcmp } }
+                    ],
+                    "dataSlice": { "offset": 4, "length": 99 }
+                }])),
+            ),
+            &bridge,
+        );
+        assert_eq!(value.as_array().unwrap().len(), 1);
+        assert_eq!(value[0]["account"]["space"], json!(6));
+        assert_eq!(
+            value[0]["account"]["data"],
+            json!([BASE64.encode(b"ef"), "base64"])
+        );
+        let null_options = result(
+            request(
+                "getProgramAccounts",
+                Some(json!([owner, {
+                    "encoding": "base64",
+                    "filters": null,
+                    "dataSlice": null,
+                    "minContextSlot": null
+                }])),
+            ),
+            &bridge,
+        );
+        assert_eq!(null_options.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn program_accounts_refuses_bad_admission_and_filters() {
+        let bridge = populated_bridge();
+        let owner = bs58::encode([8; 32]).into_string();
+        assert_eq!(
+            error_code(
+                request(
+                    "getProgramAccounts",
+                    Some(json!([owner, { "minContextSlot": 40 }])),
+                ),
+                &bridge,
+            ),
+            -32016
+        );
+        assert_eq!(
+            error_code(
+                request(
+                    "getProgramAccounts",
+                    Some(json!([owner, { "withContext": true }])),
+                ),
+                &bridge,
+            ),
+            -32602
+        );
+        assert_eq!(
+            error_code(
+                request(
+                    "getProgramAccounts",
+                    Some(json!([owner, { "filters": [
+                        { "dataSize": 1 }, { "dataSize": 2 }, { "dataSize": 3 },
+                        { "dataSize": 4 }, { "dataSize": 5 }
+                    ] }])),
+                ),
+                &bridge,
+            ),
+            -32602
+        );
+        for config in [
+            json!({ "withContext": "yes" }),
+            json!({ "sortResults": 1 }),
+            json!({ "filters": [{ "dataSize": 6, "memcmp": { "offset": 0, "bytes": "" } }] }),
+            json!({ "filters": [{ "memcmp": { "offset": 0, "bytes": "", "encoding": 1 } }] }),
+        ] {
+            assert_eq!(
+                error_code(
+                    request("getProgramAccounts", Some(json!([owner.clone(), config]))),
+                    &bridge,
+                ),
+                -32602
+            );
+        }
+        let oversized = bs58::encode(vec![1; 129]).into_string();
+        assert_eq!(
+            error_code(
+                request(
+                    "getProgramAccounts",
+                    Some(json!([owner, { "filters": [{ "memcmp": {
+                        "offset": 0, "bytes": oversized
+                    }}] }])),
+                ),
+                &bridge,
+            ),
+            -32602
+        );
+        let unindexed = bs58::encode([0; 32]).into_string();
+        assert_eq!(
+            error_code(
+                request("getProgramAccounts", Some(json!([unindexed]))),
+                &bridge,
+            ),
+            -32010
+        );
     }
 
     #[test]
