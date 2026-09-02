@@ -881,7 +881,6 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
         bank_slot,
         0, // read cache disabled
         None,
-        true,
     )
     .unwrap();
     assert_eq!(

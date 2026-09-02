@@ -337,11 +337,6 @@ pub struct CliArgs {
     )]
     pub gpa_index: Vec<Pubkey>,
 
-    /// At startup, run the legacy full owner scan alongside owner-unit seeding
-    /// and fail if live stake/vote members or tombstones differ.
-    #[arg(long, env = "GPA_SEED_CROSS_CHECK", help_heading = "Storage")]
-    pub gpa_seed_cross_check: bool,
-
     // ---- Spool bootstrap (parallel snapshot+TVU). On the network-fetch path,
     //      TVU spools live turbine into the shred window while the snapshot
     //      downloads. Zero RPC: the leader schedule comes from the manifest's
