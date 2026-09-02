@@ -552,6 +552,40 @@ pub struct ReplayDriver {
     /// Static hard-fork registrations restored from the mandatory manifest.
     /// Shared by every-slot LastRestartSlot updates and bank-hash assembly.
     hard_forks: Arc<HardForks>,
+    /// Branch-local bank state (Phase 2 observer-bank groundwork): the
+    /// mutable-per-slot cluster that becomes per-branch state when observer
+    /// banks hold competing forks in RAM. Grouped as one struct with each
+    /// field's original synchronization primitive, so this regrouping is
+    /// behavior-neutral — the feed remains its sole writer, exactly as the
+    /// per-field docs below recorded.
+    branch: BranchLocalState,
+    /// Genesis `ticks_per_slot` PoH constant for `verify_ticks` (agave
+    /// `blockstore_processor.rs:1090`); constant for the whole run (a genesis
+    /// knob, not part of the slot-time reduction tables). `hashes_per_tick`
+    /// is per-slot from `EpochContext::slot_params`.
+    ticks_per_slot: u64,
+    /// Agave preserves a genesis `hashes_per_tick == None` across slot-time
+    /// transitions rather than enabling PoH hashing from the transition table.
+    hashes_per_tick_enabled: bool,
+    /// P0-1 fatal-evidence: the first transaction whose processing failed
+    /// fatally (first-wins — the feed halts right after), staged for the
+    /// quarantine artifact `capture_fatal_evidence` writes.
+    fatal_capture: Mutex<Option<FatalTxCapture>>,
+    /// Where `capture_fatal_evidence` writes the quarantine artifact. `None`
+    /// until main wires the run directory; capture then no-ops (logged).
+    fatal_evidence_dir: Mutex<Option<std::path::PathBuf>>,
+}
+
+/// The branch-local bank state of the current single-fork runtime (Phase 2
+/// observer-bank groundwork). Every field here is the per-slot running state
+/// that an observer bank will own per branch: capitalization, block height,
+/// reward machine, the processor's slot view, sysvars, the bank-hash/LT-hash
+/// machinery, vote-timestamp accounting, the blockhash queue, and the frozen
+/// write-set stash. The synchronization primitives are unchanged from their
+/// previous homes directly on `ReplayDriver` — this is a grouping, not a
+/// concurrency redesign (per-branch copy-on-write follows with observer
+/// banks).
+struct BranchLocalState {
     /// Running total lamport supply — seeded from the manifest/checkpoint and
     /// maintained every slot (fee burn ↓ at freeze; reward mint ↑ at a boundary).
     /// The inflation-reward multiplicand at an epoch boundary, so it must be exact
@@ -567,14 +601,7 @@ pub struct ReplayDriver {
     /// distributed block-by-block. Only the feed thread touches it (Mutex for
     /// interior mutability under `&self`).
     reward_status: Mutex<crate::rewards::RewardStatus>,
-    /// Genesis `ticks_per_slot` PoH constant for `verify_ticks` (agave
-    /// `blockstore_processor.rs:1090`); constant for the whole run (a genesis
-    /// knob, not part of the slot-time reduction tables). `hashes_per_tick`
-    /// is per-slot from `EpochContext::slot_params`.
-    ticks_per_slot: u64,
-    /// Agave preserves a genesis `hashes_per_tick == None` across slot-time
-    /// transitions rather than enabling PoH hashing from the transition table.
-    hashes_per_tick_enabled: bool,
+    /// The processor's slot view — the current replay frontier.
     slot: AtomicU64,
     /// Running per-slot sysvars (Clock, SlotHashes, SlotHistory). Behind a Mutex
     /// only for interior mutability under `&self`; the feed is single-threaded.
@@ -591,13 +618,6 @@ pub struct ReplayDriver {
     /// blockhash and the `next_durable_nonce` seed; membership classifies a tx
     /// as normal-vs-durable-nonce. Updated at freeze (mode-independent).
     recent_blockhashes: Mutex<VecDeque<Hash>>,
-    /// P0-1 fatal-evidence: the first transaction whose processing failed
-    /// fatally (first-wins — the feed halts right after), staged for the
-    /// quarantine artifact `capture_fatal_evidence` writes.
-    fatal_capture: Mutex<Option<FatalTxCapture>>,
-    /// Where `capture_fatal_evidence` writes the quarantine artifact. `None`
-    /// until main wires the run directory; capture then no-ops (logged).
-    fatal_evidence_dir: Mutex<Option<std::path::PathBuf>>,
     /// Bridge account-batch source: this slot's net CHANGED write-set, stashed
     /// at freeze (`mix_slot_delta` computes it for the lattice anyway — the
     /// stash is a move, not a copy) and taken by the feed's commit publish.
@@ -990,19 +1010,21 @@ impl ReplayDriver {
             epoch_source: None,
             epoch_schedule,
             hard_forks,
-            capitalization: AtomicU64::new(capitalization),
-            block_height: AtomicU64::new(block_height),
-            reward_status: Mutex::new(crate::rewards::RewardStatus::Inactive),
+            branch: BranchLocalState {
+                capitalization: AtomicU64::new(capitalization),
+                block_height: AtomicU64::new(block_height),
+                reward_status: Mutex::new(crate::rewards::RewardStatus::Inactive),
+                slot: AtomicU64::new(slot),
+                sysvars: Mutex::new(sysvars),
+                bankhash: Mutex::new(bankhash),
+                vote_timestamp_ns: AtomicU64::new(0),
+                recent_blockhashes: Mutex::new(recent_blockhashes),
+                slot_write_delta: Mutex::new(None),
+            },
             ticks_per_slot,
             hashes_per_tick_enabled: hashes_per_tick.is_some(),
-            slot: AtomicU64::new(slot),
-            sysvars: Mutex::new(sysvars),
-            bankhash: Mutex::new(bankhash),
-            vote_timestamp_ns: AtomicU64::new(0),
-            recent_blockhashes: Mutex::new(recent_blockhashes),
             fatal_capture: Mutex::new(None),
             fatal_evidence_dir: Mutex::new(None),
-            slot_write_delta: Mutex::new(None),
         }
     }
 
@@ -1334,11 +1356,11 @@ impl ReplayDriver {
             })
             .transpose()?;
         let Some(epoch_rewards) = epoch_rewards else {
-            *self.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
+            *self.branch.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
             return Ok(());
         };
         if !epoch_rewards.active {
-            *self.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
+            *self.branch.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
             return Ok(());
         }
 
@@ -1528,7 +1550,7 @@ impl ReplayDriver {
             num_partitions,
         );
         let remaining_rewards = all_stake_rewards.len();
-        *self.reward_status.lock().unwrap() =
+        *self.branch.reward_status.lock().unwrap() =
             crate::rewards::RewardStatus::Active(crate::rewards::ActiveRewards {
                 distribution_starting_block_height: epoch_rewards
                     .distribution_starting_block_height,
@@ -1721,7 +1743,7 @@ impl ReplayDriver {
                 .map(|(vote_pubkey, stake)| (*vote_pubkey, (*stake, ())))
                 .collect();
             let vote_timestamps = seed_vote_timestamps(&self.store, &epoch_stakes);
-            let mut bh = lock_recover(&self.bankhash);
+            let mut bh = lock_recover(&self.branch.bankhash);
             bh.epoch_stakes = epoch_stakes;
             bh.vote_timestamps = vote_timestamps;
             let mut leaders = (*bh.leaders).clone();
@@ -1767,7 +1789,11 @@ impl ReplayDriver {
         };
         *self.epoch.write().unwrap() = Arc::new(ctx);
         // Keep the sysvars' piecewise timestamp math on the rebuilt archive.
-        self.sysvars.lock().unwrap().update_slot_params(slot_params);
+        self.branch
+            .sysvars
+            .lock()
+            .unwrap()
+            .update_slot_params(slot_params);
 
         // Now that replay understands the epoch, let its shreds verify.
         source.extend_sigverify(new_epoch);
@@ -1802,19 +1828,24 @@ impl ReplayDriver {
 
     /// Current running total lamport supply (capitalization).
     pub fn capitalization(&self) -> u64 {
-        self.capitalization.load(Ordering::Relaxed)
+        self.branch.capitalization.load(Ordering::Relaxed)
     }
 
     /// Current running block height (produced blocks since genesis).
     pub fn block_height(&self) -> u64 {
-        self.block_height.load(Ordering::Relaxed)
+        self.branch.block_height.load(Ordering::Relaxed)
     }
 
     /// The newest registered blockhash (front of the recency window), if any —
     /// the value agave's `bank.last_blockhash()` returns at the frontier. The
     /// window is empty only before the first slot of a pristine chain.
     pub fn last_blockhash(&self) -> Option<Hash> {
-        self.recent_blockhashes.lock().unwrap().front().copied()
+        self.branch
+            .recent_blockhashes
+            .lock()
+            .unwrap()
+            .front()
+            .copied()
     }
 
     /// The full recency window, newest-first (front ==
@@ -1824,7 +1855,8 @@ impl ReplayDriver {
     /// bridge view; the live path keeps using `last_blockhash()`/the mutex
     /// directly.
     pub fn recent_blockhash_window(&self) -> Vec<Hash> {
-        self.recent_blockhashes
+        self.branch
+            .recent_blockhashes
             .lock()
             .unwrap()
             .iter()
@@ -1835,7 +1867,7 @@ impl ReplayDriver {
     /// Cumulative WS1 vote-timestamp-filter nanoseconds since the last call,
     /// swapped to 0. Emitted at the feed's metrics cadence.
     pub fn take_vote_timestamp_ns(&self) -> u64 {
-        self.vote_timestamp_ns.swap(0, Ordering::Relaxed)
+        self.branch.vote_timestamp_ns.swap(0, Ordering::Relaxed)
     }
 
     /// Sanitize parameters derived from the real active feature set (reserved
@@ -1874,16 +1906,16 @@ impl ReplayDriver {
     /// so the table activation/cooldown checks see the right slot state. Built
     /// once per slot; the `Arc<SlotHashes>` makes per-tx clones cheap.
     pub fn address_loader(&self, slot: Slot) -> StoreAddressLoader {
-        let slot_hashes = Arc::new(self.sysvars.lock().unwrap().slot_hashes_snapshot());
+        let slot_hashes = Arc::new(self.branch.sysvars.lock().unwrap().slot_hashes_snapshot());
         StoreAddressLoader::new(self.store.clone(), slot, slot_hashes)
     }
 
     pub fn current_slot(&self) -> Slot {
-        self.slot.load(Ordering::Relaxed)
+        self.branch.slot.load(Ordering::Relaxed)
     }
 
     pub fn set_slot(&self, slot: Slot) {
-        self.slot.store(slot, Ordering::Relaxed);
+        self.branch.slot.store(slot, Ordering::Relaxed);
     }
 
     /// The bank hash at the chain head (highest chained slot), so the feed seeds
@@ -1892,7 +1924,7 @@ impl ReplayDriver {
     /// manifest hash; on resume it is the checkpoint slot + its persisted hash.
     /// Cluster votes (which lag, near the tip) cross-check against this head.
     pub fn chain_head(&self) -> (Slot, Hash) {
-        let bh = lock_recover(&self.bankhash);
+        let bh = lock_recover(&self.branch.bankhash);
         bh.bank_hashes
             .iter()
             .max_by_key(|(s, _)| **s)
@@ -1984,7 +2016,7 @@ impl ReplayDriver {
     }
 
     fn begin_slot(&self) {
-        let mut bh = lock_recover(&self.bankhash);
+        let mut bh = lock_recover(&self.branch.bankhash);
         bh.fee_collector.reset();
         bh.signature_count = 0;
         bh.touched.clear();
@@ -2065,11 +2097,13 @@ impl ReplayDriver {
                 crate::sysvars::sysvar_account(&template, &ec.rent, solana_rent::SIZE, &ec.rent);
             match account.lamports().cmp(&template.lamports()) {
                 std::cmp::Ordering::Greater => {
-                    self.capitalization
+                    self.branch
+                        .capitalization
                         .fetch_add(account.lamports() - template.lamports(), Ordering::Relaxed);
                 }
                 std::cmp::Ordering::Less => {
-                    self.capitalization
+                    self.branch
+                        .capitalization
                         .fetch_sub(template.lamports() - account.lamports(), Ordering::Relaxed);
                 }
                 std::cmp::Ordering::Equal => {}
@@ -2117,7 +2151,8 @@ impl ReplayDriver {
                     if let Some(account) = &existing {
                         // Malicious squatter at the program id: burn its
                         // lamports (bank.rs:2844-2853).
-                        self.capitalization
+                        self.branch
+                            .capitalization
                             .fetch_sub(account.lamports(), Ordering::Relaxed);
                     }
                     let account = AccountSharedData::from(solana_account::Account {
@@ -2130,7 +2165,8 @@ impl ReplayDriver {
                         executable: true,
                         rent_epoch: 0,
                     });
-                    self.capitalization
+                    self.branch
+                        .capitalization
                         .fetch_add(account.lamports(), Ordering::Relaxed);
                     tracing::info!(
                         name = builtin.name,
@@ -2436,7 +2472,7 @@ impl ReplayDriver {
         use crate::core_bpf_migration::CoreBpfMigrationError;
         match lamports_to_burn.cmp(&lamports_to_fund) {
             std::cmp::Ordering::Greater => {
-                self.capitalization.fetch_sub(
+                self.branch.capitalization.fetch_sub(
                     lamports_to_burn
                         .checked_sub(lamports_to_fund)
                         .ok_or(CoreBpfMigrationError::ArithmeticOverflow)?,
@@ -2444,7 +2480,7 @@ impl ReplayDriver {
                 );
             }
             std::cmp::Ordering::Less => {
-                self.capitalization.fetch_add(
+                self.branch.capitalization.fetch_add(
                     lamports_to_fund
                         .checked_sub(lamports_to_burn)
                         .ok_or(CoreBpfMigrationError::ArithmeticOverflow)?,
@@ -2572,11 +2608,13 @@ impl ReplayDriver {
         );
         match account.lamports().cmp(&template.lamports()) {
             std::cmp::Ordering::Greater => {
-                self.capitalization
+                self.branch
+                    .capitalization
                     .fetch_add(account.lamports() - template.lamports(), Ordering::Relaxed);
             }
             std::cmp::Ordering::Less => {
-                self.capitalization
+                self.branch
+                    .capitalization
                     .fetch_sub(template.lamports() - account.lamports(), Ordering::Relaxed);
             }
             std::cmp::Ordering::Equal => {}
@@ -2616,11 +2654,13 @@ impl ReplayDriver {
         );
         match account.lamports().cmp(&template.lamports()) {
             std::cmp::Ordering::Greater => {
-                self.capitalization
+                self.branch
+                    .capitalization
                     .fetch_add(account.lamports() - template.lamports(), Ordering::Relaxed);
             }
             std::cmp::Ordering::Less => {
-                self.capitalization
+                self.branch
+                    .capitalization
                     .fetch_sub(template.lamports() - account.lamports(), Ordering::Relaxed);
             }
             std::cmp::Ordering::Equal => {}
@@ -3032,7 +3072,8 @@ impl ReplayDriver {
              rewards {total_stake_rewards} (agave calculation.rs:249)",
             point_value.rewards,
         );
-        self.capitalization
+        self.branch
+            .capitalization
             .fetch_add(total_commissions, Ordering::Relaxed);
 
         // Partition count + distribution schedule (agave get_reward_distribution_num_blocks;
@@ -3073,6 +3114,7 @@ impl ReplayDriver {
         // Seed = the boundary bank's last blockhash (== the parent slot's hash at
         // the front of the recency window, agave last_blockhash()).
         let parent_blockhash = *self
+            .branch
             .recent_blockhashes
             .lock()
             .unwrap()
@@ -3109,7 +3151,8 @@ impl ReplayDriver {
             .expect("EpochRewards sysvar cannot shrink during boundary creation");
         writes.push((epoch_rewards_id, epoch_rewards_account));
         self.apply_writes(boundary_slot, writes, None)?;
-        self.capitalization
+        self.branch
+            .capitalization
             .fetch_add(epoch_rewards_lamport_delta, Ordering::Relaxed);
 
         tracing::info!(
@@ -3122,7 +3165,7 @@ impl ReplayDriver {
             "begin partitioned epoch rewards",
         );
 
-        *self.reward_status.lock().unwrap() = RewardStatus::Active(ActiveRewards {
+        *self.branch.reward_status.lock().unwrap() = RewardStatus::Active(ActiveRewards {
             distribution_starting_block_height,
             parent_blockhash,
             num_partitions,
@@ -3141,7 +3184,7 @@ impl ReplayDriver {
     fn distribute_partitioned_epoch_rewards(&self, slot: Slot) -> Result<(), OverlayError> {
         use crate::rewards::{self, RewardStatus};
 
-        let mut guard = self.reward_status.lock().unwrap();
+        let mut guard = self.branch.reward_status.lock().unwrap();
         let RewardStatus::Active(active) = &mut *guard else {
             return Ok(());
         };
@@ -3281,7 +3324,8 @@ impl ReplayDriver {
                     .expect("distributed stake rewards overflow");
             }
         }
-        self.capitalization
+        self.branch
+            .capitalization
             .fetch_add(distributed, Ordering::Relaxed);
         active.distributed_rewards = active
             .distributed_rewards
@@ -3325,8 +3369,8 @@ impl ReplayDriver {
         parent_slot: Slot,
     ) -> Vec<(Pubkey, solana_account::AccountSharedData)> {
         let slots_per_epoch = self.epoch_schedule.slots_per_epoch;
-        let bh = lock_recover(&self.bankhash);
-        let mut sysvars = self.sysvars.lock().unwrap();
+        let bh = lock_recover(&self.branch.bankhash);
+        let mut sysvars = self.branch.sysvars.lock().unwrap();
         // The parent is the replay frontier, which fork choice only advances onto
         // a confirmed child — so its hash is always in the chain. An absent parent
         // is a logic bug, not a recoverable case (fidelity: assert, don't default).
@@ -3338,7 +3382,8 @@ impl ReplayDriver {
         });
         let vote_ts_start = Instant::now();
         let recent = gather_recent_timestamps(&bh.vote_timestamps, slot, slots_per_epoch);
-        self.vote_timestamp_ns
+        self.branch
+            .vote_timestamp_ns
             .fetch_add(elapsed_ns(vote_ts_start), Ordering::Relaxed);
         sysvars.advance(
             slot,
@@ -3385,7 +3430,7 @@ impl ReplayDriver {
         // boundary tick, after all batches). It seeds durable-nonce derivation
         // (`DurableNonce::from_blockhash`), so it must NOT be the per-entry hash.
         let (exec_blockhash, recent_set) = {
-            let window = self.recent_blockhashes.lock().unwrap();
+            let window = self.branch.recent_blockhashes.lock().unwrap();
             // F3: fail loud on an empty window rather than seeding a zero
             // blockhash. The window is always seeded (manifest 151-entry queue,
             // then every finalize pushes the slot's hash), so empty is a bug — and
@@ -3656,7 +3701,7 @@ impl ReplayDriver {
         group: Vec<EntryExec>,
     ) -> Result<ApplyWritesProfile, OverlayError> {
         {
-            let mut bh = lock_recover(&self.bankhash);
+            let mut bh = lock_recover(&self.branch.bankhash);
             for entry in &group {
                 bh.signature_count = bh.signature_count.saturating_add(entry.signature_count);
                 bh.fee_collector.accumulate(&entry.fee);
@@ -3837,7 +3882,7 @@ impl ReplayDriver {
         // this at the boundary tick, after all batches; the next slot then reads
         // it as its parent's `last_blockhash`.
         {
-            let mut window = self.recent_blockhashes.lock().unwrap();
+            let mut window = self.branch.recent_blockhashes.lock().unwrap();
             window.push_front(last_blockhash);
             window.truncate(MAX_PROCESSING_AGE + 1);
         }
@@ -3847,7 +3892,7 @@ impl ReplayDriver {
         // Snapshot the per-slot state we need (release the lock before overlay
         // reads / apply_writes, which re-acquires it).
         let (deposit, burn, leader, signature_count, incinerator_touched, parent_hash) = {
-            let bh = lock_recover(&self.bankhash);
+            let bh = lock_recover(&self.branch.bankhash);
             let (deposit, burn) = bh.fee_collector.deposit_and_burn();
             (
                 deposit,
@@ -3950,18 +3995,21 @@ impl ReplayDriver {
             writes.push((incinerator::id(), fees::incinerated()));
         }
         if cap_burn > 0 {
-            self.capitalization.fetch_sub(cap_burn, Ordering::Relaxed);
+            self.branch
+                .capitalization
+                .fetch_sub(cap_burn, Ordering::Relaxed);
         }
         // One produced block per finalized slot (cluster-skipped slots never
         // reach the feed) — block height indexes partitioned epoch-reward
         // distribution, so it advances exactly here.
-        self.block_height.fetch_add(1, Ordering::Relaxed);
+        self.branch.block_height.fetch_add(1, Ordering::Relaxed);
 
         // SlotHistory marks the current slot present and RecentBlockhashes
         // registers this slot's blockhash (agave does both in freeze / at the
         // block boundary); the driver mixes both into the lattice below.
         writes.extend(
-            self.sysvars
+            self.branch
+                .sysvars
                 .lock()
                 .unwrap()
                 .finalize(slot, last_blockhash, &ec.rent),
@@ -3977,7 +4025,7 @@ impl ReplayDriver {
         // `take_slot_write_delta`). The stash write deliberately happens with
         // the bank-hash lock released — never nest the two.
         let changed = {
-            let mut guard = lock_recover(&self.bankhash);
+            let mut guard = lock_recover(&self.branch.bankhash);
             let bh = &mut *guard;
             let changed = Self::mix_slot_delta(bh, pool);
             let bank_hash = bankhash::bank_hash(
@@ -3994,10 +4042,10 @@ impl ReplayDriver {
                 .retain(|chained, _| *chained + CHAIN_RETAIN >= slot);
             changed
         };
-        *self.slot_write_delta.lock().unwrap() = Some(changed);
+        *self.branch.slot_write_delta.lock().unwrap() = Some(changed);
         // The hash was chained above; re-read it for the return without
         // re-deriving (the insert is authoritative).
-        let bank_hash = lock_recover(&self.bankhash)
+        let bank_hash = lock_recover(&self.branch.bankhash)
             .bank_hashes
             .get(&slot)
             .copied()
@@ -4008,7 +4056,7 @@ impl ReplayDriver {
     /// Capture the one reusable resume checkpoint after replay has stopped at a
     /// fully sealed slot boundary.
     pub fn shutdown_checkpoint(&self, slot: Slot) -> bm_store::Checkpoint {
-        let guard = lock_recover(&self.bankhash);
+        let guard = lock_recover(&self.branch.bankhash);
         let bh = &*guard;
         let lt_hash = bh.accumulator.to_bytes().to_vec();
         let bank_hashes = bincode::serialize(&bh.bank_hashes).expect("serialize bank-hash chain");
@@ -4017,7 +4065,7 @@ impl ReplayDriver {
         // Read the window blob without holding the bank-hash lock (separate
         // mutex; never nest the two).
         let recent_blockhashes = {
-            let window = self.recent_blockhashes.lock().unwrap();
+            let window = self.branch.recent_blockhashes.lock().unwrap();
             bincode::serialize(&*window).expect("serialize recent-blockhash window")
         };
 
@@ -4025,8 +4073,8 @@ impl ReplayDriver {
         // as of this frozen slot, so a resume restores them exactly rather than
         // reseeding stale snapshot-slot values.
         let running_state = bincode::serialize(&(
-            self.capitalization.load(Ordering::Relaxed),
-            self.block_height.load(Ordering::Relaxed),
+            self.branch.capitalization.load(Ordering::Relaxed),
+            self.branch.block_height.load(Ordering::Relaxed),
         ))
         .expect("serialize running epoch-boundary state");
         let mut sections = self
@@ -4120,7 +4168,7 @@ impl ReplayDriver {
             .flatten();
         let direct_stake_updates = direct_stakes_cache.is_some().then(|| writes.clone());
         if let Some(map) = initials {
-            let mut bh = lock_recover(&self.bankhash);
+            let mut bh = lock_recover(&self.branch.bankhash);
             for (pubkey, new) in &writes {
                 bh.slot_final.insert(*pubkey, new.clone());
                 bh.touched.insert(*pubkey);
@@ -4152,7 +4200,7 @@ impl ReplayDriver {
             // second acquisition records all captures.
             let mut need_capture: Vec<Pubkey> = Vec::new();
             {
-                let mut bh = lock_recover(&self.bankhash);
+                let mut bh = lock_recover(&self.branch.bankhash);
                 for (pubkey, new) in &writes {
                     bh.slot_final.insert(*pubkey, new.clone());
                     bh.touched.insert(*pubkey);
@@ -4175,7 +4223,7 @@ impl ReplayDriver {
                         self.store.get(pubkey)?.map(|overlay| overlay.account),
                     ));
                 }
-                let mut bh = lock_recover(&self.bankhash);
+                let mut bh = lock_recover(&self.branch.bankhash);
                 for (pubkey, prev) in prevs {
                     bh.slot_initial.entry(pubkey).or_insert(prev);
                 }
@@ -4299,7 +4347,7 @@ impl ReplayDriver {
     /// always follows its slot's freeze, so a `None` at publish time is a
     /// sequencing bug the caller fails loud on.
     pub fn take_slot_write_delta(&self) -> Option<Vec<(Pubkey, AccountSharedData)>> {
-        self.slot_write_delta.lock().unwrap().take()
+        self.branch.slot_write_delta.lock().unwrap().take()
     }
 }
 
@@ -4961,11 +5009,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stored_history, cache.history());
-        driver.block_height.store(1, Ordering::Relaxed);
-        *driver.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
+        driver.branch.block_height.store(1, Ordering::Relaxed);
+        *driver.branch.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
         driver.restore_partitioned_rewards_if_active().unwrap();
         assert!(matches!(
-            *driver.reward_status.lock().unwrap(),
+            *driver.branch.reward_status.lock().unwrap(),
             crate::rewards::RewardStatus::Active(_)
         ));
 
@@ -5092,7 +5140,7 @@ mod tests {
             .begin_partitioned_rewards(rewarded_epoch, boundary_slot, &distribution_vote_accounts)
             .unwrap();
 
-        let guard = driver.reward_status.lock().unwrap();
+        let guard = driver.branch.reward_status.lock().unwrap();
         let crate::rewards::RewardStatus::Active(active) = &*guard else {
             panic!("boundary rewards must activate");
         };
