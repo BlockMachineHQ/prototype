@@ -96,7 +96,10 @@ impl Level {
     fn slot(self, bridge: &Bridge) -> u64 {
         match self {
             Level::Processed => bridge.view.committed_slot(),
-            Level::Confirmed => bridge.view.confirmed_slot(),
+            // agave `confirmed` semantics: the cluster optimistically
+            // confirmed tip (exact-(slot, hash) >2/3 votes), not bm's local
+            // 52% gate.
+            Level::Confirmed => bridge.view.cluster_confirmed_slot(),
             Level::Finalized => bridge.view.root_slot(),
         }
     }
@@ -387,6 +390,7 @@ mod tests {
         let bridge = Bridge::new();
         bridge.view.set_committed_slot(42);
         bridge.view.set_confirmed_slot(41);
+        bridge.view.advance_cluster_confirmed_slot(41);
         bridge.view.set_root_slot(40);
         bridge.view.set_block_height(1000);
         bridge.view.set_capitalization(1_000_000);

@@ -35,6 +35,7 @@ solana-clock = { workspace = true }
 solana-epoch-schedule = { workspace = true }
 solana-inflation = { workspace = true }
 solana-gossip = { workspace = true }
+solana-hash = { workspace = true }
 solana-keypair = { workspace = true }
 # Leader schedule construction (Spike #12) from the manifest's frozen epoch
 # stakes; no Bank / LeaderScheduleCache.
@@ -67,7 +68,6 @@ tracing-subscriber = { workspace = true }
 jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
-solana-hash = { workspace = true }
 solana-signature = { workspace = true }
 solana-signer = { workspace = true }
 solana-vote-program = { workspace = true }

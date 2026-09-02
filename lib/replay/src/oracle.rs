@@ -474,16 +474,19 @@ impl Oracle {
         let context = self.stake_catalog.for_slot(slot)?;
         let stake = context.stakes().get(&voter).copied().unwrap_or(0);
         let threshold = threshold_stake(context.total_stake().get());
+        let supermajority = bm_shred::vote_tally::supermajority_stake(context.total_stake().get());
 
         // Fold the vote into the shared per-slot tally. `newly_confirmed` is
         // agave's strict-greater crossing (> 52% is a strict majority, so the
         // first hash to cross is uniquely the cluster's confirmed hash);
         // `new_candidate_hash` flags a slot accruing votes for >1 distinct hash.
-        let outcome = self
-            .cluster
-            .entry(slot)
-            .or_default()
-            .add(voter, hash, stake, threshold);
+        // The >2/3 crossing is reported for the commitment tracker; this
+        // reconciliation instrument itself still keys on 52%.
+        let outcome =
+            self.cluster
+                .entry(slot)
+                .or_default()
+                .add(voter, hash, stake, threshold, supermajority);
 
         if outcome.new_candidate_hash {
             self.stats.cluster_disagreements += 1;

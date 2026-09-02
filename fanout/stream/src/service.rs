@@ -93,7 +93,10 @@ impl GeyserService {
         };
         Ok(match level {
             CommitmentLevel::Processed => self.bridge.view.committed_slot(),
-            CommitmentLevel::Confirmed => self.bridge.view.confirmed_slot(),
+            // agave `confirmed` semantics: the cluster optimistically
+            // confirmed tip (exact-(slot, hash) >2/3 votes), not bm's local
+            // 52% gate.
+            CommitmentLevel::Confirmed => self.bridge.view.cluster_confirmed_slot(),
             CommitmentLevel::Finalized => self.bridge.view.root_slot(),
         })
     }
@@ -182,13 +185,20 @@ fn phase_status(phase: SlotPhase) -> SlotStatus {
     match phase {
         SlotPhase::WindowComplete => SlotStatus::SlotCompleted,
         SlotPhase::Committed => SlotStatus::SlotProcessed,
-        SlotPhase::ConfirmedGate => SlotStatus::SlotConfirmed,
+        // Both the transitional 52% gate phase and the exact-hash >2/3
+        // cluster confirmation map to `SlotConfirmed`; the gate phase is
+        // removed when the observer-bank runtime replaces the latch.
+        SlotPhase::ConfirmedGate | SlotPhase::Confirmed => SlotStatus::SlotConfirmed,
         SlotPhase::Rooted => SlotStatus::SlotFinalized,
     }
 }
 
 fn phase_forwarded(phase: SlotPhase, interslot: bool) -> bool {
-    interslot || matches!(phase, SlotPhase::ConfirmedGate | SlotPhase::Rooted)
+    interslot
+        || matches!(
+            phase,
+            SlotPhase::ConfirmedGate | SlotPhase::Confirmed | SlotPhase::Rooted
+        )
 }
 
 fn now_timestamp() -> prost_types::Timestamp {

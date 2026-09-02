@@ -73,8 +73,7 @@ pub const BM_FATAL: &str = "bm_fatal";
 // ---- vote-driven fork choice (confirmation-gated selection) ----
 pub const FORKCHOICE_CONFIRMED_TIP: &str = "bm_forkchoice_confirmed_tip";
 pub const FORKCHOICE_TRACKED_SLOTS: &str = "bm_forkchoice_tracked_slots";
-pub const REPLAY_GATE_WAITING: &str = "bm_replay_gate_waiting";
-// Gate-progress diagnostics — why the frontier is (or isn't) releasing. Sampled
+pub const REPLAY_GATE_WAITING: &str = "bm_replay_gate_waiting"; // Gate-progress diagnostics — why the frontier is (or isn't) releasing. Sampled
 // every cadence (not only on the 180s wedge warning).
 pub const FORKCHOICE_HEAVIEST_TIP: &str = "bm_forkchoice_heaviest_tip";
 pub const FORKCHOICE_THRESHOLD_STAKE: &str = "bm_forkchoice_threshold_stake";
@@ -87,6 +86,17 @@ pub const FORKCHOICE_UNKNOWN_EPOCH_VOTES: &str = "bm_forkchoice_unknown_epoch_vo
 pub const REPLAY_HARVEST_WINDOW_BUFFERED: &str = "bm_replay_harvest_window_buffered";
 pub const REPLAY_FIRST_GAP_ABOVE_FRONTIER: &str = "bm_replay_first_gap_above_frontier";
 pub const REPLAY_FRONTIER_STALL_SECONDS: &str = "bm_replay_frontier_stall_seconds";
+
+// ---- cluster optimistic confirmation (agave `confirmed` semantics) ----
+// Exact-`(slot, hash)` >2/3 crossings published by the commitment tracker,
+// event-driven at publication (both the feed's commit path and the gossip
+// vote listener publish).
+pub const CLUSTER_CONFIRMED_TOTAL: &str = "bm_replay_cluster_confirmed_total";
+pub const CLUSTER_CONFIRMED_TIP: &str = "bm_replay_cluster_confirmed_tip";
+pub const CLUSTER_CONFIRMED_PENDING: &str = "bm_replay_cluster_confirmed_pending";
+/// committed frontier − cluster-confirmed tip: how far Solana's `confirmed`
+/// trails bm's own frontier (positive while votes lag; 0 when caught up).
+pub const CLUSTER_CONFIRMED_LAG_SLOTS: &str = "bm_replay_cluster_confirmed_lag_slots";
 
 // ---- epoch boundary (feature transitions) ----
 /// Core-BPF migration/upgrade failures at an epoch boundary. agave

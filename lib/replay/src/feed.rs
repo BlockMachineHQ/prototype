@@ -30,13 +30,15 @@ use thiserror::Error;
 
 use crate::ReplayTransaction;
 use crate::alt::StoreAddressLoader;
+use crate::commitment::CommitmentTracker;
 use crate::driver::{EntryExec, ReplayDriver, SanitizeParams};
 use crate::locks::{EntryLocks, LockError, critical_path_dag_ns};
 use crate::metrics::{
     BANKHASH_CLUSTER_ONLY, BANKHASH_COMPUTED, BANKHASH_COMPUTED_UNRECONCILED,
     BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED, BANKHASH_OLDEST_UNRECONCILED,
     BANKHASH_PENDING, BANKHASH_RECONCILED, BM_FATAL, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO,
-    CATCHUP_SECONDS, FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE,
+    CATCHUP_SECONDS, CLUSTER_CONFIRMED_LAG_SLOTS, CLUSTER_CONFIRMED_PENDING, CLUSTER_CONFIRMED_TIP,
+    CLUSTER_CONFIRMED_TOTAL, FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE,
     FORKCHOICE_HEAVIEST_TIP, FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS,
     FORKCHOICE_UNKNOWN_EPOCH_VOTES, OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_HIT,
     OVERLAY_BASE_CACHE_MISS, OVERLAY_BASE_CACHE_SEED, OVERLAY_DELTA_ALIVE_BYTES,
@@ -826,6 +828,7 @@ pub fn spawn_feed(
     initial: BTreeMap<Slot, Slot>,
     tip: Arc<AtomicU64>,
     fork_choice: Arc<Mutex<ForkChoice>>,
+    commitment: Arc<Mutex<CommitmentTracker>>,
     bridge: Arc<Bridge>,
     exit: Arc<AtomicBool>,
     fatal: Arc<AtomicBool>,
@@ -846,6 +849,7 @@ pub fn spawn_feed(
                     initial,
                     tip,
                     fork_choice,
+                    commitment,
                     bridge,
                     exit,
                     fatal,
@@ -889,6 +893,7 @@ fn run(
     initial: BTreeMap<Slot, Slot>,
     tip: Arc<AtomicU64>,
     fork_choice: Arc<Mutex<ForkChoice>>,
+    commitment: Arc<Mutex<CommitmentTracker>>,
     bridge: Arc<Bridge>,
     exit: Arc<AtomicBool>,
     fatal: Arc<AtomicBool>,
@@ -1018,6 +1023,7 @@ fn run(
         &mut stats,
         &mut oracle,
         &fork_choice,
+        &commitment,
         &mut harvest,
         &mut dag,
         &bridge,
@@ -1175,6 +1181,7 @@ fn run(
                     &mut stats,
                     &mut oracle,
                     &fork_choice,
+                    &commitment,
                     &mut harvest,
                     &mut dag,
                     &bridge,
@@ -1244,6 +1251,7 @@ fn run(
                     &mut stats,
                     &mut oracle,
                     &fork_choice,
+                    &commitment,
                     &mut harvest,
                     &mut dag,
                     &bridge,
@@ -1296,6 +1304,7 @@ fn run(
                     &mut stats,
                     &mut oracle,
                     &fork_choice,
+                    &commitment,
                     &mut harvest,
                     &mut dag,
                     &bridge,
@@ -1350,6 +1359,7 @@ fn run(
                     &mut stats,
                     &mut oracle,
                     &fork_choice,
+                    &commitment,
                     &mut harvest,
                     &mut dag,
                     &bridge,
@@ -1673,12 +1683,17 @@ pub fn publish_confirmed(bridge: &Bridge, newly_confirmed: &[Slot]) {
 /// and can never roll a commit back, so one commit is simultaneously the
 /// processed-frontier advance and the root advance — the `Committed` and
 /// `Rooted` phases fire together by construction.
+///
+/// The commit is also bm's frozen-bank analog for the cluster-confirmation
+/// tracker: any pending exact-hash >2/3 crossings at/below this slot become
+/// VISIBLE now (agave `notify_or_defer` publishes on freeze).
 fn publish_commit(
     bridge: &Bridge,
     slot: Slot,
     parent: Slot,
     outcome: &SlotOutcome,
     driver: &ReplayDriver,
+    commitment: &Mutex<CommitmentTracker>,
 ) {
     let height = driver.block_height();
     let mut hash = [0u8; 32];
@@ -1701,11 +1716,45 @@ fn publish_commit(
         parent,
         SlotPhase::Committed,
     )));
+    let newly_visible = commitment.lock().unwrap().note_committed(slot);
+    publish_cluster_confirmed(bridge, &newly_visible, commitment);
     bridge.hub.publish(BridgeEvent::Slot(SlotEvent::with_parent(
         slot,
         parent,
         SlotPhase::Rooted,
     )));
+}
+
+/// Publish cluster-optimistically-confirmed slots (agave `confirmed`
+/// semantics): advance the view's cluster-confirmed tip (monotone max), emit
+/// one `SlotPhase::Confirmed` event per slot (ascending from both callers),
+/// and emit the event-driven commitment metrics. `slots` must be non-empty.
+pub fn publish_cluster_confirmed(
+    bridge: &Bridge,
+    slots: &[Slot],
+    commitment: &Mutex<CommitmentTracker>,
+) {
+    if slots.is_empty() {
+        return;
+    }
+    let (tip, pending) = {
+        let tracker = commitment.lock().unwrap();
+        (tracker.confirmed_slot(), tracker.pending_len())
+    };
+    let tip = tip.unwrap_or(0);
+    for &slot in slots {
+        bridge.view.advance_cluster_confirmed_slot(slot);
+        bridge.hub.publish(BridgeEvent::Slot(SlotEvent::new(
+            slot,
+            SlotPhase::Confirmed,
+        )));
+        tracing::debug!(slot, "cluster optimistically confirmed (exact hash >2/3)");
+    }
+    let frontier = bridge.view.committed_slot();
+    ::metrics::counter!(CLUSTER_CONFIRMED_TOTAL).increment(slots.len() as u64);
+    ::metrics::gauge!(CLUSTER_CONFIRMED_TIP).set(tip as f64);
+    ::metrics::gauge!(CLUSTER_CONFIRMED_PENDING).set(pending as f64);
+    ::metrics::gauge!(CLUSTER_CONFIRMED_LAG_SLOTS).set(frontier.saturating_sub(tip) as f64);
 }
 
 /// Convert the driver's stashed net changed write-set into bridge account
@@ -1757,6 +1806,7 @@ fn replay_ready_slots(
     stats: &mut FeedStats,
     oracle: &mut Oracle,
     fork_choice: &Mutex<ForkChoice>,
+    commitment: &Mutex<CommitmentTracker>,
     harvest: &mut HarvestState,
     dag: &mut DagState,
     bridge: &Bridge,
@@ -1850,7 +1900,7 @@ fn replay_ready_slots(
             "slot replayed"
         );
         let reconcile_start = Instant::now();
-        reconcile_oracle(slot, &outcome, oracle, driver)?;
+        reconcile_oracle(slot, &outcome, oracle, driver, commitment, bridge)?;
         stats.profile.oracle_reconcile_ns = stats
             .profile
             .oracle_reconcile_ns
@@ -1876,7 +1926,7 @@ fn replay_ready_slots(
             fc.set_root(slot);
             harvest.frontier_advanced(slot, &fc);
         }
-        publish_commit(bridge, slot, parent, &outcome, driver);
+        publish_commit(bridge, slot, parent, &outcome, driver, commitment);
         stats.profile.housekeeping_ns = stats
             .profile
             .housekeeping_ns
@@ -1991,24 +2041,40 @@ fn harvest_votes_inline(
 /// proceed past a frozen bank whose hash fails verification (agave's verify is
 /// likewise silent on success — the running match count lands in the periodic
 /// summary line, not a per-slot log).
+///
+/// The same successfully-executed votes also feed the cluster-confirmation
+/// tracker (agave `confirmed` semantics: exact `(slot, hash)` >2/3 tallies
+/// count replayed + verified-gossip votes). A crossing on a slot bm already
+/// committed publishes immediately; the just-replayed slot's own crossing
+/// (its attestations live in LATER blocks) pends until that commit.
 fn reconcile_oracle(
     slot: Slot,
     outcome: &SlotOutcome,
     oracle: &mut Oracle,
     driver: &ReplayDriver,
+    commitment: &Mutex<CommitmentTracker>,
+    bridge: &Bridge,
 ) -> Result<(), ReplayFeedError> {
     if let Some(r) = oracle.observe_computed(slot, outcome.computed_hash) {
         check_reconcile(r, oracle, |slot, computed, cluster| {
             record_store_mismatch(driver, slot, computed, cluster)
         })?;
     }
-    for (voter, voted_slot, hash) in &outcome.votes {
-        if let Some(r) = oracle.observe_cluster_vote(*voter, *voted_slot, *hash) {
-            check_reconcile(r, oracle, |slot, computed, cluster| {
-                record_store_mismatch(driver, slot, computed, cluster)
-            })?;
+    let mut newly_visible = Vec::new();
+    {
+        let mut tracker = commitment.lock().unwrap();
+        for (voter, voted_slot, hash) in &outcome.votes {
+            if let Some(r) = oracle.observe_cluster_vote(*voter, *voted_slot, *hash) {
+                check_reconcile(r, oracle, |slot, computed, cluster| {
+                    record_store_mismatch(driver, slot, computed, cluster)
+                })?;
+            }
+            if let Some(visible) = tracker.observe_vote(*voter, *voted_slot, *hash) {
+                newly_visible.push(visible);
+            }
         }
     }
+    publish_cluster_confirmed(bridge, &newly_visible, commitment);
     Ok(())
 }
 
@@ -4036,7 +4102,11 @@ mod tests {
             dag_job: None,
         };
         let sub = bridge.hub.subscribe_default();
-        publish_commit(&bridge, 42, 41, &outcome, &driver);
+        let tracker = Mutex::new(crate::commitment::CommitmentTracker::new(
+            driver.current_slot(),
+            driver.epoch_stake_catalog(),
+        ));
+        publish_commit(&bridge, 42, 41, &outcome, &driver, &tracker);
 
         let height = driver.block_height();
         assert_eq!(bridge.view.committed_slot(), 42);
@@ -4089,7 +4159,11 @@ mod tests {
             .finalize_slot(2, 1, Hash::new_unique(), &pool)
             .unwrap();
 
-        publish_commit(&bridge, 42, 41, &outcome, &driver);
+        let tracker = Mutex::new(crate::commitment::CommitmentTracker::new(
+            driver.current_slot(),
+            driver.epoch_stake_catalog(),
+        ));
+        publish_commit(&bridge, 42, 41, &outcome, &driver, &tracker);
 
         // The account batch is observable alongside the slot events; the
         // batch carries the committed slot's number and a stamped write

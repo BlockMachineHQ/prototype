@@ -55,6 +55,10 @@ pub struct BridgeView {
     /// bm's 52% duplicate-confirmation gate tip (maps to `CONFIRMED`; not
     /// Solana `confirmed`).
     confirmed_slot: AtomicU64,
+    /// The cluster-optimistically-confirmed tip: the highest slot whose exact
+    /// `(slot, bank hash)` crossed >2/3 of epoch stake (agave `confirmed`
+    /// semantics) among slots bm holds committed.
+    cluster_confirmed_slot: AtomicU64,
     /// bm's root (maps to `FINALIZED`).
     root_slot: AtomicU64,
     block_height: AtomicU64,
@@ -83,6 +87,14 @@ impl BridgeView {
     /// must be a compare-and-swap style update rather than a plain store.
     pub fn advance_confirmed_slot(&self, slot: u64) {
         self.confirmed_slot.fetch_max(slot, Ordering::Relaxed);
+    }
+
+    /// Monotone cluster-confirmed advance. The commitment tracker publishes
+    /// from both the replay feed's commit path and the gossip vote-listener
+    /// thread, so this must be a compare-and-swap style update.
+    pub fn advance_cluster_confirmed_slot(&self, slot: u64) {
+        self.cluster_confirmed_slot
+            .fetch_max(slot, Ordering::Relaxed);
     }
 
     pub fn set_root_slot(&self, slot: u64) {
@@ -143,6 +155,12 @@ impl BridgeView {
     /// bm's 52%-gate confirmation tip. `0` until the gate observes one.
     pub fn confirmed_slot(&self) -> u64 {
         self.confirmed_slot.load(Ordering::Relaxed)
+    }
+
+    /// The cluster-optimistically-confirmed tip (agave `confirmed`
+    /// semantics). `0` until a crossing publishes.
+    pub fn cluster_confirmed_slot(&self) -> u64 {
+        self.cluster_confirmed_slot.load(Ordering::Relaxed)
     }
 
     /// bm's root slot. `0` until a slot roots.

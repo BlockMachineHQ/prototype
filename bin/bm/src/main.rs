@@ -406,13 +406,16 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // committed and the rooted tip, the root is always confirmed, and the
     // full blockhash ring is seeded from the driver's restored recency
     // window so pre-restart hashes validate exactly as replay's check stage
-    // sees them.
+    // sees them. The cluster-confirmed tip seeds at the same slot: the
+    // snapshot/finalized root is confirmed by definition, and the tracker
+    // (session-local RAM) re-crosses above it from live votes.
     let bridge = bm_bridge::Bridge::new();
     {
         let slot = driver.current_slot();
         let height = driver.block_height();
         bridge.view.set_committed_slot(slot);
         bridge.view.set_confirmed_slot(slot);
+        bridge.view.advance_cluster_confirmed_slot(slot);
         bridge.view.set_root_slot(slot);
         bridge.view.set_block_height(height);
         bridge.view.set_capitalization(driver.capitalization());
@@ -645,6 +648,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )));
     tracing::info!("fork choice ready");
 
+    // Cluster optimistic-confirmation tracker (agave `confirmed` semantics):
+    // exact-(slot, bank hash) >2/3 tallies over successfully replayed votes
+    // and verified gossip votes, published slot-keyed once bm holds the
+    // committed slot. Session-local RAM state (the observer-bank design's RAM
+    // confirmed chain): a restart re-seeds visibility at the checkpoint slot
+    // and re-crosses from live votes.
+    let commitment = Arc::new(Mutex::new(bm_replay::commitment::CommitmentTracker::new(
+        bank_slot,
+        epoch_stake_catalog.clone(),
+    )));
+
     // Agave-parity gossip vote listener: 100 ms CRDS drain, full tx
     // sigverify, and the epoch-authorized-voter signer check before a vote may
     // weight fork choice. It starts only in phase 5 (fork choice does not exist
@@ -654,6 +668,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Arc::clone(&*gossip_table),
         epoch_stake_catalog.clone(),
         fork_choice.clone(),
+        commitment.clone(),
         bridge.clone(),
         exit.clone(),
     ));
@@ -695,6 +710,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         seed,
         tip_slot,
         fork_choice.clone(),
+        commitment.clone(),
         bridge.clone(),
         exit.clone(),
         fatal.clone(),
