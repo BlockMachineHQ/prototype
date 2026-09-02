@@ -10,15 +10,18 @@
 //! |---|---|---|
 //! | `WindowComplete` | `SLOT_COMPLETED` | shred window completed the slot |
 //! | `Committed` | `SLOT_PROCESSED` | bm replayed and advanced its frontier |
-//! | `ConfirmedGate` | `SLOT_CONFIRMED` | bm's 52% gate — not Solana `confirmed` |
+//! | `ConfirmedGate` | `SLOT_CONFIRMED` | bm's transitional 52% gate — not Solana `confirmed` |
+//! | `Confirmed` | `SLOT_CONFIRMED` | cluster exact-hash >2/3 optimistic confirmation |
 //! | `Rooted` | `SLOT_FINALIZED` | slot became bm's root |
 //!
 //! MVP semantics (documented deviations from Yellowstone): only the first
 //! `SubscribeRequest` is honored (later filter updates and in-stream pings are
 //! ignored), the top-level `commitment` and `filter_by_commitment` fields are
-//! accepted but not applied (bm has one gate level), `interslot_updates`
-//! selects all-phases vs confirmed-gate/rooted-only, and `IsBlockhashValid`
-//! ignores its `commitment` field.
+//! accepted but not applied (subscription streams are not
+//! commitment-filtered; the unary methods resolve `confirmed`/`finalized` to
+//! the cluster commitments), `interslot_updates` selects all-phases vs
+//! confirmed/rooted-only, and `IsBlockhashValid` ignores its `commitment`
+//! field.
 //!
 //! Account-subscription deviations: updates are the slot's NET post-state per
 //! changed account (not per-transaction post-states), carry no
@@ -110,7 +113,7 @@ struct FilterPlan {
     /// filter matches every slot update).
     slot_names: Vec<String>,
     /// `interslot_updates`: forward every observed phase instead of only
-    /// confirmed-gate/rooted.
+    /// confirmed (gate or cluster) / rooted.
     interslot: bool,
     /// Compiled account filters (name + matcher).
     accounts: Vec<AccountFilter>,

@@ -10,6 +10,26 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-09-02 (session 3)
+
+- **Reconciled handoff documentation with live state** — corrected the false
+  present-tense `fda733e` byte-identity claim in `STATUS.md` (it held only for
+  the original `v0.1` baseline; `main @ 1c1bb4a` and the active line diverged
+  by the Agave 4.2.1 migration — the schema-v10 clean-checkpoint-reuse
+  contract is the durable invariant), marked Phase 0 executed and the
+  SIMD-0392 live epoch-1027 crossing complete, clarified the A1
+  checkpoint-resume/spent-store sequence, and recorded the current serving
+  semantics (cluster `confirmed`/`finalized` distinct from the transitional
+  52% `ConfirmedGate`; `processed` still names the committed frontier),
+  including matching RPC/stream crate doc comments (`df8a7c4`/`2d2e1c6`
+  behavior) and the observer-bank design doc's phase/gate state. Read-only
+  host snapshot recorded: P1 (checkout `a15dc93`, docs-only past `21f4570`;
+  running process launched 12:04Z resuming `443663999` — binaries embed no
+  git revision, legs are identified by launch log and checkpoint) catching up
+  at `443701777`, 75,322 matched, zero mismatch/drop/fatal; A1 `6b4e5dd`
+  soak at tip `443716834`, 13,719 matched, zero mismatch/drop/fatal, 10.43M
+  decode- vs 1.78M repair-inserted.
+
 ## 2026-09-02 (session 2)
 
 - **Diagnosed the twin overnight clean halts as the epoch-1027 SIMD-0392

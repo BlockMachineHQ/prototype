@@ -9,10 +9,14 @@
 //! are liveness. Everything else is method-not-found — bm serves only what
 //! it has a source for.
 //!
-//! Documented deviations from a Solana RPC: `confirmed` names bm's 52%
-//! duplicate-confirmation gate (not Solana's `confirmed` commitment);
-//! `processed` and `finalized` are the same value (bm's single irreversible
-//! commit is both the frontier and the root — they arrive together);
+//! Documented deviations from a Solana RPC: `confirmed` and `finalized`
+//! resolve to bm's cluster commitments — the exact-`(slot, hash)` >2/3
+//! optimistically confirmed tip and the supermajority-root tip — computed
+//! from the vote streams bm observes (session-local RAM state; finalized
+//! stakes are snapshotted per voter's last observed vote epoch). `processed`
+//! still names bm's committed frontier (Tower-selected processed is the
+//! observer-bank remainder), and bm's transitional 52% `ConfirmedGate` is a
+//! separate bridge event, not this commitment;
 //! `getBlockHeight` and the blockhash ring are level-agnostic; account reads
 //! reflect the last flushed slot, lagging the frontier by the overlay's
 //! seal→flush backlog (normally about a slot, multiple under burst); a

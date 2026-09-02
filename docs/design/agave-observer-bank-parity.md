@@ -1,16 +1,23 @@
 # Agave processed and confirmed observer-bank parity
 
-> **Status: tentative design proposal, revision 2.** Revision 2 (2026-08-31)
-> folds in a three-agent design audit (bm-code audit, pinned-Agave audit,
-> adversarial review) and records the operator decisions from that review: a
-> rooted-only durable store with a RAM-only confirmed chain, block-identity
-> work sequenced before observer-bank work, and slot-keyed confirmed
-> visibility matching pinned Agave exactly. Phase 0 (reference and
-> differential harness) execution was authorized on 2026-08-31 and begins the
-> next session; every runtime architecture phase remains unauthorized until
-> the operator accepts Phase 0's output and the remaining open review gates.
-> Current runtime behavior remains defined by Rust code and tests. Current
-> targets, blockers, and acceptance gates remain in
+> **Status: revision-2 design rationale with execution state; not runtime
+> authorization.** Revision 2 (2026-08-31) folds in a three-agent design audit
+> (bm-code audit, pinned-Agave audit, adversarial review) and records the
+> operator decisions from that review: a rooted-only durable store with a
+> RAM-only confirmed chain, block-identity work sequenced before observer-bank
+> work, and slot-keyed confirmed visibility matching pinned Agave exactly.
+> Execution state: Phase 0 executed 2026-08-31 through 2026-09-01; the Phase 1
+> core landed on the 52%-gate runtime (`4f877da`…`c97debd`, blocker-4 fix
+> `db3ae38`) with a recorded remainder; the commitment algorithms this design
+> defines for Phases 4-5 (exact-hash >2/3 `confirmed`, supermajority-root
+> `finalized`) landed additively on the 52%-gate runtime (`df8a7c4` /
+> `2d2e1c6`, [report](../reports/2026-09-02-cluster-commitments-landed.md));
+> SIMD-0392 landed (`21f4570`). The observer-bank runtime phases (2-6,
+> including Tower-selected `processed` and removal of the 52% latch) remain
+> unauthorized pending the operator gates below, and the strict
+> pinned-observer matched window is blocked by the fresh-snapshot OOM on the
+> sahil-class host. Current runtime behavior is defined by Rust code and
+> tests. Current targets, blockers, and acceptance gates remain in
 > [`STATUS.md`](../../STATUS.md).
 >
 > **Reference source:** BlockMachineHQ Agave revision
@@ -797,19 +804,22 @@ the defensible claim is:
 - Backward compatibility for any checkpoint state this work introduces;
   older stores are refused under the reuse-is-clean-only rule.
 - Alpenglow support as an incidental part of Tower-era parity.
-- SIMD-0392 reward adjustment and the Agave 4.2.1 inflation-commission
-  extension remain unported and fail-closed; both change confirmed bank hashes
-  at epoch boundaries and are prerequisites to Phase 4 acceptance on a chain
-  where they activate.
+- The Agave 4.2.1 inflation-commission extension
+  (`custom_commission_collector`) remains unported and fail-closed; it
+  changes confirmed bank hashes at epoch boundaries and is a prerequisite to
+  Phase 4 acceptance on a chain where it activates. (SIMD-0392 reward
+  adjustment landed at `21f4570` and crossed epoch 1027 live on P1.)
 
 ## Open review gates
 
 Recorded operator decisions from the 2026-08-31 audit, binding for
 implementation: the rooted-only durable store with a RAM confirmed chain;
 block-identity work sequenced first and landed on the current runtime; and
-slot-keyed confirmed visibility matching pinned Agave. Phase 0 execution was
-authorized on 2026-08-31 and begins the next session; gate 1 below is its
-acceptance, not its start.
+slot-keyed confirmed visibility matching pinned Agave. Phase 0 executed
+2026-08-31 through 2026-09-01 (harness, fixtures, corpus classification, and
+node-tier validation against the public reference); gate 1 below remains its
+open acceptance, with the strict pinned-observer matched window blocked by
+the sahil-class fresh-snapshot OOM.
 
 This proposal remains tentative until the operator separately accepts:
 

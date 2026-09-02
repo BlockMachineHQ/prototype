@@ -71,9 +71,11 @@ impl Response {
 }
 
 /// Commitment level resolved from a request's `commitment` field. Unspecified
-/// means `processed`. `confirmed` names bm's 52% gate (documented deviation —
-/// not Solana's `confirmed`); `finalized` is bm's root, which equals the
-/// processed frontier (single irreversible commit).
+/// means `processed`. `confirmed` resolves to the cluster optimistically
+/// confirmed tip (exact-`(slot, hash)` >2/3 votes — not bm's local 52% gate);
+/// `finalized` resolves to the cluster supermajority-root tip; `processed`
+/// still names bm's committed frontier (single irreversible commit) until
+/// observer-bank Tower selection lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Level {
     Processed,

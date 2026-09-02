@@ -16,8 +16,11 @@
 //! `IsBlockhashValid`, `Ping`, `GetVersion`) read the bridge's lock-free
 //! query view. `SubscribeDeshred` and `SubscribeReplayInfo` stay refused (no
 //! data source). Slot phases map bm-neutral bridge vocabulary to Yellowstone
-//! statuses; bm's 52% gate (`CONFIRMED`) is not Solana's `confirmed`
-//! commitment.
+//! statuses: the transitional 52% `ConfirmedGate` and the cluster exact-hash
+//! >2/3 `Confirmed` both map to `CONFIRMED` (the gate phase is removed when
+//! the observer-bank runtime replaces the latch), and the unary methods
+//! resolve `confirmed`/`finalized` to the cluster commitments — neither is
+//! bm's 52% gate.
 //!
 //! Containment contract: plugin code must never call the threads-only
 //! substrate's sync helpers (`solana-net-utils` panics inside a runtime) or

@@ -15,7 +15,7 @@ behavior is defined by Rust code and tests.
 | Branch | Role | State |
 |---|---|---|
 | `main` | Current Agave 4.2.1 baseline | Promoted from the accepted `v0.1-cleanup @ c2b3a38` base under an explicit early-promotion override. Runtime candidate `69fca45` clean-resumed the D1 checkpoint, added 238 exact matches, and clean-stopped through the corrected operator path. The local gate is green (300 tests), but the 48-hour and remaining correctness gates are not satisfied. |
-| `v0.1-spec-replay` | Active development line | Extends the fanout implementation at `28e1532`. Phase 0 tooling and the Phase 1 block-identity core landed 2026-09-01 (`4900277`…`c97debd`); the blocker-4 feed-completion fix landed and was accepted on the P1 canary 2026-09-02 (`db3ae38`, [report](docs/reports/2026-09-02-blocker4-fix-p1-canary-acceptance.md)) — tip reached and held with zero mismatch/fatal/drop while two burst excursions self-healed. Cluster commitment parity landed and was node-tier validated 2026-09-02 ([report](docs/reports/2026-09-02-cluster-commitments-landed.md)): `confirmed` from exact-hash >2/3 tallies and `finalized` from supermajority-root aggregation (`df8a7c4`..`4b7e536`); over a 40-minute matched window at tip bm's processed/confirmed tracked the public mainnet reference within 1-4 slots (median +1) and finalized trailed conservatively by 3-7, never ahead. The local gate is green (35 suites, 395+ tests). Both overnight runs clean-halted at the epoch-1027 boundary (SIMD-0392 activation, slot `443664000`) with reusable checkpoints at `443663999` ([halt report](docs/reports/2026-09-02-epoch-1027-simd-0392-clean-halt.md)); the SIMD-0392 reward port landed at `21f4570` and P1 crossed the boundary LIVE from its checkpoint — 1,151,634 reward items, 375 partitions, zero mismatch/drop through the full distribution. A1's checkpoint resume then exposed an oracle-checkpoint layout break from `df8a7c4` (version-bumped to v3 at `6b4e5dd`); A1's store went dirty and was relaunched fresh on `6b4e5dd` as the Phase 1 + commitments soak. The A1 `db3ae38` soak evidence (~4h at tip, 44,807 matched, zero mismatch/drop) is preserved in the report. |
+| `v0.1-spec-replay` | Active development line | Extends the fanout implementation at `28e1532`. Phase 0 tooling and the Phase 1 block-identity core landed 2026-09-01 (`4900277`…`c97debd`); the blocker-4 feed-completion fix landed and was accepted on the P1 canary 2026-09-02 (`db3ae38`, [report](docs/reports/2026-09-02-blocker4-fix-p1-canary-acceptance.md)) — tip reached and held with zero mismatch/fatal/drop while two burst excursions self-healed. Cluster commitment parity landed and was node-tier validated 2026-09-02 ([report](docs/reports/2026-09-02-cluster-commitments-landed.md)): `confirmed` from exact-hash >2/3 tallies and `finalized` from supermajority-root aggregation (`df8a7c4`..`4b7e536`); over a 40-minute matched window at tip bm's processed/confirmed tracked the public mainnet reference within 1-4 slots (median +1) and finalized trailed conservatively by 3-7, never ahead. The local gate is green (35 suites, 395+ tests). Both overnight runs clean-halted at the epoch-1027 boundary (SIMD-0392 activation, slot `443664000`) with reusable checkpoints at `443663999` ([halt report](docs/reports/2026-09-02-epoch-1027-simd-0392-clean-halt.md)); the SIMD-0392 reward port landed at `21f4570` and P1 crossed the boundary LIVE from its checkpoint — 1,151,634 reward items, 375 partitions, zero mismatch/drop through the full distribution. A1's checkpoint resume then exposed an oracle-checkpoint layout break from `df8a7c4` — the clean `443663999` checkpoint was published by a pre-`df8a7c4` binary and undecodable by the newer one, so the failed reopen wrote quarantine and marked that store spent; the layout is version-bumped to v3 at `6b4e5dd` and A1 relaunched fresh on `6b4e5dd` as the Phase 1 + commitments soak. The A1 `db3ae38` soak evidence (~4h at tip, 44,807 matched, zero mismatch/drop) is preserved in the report. Branch head `95ab900` (A1-ingress doc correction). Read-only snapshot late 2026-09-02: P1 (checkout `a15dc93`, docs-only past `21f4570`; the running process launched 12:04Z resuming `443663999` from the `21f4570` build — binaries embed no git revision, so running legs are identified by launch log and checkpoint) is catching up past the boundary at slot `443701777`, lag 15,062, 75,322 matched, zero mismatch/drop/fatal; the A1 soak (`6b4e5dd`) holds tip at slot `443716834`, lag 2, 13,719 matched, zero mismatch/drop/fatal, 10.43M decode-inserted vs 1.78M repair-inserted. |
 
 The operator selected `v0.1-cleanup @ c2b3a38`, rather than `v0.1`, as the
 Agave 4.2.1 migration base. On 2026-08-23 the operator explicitly overrode the
@@ -97,9 +97,12 @@ authorized for another reopen and is outside the active P1/A1 workflow. The
 separate dirty D1 store remains terminal. The earlier 2026-08-16 dirty store and
 2026-08-19 diagnostic paths were removed.
 
-The v0.1 runtime product tree is byte-identical to historical schema-v10
-implementation `fda733e` across `Cargo.toml`, `Cargo.lock`, `bin/`, `lib/`, and
-the bm Grafana dashboard. Schema v10 publishes one reusable checkpoint only
+The historical schema-v10 byte-identity claim — product tree identical to
+`fda733e` — held only for the original `v0.1` baseline when it was recorded.
+`main @ 1c1bb4a` and the active `v0.1-spec-replay` line have diverged from
+`fda733e` by the Agave 4.2.1 migration and subsequent work; byte-identity is
+no longer a live property of any current tree. The durable invariant is the
+schema-v10 checkpoint contract: one reusable checkpoint is published only
 after a clean shutdown; every crash, fatal exit, mismatch, interrupted final
 publication, dirty store, or old schema requires a fresh network snapshot.
 
@@ -181,12 +184,12 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | ALT | Open | A transaction can fail fatally because an address lookup table is absent or inactive. Evidence capture is landed; root cause and causal fix are open. |
 | SLOT-TIME | Validated | Historical 350/300/250/200 ms behavior exact-matched current mainnet across a sustained fresh run and same-store restart. |
 | STOP | Fixed | The supported D1 stop wrapper signals bm directly and verified exit-zero checkpoint publication on the 2026-08-23 resumed leg. |
-| SIMD-0392 | Fixed | The partitioned-reward delegation adjustment is ported end to end (`21f4570`): calculation-time `delegation_may_need_adjustment` emission (incl. missing-vote adjustment-only items), distribution-time cap against current lamports with immediate deactivation, restore-path parity, and integrated boundary/restart coverage. Epoch 1027 (`443664000`) crossed in the fixture; live crossing pending P1 resume. |
+| SIMD-0392 | Fixed | The partitioned-reward delegation adjustment is ported end to end (`21f4570`): calculation-time `delegation_may_need_adjustment` emission (incl. missing-vote adjustment-only items), distribution-time cap against current lamports with immediate deactivation, restore-path parity, and integrated boundary/restart coverage. Epoch 1027 (`443664000`) crossed in the fixture and live on P1 — checkpoint resume through the boundary with 1,151,634 reward items over 375 partitions, zero mismatch/drop through the full distribution; the run continues past the boundary. |
 | COMMISSION | Open | The Agave 4.2.1 inflation-commission extension of `custom_commission_collector` is not ported (the transaction-FEE collector path is ported; the inflation destination `vote_state.inflation_rewards_collector()` is not). The reward-boundary guard now fails closed on CCC activation; absent on mainnet as of the 4.2.1 pin. |
 | SHRED-CAPS | Open | Shred intake retains legacy superset receive caps rather than enforcing historical reduced caps. |
 | MEMORY | Open | Target support is the 64-GB machine class — A1 and the sahil-class hosts running Agave (operator decision 2026-09-02). 32-GB P1 page-thrashes on long soaks and eventually lags ([sample](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md)); P1 remains the test/diagnostic host. Stall and shorter-slot acceptance on the 64-GB class remain open (blocker 5). |
 | D1-STATE | Historical | A clean 531 GiB extraction is closed at slot `441110966`; the separate 2026-08-21 store is terminal/dirty. Both are outside active standing access. |
-| INGRESS | Deadline | Jito ShredStream is scheduled to shut down on 2026-09-05, so later runtime validation needs another available source. Found 2026-09-01: F1 had been delivering A1's feed to the GOSSIP port (`bm_decode_inserted_total=0`; that soak ran entirely off repair). The misdirection was fixed the same day and verified live (`bm_decode_inserted_total` 0→climbing), re-confirmed on the current `6b4e5dd` soak (jito `0.0.0.0:8001` bound; 8.98M decode-inserted vs 1.50M repair-inserted — A1 ingests directly with repair supplementary). |
+| INGRESS | Deadline | Jito ShredStream is scheduled to shut down on 2026-09-05, so later runtime validation needs another available source. Found 2026-09-01: F1 had been delivering A1's feed to the GOSSIP port (`bm_decode_inserted_total=0`; that soak ran entirely off repair). The misdirection was fixed the same day and verified live (`bm_decode_inserted_total` 0→climbing), re-confirmed on the current `6b4e5dd` soak (jito `0.0.0.0:8001` bound; 10.43M decode-inserted vs 1.78M repair-inserted late 2026-09-02 — A1 ingests directly with repair supplementary). |
 
 The authoritative baseline definitions for P0-1 through P0-10 remain in the
 [implementation-gap audit](docs/reports/2026-07-13-full-implementation-audit.md).
@@ -195,7 +198,9 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
 
 ### v0.1 baseline integrity
 
-- [x] Runtime product tree matches historical `fda733e`.
+- [x] Runtime product tree matches historical `fda733e` (original `v0.1`
+  baseline at the time; no longer a live property of any current tree — see
+  Runtime candidate).
 - [x] Schema-v10 targeted tests cover deterministic N -> N+1 -> restart -> N+2.
 
 ### Agave 4.2.1 migration
@@ -230,11 +235,20 @@ revisions; they do not make D1 an active runtime host.
 - [x] Validate pinned-peer discovery and transfer against A1 before it became
   unavailable.
 - [x] Wire the bridge/plugin serving surface (2026-08-30 operator decision,
-  executing despite open core-replay blockers): slot-lifecycle streaming
-  (`ConfirmedGate` = bm's 52% gate, not Solana `confirmed`; processed ==
-  finalized because bm's single irreversible commit is both frontier and
-  root), unary view queries, and flush-lagged committed-account reads over
-  `--rpc-bind`/`--stream-bind` (opt-in, loopback defaults).
+  executing despite open core-replay blockers): slot-lifecycle streaming (at
+  wiring time: `ConfirmedGate` = bm's 52% gate, `processed == finalized` on
+  the single irreversible commit — superseded for `confirmed`/`finalized` by
+  the 2026-09-02 cluster commitments, next item), unary view queries, and
+  flush-lagged committed-account reads over `--rpc-bind`/`--stream-bind`
+  (opt-in, loopback defaults).
+- [x] Resolve `confirmed`/`finalized` to the cluster commitments (2026-09-02,
+  `df8a7c4`/`2d2e1c6`): RPC and stream unary queries read the exact-hash
+  >2/3 cluster-confirmed tip and the supermajority-root tip; slot streams map
+  both the transitional `ConfirmedGate` and the new cluster `Confirmed` events
+  to `SLOT_CONFIRMED`. `processed` still names bm's committed frontier until
+  observer-bank Tower selection (design Phase 3), and the 52% `ConfirmedGate`
+  remains a separate transitional phase
+  ([report](docs/reports/2026-09-02-cluster-commitments-landed.md)).
 - [x] Wire account subscriptions over the stream plugin (2026-08-31): the
   driver stashes each committed slot's net changed write-set at freeze (the
   same net delta the accounts-lt-hash fold computes; byte-unchanged accounts
@@ -262,7 +276,7 @@ revisions; they do not make D1 an active runtime host.
   remain gated on Phase 0 acceptance and the open review gates, and current
   bridge, fork-choice, persistence, and acceptance behavior is unchanged
   until then.
-- [ ] Execute Phase 0 of the
+- [x] Execute Phase 0 of the
   [Agave observer-bank parity design](docs/design/agave-observer-bank-parity.md)
   (2026-08-31 operator decision): validate the
   deterministic zero-stake no-voting observer profile in pinned Agave
@@ -297,8 +311,11 @@ revisions; they do not make D1 an active runtime host.
   operator host decision. A 33-minute matched window against the public
   mainnet RPC validated the node-tier harness end to end: bm replayed
   every reference-observed slot, 6,327 transitions with zero
-  discontinuities, gate lag median 7 slots (3-19). Phase 0 acceptance
-  remains operator review gate 1.
+  discontinuities, gate lag median 7 slots (3-19). Execution is complete
+  (harness, fixtures, classification, node-tier validation against the public
+  reference); Phase 0 acceptance remains operator review gate 1, with the
+  strict pinned-observer matched window blocked by the sahil-class
+  fresh-snapshot OOM above.
 - [ ] Execute Phase 1 (block identity and multi-version survival) on the
    current 52%-gate runtime (2026-08-31 sequencing decision). Core landed
    2026-09-01 at `c97debd`: per-FEC-set merkle-root identity through
@@ -310,7 +327,8 @@ revisions; they do not make D1 an active runtime host.
    `db3ae38` (2026-09-02). Recorded remainder: dead/skip determination
    and repair exclusion off the 52% latch onto duplicate-confirmed and
    popularity evidence (needs vendored HSF state), sibling FEC recovery
-   and head-sharing versions, and the A1 soak (rolling, fresh snapshot).
+   and head-sharing versions, and the A1 fresh-snapshot soak (running on
+   `6b4e5dd` since 2026-09-02).
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies
