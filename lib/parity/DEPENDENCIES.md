@@ -13,6 +13,7 @@ final vendored source cut). Reference: BlockMachineHQ/agave
 | `vote_stake_tracker` | `core/src/consensus/vote_stake_tracker.rs` | yes, fully | yes (1 test, passes unmodified) |
 | `latest_validator_votes_for_frozen_banks` | `core/src/consensus/latest_validator_votes_for_frozen_banks.rs` | yes except one import path (`SlotHashKey` now resolved to the vendored HSF module) | yes (4 tests, pass unmodified) |
 | `heaviest_subtree_fork_choice` | `core/src/consensus/heaviest_subtree_fork_choice.rs` | production core only; 4 documented cut sites + import rewrite (header of the vendored file lists every deviation) | no — upstream `mod test` requires `core/src/vote_simulator.rs` and `Bank`/`BankForks` fixtures |
+| `tower_vote_state` | `core/src/consensus/tower_vote_state.rs` | yes, fully | yes (7 tests, pass unmodified; moved `solana-vote-program` from dev to regular dep — already in the lockfile) |
 
 ## External dependency surface of the vendored code
 
@@ -78,8 +79,9 @@ revision.
 
 ## Modules known to be required by later phases (not vendored yet)
 
-- `core/src/consensus/tower_vote_state.rs` (Tower switch/lockout/vote
-  threshold; Phase 3 processed selection),
+- the Tower switch/lockout/vote-threshold checks themselves (`Tower` in
+  `core/src/consensus.rs`; `tower_vote_state.rs` above is only the vote
+  stack — Phase 3 processed selection),
 - `core/src/consensus/progress_map.rs` (confirmation-relevant progress state;
   Bank-coupled),
 - `core/src/consensus/fork_choice.rs` (the `ForkChoice` trait itself),
@@ -87,6 +89,19 @@ revision.
   `core/src/cluster_info_vote_listener.rs`, and
 - pending/frozen optimistic-confirmation transitions from
   `rpc/src/optimistically_confirmed_bank_tracker.rs`.
+
+## No vendoring needed: `cost_tracker` (resolved 2026-09-02)
+
+`cost-model/src/cost_tracker.rs` was scoped for vendoring and resolved
+differently: `solana-cost-model` is already a workspace dependency patched to
+the same pinned fork revision (`3e51643`), and its crate root exposes
+`cost_tracker`, `cost_model`, `transaction_cost`, and `block_cost_limits`
+publicly behind `agave-unstable-api` (now declared explicitly on the
+workspace entry rather than inherited from feature unification). Dead-bank
+cost parity therefore consumes the pinned crate directly — exact code, no
+copy, upstream tests live in the crate — instead of a lib/parity vendored
+copy. The Phase 2 work is wiring per-bank `CostTracker::try_add` admission
+into observer-bank replay (`lib/replay`), not a port.
 
 Each will repeat this analysis before vendoring; restoring the upstream HSF
 test module verbatim (with `VoteSimulator`) is a gate-6 option that would

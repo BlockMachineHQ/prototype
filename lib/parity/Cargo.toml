@@ -29,6 +29,9 @@ solana-hash = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-transaction = { workspace = true }
 solana-vote = { workspace = true }
+# [bm-parity] vendored tower_vote_state: VoteState/Lockout conversions
+# (moved from dev-dependencies; already in the lockfile).
+solana-vote-program = { workspace = true }
 solana-ledger = { workspace = true }
 wincode = { workspace = true }
 
@@ -44,5 +47,4 @@ solana-message = { workspace = true }
 solana-runtime = "=4.2.1"
 solana-signer = { workspace = true }
 solana-vote-interface = "=6.0.3"
-solana-vote-program = { workspace = true }
 trees = "=0.4.2"
