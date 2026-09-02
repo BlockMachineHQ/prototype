@@ -351,6 +351,65 @@ impl ForkChoice {
         chain
     }
 
+    /// The duplicate-confirmed popularity chain from root upward — the chain
+    /// whose every edge's child carries live `stake_voted_subtree >=
+    /// DUPLICATE_THRESHOLD` of its epoch's stake (upstream compare is `>=`
+    /// against the truncated `(total_stake * DUPLICATE_THRESHOLD) as u64`;
+    /// `repair/repair_weight.rs:754-830` uses exactly this popularity test,
+    /// which may name a slot one threshold-step ahead of the strict `>` commit
+    /// latch). Unlike [`Self::confirmed_chain_from_root`] this is LIVE
+    /// evidence, not the monotone commit latch: it follows the cluster's
+    /// current weights, so it keeps tracking the cluster during harvest
+    /// outages while the latch waits for re-linked edges — and it is the
+    /// Agave-evidence basis that repair exclusion keeps when the 52% latch is
+    /// removed (Phase 3). Interior gaps of consecutive entries carry the same
+    /// provably-skipped meaning as the latch chain's.
+    pub fn duplicate_confirmed_chain_from_root(&self) -> Vec<Slot> {
+        let mut chain = vec![self.root];
+        let mut cur = self.root;
+        while let Some(next) = self.duplicate_confirmed_child(cur) {
+            chain.push(next);
+            cur = next;
+        }
+        chain
+    }
+
+    /// The child of `parent` whose live subtree weight has reached the
+    /// duplicate-confirmation (popularity) threshold, if any. At most one
+    /// child can hold `>= 52%+` at an instant (upstream
+    /// `const_assert!(DUPLICATE_THRESHOLD > 0.5)`); if weights ever tie above
+    /// the threshold anyway we return the heaviest, matching upstream's
+    /// unique-child assumption defensively.
+    pub fn duplicate_confirmed_child(&self, parent: Slot) -> Option<Slot> {
+        let kids = self.children.get(&parent)?;
+        let mut best: Option<(Slot, u64)> = None;
+        for &child in kids {
+            let weight = self.subtree_stake(child);
+            if weight >= self.duplicate_confirmed_threshold_for_slot(child) {
+                let heavier = best
+                    .map(|(slot, stake)| weight > stake || (weight == stake && child < slot))
+                    .unwrap_or(true);
+                if heavier {
+                    best = Some((child, weight));
+                }
+            }
+        }
+        best.map(|(slot, _)| slot)
+    }
+
+    /// The truncated duplicate-confirmation cutoff for `slot`'s epoch:
+    /// `(total_stake * DUPLICATE_THRESHOLD) as u64` (upstream
+    /// `repair/repair_weight.rs` `duplicate_confirmed_threshold`). An
+    /// out-of-catalog epoch has no stake denominator, so it saturates to
+    /// `u64::MAX` (never popular — a slot bm has no stake evidence for must
+    /// stay repairable, not be skipped).
+    pub fn duplicate_confirmed_threshold_for_slot(&self, slot: Slot) -> u64 {
+        self.catalog
+            .for_slot(slot)
+            .map(|context| threshold_stake(context.total_stake().get()))
+            .unwrap_or(u64::MAX)
+    }
+
     /// The highest confirmed slot reachable from root (the confirmed frontier).
     pub fn confirmed_tip(&self) -> Slot {
         let mut cur = self.root;
@@ -865,5 +924,82 @@ mod tests {
         assert_eq!(fc.subtree_stake(31), 0);
         // An unknown-epoch slot can never confirm: its cutoff saturates.
         assert_eq!(fc.threshold_for_slot(64), u64::MAX);
+    }
+
+    /// The duplicate-confirmed popularity chain is LIVE evidence, not the
+    /// commit latch: a slot whose subtree once crossed 52% stays latch-confirmed
+    /// after its voters defect, but the popularity walk follows the current
+    /// weights — so repair exclusion keeps tracking the cluster instead of the
+    /// possibly-stalled latch (the Phase 3 latch-removal basis).
+    #[test]
+    fn popularity_chain_is_live_not_latched() {
+        let (stakes, total) = stakes_10();
+        let mut fc = ForkChoice::new(100, stakes, total);
+        fc.insert(101, 100);
+        fc.insert(102, 100);
+        for i in 0..6u8 {
+            fc.add_vote(pk(i), 101); // 60 > 52: 101 latch-confirms
+        }
+        assert!(fc.is_confirmed(101));
+        assert_eq!(fc.duplicate_confirmed_chain_from_root(), vec![100, 101]);
+
+        // 5 of 6 defect to sibling 102 (50 stake): 101's live subtree is 10,
+        // 102's is 50 — no child holds >= 52 anymore, so the popularity walk
+        // stops at the root while the 101 latch (bm may already have committed
+        // it) still reads [100, 101].
+        for i in 0..5u8 {
+            fc.add_vote(pk(i), 102);
+        }
+        assert_eq!(fc.subtree_stake(101), 10);
+        assert_eq!(fc.duplicate_confirmed_child(100), None);
+        assert_eq!(fc.confirmed_chain_from_root(), vec![100, 101]);
+
+        // The 6th defects too: 102 reaches 60 >= 52 — popularity follows the
+        // LIVE cluster view onto the sibling the latch can never take.
+        fc.add_vote(pk(5), 102);
+        assert_eq!(fc.duplicate_confirmed_chain_from_root(), vec![100, 102]);
+        assert_eq!(fc.confirmed_chain_from_root(), vec![100, 101]);
+    }
+
+    /// Upstream popularity is `>=` the truncated threshold while the commit
+    /// latch is strict `>` (repair/repair_weight.rs `>=` vs the latch's
+    /// `>`): a subtree at exactly 52/100 is popular but not committed.
+    #[test]
+    fn popularity_reaches_one_step_before_the_latch() {
+        let mut stakes = HashMap::new();
+        stakes.insert(pk(0), 52);
+        stakes.insert(pk(1), 48);
+        let mut fc = ForkChoice::new(100, stakes, 100);
+        assert_eq!(fc.duplicate_confirmed_threshold_for_slot(101), 52);
+        fc.insert(101, 100);
+        fc.add_vote(pk(0), 101); // subtree(101) = 52, exactly the cutoff
+        assert_eq!(fc.subtree_stake(101), 52);
+        assert_eq!(fc.duplicate_confirmed_child(100), Some(101));
+        assert_eq!(fc.confirmed_child(100), None); // 52 is not > 52
+        fc.add_vote(pk(1), 101); // 100 > 52
+        assert_eq!(fc.confirmed_child(100), Some(101));
+        assert_eq!(fc.duplicate_confirmed_chain_from_root(), vec![100, 101]);
+    }
+
+    /// A dead minority child with zero subtree weight is never popular, and
+    /// the popularity chain steps over skipped slot numbers exactly like the
+    /// latch chain (100 → 105 skips 101-104 for exclusion).
+    #[test]
+    fn popularity_chain_skips_dead_children_and_gaps() {
+        let (stakes, total) = stakes_10();
+        let mut fc = ForkChoice::new(100, stakes, total);
+        fc.insert(103, 100); // dead minority stub, never voted
+        fc.insert(105, 100); // canonical child, skips 101-104
+        fc.insert(106, 105);
+        for i in 0..4u8 {
+            fc.add_vote(pk(i), 105);
+        }
+        for i in 4..6u8 {
+            fc.add_vote(pk(i), 106);
+        }
+        // subtree(105) = 60 ≥ 52; the dead 103 (weight 0) is not walked.
+        assert_eq!(fc.duplicate_confirmed_chain_from_root(), vec![100, 105]);
+        // 106 alone at 20 < 52 ends the chain; the latch agrees here.
+        assert_eq!(fc.confirmed_chain_from_root(), vec![100, 105]);
     }
 }

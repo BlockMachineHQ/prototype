@@ -759,12 +759,14 @@ impl ShredWindow {
         self.inner.lock().unwrap().pending_promotions.len()
     }
 
-    /// `confirmed_chain` is the fork-choice confirmed chain from root upward
-    /// (`[root, c1, c2, …]`, consecutive entries parent/child). It is the ONLY
-    /// thing that justifies treating a slot as skipped: the interior of every
-    /// confirmed edge is provably absent on the canonical fork, so those slots are
-    /// excluded from repair, and forward probing starts above the confirmed tip
-    /// instead of root+1 — this is what stops repair endlessly chasing
+    /// `confirmed_chain` is the fork-choice duplicate-confirmed popularity
+    /// chain from root upward (`[root, c1, c2, …]`, consecutive entries
+    /// parent/child; live `stake_voted_subtree >= DUPLICATE_THRESHOLD`
+    /// evidence, not the 52% commit latch). It is the ONLY thing that
+    /// justifies treating a slot as skipped: the interior of every confirmed
+    /// edge is provably absent on the canonical fork, so those slots are
+    /// excluded from repair, and forward probing starts above the confirmed
+    /// tip instead of root+1 — this is what stops repair endlessly chasing
     /// cluster-skipped slots.
     ///
     /// Targets are drawn frontier-first (ascending from root) from the maintained
