@@ -12,6 +12,25 @@ commit can be pinned.
 
 ## 2026-09-02
 
+- **Landed the cluster `confirmed` commitment (agave optimistic-confirmation
+  parity)** — `SlotConfirm` latches both agave thresholds from one
+  distinct-voter tally (52% duplicate + >2/3 supermajority, truncated
+  VoteStakeTracker crossing); the new `CommitmentTracker`
+  (lib/replay/commitment.rs) tallies exact-`(slot, bank hash)` votes from
+  successfully replayed votes and verified gossip votes, publishes
+  slot-keyed only once bm holds the committed slot (catch-up crossings
+  immediate, tip crossings pending until the commit flushes ascending).
+  Gossip vote verification now retains the attested bank hash. RPC/stream
+  `confirmed` resolves to the cluster-confirmed tip (52% ConfirmedGate
+  remains a separate transitional phase). Live on the P1 canary mid-catch-up:
+  `bm_replay_cluster_confirmed_total` climbing, lag 0, RPC serving
+  `getSlot(confirmed)` (`df8a7c4`).
+- **Landed the cluster `finalized` commitment (supermajority-root
+  aggregation)** — agave `get_highest_super_majority_root` semantics:
+  vote-account Tower roots (gossip-carried) weighted by delegated stake,
+  descending-root cumulative >2/3 crossing, clamped to bm's committed
+  frontier. RPC/stream `finalized` resolves to it; gauges
+  `bm_replay_cluster_finalized_{tip,lag_slots}` (`2d2e1c6`).
 - **Fixed and canary-accepted blocker 4 (zero-subtree-stake stall)** —
   root cause: single-shot completions evicted at the 8,192-slot feed-map
   cap lost fork-choice edges; the fix sizes the map to the window span
