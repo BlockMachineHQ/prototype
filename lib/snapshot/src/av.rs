@@ -18,7 +18,7 @@
 //! Single consumer is intentional: zstd decompression (~200–500 MB/s) is the
 //! producer bottleneck; landing (a sequential write) + row scatter is cheap.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -47,13 +47,14 @@ pub const SHARD_COUNT: usize = 256;
 /// `(slot, av_id, offset)` lets the merge pass dedup last-write-wins across
 /// append-vecs that stored the same pubkey; `lamports` lets it drop
 /// zero-lamport accounts; `(av_index, offset)` locates the record in its
-/// landed file for the base index.
+/// landed file for the base index. The existing four-byte padding carries a
+/// dense configured-owner ID for Phase B without changing the row size.
 #[repr(C, align(8))]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct Row {
     pub pubkey: [u8; 32],
     pub av_index: u32,
-    pub _pad: u32,
+    pub owner_id: u32,
     pub offset: u64,
     pub sort_slot: u64,
     pub sort_av_id: u64,
@@ -74,6 +75,7 @@ pub(super) struct Store {
     storage_slots: HashSet<Slot>,
     capture: CaptureWriter,
     stake_owner: [u8; 32],
+    owner_ids: HashMap<[u8; 32], u32>,
 }
 
 impl Store {
@@ -81,6 +83,7 @@ impl Store {
         rows_dir: &Path,
         accounts_dir: &Path,
         db_dir: &Path,
+        owners: &[solana_pubkey::Pubkey],
     ) -> anyhow::Result<Self> {
         fs::create_dir_all(rows_dir)?;
         fs::create_dir_all(accounts_dir)?;
@@ -107,6 +110,11 @@ impl Store {
             storage_slots: HashSet::new(),
             capture: CaptureWriter::create(db_dir)?,
             stake_owner: solana_sdk_ids::stake::id().to_bytes(),
+            owner_ids: owners
+                .iter()
+                .enumerate()
+                .map(|(index, owner)| (owner.to_bytes(), index as u32 + 1))
+                .collect(),
         })
     }
 
@@ -227,10 +235,12 @@ impl Store {
             let stored_size = bytes::u64_align(unaligned);
 
             let shard = pubkey[0] as usize;
+            let owner = bytes::read_pubkey(buf, off + OWNER_OFFSET)
+                .ok_or_else(|| anyhow::anyhow!("av {slot}.{av_id}: short owner"))?;
             let row = Row {
                 pubkey,
                 av_index,
-                _pad: 0,
+                owner_id: self.owner_ids.get(&owner).copied().unwrap_or(0),
                 offset: off as u64,
                 sort_slot: slot,
                 sort_av_id: av_id,
@@ -243,9 +253,7 @@ impl Store {
             // Include stale and zero-lamport versions. Dedup belongs to the
             // loader because the full and incremental archives share this
             // sequential scatter.
-            if bytes::read_pubkey(buf, off + OWNER_OFFSET)
-                .is_some_and(|owner| owner == self.stake_owner)
-            {
+            if owner == self.stake_owner {
                 let rent_epoch = bytes::read_u64_le(buf, off + RENT_EPOCH_OFFSET)
                     .ok_or_else(|| anyhow::anyhow!("av {slot}.{av_id}: short rent_epoch"))?;
                 let executable = buf[off + EXECUTABLE_OFFSET] != 0;
@@ -341,14 +349,21 @@ mod tests {
             pubkey[31] = tag;
             pubkey
         };
-        let (a, b, duplicate, closed, non_stake) =
-            (pubkey(1), pubkey(2), pubkey(3), pubkey(4), pubkey(5));
+        let (a, b, duplicate, closed, non_stake, transition) = (
+            pubkey(1),
+            pubkey(2),
+            pubkey(3),
+            pubkey(4),
+            pubkey(5),
+            pubkey(6),
+        );
 
         let mut av0 = Vec::new();
         push_av_record(&mut av0, &a, 100, &stake_owner, b"a-old");
         let b_offset = push_av_record(&mut av0, &b, 200, &stake_owner, b"b");
         push_av_record(&mut av0, &non_stake, 300, &non_stake_owner, b"other");
         push_av_record(&mut av0, &closed, 400, &stake_owner, b"live");
+        push_av_record(&mut av0, &transition, 600, &stake_owner, b"old-owner");
         av0.resize(av0.len() + 512, 0);
 
         let mut av1 = Vec::new();
@@ -356,23 +371,32 @@ mod tests {
         push_av_record(&mut av1, &duplicate, 500, &stake_owner, b"first");
         let duplicate_offset = push_av_record(&mut av1, &duplicate, 501, &stake_owner, b"second");
         push_av_record(&mut av1, &closed, 0, &stake_owner, b"");
+        push_av_record(&mut av1, &transition, 601, &non_stake_owner, b"new-owner");
 
         let (tx, rx) = crossbeam_channel::bounded::<(Slot, u64, Vec<u8>)>(4);
-        let scatter = Store::init(&rows_dir, &accounts_dir, &db_dir).unwrap();
+        let owners = [
+            Pubkey::new_from_array(stake_owner),
+            Pubkey::new_from_array(non_stake_owner),
+            Pubkey::new_from_array([9u8; 32]),
+        ];
+        let mut owners = owners.to_vec();
+        owners.sort_unstable();
+        let scatter = Store::init(&rows_dir, &accounts_dir, &db_dir, &owners).unwrap();
         tx.send((10, 0, av0)).unwrap();
         tx.send((11, 1, av1)).unwrap();
         drop(tx);
         let (total, registry) = scatter.run(rx).unwrap();
-        assert_eq!(total, 8);
-        crate::merge::finalize(&rows_dir, &db_dir).unwrap();
+        assert_eq!(total, 10);
+        crate::merge::finalize(&rows_dir, &db_dir, &owners, 11).unwrap();
         bm_store::write_base_registry(&db_dir, &registry).unwrap();
+        bm_store::write_bootstrap_meta(&db_dir, 11).unwrap();
 
         let winners = crate::stake_capture::load(&db_dir)
             .unwrap()
             .expect("scatter finalized capture");
         let mut captured: Vec<[u8; 32]> = winners.keys().map(Pubkey::to_bytes).collect();
         captured.sort();
-        assert_eq!(captured, vec![a, b, duplicate, closed]);
+        assert_eq!(captured, vec![a, b, duplicate, closed, transition]);
         assert!(!winners.contains_key(&Pubkey::new_from_array(non_stake)));
 
         for (key, expected_location, expected_data) in [
@@ -393,5 +417,59 @@ mod tests {
         let closed_winner = &winners[&Pubkey::new_from_array(closed)];
         assert_eq!(closed_winner.lamports, 0);
         assert!(read_index_entry(&db_dir, &closed).is_none());
+
+        let store = bm_store::AccountsStore::open(&db_dir, &owners).unwrap();
+        let kept = store.converge_owner_indexes(&owners).unwrap();
+        assert!(
+            kept.owners
+                .iter()
+                .all(|report| { report.disposition == bm_store::OwnerIndexDisposition::Kept })
+        );
+        let custom_owner = Pubkey::new_from_array(non_stake_owner);
+        let extracted: Vec<Pubkey> = store
+            .indexed_accounts_by_owner(&custom_owner)
+            .unwrap()
+            .into_iter()
+            .map(|(pubkey, _)| pubkey)
+            .collect();
+        let mut expected = vec![
+            Pubkey::new_from_array(non_stake),
+            Pubkey::new_from_array(transition),
+        ];
+        expected.sort_unstable();
+        assert_eq!(extracted, expected, "winner owner and ordering must match");
+        let stake_accounts: Vec<Pubkey> = store
+            .indexed_accounts_by_owner(&Pubkey::new_from_array(stake_owner))
+            .unwrap()
+            .into_iter()
+            .map(|(pubkey, _)| pubkey)
+            .collect();
+        assert!(!stake_accounts.contains(&Pubkey::new_from_array(transition)));
+        assert!(!stake_accounts.contains(&Pubkey::new_from_array(closed)));
+        assert!(
+            store
+                .indexed_accounts_by_owner(&Pubkey::new_from_array([9u8; 32]))
+                .unwrap()
+                .is_empty(),
+            "zero-match owners still get a valid empty index"
+        );
+
+        for entry in fs::read_dir(db_dir.join("owner_index")).unwrap() {
+            fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        let rebuilt = store.converge_owner_indexes(&owners).unwrap();
+        assert!(
+            rebuilt
+                .owners
+                .iter()
+                .all(|report| { report.disposition == bm_store::OwnerIndexDisposition::Built })
+        );
+        let fallback: Vec<Pubkey> = store
+            .indexed_accounts_by_owner(&custom_owner)
+            .unwrap()
+            .into_iter()
+            .map(|(pubkey, _)| pubkey)
+            .collect();
+        assert_eq!(fallback, extracted, "extraction and fallback must agree");
     }
 }

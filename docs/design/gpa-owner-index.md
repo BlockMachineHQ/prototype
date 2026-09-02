@@ -73,11 +73,15 @@
    observed together under that shard's read lock, so exactly-once holds per
    shard by construction even against concurrent commits. No sort, no merge,
    no cross-shard seen-set, no O(matches) transient buffer (§3.3).
-10. **Full base-side scope accepted**, including the one-time ~531 GiB cold
-    base pass on the acceptance-clock path (the current clean extraction's
-    scale; the historical 528 GiB figure belongs to the retired terminal
-    store). Weighed against a delta-side-only
-    split and chosen deliberately: this design is the precursor to the
+10. **Full base-side scope accepted.** The original plan priced a one-time
+    ~531 GiB post-extraction cold pass, but the first schema-v11 D1 attempt
+    disproved that cost model: following the pubkey-sorted winner index caused
+    scattered append-vec page faults and exceeded 11 TiB of physical reads
+    without completing. Fresh extraction therefore carries configured-owner
+    identity through its existing row sort and emits owner entries from the
+    exact winner merge. The cold walk remains only for a newly configured,
+    missing, or corrupt index on an existing store. Weighed against a
+    delta-side-only split and chosen deliberately: this design is the precursor to the
     proposed gRPC surface, and consumers are expected once it lands — so the
     pre-provisioned stake/vote indexes and the first-build cost are priced
     and accepted rather than staged behind a later gate.
@@ -696,8 +700,8 @@ candidates ≈ ~1 GiB sequential → seconds warm, NVMe-bound cold — bounded b
 the owner's footprint, not the ~531 GiB store. dataSize-only ≈ index-read
 speed. Selective memcmp collapses output, not scan.
 
-Semantics to pin against the Agave 4.2.1 fork at implementation (designed
-here, verified there): filter count/length limits (expected 4 / 256 B);
+Semantics pinned against the Agave 4.2.1 fork at implementation: at most four
+filters and at most 128 decoded memcmp bytes;
 AND-composition; `offset + bytes > data_len` → account **excludes** silently
 (agave parity); structurally malformed filter (offset/length overflow) →
 query **refused** before any I/O; memcmp encoding (base58/base64) at the
@@ -758,7 +762,8 @@ message Memcmp {
 
 message DataSlice {
   uint64 offset = 1;
-  uint64 length = 2;               // offset+length > data_len => REFUSED
+  uint64 length = 2;               // Agave truncates at data end; an offset
+                                   // at/beyond data_len returns empty data
 }
 
 enum AccountSource {               // diagnostic provenance only
@@ -794,11 +799,9 @@ service BmQuery {
 //   UNINDEXED_OWNER      — not in stake/vote ∪ --gpa-index; hint: add flag,
 //                          restart; converge log then reports entry counts
 //   FILTER_LIMIT         — too many filters / memcmp bytes too long
-//   SLICE_OUT_OF_RANGE   — data_slice beyond an account's data_len
 //   STALE_STORE          — slot lag or last-commit age exceeds binding policy
-// All refusals occur before any data I/O except SLICE_OUT_OF_RANGE, which is
-// detected per-candidate against that account's header and aborts the stream
-// fail-loud (agave errors the whole query — parity to verify at impl).
+// Filter and admission refusals occur before account-data I/O; STALE_STORE may
+// also abort between streamed batches under the freshness contract.
 ```
 
 Design notes:
@@ -1076,8 +1079,8 @@ the same store and checkpoint. When the old walk is finally deleted
    included from the delta half; no double emission for a pubkey present in
    both halves.
 9. **Filters:** memcmp/dataSize/dataSlice semantics on both record formats,
-   including offset-at-end truncation → loud error; filter-order early exit;
-   dataSlice-is-projection (filters see full data).
+   including Agave's truncation/empty result for out-of-range slices;
+   filter-order early exit; dataSlice-is-projection (filters see full data).
 10. **Refusal contract:** unindexed owner refused with remediation hint;
     structurally malformed filter refused pre-I/O; stream restart-from-
     scratch after mid-stream `STALE_STORE` abort.
@@ -1122,9 +1125,10 @@ order.
    at open and rewritten on the
    flush path) so stage B needs zero store changes (§7).
 4. `lib/store/src/owner_index.rs` (new) — base-side format (§6, 132-B
-   header incl. `owner` + `store_id`), writer, validator, single-pass
-   builder; `meta/store_id` stamping at first open under the exclusive
-   lock; exports via `lib.rs`.
+   header incl. `owner` + `store_id`), streaming snapshot writer, validator,
+   and fallback builder; snapshot extraction tags transient rows and emits
+   owner entries from the exact winner merge; `meta/store_id` stamping under
+   the exclusive lock; exports via `lib.rs`.
 5. `bin/bm/src/cli.rs` — `--gpa-index` flag + parse tests.
 6. `bin/bm/src/main.rs` — desired-set construction; new `open`; remap →
    converge → seeding ordering before driver/feed; fail-loud; disposition

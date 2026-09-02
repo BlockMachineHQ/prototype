@@ -297,6 +297,18 @@ pub fn write_bootstrap_meta(db_dir: &Path, bank_slot: Slot) -> Result<()> {
     Ok(())
 }
 
+/// Start a canonical owner index during snapshot bootstrap. The caller must
+/// append strictly pubkey-ascending entries and finish before publishing the
+/// bootstrap metadata.
+pub fn snapshot_owner_index_writer(
+    db_dir: &Path,
+    owner: Pubkey,
+    bootstrap_slot: Slot,
+    base_count: u64,
+) -> Result<owner_index::SnapshotOwnerIndexWriter> {
+    owner_index::SnapshotOwnerIndexWriter::create(db_dir, owner, bootstrap_slot, base_count)
+}
+
 pub struct AccountsStore {
     dir: PathBuf,
     base: Option<Base>,

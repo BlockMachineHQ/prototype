@@ -1177,11 +1177,11 @@ fn run_leg(
     reference: Option<&LegReport>,
     exec_threads: usize,
 ) -> LegReport {
-    let probe = bm_snapshot::open_store(extract_dir)
+    let owners = [solana_sdk_ids::stake::id(), solana_sdk_ids::vote::id()];
+    let probe = bm_snapshot::open_store(extract_dir, &owners)
         .unwrap()
         .expect("fixture store must be reusable");
     drop(probe);
-    let owners = [solana_sdk_ids::stake::id(), solana_sdk_ids::vote::id()];
     let store = AccountsStore::open(&extract_dir.join("db"), &owners).unwrap();
     store.converge_owner_indexes(&owners).unwrap();
     let store = Arc::new(store);
@@ -2025,7 +2025,8 @@ fn boundary_replay_restart_with_governor(dynamic: bool) {
     // epoch-artifact sections, and content-addressed artifacts for BOTH
     // generated leader-schedule epochs (3 and 4).
     for dir in [dir_a.path(), dir_b.path()] {
-        let store = bm_snapshot::open_store(dir)
+        let owners = [solana_sdk_ids::stake::id(), solana_sdk_ids::vote::id()];
+        let store = bm_snapshot::open_store(dir, &owners)
             .unwrap()
             .expect("clean fixture checkpoint must be reusable");
         assert_eq!(store.bank_slot(), LAST_SLOT);
