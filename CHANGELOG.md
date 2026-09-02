@@ -57,6 +57,18 @@ commit can be pinned.
   with `PATH` fixed for the non-interactive shell (`~/.cargo/bin`) and
   output teed to `~/observer/leg5.log`; bootstrap healthy, snapshot fetch
   under way.
+- **Landed sibling FEC recovery** (Phase 1 remainder, P0-10): sibling
+  versions now carry their own per-erasure-set `FecBatch` state — data and
+  coding shreds of a conflicting version buffer into that version's set,
+  learn `num_data` from its coding headers/DATA_COMPLETE flag, and trigger
+  the same unlocked Reed-Solomon decode as the primary when the set becomes
+  recoverable. A holed conflicting version completes from its own coding
+  and can rescue a stalled primary through the existing P0-7 promotion;
+  recovered shreds are root-validated against the version tag (a foreign-
+  root reconstruction is skipped loudly); coding-byte retention accounting
+  releases when buffers resolve. 2 new window tests (recovery-completes-
+  promotes-serves; sub-recoverable sibling coding is inert and the primary
+  recovers only from its own pieces). bm-shred 73 tests, full gate green.
 
 ## 2026-09-02 (session 3)
 

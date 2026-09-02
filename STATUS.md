@@ -180,7 +180,7 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | P0-7 | Partial | The poisoned-boundary strand is fixed on `v0.1-spec-replay` (`c97debd`): a conflicting version that completes over a stalled primary is promoted, so a short/poisoned `last_index` can no longer strand the slot. Head-sharing later-set versions stay retained-but-incomplete until Phase 2; the slice is not yet soaked. |
 | P0-8 | Fixed | Destructive shred cleanup is confined to an owned, protected window child. |
 | P0-9 | Partial | Major fatal/feed/flush paths are supervised, but not every mandatory receiver, prefilter, sigverify, decode, feed, tip, vote-listener, repair, and flush worker reports typed termination. |
-| P0-10 | Partial | Slot-only identity cannot represent conflicting block/FEC versions. Per-version identity (per-FEC-set merkle roots) and bounded sibling retention landed on `v0.1-spec-replay` (`c97debd`, unsoaked); repair-selection identity and HSF-coupled duplicate handling remain. The invalid-entry fatal is still unclassified. |
+| P0-10 | Partial | Slot-only identity cannot represent conflicting block/FEC versions. Per-version identity (per-FEC-set merkle roots), bounded sibling retention, sibling FEC recovery, and repair exclusion off the latch onto duplicate-confirmed popularity landed on `v0.1-spec-replay` (`c97debd` + 2026-09-02/03 slices, unsoaked); repair-selection identity and HSF-coupled duplicate handling remain. The invalid-entry fatal is still unclassified. |
 | ALT | Open | A transaction can fail fatally because an address lookup table is absent or inactive. Evidence capture is landed; root cause and causal fix are open. |
 | SLOT-TIME | Validated | Historical 350/300/250/200 ms behavior exact-matched current mainnet across a sustained fresh run and same-store restart. |
 | STOP | Fixed | The supported D1 stop wrapper signals bm directly and verified exit-zero checkpoint publication on the 2026-08-23 resumed leg. |
@@ -330,18 +330,24 @@ revisions; they do not make D1 an active runtime host.
   strict pinned-observer matched window blocked by the sahil-class
   fresh-snapshot OOM above.
 - [ ] Execute Phase 1 (block identity and multi-version survival) on the
-   current 52%-gate runtime (2026-08-31 sequencing decision). Core landed
-   2026-09-01 at `c97debd`: per-FEC-set merkle-root identity through
-   parse/window/completion, bounded sibling retention replacing the
-   first-wins drop (data and coding), stalled-primary promotion (P0-7
-   core), and the root-aware feed policy (sibling evidence instead of the
-   ambiguous-parent fatal; one-version-two-parents corruption still
-   halts). Blocker-4 feed-completion fix landed and canary-accepted at
-   `db3ae38` (2026-09-02). Recorded remainder: dead/skip determination
-   and repair exclusion off the 52% latch onto duplicate-confirmed and
-   popularity evidence (needs vendored HSF state), sibling FEC recovery
-   and head-sharing versions, and the A1 fresh-snapshot soak (running on
-   `6b4e5dd` since 2026-09-02).
+    current 52%-gate runtime (2026-08-31 sequencing decision). Core landed
+    2026-09-01 at `c97debd`: per-FEC-set merkle-root identity through
+    parse/window/completion, bounded sibling retention replacing the
+    first-wins drop (data and coding), stalled-primary promotion (P0-7
+    core), and the root-aware feed policy (sibling evidence instead of the
+    ambiguous-parent fatal; one-version-two-parents corruption still
+    halts). Blocker-4 feed-completion fix landed and canary-accepted at
+    `db3ae38` (2026-09-02). 2026-09-02/03 remainder landings: repair
+    exclusion moved off the 52% latch onto duplicate-confirmed popularity
+    evidence (live `stake_voted_subtree >= DUPLICATE_THRESHOLD`), sibling
+    versions gained their own per-set Reed-Solomon recovery (a holed
+    conflicting version completes from its own coding and can rescue a
+    stalled primary), `tower_vote_state` vendored verbatim, and
+    `cost_tracker` resolved as direct pinned-crate consumption.
+    Recorded remainder: HSF-coupled duplicate/dead-bank evidence and
+    repair-selection identity (with the Phase 3 vendored-HSF runtime
+    state), head-sharing later-set versions (Phase 2), and the A1
+    fresh-snapshot soak (running on `6b4e5dd` since 2026-09-02).
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies

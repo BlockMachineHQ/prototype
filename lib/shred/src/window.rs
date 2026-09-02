@@ -107,8 +107,11 @@ pub struct SiblingStats {
 
 /// Whether recording an incoming shred actually changed window state — drives
 /// whether `insert_payload` bothers to attempt FEC recovery + a completion check.
+/// `NewSibling` carries the conflicting version's set root so the insert path
+/// can attempt the sibling's own per-set recovery.
 enum RecordStatus {
     New,
+    NewSibling(Hash),
     Duplicate,
     Ignored,
 }
@@ -294,8 +297,9 @@ struct SlotMeta {
 /// sibling that completes while the primary stalls is PROMOTED into the
 /// primary accumulation (the P0-7 trimming-strand fix — a short/poisoned
 /// primary boundary can no longer strand the slot forever). Coding shreds
-/// are retained for evidence but do not drive Reed-Solomon recovery of
-/// siblings in this cut.
+/// drive the same per-set Reed-Solomon recovery as the primary path, so a
+/// partially-received sibling can complete on its own; recovered data
+/// shreds enter the sibling's payload set identically to received ones.
 #[derive(Debug)]
 struct SiblingVersion {
     /// Root of the FEC set where divergence was first observed — the
@@ -309,8 +313,11 @@ struct SiblingVersion {
     /// Data payloads, arrival order. RAM-only and byte-bounded.
     payloads: Vec<Vec<u8>>,
     bytes: u64,
-    /// Coding payloads retained for evidence (no sibling recovery here).
-    coding: Vec<Vec<u8>>,
+    /// Per-erasure-set recovery state (data + coding buffered per set until
+    /// resolved). Coding payload bytes are counted in `coding_bytes` while
+    /// buffered; on resolve the buffer leaves the structure and the gauge
+    /// is released with it.
+    batches: BTreeMap<u32, FecBatch>,
     coding_bytes: u64,
     completed: bool,
 }
@@ -320,7 +327,8 @@ impl SiblingVersion {
         match self.last_index {
             // A sibling must own its full head (index 0) — a version that
             // only diverges in later sets shares its head bytes with the
-            // primary and stays retained-but-incomplete in this cut.
+            // primary and stays retained-but-incomplete until Phase 2
+            // head-sharing.
             Some(last_index) => {
                 self.received.contains(&0) && u64::from(self.consumed) == u64::from(last_index) + 1
             }
@@ -549,25 +557,59 @@ impl ShredWindow {
         // racing inserter can't take it twice), run the Reed-Solomon decode
         // OUTSIDE the mutex, then re-lock to store the reconstructed shreds and
         // decide completion. The common no-recovery path is one lock section,
-        // exactly as before.
-        let (slot, fec_set_index, buffered) = {
+        // exactly as before. Sibling (conflicting-version) sets follow the same
+        // discipline against their OWN version's batch — never the primary's.
+        enum RecoveryWork {
+            None,
+            Primary { buffered: Vec<Vec<u8>> },
+            Sibling { root: Hash, buffered: Vec<Vec<u8>> },
+        }
+        let (slot, fec_set_index, work) = {
             let mut inner = self.inner.lock().unwrap();
             let (slot, fec_set_index, status) = inner.record_payload(payload)?;
             match status {
                 RecordStatus::Duplicate => return Ok(InsertResult::Duplicate),
                 RecordStatus::Ignored => return Ok(InsertResult::Ignored),
-                RecordStatus::New => {}
-            }
-            match inner.take_recoverable(slot, fec_set_index) {
-                Some(buffered) => (slot, fec_set_index, buffered),
-                None => return inner.finish_insert(slot),
+                RecordStatus::NewSibling(root) => {
+                    let work = match inner.take_sibling_recoverable(slot, root, fec_set_index) {
+                        Some(buffered) => RecoveryWork::Sibling { root, buffered },
+                        None => RecoveryWork::None,
+                    };
+                    (slot, fec_set_index, work)
+                }
+                RecordStatus::New => {
+                    let work = match inner.take_recoverable(slot, fec_set_index) {
+                        Some(buffered) => RecoveryWork::Primary { buffered },
+                        None => RecoveryWork::None,
+                    };
+                    (slot, fec_set_index, work)
+                }
             }
         };
 
-        let recovered = recover_data_payloads(buffered, &self.rs_cache, slot, fec_set_index);
-        let mut inner = self.inner.lock().unwrap();
-        inner.record_recovered(slot, fec_set_index, recovered)?;
-        inner.finish_insert(slot)
+        // Reed-Solomon decode with NO window lock; then re-lock and fold the
+        // reconstructed data shreds back into whichever version's set produced
+        // the recovery.
+        match work {
+            RecoveryWork::None => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.finish_insert(slot)
+            }
+            RecoveryWork::Primary { buffered } => {
+                let recovered =
+                    recover_data_payloads(buffered, &self.rs_cache, slot, fec_set_index);
+                let mut inner = self.inner.lock().unwrap();
+                inner.record_recovered(slot, fec_set_index, recovered)?;
+                inner.finish_insert(slot)
+            }
+            RecoveryWork::Sibling { root, buffered } => {
+                let recovered =
+                    recover_data_payloads(buffered, &self.rs_cache, slot, fec_set_index);
+                let mut inner = self.inner.lock().unwrap();
+                inner.record_sibling_recovered(slot, root, fec_set_index, recovered)?;
+                inner.finish_insert(slot)
+            }
+        }
     }
 
     pub fn take_slot(&self, slot: Slot) -> Result<Option<(Slot, Vec<Entry>)>> {
@@ -991,7 +1033,7 @@ impl WindowInner {
                 None => meta.last_index.is_some_and(|last| index >= last),
             };
             if divergent {
-                return self.record_sibling_data(slot, root, index, flags, payload);
+                return self.record_sibling_data(slot, root, index, fec_set_index, flags, payload);
             }
         }
         let parent_slot = parse_parent_slot(payload, slot)?;
@@ -1117,7 +1159,7 @@ impl WindowInner {
                 .get(&fec_set_index)
                 .is_some_and(|&existing| existing != root)
         {
-            return self.record_sibling_coding(slot, root, index, payload);
+            return self.record_sibling_coding(slot, root, index, fec_set_index, payload);
         }
         let num_data = coding_num_data(payload);
         if self.slots.get(&slot).is_some_and(SlotMeta::is_complete) {
@@ -1143,14 +1185,17 @@ impl WindowInner {
 
     /// Retain a conflicting-version DATA shred in its sibling bucket. No
     /// first-wins drop, no primary pollution; bounded with counted evictions.
-    /// A sibling that completes while the primary never does is PROMOTED into
-    /// the primary accumulation (P0-7); a sibling completing under a complete
-    /// primary surfaces via the completion counters as fork evidence.
+    /// Data payloads feed the sibling's own per-set recovery batches exactly
+    /// like the primary path. A sibling that completes while the primary never
+    /// does is PROMOTED into the primary accumulation (P0-7); a sibling
+    /// completing under a complete primary surfaces via the completion
+    /// counters as fork evidence.
     fn record_sibling_data(
         &mut self,
         slot: Slot,
         root: Hash,
         index: u32,
+        fec_set_index: u32,
         flags: ShredFlags,
         payload: &[u8],
     ) -> Result<RecordStatus> {
@@ -1169,7 +1214,7 @@ impl WindowInner {
                     completed_data_indexes: BTreeSet::new(),
                     payloads: Vec::new(),
                     bytes: 0,
-                    coding: Vec::new(),
+                    batches: BTreeMap::new(),
                     coding_bytes: 0,
                     completed: false,
                 });
@@ -1205,7 +1250,7 @@ impl WindowInner {
                 completed_data_indexes: BTreeSet::new(),
                 payloads: Vec::new(),
                 bytes: 0,
-                coding: Vec::new(),
+                batches: BTreeMap::new(),
                 coding_bytes: 0,
                 completed: false,
             });
@@ -1245,8 +1290,21 @@ impl WindowInner {
                         sibling.consumed += 1;
                     }
                 }
+                // Feed the sibling's own per-set recovery batch (same
+                // discipline as the primary: buffer while unresolved, learn
+                // the set's data count from the DATA_COMPLETE shred).
+                let batch = sibling.batches.entry(fec_set_index).or_default();
+                if !batch.resolved {
+                    batch.data_count = batch.data_count.saturating_add(1);
+                    batch.buffered.push(payload.to_vec());
+                    if flags.contains(ShredFlags::DATA_COMPLETE_SHRED) {
+                        batch.num_data =
+                            Some(index.saturating_sub(fec_set_index).saturating_add(1));
+                    }
+                }
                 if sibling.is_complete() {
                     sibling.completed = true;
+                    resolve_all_sibling_batches(sibling);
                     Step::Completed
                 } else {
                     Step::Recorded
@@ -1262,30 +1320,38 @@ impl WindowInner {
             Step::Recorded => {
                 self.sibling_bytes = self.sibling_bytes.saturating_add(added);
                 self.sibling_shreds = self.sibling_shreds.saturating_add(1);
-                return Ok(RecordStatus::New);
+                return Ok(RecordStatus::NewSibling(root));
             }
             Step::Completed => {}
         }
         self.sibling_bytes = self.sibling_bytes.saturating_add(added);
         self.sibling_shreds = self.sibling_shreds.saturating_add(1);
+        self.complete_sibling(slot, root)?;
+        Ok(RecordStatus::NewSibling(root))
+    }
+
+    /// The tail of a sibling completion: counters, then promotion if (and
+    /// only if) the primary never completed — a complete primary keeps the
+    /// replay contract (first-completed version wins on the single-fork
+    /// runtime) and the sibling stays as completion evidence.
+    fn complete_sibling(&mut self, slot: Slot, root: Hash) -> Result<()> {
         self.sibling_completions = self.sibling_completions.saturating_add(1);
-        // Promotion only rescues a stalled primary; a complete primary keeps
-        // the replay contract (first-completed version wins on the single-
-        // fork runtime) and the sibling stays as completion evidence.
         let primary_stalled = !self.slots.get(&slot).is_some_and(SlotMeta::is_complete);
         if primary_stalled {
             self.promote_sibling(slot, root)?;
         }
-        Ok(RecordStatus::New)
+        Ok(())
     }
 
-    /// Retain a conflicting-version coding shred (evidence only in this cut —
-    /// sibling versions do not drive Reed-Solomon recovery).
+    /// Retain a conflicting-version coding shred: buffered into that
+    /// version's OWN per-set recovery batch (mixing versions into one
+    /// Reed-Solomon decode corrupts recovery), never the primary's.
     fn record_sibling_coding(
         &mut self,
         slot: Slot,
         root: Hash,
         _index: u32,
+        fec_set_index: u32,
         payload: &[u8],
     ) -> Result<RecordStatus> {
         let added = payload.len() as u64;
@@ -1308,7 +1374,7 @@ impl WindowInner {
                     completed_data_indexes: BTreeSet::new(),
                     payloads: Vec::new(),
                     bytes: 0,
-                    coding: Vec::new(),
+                    batches: BTreeMap::new(),
                     coding_bytes: 0,
                     completed: false,
                 });
@@ -1332,18 +1398,37 @@ impl WindowInner {
                 .iter_mut()
                 .find(|s| s.root == root)
                 .expect("sibling present above");
-            if sibling.bytes + sibling.coding_bytes + added > cap {
+            if sibling.completed {
+                // Evidence-only retention after completion (counted, never
+                // buffered — the version already assembled).
+                if sibling.bytes + sibling.coding_bytes + added > cap {
+                    false
+                } else {
+                    sibling.coding_bytes += added;
+                    true
+                }
+            } else if sibling.bytes + sibling.coding_bytes + added > cap {
                 false
             } else {
-                sibling.coding.push(payload.to_vec());
-                sibling.coding_bytes += added;
+                let num_data = coding_num_data(payload);
+                let batch = sibling.batches.entry(fec_set_index).or_default();
+                if !batch.resolved {
+                    batch.coding_indexes.insert(_index);
+                    if batch.num_data.is_none() {
+                        batch.num_data = num_data;
+                    }
+                    batch.buffered.push(payload.to_vec());
+                    sibling.coding_bytes += added;
+                }
+                // A resolved batch keeps the coding shred counted as evidence
+                // without re-growing a buffer.
                 true
             }
         };
         if accepted {
             self.sibling_bytes = self.sibling_bytes.saturating_add(added);
             self.sibling_shreds = self.sibling_shreds.saturating_add(1);
-            Ok(RecordStatus::New)
+            Ok(RecordStatus::NewSibling(root))
         } else {
             self.sibling_drops = self.sibling_drops.saturating_add(1);
             Ok(RecordStatus::Ignored)
@@ -1490,6 +1575,9 @@ impl WindowInner {
             match self.record_data(slot, index, fec, flags, payload) {
                 Ok(RecordStatus::New) => count += 1,
                 Ok(RecordStatus::Duplicate | RecordStatus::Ignored) => {}
+                // A shred reconstructed from the primary's own set cannot be
+                // a conflicting version; treat any such routing as inert.
+                Ok(RecordStatus::NewSibling(_)) => {}
                 Err(WindowError::Io(error)) => return Err(WindowError::Io(error)),
                 Err(error) => {
                     // Agave reinserts recovered data through the same admission
@@ -1508,6 +1596,183 @@ impl WindowInner {
                 recovered = count,
                 "FEC recovered data shreds"
             );
+        }
+        Ok(())
+    }
+
+    /// Sibling analogue of [`Self::take_recoverable`]: if the conflicting
+    /// version's erasure set became recoverable-and-missing-data, mark it
+    /// resolved (a racing inserter sees resolved and skips), release the
+    /// coding payload bytes that leave the structure with the buffer, and
+    /// hand the buffered payloads out for an UNLOCKED Reed-Solomon decode.
+    /// The caller re-locks and feeds the result to
+    /// [`Self::record_sibling_recovered`].
+    fn take_sibling_recoverable(
+        &mut self,
+        slot: Slot,
+        root: Hash,
+        fec_set_index: u32,
+    ) -> Option<Vec<Vec<u8>>> {
+        enum Decision {
+            Skip,
+            NothingToRecover,
+            NotYetRecoverable,
+            Take,
+        }
+        // Decide on immutable reads first so the coding-byte release can
+        // mutate the sibling after the batch borrow ends.
+        let decision = {
+            let meta = self.slots.get(&slot)?;
+            let sibling = meta.siblings.iter().find(|s| s.root == root)?;
+            if sibling.completed {
+                return None;
+            }
+            let batch = sibling.batches.get(&fec_set_index)?;
+            if batch.resolved {
+                Decision::Skip
+            } else {
+                match batch.num_data {
+                    None => Decision::Skip,
+                    Some(num_data) if batch.data_count >= num_data => Decision::NothingToRecover,
+                    Some(num_data)
+                        if batch.data_count + batch.coding_indexes.len() as u32 >= num_data =>
+                    {
+                        Decision::Take
+                    }
+                    Some(_) => Decision::NotYetRecoverable,
+                }
+            }
+        };
+        match decision {
+            Decision::Skip | Decision::NotYetRecoverable => None,
+            Decision::NothingToRecover => {
+                let sibling = self
+                    .slots
+                    .get_mut(&slot)?
+                    .siblings
+                    .iter_mut()
+                    .find(|s| s.root == root)?;
+                let batch = sibling.batches.get_mut(&fec_set_index)?;
+                let freed = coding_bytes_in(&batch.buffered);
+                batch.resolved = true;
+                batch.buffered = Vec::new();
+                sibling.coding_bytes = sibling.coding_bytes.saturating_sub(freed);
+                None
+            }
+            Decision::Take => {
+                let sibling = self
+                    .slots
+                    .get_mut(&slot)?
+                    .siblings
+                    .iter_mut()
+                    .find(|s| s.root == root)?;
+                let batch = sibling.batches.get_mut(&fec_set_index)?;
+                let freed = coding_bytes_in(&batch.buffered);
+                batch.resolved = true;
+                sibling.coding_bytes = sibling.coding_bytes.saturating_sub(freed);
+                Some(std::mem::take(&mut batch.buffered))
+            }
+        }
+    }
+
+    /// Store data shreds reconstructed by an unlocked sibling-set FEC
+    /// recovery into that version's payload set, identically to received
+    /// data. Race tolerance mirrors [`Self::record_recovered`]: a
+    /// concurrently evicted or promoted sibling, or a version that completed
+    /// by received data while the decode ran, drops the reconstruction. A
+    /// reconstruction that does not reproduce the sibling's own set root is
+    /// corrupt evidence and is skipped loudly — Reed-Solomon over one
+    /// version's inputs must yield that version only.
+    fn record_sibling_recovered(
+        &mut self,
+        slot: Slot,
+        root: Hash,
+        fec_set_index: u32,
+        recovered: Vec<Vec<u8>>,
+    ) -> Result<()> {
+        if slot <= self.root {
+            return Ok(());
+        }
+        let mut added = 0u64;
+        let mut shreds = 0u64;
+        let mut completed_now = false;
+        {
+            let Some(meta) = self.slots.get_mut(&slot) else {
+                return Ok(());
+            };
+            let Some(sibling) = meta.siblings.iter_mut().find(|s| s.root == root) else {
+                return Ok(()); // evicted or promoted while the decode ran
+            };
+            if sibling.completed {
+                return Ok(());
+            }
+            for payload in &recovered {
+                if layout::get_slot(payload) != Some(slot) {
+                    continue;
+                }
+                let Some(index) = layout::get_index(payload) else {
+                    continue;
+                };
+                let Some(fec) = layout::get_fec_set_index(payload) else {
+                    continue;
+                };
+                if fec != fec_set_index {
+                    continue;
+                }
+                let Ok(flags) = layout::get_flags(payload) else {
+                    continue; // recovered shred should be data; skip anything else
+                };
+                if layout::get_merkle_root(payload) != Some(root) {
+                    tracing::debug!(
+                        slot,
+                        fec_set_index,
+                        "sibling FEC recovery produced a foreign-root shred"
+                    );
+                    continue;
+                }
+                if sibling.received.contains(&index) {
+                    continue;
+                }
+                sibling.parent_slot = sibling
+                    .parent_slot
+                    .or(parse_parent_slot(payload, slot).ok());
+                sibling.received.insert(index);
+                sibling.payloads.push(payload.clone());
+                sibling.bytes += payload.len() as u64;
+                added += payload.len() as u64;
+                shreds += 1;
+                if flags.contains(ShredFlags::DATA_COMPLETE_SHRED) {
+                    sibling.completed_data_indexes.insert(index);
+                }
+                if flags.contains(ShredFlags::LAST_SHRED_IN_SLOT) && sibling.last_index.is_none() {
+                    sibling.last_index = Some(index);
+                }
+                if index == sibling.consumed {
+                    sibling.consumed += 1;
+                    while sibling.received.contains(&sibling.consumed) {
+                        sibling.consumed += 1;
+                    }
+                }
+            }
+            if sibling.is_complete() && !sibling.completed {
+                sibling.completed = true;
+                completed_now = true;
+                resolve_all_sibling_batches(sibling);
+            }
+        }
+        if added > 0 {
+            self.sibling_bytes = self.sibling_bytes.saturating_add(added);
+            self.sibling_shreds = self.sibling_shreds.saturating_add(shreds);
+            self.recovered_shreds = self.recovered_shreds.saturating_add(shreds);
+            tracing::debug!(
+                slot,
+                fec_set_index,
+                recovered = shreds,
+                "sibling FEC recovered"
+            );
+        }
+        if completed_now {
+            self.complete_sibling(slot, root)?;
         }
         Ok(())
     }
@@ -1724,6 +1989,36 @@ fn recover_data_payloads(
             Vec::new()
         }
     }
+}
+
+/// Sum of the CODING payload bytes inside a sibling batch buffer — the bytes
+/// that leave the retention structure when the buffer is taken for decode or
+/// freed on resolve. (Data payload bytes in the buffer are copies of shreds
+/// already counted in `SiblingVersion::bytes` via `payloads`, so only coding
+/// bytes release from the `coding_bytes` gauge.) Coding shreds are exactly
+/// the payloads whose flags byte does not decode (`get_flags` errors with
+/// `InvalidShredType` for them).
+fn coding_bytes_in(buffered: &[Vec<u8>]) -> u64 {
+    buffered
+        .iter()
+        .filter(|p| matches!(layout::get_flags(p), Err(ShredError::InvalidShredType)))
+        .map(|p| p.len() as u64)
+        .sum()
+}
+
+/// Resolve (free) every recovery batch of a completed sibling: the version
+/// assembled, so the buffers are dead weight. Coding payload bytes leave
+/// with their buffers and release from the gauge.
+fn resolve_all_sibling_batches(sibling: &mut SiblingVersion) {
+    let mut freed = 0u64;
+    for batch in sibling.batches.values_mut() {
+        if !batch.resolved {
+            batch.resolved = true;
+            freed += coding_bytes_in(&batch.buffered);
+            batch.buffered = Vec::new();
+        }
+    }
+    sibling.coding_bytes = sibling.coding_bytes.saturating_sub(freed);
 }
 
 fn parse_parent_slot(payload: &[u8], slot: Slot) -> Result<Slot> {
@@ -2231,6 +2526,140 @@ mod tests {
         };
         assert_eq!(completion_root, a_root);
         let (_, decoded) = window.take_slot(30).unwrap().unwrap();
+        assert_eq!(decoded, a_entries);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sibling_fec_recovery_completes_promotes_and_serves_the_version() {
+        // P0-10 remainder: a conflicting version missing one of its data
+        // shreds reconstructs it from its OWN coding shreds (per-version
+        // Reed-Solomon), completes, and — the primary being stalled — is
+        // promoted so `take_slot` serves that version's entries.
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let (a_data, _, _) = build_version(20, 19, 100, Hash::new_unique());
+        let (b_data, b_coding, b_entries) = build_version(20, 19, 200, Hash::new_unique());
+        assert!(
+            !b_coding.is_empty(),
+            "test needs the sibling version's coding shreds"
+        );
+        let b_root = layout::get_merkle_root(b_data[0].payload()).unwrap();
+
+        // Poisoned primary: every A shred except one middle hole (LAST
+        // established, boundary unfillable) — the P0-7 stall shape.
+        let drop_a = a_data.len() / 2;
+        for (i, shred) in a_data.iter().enumerate() {
+            if i != drop_a {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+        }
+        assert!(
+            !window
+                .inner
+                .lock()
+                .unwrap()
+                .slots
+                .get(&20)
+                .unwrap()
+                .is_complete()
+        );
+
+        // The conflicting version arrives missing one middle data shred:
+        // data alone can never complete it.
+        let drop_b = b_data.len() / 2;
+        let mut completion = None;
+        for (i, shred) in b_data.iter().enumerate() {
+            if i == drop_b {
+                continue;
+            }
+            if let InsertResult::Completed(c) = window.insert_payload(shred.payload()).unwrap() {
+                completion = Some(c);
+            }
+        }
+        assert!(completion.is_none(), "holed sibling must not complete");
+
+        // Its coding shreds arrive: the set becomes recoverable, the missing
+        // data shred is reconstructed into the sibling's own payload set, the
+        // version completes, and the stalled primary is rescued by promotion.
+        for shred in &b_coding {
+            if let InsertResult::Completed(c) = window.insert_payload(shred.payload()).unwrap() {
+                completion = Some(c);
+            }
+        }
+        let completion = completion.expect("sibling completes via its own FEC recovery");
+        assert_eq!(
+            completion,
+            SlotComplete {
+                slot: 20,
+                parent_slot: 19,
+                merkle_root: b_root,
+            }
+        );
+        assert!(window.recovered_total() >= 1);
+        let stats = window.sibling_stats();
+        assert_eq!(stats.completions, 1);
+        assert_eq!(stats.promotions, 1);
+
+        let (parent, decoded) = window.take_slot(20).unwrap().unwrap();
+        assert_eq!(parent, 19);
+        assert_eq!(decoded, b_entries);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sibling_coding_never_recovers_the_primary_and_vice_versa() {
+        // Version isolation in recovery: a below-recoverable dose of the
+        // conflicting version's coding shreds is inert evidence (that decode
+        // would corrupt the primary), and the primary's own coding still
+        // recovers the primary afterwards. (A full sibling recovery CAN
+        // complete the conflicting version and rescue a stalled primary —
+        // the sibling_fec_recovery test above proves that path serves
+        // exactly the sibling's bytes; this test pins the no-mixing floor.)
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 39).unwrap();
+        let (a_data, a_coding, a_entries) = build_version(40, 39, 100, Hash::new_unique());
+        let (_, b_coding, _) = build_version(40, 39, 200, Hash::new_unique());
+        assert!(!a_coding.is_empty() && !b_coding.is_empty());
+
+        // Primary: every A data shred except one middle hole.
+        let drop_a = a_data.len() / 2;
+        for (i, shred) in a_data.iter().enumerate() {
+            if i != drop_a {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+        }
+        // ONE of B's coding shreds: with no B data retained, data_count 0 +
+        // 1 coding is below any erasure threshold, so nothing recovers, the
+        // sibling stays inert evidence, and the primary is untouched.
+        assert!(matches!(
+            window.insert_payload(b_coding[0].payload()).unwrap(),
+            InsertResult::Inserted
+        ));
+        assert!(
+            !window
+                .inner
+                .lock()
+                .unwrap()
+                .slots
+                .get(&40)
+                .unwrap()
+                .is_complete()
+        );
+
+        // A's own coding then recovers A's hole and completes the primary.
+        let mut completion = None;
+        for shred in &a_coding {
+            if let InsertResult::Completed(c) = window.insert_payload(shred.payload()).unwrap() {
+                completion = Some(c);
+            }
+        }
+        let completion = completion.expect("primary recovers from its own coding");
+        assert_eq!(
+            completion.merkle_root,
+            layout::get_merkle_root(a_data[0].payload()).unwrap()
+        );
+        let (_, decoded) = window.take_slot(40).unwrap().unwrap();
         assert_eq!(decoded, a_entries);
         fs::remove_dir_all(dir).unwrap();
     }
