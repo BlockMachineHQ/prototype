@@ -81,7 +81,18 @@ revision.
 
 - the Tower switch/lockout/vote-threshold checks themselves (`Tower` in
   `core/src/consensus.rs`; `tower_vote_state.rs` above is only the vote
-  stack — Phase 3 processed selection),
+  stack — Phase 3 processed selection). Scoping 2026-09-03: the pure leaf
+  set is `is_recent`/`has_voted`/`is_locked_out(slot, ancestors)`
+  (consensus.rs:805-840, pure over `TowerVoteState` + an ancestor set),
+  `check_vote_stake_thresholds` (:1372-1456, depth/size thresholds), and
+  the switch-threshold computation around :1212/:1265
+  (`locked_out_stake / total_stake > SWITCH_FORK_THRESHOLD`, embedded in
+  the switch-proof generation path). Bank-coupled cut sites to document:
+  `new_from_bankforks`, `record_bank_vote(&Bank)`,
+  `last_voted_slot_in_bank`, `refresh_last_vote_timestamp`, Tower
+  save/restore (`TowerStorage`), and `reconcile_blockstore_roots_with_
+  external_source`. The propagation precondition is omitted per the
+  Phase 0 profile finding.
 - `core/src/consensus/progress_map.rs` (confirmation-relevant progress state;
   Bank-coupled),
 - `core/src/consensus/fork_choice.rs` (the `ForkChoice` trait itself),
