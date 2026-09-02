@@ -1,9 +1,9 @@
 # D1 GPA schema-v11 witness abort handoff
 
-**Date:** 2026-09-02  
-**Revision:** `58152bf` (`fix(snapshot): build owner indexes during merge`)  
-**Host:** `bm-eu-d1`  
-**Run path:** `/home/bm/bm/gpa-v11-stage-a`  
+**Date:** 2026-09-02
+**Revision:** `58152bf` (`fix(snapshot): build owner indexes during merge`)
+**Host:** `bm-eu-d1`
+**Run path:** `/home/bm/bm/gpa-v11-stage-a`
 **Process at handoff:** PID `4136723`
 
 ## Purpose
