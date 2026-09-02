@@ -10,6 +10,54 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-09-02 (session 4)
+
+- **Recorded the observer-bank execution decisions and opened the phase 2-6
+  work line** — operator accepted design review gates 3-5 (drop-vs-halt
+  taxonomy; retention caps 8,192 banks / 512 depth / 8 GiB delta-union /
+  15-min drain timeout, tunable on A1 evidence; root-cadence subscriptions),
+  authorized phases 2-6 with P1-canary→A1-rotation per landing, one-shot
+  52%-latch removal at Phase 3, and full P1/A1/sahil authorization; sahil
+  leg-5 restarted fresh by the operator (`./run-agave.sh`,
+  `--accounts-index-limit 25GB`, no cgroup caps; repeat-OOM fallback is
+  clear-cache + restart). Recorded in `STATUS.md` and the design doc's gate
+  list (open gates: 1, 2, 6).
+- **Vendored `tower_vote_state` verbatim** (`core/src/consensus/
+  tower_vote_state.rs` from pinned `3e51643`) into `bm-parity` with all 7
+  upstream tests passing unmodified; `solana-vote-program` moved from dev to
+  regular dependency (no lockfile identity change); `DEPENDENCIES.md` updated
+  with the cut and the cost_tracker scoping (needs block_cost_limits +
+  transaction_cost → usage_cost → cost_model; solana-metrics already pinned).
+- **Fixed a gate break from `9f95cc4`** — the stream crate's doc comment
+  started a line with `>2/3`, tripping new clippy `doc_lazy_continuation`
+  lints; reflowed. Gate green: 410 tests workspace-wide (first run had 3
+  transient DNS failures in entrypoint-resolution tests; clean re-run
+  passed).
+- **Moved repair exclusion off the 52% latch onto duplicate-confirmed
+  popularity evidence** (Phase 1 remainder slice) — `ForkChoice` gained
+  `duplicate_confirmed_chain_from_root()`/`duplicate_confirmed_child()`
+  (live `stake_voted_subtree >= (total_stake * DUPLICATE_THRESHOLD)` per
+  upstream `repair/repair_weight.rs:754-830`; `>=` vs the latch's strict
+  `>`; out-of-catalog epochs saturate to never-popular so no-stake-evidence
+  slots stay repairable), and repair now snapshots that popularity chain
+  instead of the latch chain for provably-skipped gap exclusion and probe
+  anchoring. Repair exclusion now tracks the live cluster view through
+  harvest outages that stall the latch and survives the Phase 3 latch
+  removal. bm-shred 71 tests green (3 new: live-vs-latch divergence, exact
+  52/100 `>=` boundary, dead-child/gap stepping); full gate green.
+- **Resolved `cost_tracker` vendoring as direct consumption** —
+  `solana-cost-model` (git-pinned to the same `3e51643` fork) already
+  exposes `cost_tracker`/`transaction_cost` behind `agave-unstable-api`,
+  now declared explicitly on the workspace entry instead of inherited via
+  feature unification (lockfile unchanged); Phase 2 wires per-bank
+  `CostTracker::try_add` admission from the crate directly. Recorded in
+  `lib/parity/DEPENDENCIES.md`.
+- **Relaunched sahil leg-5** after its first attempt died tmux-and-all (log
+  lost with the pane; script logs to stdout): relaunched in tmux `observer`
+  with `PATH` fixed for the non-interactive shell (`~/.cargo/bin`) and
+  output teed to `~/observer/leg5.log`; bootstrap healthy, snapshot fetch
+  under way.
+
 ## 2026-09-02 (session 3)
 
 - **Reconciled handoff documentation with live state** — corrected the false

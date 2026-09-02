@@ -12,13 +12,17 @@
 > defines for Phases 4-5 (exact-hash >2/3 `confirmed`, supermajority-root
 > `finalized`) landed additively on the 52%-gate runtime (`df8a7c4` /
 > `2d2e1c6`, [report](../reports/2026-09-02-cluster-commitments-landed.md));
-> SIMD-0392 landed (`21f4570`). The observer-bank runtime phases (2-6,
-> including Tower-selected `processed` and removal of the 52% latch) remain
-> unauthorized pending the operator gates below, and the strict
-> pinned-observer matched window is blocked by the fresh-snapshot OOM on the
-> sahil-class host. Current runtime behavior is defined by Rust code and
-> tests. Current targets, blockers, and acceptance gates remain in
-> [`STATUS.md`](../../STATUS.md).
+> SIMD-0392 landed (`21f4570`). On 2026-09-02 the operator authorized the
+> observer-bank runtime phases (2-6, including Tower-selected `processed` and
+> one-shot removal of the 52% latch at Phase 3 completion) and accepted review
+> gates 3-5 as designed; gates 1 (strict pinned-observer matched window),
+> 2 (post-09-05 ingress), and 6 (vendored cut) remain open — see
+> [`STATUS.md`](../../STATUS.md). The sahil observer reference was restarted
+> fresh by the operator 2026-09-02 (leg-5, `./run-agave.sh`, Agave's own
+> `--accounts-index-limit 25GB`; no cgroup caps; repeat-OOM fallback is
+> clearing page cache and restarting). Current runtime behavior is defined by
+> Rust code and tests. Current targets, blockers, and acceptance gates remain
+> in [`STATUS.md`](../../STATUS.md).
 >
 > **Reference source:** BlockMachineHQ Agave revision
 > `3e516432e5d4029c16ee88c59a9bda02e997cb5a`, which is upstream Agave
@@ -817,20 +821,31 @@ implementation: the rooted-only durable store with a RAM confirmed chain;
 block-identity work sequenced first and landed on the current runtime; and
 slot-keyed confirmed visibility matching pinned Agave. Phase 0 executed
 2026-08-31 through 2026-09-01 (harness, fixtures, corpus classification, and
-node-tier validation against the public reference); gate 1 below remains its
-open acceptance, with the strict pinned-observer matched window blocked by
-the sahil-class fresh-snapshot OOM.
+node-tier validation against the public reference).
 
-This proposal remains tentative until the operator separately accepts:
+On 2026-09-02 the operator accepted gates 3-5 as designed (drop-vs-halt
+taxonomy per this document; retention caps 8,192 banks / 512 branch depth /
+8 GiB delta-union and the 15-minute shutdown drain timeout, tunable on A1
+evidence; root-cadence subscriptions) and authorized phases 2-6 with P1
+canary then A1 rotation per accepted landing and one-shot 52%-latch removal
+at Phase 3 completion. The sahil observer reference was restarted fresh the
+same day (leg-5, `./run-agave.sh`, Agave's own `--accounts-index-limit
+25GB`; no cgroup caps; repeat-OOM fallback is clearing page cache and
+restarting).
+
+This proposal's remaining open gates:
 
 1. the deterministic observer profile after Phase 0 proves it against Agave,
    including the empirically vacuous propagation behavior and the two-tier
-   differential oracle;
+   differential oracle — algorithm tier green; the strict pinned-observer
+   matched window now rides on sahil leg-5;
 2. the post-2026-09-05 ingress source for fixture capture and live
    validation;
-3. the drop-versus-halt taxonomy and its evidence contract;
-4. the retention caps, the shutdown drain timeout, and total-process headroom
-   within the 64-GB-class planning envelope under a stalled root;
-5. the subscription cadence gate (root-default versus confirmed/processed
-   account streams); and
+3. ~~the drop-versus-halt taxonomy and its evidence contract~~ — accepted
+   2026-09-02;
+4. ~~the retention caps, the shutdown drain timeout, and total-process
+   headroom within the 64-GB-class planning envelope under a stalled
+   root~~ — accepted 2026-09-02 (design defaults, tunable on A1 evidence);
+5. ~~the subscription cadence gate (root-default versus confirmed/processed
+   account streams)~~ — accepted 2026-09-02 (root-cadence default); and
 6. the exact vendored source cut after compile-level dependency analysis.

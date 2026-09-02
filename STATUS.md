@@ -269,13 +269,26 @@ revisions; they do not make D1 an active runtime host.
   sequenced first on the current runtime, slot-keyed confirmed visibility
   matching pinned Agave, and failing terminal on a later root violation. The
   audit cleared the Agave citations, thresholds, and Phase 0 profile
-  viability; the recorded operator decisions and remaining review gates
+  viability; the recorded operator decisions and open review gates
   (post-09-05 ingress, drop-vs-halt taxonomy, retention caps, subscription
   cadence, vendored cut) live in the design document. On 2026-08-31 the
-  operator authorized Phase 0 execution; the observer-bank runtime phases
-  remain gated on Phase 0 acceptance and the open review gates, and current
-  bridge, fork-choice, persistence, and acceptance behavior is unchanged
-  until then.
+  operator authorized Phase 0 execution. On 2026-09-02 the operator
+  accepted review gates 3-5 as designed (drop-vs-halt taxonomy per the
+  design; retention caps 8,192 banks / 512 branch depth / 8 GiB
+  delta-union with a 15-minute shutdown drain timeout, tunable on A1
+  evidence; subscriptions stay root-cadence) and authorized the
+  observer-bank runtime phases 2-6 with: P1 canary then A1 rotation per
+  accepted landing, one-shot (big-bang) removal of the 52% latch when
+  Phase 3 completes, and full P1/A1/sahil host authorization for this
+  work. The sahil pinned-observer reference was restarted fresh by the
+  operator 2026-09-02 (leg-5, `./run-agave.sh`, Agave's own
+  `--accounts-index-limit 25GB`; no cgroup caps — on a repeat OOM the
+  fallback is clearing page cache and restarting the script). Open gates:
+  Phase 0 acceptance (strict pinned-observer matched window), post-09-05
+  ingress source (blocker 7), and the vendored source cut (gate 6, from
+  per-module compile-level dependency analysis). Current bridge,
+  fork-choice, persistence, and acceptance behavior is unchanged until
+  the Phase 2-6 landings.
 - [x] Execute Phase 0 of the
   [Agave observer-bank parity design](docs/design/agave-observer-bank-parity.md)
   (2026-08-31 operator decision): validate the
