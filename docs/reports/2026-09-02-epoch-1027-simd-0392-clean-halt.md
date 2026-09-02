@@ -83,19 +83,37 @@ set.
 
 Gate: 35 suites green, clippy `-D warnings`, both release builds.
 
-## Recovery plan
+## P1 acceptance (live crossing, 2026-09-02T12:05Z)
 
-1. P1 (test host): pull `21f4570`, `make gate`, resume the existing clean
-   checkpoint (no fresh snapshot — the transition itself must be crossed),
-   require the `443664000` boundary block to exact-match and continue
-   through all reward partitions with zero mismatch/fatal/drop.
-2. A1 (soak host): hold its `db3ae38` checkpoint and ~4h-at-tip soak
-   evidence; roll to the fixed revision only after P1 acceptance (the
-   48-hour acceptance clock restarts on the fixed line either way).
-3. Evidence for the crossing: boundary block exact match, per-partition
-   matches, and ideally a clean stop while rewards are Active + same-store
-   resume (the fixture covers this class locally; live confirmation where
-   the run allows).
+P1 resumed the halted checkpoint at `21f4570` (`resuming replay from
+persisted checkpoint (no re-extract) resume_slot=443663999`, manifest +
+delta stake cache restored, 1.41M stake accounts) and crossed the boundary
+immediately:
+
+```
+epoch boundary will activate pending features new_epoch=1027
+  boundary_slot=443664000 pending_features=[BY4JhHLahVzS9ynfDz4exzGPbVXhFmJvEyMWsXbDBqME]
+begin partitioned epoch rewards rewarded_epoch=1026 boundary_slot=443664000
+  stake_rewards=1151634 num_partitions=375
+  total_rewards=95352576969797 total_commissions=25568451622279
+```
+
+- The boundary block `443664000` and the full 375-partition distribution
+  window exact-matched the cluster oracle: through slot `443673516`,
+  9,000+ new matches with **zero mismatch, zero buffered drops, zero
+  fatal** (the distribution spans blocks `443664001..=443664375`, all
+  replayed well before the observation point).
+- The run continues catching up to tip (ETA ~2.4h) as the fixed-line
+  canary.
+
+## Remaining recovery
+
+- A1 rolls to `21f4570` and resumes its own clean `443663999` checkpoint
+  (same proven resume path), continuing the Phase 1 + commitments soak on
+  the fixed line.
+- Clean stop / same-store reopen coverage for the live boundary leg where
+  the run allows; the integrated fixture already covers the
+  Active-rewards restart class locally.
 
 ## Notes
 
