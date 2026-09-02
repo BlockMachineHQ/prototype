@@ -18,6 +18,15 @@ commit can be pinned.
   (`db3ae38`, 44,807 matched, ~4h at tip) exited zero with reusable
   checkpoints at `443663999` and no boundary mutation →
   [report](docs/reports/2026-09-02-epoch-1027-simd-0392-clean-halt.md).
+- **Accepted the epoch-1027 crossing live on P1** — checkpoint resume at
+  `443663999`, SIMD-0392 activated at the boundary, 1,151,634 stake reward
+  items over 375 partitions computed and distributed with zero mismatch,
+  drop, or fatal through and beyond the distribution window.
+- **Fixed an oracle-checkpoint version break (`6b4e5dd`)** — `df8a7c4`
+  changed the checkpoint-embedded `SlotConfirm` layout while the version
+  stayed 2, making `db3ae38`-era checkpoints undecodable (hit live resuming
+  A1; store went dirty → fresh relaunch). v3 now names the current layout;
+  the bump discipline is documented on the constant.
 - **Landed the SIMD-0392 partitioned-reward delegation adjustment
   (`21f4570`)** — verbatim ports of `delegation_may_need_adjustment`,
   the `redeem_stake_rewards` adjustment branch (saturating/uncapped at

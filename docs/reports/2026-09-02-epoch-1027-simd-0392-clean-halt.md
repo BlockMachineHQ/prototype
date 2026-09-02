@@ -106,13 +106,31 @@ begin partitioned epoch rewards rewarded_epoch=1026 boundary_slot=443664000
 - The run continues catching up to tip (ETA ~2.4h) as the fixed-line
   canary.
 
-## Remaining recovery
+## A1 resume attempt and the checkpoint-version defect
 
-- A1 rolls to `21f4570` and resumes its own clean `443663999` checkpoint
-  (same proven resume path), continuing the Phase 1 + commitments soak on
-  the fixed line.
+A1's checkpoint resume on the fixed binary halted fatally before replay:
+`decode v2 oracle checkpoint: tag for enum is not valid, found 130`. Root
+cause: `df8a7c4` added `optimistically_confirmed` to the
+checkpoint-embedded `SlotConfirm` while the oracle checkpoint version
+stayed 2 — A1's checkpoint was written by `db3ae38` (pre-change layout),
+P1's by `a5f7f59` (post-change), which is why only A1 failed. The failed
+resume marked A1's store dirty (fatal-evidence quarantine written at
+slot `443663999`, no checkpoint authorized); that store is spent and the
+`db3ae38` soak evidence stands in this report and STATUS.
+
+`6b4e5dd` versions the current layout v3 (v2 = post-df8a7c4 layout, v1
+unchanged) and documents the bump discipline on the constant.
+
+## Final host state
+
+- P1 `21f4570`: resumed checkpoint, crossed epoch 1027 live (see above),
+  catching up to tip — the fixed-line canary.
+- A1 `6b4e5dd`: fresh-snapshot relaunch (mandatory after the dirty store),
+  resuming the Phase 1 + commitments soak on the fixed line. A fresh
+  snapshot is already post-boundary, so the live 1027 crossing evidence
+  remains P1's; A1 validates the fixed line's ongoing behavior.
 - Clean stop / same-store reopen coverage for the live boundary leg where
-  the run allows; the integrated fixture already covers the
+  the runs allow; the integrated fixture already covers the
   Active-rewards restart class locally.
 
 ## Notes
