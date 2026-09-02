@@ -1219,7 +1219,6 @@ fn run_leg(
         bank_slot,
         0, // read cache disabled
         None,
-        true,
     )
     .unwrap();
     assert_eq!(

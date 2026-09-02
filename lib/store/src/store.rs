@@ -127,12 +127,6 @@ pub struct GpaVisitResult {
     pub last_commit_age: Duration,
 }
 
-/// Current post-snapshot delta state for rebuilding derived replay caches.
-pub struct DeltaAccountScan {
-    pub live: Vec<(Pubkey, AccountView)>,
-    pub tombstones: Vec<Pubkey>,
-}
-
 /// One metadata-only entry in a bounded fatal-path delta index.
 pub enum DeltaAccountIndexEntry {
     Live {
@@ -819,28 +813,6 @@ impl AccountsStore {
         }
     }
 
-    /// Enumerate the current delta index without walking the immutable base.
-    /// Every live account is returned regardless of owner so owner transitions
-    /// can be replayed into derived caches; tombstones remain explicit.
-    pub fn delta_accounts(&self) -> Result<DeltaAccountScan> {
-        let mut live = Vec::new();
-        let mut tombstones = Vec::new();
-        for (key, is_live) in self.delta.index_snapshot() {
-            let pubkey = Pubkey::new_from_array(key);
-            if is_live {
-                let Lookup::Found(view) = self.delta.get(&pubkey)? else {
-                    return Err(StoreError::Corrupt(format!(
-                        "live delta index entry {pubkey} did not resolve live"
-                    )));
-                };
-                live.push((pubkey, view));
-            } else {
-                tombstones.push(pubkey);
-            }
-        }
-        Ok(DeltaAccountScan { live, tombstones })
-    }
-
     /// Return a metadata-only, bounded view of the current delta index.
     /// Account data is read one record at a time and discarded immediately.
     pub fn bounded_delta_account_index(&self, limit: usize) -> Result<DeltaAccountIndex> {
@@ -870,32 +842,6 @@ impl AccountsStore {
             tombstone_count,
             entries,
         })
-    }
-
-    /// Every account currently resolvable in the store whose owner is one of
-    /// `owners`, delta shadowing the base (max-slot wins, tombstones excluded).
-    /// A full store walk — used once per epoch by the epoch-boundary reward +
-    /// stakes recompute (enumerate stake / vote accounts), never on the hot path.
-    pub fn accounts_by_owner(&self, owners: &[Pubkey]) -> Result<Vec<(Pubkey, AccountView)>> {
-        let owners_set: std::collections::HashSet<Pubkey> = owners.iter().copied().collect();
-        let mut out: Vec<(Pubkey, AccountView)> = Vec::new();
-        // Delta first: it holds the newest version of every post-snapshot write.
-        // Track ALL delta keys (live + tomb) so the base walk skips anything the
-        // delta shadows — even if a delta write changed the account's owner.
-        let mut seen: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
-        for (key, is_live) in self.delta.index_snapshot() {
-            seen.insert(key);
-            if is_live
-                && let Lookup::Found(view) = self.delta.get(&Pubkey::new_from_array(key))?
-                && owners_set.contains(&view.owner)
-            {
-                out.push((view.pubkey, view));
-            }
-        }
-        if let Some(base) = &self.base {
-            base.scan_owned(&seen, &owners_set, &mut out)?;
-        }
-        Ok(out)
     }
 
     /// Fold `init` over every immutable base-index winner WITHOUT consulting
@@ -2136,53 +2082,6 @@ mod tests {
         };
         assert_eq!(*modification_slot, 7);
         assert!([b"first-data".len(), b"second-data".len()].contains(data_len));
-    }
-
-    #[test]
-    fn accounts_by_owner_overlays_delta_and_skips_tombstones() {
-        let dir = tempdir().unwrap();
-        let store = AccountsStore::open(dir.path(), &[]).unwrap();
-        let stake_owner = Pubkey::new_unique();
-        let vote_owner = Pubkey::new_unique();
-        let other_owner = Pubkey::new_unique();
-
-        let s1 = Pubkey::new_unique();
-        let s2 = Pubkey::new_unique();
-        let v1 = Pubkey::new_unique();
-        let x1 = Pubkey::new_unique();
-        let w = |pk, lamports, owner: &Pubkey| AccountWrite {
-            pubkey: pk,
-            lamports,
-            rent_epoch: 0,
-            owner: *owner,
-            executable: false,
-            data: b"d",
-        };
-        store
-            .commit_slot(
-                1,
-                &[
-                    w(s1, 10, &stake_owner),
-                    w(s2, 20, &stake_owner),
-                    w(v1, 30, &vote_owner),
-                    w(x1, 40, &other_owner),
-                ],
-                &[],
-                None,
-            )
-            .unwrap();
-        // Delete one stake account (tombstone) — must be excluded.
-        store.commit_slot(2, &[], &[s2], None).unwrap();
-
-        let mut got = store.accounts_by_owner(&[stake_owner, vote_owner]).unwrap();
-        got.sort_by_key(|(pk, _)| *pk);
-        let mut want = [(s1, 10u64), (v1, 30u64)];
-        want.sort_by_key(|(pk, _)| *pk);
-        assert_eq!(got.len(), 2, "tombstoned + other-owner excluded");
-        for ((gk, gv), (wk, wl)) in got.iter().zip(want.iter()) {
-            assert_eq!(gk, wk);
-            assert_eq!(gv.lamports, *wl);
-        }
     }
 
     #[test]
