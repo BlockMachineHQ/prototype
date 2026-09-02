@@ -19,9 +19,13 @@ use crate::overlay::OverlayStore;
 
 pub fn active_unported_reward_feature(feature_set: &FeatureSet) -> Option<Pubkey> {
     [
-        // SIMD-0392 changes delegation adjustment during reward calculation and
-        // again at distribution time.
-        agave_feature_set::relax_post_exec_min_balance_check::id(),
+        // SIMD-0232's INFLATION-reward commission extension (not the fee path,
+        // which is ported): with `custom_commission_collector` active the
+        // commission destination becomes `vote_state.inflation_rewards_collector()`
+        // (agave calculation.rs:668-675), while bm credits vote pubkeys
+        // directly. Absent on mainnet as of the 4.2.1 pin; fail closed at any
+        // reward boundary where it activates.
+        agave_feature_set::custom_commission_collector::id(),
     ]
     .into_iter()
     .find(|feature_id| feature_set.is_active(feature_id))
@@ -232,12 +236,27 @@ mod tests {
     fn unported_reward_features_are_detected_for_fail_closed_guard() {
         let mut feature_set = FeatureSet::default();
         assert_eq!(active_unported_reward_feature(&feature_set), None);
-        let feature_id = agave_feature_set::relax_post_exec_min_balance_check::id();
+        let feature_id = agave_feature_set::custom_commission_collector::id();
         feature_set.activate(&feature_id, 42);
         assert_eq!(
             active_unported_reward_feature(&feature_set),
             Some(feature_id)
         );
+    }
+
+    /// SIMD-0392 (`relax_post_exec_min_balance_check`) is fully ported
+    /// (calculation-time `delegation_may_need_adjustment`, distribution-time
+    /// `adjust_delegation_for_rent`, restore-path parity) and must NOT trip the
+    /// fail-closed reward guard — epoch 1027 (activation slot 443664000)
+    /// depends on crossing it.
+    #[test]
+    fn simd_0392_no_longer_trips_the_reward_guard() {
+        let mut feature_set = FeatureSet::default();
+        feature_set.activate(
+            &agave_feature_set::relax_post_exec_min_balance_check::id(),
+            42,
+        );
+        assert_eq!(active_unported_reward_feature(&feature_set), None);
     }
 
     /// SIMD-0194 deprecation math (rent_collector.rs:50-58) on the

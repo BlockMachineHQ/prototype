@@ -31,18 +31,32 @@
 //! `discard_unexpected_data_complete_shreds` (the exact gate that live-fired
 //! the 2026-07-20 boundary halt), the `zk_token_sdk_enabled` builtin enable,
 //! the `set_lamports_per_byte_to_696` rent gate, `pico_inflation`, stake-v5
-//! real-deploy migration, `custom_commission_collector`,
-//! `validator_admission_ticket`, and
-//! `stake_minimum_delegation_for_rewards`. The fixture also carries a 0.5-SOL
-//! delegation (excluded from fresh + restored rewards), a non-system V4 block
-//! collector (slot-97 fee deposit burns), and a double-registered future hard
-//! fork at slot 70 (LastRestartSlot + hash mix, then restart at 80). The first
-//! boundary must stamp each gate `activated_at = Some(BOUNDARY_1)`
-//! (agave bank.rs:5592-5603), write the zk-token native-loader account,
-//! rewrite the rent sysvar, and swap the running inflation. Run B restarts
-//! right at that boundary, so write durability AND the inflation
-//! checkpoint-section restore are proven by the post-restart hash equality
-//! (a broken restore diverges the BOUNDARY_2 reward hashes).
+//! real-deploy migration, `relax_post_exec_min_balance_check` (SIMD-0392 —
+//! the epoch-1027 mainnet gate), and `validator_admission_ticket`.
+//! (`custom_commission_collector` was removed
+//! from this fixture when its inflation-commission collector accounting was
+//! classified unported: bm now fails closed on CCC activation, and crossing
+//! it here would have "covered" a knowingly divergent boundary. The SIMD-0232
+//! FEE-collector path remains unit-tested in `bm_replay::fees`.) The fixture
+//! also carries a 0.5-SOL delegation whose integer reward stays below the
+//! commission-split's one-lamport floor (no payout, no credits advance), a
+//! non-system V4 block collector (slot-97 fee deposit burns), and a
+//! double-registered future hard fork at slot 70 (LastRestartSlot + hash
+//! mix, then restart at 80).
+//!
+//! SIMD-0392 coverage: an OVER-DELEGATED validator (stake lamports 1 SOL
+//! below delegation + rent minimum — payout item at the boundary, delegation
+//! capped at distribution), and an ORPHAN stake account delegated to a vote
+//! pubkey with no account anywhere (adjustment-only item with zero reward and
+//! no credits advance, agave calculation.rs:569-617; its delegation caps at
+//! distribution against CURRENT lamports, agave distribution.rs:55-76). The
+//! first boundary must stamp each gate
+//! `activated_at = Some(BOUNDARY_1)` (agave bank.rs:5592-5603), write the
+//! zk-token native-loader account, rewrite the rent sysvar, and swap the
+//! running inflation. Run B restarts right at that boundary, so write
+//! durability AND the inflation checkpoint-section restore are proven by the
+//! post-restart hash equality (a broken restore diverges the BOUNDARY_2
+//! reward hashes).
 //!
 //! Deliberately OUT of scope (covered elsewhere or open P0s): unclean/SIGKILL
 //! restart (promotion gate #2's fault matrix), live boundary validation
@@ -60,7 +74,7 @@ use bm_snapshot::manifest::{
     TimingSeed,
 };
 use bm_store::IndexEntry;
-use solana_account::{Account, AccountSharedData, ReadableAccount};
+use solana_account::{Account, AccountSharedData, ReadableAccount, WritableAccount};
 use solana_clock::{Clock, Epoch, Slot};
 use solana_entry::entry::Entry;
 use solana_epoch_schedule::EpochSchedule;
@@ -109,6 +123,10 @@ struct Validator {
 struct Fixture {
     validators: Vec<Validator>,
     payer: Keypair,
+    /// SIMD-0392 orphan: delegated to a vote pubkey with no account, funded
+    /// below its delegation. Adjustment-only reward item, zero reward.
+    orphan_pubkey: Pubkey,
+    orphan_stake_account: AccountSharedData,
     manifest: ManifestSeed,
     /// slot → entries (prebuilt PoH chain from the manifest last_blockhash).
     entries: BTreeMap<Slot, Vec<Entry>>,
@@ -221,6 +239,56 @@ fn make_validator(delegated: u64, commission: u8) -> Validator {
     }
 }
 
+/// How far the over-delegated validator's stake lamports sit BELOW its
+/// delegation (agove the rent minimum): the distribution-time rent cap
+/// reduces its delegation by exactly this much.
+const OVER_DELEGATION: u64 = SOL;
+
+/// SIMD-0392 fixture (agave distribution.rs test vectors): a validator whose
+/// stake account lamports only cover `delegated - OVER_DELEGATION` above the
+/// rent minimum. The boundary calculation still emits its payout item with
+/// the UNCAPPED delegation+reward; the distribution block caps the
+/// delegation at the then-current `lamports - rent_minimum`.
+fn make_over_delegated_validator(delegated: u64, commission: u8) -> Validator {
+    let mut validator = make_validator(delegated, commission);
+    let minimum = Rent::default().minimum_balance(validator.stake_account.data().len());
+    validator
+        .stake_account
+        .set_lamports(minimum + delegated - OVER_DELEGATION);
+    validator
+}
+
+/// SIMD-0392 fixture: a stake account delegated to a vote pubkey that has NO
+/// account anywhere. No payout is possible (the missing-vote branch), but the
+/// over-delegated lamports force an ADJUSTMENT-ONLY reward item — zero
+/// reward, no credits advance, delegation capped at distribution (agave
+/// calculation.rs:569-617). The BOUNDARY_1 transfer funds it +1 SOL, so the
+/// distribution cap must resolve against CURRENT lamports.
+fn make_orphan_stake(delegated: u64, funded_above_minimum: u64) -> (Pubkey, AccountSharedData) {
+    let stake_pubkey = Pubkey::new_unique();
+    let missing_vote_pubkey = Pubkey::new_unique();
+    let state = StakeStateV2::Stake(
+        Meta::default(),
+        Stake {
+            delegation: Delegation::new(&missing_vote_pubkey, delegated, Epoch::MAX),
+            credits_observed: 40,
+        },
+        solana_stake_interface::stake_flags::StakeFlags::empty(),
+    );
+    let mut data = vec![0u8; StakeStateV2::size_of()];
+    bincode::serialize_into(&mut data[..], &state).unwrap();
+    let minimum = Rent::default().minimum_balance(data.len());
+    (
+        stake_pubkey,
+        account(
+            minimum + funded_above_minimum,
+            data,
+            solana_sdk_ids::stake::id(),
+            false,
+        ),
+    )
+}
+
 /// agave append-vec record layout (StoredMeta + AccountMeta + legacy hash +
 /// data, u64-aligned) — the same bytes `lib/snapshot/src/appendvec.rs` parses
 /// and `lib/store`'s `base_round_trip_through_landed_appendvec` fabricates.
@@ -247,7 +315,7 @@ fn epoch_schedule() -> EpochSchedule {
     EpochSchedule::custom(SLOTS_PER_EPOCH, SLOTS_PER_EPOCH, false)
 }
 
-fn build_manifest(validators: &[Validator]) -> ManifestSeed {
+fn build_manifest(validators: &[Validator], orphan: &(Pubkey, Delegation)) -> ManifestSeed {
     let last_blockhash = Hash::new_from_array([40u8; 32]);
     let parent_hash = Hash::new_from_array([2u8; 32]);
     // The driver self-checks the seed at construction: the declared bank hash
@@ -358,9 +426,13 @@ fn build_manifest(validators: &[Validator]) -> ManifestSeed {
                 .iter()
                 .map(|v| (v.vote.pubkey(), (v.delegated, v.vote_account.clone())))
                 .collect(),
+            // The orphan rides the manifest stake-delegation list (the cache
+            // restores exactly these); its voter pubkey has no account, which
+            // the load-time vote-account check deliberately tolerates.
             stake_delegations: validators
                 .iter()
                 .map(|v| (v.stake_pubkey, v.delegation))
+                .chain(std::iter::once(*orphan))
                 .collect(),
             unused: 0,
             epoch: 1,
@@ -390,12 +462,11 @@ fn pending_feature_id() -> Pubkey {
 /// - `upgrade_bpf_stake_program_to_v5` (→ the core-BPF upgrade through the
 ///   REAL loader-v3 deploy path, bank.rs:5684-5692 + core_bpf_migration
 ///   mod.rs:332-390, against the fabricated stake program/programdata/buffer),
-/// - `custom_commission_collector` (SIMD-0232 → every post-boundary fee
-///   deposit resolves the leader's block-revenue collector from the
-///   leader-schedule epoch stakes, fee_distribution.rs:121-199; the fixture's
-///   VoteStateV3 accounts have no collector → the leader-identity fallback +
-///   `check_collector_account` path, across both the manifest epoch 2 and the
-///   GENERATED epoch 3),
+/// - `relax_post_exec_min_balance_check` (SIMD-0392 → the reward-calculation
+///   `delegation_may_need_adjustment` item emission and the
+///   distribution-time rent cap, inflation_rewards/mod.rs:97-194 +
+///   distribution.rs:55-76 — the gate that live-halted epoch 1027 at slot
+///   443664000 and is now ported),
 /// - `validator_admission_ticket` (SIMD-0357 → BLS/balance/nonzero admission
 ///   filter for reward + epoch-stakes snapshots; live V4 accounts are admitted
 ///   while the full live stake cache remains unfiltered).
@@ -406,7 +477,7 @@ fn pending_gate_ids() -> [Pubkey; 7] {
         agave_feature_set::set_lamports_per_byte_to_696::id(),
         agave_feature_set::pico_inflation::id(),
         agave_feature_set::upgrade_bpf_stake_program_to_v5::id(),
-        agave_feature_set::custom_commission_collector::id(),
+        agave_feature_set::relax_post_exec_min_balance_check::id(),
         agave_feature_set::validator_admission_ticket::id(),
     ]
 }
@@ -423,6 +494,7 @@ const MIGRATION_ELF: &[u8] = include_bytes!(concat!(
 /// Every account the fabricated base holds at the snapshot slot.
 fn base_accounts(
     fixture_validators: &[Validator],
+    orphan: &(Pubkey, AccountSharedData),
     payer: &Keypair,
 ) -> Vec<(Pubkey, AccountSharedData)> {
     let rent = Rent::default();
@@ -603,6 +675,7 @@ fn base_accounts(
             account(SOL, Vec::new(), system, false),
         ));
     }
+    accounts.push((orphan.0, orphan.1.clone()));
     accounts
 }
 
@@ -735,16 +808,36 @@ fn build_fixture() -> Fixture {
         make_validator(6_000 * SOL, 10),
         make_validator(2_500 * SOL, 0),
         make_validator(1_500 * SOL, 100),
+        // SIMD-0392: 3-SOL delegation funded 1 SOL below delegation+minimum —
+        // payout at the boundary, delegation capped at distribution.
+        make_over_delegated_validator(3_000 * SOL, 20),
         make_validator(SOL / 2, 5),
     ];
+    // SIMD-0392: 10-SOL orphan delegation funded only 4 SOL above the rent
+    // minimum; +1 SOL arrives with the BOUNDARY_1 block, so the distribution
+    // cap lands at 5 SOL (current-lamports semantics).
+    let (orphan_pubkey, orphan_stake_account) = make_orphan_stake(10 * SOL, 4 * SOL);
+    let orphan_delegation = {
+        let state: StakeStateV2 = bincode::deserialize(orphan_stake_account.data()).unwrap();
+        match state {
+            StakeStateV2::Stake(_meta, stake, _flags) => stake.delegation,
+            other => panic!("orphan must be a stake account, got {other:?}"),
+        }
+    };
     let payer = Keypair::new();
-    let mut manifest = build_manifest(&validators);
-    let accounts = base_accounts(&validators, &payer);
+    let mut manifest = build_manifest(&validators, &(orphan_pubkey, orphan_delegation));
+    let accounts = base_accounts(
+        &validators,
+        &(orphan_pubkey, orphan_stake_account.clone()),
+        &payer,
+    );
     manifest.capitalization = accounts.iter().map(|(_, a)| a.lamports()).sum();
     let entries = build_entries(&validators, &payer);
     Fixture {
         validators,
         payer,
+        orphan_pubkey,
+        orphan_stake_account,
         manifest,
         entries,
     }
@@ -835,10 +928,22 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
                     validator.vote.pubkey()
                 );
             }
+            // Rewards grow published stakes; SIMD-0392's rent cap may shrink
+            // one by at most its over-delegation (the BOUNDARY_2 generation
+            // observes the capped delegation). BOUNDARY_1's generation
+            // publishes pre-distribution stakes, so its floor is exact.
+            let delegation_floor = if slot == BOUNDARY_2 {
+                OVER_DELEGATION
+            } else {
+                0
+            };
+            let stakes_floor =
+                fixture.validators.iter().map(|v| v.delegated).sum::<u64>() - delegation_floor;
             assert!(
-                generated_context.total_stake().get()
-                    >= fixture.validators.iter().map(|v| v.delegated).sum::<u64>(),
-                "VAT-retained stake may grow through distributed rewards but cannot shrink"
+                generated_context.total_stake().get() >= stakes_floor,
+                "VAT-retained stake may grow through distributed rewards and may shrink only \
+                 by the SIMD-0392 cap: total={} expected>={stakes_floor}",
+                generated_context.total_stake().get(),
             );
         }
         let parent = driver.current_slot();
@@ -994,8 +1099,103 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
                 .expect("below-minimum stake account present");
             assert_eq!(
                 stake_account.account, below_minimum.stake_account,
-                "stake_minimum_delegation_for_rewards must exclude the 0.5-SOL delegation \
-                 from both points and reward distribution"
+                "the 0.5-SOL delegation's integer reward stays below the commission-split \
+                 one-lamport floor — no payout, no credits advance, account byte-identical"
+            );
+
+            // SIMD-0392 distribution caps (agave distribution.rs:55-76): each
+            // cap resolves against the account's CURRENT post-reward lamports
+            // and CURRENT rent minimum — the ACTIVATED epoch rent (the fixture
+            // crosses the SIMD-0437 696-lamports-per-byte gate at the same
+            // boundary), never the snapshot-time Rent::default().
+            let rent_sysvar = overlay_store
+                .get(&sysvar::rent::id())
+                .unwrap()
+                .expect("rent sysvar present");
+            let activated_rent: Rent = bincode::deserialize(rent_sysvar.account.data()).unwrap();
+            let stake_minimum =
+                |acct: &AccountSharedData| activated_rent.minimum_balance(acct.data().len());
+            let deserialized_stake = |acct: &AccountSharedData| {
+                let state: StakeStateV2 = bincode::deserialize(acct.data()).unwrap();
+                let StakeStateV2::Stake(_meta, stake, _flags) = state else {
+                    panic!("rewarded account is not delegated stake");
+                };
+                stake
+            };
+
+            // Over-delegated validator: payout item at the boundary, then the
+            // delegation capped down from delegation+reward to
+            // lamports - minimum.
+            let over = fixture
+                .validators
+                .iter()
+                .find(|v| v.delegated == 3_000 * SOL)
+                .expect("over-delegated validator fixture");
+            let over_acct = overlay_store
+                .get(&over.stake_pubkey)
+                .unwrap()
+                .expect("over-delegated stake account present");
+            let over_reward = over_acct.account.lamports() - over.stake_account.lamports();
+            assert!(
+                over_reward > 0,
+                "the over-delegated validator must earn a payout"
+            );
+            let over_stake = deserialized_stake(&over_acct.account);
+            assert_eq!(
+                over_stake.delegation.stake,
+                over_acct.account.lamports() - stake_minimum(&over_acct.account),
+                "distribution must cap the over-delegated validator at current \
+                 lamports - rent minimum"
+            );
+            assert!(
+                over_stake.delegation.stake < over.delegated + over_reward,
+                "the cap must bind below the uncapped delegation+reward"
+            );
+
+            // Orphan: adjustment-only item — zero reward (lamports
+            // byte-unchanged), credits unadvanced, delegation capped at its
+            // current lamports - activated rent minimum. (A mid-window credit
+            // to a stake account would need a stake-program instruction; the
+            // current-lamports math is agave-identical either way and is
+            // separately unit-driven in bm_replay::rewards.)
+            let orphan_acct = overlay_store
+                .get(&fixture.orphan_pubkey)
+                .unwrap()
+                .expect("orphan stake account present");
+            assert_eq!(
+                orphan_acct.account.lamports(),
+                fixture.orphan_stake_account.lamports(),
+                "an adjustment-only item must not move lamports"
+            );
+            let orphan_stake = deserialized_stake(&orphan_acct.account);
+            assert_eq!(
+                orphan_stake.delegation.stake,
+                orphan_acct.account.lamports() - stake_minimum(&orphan_acct.account),
+                "orphan delegation must cap at the current lamports"
+            );
+            assert_eq!(
+                orphan_stake.credits_observed, 40,
+                "an adjustment-only item must not advance credits_observed"
+            );
+
+            // A normal validator: delegation advanced by its reward, uncapped.
+            let normal = &fixture.validators[0];
+            let normal_acct = overlay_store
+                .get(&normal.stake_pubkey)
+                .unwrap()
+                .expect("normal stake account present");
+            let normal_reward = normal_acct.account.lamports() - normal.stake_account.lamports();
+            assert!(normal_reward > 0, "normal validator must earn a payout");
+            let normal_stake = deserialized_stake(&normal_acct.account);
+            assert_eq!(
+                normal_stake.delegation.stake,
+                normal.delegated + normal_reward,
+                "uncapped delegation advances by exactly the reward"
+            );
+            assert!(
+                normal_stake.delegation.stake
+                    < normal_acct.account.lamports() - stake_minimum(&normal_acct.account),
+                "a rent-exempt-well-funded stake must not hit the cap"
             );
         }
         if (HARD_FORK_SLOT - 1..=HARD_FORK_SLOT + 1).contains(&slot) {
@@ -1041,6 +1241,11 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
             );
         }
         if slot == LAST_SLOT {
+            // CCC is deliberately NOT activated in this fixture (its
+            // inflation-commission accounting is unported and fail-closed), so
+            // the slot-97 fee deposit takes the LEGACY path: 50% burned, 50%
+            // credited to the slot leader's identity. The fabricated V4
+            // collector account is never referenced.
             let collector = overlay_store
                 .get(&invalid_block_revenue_collector())
                 .unwrap()
@@ -1048,7 +1253,7 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
             assert_eq!(
                 collector.account.lamports(),
                 SOL,
-                "SIMD-0232 fee deposit to a non-system collector must be burned"
+                "the collector account must stay untouched while CCC is inactive"
             );
             let leader_lamports: u64 = fixture
                 .validators
@@ -1064,8 +1269,9 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
                 .sum();
             assert_eq!(
                 Some(leader_lamports),
-                pre_invalid_collector_leader_lamports,
-                "invalid V4 collector must burn the deposit, not fall back to leader identity"
+                pre_invalid_collector_leader_lamports.map(|pre| pre + LAMPORTS_PER_SIGNATURE / 2),
+                "legacy fee split: {} fee, 50% burned, half credited to the slot-97 leader",
+                LAMPORTS_PER_SIGNATURE
             );
         }
     }
@@ -1096,7 +1302,11 @@ fn integrated_boundary_replay_restart_is_deterministic() {
     let dir_a = tempfile::tempdir().unwrap();
     build_store_dir(
         dir_a.path(),
-        &base_accounts(&fixture.validators, &fixture.payer),
+        &base_accounts(
+            &fixture.validators,
+            &(fixture.orphan_pubkey, fixture.orphan_stake_account.clone()),
+            &fixture.payer,
+        ),
     );
     let run_a = run_leg(dir_a.path(), &fixture, LAST_SLOT);
     assert_eq!(run_a.hashes.len() as u64, LAST_SLOT - SNAPSHOT_SLOT);
@@ -1107,7 +1317,11 @@ fn integrated_boundary_replay_restart_is_deterministic() {
     let dir_b = tempfile::tempdir().unwrap();
     build_store_dir(
         dir_b.path(),
-        &base_accounts(&fixture.validators, &fixture.payer),
+        &base_accounts(
+            &fixture.validators,
+            &(fixture.orphan_pubkey, fixture.orphan_stake_account.clone()),
+            &fixture.payer,
+        ),
     );
     let mut run_b: Vec<(Slot, Hash)> = Vec::new();
     let mut resume_reports: Vec<LegReport> = Vec::new();
