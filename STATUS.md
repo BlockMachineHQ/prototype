@@ -855,6 +855,8 @@ identity, environment, commands, samples, and stop instructions; the
 | `v0.1-spec-replay` | Superseded active line (now `v0.1-observer-cutover`) | Extends the fanout implementation at `28e1532`. Phase 0 tooling and the Phase 1 block-identity core landed 2026-09-01 (`4900277`…`c97debd`); the blocker-4 feed-completion fix landed and was accepted on the P1 canary 2026-09-02 (`db3ae38`); cluster commitment parity (`df8a7c4`..`4b7e536`) validated; SIMD-0392 (`21f4570`) crossed live on P1; the oracle layout is version-bumped to v3 at `6b4e5dd`. **Session 6 (2026-09-03, [report](docs/reports/2026-09-03-phase2-slices-and-ancestry-wedge.md)):** the **A1 `1fcef18` Phase-1 soak completed its acceptance window** — 3h24m continuously at tip, 140,864 matched, zero mismatch/drop, clean stop + checkpoint (22:04Z→01:28Z). Five Phase-2/3-prep commits landed gate-green: `9f61f8a` (window multi-take + head-sharing versions: chained-root-verified head assembly, per-version routing, `take_slot_version`), `a8f878c` (exact `ForkAncestry` replacing `SingleForkGraph`), `9e9dc32` (observer-bank groundwork: `SpeculativeScratch` CoW view + live `ObserverForks` registry), `1c7db41` (per-slot block-cost admission from the pinned cost-model crate, evidence mode), `6b8384e` (Tower processing-selection leaves vendored). `a8f878c` shipped a regression: the exact-ancestry edges missed the spool seed and the heal path, so programs deployed inside a resume spool wedged `assign_program` forever — **both the P1 canary and the A1 soak (on `6b8384e`) wedged mid-slot and their SIGINT stops timed out; the wedged processes (P1 pid 1789977, A1 pid 727305) await operator clearing and the stores are dirty at their frontiers (next legs must `--fresh-snapshot`)**; the fix landed at `2ae1b4d` and was then live-validated after the operator cleared both processes and relaunched fresh: each host ran the exact repro shape (fresh snapshot → large spool seed → catch-up through the former wedge region) with ZERO `assign_program` errors, at tip (A1 lag 3 / P1 lag 0), ~7.6-7.8k matched each, zero mismatch/drop. Both hosts now soak `2ae1b4d`. Branch head `2ae1b4d`. **Session 7 (2026-09-03, [report](docs/reports/2026-09-03-phase2-speculative-execution.md))**: the **Phase 2 speculative-execution core landed** — canonical replay over a private CoW scratch promoted to the overlay only after oracle reconciliation (`16f1c2f`), speculative sibling execution over `ObserverForks` with exact snapshot/restore, dead-bank taxonomy, and frozen-hash evidence (`ce6960c`), actual-cost admission with the drop-vs-halt split plus enforced delta-union and branch-depth retention (`e2743f4`), the program-cache reroot at commit (`870a459`), and scratch net-delta deletes + observer/speculative metric catalogs (`b121f9e`). A1 soaks the full stack at tip (checkpoint-resume after its clean 8.5h `2ae1b4d` stop; 99k+ matched, zero mismatch/drop, zero ERROR lines); P1 canaried the scratch core fresh-snapshot (93.5k+ matched, zero mismatch) and rotates to the stack head once its catch-up completes (rotation-order deviation recorded: the speculation path only activates at tip). Close-out: **three incidents recorded** — (1) a NEW resume-leg oracle starvation regression (every checkpoint-resumed leg on tonight's code starves the oracle after a short restored-tally tail; fresh legs reconcile ~100%; no resume rotations until fixed), (2) blocker 3 reproduced deterministically at slot 443969459 on two hosts (both stores terminal, artifacts preserved), (3) A1 tmpfs exhaustion from leaked test stores + a stale 22 GB incident log (cleaned; sweep fix `ebf4c41`). Overnight: A1 soaks `ce6960c` fresh at tip; P1 canaries the line head `ebf4c41` fresh (launched past the fatal slot). Phase 3 groundwork also landed: the shadow HSF selector (`b8ac28c`, evidence-only) and per-era `CostTrackerLimits` (`540a7f1`). **2026-09-03/04 overnight outcome:** both legs halted at the SAME slot `444008486` (A1 after 3h03m at tip, P1 mid-catch-up) — the 3rd/4th deterministic blocker-3 reproductions; the fresh A1 leg also STARVED the oracle (~3h onset, pending 6,903), killing the resume-only theory; both stores terminal, both hosts down; twin artifacts + full findings in the [2026-09-04 report](docs/reports/2026-09-04-alt-view-hole-findings.md). Operator 2026-09-04: blocker-3/view-hole investigation DEFERRED; completing speculative replay is the active line; all hosts authorized (soaks and resumes, resumes evidence-degraded until the starvation fix). **Session 8 continuation ([report](docs/reports/2026-09-04-spec-replay-selection-stack.md)):** the Phase-3 shadow selection stack landed (`8845ff4` + two live-regression fixes `a0bc17a`/`a955412`) — sibling-fed shadow HSF, the ShadowTower votable filter, topology-aware eviction. A1 soaks the completed stack at tip with `shadow_processed_slot` leading the latch frontier (~31 slots) and zero mismatch; P1 down pending faster snapshot peers. |
 | `v0.1-gpa` | GPA integration line | Rebased onto `v0.1-fanout`. Schema-v11 Stage A owner identity, durable base indexes, configured convergence, freshness watermarks, and indexed stakes seeding are landed through `f21cb54`; the merge-time owner-index locality fix is D1-validated. Stage B landed as the indexed store engine (`8235118`), bridge program-account reader (`dc5fe5f`), and `getProgramAccounts` binding (`4c4d894`), with the post-rebase full local gate green (371 tests) and dependency pins unchanged. On 2026-09-02 the operator overrode the clean-v11 landing gate: land and push Stage B first, replace the running D1 witness with a fresh Stage-B run, and keep the clean-v11 cycle open as pending acceptance. |
 
+| `v0.1-gpa` | GPA integration line (feature-complete, pending promotion) | Schema-v11 Stage A (owner identity, durable base indexes riding the snapshot winner merge, convergence, freshness watermarks, indexed stakes seeding) through `f21cb54`; Stage B (indexed store engine `8235118`, bridge program-account reader `dc5fe5f`, `getProgramAccounts` binding `4c4d894`) under the 2026-09-02 operator override. `v0.1-spec-replay @ baabdd5` (SIMD-0392 port, cluster commitments, blocker-4 fix, oracle-checkpoint v3) was merged at `e9a52f0`/`59c4984` after the first Stage-B fresh run halted fail-closed on the then-unported SIMD-0392 ([halt report](docs/reports/2026-09-02-d1-gpa-stageb-simd0392-halt.md)). The merged line then passed the complete clean schema-v11 cycle on D1 ([cycle report](docs/reports/2026-09-02-d1-gpa-stageb-clean-v11-cycle.md)): fresh post-activation extraction → 11/11 live GPA curl checks → replay at tip, zero mismatch → clean stop at `443804202` → same-store reopen, 7,443 new exact matches → clean stop at `443805612`. Gate green (435 tests). |
+
 The operator selected `v0.1-cleanup @ c2b3a38`, rather than `v0.1`, as the
 Agave 4.2.1 migration base. On 2026-08-23 the operator explicitly overrode the
 remaining acceptance gates and selected the line for promotion. This is recorded
@@ -1291,9 +1293,9 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | COMMISSION | Implemented, partial validation | Pinned CCC accounting ported in `5d9d4c7` after observed epoch 1031 startup refusal. Fresh startup/replay and local active-reward clean reopen passed; independent reward-boundary runtime evidence remains open. See core-night handoff. |
 | SHRED-CAPS | Implemented, partial validation | Historical root-derived admission caps are published at bootstrap/root maintenance; signed boundary/recovery fixtures exist. Full independent intake/recovery corpus parity remains open. |
 | MEMORY | Open | Target support is the 64-GB machine class — A1 and the sahil-class hosts running Agave (operator decision 2026-09-02). 32-GB P1 page-thrashes on long soaks and eventually lags ([sample](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md)); P1 remains the test/diagnostic host. Stall and shorter-slot acceptance on the 64-GB class remain open (blocker 5). |
-| D1-STATE | Historical | A clean 531 GiB extraction is closed at slot `441110966`; the separate 2026-08-21 store is terminal/dirty. Both are outside active standing access. |
 | INGRESS | Flowing (F1 selected) | Direct decode resumed during the 2026-09-06 A1 canary after an initial repair-only interval. Blocker 9 and the A1 handoff report own the bounded evidence and remaining attribution/continuity limits. |
-| GPA-COLD-BUILD | Locality fix validated | The first schema-v11 D1 attempt at `fd427c1` had read more than 11 TiB after two hours without publishing a stake/vote owner file. At `58152bf`, D1 completed the winner merge in 119 seconds, published canonical owner files before store open, validated stake `1,432,111` and vote `6,854` entries as `Kept`, and observed zero prefetch faults. The optional `--gpa-seed-cross-check` legacy witness did not complete before the 2026-09-02 operator abort decision; indexed-vs-legacy seeding equality therefore rests on local tests until that path is retired or revalidated. |
+| D1-STATE | Historical | A clean 531 GiB extraction is closed at slot `441110966`; the separate 2026-08-21 store is terminal/dirty. Both are outside active standing access. 2026-09-02: the schema-v11 Stage A witness was aborted (explicit `SIGKILL`, no checkpoint; logs preserved); the first Stage-B fresh run halted fail-closed on newly active SIMD-0392 (its 529 GiB store terminal, deleted); the merged line then completed the full clean v11 cycle — the store at `gpa-v11-stage-b` is clean and closed at `443805612`, reuse requires a fresh operator decision → [halt report](docs/reports/2026-09-02-d1-gpa-stageb-simd0392-halt.md), [cycle report](docs/reports/2026-09-02-d1-gpa-stageb-clean-v11-cycle.md). |
+| GPA-COLD-BUILD | Validated | The first schema-v11 D1 attempt at `fd427c1` exceeded 11 TiB of physical reads without publishing an owner file; from `58152bf` the merge-time owner-index build publishes canonical owner files before store open (winner merge 119 s; stake `1,432,111` / vote `6,854` `Kept`; zero prefetch faults), reproduced on both 2026-09-02 Stage-B runs. The optional `--gpa-seed-cross-check` legacy witness never completed (operator-aborted); indexed-vs-legacy seeding equality rests on local tests until that path is retired. |
 
 The authoritative baseline definitions for P0-1 through P0-10 remain in the
 [implementation-gap audit](docs/reports/2026-07-13-full-implementation-audit.md).
@@ -1557,23 +1559,20 @@ revisions; they do not make D1 an active runtime host.
   rebase onto `origin/v0.1-gpa` skipped the three patch-identical GPA design
   commits, the post-rebase full gate passed, and dependency pins stayed
   unchanged.
-- [ ] Replace the D1 witness with a fresh Stage-B validation run. Partially
-  executed 2026-09-02: the witness had already been killed (137, no
-  checkpoint), its terminal store deleted, Stage B deployed and launched —
-  but the run halted fail-closed on the newly active SIMD-0392 guard before
-  RPC opened, and no pre-activation archive exists on D1/A1/F1. The launch,
-  curl validation, and cycle now wait on the SIMD-0392 port and a
-  post-2026-09-05 ingress source. On the first post-port run, curl-validate
-  vote-owner GPA, memcmp/dataSize, `dataSlice` with full `space`, unindexed
-  owner `-32010`, refused `withContext`/oversized filters `-32602`,
-  `minContextSlot` `-32016`, the 64 MiB result cap and single-flight refusal
-  `-32012`, and health while GPA runs. Binding choices are 64 MiB, 32 slots,
-  and 30 seconds; `tokenAccountState`, base58 result encoding, and
-  `jsonParsed` remain refused.
-- [ ] Complete the still-open clean schema-v11 cycle on the fresh Stage-B run:
-  at least 128 exact matches, clean stop, same-store reopen, at least 128 new
-  exact matches, and clean stop; then record the dated evidence and update the
-  tracker and changelog.
+- [x] Run the fresh Stage-B validation on D1 and complete the clean schema-v11
+  cycle (2026-09-02, merged line `59c4984`): the run passed the full curl
+  suite 11/11 (vote-owner GPA, memcmp/dataSize, `dataSlice`+`space`,
+  unindexed `-32010`, `withContext`/oversized filters `-32602`,
+  `minContextSlot` `-32016`, 64 MiB cap + single-flight `-32012`, health
+  during scans), reached tip with zero mismatch, clean-stopped at `443804202`,
+  reopened the same store, added 7,443 new exact matches, and clean-stopped at
+  `443805612` →
+  [cycle report](docs/reports/2026-09-02-d1-gpa-stageb-clean-v11-cycle.md).
+  Binding choices: 64 MiB, 32 slots, 30 seconds; `tokenAccountState`, base58
+  result encoding, and `jsonParsed` remain refused.
+- [ ] Retire the `delta_accounts()` legacy walk and `--gpa-seed-cross-check`
+  per design decision 16, now unblocked by the passed cycle; the §15.1
+  post-seed cache-state property test stays as the permanent oracle.
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies
@@ -1596,6 +1595,9 @@ revisions; they do not make D1 an active runtime host.
 
 ## Evidence
 
+- [D1 GPA Stage-B clean schema-v11 cycle](docs/reports/2026-09-02-d1-gpa-stageb-clean-v11-cycle.md)
+- [D1 GPA Stage-B SIMD-0392 halt](docs/reports/2026-09-02-d1-gpa-stageb-simd0392-halt.md)
+- [D1 GPA schema-v11 witness abort handoff](docs/reports/2026-09-02-d1-gpa-v11-witness-abort.md)
 - [P1/A1 bm and Agave memory-pressure sample](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md)
 - [D1 GPA Stage-B SIMD-0392 halt](docs/reports/2026-09-02-d1-gpa-stageb-simd0392-halt.md)
 - [D1 GPA schema-v11 witness abort handoff](docs/reports/2026-09-02-d1-gpa-v11-witness-abort.md)
