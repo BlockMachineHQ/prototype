@@ -186,7 +186,7 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | SHRED-CAPS | Open | Shred intake retains legacy superset receive caps rather than enforcing historical reduced caps. |
 | MEMORY | Open | Target support is the 64-GB machine class — A1 and the sahil-class hosts running Agave (operator decision 2026-09-02). 32-GB P1 page-thrashes on long soaks and eventually lags ([sample](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md)); P1 remains the test/diagnostic host. Stall and shorter-slot acceptance on the 64-GB class remain open (blocker 5). |
 | D1-STATE | Historical | A clean 531 GiB extraction is closed at slot `441110966`; the separate 2026-08-21 store is terminal/dirty. Both are outside active standing access. |
-| INGRESS | Deadline | Jito ShredStream is scheduled to shut down on 2026-09-05, so later runtime validation needs another available source. Found 2026-09-01: F1 has been delivering A1's feed to the GOSSIP port — `bm_decode_inserted_total=0`; that soak runs entirely off repair — so A1 loses nothing at the shutdown while the misdirection stands unfixed (operator decision). |
+| INGRESS | Deadline | Jito ShredStream is scheduled to shut down on 2026-09-05, so later runtime validation needs another available source. Found 2026-09-01: F1 had been delivering A1's feed to the GOSSIP port (`bm_decode_inserted_total=0`; that soak ran entirely off repair). The misdirection was fixed the same day and verified live (`bm_decode_inserted_total` 0→climbing), re-confirmed on the current `6b4e5dd` soak (jito `0.0.0.0:8001` bound; 8.98M decode-inserted vs 1.50M repair-inserted — A1 ingests directly with repair supplementary). |
 
 The authoritative baseline definitions for P0-1 through P0-10 remain in the
 [implementation-gap audit](docs/reports/2026-07-13-full-implementation-audit.md).
@@ -287,8 +287,9 @@ revisions; they do not make D1 an active runtime host.
   cluster's own 447k DuplicateShred proofs over 36 slots), the true
   inbound vote corpus is 2.38M records (the 12.6M reading was mostly A1's
   own outbound echoes), and the capture exposed **F1 delivering A1's feed
-  to the gossip port** with `bm_decode_inserted_total=0` — the A1 soak
-  replays entirely off repair. Leg-3 was stopped by operator decision and
+  to the gossip port** with `bm_decode_inserted_total=0` — that soak
+  replayed entirely off repair (the F1 destination was corrected the same
+  day; see the INGRESS row). Leg-3 was stopped by operator decision and
   leg-4 (Yellowstone removed) **OOM-died at the same ~91% of
   accounts-index generation — kernel `oom_kill 2` recorded, cgroup limits
   ruled out — so a fresh-snapshot observer restart does not fit a 64-GB
