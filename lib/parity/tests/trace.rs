@@ -147,3 +147,27 @@ fn bm_sequence_diffs_against_reference_levels() {
     assert_eq!(d2.common_prefix, 3);
     assert!(d2.a_divergence.is_none() && d2.b_divergence.is_none());
 }
+
+#[test]
+fn bm_commitments_log_parses_all_three_sequences() {
+    use bm_parity::trace::parse_bm_commitments_log;
+    let text = [
+        "2026-09-02T00:00:01Z INFO bm_replay::feed: slot replayed slot=100 entries=4 transactions=3\n",
+        "2026-09-02T00:00:01Z INFO bm_replay::feed: cluster optimistically confirmed (exact hash >2/3) slot=99\n",
+        "2026-09-02T00:00:02Z INFO bm_replay::feed: slot replayed slot=101 entries=4 transactions=3\n",
+        "2026-09-02T00:00:02Z INFO bm_replay::feed: cluster finalized (supermajority root) slot=64\n",
+        "2026-09-02T00:00:03Z INFO bm_replay::feed: cluster optimistically confirmed (exact hash >2/3) slot=101\n",
+    ]
+    .concat();
+    let trace = parse_bm_commitments_log("test", &text);
+    let slots = |c: Commitment| {
+        trace
+            .commitment(c)
+            .iter()
+            .map(|t| t.slot)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(slots(Commitment::Processed), vec![100, 101]);
+    assert_eq!(slots(Commitment::Confirmed), vec![99, 101]);
+    assert_eq!(slots(Commitment::Finalized), vec![64]);
+}

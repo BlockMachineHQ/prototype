@@ -18,7 +18,7 @@ use std::path::PathBuf;
 
 use bm_parity::trace::{
     Commitment, SequenceDiff, TransitionTrace, diff_sequences, parse_bank_frozen_log,
-    parse_bm_slot_replayed_log, parse_poller_ndjson,
+    parse_bm_commitments_log, parse_poller_ndjson,
 };
 use serde::Serialize;
 
@@ -93,9 +93,23 @@ fn main() {
     });
 
     let bm_text = std::fs::read_to_string(&bm_log).expect("read bm log");
-    let mut bm_seq = parse_bm_slot_replayed_log(&bm_text);
-    bm_seq.retain(|t| in_window(&t.ts, &since_ts, &until_ts));
-    let bm_stats = seq_stats(&bm_seq);
+    let bm_trace = parse_bm_commitments_log(&bm_log.display().to_string(), &bm_text);
+    let bm_trace = TransitionTrace {
+        source: bm_trace.source,
+        transitions: bm_trace
+            .transitions
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    v.into_iter()
+                        .filter(|t| in_window(&t.ts, &since_ts, &until_ts))
+                        .collect(),
+                )
+            })
+            .collect(),
+    };
+    let bm_stats = seq_stats(bm_trace.commitment(Commitment::Processed));
 
     let parsed = parse_poller_ndjson(&poller).expect("parse poller ndjson");
     let ref_trace = TransitionTrace {
@@ -149,8 +163,6 @@ fn main() {
         Commitment::Confirmed,
         Commitment::Finalized,
     ] {
-        let bm_trace =
-            TransitionTrace::single(&bm_log.display().to_string(), bm_seq.clone(), commitment);
         let diff: SequenceDiff = diff_sequences(&bm_trace, &ref_trace, commitment);
         eprintln!(
             "{}: common_prefix={} bm={} ref={} missing_from_ref={} missing_from_bm={}",

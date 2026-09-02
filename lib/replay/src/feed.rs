@@ -1743,7 +1743,7 @@ pub fn publish_cluster_finalized(
             .committed_slot()
             .saturating_sub(tracker.finalized_slot()) as f64,
     );
-    tracing::debug!(slot, "cluster finalized (supermajority root)");
+    tracing::info!(slot, "cluster finalized (supermajority root)");
 }
 
 /// Publish cluster-optimistically-confirmed slots (agave `confirmed`
@@ -1769,7 +1769,7 @@ pub fn publish_cluster_confirmed(
             slot,
             SlotPhase::Confirmed,
         )));
-        tracing::debug!(slot, "cluster optimistically confirmed (exact hash >2/3)");
+        tracing::info!(slot, "cluster optimistically confirmed (exact hash >2/3)");
     }
     let frontier = bridge.view.committed_slot();
     ::metrics::counter!(CLUSTER_CONFIRMED_TOTAL).increment(slots.len() as u64);

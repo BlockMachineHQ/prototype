@@ -174,6 +174,65 @@ pub fn parse_bm_slot_replayed_log(text: &str) -> Vec<SlotTransition> {
     out
 }
 
+/// Parse bm's full commitment trace from one log: `slot replayed` INFO
+/// lines are the processed/committed sequence, `cluster optimistically
+/// confirmed` lines the exact-hash >2/3 confirmed sequence, and
+/// `cluster finalized` lines the supermajority-root finalized sequence.
+/// Missing line classes simply leave that commitment empty (an older
+/// revision's log), so the same parser serves pre- and post-commitment
+/// builds.
+pub fn parse_bm_commitments_log(source: &str, text: &str) -> TransitionTrace {
+    fn marker_seq(text: &str, marker: &str) -> Vec<SlotTransition> {
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let stripped = ansi_stripped(line);
+            let Some(at) = stripped.find(marker) else {
+                continue;
+            };
+            let after = &stripped[at + marker.len()..];
+            let Some(slot_field) = after.find("slot=") else {
+                continue;
+            };
+            let digits: String = after[slot_field + "slot=".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            let Ok(slot) = digits.parse::<u64>() else {
+                continue;
+            };
+            let ts = stripped
+                .find(|c: char| c.is_ascii_digit())
+                .map(|i| {
+                    stripped[i..]
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .unwrap_or_default();
+            out.push(SlotTransition { ts, slot });
+        }
+        out
+    }
+    TransitionTrace {
+        source: source.to_string(),
+        transitions: BTreeMap::from([
+            (
+                Commitment::Processed.key().to_string(),
+                marker_seq(text, "slot replayed"),
+            ),
+            (
+                Commitment::Confirmed.key().to_string(),
+                marker_seq(text, "cluster optimistically confirmed"),
+            ),
+            (
+                Commitment::Finalized.key().to_string(),
+                marker_seq(text, "cluster finalized"),
+            ),
+        ]),
+    }
+}
+
 /// Strip ANSI CSI/escape sequences (log files piped through `tee` keep
 /// the subscriber's color codes).
 fn ansi_stripped(line: &str) -> String {
