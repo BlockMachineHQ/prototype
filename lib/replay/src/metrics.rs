@@ -28,6 +28,12 @@ pub const REPLAY_STALE_SETS: &str = "bm_replay_stale_sets_total";
 /// Sibling block-version completions: a slot completing whose set-0 merkle
 /// root differs from its first-completed version (Phase 1 / P0-10 evidence).
 pub const REPLAY_SIBLING_COMPLETIONS: &str = "bm_replay_sibling_completions_total";
+// Observer-bank registry (Phase 2): retention envelope + delta-union bytes.
+pub const OBSERVER_PENDING_BANKS: &str = "bm_replay_observer_pending_banks";
+pub const OBSERVER_DEAD_LEDGER: &str = "bm_replay_observer_dead_ledger";
+pub const OBSERVER_EVICTED_TOTAL: &str = "bm_replay_observer_evicted_total";
+pub const OBSERVER_SUPERSEDED_TOTAL: &str = "bm_replay_observer_superseded_total";
+pub const OBSERVER_SCRATCH_BYTES: &str = "bm_replay_observer_scratch_bytes";
 pub const REPLAY_COST_ADMISSION_REJECTED: &str = "bm_replay_cost_admission_rejected_total";
 pub const REPLAY_BUFFERED_DROPPED: &str = "bm_replay_buffered_dropped_total";
 pub const REPLAY_HEARTBEAT: &str = "bm_replay_heartbeat_total";
@@ -209,6 +215,26 @@ pub fn describe() {
     describe_counter!(
         REPLAY_SIBLING_COMPLETIONS,
         "Completions of a conflicting block version (differing set-0 merkle root) of an already-completed slot"
+    );
+    describe_gauge!(
+        OBSERVER_PENDING_BANKS,
+        "Speculative observer banks retained in the registry (live candidates, all versions)"
+    );
+    describe_gauge!(
+        OBSERVER_DEAD_LEDGER,
+        "Dead-bank evidence ledger entries (superseded + evicted, bounded)"
+    );
+    describe_counter!(
+        OBSERVER_EVICTED_TOTAL,
+        "Observer banks dropped by retention eviction (liveness-affecting only)"
+    );
+    describe_counter!(
+        OBSERVER_SUPERSEDED_TOTAL,
+        "Observer banks superseded by durable-root advance"
+    );
+    describe_gauge!(
+        OBSERVER_SCRATCH_BYTES,
+        "Aggregate private scratch bytes across pending observer banks (delta-union budget evidence)"
     );
     describe_counter!(
         REPLAY_COST_ADMISSION_REJECTED,

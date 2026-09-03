@@ -1463,6 +1463,7 @@ fn run(
         ));
 
         maybe_log(&mut stats, &slots, driver, &oracle, &fork_choice, &tip);
+        observer_forks.emit_metrics();
 
         // Wedge check. Reset the warn rate-limiter whenever the frontier advances;
         // otherwise, once it has been still past the timeout with a non-empty
@@ -2027,6 +2028,7 @@ fn replay_ready_slots(
         // keeps the dashboard live throughout catch-up.
         counter!(REPLAY_HEARTBEAT).increment(1);
         maybe_log(stats, slots, driver, oracle, fork_choice, tip);
+        observer_forks.emit_metrics();
     }
 }
 

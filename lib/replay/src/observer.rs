@@ -72,6 +72,15 @@ pub struct SpeculativeScratch {
     bytes: u64,
 }
 
+/// One entry of the scratch's net delta: a final write, or a delete of an
+/// account the shared overlay holds. The promote path must apply BOTH — a
+/// delete that vanishes on promote would resurrect a removed account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScratchDelta {
+    Write(AccountSharedData),
+    Delete,
+}
+
 enum ScratchEntry {
     Write(AccountSharedData),
     Delete,
@@ -124,15 +133,16 @@ impl SpeculativeScratch {
         }
     }
 
-    /// Net private write-set (for the future promote-to-commit path: a
-    /// confirmed speculative bank's already-replayed writes applied to the
-    /// durable delta).
-    pub fn take_writes(self) -> Vec<(Pubkey, AccountSharedData)> {
+    /// Net private delta (for the future promote-to-commit path: a confirmed
+    /// speculative bank's already-replayed writes applied to the durable
+    /// delta). Carries deletes: a promote that dropped them would resurrect
+    /// deleted accounts on the committed frontier.
+    pub fn take_writes(self) -> Vec<(Pubkey, ScratchDelta)> {
         self.writes
             .into_iter()
-            .filter_map(|(pubkey, entry)| match entry {
-                ScratchEntry::Write(account) => Some((pubkey, account)),
-                ScratchEntry::Delete => None,
+            .map(|(pubkey, entry)| match entry {
+                ScratchEntry::Write(account) => (pubkey, ScratchDelta::Write(account)),
+                ScratchEntry::Delete => (pubkey, ScratchDelta::Delete),
             })
             .collect()
     }
@@ -233,6 +243,7 @@ pub struct ObserverForks {
     dead: Vec<(Slot, Hash, DeadClass)>,
     evicted: u64,
     superseded: u64,
+    last_metrics: Option<Instant>,
 }
 
 impl Default for ObserverForks {
@@ -248,6 +259,7 @@ impl ObserverForks {
             dead: Vec::new(),
             evicted: 0,
             superseded: 0,
+            last_metrics: None,
         }
     }
 
@@ -313,6 +325,36 @@ impl ObserverForks {
     /// Cumulative root supersessions.
     pub fn supersessions(&self) -> u64 {
         self.superseded
+    }
+
+    /// Aggregate private scratch bytes across every pending bank — the
+    /// delta-union footprint against the 8 GiB design budget (evidence
+    /// until execution integration stages real writes).
+    pub fn scratch_bytes(&self) -> u64 {
+        self.banks
+            .values()
+            .flatten()
+            .map(|bank| bank.scratch.bytes())
+            .sum()
+    }
+
+    /// Emit the observer-retention metrics at the feed's log cadence. The
+    /// registry has no per-event emission point (inserts and supersessions
+    /// are cheap and frequent), so gauges are sampled here; the counters
+    /// are cumulative absolutes, so a skipped interval loses nothing.
+    pub fn emit_metrics(&mut self) {
+        const CADENCE: std::time::Duration = std::time::Duration::from_secs(10);
+        if let Some(last) = self.last_metrics
+            && last.elapsed() < CADENCE
+        {
+            return;
+        }
+        self.last_metrics = Some(Instant::now());
+        ::metrics::gauge!(crate::metrics::OBSERVER_PENDING_BANKS).set(self.pending() as f64);
+        ::metrics::gauge!(crate::metrics::OBSERVER_DEAD_LEDGER).set(self.dead_len() as f64);
+        ::metrics::counter!(crate::metrics::OBSERVER_EVICTED_TOTAL).absolute(self.evicted);
+        ::metrics::counter!(crate::metrics::OBSERVER_SUPERSEDED_TOTAL).absolute(self.superseded);
+        ::metrics::gauge!(crate::metrics::OBSERVER_SCRATCH_BYTES).set(self.scratch_bytes() as f64);
     }
 
     /// Oldest-first eviction to the retention cap. The design's eviction
@@ -408,6 +450,26 @@ mod tests {
         forks.note_sibling_completion(100, 99, first, scalars.clone(), shared.clone());
         assert_eq!(forks.pending(), 3);
 
+        // Delta-union accounting: per-bank scratch bytes aggregate, and
+        // supersession retires them with the bank.
+        {
+            let versions = forks.banks.get_mut(&100).unwrap();
+            versions[0].scratch.stage_write(
+                Pubkey::new_unique(),
+                AccountSharedData::new(1, 100, &Pubkey::default()),
+            );
+            versions[1].scratch.stage_write(
+                Pubkey::new_unique(),
+                AccountSharedData::new(1, 23, &Pubkey::default()),
+            );
+        }
+        let versions = forks.banks.get_mut(&101).unwrap();
+        versions[0].scratch.stage_write(
+            Pubkey::new_unique(),
+            AccountSharedData::new(1, 5, &Pubkey::default()),
+        );
+        assert_eq!(forks.scratch_bytes(), 128);
+
         // Root advances past 100: both its versions supersede into the
         // ledger; 101 stays pending.
         forks.set_root(100);
@@ -415,6 +477,7 @@ mod tests {
         assert_eq!(forks.supersessions(), 2);
         assert_eq!(forks.dead_len(), 2);
         assert_eq!(forks.dead[0], (100, first, DeadClass::SupersededByRoot));
+        assert_eq!(forks.scratch_bytes(), 5);
     }
 
     #[test]
@@ -490,10 +553,19 @@ mod tests {
         scratch.stage_delete(key);
         assert!(scratch.get(&key, 7).unwrap().is_none());
         assert!(shared.get(&key).unwrap().is_none());
-        // take_writes yields exactly the staged writes (deletes dropped).
+        // take_writes yields the full net delta — writes AND deletes: a
+        // promote that dropped deletes would resurrect removed accounts.
         scratch.stage_write(key, AccountSharedData::new(7, 3, &Pubkey::default()));
+        let other = Pubkey::new_unique();
+        scratch.stage_delete(other);
         let writes = scratch.take_writes();
-        assert_eq!(writes.len(), 1);
-        assert_eq!(writes[0].1.lamports(), 7);
+        assert_eq!(writes.len(), 2);
+        assert!(writes.iter().any(|(k, delta)| *k == key
+            && matches!(delta, ScratchDelta::Write(acct) if acct.lamports() == 7)));
+        assert!(
+            writes
+                .iter()
+                .any(|(k, delta)| *k == other && matches!(delta, ScratchDelta::Delete))
+        );
     }
 }
