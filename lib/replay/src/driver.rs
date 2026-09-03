@@ -755,6 +755,15 @@ struct BranchLocalState {
     /// the slot executes (agave's replay checks committed costs post-
     /// execution in `blockstore_processor::check_block_cost_limits`).
     cost_tracker: Mutex<CostTracker>,
+    /// Actual-executed-cost tracker (agave `get_transaction_costs` +
+    /// `check_block_cost_limits`): fed per PROCESSED transaction with real
+    /// executed units + loaded data size after SVM execution. An over-limit
+    /// result is what kills a block in agave replay; here it sets
+    /// `actual_cost_exceeded` for the post-replay taxonomy split
+    /// (speculative dead-bank vs canonical evidence).
+    actual_cost_tracker: Mutex<CostTracker>,
+    /// Set when `actual_cost_tracker.try_add` rejected; read after replay.
+    actual_cost_exceeded: AtomicBool,
 }
 
 /// Typed block-cost admission rejection (per-slot `CostTracker::try_add`
@@ -1188,6 +1197,8 @@ impl ReplayDriver {
                 recent_blockhashes: Mutex::new(recent_blockhashes),
                 slot_write_delta: Mutex::new(None),
                 cost_tracker: Mutex::new(CostTracker::default()),
+                actual_cost_tracker: Mutex::new(CostTracker::default()),
+                actual_cost_exceeded: AtomicBool::new(false),
             },
             ticks_per_slot,
             hashes_per_tick_enabled: hashes_per_tick.is_some(),
@@ -2217,6 +2228,10 @@ impl ReplayDriver {
         // Fresh block-cost tracker per slot — agave banks own one per bank
         // (`Bank::new` → `CostTracker::default()`).
         *self.branch.cost_tracker.lock().unwrap() = CostTracker::default();
+        *self.branch.actual_cost_tracker.lock().unwrap() = CostTracker::default();
+        self.branch
+            .actual_cost_exceeded
+            .store(false, Ordering::Relaxed);
         let epoch = self.epoch_schedule.get_epoch(slot);
         let parent_epoch = self.epoch_schedule.get_epoch(parent_slot);
 
@@ -3712,6 +3727,40 @@ impl ReplayDriver {
         admit_transactions(&mut tracker, entry_txs, &feature_set)
     }
 
+    /// Feed one EXECUTED transaction's actual cost into the slot's
+    /// actual-cost tracker — agave's replay verification costs
+    /// (`get_transaction_costs` + `check_block_cost_limits`,
+    /// ledger/src/blockstore_processor.rs:342-381): the cost model consumes
+    /// the real executed units + loaded data size, and `try_add` enforces
+    /// the block budget with first-offender semantics. Over-limit here is
+    /// what kills a block in agave; bm's split is the drop-vs-halt taxonomy:
+    /// a SPECULATIVE bank over limit dies (`DeadClass::OverCost`), the
+    /// canonical single-fork path stays evidence-mode (it cannot skip a
+    /// 52%-confirmed block).
+    pub(crate) fn admit_actual_cost(
+        &self,
+        tx: &ReplayTransaction,
+        executed_units: u64,
+        loaded_accounts_data_size: u32,
+    ) -> Result<(), CostTrackerError> {
+        let ec = self.epoch_ctx();
+        let cost = CostModel::calculate_cost_for_executed_transaction(
+            tx,
+            executed_units,
+            loaded_accounts_data_size,
+            &ec.feature_set,
+        );
+        let mut tracker = self.branch.actual_cost_tracker.lock().unwrap();
+        tracker.try_add(&cost).map(|_| ())
+    }
+
+    /// Whether the slot's ACTUAL executed costs exceeded the block budget
+    /// (checked after replay; evidence for canonical slots, dead-bank for
+    /// speculative ones). Reset by the next `prepare_slot`.
+    pub(crate) fn actual_cost_exceeded(&self) -> bool {
+        self.branch.actual_cost_exceeded.load(Ordering::Relaxed)
+    }
+
     /// Snapshot the slot's execution constants once, to share across a group's
     /// parallel `execute_entry` calls. The blockhash window only changes at slot
     /// freeze, so this is stable for the whole slot's execution.
@@ -3915,6 +3964,21 @@ impl ReplayDriver {
             let Ok(processed) = result else {
                 continue;
             };
+            // Actual-cost admission (agave replay's committed-cost
+            // verification): every PROCESSED tx feeds its real executed
+            // units + loaded data size into the slot's actual tracker.
+            if self
+                .admit_actual_cost(
+                    tx,
+                    processed.executed_units(),
+                    processed.loaded_accounts_data_size(),
+                )
+                .is_err()
+            {
+                self.branch
+                    .actual_cost_exceeded
+                    .store(true, Ordering::Relaxed);
+            }
             signature_count = signature_count.saturating_add(tx.num_transaction_signatures());
             let fee_details = processed.fee_details();
             transaction_fee = transaction_fee.saturating_add(fee_details.transaction_fee());

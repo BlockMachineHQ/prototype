@@ -48,9 +48,9 @@ use crate::metrics::{
     OVERLAY_FLUSH_COMMIT_NS, OVERLAY_FLUSH_ERROR, OVERLAY_GET_BASE, OVERLAY_GET_HOT,
     OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS, REPLAY_APPLY_WRITES_NS,
     REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS, REPLAY_COMMIT_COLLECT_NS,
-    REPLAY_COMPLETED_SEEN, REPLAY_COST_ADMISSION_REJECTED, REPLAY_CRITICAL_PATH_DAG_NS,
-    REPLAY_DAG_CALC_NS, REPLAY_ENTRIES, REPLAY_ENTRY_LOCKS_NS, REPLAY_EXEC_GROUPS,
-    REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS,
+    REPLAY_COMPLETED_SEEN, REPLAY_COST_ACTUAL_REJECTED, REPLAY_COST_ADMISSION_REJECTED,
+    REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_DAG_CALC_NS, REPLAY_ENTRIES, REPLAY_ENTRY_LOCKS_NS,
+    REPLAY_EXEC_GROUPS, REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS,
     REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS, REPLAY_EXECUTED_FRONTIER,
     REPLAY_FEED_DISPATCH_NS, REPLAY_FINALIZE_SLOT_NS, REPLAY_FIRST_GAP_ABOVE_FRONTIER,
     REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING, REPLAY_HARVEST_VOTES_NS,
@@ -1986,6 +1986,15 @@ fn replay_ready_slots(
         stats.slots_replayed += 1;
         stats.entries_replayed += outcome.entry_count;
         stats.transactions_replayed += outcome.tx_count;
+        // Actual-cost verdict (agave's dead-slot rule, evidence-mode on the
+        // confirmed chain): the executed costs exceeded the block budget.
+        if driver.actual_cost_exceeded() {
+            counter!(REPLAY_COST_ACTUAL_REJECTED).increment(1);
+            tracing::warn!(
+                slot,
+                "slot's actual executed costs exceeded the block budget (agave would dead-bank; canonical evidence-mode)"
+            );
+        }
         let dag_job = outcome
             .dag_job
             .take()
@@ -2169,16 +2178,29 @@ fn run_speculative_step(
     driver.end_speculative(snapshot);
     match outcome {
         Ok(Ok(outcome)) => {
-            observer_forks.mark_frozen(slot, root, outcome.computed_hash);
-            counter!(SPECULATIVE_EXECUTED).increment(1);
-            tracing::info!(
-                slot,
-                %root,
-                hash = %outcome.computed_hash,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                entries = outcome.entry_count,
-                "speculative sibling bank frozen"
-            );
+            // The taxonomy's dead-bank arm: agave kills an over-cost block;
+            // a speculative candidate dies with evidence instead of
+            // freezing (the canonical chain above stays evidence-mode).
+            if driver.actual_cost_exceeded() {
+                observer_forks.mark_dead(slot, root, crate::observer::DeadClass::OverCost);
+                counter!(SPECULATIVE_FAILED).increment(1);
+                tracing::info!(
+                    slot,
+                    %root,
+                    "speculative sibling bank died: over block-cost budget"
+                );
+            } else {
+                observer_forks.mark_frozen(slot, root, outcome.computed_hash);
+                counter!(SPECULATIVE_EXECUTED).increment(1);
+                tracing::info!(
+                    slot,
+                    %root,
+                    hash = %outcome.computed_hash,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    entries = outcome.entry_count,
+                    "speculative sibling bank frozen"
+                );
+            }
         }
         Ok(Err(error)) => {
             observer_forks.mark_dead(slot, root, crate::observer::DeadClass::ExecutionFailed);

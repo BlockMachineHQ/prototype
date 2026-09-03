@@ -39,6 +39,16 @@ use crate::overlay::{OverlayAccount, OverlayStore};
 /// default, 2026-09-02: 8,192 banks / 512 branch depth / 8 GiB delta union).
 pub const MAX_OBSERVER_BANKS: usize = 8_192;
 
+/// Delta-union budget: the total private scratch bytes across retained
+/// banks (pending banks hold none until executed; frozen banks retain
+/// their write-sets). Liveness-affecting only — never safety.
+pub const MAX_DELTA_UNION_BYTES: u64 = 8 << 30;
+
+/// Branch-depth design cap (512) — evidence gauge only tonight: the
+/// registry measures its observed max; enforcement rides the executed-bank
+/// topology work.
+pub const MAX_BRANCH_DEPTH: usize = 512;
+
 /// Cheap, exactly-copyable per-slot branch scalars — the subset of
 /// [`crate::driver::ReplayDriver`]'s branch-local state that an observer
 /// bank snapshots today. The heavyweight per-bank machinery (accounts
@@ -205,6 +215,10 @@ pub enum DeadClass {
     /// the canonical path stays fatal, a speculative candidate dies with
     /// evidence.
     ExecutionFailed,
+    /// The block's ACTUAL executed costs exceeded the block budget
+    /// (`CostTracker::try_add` over committed costs — agave's dead-slot
+    /// rule). Canonical slots stay evidence-mode; speculative banks die.
+    OverCost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,6 +398,8 @@ impl ObserverForks {
 
     /// Mark a candidate frozen with its computed bank hash (speculative
     /// execution succeeded). Returns false for an unknown/absent identity.
+    /// Freezing retains the bank's scratch write-set, so retention
+    /// (including the delta-union budget) re-enforces here.
     pub fn mark_frozen(&mut self, slot: Slot, root: Hash, computed: Hash) -> bool {
         let Some(bank) = self
             .banks
@@ -393,6 +409,7 @@ impl ObserverForks {
             return false;
         };
         bank.status = BankStatus::Frozen(computed);
+        self.enforce_retention();
         true
     }
 
@@ -442,6 +459,32 @@ impl ObserverForks {
             .sum()
     }
 
+    /// Longest parent-chain depth among retained banks (each hop must land
+    /// on another retained bank's slot). The 512 design cap's evidence
+    /// gauge — measured, not yet enforced (enforcement rides the
+    /// executed-bank topology work).
+    pub fn max_branch_depth(&self) -> usize {
+        let mut max_depth = 0;
+        for bank in self.banks.values().flatten() {
+            let mut depth = 0;
+            let mut cursor = bank.parent;
+            'walk: loop {
+                if depth > MAX_BRANCH_DEPTH {
+                    break;
+                }
+                match self.banks.get(&cursor) {
+                    Some(versions) if !versions.is_empty() => {
+                        depth += 1;
+                        cursor = versions[0].parent;
+                    }
+                    _ => break 'walk,
+                }
+            }
+            max_depth = max_depth.max(depth);
+        }
+        max_depth.min(MAX_BRANCH_DEPTH)
+    }
+
     /// Emit the observer-retention metrics at the feed's log cadence. The
     /// registry has no per-event emission point (inserts and supersessions
     /// are cheap and frequent), so gauges are sampled here; the counters
@@ -459,6 +502,8 @@ impl ObserverForks {
         ::metrics::counter!(crate::metrics::OBSERVER_EVICTED_TOTAL).absolute(self.evicted);
         ::metrics::counter!(crate::metrics::OBSERVER_SUPERSEDED_TOTAL).absolute(self.superseded);
         ::metrics::gauge!(crate::metrics::OBSERVER_SCRATCH_BYTES).set(self.scratch_bytes() as f64);
+        ::metrics::gauge!(crate::metrics::OBSERVER_MAX_BRANCH_DEPTH)
+            .set(self.max_branch_depth() as f64);
     }
 
     /// Oldest-first eviction to the retention cap. The design's eviction
@@ -468,7 +513,12 @@ impl ObserverForks {
     /// EVERY retained bank (pending and frozen — frozen banks hold their
     /// scratch write-sets, so they spend the same delta-union budget).
     fn enforce_retention(&mut self) {
-        while self.banks.values().map(Vec::len).sum::<usize>() > MAX_OBSERVER_BANKS {
+        loop {
+            let count_over = self.banks.values().map(Vec::len).sum::<usize>() > MAX_OBSERVER_BANKS;
+            let bytes_over = self.scratch_bytes() > MAX_DELTA_UNION_BYTES;
+            if !count_over && !bytes_over {
+                break;
+            }
             let Some(victim_slot) = self
                 .banks
                 .iter()

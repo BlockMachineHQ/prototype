@@ -34,6 +34,7 @@ pub const OBSERVER_DEAD_LEDGER: &str = "bm_replay_observer_dead_ledger";
 pub const OBSERVER_EVICTED_TOTAL: &str = "bm_replay_observer_evicted_total";
 pub const OBSERVER_SUPERSEDED_TOTAL: &str = "bm_replay_observer_superseded_total";
 pub const OBSERVER_SCRATCH_BYTES: &str = "bm_replay_observer_scratch_bytes";
+pub const OBSERVER_MAX_BRANCH_DEPTH: &str = "bm_replay_observer_max_branch_depth";
 // Speculative sibling execution (Phase 2): Wait-state observer banks.
 pub const SPECULATIVE_EXECUTED: &str = "bm_replay_speculative_executed_total";
 pub const SPECULATIVE_FAILED: &str = "bm_replay_speculative_failed_total";
@@ -41,6 +42,7 @@ pub const SPECULATIVE_SKIPPED: &str = "bm_replay_speculative_skipped_total";
 pub const SPECULATIVE_HASH_AGREE: &str = "bm_replay_speculative_hash_agree_total";
 pub const SPECULATIVE_HASH_DISAGREE: &str = "bm_replay_speculative_hash_disagree_total";
 pub const REPLAY_COST_ADMISSION_REJECTED: &str = "bm_replay_cost_admission_rejected_total";
+pub const REPLAY_COST_ACTUAL_REJECTED: &str = "bm_replay_cost_actual_rejected_total";
 pub const REPLAY_BUFFERED_DROPPED: &str = "bm_replay_buffered_dropped_total";
 pub const REPLAY_HEARTBEAT: &str = "bm_replay_heartbeat_total";
 pub const REPLAY_TAKE_SLOT_NS: &str = "bm_replay_take_slot_ns_total";
@@ -243,6 +245,10 @@ pub fn describe() {
         OBSERVER_SCRATCH_BYTES,
         "Aggregate private scratch bytes across pending observer banks (delta-union budget evidence)"
     );
+    describe_gauge!(
+        OBSERVER_MAX_BRANCH_DEPTH,
+        "Longest retained parent-chain depth (design cap 512; evidence until topology-aware enforcement)"
+    );
     describe_counter!(
         SPECULATIVE_EXECUTED,
         "Speculative sibling observer banks executed and frozen (Wait-state, never promoted)"
@@ -267,6 +273,11 @@ pub fn describe() {
         REPLAY_COST_ADMISSION_REJECTED,
         "Slots whose estimated block-cost admission failed CostTracker::try_add \
          (evidence mode on the single-fork runtime; agave replay fails block verification)"
+    );
+    describe_counter!(
+        REPLAY_COST_ACTUAL_REJECTED,
+        "Slots whose ACTUAL executed costs exceeded the block budget (agave's dead-slot rule; \
+         canonical evidence-mode, speculative banks die)"
     );
     describe_counter!(
         REPLAY_BUFFERED_DROPPED,
