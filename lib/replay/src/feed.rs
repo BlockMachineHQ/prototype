@@ -404,6 +404,9 @@ impl HarvestState {
         window: &ShredWindow,
         slots: &mut BTreeMap<Slot, Slot>,
         fork_choice: &Mutex<ForkChoice>,
+        fork_graph: &solana_svm_type_overrides::sync::Arc<
+            solana_svm_type_overrides::sync::RwLock<crate::driver::ForkAncestry>,
+        >,
         bridge: &Bridge,
     ) -> u64 {
         let hi = frontier.saturating_add(HARVEST_WINDOW);
@@ -420,6 +423,9 @@ impl HarvestState {
             if let Some(parent) = window.completed_slot_parent(slot) {
                 tracing::info!(slot, parent, "healed completion-map hole from window state");
                 slots.insert(slot, parent);
+                // The healed slot's ancestry edge, in lockstep with the map
+                // (the program cache's visibility walk depends on it).
+                fork_graph.write().unwrap().insert_edge(slot, parent);
             }
         }
         let window_slots: Vec<(Slot, Slot)> = slots
@@ -928,7 +934,7 @@ fn run(
     // Seeded from the spool collector at the parallel-bootstrap hand-off: every
     // slot the window completed while the snapshot downloaded. Empty on a plain
     // (serial) start.
-    let mut slots: BTreeMap<Slot, Slot> = initial;
+    let mut slots: BTreeMap<Slot, Slot> = initial.clone();
     // First-completed set-0 merkle root per slot — the version identity the
     // sibling-completion policy compares against (spool-seeded slots learn
     // their reference root from the first live completion).
@@ -937,6 +943,17 @@ fn run(
     // completed conflicting version above the root, bounded, superseded as
     // the root advances.
     let mut observer_forks = crate::observer::ObserverForks::new();
+    // Seed the exact fork ancestry from the spool hand-off: these slots
+    // pre-date the completion channel, so their (slot -> parent) edges
+    // would otherwise be missing and the program cache's visibility walk
+    // would answer Unknown above the root for every spool-seeded slot —
+    // wedging the first transaction that touches a program deployed inside
+    // the seeded gap (observed live on the P1 canary, 2026-09-03: a
+    // program deployed at slot 443830867 inside the resume spool spun
+    // `assign_program` forever).
+    for (&slot, &parent) in &initial {
+        driver.fork_graph.write().unwrap().insert_edge(slot, parent);
+    }
     let (mut dag, async_profiles) = DagState::new();
     let mut stats = FeedStats::new(driver.current_slot(), async_profiles);
 
@@ -1871,7 +1888,14 @@ fn replay_ready_slots(
         // off the feed thread; the first pass may wait, then the worker's result
         // wakes the feed immediately. The inline path remains the fallback if the
         // worker is unavailable or exits.
-        let harvest_ns = harvest.run_or_request(parent, window, slots, fork_choice, bridge);
+        let harvest_ns = harvest.run_or_request(
+            parent,
+            window,
+            slots,
+            fork_choice,
+            &driver.fork_graph,
+            bridge,
+        );
         stats.profile.harvest_votes_ns = stats.profile.harvest_votes_ns.saturating_add(harvest_ns);
         let slot = match next_action(fork_choice, slots, parent, |s| {
             driver.epoch_beyond_support(s)
@@ -4122,7 +4146,19 @@ mod tests {
         let fork_choice = std::sync::Mutex::new(bm_shred::ForkChoice::new(565, stakes, 100));
         let bridge = bridge_for_tests();
         let mut harvest = HarvestState::new(window.clone());
-        harvest.run_or_request(565, &window, &mut slots, &fork_choice, &bridge);
+        let fork_graph = solana_svm_type_overrides::sync::Arc::new(
+            solana_svm_type_overrides::sync::RwLock::new(crate::driver::ForkAncestry::new(565)),
+        );
+        // 568 completed through the normal path earlier (edge present);
+        // only 567's edge was lost with the map hole.
+        fork_graph.write().unwrap().insert_edge(568, 567);
+        harvest.run_or_request(565, &window, &mut slots, &fork_choice, &fork_graph, &bridge);
+        // The healed slot's ancestry edge landed in lockstep with the map.
+        use solana_program_runtime::loaded_programs::ForkGraph;
+        assert_eq!(
+            fork_graph.read().unwrap().relationship(567, 568),
+            solana_program_runtime::loaded_programs::BlockRelation::Ancestor
+        );
 
         // The hole is healed from window state and the edge relinked: 568's
         // subtree weight now propagates through 567 down to the frontier's
