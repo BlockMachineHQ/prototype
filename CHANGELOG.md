@@ -41,6 +41,18 @@ Full night report: [Phase 2 speculative execution landed]
   Live at tip: shadow tracks the frontier degenerate-agree (expected
   pre-sibling-insertion), zero actual-cost rejections (mainnet fits the
   real budget; the estimate rejections are an overcount artifact).
+- **Close-out — three incidents recorded** ([full
+  signatures](docs/reports/2026-09-03-phase2-speculative-execution.md)):
+  (1) **resume-leg oracle starvation** — every checkpoint-resumed leg on
+  tonight's code starves the oracle after a short restored-tally tail
+  (fresh legs reconcile ~100%; starved legs' `vote_scan_ms` collapses
+  6x) — no resume rotations until fixed; (2) **blocker 3 reproduced at a
+  fixed slot** — both hosts' replaying legs halted fatally at slot
+  443969459 on the same missing-ALT transaction, quarantine artifacts on
+  both hosts, both stores terminal; (3) **A1 tmpfs exhaustion** from
+  leaked test stores + a 22 GB stale incident log — cleaned, sweep fix
+  landed (`ebf4c41`). Overnight: A1 soaks `ce6960c` fresh at tip; P1
+  canaries the line head `ebf4c41` fresh.
 
 ## 2026-09-03 (session 6)
 

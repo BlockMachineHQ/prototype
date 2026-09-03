@@ -152,16 +152,86 @@ Phase 3 stretch:
 - **`540a7f1` — per-era `CostTrackerLimits`** (P0-3): both trackers apply
   `params_at_slot(slot).cost_limits(raise_block_limits_to_100m)` at
   prepare_slot (agave `apply_cost_tracker_limits_for_active_features`).
-- **A1 rotated to `540a7f1`** (second clean checkpoint-resume of the
-  night, ~12:20Z): back at tip within minutes, 102.5k+ matched,
-  `bankhash_mismatched=0`. Live signals: the shadow HSF tracks the
-  frontier one-transition-per-commit with agree=1250/diverge=0 —
-  degenerate-agree as expected while only canonical banks join the tree
-  (sibling/speculative banks are not HSF inputs yet; that is the Phase 3
-  wiring); and **zero actual-cost rejections** — mainnet blocks fit the
-  real per-era budget, confirming the estimated-cost rejections are an
-  estimate-overcount artifact, not a cluster violation.
-- P1 continues its fresh catch-up on `16f1c2f` (98.5k+ matched, zero
-  mismatch, closing slowly in its documented 32-GB regime; zero drops,
-  zero stalls). It keeps canarying the scratch core overnight and rotates
-  to the line head once at tip (morning operator decision).
+- **`ebf4c41` — stale-test-dir sweep** (see the disk incident below).
+
+## Addendum 2 (13:00Z): three incidents recorded — read before any rotation
+
+### 1. Resume-leg oracle starvation (NEW regression, line-head blocker)
+
+**Every checkpoint-RESUMED leg on tonight's code starves the bank-hash
+oracle; every FRESH leg reconciles ~100%.** Signature: after resume, the
+oracle reconciles a short tail of restored-tally slots, then
+`oracle_reconciled_frontier` freezes while `bankhash_pending` grows
+unbounded and `bankhash_matched` stops; zero mismatches, zero
+cluster-only, latch/commit healthy. Chronology:
+
+- Rotation 1 (`e2743f4`, resumed from the healthy 8.5 h `2ae1b4d`
+  checkpoint): reconciled only ~65% of its 9.3k replayed catch-up slots.
+- Rotation 2 (`540a7f1`, resumed from rotation 1's checkpoint): +493
+  slots (the restored nearly-complete tallies), then frozen at
+  `443963318` — matched pinned at 102,571 for its whole window.
+- The 12:10Z leg (`ce6960c`, resumed): reconciled +0; frozen at the same
+  `443963318`; ended in the ALT fatal below. `bankhash_pending` reached
+  6,121 with `oldest_unreconciled=443962790`.
+- Fresh legs on `16f1c2f` (P1, 101.4k matched) and `ce6960c` (A1
+  current, ~100%) reconcile perfectly — the code bisect through
+  commits was a red herring; the discriminator is fresh-vs-resume.
+- Concrete code-level clue for the morning: starved legs show
+  `vote_scan_ms` ≈ 0.5 ms vs healthy legs' 3-4 ms — the in-block vote
+  scan appears to find little/nothing on resumed legs. The vote-intake
+  path (`collect_successful_votes` → `oracle::vote_bank_hash` →
+  `observe_cluster_vote`) and the restored `floor`/tally state are the
+  suspects. Latch thresholds (same catalog) are correct on starved legs
+  (~438M SOL total), so the catalog is not the cause.
+- **Operational consequence: no checkpoint-resume rotations on this line
+  until fixed; every leg must start `--fresh-snapshot`.**
+
+### 2. Blocker 3 (recurrent missing-ALT fatal) reproduced at a fixed slot
+
+Two independent legs — P1 (`16f1c2f`, fresh) at 12:53Z and A1's 12:10Z
+resumed leg (`ce6960c`) — both halted fatally at **slot 443969459** on
+the same transaction shape: `Transaction loads an address table account
+that doesn't exist`, table
+`62w7ih3gRoV66mXa6fYFVe4iv2qafB7fpgYx7JXb2D8h`, `location=Absent`
+(entry 133, signature
+`2GYNW2r92SDmN1szWUEYVRgmu7h3m3RJe2j2zcCbqYrmneTcsfoJwUhKpeWuEcBQnKYBUTG1GeqXAT1f2VR4zGdk`).
+A1's quarantine artifact is at
+`/home/bm/.blockmachine/ledger/extracted/fatal-evidence/` (that store is
+now terminal). Same-slot determinism across hosts/legs is the cleanest
+reproduction blocker 3 has had. Both fatal legs exited non-zero without
+checkpoint authorization — their stores are terminal and must not be
+reopened. A fresh snapshot taken after the fatal slot clears the hurdle
+(A1's current leg started past it and runs clean).
+
+### 3. A1 tmpfs exhaustion (fixed, `ebf4c41`)
+
+A1's 32 GB tmpfs `/tmp` hit 95% (a 22 GB dead `soak-launch.log` leaked
+during the session-6 wedge incident plus ~3.5 GB of leaked test-store
+dirs — the fixtures pre-allocate 128 MB delta segments). The store's
+statvfs runway guard then failed the gate's boundary test ("disk
+exhausted") even with 1.3 TB free on the backing disk. Cleaned the
+leaks; `ebf4c41` sweeps stale prefix-matching test dirs (>1 h) once per
+test process.
+
+### Final host state (handoff)
+
+| Host | Revision | State |
+|---|---|---|
+| A1 | `ce6960c` fresh | **Overnight soak**: at tip (lag 0-3), ~4.5k matched, 0 mismatch, pending ~5, RSS ~46 GB, tmux `bm-soak`, log `bm-20260903T121920Z.log`. Not the line head — rotating it means checkpoint-resume (blocked by the starvation bug), so it stays. |
+| P1 | `ebf4c41` fresh (line head) | Relaunched 12:57Z (tmux `0:1`): full-stack canary (scratch + speculation + shadow HSF + era limits); fresh snapshot lands past the fatal slot. Previous `16f1c2f` leg: 101.4k matched 0-mismatch catch-up, ended in the ALT fatal at 443969459 (store terminal, fresh-launched over it). A stale local Makefile override was stashed (`git stash list`). |
+
+### Morning actions (in order)
+
+1. Read P1/A1 overnight evidence; P1's leg validates (or not) the line
+   head fresh — including whether the shadow selector and speculation
+   exercised on real duplicate traffic.
+2. Root-cause the resume starvation (start: `vote_scan_ms` differential;
+   restored floor/tally interplay; a deterministic
+   checkpoint→restore→continue oracle test does NOT reproduce with
+   synthetic state, so the live resume data path is the suspect).
+3. Blocker 3: both fatal artifacts (A1 quarantine + P1's
+   `fatal-evidence` under its terminal store) against the fixed slot
+   443969459 — classify physical-absence vs inactivity.
+4. The unintended 12:10Z leg (a launch that slipped through a failed
+   gate's pipe semantics) is why A1's store went fresh; keep gate and
+   launch strictly sequenced.
