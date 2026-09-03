@@ -2054,6 +2054,35 @@ impl ReplayDriver {
         self.branch.slot.store(slot, Ordering::Relaxed);
     }
 
+    /// Root-advance of the program cache at commit — bm's port of agave's
+    /// `BankForks::set_root` → `Bank::prune_program_cache`
+    /// (runtime/src/bank_forks.rs:542, runtime/src/bank.rs:1644-1657):
+    /// reroot the global cache's `latest_root_slot` to the committed slot
+    /// and prune orphan-fork deployments, so committed deployments answer
+    /// `extract` via the `deployment_slot <= latest_root_slot` fast path
+    /// instead of the fork-graph fallback (structural defense beyond the
+    /// seeded-edge fix: the fallback is no longer load-bearing for the
+    /// committed chain). Without this, the cache's root stays at the
+    /// snapshot slot for the process lifetime.
+    ///
+    /// Deviations from agave, deliberate: the `epoch_boundary_preparation`
+    /// reroot/environment prune stays with the epoch-swap work (`None`
+    /// here prunes orphans only — agave's reroot returns `Some` only at an
+    /// epoch boundary), and bm's single committed chain needs no
+    /// `BankForks` fan-in. Called from the feed's commit housekeeping
+    /// AFTER `fork_graph.set_root` (agave prunes with the graph already
+    /// reroot'd), where no execution is in flight — the same feed-thread
+    /// serialization the per-slot processor swap already relies on.
+    pub fn reroot_program_cache(&self, root_slot: Slot) {
+        let processor = self.processor.read().unwrap();
+        let graph = self.fork_graph.read().unwrap();
+        processor
+            .global_program_cache
+            .write()
+            .unwrap()
+            .prune(root_slot, None, &graph);
+    }
+
     /// Cheap exact snapshot of the branch-local scalars (Phase 2
     /// observer-bank groundwork): the values a speculative observer bank
     /// freezes at creation from its parent. See
@@ -4957,6 +4986,101 @@ mod tests {
         // Edges at/below the root are inert.
         ancestry.insert_edge(101, 99);
         assert_eq!(ancestry.parents, HashMap::from([(110, 100)]));
+    }
+
+    #[test]
+    fn program_cache_reroot_advances_fast_path_and_prunes_orphans() {
+        use solana_program_runtime::loaded_programs::{ProgramCacheMatchCriteria, ProgramToLoad};
+        use solana_program_runtime::program_cache_entry::{
+            ProgramCacheEntryOwner, ProgramCacheEntryType,
+        };
+        use std::sync::Arc;
+
+        // The structural defense for the 2026-09-03 ancestry wedge: reroot
+        // the global cache at commit so committed deployments answer
+        // `extract` via `deployment_slot <= latest_root_slot` instead of the
+        // fork-graph fallback. Without reroot the cache's root stays at the
+        // SNAPSHOT slot for the process lifetime — every later deployment
+        // rides the fallback path (and spins assign_program when the graph
+        // cannot see it).
+        let (driver, _cache, _worker, _dir) = stake_cache_test_driver();
+        let start = {
+            let processor = driver.processor.read().unwrap();
+            processor
+                .global_program_cache
+                .read()
+                .unwrap()
+                .latest_root_slot
+        };
+        assert_eq!(start, 1, "cache root starts at the snapshot slot");
+
+        // resolution probe: extract resolves the key iff it leaves
+        // search_for (an unresolved entry is the assign_program spin shape).
+        let resolves = |key: &Pubkey, batch_slot: Slot| {
+            let processor = driver.processor.read().unwrap();
+            let cache = processor.global_program_cache.read().unwrap();
+            let mut search = vec![ProgramToLoad {
+                program_id: key,
+                loader: ProgramCacheEntryOwner::LoaderV4,
+                match_criteria: ProgramCacheMatchCriteria::NoCriteria,
+                last_modification_slot: 0,
+            }];
+            let mut batch = ProgramCacheForTxBatch::new(batch_slot);
+            cache.extract(
+                &mut search,
+                &mut batch,
+                &processor.program_runtime_environment,
+                false,
+                false,
+            );
+            search.is_empty()
+        };
+
+        // A deployment inside a seed gap: slot above the snapshot root with
+        // NO ancestry edge (unobserved by the graph — exactly the spool-seed
+        // wedge shape). It must spin before reroot and resolve after.
+        let committed_slot = start + 15;
+        let committed = Pubkey::new_unique();
+        // An orphan deployment on an unrooted branch above the final root:
+        // pruned at reroot (relationship Unknown → not Equal/Descendant).
+        let orphan_slot = start + 19;
+        let orphan = Pubkey::new_unique();
+        {
+            let processor = driver.processor.read().unwrap();
+            let mut cache = processor.global_program_cache.write().unwrap();
+            for (key, slot) in [(committed, committed_slot), (orphan, orphan_slot)] {
+                cache.assign_program(
+                    &processor.program_runtime_environment,
+                    key,
+                    slot,
+                    Arc::new(ProgramCacheEntry::new_tombstone(
+                        slot,
+                        ProgramCacheEntryOwner::LoaderV4,
+                        ProgramCacheEntryType::Closed,
+                    )),
+                );
+            }
+        }
+
+        // Pre-reroot (cache root still at the snapshot slot, no edges): both
+        // deployments are invisible — the assign_program spin shape.
+        assert!(!resolves(&committed, committed_slot + 10));
+        assert!(!resolves(&orphan, committed_slot + 10));
+
+        // The feed's commit order: ancestry reroot first, then the cache.
+        driver.fork_graph.write().unwrap().set_root(committed_slot);
+        driver.reroot_program_cache(committed_slot);
+
+        {
+            let processor = driver.processor.read().unwrap();
+            let cache = processor.global_program_cache.read().unwrap();
+            assert_eq!(cache.latest_root_slot, committed_slot);
+        }
+        // The committed deployment now resolves via the fast path —
+        // deployment_slot <= latest_root_slot — without any graph edge.
+        assert!(resolves(&committed, committed_slot + 10));
+        // The pruned orphan is gone from the index entirely.
+        assert!(!resolves(&orphan, committed_slot + 10));
     }
 
     use crate::stakes::ReplayStakesSeed;

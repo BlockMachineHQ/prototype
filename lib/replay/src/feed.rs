@@ -2011,6 +2011,10 @@ fn replay_ready_slots(
             harvest.frontier_advanced(slot, &fc);
         }
         driver.fork_graph.write().unwrap().set_root(slot);
+        // Program-cache root-advance AFTER the ancestry reroot (agave's
+        // BankForks::set_root → prune_program_cache order): committed
+        // deployments answer extract via the ≤ latest_root_slot fast path.
+        driver.reroot_program_cache(slot);
         observer_forks.set_root(slot);
         publish_commit(bridge, slot, parent, &outcome, driver, commitment);
         stats.profile.housekeeping_ns = stats
