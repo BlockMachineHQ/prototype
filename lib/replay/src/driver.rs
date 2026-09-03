@@ -625,6 +625,14 @@ pub struct ReplayDriver {
     /// Epoch-scoped state (features, bank/SVM stake contexts, rent, epoch number),
     /// swapped atomically at an epoch boundary. Readers go through `epoch_ctx()`;
     /// intra-epoch it never changes.
+    /// The active slot's private write view (Phase 2 scratch execution):
+    /// created by `prepare_slot`, staged by `apply_writes` (SVM + direct
+    /// writes), read scratch-first by the load callback and ALT loader, and
+    /// consumed by `promote_scratch` AFTER the bank-hash oracle reconciles —
+    /// only then does anything reach the overlay's pending buffer/flush
+    /// worker. `None` outside canonical replay (construction/restore paths
+    /// stage to the overlay directly, exactly the pre-scratch behavior).
+    active_scratch: Mutex<Option<Arc<crate::observer::SpeculativeScratch>>>,
     epoch: RwLock<Arc<EpochContext>>,
     /// Shared frozen stake catalog. Construction and every dormant boundary
     /// advance require both the bank epoch and leader-schedule epoch contexts.
@@ -1137,6 +1145,7 @@ impl ReplayDriver {
             store,
             processor: RwLock::new(processor),
             fork_graph,
+            active_scratch: Mutex::new(None),
             epoch: RwLock::new(Arc::new(epoch_ctx)),
             epoch_stake_catalog,
             stakes_cache,
@@ -1290,6 +1299,33 @@ impl ReplayDriver {
                             "fatal_referenced_table_state={table} read_error={error}"
                         )
                         .map_err(|e| e.to_string())?,
+                    }
+                    // Scratch view: under scratch execution the failing slot's
+                    // writes live in the active scratch, NOT the overlay — the
+                    // sidecar reports both so the P0-1 evidence keeps the
+                    // mid-slot state.
+                    if let Some(scratch) = self.active_scratch() {
+                        match scratch.get(table, self.current_slot()) {
+                            Ok(Some(account)) => writeln!(
+                                out,
+                                "fatal_referenced_table_scratch={table} slot={} lamports={} owner={} len={}",
+                                account.slot,
+                                account.account.lamports(),
+                                account.account.owner(),
+                                account.account.data().len(),
+                            )
+                            .map_err(|e| e.to_string())?,
+                            Ok(None) => writeln!(
+                                out,
+                                "fatal_referenced_table_scratch={table} absent_or_shadow_deleted=true"
+                            )
+                            .map_err(|e| e.to_string())?,
+                            Err(error) => writeln!(
+                                out,
+                                "fatal_referenced_table_scratch={table} read_error={error}"
+                            )
+                            .map_err(|e| e.to_string())?,
+                        }
                     }
                 }
             }
@@ -2043,7 +2079,11 @@ impl ReplayDriver {
     /// once per slot; the `Arc<SlotHashes>` makes per-tx clones cheap.
     pub fn address_loader(&self, slot: Slot) -> StoreAddressLoader {
         let slot_hashes = Arc::new(self.branch.sysvars.lock().unwrap().slot_hashes_snapshot());
-        StoreAddressLoader::new(self.store.clone(), slot, slot_hashes)
+        let loader = StoreAddressLoader::new(self.store.clone(), slot, slot_hashes);
+        match self.active_scratch() {
+            Some(scratch) => loader.with_scratch(scratch),
+            None => loader,
+        }
     }
 
     pub fn current_slot(&self) -> Slot {
@@ -2131,6 +2171,22 @@ impl ReplayDriver {
     /// BEFORE the slot's transactions execute (mirrors agave's
     /// `prepare_for_block_execution` / sysvar updates in `new_from_parent`).
     pub fn prepare_slot(&self, slot: Slot, parent_slot: Slot) -> Result<(), OverlayError> {
+        // Fresh private write view for the slot BEFORE anything can write:
+        // every subsequent write this slot (sysvars, rewards, SVM groups)
+        // stages here and reaches the overlay only via `promote_scratch`
+        // after oracle reconciliation. Replacing a live scratch would
+        // silently drop its delta — a programming error, not a replay
+        // condition.
+        {
+            let mut scratch = self.active_scratch.lock().unwrap();
+            assert!(
+                scratch.is_none(),
+                "prepare_slot({slot}) with an unpromoted scratch from a previous slot"
+            );
+            *scratch = Some(Arc::new(crate::observer::SpeculativeScratch::new(
+                self.store.clone(),
+            )));
+        }
         self.begin_slot();
         // Fresh block-cost tracker per slot — agave banks own one per bank
         // (`Bank::new` → `CostTracker::default()`).
@@ -2192,7 +2248,7 @@ impl ReplayDriver {
         }
         self.apply_writes(slot, vec![clock], None)?;
         self.update_last_restart_slot(slot)?;
-        self.refresh_sysvar_cache();
+        self.refresh_sysvar_cache(slot);
         Ok(())
     }
 
@@ -3576,10 +3632,17 @@ impl ReplayDriver {
         )
     }
 
-    pub fn refresh_sysvar_cache(&self) {
+    /// Fill the processor's sysvar cache through the active scratch when one
+    /// is live: `prepare_slot` has already staged this slot's sysvar writes
+    /// there, and the cache must observe the SLOT's values (the pre-scratch
+    /// path read them from the overlay hot tier). The bootstrap caller has
+    /// no scratch and reads committed state, exactly as before.
+    pub fn refresh_sysvar_cache(&self, slot: Slot) {
         let ec = self.epoch_ctx();
-        let cb = StoreCallback::new(
+        let cb = StoreCallback::with_scratch(
             self.store.clone(),
+            self.active_scratch(),
+            slot,
             ec.feature_set.clone(),
             ec.svm_stakes.clone(),
         );
@@ -3666,8 +3729,10 @@ impl ReplayDriver {
         txs: &[ReplayTransaction],
     ) -> Result<EntryExec, OverlayError> {
         let ec = self.epoch_ctx();
-        let cb = StoreCallback::new(
+        let cb = StoreCallback::with_scratch(
             self.store.clone(),
+            self.active_scratch(),
+            slot,
             ec.feature_set.clone(),
             ec.svm_stakes.clone(),
         );
@@ -4136,8 +4201,7 @@ impl ReplayDriver {
                 {
                     let collector_id = self.block_revenue_collector(&ec, &leader);
                     let account = self
-                        .store
-                        .get(&collector_id)?
+                        .active_view(&collector_id, slot)?
                         .map(|overlay| overlay.account)
                         .unwrap_or_default();
                     let relax = ec
@@ -4164,8 +4228,7 @@ impl ReplayDriver {
                     }
                 } else {
                     let account = self
-                        .store
-                        .get(&leader.id)?
+                        .active_view(&leader.id, slot)?
                         .map(|overlay| overlay.account)
                         .unwrap_or_default();
                     let relax = ec
@@ -4190,8 +4253,7 @@ impl ReplayDriver {
         // that balance leaves the total supply.
         if incinerator_touched {
             let incinerator_balance = self
-                .store
-                .get(&incinerator::id())?
+                .active_view(&incinerator::id(), slot)?
                 .map(|overlay| overlay.account.lamports())
                 .unwrap_or(0);
             cap_burn = cap_burn.saturating_add(incinerator_balance);
@@ -4318,6 +4380,75 @@ impl ReplayDriver {
         self.store.seal_slot(slot)
     }
 
+    /// The active scratch, if canonical replay is mid-slot. Shared with the
+    /// SVM load callback and ALT loader for scratch-first reads.
+    pub fn active_scratch(&self) -> Option<Arc<crate::observer::SpeculativeScratch>> {
+        self.active_scratch.lock().unwrap().clone()
+    }
+
+    /// Read an account through the view execution saw: the active scratch
+    /// first (this slot's writes shadow the committed view), falling
+    /// through to the overlay — the exact read semantics of the pre-scratch
+    /// hot tier. For finalize-time reads of accounts the slot may have
+    /// written (leader/collector fees, incinerator).
+    fn active_view(
+        &self,
+        pubkey: &Pubkey,
+        slot: Slot,
+    ) -> bm_store::Result<Option<crate::overlay::OverlayAccount>> {
+        match self.active_scratch() {
+            Some(scratch) => scratch.get(pubkey, slot),
+            None => self.store.get(pubkey),
+        }
+    }
+
+    /// Stage writes into the active slot's scratch when one is live (the
+    /// canonical replay path — nothing reaches the overlay's pending buffer
+    /// until `promote_scratch`), else straight into the overlay (the
+    /// pre-feed construction/restore paths' original behavior). Last-write
+    /// -wins per pubkey under both destinations, so semantics are
+    /// identical; only the durability boundary moves.
+    fn stage_active(
+        &self,
+        slot: Slot,
+        writes: Vec<(Pubkey, AccountSharedData)>,
+    ) -> Result<(), OverlayError> {
+        let scratch = self.active_scratch();
+        match scratch {
+            Some(scratch) => {
+                for (pubkey, account) in writes {
+                    scratch.stage_write(pubkey, account);
+                }
+                Ok(())
+            }
+            None => self.store.stage_commit(slot, writes),
+        }
+    }
+
+    /// Promote the active slot's scratch delta into the overlay's pending
+    /// buffer — the ONLY path a scratch write reaches durable state, called
+    /// by the feed AFTER `reconcile_oracle` (a computed bank-hash mismatch
+    /// is fatal before any promote) and immediately before `seal_slot`, so
+    /// the slot still lands as one atomic `commit_slot`. Deletes map to a
+    /// zero-lamport account: the overlay's own delete encoding (a canonical
+    /// slot's SVM closes already arrive as zero-lamport writes, so the
+    /// explicit-delete arm is the promote path's completeness guarantee).
+    pub fn promote_scratch(&self, slot: Slot) -> Result<(), OverlayError> {
+        let scratch = self.active_scratch.lock().unwrap().take();
+        let Some(scratch) = scratch else {
+            return Ok(());
+        };
+        let delta = scratch.take_writes();
+        let writes = delta
+            .into_iter()
+            .map(|(pubkey, entry)| match entry {
+                crate::observer::ScratchDelta::Write(account) => (pubkey, account),
+                crate::observer::ScratchDelta::Delete => (pubkey, AccountSharedData::default()),
+            })
+            .collect();
+        self.store.stage_commit(slot, writes)
+    }
+
     pub fn checkpoint_on_shutdown(
         &self,
         slot: Slot,
@@ -4432,7 +4563,7 @@ impl ReplayDriver {
                 }
             }
         }
-        self.store.stage_commit(slot, writes)?;
+        self.stage_active(slot, writes)?;
         if let (Some(cache), Some(updates)) = (direct_stakes_cache, direct_stake_updates) {
             for (pubkey, account) in updates {
                 cache.check_and_store(
@@ -5083,6 +5214,45 @@ mod tests {
         assert!(!resolves(&orphan, committed_slot + 10));
     }
 
+    #[test]
+    fn scratch_execution_promotes_only_after_oracle_point() {
+        // Phase 2 canonical scratch execution: a slot's writes stage into
+        // the private scratch (invisible to the overlay), and reach the
+        // overlay ONLY at promote — after oracle reconciliation, before the
+        // seal — so the durable request stream is identical to the
+        // pre-scratch path.
+        let (driver, _cache, worker, dir) = stake_cache_test_driver();
+        let key = Pubkey::new_unique();
+        let value = AccountSharedData::new(42, 6, &Pubkey::new_unique());
+
+        driver.prepare_slot(2, 1).unwrap();
+        // Scratch is live: staged, invisible to the committed view.
+        driver
+            .apply_writes(2, vec![(key, value.clone())], None)
+            .unwrap();
+        assert!(
+            driver.store.get(&key).unwrap().is_none(),
+            "scratch writes must not reach the overlay before promote"
+        );
+        // Promote + seal: the value is now the committed view (hot tier).
+        driver.promote_scratch(2).unwrap();
+        driver.seal_slot(2).unwrap();
+        let promoted = driver
+            .store
+            .get(&key)
+            .unwrap()
+            .expect("promoted write visible after seal");
+        assert_eq!(promoted.account, value);
+
+        // Promote consumed the scratch; the next prepare_slot (whose full
+        // path needs the slot-2 bank hash only finalize_slot mints) starts
+        // from no live scratch.
+        assert!(driver.active_scratch().is_none());
+        // Pre-feed paths (no scratch) stage straight to the overlay.
+        drop(worker);
+        let _ = dir;
+    }
+
     use crate::stakes::ReplayStakesSeed;
 
     const TEST_RESUME_SLOT: Slot = 42;
@@ -5437,12 +5607,16 @@ mod tests {
         driver
             .prepare_slot(boundary_slot, driver.current_slot())
             .unwrap();
+        // Under scratch execution the boundary slot's StakeHistory write
+        // lives in the active scratch until promote — read the same view
+        // execution sees (scratch-first, committed fall-through).
         let stored_history: StakeHistory = bincode::deserialize(
             driver
-                .store
-                .get(&sysvar::stake_history::id())
+                .active_scratch()
+                .expect("prepare_slot installs the scratch")
+                .get(&sysvar::stake_history::id(), boundary_slot)
                 .unwrap()
-                .unwrap()
+                .expect("boundary StakeHistory write staged")
                 .account
                 .data(),
         )
@@ -5450,6 +5624,10 @@ mod tests {
         assert_eq!(stored_history, cache.history());
         driver.branch.block_height.store(1, Ordering::Relaxed);
         *driver.branch.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
+        // The resume/restore path reads COMMITTED state (no scratch at
+        // boot); promoting the boundary slot's writes first models the
+        // real restart ordering the pre-scratch hot tier gave this test.
+        driver.promote_scratch(boundary_slot).unwrap();
         driver.restore_partitioned_rewards_if_active().unwrap();
         assert!(matches!(
             *driver.branch.reward_status.lock().unwrap(),

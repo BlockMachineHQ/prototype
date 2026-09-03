@@ -42,6 +42,9 @@ pub struct OverlayAccount {
 pub enum OverlayAccountLocation {
     Hot,
     HotTombstone,
+    /// Resolved from the active slot's speculative scratch (canonical
+    /// replay's private write view), never from the overlay itself.
+    Scratch,
     ReadCache,
     Delta,
     DeltaTombstone,

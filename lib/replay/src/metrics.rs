@@ -69,6 +69,7 @@ pub const REPLAY_ENTRY_LOCKS_NS: &str = "bm_replay_entry_locks_ns_total";
 pub const REPLAY_DAG_CALC_NS: &str = "bm_replay_dag_calc_ns_total";
 pub const REPLAY_HARVEST_VOTES_NS: &str = "bm_replay_harvest_votes_ns_total";
 pub const REPLAY_ORACLE_RECONCILE_NS: &str = "bm_replay_oracle_reconcile_ns_total";
+pub const REPLAY_PROMOTE_SCRATCH_NS: &str = "bm_replay_promote_scratch_ns_total";
 pub const REPLAY_HOUSEKEEPING_NS: &str = "bm_replay_housekeeping_ns_total";
 pub const REPLAY_EXEC_POOL_THREADS: &str = "bm_replay_exec_pool_threads";
 // Fatal-halt flag, labeled by cause (`bm_fatal{reason=...}`). Set to 1 the
@@ -336,7 +337,12 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_ORACLE_RECONCILE_NS,
-        "Nanoseconds recording the computed bank hash + tallying this block's votes in the oracle after each slot (serial on the feed thread)"
+        "Nanoseconds spent reconciling computed bank hashes against the cluster oracle"
+    );
+    describe_counter!(
+        REPLAY_PROMOTE_SCRATCH_NS,
+        "Nanoseconds spent promoting the slot's scratch delta into the overlay pending buffer \
+         (post-oracle; the only durable-effect point of scratch execution)"
     );
     describe_counter!(
         REPLAY_HOUSEKEEPING_NS,

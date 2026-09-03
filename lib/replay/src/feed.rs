@@ -56,10 +56,11 @@ use crate::metrics::{
     REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING, REPLAY_HARVEST_VOTES_NS,
     REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT, REPLAY_HOUSEKEEPING_NS, REPLAY_LAG_SLOTS,
     REPLAY_ORACLE_RECONCILE_NS, REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL,
-    REPLAY_PREPARE_SLOT_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS,
-    REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT,
-    REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS,
-    REPLAY_VOTE_TIMESTAMP_NS, STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
+    REPLAY_PREPARE_SLOT_NS, REPLAY_PROMOTE_SCRATCH_NS, REPLAY_SANITIZE_VERIFY_NS,
+    REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES,
+    REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
+    REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, STORE_DISK_AVAILABLE_BYTES,
+    TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -652,6 +653,7 @@ struct SlotProfile {
     /// fork-choice root / harvested retain.
     harvest_votes_ns: u64,
     oracle_reconcile_ns: u64,
+    promote_scratch_ns: u64,
     housekeeping_ns: u64,
     execute_commit_ns: u64,
     commit_collect_ns: u64,
@@ -1990,6 +1992,19 @@ fn replay_ready_slots(
             .oracle_reconcile_ns
             .saturating_add(elapsed_ns(reconcile_start));
 
+        // Scratch promote: the ONLY point the slot's private write delta
+        // reaches the overlay (Phase 2). Strictly after oracle
+        // reconciliation — a computed bank-hash mismatch is fatal BEFORE any
+        // durable effect — and immediately before the seal, so the slot
+        // still lands as one atomic commit_slot and the flush worker sees
+        // an identical request stream to the pre-scratch path.
+        let promote_start = Instant::now();
+        driver.promote_scratch(slot)?;
+        stats.profile.promote_scratch_ns = stats
+            .profile
+            .promote_scratch_ns
+            .saturating_add(elapsed_ns(promote_start));
+
         driver.seal_slot(slot)?;
 
         let housekeeping_start = Instant::now();
@@ -3230,6 +3245,7 @@ fn emit_log(
     counter!(REPLAY_DAG_CALC_NS).increment(stats.profile.dag_calc_ns);
     counter!(REPLAY_HARVEST_VOTES_NS).increment(stats.profile.harvest_votes_ns);
     counter!(REPLAY_ORACLE_RECONCILE_NS).increment(stats.profile.oracle_reconcile_ns);
+    counter!(REPLAY_PROMOTE_SCRATCH_NS).increment(stats.profile.promote_scratch_ns);
     counter!(REPLAY_HOUSEKEEPING_NS).increment(stats.profile.housekeeping_ns);
     counter!(REPLAY_SVM_LOAD_NS).increment(stats.profile.svm_load_ns);
     counter!(REPLAY_SVM_LOAD_COUNT).increment(stats.profile.svm_load_count);

@@ -11,7 +11,7 @@ use solana_sdk_ids::address_lookup_table;
 use solana_slot_hashes::SlotHashes;
 use solana_transaction_error::AddressLoaderError;
 
-use crate::overlay::OverlayStore;
+use crate::overlay::{OverlayAccount, OverlayAccountLocation, OverlayStore};
 /// Resolves v0 address-lookup-table accounts from the overlay, byte-faithful to
 /// agave's `Accounts::load_lookup_table_addresses_into`
 /// (accounts-db/src/accounts.rs) + the ALT interface's gated `lookup`: it checks
@@ -24,6 +24,11 @@ use crate::overlay::OverlayStore;
 #[derive(Clone)]
 pub struct StoreAddressLoader {
     store: Arc<OverlayStore>,
+    /// The active slot's private write view: a table created or extended
+    /// earlier in the SAME slot must be visible to later transactions'
+    /// address loads (the overlay hot tier served this before scratch
+    /// routing). `None` on pre-feed paths.
+    scratch: Option<Arc<crate::observer::SpeculativeScratch>>,
     current_slot: Slot,
     slot_hashes: Arc<SlotHashes>,
     entry_index: Option<usize>,
@@ -33,10 +38,16 @@ impl StoreAddressLoader {
     pub fn new(store: Arc<OverlayStore>, current_slot: Slot, slot_hashes: Arc<SlotHashes>) -> Self {
         Self {
             store,
+            scratch: None,
             current_slot,
             slot_hashes,
             entry_index: None,
         }
+    }
+
+    pub fn with_scratch(mut self, scratch: Arc<crate::observer::SpeculativeScratch>) -> Self {
+        self.scratch = Some(scratch);
+        self
     }
 
     pub fn with_entry_index(mut self, entry_index: usize) -> Self {
@@ -57,15 +68,32 @@ impl StoreAddressLoader {
         lookup: &MessageAddressTableLookup,
         loaded: &mut LoadedAddresses,
     ) -> Result<(), AddressLoaderError> {
-        // A StoreError is FATAL — masking it as `LookupTableAccountNotFound`
-        // would drop real ALT addresses and diverge; a genuinely absent table
-        // is the legitimate not-found case.
-        let (account, location) = self
-            .store
-            .get_with_location(&lookup.account_key)
-            .unwrap_or_else(|e| {
-                panic!("fatal store error loading ALT {}: {e}", lookup.account_key)
-            });
+        // Scratch-first: a table written earlier this slot (created, extended,
+        // deactivated) shadows the committed view for later transactions'
+        // address loads. Fall through to the overlay (with location for the
+        // diagnostics) on a miss.
+        let (account, location): (Option<OverlayAccount>, OverlayAccountLocation) =
+            if let Some(scratch) = &self.scratch
+                && let Some(account) = scratch
+                    .get(&lookup.account_key, self.current_slot)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "fatal store error loading ALT {} from scratch: {e}",
+                            lookup.account_key
+                        )
+                    })
+            {
+                (Some(account), OverlayAccountLocation::Scratch)
+            } else {
+                // A StoreError is FATAL — masking it as `LookupTableAccountNotFound`
+                // would drop real ALT addresses and diverge; a genuinely absent table
+                // is the legitimate not-found case.
+                self.store
+                    .get_with_location(&lookup.account_key)
+                    .unwrap_or_else(|e| {
+                        panic!("fatal store error loading ALT {}: {e}", lookup.account_key)
+                    })
+            };
         let Some(account) = account else {
             tracing::warn!(
                 slot = self.current_slot,

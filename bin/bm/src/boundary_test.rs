@@ -950,6 +950,9 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
         let (hash, _) = harness
             .replay(slot, parent, fixture.entries[&slot].clone(), &driver)
             .unwrap_or_else(|error| panic!("slot {slot} failed to replay: {error}"));
+        // The feed's scratch-execution order: promote the private delta
+        // after replay, before the seal.
+        driver.promote_scratch(slot).unwrap();
         driver.seal_slot(slot).unwrap();
         driver.set_slot(slot);
         hashes.push((slot, hash));

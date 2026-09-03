@@ -11,10 +11,19 @@ use solana_precompile_error::PrecompileError;
 use solana_pubkey::Pubkey;
 use solana_svm_callback::{AccountState, InvokeContextCallback, TransactionProcessingCallback};
 
+use crate::observer::SpeculativeScratch;
 use crate::overlay::OverlayStore;
 
 pub struct StoreCallback {
     pub store: Arc<OverlayStore>,
+    /// The active slot's private write view (canonical replay executes over
+    /// a scratch; reads resolve scratch-first, then the shared overlay's
+    /// committed view). `None` only on pre-feed paths (bootstrap/restore)
+    /// that read the overlay directly — exactly the old behavior.
+    pub scratch: Option<Arc<SpeculativeScratch>>,
+    /// The bank slot scratch hits report as the modification slot (matches
+    /// the overlay hot tier, where this slot's writes carry this slot).
+    pub bank_slot: solana_clock::Slot,
     /// Real active feature set at the replay slot. Required so precompile
     /// recognition + verification gate on the same features agave's bank does
     /// (e.g. `enable_secp256r1_precompile`). Shared so cloning per slot is cheap.
@@ -43,13 +52,20 @@ pub struct StoreCallback {
 }
 
 impl StoreCallback {
-    pub fn new(
+    /// Canonical replay constructor: every account load resolves the active
+    /// slot's scratch first (read-your-writes across entry groups), falling
+    /// through to the shared overlay's committed view.
+    pub fn with_scratch(
         store: Arc<OverlayStore>,
+        scratch: Option<Arc<SpeculativeScratch>>,
+        bank_slot: solana_clock::Slot,
         feature_set: Arc<FeatureSet>,
         svm_stakes: Arc<EpochStakeContext>,
     ) -> Self {
         Self {
             store,
+            scratch,
+            bank_slot,
             feature_set,
             svm_stakes,
             load_ns: AtomicU64::new(0),
@@ -117,7 +133,12 @@ impl InvokeContextCallback for StoreCallback {
 impl TransactionProcessingCallback for StoreCallback {
     fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
         let start = Instant::now();
-        let loaded = self.store.get(pubkey);
+        // Scratch-first: this slot's earlier entry-group writes shadow the
+        // committed view (the CoW contract; intra-slot read-after-write).
+        let loaded = match &self.scratch {
+            Some(scratch) => scratch.get(pubkey, self.bank_slot),
+            None => self.store.get(pubkey),
+        };
         self.load_ns.fetch_add(
             start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
             Ordering::Relaxed,
@@ -201,13 +222,70 @@ mod tests {
     }
 
     #[test]
+    fn scratch_aware_reads_shadow_the_committed_view() {
+        // Canonical scratch execution: the callback resolves the active
+        // slot's private writes first (intra-slot read-your-writes), with
+        // the bank's slot as the modification slot, and falls through to
+        // the committed overlay view on a miss.
+        let dir = temp_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let (overlay, _worker) = OverlayStore::spawn(base, 0);
+        let shared = Arc::new(overlay);
+        let committed = Pubkey::new_unique();
+        let staged = AccountSharedData::new(7, 4, &Pubkey::new_unique());
+        shared
+            .stage_commit(
+                1,
+                vec![(
+                    committed,
+                    AccountSharedData::new(9, 2, &Pubkey::new_unique()),
+                )],
+            )
+            .unwrap();
+
+        let scratch = Arc::new(crate::observer::SpeculativeScratch::new(shared.clone()));
+        scratch.stage_write(committed, staged.clone());
+        let private = Pubkey::new_unique();
+        scratch.stage_write(private, AccountSharedData::new(1, 1, &Pubkey::new_unique()));
+
+        let cb = StoreCallback::with_scratch(
+            shared.clone(),
+            Some(scratch),
+            5,
+            Arc::new(FeatureSet::default()),
+            stake_context(2, Pubkey::new_unique(), SVM_STAKE_SENTINEL),
+        );
+        // Scratch hit: the staged value with the bank slot.
+        assert_eq!(cb.get_account_shared_data(&committed), Some((staged, 5)));
+        // Scratch-only account visible.
+        assert!(cb.get_account_shared_data(&private).is_some());
+        // Scratch delete shadows the committed account absent.
+        let scratch2 = SpeculativeScratch::new(shared.clone());
+        scratch2.stage_delete(committed);
+        let cb2 = StoreCallback::with_scratch(
+            shared,
+            Some(Arc::new(scratch2)),
+            5,
+            Arc::new(FeatureSet::default()),
+            stake_context(2, Pubkey::new_unique(), SVM_STAKE_SENTINEL),
+        );
+        assert_eq!(cb2.get_account_shared_data(&committed), None);
+        // Absent everywhere.
+        assert_eq!(cb2.get_account_shared_data(&Pubkey::new_unique()), None);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn inspect_captures_first_seen_writable_only() {
         let dir = temp_dir();
         let base = Arc::new(AccountsStore::open(&dir).unwrap());
         let (overlay, _worker) = OverlayStore::spawn(base, 0);
         let vote_pubkey = Pubkey::new_unique();
-        let cb = StoreCallback::new(
+        let cb = StoreCallback::with_scratch(
             Arc::new(overlay),
+            None,
+            0,
             Arc::new(FeatureSet::default()),
             stake_context(2, vote_pubkey, SVM_STAKE_SENTINEL),
         );
@@ -259,8 +337,10 @@ mod tests {
             svm_stakes.total_stake().get()
         );
 
-        let cb = StoreCallback::new(
+        let cb = StoreCallback::with_scratch(
             Arc::new(overlay),
+            None,
+            0,
             Arc::new(FeatureSet::default()),
             svm_stakes,
         );

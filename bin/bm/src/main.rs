@@ -1497,7 +1497,7 @@ fn init_replay(
             "replay stake cache restored from manifest base plus durable delta",
         );
     }
-    driver.refresh_sysvar_cache();
+    driver.refresh_sysvar_cache(bank_slot);
     tracing::info!(
         bank_slot,
         epoch = clock.epoch,

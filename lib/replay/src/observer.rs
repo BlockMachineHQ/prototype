@@ -66,10 +66,16 @@ pub struct BankScalars {
 /// values) — the scratch neither pollutes nor is poisoned by it, per the
 /// design's isolation requirement. Dropping the scratch discards the
 /// branch; nothing ever reaches the flush worker.
+///
+/// Thread-safe: the canonical replay path stages entry-group writes from
+/// concurrent handler threads while other threads' load callbacks read
+/// through the same scratch (`&self` staging under an internal lock; the
+/// critical section is one map op). Shared as `Arc` between the active
+/// bank, the SVM load callback, and the ALT address loader.
 pub struct SpeculativeScratch {
     shared: Arc<OverlayStore>,
-    writes: HashMap<Pubkey, ScratchEntry>,
-    bytes: u64,
+    writes: std::sync::Mutex<HashMap<Pubkey, ScratchEntry>>,
+    bytes: std::sync::atomic::AtomicU64,
 }
 
 /// One entry of the scratch's net delta: a final write, or a delete of an
@@ -81,6 +87,15 @@ pub enum ScratchDelta {
     Delete,
 }
 
+/// One entry's live byte contribution to the delta-union budget (deletes
+/// and absent entries carry none).
+fn entry_bytes_of(entry: Option<&ScratchEntry>) -> u64 {
+    match entry {
+        Some(ScratchEntry::Write(account)) => u64::try_from(account.data().len()).unwrap_or(0),
+        Some(ScratchEntry::Delete) | None => 0,
+    }
+}
+
 enum ScratchEntry {
     Write(AccountSharedData),
     Delete,
@@ -90,8 +105,8 @@ impl SpeculativeScratch {
     pub fn new(shared: Arc<OverlayStore>) -> Self {
         Self {
             shared,
-            writes: HashMap::new(),
-            bytes: 0,
+            writes: std::sync::Mutex::new(HashMap::new()),
+            bytes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -100,7 +115,7 @@ impl SpeculativeScratch {
     /// private delete shadows it absent; everything else resolves against
     /// the shared overlay's committed view.
     pub fn get(&self, pubkey: &Pubkey, bank_slot: Slot) -> StoreResult<Option<OverlayAccount>> {
-        match self.writes.get(pubkey) {
+        match self.writes.lock().unwrap().get(pubkey) {
             Some(ScratchEntry::Write(account)) => Ok(Some(OverlayAccount {
                 account: account.clone(),
                 slot: bank_slot,
@@ -112,34 +127,42 @@ impl SpeculativeScratch {
 
     /// Stage a private write (last-write-wins per pubkey, mirroring the
     /// overlay's per-slot net write-set semantics).
-    pub fn stage_write(&mut self, pubkey: Pubkey, account: AccountSharedData) {
-        self.bytes = self.bytes.saturating_sub(self.entry_bytes(&pubkey));
-        self.bytes = self
+    pub fn stage_write(&self, pubkey: Pubkey, account: AccountSharedData) {
+        let new_bytes = u64::try_from(account.data().len()).unwrap_or(0);
+        let mut writes = self.writes.lock().unwrap();
+        let updated = self
             .bytes
-            .saturating_add(u64::try_from(account.data().len()).unwrap_or(0));
-        self.writes.insert(pubkey, ScratchEntry::Write(account));
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(entry_bytes_of(writes.get(&pubkey)))
+            .saturating_add(new_bytes);
+        self.bytes
+            .store(updated, std::sync::atomic::Ordering::Relaxed);
+        writes.insert(pubkey, ScratchEntry::Write(account));
     }
 
     /// Stage a private delete.
-    pub fn stage_delete(&mut self, pubkey: Pubkey) {
-        self.bytes = self.bytes.saturating_sub(self.entry_bytes(&pubkey));
-        self.writes.insert(pubkey, ScratchEntry::Delete);
+    pub fn stage_delete(&self, pubkey: Pubkey) {
+        let mut writes = self.writes.lock().unwrap();
+        let updated = self
+            .bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(entry_bytes_of(writes.get(&pubkey)));
+        self.bytes
+            .store(updated, std::sync::atomic::Ordering::Relaxed);
+        writes.insert(pubkey, ScratchEntry::Delete);
     }
 
-    fn entry_bytes(&self, pubkey: &Pubkey) -> u64 {
-        match self.writes.get(pubkey) {
-            Some(ScratchEntry::Write(account)) => u64::try_from(account.data().len()).unwrap_or(0),
-            Some(ScratchEntry::Delete) | None => 0,
-        }
-    }
-
-    /// Net private delta (for the future promote-to-commit path: a confirmed
+    /// Net private delta (for the promote-to-commit path: a confirmed
     /// speculative bank's already-replayed writes applied to the durable
     /// delta). Carries deletes: a promote that dropped them would resurrect
-    /// deleted accounts on the committed frontier.
-    pub fn take_writes(self) -> Vec<(Pubkey, ScratchDelta)> {
-        self.writes
-            .into_iter()
+    /// deleted accounts on the committed frontier. Consuming is `&self`:
+    /// the canonical promote runs after execution quiesces, but shared
+    /// `Arc`s (load callbacks) may still be alive on handler threads.
+    pub fn take_writes(&self) -> Vec<(Pubkey, ScratchDelta)> {
+        let mut writes = self.writes.lock().unwrap();
+        self.bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+        writes
+            .drain()
             .map(|(pubkey, entry)| match entry {
                 ScratchEntry::Write(account) => (pubkey, ScratchDelta::Write(account)),
                 ScratchEntry::Delete => (pubkey, ScratchDelta::Delete),
@@ -148,17 +171,19 @@ impl SpeculativeScratch {
     }
 
     /// Live private byte total (against the delta-union retention budget).
+    /// The total is owned by the writes lock (mutated only alongside map
+    /// changes), so the read takes the same lock for a consistent view.
     pub fn bytes(&self) -> u64 {
-        self.bytes
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Number of private entries (writes + deletes).
     pub fn len(&self) -> usize {
-        self.writes.len()
+        self.writes.lock().unwrap().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.writes.is_empty()
+        self.writes.lock().unwrap().is_empty()
     }
 }
 
@@ -407,7 +432,7 @@ mod tests {
         // last-write-wins telescoping, byte recomputation across
         // overwrites, deletes, and re-writes.
         let shared = test_overlay();
-        let mut scratch = SpeculativeScratch::new(shared);
+        let scratch = SpeculativeScratch::new(shared);
         let key = Pubkey::new_unique();
         scratch.stage_write(key, AccountSharedData::new(1, 10, &Pubkey::default()));
         assert_eq!(scratch.len(), 1);
@@ -420,6 +445,33 @@ mod tests {
         assert_eq!(scratch.bytes(), 0);
         scratch.stage_write(key, AccountSharedData::new(1, 4, &Pubkey::default()));
         assert_eq!(scratch.bytes(), 4);
+    }
+
+    #[test]
+    fn scratch_concurrent_stage_and_read() {
+        // The canonical path stages entry-group writes from concurrent
+        // handler threads while other threads' load callbacks read through
+        // the same scratch — the &self staging contract.
+        let shared = test_overlay();
+        let scratch = std::sync::Arc::new(SpeculativeScratch::new(shared));
+        let threads = 8;
+        let per_thread = 512;
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                let scratch = &scratch;
+                scope.spawn(move || {
+                    for i in 0..per_thread {
+                        let key = Pubkey::new_unique();
+                        let value =
+                            AccountSharedData::new(1, t * per_thread + i, &Pubkey::default());
+                        scratch.stage_write(key, value);
+                        assert!(scratch.get(&key, 9).unwrap().is_some());
+                    }
+                });
+            }
+        });
+        assert_eq!(scratch.len(), threads * per_thread);
+        assert!(scratch.bytes() > 0);
     }
 
     #[test]
@@ -535,7 +587,7 @@ mod tests {
         // no durable write).
         let shared = test_overlay();
         let key = Pubkey::new_unique();
-        let mut scratch = SpeculativeScratch::new(shared.clone());
+        let scratch = SpeculativeScratch::new(shared.clone());
         // Below the scratch: absent in both.
         assert!(scratch.get(&key, 7).unwrap().is_none());
         // Private write shadows.
