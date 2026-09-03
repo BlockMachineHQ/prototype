@@ -27,6 +27,7 @@ pub mod heaviest_subtree_fork_choice;
 pub mod latest_validator_votes_for_frozen_banks;
 #[rustfmt::skip]
 #[allow(clippy::all)]
+pub mod tower_selection;
 pub mod tower_vote_state;
 #[rustfmt::skip]
 #[allow(clippy::all)]

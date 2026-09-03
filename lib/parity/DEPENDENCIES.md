@@ -14,6 +14,7 @@ final vendored source cut). Reference: BlockMachineHQ/agave
 | `latest_validator_votes_for_frozen_banks` | `core/src/consensus/latest_validator_votes_for_frozen_banks.rs` | yes except one import path (`SlotHashKey` now resolved to the vendored HSF module) | yes (4 tests, pass unmodified) |
 | `heaviest_subtree_fork_choice` | `core/src/consensus/heaviest_subtree_fork_choice.rs` | production core only; 4 documented cut sites + import rewrite (header of the vendored file lists every deviation) | no — upstream `mod test` requires `core/src/vote_simulator.rs` and `Bank`/`BankForks` fixtures |
 | `tower_vote_state` | `core/src/consensus/tower_vote_state.rs` | yes, fully | yes (7 tests, pass unmodified; moved `solana-vote-program` from dev to regular dep — already in the lockfile) |
+| `tower_selection` | `core/src/consensus.rs` (Tower methods :804-855, :928-952, :1316-1409, switch kernel :1212) | bodies verbatim; re-homed as free functions over `TowerVoteState` with explicit threshold/stray params (header lists every deviation) | no upstream test module (Bank-coupled); 5 bm tests mirror the upstream semantics (recency/lockout, stake thresholds, switch kernel, switching-proof topology, GCA/descendant helpers) |
 
 ## External dependency surface of the vendored code
 
@@ -79,20 +80,22 @@ revision.
 
 ## Modules known to be required by later phases (not vendored yet)
 
-- the Tower switch/lockout/vote-threshold checks themselves (`Tower` in
-  `core/src/consensus.rs`; `tower_vote_state.rs` above is only the vote
-  stack — Phase 3 processed selection). Scoping 2026-09-03: the pure leaf
-  set is `is_recent`/`has_voted`/`is_locked_out(slot, ancestors)`
-  (consensus.rs:805-840, pure over `TowerVoteState` + an ancestor set),
-  `check_vote_stake_thresholds` (:1372-1456, depth/size thresholds), and
-  the switch-threshold computation around :1212/:1265
-  (`locked_out_stake / total_stake > SWITCH_FORK_THRESHOLD`, embedded in
-  the switch-proof generation path). Bank-coupled cut sites to document:
-  `new_from_bankforks`, `record_bank_vote(&Bank)`,
+- ~~the Tower switch/lockout/vote-threshold checks themselves~~ — vendored
+  2026-09-03 as `tower_selection.rs` (the scoped pure leaf set:
+  `is_recent`/`has_voted`/`is_locked_out`, `check_vote_stake_thresholds`
+  with the single-threshold helper + optimistic bypass, the switch kernel
+  `switch_threshold_exceeded`, `is_valid_switching_proof_vote`,
+  `is_descendant_slot`, `greatest_common_ancestor`; `VOTE_THRESHOLD_SIZE`
+  re-declared from `solana-runtime/src/commitment.rs:9` without taking the
+  solana-runtime dependency). Still NOT vendored (bank/storage-coupled
+  Tower): `new_from_bankforks`, `record_bank_vote(&Bank)`,
   `last_voted_slot_in_bank`, `refresh_last_vote_timestamp`, Tower
-  save/restore (`TowerStorage`), and `reconcile_blockstore_roots_with_
-  external_source`. The propagation precondition is omitted per the
-  Phase 0 profile finding.
+  save/restore (`TowerStorage`), `reconcile_blockstore_roots_with_
+  external_source`, and the switch-proof ASSEMBLY
+  (`make_check_switch_threshold_decision`/`switch_fork_decision`, which
+  consumes `Bank`/`ProgressMap`/`LatestValidatorVotesForFrozenBanks` — it
+  composes over the vendored leaves when Phase 3 wires selection). The
+  propagation precondition is omitted per the Phase 0 profile finding.
 - `core/src/consensus/progress_map.rs` (confirmation-relevant progress state;
   Bank-coupled),
 - `core/src/consensus/fork_choice.rs` (the `ForkChoice` trait itself),
