@@ -444,6 +444,23 @@ impl DriverSeed {
 }
 
 /// Per-epoch + running state for bit-identical bank-hash tracking.
+/// The exact branch state a speculative observer bank may mutate,
+/// snapshotted by `begin_speculative` and restored by `end_speculative`.
+/// Everything else the speculative replay touches is either reset by the
+/// next canonical `prepare_slot` (W1 per-slot fields, fee collector, cost
+/// tracker, processor slot view), owned by its scratch (writes), or
+/// immutable during non-boundary slots (epoch context, leaders, stakes
+/// tables — boundary slots refuse speculation).
+pub(crate) struct SpeculativeSnapshot {
+    capitalization: u64,
+    block_height: u64,
+    recent_blockhashes: VecDeque<Hash>,
+    sysvars: SlotSysvars,
+    accumulator: AccountsLtHash,
+    bank_hashes: HashMap<Slot, Hash>,
+    vote_timestamps: HashMap<Pubkey, (Slot, UnixTimestamp)>,
+}
+
 struct BankHashState {
     /// Cumulative accounts lattice hash, mixed incrementally each slot.
     accumulator: AccountsLtHash,
@@ -633,6 +650,11 @@ pub struct ReplayDriver {
     /// worker. `None` outside canonical replay (construction/restore paths
     /// stage to the overlay directly, exactly the pre-scratch behavior).
     active_scratch: Mutex<Option<Arc<crate::observer::SpeculativeScratch>>>,
+    /// True while a SPECULATIVE observer bank executes (feed Wait-state,
+    /// one at a time, never concurrent with canonical replay): the stakes
+    /// cache skips its writes (a losing branch must not move delegated
+    /// stakes) and the end-of-run restore unwinds everything else.
+    speculative: AtomicBool,
     epoch: RwLock<Arc<EpochContext>>,
     /// Shared frozen stake catalog. Construction and every dormant boundary
     /// advance require both the bank epoch and leader-schedule epoch contexts.
@@ -1146,6 +1168,7 @@ impl ReplayDriver {
             processor: RwLock::new(processor),
             fork_graph,
             active_scratch: Mutex::new(None),
+            speculative: AtomicBool::new(false),
             epoch: RwLock::new(Arc::new(epoch_ctx)),
             epoch_stake_catalog,
             stakes_cache,
@@ -2174,18 +2197,21 @@ impl ReplayDriver {
         // Fresh private write view for the slot BEFORE anything can write:
         // every subsequent write this slot (sysvars, rewards, SVM groups)
         // stages here and reaches the overlay only via `promote_scratch`
-        // after oracle reconciliation. Replacing a live scratch would
-        // silently drop its delta — a programming error, not a replay
-        // condition.
+        // after oracle reconciliation. A speculative window pre-installs its
+        // own (empty) scratch; a NON-empty leftover would silently drop its
+        // delta — a programming error, not a replay condition.
         {
             let mut scratch = self.active_scratch.lock().unwrap();
-            assert!(
-                scratch.is_none(),
-                "prepare_slot({slot}) with an unpromoted scratch from a previous slot"
-            );
-            *scratch = Some(Arc::new(crate::observer::SpeculativeScratch::new(
-                self.store.clone(),
-            )));
+            if let Some(live) = scratch.as_ref() {
+                assert!(
+                    live.is_empty(),
+                    "prepare_slot({slot}) with a non-empty unpromoted scratch"
+                );
+            } else {
+                *scratch = Some(Arc::new(crate::observer::SpeculativeScratch::new(
+                    self.store.clone(),
+                )));
+            }
         }
         self.begin_slot();
         // Fresh block-cost tracker per slot — agave banks own one per bank
@@ -3976,7 +4002,14 @@ impl ReplayDriver {
             }
         }
 
-        let stakes_cache = self.ready_stakes_cache();
+        let stakes_cache = if self.is_speculative() {
+            // A losing branch's vote-program writes must not move the
+            // resident delegated-stakes view (epoch math and sysvars read
+            // it on the canonical chain).
+            None
+        } else {
+            self.ready_stakes_cache()
+        };
         let mut profile = ApplyWritesProfile::default();
         for entry in group {
             let applied = self.apply_writes(slot, entry.writes, Some(&entry.initial_states))?;
@@ -4380,6 +4413,99 @@ impl ReplayDriver {
         self.store.seal_slot(slot)
     }
 
+    /// True while a speculative observer bank executes (the stakes cache
+    /// and other canonical-only consumers check this).
+    pub fn is_speculative(&self) -> bool {
+        self.speculative.load(Ordering::Relaxed)
+    }
+
+    /// Begin a speculative execution window (feed Wait-state only): install
+    /// a fresh scratch for the candidate bank and snapshot the branch state
+    /// `end_speculative` restores. Refuses an unpromoted canonical scratch
+    /// (a programming error — speculation runs only between slots) and an
+    /// active reward distribution (its `ActiveRewards` progress is not
+    /// cheaply snapshottable; the ~375-slot window per epoch simply skips
+    /// speculation).
+    pub(crate) fn begin_speculative(&self) -> Option<SpeculativeSnapshot> {
+        {
+            let mut scratch = self.active_scratch.lock().unwrap();
+            assert!(
+                scratch.is_none(),
+                "speculative execution with an unpromoted canonical scratch"
+            );
+            *scratch = Some(Arc::new(crate::observer::SpeculativeScratch::new(
+                self.store.clone(),
+            )));
+        }
+        self.speculative.store(true, Ordering::Relaxed);
+        let reward_active = !matches!(
+            *self.branch.reward_status.lock().unwrap(),
+            crate::rewards::RewardStatus::Inactive
+        );
+        if reward_active {
+            // Roll back the window before refusing: drop the scratch and the
+            // flag so the canonical path proceeds untouched.
+            self.end_speculative_noop();
+            return None;
+        }
+        let (capitalization, block_height, recent_blockhashes, sysvars) = (
+            self.branch.capitalization.load(Ordering::Relaxed),
+            self.branch.block_height.load(Ordering::Relaxed),
+            self.branch.recent_blockhashes.lock().unwrap().clone(),
+            self.branch.sysvars.lock().unwrap().clone(),
+        );
+        let (accumulator, bank_hashes, vote_timestamps) = {
+            let bh = lock_recover(&self.branch.bankhash);
+            (
+                bh.accumulator.clone(),
+                bh.bank_hashes.clone(),
+                bh.vote_timestamps.clone(),
+            )
+        };
+        Some(SpeculativeSnapshot {
+            capitalization,
+            block_height,
+            recent_blockhashes,
+            sysvars,
+            accumulator,
+            bank_hashes,
+            vote_timestamps,
+        })
+    }
+
+    fn end_speculative_noop(&self) {
+        *self.active_scratch.lock().unwrap() = None;
+        self.speculative.store(false, Ordering::Relaxed);
+    }
+
+    /// End the speculative window: drop the scratch (its delta is the
+    /// frozen bank's state — never promoted) and restore the snapshotted
+    /// branch state so the canonical chain continues byte-identically.
+    pub(crate) fn end_speculative(&self, snapshot: SpeculativeSnapshot) {
+        self.end_speculative_noop();
+        let SpeculativeSnapshot {
+            capitalization,
+            block_height,
+            recent_blockhashes,
+            sysvars,
+            accumulator,
+            bank_hashes,
+            vote_timestamps,
+        } = snapshot;
+        self.branch
+            .capitalization
+            .store(capitalization, Ordering::Relaxed);
+        self.branch
+            .block_height
+            .store(block_height, Ordering::Relaxed);
+        *self.branch.recent_blockhashes.lock().unwrap() = recent_blockhashes;
+        *self.branch.sysvars.lock().unwrap() = sysvars;
+        let mut bh = lock_recover(&self.branch.bankhash);
+        bh.accumulator = accumulator;
+        bh.bank_hashes = bank_hashes;
+        bh.vote_timestamps = vote_timestamps;
+    }
+
     /// The active scratch, if canonical replay is mid-slot. Shared with the
     /// SVM load callback and ALT loader for scratch-first reads.
     pub fn active_scratch(&self) -> Option<Arc<crate::observer::SpeculativeScratch>> {
@@ -4496,10 +4622,14 @@ impl ReplayDriver {
         // account list, never through their net write-set (which also contains
         // failed/fees-only rollback accounts). Direct Bank::store_accounts-style
         // writes use this list after stage_commit succeeds.
-        let direct_stakes_cache = initials
-            .is_none()
-            .then(|| self.ready_stakes_cache())
-            .flatten();
+        let direct_stakes_cache = if self.is_speculative() {
+            None
+        } else {
+            initials
+                .is_none()
+                .then(|| self.ready_stakes_cache())
+                .flatten()
+        };
         let direct_stake_updates = direct_stakes_cache.is_some().then(|| writes.clone());
         if let Some(map) = initials {
             let mut bh = lock_recover(&self.branch.bankhash);
@@ -5497,6 +5627,98 @@ mod tests {
             )
             .unwrap();
         (driver, cache, worker, dir)
+    }
+
+    #[test]
+    fn speculative_window_restores_branch_state_exactly() {
+        // The Phase 2 speculative-execution contract: a sibling bank's full
+        // replay_slot (prepare → write → freeze) leaves ZERO trace on the
+        // canonical branch state — everything it mutates is snapshotted by
+        // begin_speculative and restored by end_speculative, its writes die
+        // with the scratch, and the next canonical prepare starts clean.
+        let (driver, _cache, _worker, _dir) = stake_cache_test_driver();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+
+        // Canonical slot 2: prepare → write → freeze → promote → seal.
+        let a = Pubkey::new_from_array([2; 32]);
+        let owner = Pubkey::new_from_array([9; 32]);
+        driver.prepare_slot(2, 1).unwrap();
+        driver
+            .apply_writes(2, vec![(a, AccountSharedData::new(42, 4, &owner))], None)
+            .unwrap();
+        driver
+            .finalize_slot(2, 1, Hash::new_unique(), &pool)
+            .unwrap();
+        driver.promote_scratch(2).unwrap();
+        driver.seal_slot(2).unwrap();
+        driver.set_slot(2);
+        let _ = driver.take_slot_write_delta();
+
+        // Snapshot the canonical state through the same surface the
+        // snapshot/restore uses (plus the write-delta stash pointer).
+        let snap_cap = driver.branch.capitalization.load(Ordering::Relaxed);
+        let snap_height = driver.branch.block_height.load(Ordering::Relaxed);
+        let snap_window = driver.branch.recent_blockhashes.lock().unwrap().clone();
+        let snap_clock_slot = driver.branch.sysvars.lock().unwrap().clock_slot();
+        let (snap_accumulator, snap_chain_len) = {
+            let bh = lock_recover(&driver.branch.bankhash);
+            (bh.accumulator.clone(), bh.bank_hashes.len())
+        };
+
+        // Speculative slot 3 over its own scratch.
+        let snapshot = driver.begin_speculative().expect("window opens");
+        driver.prepare_slot(3, 2).unwrap();
+        driver
+            .apply_writes(3, vec![(a, AccountSharedData::new(7, 4, &owner))], None)
+            .unwrap();
+        let speculative_hash = driver
+            .finalize_slot(3, 2, Hash::new_unique(), &pool)
+            .unwrap();
+        assert_ne!(speculative_hash, Hash::default());
+        driver.end_speculative(snapshot);
+
+        // Restored: scalars, blockhash window, sysvars clock, accumulator,
+        // chain — and the speculative write never reached the overlay.
+        assert_eq!(
+            driver.branch.capitalization.load(Ordering::Relaxed),
+            snap_cap
+        );
+        assert_eq!(
+            driver.branch.block_height.load(Ordering::Relaxed),
+            snap_height
+        );
+        assert_eq!(
+            *driver.branch.recent_blockhashes.lock().unwrap(),
+            snap_window
+        );
+        assert_eq!(
+            driver.branch.sysvars.lock().unwrap().clock_slot(),
+            snap_clock_slot
+        );
+        {
+            let bh = lock_recover(&driver.branch.bankhash);
+            assert_eq!(bh.accumulator.to_bytes(), snap_accumulator.to_bytes());
+            assert_eq!(bh.bank_hashes.len(), snap_chain_len);
+            assert!(
+                !bh.bank_hashes.contains_key(&3),
+                "speculative hash must not enter the canonical chain"
+            );
+        }
+        assert!(driver.active_scratch().is_none());
+        assert!(!driver.is_speculative());
+        assert_eq!(
+            driver.store.get(&a).unwrap().map(|o| o.account.lamports()),
+            Some(42),
+            "speculative write must not promote"
+        );
+
+        // The next canonical prepare proceeds normally (fresh scratch; its
+        // sysvar writes stage into it immediately).
+        driver.prepare_slot(4, 2).unwrap();
+        assert!(driver.active_scratch().is_some());
     }
 
     #[test]

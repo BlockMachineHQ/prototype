@@ -59,8 +59,8 @@ use crate::metrics::{
     REPLAY_PREPARE_SLOT_NS, REPLAY_PROMOTE_SCRATCH_NS, REPLAY_SANITIZE_VERIFY_NS,
     REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES,
     REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
-    REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, STORE_DISK_AVAILABLE_BYTES,
-    TIP_SLOTS_PER_SEC,
+    REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, SPECULATIVE_HASH_AGREE,
+    SPECULATIVE_HASH_DISAGREE, STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -1934,7 +1934,22 @@ fn replay_ready_slots(
                     return Ok(FeedControl::EpochBoundary { slot, epoch });
                 }
             }
-            NextAction::Wait => return Ok(FeedControl::Continue),
+            NextAction::Wait => {
+                // Dead feed time: the 52% gate is holding the canonical
+                // chain. Execute ONE speculative sibling observer bank
+                // (Phase 2): never promoted, never fatal, fully restored —
+                // evidence for the Phase 3 selector and the false-death
+                // ledger. Bounded (one per Wait visit) and kill-switchable.
+                run_speculative_step(
+                    window,
+                    driver,
+                    pool,
+                    exec_pool,
+                    exec_threads,
+                    observer_forks,
+                );
+                return Ok(FeedControl::Continue);
+            }
         };
 
         slots.remove(&slot).expect("ready slot exists");
@@ -1992,6 +2007,26 @@ fn replay_ready_slots(
             .oracle_reconcile_ns
             .saturating_add(elapsed_ns(reconcile_start));
 
+        // Speculative divergence evidence at this slot: every frozen
+        // sibling hash compared against the canonical computed hash. An
+        // agreement means the duplicate versions carried identical content
+        // (transport re-serialization); a disagreement is a genuine
+        // conflicting version — the Phase 3 selector's input.
+        for (root, hash) in observer_forks.frozen_hashes_at(slot) {
+            if hash == outcome.computed_hash {
+                counter!(SPECULATIVE_HASH_AGREE).increment(1);
+            } else {
+                counter!(SPECULATIVE_HASH_DISAGREE).increment(1);
+                tracing::info!(
+                    slot,
+                    %root,
+                    speculative = %hash,
+                    canonical = %outcome.computed_hash,
+                    "frozen speculative hash differs from canonical"
+                );
+            }
+        }
+
         // Scratch promote: the ONLY point the slot's private write delta
         // reaches the overlay (Phase 2). Strictly after oracle
         // reconciliation — a computed bank-hash mismatch is fatal BEFORE any
@@ -2048,6 +2083,113 @@ fn replay_ready_slots(
         counter!(REPLAY_HEARTBEAT).increment(1);
         maybe_log(stats, slots, driver, oracle, fork_choice, tip);
         observer_forks.emit_metrics();
+    }
+}
+
+/// Execute ONE speculative sibling observer bank during feed Wait time
+/// (Phase 2). The candidate: a pending `ObserverForks` bank whose recorded
+/// parent is the committed frontier — a duplicate-slot child, exactly the
+/// version whose parent state exists to execute against — and not the
+/// window's primary version (the canonical path owns that take). The run:
+/// full `replay_slot` over a private scratch with snapshotted/restored
+/// branch state; its computed hash freezes into the bank. Never promoted,
+/// never fatal (any failure is a typed dead bank — the drop-vs-halt
+/// taxonomy's speculative arm), never an input to selection (the 52% latch
+/// is untouched). Width one per Wait visit; `BM_SPECULATIVE_EXEC=0` kills
+/// it entirely.
+#[allow(clippy::too_many_arguments)]
+fn run_speculative_step(
+    window: &ShredWindow,
+    driver: &ReplayDriver,
+    pool: &ThreadPool,
+    exec_pool: &ThreadPool,
+    exec_threads: usize,
+    observer_forks: &mut crate::observer::ObserverForks,
+) {
+    use crate::metrics::{SPECULATIVE_EXECUTED, SPECULATIVE_FAILED, SPECULATIVE_SKIPPED};
+    if std::env::var_os("BM_SPECULATIVE_EXEC").is_some_and(|v| v == "0") {
+        return;
+    }
+    let frontier = driver.current_slot();
+    let Some((slot, root)) = observer_forks
+        .pending_children_of(frontier)
+        .into_iter()
+        .find(|(slot, root)| {
+            // Never take the primary version — the canonical path owns it
+            // (`completed_versions` lists the primary's root first when
+            // complete; an absent primary means every listed version is a
+            // sibling).
+            window
+                .completed_versions(*slot)
+                .first()
+                .is_none_or(|primary| primary != root)
+        })
+    else {
+        return;
+    };
+    // Boundary slots refuse speculation: `advance_epoch` is chain-global.
+    if driver.epoch_beyond_support(slot).is_some() {
+        counter!(SPECULATIVE_SKIPPED).increment(1);
+        return;
+    }
+    let Some(snapshot) = driver.begin_speculative() else {
+        counter!(SPECULATIVE_SKIPPED).increment(1); // active reward window
+        return;
+    };
+    // Take the sibling by identity — a sibling take leaves the primary
+    // (and head-sharing siblings' head source) intact for the canonical
+    // path.
+    let entries = match window.take_slot_version(slot, root) {
+        Ok(Some((parent, entries))) if parent == frontier => entries,
+        Ok(_) => {
+            driver.end_speculative(snapshot);
+            counter!(SPECULATIVE_SKIPPED).increment(1);
+            return;
+        }
+        Err(error) => {
+            driver.end_speculative(snapshot);
+            tracing::debug!(slot, %root, %error, "speculative take failed");
+            counter!(SPECULATIVE_SKIPPED).increment(1);
+            return;
+        }
+    };
+    let started = Instant::now();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        replay_slot(
+            slot,
+            frontier,
+            entries,
+            driver,
+            pool,
+            exec_pool,
+            exec_threads,
+            0,
+        )
+    }));
+    driver.end_speculative(snapshot);
+    match outcome {
+        Ok(Ok(outcome)) => {
+            observer_forks.mark_frozen(slot, root, outcome.computed_hash);
+            counter!(SPECULATIVE_EXECUTED).increment(1);
+            tracing::info!(
+                slot,
+                %root,
+                hash = %outcome.computed_hash,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                entries = outcome.entry_count,
+                "speculative sibling bank frozen"
+            );
+        }
+        Ok(Err(error)) => {
+            observer_forks.mark_dead(slot, root, crate::observer::DeadClass::ExecutionFailed);
+            counter!(SPECULATIVE_FAILED).increment(1);
+            tracing::warn!(slot, %root, %error, "speculative sibling bank died: replay error");
+        }
+        Err(_) => {
+            observer_forks.mark_dead(slot, root, crate::observer::DeadClass::ExecutionFailed);
+            counter!(SPECULATIVE_FAILED).increment(1);
+            tracing::warn!(slot, %root, "speculative sibling bank died: panic");
+        }
     }
 }
 

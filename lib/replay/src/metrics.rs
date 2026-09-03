@@ -34,6 +34,12 @@ pub const OBSERVER_DEAD_LEDGER: &str = "bm_replay_observer_dead_ledger";
 pub const OBSERVER_EVICTED_TOTAL: &str = "bm_replay_observer_evicted_total";
 pub const OBSERVER_SUPERSEDED_TOTAL: &str = "bm_replay_observer_superseded_total";
 pub const OBSERVER_SCRATCH_BYTES: &str = "bm_replay_observer_scratch_bytes";
+// Speculative sibling execution (Phase 2): Wait-state observer banks.
+pub const SPECULATIVE_EXECUTED: &str = "bm_replay_speculative_executed_total";
+pub const SPECULATIVE_FAILED: &str = "bm_replay_speculative_failed_total";
+pub const SPECULATIVE_SKIPPED: &str = "bm_replay_speculative_skipped_total";
+pub const SPECULATIVE_HASH_AGREE: &str = "bm_replay_speculative_hash_agree_total";
+pub const SPECULATIVE_HASH_DISAGREE: &str = "bm_replay_speculative_hash_disagree_total";
 pub const REPLAY_COST_ADMISSION_REJECTED: &str = "bm_replay_cost_admission_rejected_total";
 pub const REPLAY_BUFFERED_DROPPED: &str = "bm_replay_buffered_dropped_total";
 pub const REPLAY_HEARTBEAT: &str = "bm_replay_heartbeat_total";
@@ -236,6 +242,26 @@ pub fn describe() {
     describe_gauge!(
         OBSERVER_SCRATCH_BYTES,
         "Aggregate private scratch bytes across pending observer banks (delta-union budget evidence)"
+    );
+    describe_counter!(
+        SPECULATIVE_EXECUTED,
+        "Speculative sibling observer banks executed and frozen (Wait-state, never promoted)"
+    );
+    describe_counter!(
+        SPECULATIVE_FAILED,
+        "Speculative sibling observer banks that died on replay error/panic (dead-bank evidence, never fatal)"
+    );
+    describe_counter!(
+        SPECULATIVE_SKIPPED,
+        "Speculative candidates skipped (boundary slot, reward window, or version no longer takable)"
+    );
+    describe_counter!(
+        SPECULATIVE_HASH_AGREE,
+        "Frozen speculative hashes equal to the canonical computed hash at the same slot"
+    );
+    describe_counter!(
+        SPECULATIVE_HASH_DISAGREE,
+        "Frozen speculative hashes differing from the canonical computed hash at the same slot (expected for genuine duplicate versions)"
     );
     describe_counter!(
         REPLAY_COST_ADMISSION_REJECTED,

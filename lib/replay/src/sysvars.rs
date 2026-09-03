@@ -91,6 +91,25 @@ pub struct SlotSysvars {
     recent_blockhashes: VecDeque<(Hash, u64)>,
 }
 
+/// Manual clone: the SDK's `SlotHashes` is not `Clone`, so reconstruct it
+/// from its entries via `slot_hashes_snapshot` (same pattern).
+impl Clone for SlotSysvars {
+    fn clone(&self) -> Self {
+        Self {
+            epoch_schedule: self.epoch_schedule.clone(),
+            slot_params: Arc::clone(&self.slot_params),
+            clock: self.clock.clone(),
+            clock_account: self.clock_account.clone(),
+            slot_hashes: self.slot_hashes_snapshot(),
+            slot_hashes_account: self.slot_hashes_account.clone(),
+            slot_history: self.slot_history.clone(),
+            slot_history_account: self.slot_history_account.clone(),
+            recent_blockhashes_account: self.recent_blockhashes_account.clone(),
+            recent_blockhashes: self.recent_blockhashes.clone(),
+        }
+    }
+}
+
 impl SlotSysvars {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -204,6 +223,12 @@ impl SlotSysvars {
     /// entries via `SlotHashes::new`.
     pub fn slot_hashes_snapshot(&self) -> SlotHashes {
         SlotHashes::new(self.slot_hashes.slot_hashes())
+    }
+
+    /// The branch Clock's current slot (diagnostic/snapshot read).
+    #[cfg(test)]
+    pub fn clock_slot(&self) -> Slot {
+        self.clock.slot
     }
 
     /// Mirror of `Bank::update_clock` + `get_timestamp_estimate` (intra-epoch).

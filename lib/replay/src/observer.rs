@@ -200,12 +200,20 @@ pub enum DeadClass {
     /// Retention eviction under [`MAX_OBSERVER_BANKS`] (liveness-affecting
     /// by design, never safety-affecting).
     Evicted,
+    /// Speculative execution failed (replay error or panic; reason logged
+    /// at the failure site). The drop-vs-halt taxonomy's dead-bank class:
+    /// the canonical path stays fatal, a speculative candidate dies with
+    /// evidence.
+    ExecutionFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BankStatus {
     /// Retained replay candidate.
     Pending,
+    /// Speculatively executed and frozen: the computed bank hash of this
+    /// version's block over its private scratch.
+    Frozen(Hash),
     /// Dead with evidence class.
     Dead(DeadClass),
 }
@@ -334,7 +342,11 @@ impl ObserverForks {
 
     /// Live pending candidates (all versions across all slots).
     pub fn pending(&self) -> usize {
-        self.banks.values().map(Vec::len).sum()
+        self.banks
+            .values()
+            .flatten()
+            .filter(|bank| bank.status == BankStatus::Pending)
+            .count()
     }
 
     /// Dead-bank ledger length.
@@ -350,6 +362,73 @@ impl ObserverForks {
     /// Cumulative root supersessions.
     pub fn supersessions(&self) -> u64 {
         self.superseded
+    }
+
+    /// Pending (not yet executed, not dead) candidates whose parent is
+    /// `parent`, oldest-born first — the speculative scheduler's selection
+    /// surface. Duplicate-slot children of the committed frontier are
+    /// exactly the versions whose parent state exists to execute against.
+    pub fn pending_children_of(&self, parent: Slot) -> Vec<(Slot, Hash)> {
+        let mut candidates: Vec<&ObserverBank> = self
+            .banks
+            .values()
+            .flatten()
+            .filter(|bank| bank.parent == parent && bank.status == BankStatus::Pending)
+            .collect();
+        candidates.sort_by_key(|bank| bank.born);
+        candidates
+            .into_iter()
+            .map(|bank| (bank.slot, bank.root))
+            .collect()
+    }
+
+    /// Mark a candidate frozen with its computed bank hash (speculative
+    /// execution succeeded). Returns false for an unknown/absent identity.
+    pub fn mark_frozen(&mut self, slot: Slot, root: Hash, computed: Hash) -> bool {
+        let Some(bank) = self
+            .banks
+            .get_mut(&slot)
+            .and_then(|versions| versions.iter_mut().find(|b| b.root == root))
+        else {
+            return false;
+        };
+        bank.status = BankStatus::Frozen(computed);
+        true
+    }
+
+    /// Mark a candidate dead with a typed class (execution failure or a
+    /// future admission death). Records into the evidence ledger.
+    pub fn mark_dead(&mut self, slot: Slot, root: Hash, class: DeadClass) -> bool {
+        let Some(versions) = self.banks.get_mut(&slot) else {
+            return false;
+        };
+        let Some(position) = versions.iter().position(|b| b.root == root) else {
+            return false;
+        };
+        versions.remove(position).status = BankStatus::Dead(class);
+        self.dead.push((slot, root, class));
+        if versions.is_empty() {
+            self.banks.remove(&slot);
+        }
+        true
+    }
+
+    /// Frozen speculative hashes at `slot`: `(version root, computed bank
+    /// hash)` pairs — the divergence-evidence surface compared against the
+    /// canonical computed hash (and, via the oracle, the cluster's).
+    pub fn frozen_hashes_at(&self, slot: Slot) -> Vec<(Hash, Hash)> {
+        self.banks
+            .get(&slot)
+            .map(|versions| {
+                versions
+                    .iter()
+                    .filter_map(|bank| match bank.status {
+                        BankStatus::Frozen(hash) => Some((bank.root, hash)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Aggregate private scratch bytes across every pending bank — the
@@ -384,10 +463,12 @@ impl ObserverForks {
 
     /// Oldest-first eviction to the retention cap. The design's eviction
     /// order (non-ancestry of the processed/confirmed tips first) needs the
-    /// executed-bank topology; before execution integration, oldest-first
-    /// is the conservative approximation and is liveness-only.
+    /// executed-bank topology; before that topology exists, oldest-first is
+    /// the conservative approximation and is liveness-only. The cap counts
+    /// EVERY retained bank (pending and frozen — frozen banks hold their
+    /// scratch write-sets, so they spend the same delta-union budget).
     fn enforce_retention(&mut self) {
-        while self.pending() > MAX_OBSERVER_BANKS {
+        while self.banks.values().map(Vec::len).sum::<usize>() > MAX_OBSERVER_BANKS {
             let Some(victim_slot) = self
                 .banks
                 .iter()
@@ -530,6 +611,33 @@ mod tests {
         assert_eq!(forks.dead_len(), 2);
         assert_eq!(forks.dead[0], (100, first, DeadClass::SupersededByRoot));
         assert_eq!(forks.scratch_bytes(), 5);
+
+        // Frozen lifecycle: the surviving 101 candidate is selectable as a
+        // frontier child, freezes with its computed hash, and reports for
+        // the divergence evidence hook; a dead candidate leaves the
+        // registry for the ledger.
+        let mut children = forks.pending_children_of(100);
+        assert_eq!(children.len(), 1);
+        let (c_slot, c_root) = children.pop().unwrap();
+        assert_eq!((c_slot, c_root).0, 101);
+        assert!(forks.pending_children_of(999).is_empty());
+        assert!(forks.mark_frozen(c_slot, c_root, Hash::new_unique()));
+        assert_eq!(forks.pending(), 0, "frozen banks are not pending");
+        assert_eq!(forks.frozen_hashes_at(c_slot).len(), 1);
+        assert!(!forks.mark_frozen(c_slot, Hash::new_unique(), Hash::new_unique()));
+        let (d_slot, d_root) = {
+            forks.note_sibling_completion(102, 101, Hash::new_unique(), scalars, shared);
+            let v = forks.pending_children_of(101);
+            (v[0].0, v[0].1)
+        };
+        assert!(forks.mark_dead(d_slot, d_root, DeadClass::ExecutionFailed));
+        assert_eq!(forks.pending(), 0);
+        assert!(
+            forks
+                .dead
+                .iter()
+                .any(|(_, _, class)| *class == DeadClass::ExecutionFailed)
+        );
     }
 
     #[test]
