@@ -2200,6 +2200,18 @@ impl ReplayDriver {
         self.epoch_stake_catalog.clone()
     }
 
+    /// The committed chain's hash at `slot` (shadow-selector seed/parent
+    /// keys; `None` outside the retained chain window).
+    pub fn bank_hash_at(&self, slot: Slot) -> Option<Hash> {
+        let bh = lock_recover(&self.branch.bankhash);
+        bh.bank_hashes.get(&slot).copied()
+    }
+
+    /// The driver's epoch schedule (shadow selector).
+    pub fn epoch_schedule(&self) -> EpochSchedule {
+        self.epoch_schedule.clone()
+    }
+
     /// Synthesize the per-slot sysvars for `slot`, mix them into the lattice,
     /// advance the SVM processor to this slot, and refresh the sysvar cache —
     /// BEFORE the slot's transactions execute (mirrors agave's

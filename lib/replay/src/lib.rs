@@ -26,6 +26,7 @@ mod oracle;
 mod read_cache;
 mod rewards;
 mod scheduler;
+pub mod shadow;
 mod sysvars;
 mod timestamp;
 

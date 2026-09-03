@@ -1229,6 +1229,7 @@ dependencies = [
  "blake3",
  "bm-bridge",
  "bm-metrics",
+ "bm-parity",
  "bm-shred",
  "bm-store",
  "crossbeam-channel",

@@ -59,7 +59,8 @@ use crate::metrics::{
     REPLAY_PREPARE_SLOT_NS, REPLAY_PROMOTE_SCRATCH_NS, REPLAY_SANITIZE_VERIFY_NS,
     REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES,
     REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
-    REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, SPECULATIVE_HASH_AGREE,
+    REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, SHADOW_HSF_AGREE,
+    SHADOW_HSF_BEST_SLOT, SHADOW_HSF_DIVERGE, SHADOW_HSF_TRANSITIONS, SPECULATIVE_HASH_AGREE,
     SPECULATIVE_HASH_DISAGREE, STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
@@ -966,6 +967,11 @@ fn run(
     // completed conflicting version above the root, bounded, superseded as
     // the root advances.
     let mut observer_forks = crate::observer::ObserverForks::new();
+    // Shadow HSF selector (Phase 3 groundwork): seeded at the chain head,
+    // fed only successfully replayed votes, never consumed by selection.
+    let (head_slot, head_hash) = driver.chain_head();
+    let mut shadow =
+        crate::shadow::ShadowSelector::new(head_slot, head_hash, driver.epoch_schedule());
     seed_fork_ancestry_from_spool(&initial, &driver.fork_graph);
     let (mut dag, async_profiles) = DagState::new();
     let mut stats = FeedStats::new(driver.current_slot(), async_profiles);
@@ -1062,6 +1068,7 @@ fn run(
         &mut harvest,
         &mut dag,
         &mut observer_forks,
+        &mut shadow,
         &bridge,
         &exit,
         &tip,
@@ -1238,6 +1245,7 @@ fn run(
                     &mut harvest,
                     &mut dag,
                     &mut observer_forks,
+                    &mut shadow,
                     &bridge,
                     &exit,
                     &tip,
@@ -1309,6 +1317,7 @@ fn run(
                     &mut harvest,
                     &mut dag,
                     &mut observer_forks,
+                    &mut shadow,
                     &bridge,
                     &exit,
                     &tip,
@@ -1363,6 +1372,7 @@ fn run(
                     &mut harvest,
                     &mut dag,
                     &mut observer_forks,
+                    &mut shadow,
                     &bridge,
                     &exit,
                     &tip,
@@ -1419,6 +1429,7 @@ fn run(
                     &mut harvest,
                     &mut dag,
                     &mut observer_forks,
+                    &mut shadow,
                     &bridge,
                     &exit,
                     &tip,
@@ -1888,6 +1899,7 @@ fn replay_ready_slots(
     harvest: &mut HarvestState,
     dag: &mut DagState,
     observer_forks: &mut crate::observer::ObserverForks,
+    shadow: &mut crate::shadow::ShadowSelector,
     bridge: &Bridge,
     exit: &AtomicBool,
     tip: &AtomicU64,
@@ -2009,6 +2021,35 @@ fn replay_ready_slots(
             transactions = outcome.tx_count,
             "slot replayed"
         );
+        // Shadow HSF (Phase 3 groundwork): the frozen canonical bank joins
+        // the tree, and its successfully replayed votes — the design's ONLY
+        // HSF input — weight the subtrees. Epoch stakes extend lazily from
+        // the driver's catalog for the voted epochs.
+        if let Some(parent_hash) = driver.bank_hash_at(parent) {
+            shadow.on_frozen_bank(slot, outcome.computed_hash, (parent, parent_hash));
+        } else {
+            tracing::warn!(
+                slot,
+                parent,
+                "shadow selector: parent hash absent from the chain; bank not inserted"
+            );
+        }
+        {
+            let catalog = driver.epoch_stake_catalog();
+            let mut seen_epochs = std::collections::HashSet::new();
+            for &(_, voted_slot, _) in &outcome.votes {
+                let epoch = driver.epoch_schedule().get_epoch(voted_slot);
+                if seen_epochs.insert(epoch) {
+                    shadow.ensure_epoch(epoch, |e| {
+                        catalog
+                            .get(e)
+                            .map(|ctx| (ctx.stakes().as_ref().clone(), ctx.total_stake().get()))
+                    });
+                }
+            }
+        }
+        let shadow_best = shadow.add_replayed_votes(&outcome.votes);
+
         let reconcile_start = Instant::now();
         reconcile_oracle(slot, &outcome, oracle, driver, commitment, bridge)?;
         stats.profile.oracle_reconcile_ns = stats
@@ -2075,6 +2116,15 @@ fn replay_ready_slots(
         // deployments answer extract via the ≤ latest_root_slot fast path.
         driver.reroot_program_cache(slot);
         observer_forks.set_root(slot);
+        // Shadow HSF: reroot at the committed slot and record the
+        // differential against the latch frontier (evidence only).
+        shadow.on_root(slot, outcome.computed_hash);
+        let best = shadow.record_differential(slot);
+        gauge!(SHADOW_HSF_BEST_SLOT).set(best.0 as f64);
+        counter!(SHADOW_HSF_TRANSITIONS).absolute(shadow.transitions);
+        counter!(SHADOW_HSF_AGREE).absolute(shadow.agrees);
+        counter!(SHADOW_HSF_DIVERGE).absolute(shadow.diverges);
+        let _ = shadow_best;
         publish_commit(bridge, slot, parent, &outcome, driver, commitment);
         stats.profile.housekeeping_ns = stats
             .profile

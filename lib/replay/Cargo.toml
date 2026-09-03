@@ -5,6 +5,8 @@ edition.workspace = true
 
 [dependencies]
 bm-shred = { workspace = true }
+# Shadow HSF selector (Phase 3 groundwork): vendored pinned-Agave fork choice.
+bm-parity = { workspace = true }
 bm-store = { workspace = true }
 # Bridge the feed publishes slot-lifecycle events + view state into (the API
 # plugins' only substrate surface). Sync-only, threads-only.

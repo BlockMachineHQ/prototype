@@ -24,6 +24,9 @@ bm-stream = { path = "fanout/stream" }
 # No rocksdb, no SST ingest — see docs/design/bm-accounts-store.md +
 # docs/design/bounded-slab-delta.md.
 bm-store = { path = "lib/store" }
+# Vendored pinned-Agave consensus modules + shared fixtures (Phase 0 parity
+# tier; the shadow HSF selector consumes the vendored fork choice).
+bm-parity = { path = "lib/parity" }
 # SVM-direct replay layer: consumes decoded FEC sets, executes transactions
 # against bm-store via solana-svm, and produces verified bit-identical state.
 bm-replay = { path = "lib/replay" }

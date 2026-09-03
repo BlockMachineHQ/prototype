@@ -41,6 +41,11 @@ pub const SPECULATIVE_FAILED: &str = "bm_replay_speculative_failed_total";
 pub const SPECULATIVE_SKIPPED: &str = "bm_replay_speculative_skipped_total";
 pub const SPECULATIVE_HASH_AGREE: &str = "bm_replay_speculative_hash_agree_total";
 pub const SPECULATIVE_HASH_DISAGREE: &str = "bm_replay_speculative_hash_disagree_total";
+// Shadow HSF selector (Phase 3 groundwork, evidence mode).
+pub const SHADOW_HSF_BEST_SLOT: &str = "bm_replay_shadow_hsf_best_slot";
+pub const SHADOW_HSF_TRANSITIONS: &str = "bm_replay_shadow_hsf_transitions_total";
+pub const SHADOW_HSF_AGREE: &str = "bm_replay_shadow_hsf_agree_total";
+pub const SHADOW_HSF_DIVERGE: &str = "bm_replay_shadow_hsf_diverge_total";
 pub const REPLAY_COST_ADMISSION_REJECTED: &str = "bm_replay_cost_admission_rejected_total";
 pub const REPLAY_COST_ACTUAL_REJECTED: &str = "bm_replay_cost_actual_rejected_total";
 pub const REPLAY_BUFFERED_DROPPED: &str = "bm_replay_buffered_dropped_total";
@@ -268,6 +273,22 @@ pub fn describe() {
     describe_counter!(
         SPECULATIVE_HASH_DISAGREE,
         "Frozen speculative hashes differing from the canonical computed hash at the same slot (expected for genuine duplicate versions)"
+    );
+    describe_gauge!(
+        SHADOW_HSF_BEST_SLOT,
+        "Vendored HSF's best-overall slot, fed only successfully replayed votes (shadow; never consumed)"
+    );
+    describe_counter!(
+        SHADOW_HSF_TRANSITIONS,
+        "Shadow HSF best-overall transitions (seed-root-relative)"
+    );
+    describe_counter!(
+        SHADOW_HSF_AGREE,
+        "Differential samples where the shadow HSF best equals the latch-committed frontier"
+    );
+    describe_counter!(
+        SHADOW_HSF_DIVERGE,
+        "Differential samples where the shadow HSF best differs from the latch frontier (the Tower filter's input, not a defect)"
     );
     describe_counter!(
         REPLAY_COST_ADMISSION_REJECTED,
