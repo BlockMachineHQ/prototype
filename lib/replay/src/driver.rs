@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use ::metrics::counter;
 use agave_feature_set::{
-    FeatureSet, limit_instruction_accounts, raise_cpi_nesting_limit_to_8,
-    relax_intrabatch_account_locks,
+    FeatureSet, limit_instruction_accounts, raise_block_limits_to_100m,
+    raise_cpi_nesting_limit_to_8, relax_intrabatch_account_locks,
 };
 use agave_reserved_account_keys::ReservedAccountKeys;
 use bm_shred::{EpochStakeCatalog, EpochStakeContext};
@@ -2237,10 +2237,28 @@ impl ReplayDriver {
             }
         }
         self.begin_slot();
-        // Fresh block-cost tracker per slot — agave banks own one per bank
-        // (`Bank::new` → `CostTracker::default()`).
-        *self.branch.cost_tracker.lock().unwrap() = CostTracker::default();
-        *self.branch.actual_cost_tracker.lock().unwrap() = CostTracker::default();
+        // Fresh block-cost trackers per slot — agave banks own one per bank
+        // (`Bank::new` → `CostTracker::default()`), then immediately apply
+        // the slot's era limits
+        // (`apply_cost_tracker_limits_for_active_features`, bank.rs:4828-
+        // 4837: `params_at_slot(slot).cost_limits(feature_set.
+        // raise_block_limits_to_100m)` → `set_limits`). The crate-default
+        // limits reject essentially every mainnet slot by estimate
+        // (observed live: ~59.8M block cost vs the 48M default cap) — the
+        // archived per-era limits are the accurate admission envelope.
+        {
+            let ec = self.epoch_ctx();
+            let limits = ec
+                .slot_params
+                .params_at_slot(slot)
+                .cost_limits(ec.feature_set.is_active(&raise_block_limits_to_100m::id()));
+            let mut tracker = self.branch.cost_tracker.lock().unwrap();
+            *tracker = CostTracker::default();
+            tracker.set_limits(limits);
+            let mut actual = self.branch.actual_cost_tracker.lock().unwrap();
+            *actual = CostTracker::default();
+            actual.set_limits(limits);
+        }
         self.branch
             .actual_cost_exceeded
             .store(false, Ordering::Relaxed);
