@@ -15,6 +15,8 @@ use solana_account::{AccountSharedData, ReadableAccount, WritableAccount, accoun
 use solana_builtins::BUILTINS;
 use solana_clock::{Clock, Epoch, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
 use solana_compute_budget::compute_budget::ComputeBudget;
+use solana_cost_model::cost_model::CostModel;
+use solana_cost_model::cost_tracker::{CostTracker, CostTrackerError};
 use solana_epoch_rewards::EpochRewards;
 use solana_epoch_schedule::EpochSchedule;
 use solana_fee::{FeeFeatures, calculate_fee_details};
@@ -716,6 +718,48 @@ struct BranchLocalState {
     /// mutability under `&self`; the feed thread is the sole accessor (freeze
     /// → commit are serial per slot).
     slot_write_delta: Mutex<Option<Vec<(Pubkey, AccountSharedData)>>>,
+    /// Per-slot block-cost admission (agave `Bank::cost_tracker`, reset each
+    /// bank): consumes the pinned `solana-cost-model` crate directly — exact
+    /// upstream `CostTracker::try_add` semantics with the estimated
+    /// `CostModel::calculate_cost` per sanitized transaction. Checked after
+    /// the slot executes (agave's replay checks committed costs post-
+    /// execution in `blockstore_processor::check_block_cost_limits`).
+    cost_tracker: Mutex<CostTracker>,
+}
+
+/// Typed block-cost admission rejection (per-slot `CostTracker::try_add`
+/// failure): the upstream error class, the offending transaction's
+/// signature, and the accumulated block cost at rejection.
+#[derive(Debug, Clone)]
+pub(crate) struct CostAdmissionRejection {
+    pub class: CostTrackerError,
+    pub signature: solana_signature::Signature,
+    pub block_cost: u64,
+}
+
+/// The admission loop: estimated `CostModel::calculate_cost` per sanitized
+/// transaction, replay order, first offender aborts (agave
+/// `check_block_cost_limits` semantics).
+pub(crate) fn admit_transactions<
+    Tx: solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
+>(
+    tracker: &mut CostTracker,
+    entry_txs: &[Vec<Tx>],
+    feature_set: &FeatureSet,
+) -> Result<(), CostAdmissionRejection> {
+    for txs in entry_txs {
+        for tx in txs {
+            let cost = CostModel::calculate_cost(tx, feature_set);
+            if let Err(class) = tracker.try_add(&cost) {
+                return Err(CostAdmissionRejection {
+                    class,
+                    signature: tx.signature().to_owned(),
+                    block_cost: tracker.block_cost(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The failing-transaction context preserved for the fatal-evidence artifact
@@ -1111,6 +1155,7 @@ impl ReplayDriver {
                 vote_timestamp_ns: AtomicU64::new(0),
                 recent_blockhashes: Mutex::new(recent_blockhashes),
                 slot_write_delta: Mutex::new(None),
+                cost_tracker: Mutex::new(CostTracker::default()),
             },
             ticks_per_slot,
             hashes_per_tick_enabled: hashes_per_tick.is_some(),
@@ -2058,6 +2103,9 @@ impl ReplayDriver {
     /// `prepare_for_block_execution` / sysvar updates in `new_from_parent`).
     pub fn prepare_slot(&self, slot: Slot, parent_slot: Slot) -> Result<(), OverlayError> {
         self.begin_slot();
+        // Fresh block-cost tracker per slot — agave banks own one per bank
+        // (`Bank::new` → `CostTracker::default()`).
+        *self.branch.cost_tracker.lock().unwrap() = CostTracker::default();
         let epoch = self.epoch_schedule.get_epoch(slot);
         let parent_epoch = self.epoch_schedule.get_epoch(parent_slot);
 
@@ -3524,6 +3572,28 @@ impl ReplayDriver {
             .is_active(&relax_intrabatch_account_locks::id())
     }
 
+    /// Per-slot block-cost admission over the sanitized transactions, in
+    /// replay order (Phase 2 item: per-bank `CostTracker::try_add` from the
+    /// pinned crate — exact upstream cost-model math and limits). Mirrors
+    /// agave's replay placement (`check_block_cost_limits`, post-execution,
+    /// first offender aborts the batch).
+    ///
+    /// Single-fork deviation, deliberate: agave rejects the BLOCK when
+    /// admission fails (dead-slot verification); bm cannot skip a confirmed
+    /// block, so an over-limit result is typed evidence (the rejecting error
+    /// class + the offending signature + block cost at rejection) — loud,
+    /// counted, and non-fatal while admission runs on estimated costs. The
+    /// fatal/dead-bank decision moves to the actual-executed-cost
+    /// reconciliation with the observer-bank execution integration.
+    pub(crate) fn check_slot_cost_admission(
+        &self,
+        entry_txs: &[Vec<ReplayTransaction>],
+    ) -> Result<(), CostAdmissionRejection> {
+        let feature_set = self.epoch_ctx().feature_set.clone();
+        let mut tracker = self.branch.cost_tracker.lock().unwrap();
+        admit_transactions(&mut tracker, entry_txs, &feature_set)
+    }
+
     /// Snapshot the slot's execution constants once, to share across a group's
     /// parallel `execute_entry` calls. The blockhash window only changes at slot
     /// freeze, so this is stable for the whole slot's execution.
@@ -4747,6 +4817,84 @@ mod tests {
         stake_flags::StakeFlags,
         state::{Delegation, Meta, Stake},
     };
+
+    #[test]
+    fn cost_admission_accumulates_and_rejects_at_limit() {
+        use solana_keypair::Keypair;
+        use solana_message::Message;
+        use solana_signer::Signer;
+        use solana_system_interface::instruction as system_instruction;
+        use solana_transaction::Transaction;
+
+        let feature_set = agave_feature_set::FeatureSet::default();
+        let payer = Keypair::new();
+        let mk = || {
+            let legacy = Transaction::new(
+                &[&payer],
+                Message::new(
+                    &[system_instruction::transfer(
+                        &payer.pubkey(),
+                        &Pubkey::new_unique(),
+                        1,
+                    )],
+                    Some(&payer.pubkey()),
+                ),
+                solana_hash::Hash::default(),
+            );
+            use solana_transaction::sanitized::MessageHash;
+            use solana_transaction::versioned::VersionedTransaction;
+            use solana_transaction::versioned::sanitized::SanitizedVersionedTransaction;
+            let staged = solana_runtime_transaction::runtime_transaction::RuntimeTransaction::<
+                SanitizedVersionedTransaction,
+            >::try_from(
+                SanitizedVersionedTransaction::try_from(VersionedTransaction::from(legacy))
+                    .expect("sanitize versioned transfer"),
+                MessageHash::Compute,
+                None,
+            )
+            .expect("stage runtime transaction");
+            ReplayTransaction::try_from(
+                staged,
+                solana_message::SimpleAddressLoader::Disabled,
+                &HashSet::new(),
+            )
+            .expect("build runtime transaction")
+        };
+        // A fresh tracker admits ordinary transfers freely.
+        let mut tracker = CostTracker::default();
+        let batch = vec![vec![mk(), mk()], vec![mk()]];
+        assert!(admit_transactions(&mut tracker, &batch, &feature_set).is_ok());
+        assert!(tracker.block_cost() > 0);
+        assert_eq!(tracker.transaction_count(), 3);
+
+        // Accumulation to the block limit rejects the NEXT transaction with
+        // the block-limit class, at the offender — replaying the same batch
+        // against a tracker already near the limit aborts at the first
+        // offender and never under-counts.
+        let mut saturated = CostTracker::default();
+        // Fill to (just under) the block limit with repeated batches; each
+        // ordinary transfer is cheap, so many batches fit — the loop must
+        // terminate at the limit, not run forever.
+        let mut rejected = None;
+        for _ in 0..100_000 {
+            match admit_transactions(&mut saturated, &batch, &feature_set) {
+                Ok(()) => continue,
+                Err(rejection) => {
+                    rejected = Some(rejection);
+                    break;
+                }
+            }
+        }
+        let rejection = rejected.expect("accumulated cost must eventually exceed a limit");
+        // Every batch reuses the same payer (writable), so the per-account
+        // cost cap fires before the block cap — the upstream tracker's exact
+        // ordering for this pattern.
+        assert!(matches!(
+            rejection.class,
+            CostTrackerError::WouldExceedAccountMaxLimit
+        ));
+        assert!(rejection.block_cost > 0);
+    }
 
     #[test]
     fn fork_ancestry_committed_chain_answers_by_ordering() {
