@@ -10,8 +10,8 @@ use solana_clock::Slot;
 use solana_entry::entry::{Entry, MaxDataShredsLen};
 use solana_hash::Hash;
 use solana_ledger::shred::{
-    Error as ShredError, MAX_CODE_SHREDS_PER_SLOT, MAX_DATA_SHREDS_PER_SLOT, ReedSolomonCache,
-    Shred, ShredFlags, Shredder, layout, recover,
+    DATA_SHREDS_PER_FEC_BLOCK, Error as ShredError, MAX_CODE_SHREDS_PER_SLOT,
+    MAX_DATA_SHREDS_PER_SLOT, ReedSolomonCache, Shred, ShredFlags, Shredder, layout, recover,
 };
 use thiserror::Error;
 use wincode::{Deserialize as _, containers::Vec as WincodeVec};
@@ -215,6 +215,13 @@ struct WindowInner {
     sibling_completions: u64,
     sibling_promotions: u64,
     sibling_bytes: u64,
+    /// One-shot outbox: a sibling that completed WITHOUT promotion (the
+    /// primary already complete) queues its own completion here for
+    /// `insert_payload` to surface as `InsertResult::Completed` — the feed's
+    /// per-version classification then sees the second version. Drained on
+    /// every insert tail; a promotion publishes through `finish_insert`
+    /// instead and never touches this.
+    pending_sibling_completion: Option<SlotComplete>,
 }
 
 #[derive(Debug, Default)]
@@ -300,6 +307,14 @@ struct SlotMeta {
 /// drive the same per-set Reed-Solomon recovery as the primary path, so a
 /// partially-received sibling can complete on its own; recovered data
 /// shreds enter the sibling's payload set identically to received ones.
+///
+/// Phase 2 head-sharing: a version whose FIRST divergent set is a later set
+/// (`first_index > 0`) shares its head bytes with the primary (identical
+/// shreds route to the primary's store, so the sibling never holds them).
+/// It completes over the primary's contiguous head when the chained merkle
+/// root of its first own set equals the primary's previous-set root — the
+/// same chaining relation agave's blockstore checks between consecutive
+/// FEC sets (`check_forward_chained_merkle_root_consistency`).
 #[derive(Debug)]
 struct SiblingVersion {
     /// Root of the FEC set where divergence was first observed — the
@@ -309,6 +324,25 @@ struct SiblingVersion {
     last_index: Option<u32>,
     received: BTreeSet<u32>,
     consumed: u32,
+    /// Index of the first shred of the sibling's first OWN set (the set
+    /// base where divergence began; `0` for a version divergent at set 0).
+    /// All indexes below it are shared with the primary and live in the
+    /// primary's store. Lowers if a later-arriving shred reveals an earlier
+    /// divergent set.
+    first_index: u32,
+    /// Contiguous received prefix counted from `first_index` (the tail
+    /// analogue of `SlotMeta::consumed`). Completion of the tail is
+    /// `tail_consumed == last_index + 1`.
+    tail_consumed: u32,
+    /// Cached head-identity state against the primary (see [`HeadShare`]).
+    head: HeadShare,
+    /// The version's OWN per-set merkle roots (every set it holds shreds
+    /// for). Later sets of one version chain onto earlier ones (each set's
+    /// shreds carry the previous set's root), so an incoming divergent
+    /// shred whose chained root matches a set recorded here belongs to THIS
+    /// sibling — the per-version routing that keeps a multi-set conflicting
+    /// version one sibling instead of per-set fragments.
+    set_roots: BTreeMap<u32, Hash>,
     completed_data_indexes: BTreeSet<u32>,
     /// Data payloads, arrival order. RAM-only and byte-bounded.
     payloads: Vec<Vec<u8>>,
@@ -322,19 +356,185 @@ struct SiblingVersion {
     completed: bool,
 }
 
+/// Head-sharing identity of a sibling against the primary's store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadShare {
+    /// `first_index == 0`: the version owns its whole head — no dependency
+    /// on the primary's store (the Phase-1 full-sibling case).
+    Full,
+    /// Divergent at a later set; identity not yet verified. Verifiable once
+    /// the sibling holds a payload of its first own set.
+    Pending,
+    /// Verified: the chained merkle root of the sibling's first own set
+    /// equals the primary's previous-set root, so head + tail assemble into
+    /// a faithful version once the primary's contiguous prefix covers
+    /// `first_index`.
+    Verified,
+    /// The chained root disagrees with the primary's previous set: this
+    /// version's head is NOT the primary's head. It can never assemble over
+    /// it and stays retained as evidence only.
+    Mismatch,
+}
+
 impl SiblingVersion {
-    fn is_complete(&self) -> bool {
+    fn new(root: Hash, parent_slot: Option<Slot>, first_index: u32) -> Self {
+        Self {
+            root,
+            parent_slot,
+            last_index: None,
+            received: BTreeSet::new(),
+            consumed: 0,
+            first_index,
+            tail_consumed: first_index,
+            head: if first_index == 0 {
+                HeadShare::Full
+            } else {
+                HeadShare::Pending
+            },
+            set_roots: BTreeMap::from([(first_index, root)]),
+            completed_data_indexes: BTreeSet::new(),
+            payloads: Vec::new(),
+            bytes: 0,
+            batches: BTreeMap::new(),
+            coding_bytes: 0,
+            completed: false,
+        }
+    }
+
+    /// The chained merkle root an incoming shred of `prev_fec_set`'s NEXT
+    /// set must carry to belong to this version.
+    fn chains_onto(&self, prev_fec_set: u32, chained: Hash) -> bool {
+        self.set_roots.get(&prev_fec_set) == Some(&chained)
+    }
+
+    /// The sibling's own tail is contiguous through `last_index`. This is
+    /// version-local completeness; a head-sharing sibling additionally needs
+    /// the primary's head (see [`Self::assembles_over`]).
+    fn tail_complete(&self) -> bool {
         match self.last_index {
-            // A sibling must own its full head (index 0) — a version that
-            // only diverges in later sets shares its head bytes with the
-            // primary and stays retained-but-incomplete until Phase 2
-            // head-sharing.
-            Some(last_index) => {
-                self.received.contains(&0) && u64::from(self.consumed) == u64::from(last_index) + 1
-            }
+            Some(last_index) => u64::from(self.tail_consumed) == u64::from(last_index) + 1,
             None => false,
         }
     }
+
+    /// Record one received/recovered index into the tail bookkeeping
+    /// (dedup is the caller's job).
+    fn note_tail_index(&mut self, index: u32) {
+        if index == self.tail_consumed {
+            self.tail_consumed = self.tail_consumed.saturating_add(1);
+            while self.received.contains(&self.tail_consumed) {
+                self.tail_consumed = self.tail_consumed.saturating_add(1);
+            }
+        }
+        if index == self.consumed {
+            self.consumed = self.consumed.saturating_add(1);
+            while self.received.contains(&self.consumed) {
+                self.consumed = self.consumed.saturating_add(1);
+            }
+        }
+    }
+
+    /// The divergence floor lowered (an earlier divergent set arrived):
+    /// re-derive the tail prefix from the new floor.
+    fn lower_first_index(&mut self, first_index: u32) {
+        debug_assert!(first_index < self.first_index);
+        self.first_index = first_index;
+        self.tail_consumed = first_index;
+        while self.received.contains(&self.tail_consumed) {
+            self.tail_consumed = self.tail_consumed.saturating_add(1);
+        }
+        // Identity must be re-verified against the new boundary set.
+        if self.head == HeadShare::Verified {
+            self.head = HeadShare::Pending;
+        }
+    }
+
+    /// Whether this sibling, tail-complete, assembles over the primary's
+    /// current state: a full sibling always; a head-sharing one only when
+    /// its identity is verified and the primary's contiguous prefix covers
+    /// the shared head. `verify_head` runs (and caches) the one-time
+    /// chained-root check against the primary's set roots.
+    fn assembles_over(
+        &mut self,
+        primary_consumed: u32,
+        primary_set_roots: &BTreeMap<u32, Hash>,
+    ) -> bool {
+        match self.head {
+            HeadShare::Full => true,
+            HeadShare::Mismatch => false,
+            HeadShare::Pending | HeadShare::Verified => {
+                if self.head == HeadShare::Pending {
+                    match self.verify_head(primary_set_roots) {
+                        HeadVerification::Mismatch => return false,
+                        // Cannot determine yet (no first-set payload held,
+                        // or the primary has not seen the previous set) —
+                        // stay pending; never treat indeterminate as
+                        // verified.
+                        HeadVerification::Indeterminate => return false,
+                        HeadVerification::Verified => {}
+                    }
+                }
+                u64::from(primary_consumed) >= u64::from(self.first_index)
+            }
+        }
+    }
+
+    /// One-shot identity check: the chained merkle root carried by the
+    /// sibling's first own set must equal the primary's previous-set merkle
+    /// root. Agave chains consecutive FEC sets this way (each set's shreds
+    /// carry the previous set's root), so equality proves the shared head
+    /// through the boundary; a mismatch proves the versions' heads differ
+    /// and the sibling can never assemble over this primary.
+    fn verify_head(&mut self, primary_set_roots: &BTreeMap<u32, Hash>) -> HeadVerification {
+        debug_assert!(self.head == HeadShare::Pending);
+        let Some(prev_base) = self
+            .first_index
+            .checked_sub(DATA_SHREDS_PER_FEC_BLOCK as u32)
+        else {
+            // first_index is a set base (multiple of the set size), so a
+            // positive first_index always has a previous set base.
+            self.head = HeadShare::Mismatch;
+            return HeadVerification::Mismatch;
+        };
+        let chained = self
+            .payloads
+            .iter()
+            .filter(|p| layout::get_fec_set_index(p).is_some_and(|fec| fec == self.first_index))
+            .find_map(|p| {
+                Shred::new_from_serialized_shred(p.clone())
+                    .ok()
+                    .and_then(|shred| shred.chained_merkle_root().ok())
+            });
+        match (chained, primary_set_roots.get(&prev_base)) {
+            (Some(chained), Some(&primary_prev)) if chained == primary_prev => {
+                self.head = HeadShare::Verified;
+                HeadVerification::Verified
+            }
+            // No first-set payload held yet (or the primary has not seen the
+            // previous set): stay pending and retry on a later check.
+            (None, _) | (_, None) => HeadVerification::Indeterminate,
+            _ => {
+                self.head = HeadShare::Mismatch;
+                tracing::warn!(
+                    root = %self.root,
+                    first_index = self.first_index,
+                    "sibling version head does not chain onto the primary's previous FEC set"
+                );
+                HeadVerification::Mismatch
+            }
+        }
+    }
+}
+
+/// Outcome of [`SiblingVersion::verify_head`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadVerification {
+    /// Chained root matches the primary's previous set — head shareable.
+    Verified,
+    /// Chained root disagrees — never shareable over this primary.
+    Mismatch,
+    /// Not decidable yet; remain pending.
+    Indeterminate,
 }
 
 /// Sibling retention bounds. Versioned retention is evidence, not a second
@@ -456,6 +656,7 @@ impl ShredWindow {
                 sibling_completions: 0,
                 sibling_promotions: 0,
                 sibling_bytes: 0,
+                pending_sibling_completion: None,
             })),
             rs_cache: Arc::new(ReedSolomonCache::default()),
         })
@@ -590,7 +791,7 @@ impl ShredWindow {
         // Reed-Solomon decode with NO window lock; then re-lock and fold the
         // reconstructed data shreds back into whichever version's set produced
         // the recovery.
-        match work {
+        let result = match work {
             RecoveryWork::None => {
                 let mut inner = self.inner.lock().unwrap();
                 inner.finish_insert(slot)
@@ -609,7 +810,27 @@ impl ShredWindow {
                 inner.record_sibling_recovered(slot, root, fec_set_index, recovered)?;
                 inner.finish_insert(slot)
             }
+        };
+        // Surface a non-promoted sibling completion that queued during the
+        // locked sections (a promoted sibling already published through
+        // `finish_insert`). One insert returns one completion: when the
+        // primary completed in the same insert, its completion wins and the
+        // coincident sibling signal is dropped loudly (the sibling
+        // completion counter already recorded it).
+        let mut inner = self.inner.lock().unwrap();
+        if let Ok(InsertResult::Inserted) = result
+            && let Some(completion) = inner.pending_sibling_completion.take()
+        {
+            return Ok(InsertResult::Completed(completion));
         }
+        if let Some(dropped) = inner.pending_sibling_completion.take() {
+            tracing::warn!(
+                slot = dropped.slot,
+                root = %dropped.merkle_root,
+                "sibling completion coincided with the primary's — signal dropped (counted)"
+            );
+        }
+        result
     }
 
     pub fn take_slot(&self, slot: Slot) -> Result<Option<(Slot, Vec<Entry>)>> {
@@ -699,6 +920,179 @@ impl ShredWindow {
         };
         let entries = decode_slot_entries(slot, payloads, &completed_data_indexes)?;
         Ok(Some(entries))
+    }
+
+    /// Every COMPLETE version of a slot currently held by the window: the
+    /// primary's set-0 root (when complete) plus each completed sibling's
+    /// version tag. Empty when the slot is absent. Observer-bank replay
+    /// (Phase 2) uses this to enumerate replayable versions of a duplicate
+    /// slot before taking each by identity.
+    pub fn completed_versions(&self, slot: Slot) -> Vec<Hash> {
+        let inner = self.inner.lock().unwrap();
+        let Some(meta) = inner.slots.get(&slot) else {
+            return Vec::new();
+        };
+        let mut versions = Vec::new();
+        if meta.is_complete()
+            && let Some(&root) = meta.set_roots.get(&0)
+        {
+            versions.push(root);
+        }
+        versions.extend(meta.siblings.iter().filter(|s| s.completed).map(|s| s.root));
+        versions
+    }
+
+    /// Take ONE version of a slot by its version identity (`SlotComplete`
+    /// merkle root / sibling tag) and decode its entries — the per-version
+    /// analogue of [`Self::take_slot`] for multi-version (Phase 2) replay.
+    ///
+    /// Taking the PRIMARY version removes the whole slot entry, including
+    /// retained siblings: head-sharing siblings assemble over the primary's
+    /// store, so once it is consumed their head source is gone. A consumer
+    /// that wants multiple versions must take the siblings first.
+    ///
+    /// Taking a SIBLING version removes only that sibling: a full sibling
+    /// decodes from its own payloads; a head-sharing sibling assembles the
+    /// primary's shared head bytes plus its own tail, and the primary stays
+    /// intact for its own (later) take. Returns `Ok(None)` when the slot or
+    /// version is absent; `IncompleteSlot` when the version exists but has
+    /// not completed.
+    pub fn take_slot_version(&self, slot: Slot, root: Hash) -> Result<Option<(Slot, Vec<Entry>)>> {
+        enum Version {
+            Primary,
+            Sibling {
+                position: usize,
+                first_index: u32,
+                parent: Option<Slot>,
+                sibling_data_indexes: BTreeSet<u32>,
+                held_bytes: u64,
+            },
+        }
+        enum Source {
+            Ram(Vec<Vec<u8>>),
+            Disk(Vec<(u32, ShredLocation)>, PathBuf),
+        }
+        // Classify + validate under the lock, then extract.
+        let version = {
+            let inner = self.inner.lock().unwrap();
+            let Some(meta) = inner.slots.get(&slot) else {
+                return Ok(None);
+            };
+            if meta.set_roots.get(&0) == Some(&root) {
+                if !meta.is_complete() {
+                    return Err(WindowError::IncompleteSlot { slot });
+                }
+                Version::Primary
+            } else {
+                let Some(position) = meta.siblings.iter().position(|s| s.root == root) else {
+                    return Ok(None);
+                };
+                let sibling = &meta.siblings[position];
+                if !sibling.completed {
+                    return Err(WindowError::IncompleteSlot { slot });
+                }
+                Version::Sibling {
+                    position,
+                    first_index: sibling.first_index,
+                    parent: sibling.parent_slot,
+                    sibling_data_indexes: sibling.completed_data_indexes.clone(),
+                    held_bytes: sibling.bytes + sibling.coding_bytes,
+                }
+            }
+        };
+        let (parent_slot, completed_data_indexes, source) = {
+            let mut inner = self.inner.lock().unwrap();
+            match version {
+                Version::Primary => {
+                    let meta = inner.slots.remove(&slot).expect("slot present above");
+                    inner.note_removed(slot, &meta);
+                    let parent_slot = meta
+                        .parent_slot
+                        .expect("complete slot has data shred 0, which carries the parent");
+                    let completed_data_indexes = meta.completed_data_indexes;
+                    let source = match meta.store {
+                        SlotStore::Resident(map) => Source::Ram(map.into_values().collect()),
+                        SlotStore::Spilled(map) => {
+                            inner.prefetch_faults = inner.prefetch_faults.saturating_add(1);
+                            inner.writer.flush()?;
+                            let locations = map.iter().map(|(&i, &l)| (i, l)).collect();
+                            Source::Disk(locations, inner.segments_dir.clone())
+                        }
+                    };
+                    (parent_slot, completed_data_indexes, source)
+                }
+                Version::Sibling {
+                    position,
+                    first_index,
+                    parent,
+                    sibling_data_indexes,
+                    held_bytes,
+                } => {
+                    let Some(meta) = inner.slots.get_mut(&slot) else {
+                        return Ok(None); // taken/pruned during classification
+                    };
+                    let mut payloads = meta.siblings.remove(position).payloads;
+                    let parent_slot = parent
+                        .or(meta.parent_slot)
+                        .expect("complete sibling has a data shred carrying the parent");
+                    let mut completed_data_indexes = sibling_data_indexes;
+                    completed_data_indexes.extend(&meta.completed_data_indexes);
+                    // A head-sharing sibling: assemble the primary's shared
+                    // head bytes (indexes below the divergence floor) ahead
+                    // of the sibling's own tail. The completion check already
+                    // verified the chained-root identity and that the
+                    // primary's contiguous prefix covers `first_index`. The
+                    // rare spilled-head disk read runs under the lock (same
+                    // discipline as `promote_sibling`) so the locations
+                    // cannot be reclaimed mid-read.
+                    let head_locations: Option<Vec<(u32, ShredLocation)>> = if first_index > 0 {
+                        match &meta.store {
+                            SlotStore::Resident(map) => {
+                                let mut head: Vec<Vec<u8>> = map
+                                    .range(..first_index)
+                                    .map(|(_, payload)| payload.clone())
+                                    .collect();
+                                head.append(&mut payloads);
+                                payloads = head;
+                                None
+                            }
+                            SlotStore::Spilled(map) => Some(
+                                map.range(..first_index)
+                                    .map(|(&index, &location)| (index, location))
+                                    .collect(),
+                            ),
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(locations) = head_locations {
+                        inner.prefetch_faults = inner.prefetch_faults.saturating_add(1);
+                        inner.writer.flush()?;
+                        let mut head = read_payloads(&inner.segments_dir, &locations)?;
+                        head.append(&mut payloads);
+                        payloads = head;
+                    }
+                    inner.sibling_bytes = inner.sibling_bytes.saturating_sub(held_bytes);
+                    // Sibling payloads are arrival-ordered; the decoder walks
+                    // FEC-set boundaries in index order.
+                    payloads.sort_by_key(|p| layout::get_index(p).unwrap_or(u32::MAX));
+                    (parent_slot, completed_data_indexes, Source::Ram(payloads))
+                }
+            }
+        };
+        let payloads = match source {
+            Source::Ram(payloads) => payloads,
+            Source::Disk(locations, segments_dir) => {
+                let payloads = read_payloads(&segments_dir, &locations)?;
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .remove_slot_locations(&locations)?;
+                payloads
+            }
+        };
+        let entries = decode_slot_entries(slot, payloads, &completed_data_indexes)?;
+        Ok(Some((parent_slot, entries)))
     }
 
     pub fn prune_below(&self, root: Slot) -> Result<()> {
@@ -1103,6 +1497,7 @@ impl WindowInner {
         meta.received.insert(index);
         // Advance the contiguous received prefix (agave SlotMeta.consumed):
         // amortized O(1) per shred — each index advances the cursor at most once.
+        let consumed_before = meta.consumed;
         if index == meta.consumed {
             meta.consumed = meta.consumed.saturating_add(1);
             while meta.received.contains(&meta.consumed) {
@@ -1127,7 +1522,48 @@ impl WindowInner {
                 batch.num_data = Some(index.saturating_sub(fec_set_index).saturating_add(1));
             }
         }
+        // The primary's contiguous head grew: a head-sharing sibling whose
+        // tail already completed can assemble now (its earlier check ran
+        // before the head crossed its divergence floor).
+        if consumed_before < self.consumed_slot(slot) {
+            self.check_pending_head_shares(slot)?;
+        }
         Ok(RecordStatus::New)
+    }
+
+    /// Current contiguous prefix of a slot's primary store (`0` when absent).
+    fn consumed_slot(&self, slot: Slot) -> u32 {
+        self.slots.get(&slot).map_or(0, |meta| meta.consumed)
+    }
+
+    /// Re-evaluate tail-complete head-sharing siblings of `slot` against the
+    /// primary's (possibly advanced) head. Completed here mark `completed`
+    /// and run the normal sibling-completion tail (`complete_sibling`):
+    /// promotion when the primary is stalled, a completion signal otherwise.
+    fn check_pending_head_shares(&mut self, slot: Slot) -> Result<()> {
+        let completed: Vec<Hash> = {
+            let Some(meta) = self.slots.get_mut(&slot) else {
+                return Ok(());
+            };
+            let primary_consumed = meta.consumed;
+            let primary_set_roots = &meta.set_roots;
+            let mut completed = Vec::new();
+            for sibling in &mut meta.siblings {
+                if sibling.completed || !sibling.tail_complete() {
+                    continue;
+                }
+                if sibling.assembles_over(primary_consumed, primary_set_roots) {
+                    sibling.completed = true;
+                    resolve_all_sibling_batches(sibling);
+                    completed.push(sibling.root);
+                }
+            }
+            completed
+        };
+        for root in completed {
+            self.complete_sibling(slot, root)?;
+        }
+        Ok(())
     }
 
     /// Record a coding shred — buffered in memory for FEC recovery only, never
@@ -1188,36 +1624,36 @@ impl WindowInner {
     /// Data payloads feed the sibling's own per-set recovery batches exactly
     /// like the primary path. A sibling that completes while the primary never
     /// does is PROMOTED into the primary accumulation (P0-7); a sibling
-    /// completing under a complete primary surfaces via the completion
-    /// counters as fork evidence.
+    /// completing under a complete primary publishes its own completion
+    /// signal (evidence for the feed's per-version classification).
+    ///
+    /// Version routing: `incoming_root` is the shred's own set root. A shred
+    /// of a LATER set of an already-retained version chains onto that
+    /// version (its chained root equals the version's previous set root) and
+    /// routes to the existing sibling; only a genuinely new divergent set
+    /// creates one. Out-of-order arrival of a version's earlier sets (before
+    /// any later set chains) still fragments — recorded as a known limitation;
+    /// live duplicate traffic arrives leader-ordered.
     fn record_sibling_data(
         &mut self,
         slot: Slot,
-        root: Hash,
+        incoming_root: Hash,
         index: u32,
         fec_set_index: u32,
         flags: ShredFlags,
         payload: &[u8],
     ) -> Result<RecordStatus> {
+        let root = self
+            .resolve_sibling_route(slot, incoming_root, fec_set_index, payload)
+            .unwrap_or(incoming_root);
         let parent_slot = parse_parent_slot(payload, slot).ok();
         let added = payload.len() as u64;
         let first_for_slot = {
             let meta = self.ensure_slot(slot);
             let first = meta.siblings.is_empty();
             if first {
-                meta.siblings.push(SiblingVersion {
-                    root,
-                    parent_slot,
-                    last_index: None,
-                    received: BTreeSet::new(),
-                    consumed: 0,
-                    completed_data_indexes: BTreeSet::new(),
-                    payloads: Vec::new(),
-                    bytes: 0,
-                    batches: BTreeMap::new(),
-                    coding_bytes: 0,
-                    completed: false,
-                });
+                meta.siblings
+                    .push(SiblingVersion::new(root, parent_slot, fec_set_index));
             }
             first
         };
@@ -1241,19 +1677,8 @@ impl WindowInner {
                 self.sibling_drops = self.sibling_drops.saturating_add(1);
             }
             let meta = self.slots.get_mut(&slot).expect("slot ensured above");
-            meta.siblings.push(SiblingVersion {
-                root,
-                parent_slot,
-                last_index: None,
-                received: BTreeSet::new(),
-                consumed: 0,
-                completed_data_indexes: BTreeSet::new(),
-                payloads: Vec::new(),
-                bytes: 0,
-                batches: BTreeMap::new(),
-                coding_bytes: 0,
-                completed: false,
-            });
+            meta.siblings
+                .push(SiblingVersion::new(root, parent_slot, fec_set_index));
         }
         enum Step {
             Duplicate,
@@ -1275,6 +1700,17 @@ impl WindowInner {
                 Step::Dropped
             } else {
                 sibling.parent_slot = sibling.parent_slot.or(parent_slot);
+                if fec_set_index < sibling.first_index {
+                    // An earlier divergent set than the one that created
+                    // this sibling: lower the divergence floor.
+                    sibling.lower_first_index(fec_set_index);
+                }
+                // Record the set's own root for chained routing of this
+                // version's later sets.
+                sibling
+                    .set_roots
+                    .entry(fec_set_index)
+                    .or_insert(incoming_root);
                 sibling.received.insert(index);
                 sibling.payloads.push(payload.to_vec());
                 sibling.bytes += added;
@@ -1284,12 +1720,7 @@ impl WindowInner {
                 if flags.contains(ShredFlags::LAST_SHRED_IN_SLOT) && sibling.last_index.is_none() {
                     sibling.last_index = Some(index);
                 }
-                if index == sibling.consumed {
-                    sibling.consumed += 1;
-                    while sibling.received.contains(&sibling.consumed) {
-                        sibling.consumed += 1;
-                    }
-                }
+                sibling.note_tail_index(index);
                 // Feed the sibling's own per-set recovery batch (same
                 // discipline as the primary: buffer while unresolved, learn
                 // the set's data count from the DATA_COMPLETE shred).
@@ -1302,7 +1733,8 @@ impl WindowInner {
                             Some(index.saturating_sub(fec_set_index).saturating_add(1));
                     }
                 }
-                if sibling.is_complete() {
+                if sibling.tail_complete() && sibling.assembles_over(meta.consumed, &meta.set_roots)
+                {
                     sibling.completed = true;
                     resolve_all_sibling_batches(sibling);
                     Step::Completed
@@ -1330,30 +1762,52 @@ impl WindowInner {
         Ok(RecordStatus::NewSibling(root))
     }
 
-    /// The tail of a sibling completion: counters, then promotion if (and
-    /// only if) the primary never completed — a complete primary keeps the
-    /// replay contract (first-completed version wins on the single-fork
-    /// runtime) and the sibling stays as completion evidence.
+    /// The tail of a sibling completion: counters, then either promotion or
+    /// a completion signal. Promotion happens if (and only if) the primary
+    /// never completed — the promoted version then publishes through the
+    /// caller's normal `finish_insert` exactly once. A complete primary
+    /// keeps the replay contract (first-completed version wins on the
+    /// single-fork runtime) and the sibling's own completion is queued in
+    /// the outbox so the feed's per-version classification sees it.
     fn complete_sibling(&mut self, slot: Slot, root: Hash) -> Result<()> {
         self.sibling_completions = self.sibling_completions.saturating_add(1);
-        let primary_stalled = !self.slots.get(&slot).is_some_and(SlotMeta::is_complete);
+        let primary = self.slots.get(&slot);
+        let primary_stalled = !primary.is_some_and(|meta| meta.is_complete());
         if primary_stalled {
             self.promote_sibling(slot, root)?;
+        } else if let Some(meta) = primary {
+            let parent_slot = meta
+                .siblings
+                .iter()
+                .find(|s| s.root == root)
+                .and_then(|s| s.parent_slot)
+                .or(meta.parent_slot)
+                .expect("complete sibling has a data shred carrying the parent");
+            self.pending_sibling_completion = Some(SlotComplete {
+                slot,
+                parent_slot,
+                merkle_root: root,
+            });
         }
         Ok(())
     }
 
     /// Retain a conflicting-version coding shred: buffered into that
     /// version's OWN per-set recovery batch (mixing versions into one
-    /// Reed-Solomon decode corrupts recovery), never the primary's.
+    /// Reed-Solomon decode corrupts recovery), never the primary's. Routing
+    /// mirrors the data path — a coding shred of a later set of a retained
+    /// version chains onto that version's previous set.
     fn record_sibling_coding(
         &mut self,
         slot: Slot,
-        root: Hash,
+        incoming_root: Hash,
         _index: u32,
         fec_set_index: u32,
         payload: &[u8],
     ) -> Result<RecordStatus> {
+        let root = self
+            .resolve_sibling_route(slot, incoming_root, fec_set_index, payload)
+            .unwrap_or(incoming_root);
         let added = payload.len() as u64;
         if !self.has_sibling(slot, root) {
             let (first, evicted_bytes) = {
@@ -1365,19 +1819,8 @@ impl WindowInner {
                 } else {
                     None
                 };
-                meta.siblings.push(SiblingVersion {
-                    root,
-                    parent_slot: None,
-                    last_index: None,
-                    received: BTreeSet::new(),
-                    consumed: 0,
-                    completed_data_indexes: BTreeSet::new(),
-                    payloads: Vec::new(),
-                    bytes: 0,
-                    batches: BTreeMap::new(),
-                    coding_bytes: 0,
-                    completed: false,
-                });
+                meta.siblings
+                    .push(SiblingVersion::new(root, None, fec_set_index));
                 (first, evicted)
             };
             if first {
@@ -1441,6 +1884,33 @@ impl WindowInner {
             .is_some_and(|meta| meta.siblings.iter().any(|s| s.root == root))
     }
 
+    /// Per-version routing for a divergent shred whose own set root is not
+    /// itself a retained version tag: if the shred's chained merkle root
+    /// equals a retained sibling's root for the previous set, the shred
+    /// belongs to that version (a later FEC set of the same block version)
+    /// and its tag is returned. `None` when no sibling matches — the caller
+    /// creates a new version tagged by the incoming root.
+    fn resolve_sibling_route(
+        &self,
+        slot: Slot,
+        incoming_root: Hash,
+        fec_set_index: u32,
+        payload: &[u8],
+    ) -> Option<Hash> {
+        if self.has_sibling(slot, incoming_root) {
+            return Some(incoming_root);
+        }
+        let prev_fec_set = fec_set_index.checked_sub(DATA_SHREDS_PER_FEC_BLOCK as u32)?;
+        let chained = Shred::new_from_serialized_shred(payload.to_vec())
+            .ok()
+            .and_then(|shred| shred.chained_merkle_root().ok())?;
+        self.slots.get(&slot)?.siblings.iter().find_map(|sibling| {
+            sibling
+                .chains_onto(prev_fec_set, chained)
+                .then_some(sibling.root)
+        })
+    }
+
     /// Swap a completed sibling into the primary accumulation: the primary's
     /// stalled store, batches, and index state are replaced by the sibling's
     /// payloads so `take_slot` can serve the completed version. `completion_
@@ -1460,14 +1930,37 @@ impl WindowInner {
             .expect("slot present above")
             .siblings
             .remove(position);
-        // Rebuild the primary store from the sibling's payloads. A spilled
+        // Rebuild the primary store from the assembled version: the
+        // sibling's own payloads, plus — for a head-sharing sibling — the
+        // primary's shared head payloads below `first_index`. A spilled
         // primary's disk records are reclaimed first; the promoted store is
-        // resident (bounded: a completed sibling is at most one slot's shreds).
-        let old_locations = {
+        // resident (bounded: a completed version is at most one slot's
+        // shreds). Head bytes of a spilled primary are read under the lock —
+        // promotion is the rare P0-7 rescue path, not the insert hot path.
+        let (head_payloads, meta_head_roots, old_locations) = {
             let meta = self.slots.get(&slot).expect("slot present above");
             let freed = meta.store.resident_bytes();
             self.resident_bytes = self.resident_bytes.saturating_sub(freed);
-            meta.store.locations()
+            let head: Vec<Vec<u8>> = match &meta.store {
+                SlotStore::Resident(map) => map
+                    .range(..sibling.first_index)
+                    .map(|(_, payload)| payload.clone())
+                    .collect(),
+                SlotStore::Spilled(map) => {
+                    self.writer.flush()?;
+                    let locations: Vec<_> = map
+                        .range(..sibling.first_index)
+                        .map(|(&index, &location)| (index, location))
+                        .collect();
+                    read_payloads(&self.segments_dir, &locations)?
+                }
+            };
+            let head_roots: Vec<(u32, Hash)> = meta
+                .set_roots
+                .range(..sibling.first_index)
+                .map(|(&fec, &root)| (fec, root))
+                .collect();
+            (head, head_roots, meta.store.locations())
         };
         if !old_locations.is_empty() {
             self.remove_slot_locations(&old_locations)?;
@@ -1475,7 +1968,7 @@ impl WindowInner {
         let mut map = BTreeMap::new();
         let mut set_roots = BTreeMap::new();
         let mut received_height = 0u64;
-        for payload in &sibling.payloads {
+        for payload in head_payloads.iter().chain(&sibling.payloads) {
             let Some(index) = layout::get_index(payload) else {
                 continue;
             };
@@ -1487,17 +1980,32 @@ impl WindowInner {
             received_height = received_height.max(u64::from(index) + 1);
             map.insert(index, payload.clone());
         }
+        // The sibling's per-set root map is authoritative for its own sets
+        // (a set whose shreds all arrived via recovery still recorded its
+        // root); keep it over any stale primary roots at/above the floor.
+        for (&fec, &root) in &sibling.set_roots {
+            set_roots.insert(fec, root);
+        }
+        for (fec, root) in meta_head_roots {
+            set_roots.entry(fec).or_insert(root);
+        }
         let added: u64 = map.values().map(|p| p.len() as u64).sum();
         self.sibling_bytes = self
             .sibling_bytes
             .saturating_sub(sibling.bytes + sibling.coding_bytes);
         let meta = self.slots.get_mut(&slot).expect("slot present above");
-        meta.parent_slot = sibling.parent_slot;
+        meta.parent_slot = sibling.parent_slot.or(meta.parent_slot);
         meta.last_index = sibling.last_index;
         meta.received_height = received_height;
-        meta.received = sibling.received;
-        meta.consumed = sibling.consumed;
-        meta.completed_data_indexes = sibling.completed_data_indexes;
+        // `received` mirrors the assembled store exactly (the primary's own
+        // divergent-tail indexes, if any, are gone with its store).
+        meta.received = map.keys().copied().collect();
+        // The promoted version is contiguous through the sibling's tail by
+        // construction (`assembles_over` required it), and `tail_consumed`
+        // equals `last_index + 1`.
+        meta.consumed = sibling.tail_consumed;
+        meta.completed_data_indexes
+            .extend(sibling.completed_data_indexes);
         meta.store = SlotStore::Resident(map);
         meta.batches = BTreeMap::new();
         meta.set_roots = set_roots;
@@ -1736,6 +2244,11 @@ impl WindowInner {
                 sibling.parent_slot = sibling
                     .parent_slot
                     .or(parse_parent_slot(payload, slot).ok());
+                if fec < sibling.first_index {
+                    // An earlier divergent set than the one that created
+                    // this sibling: lower the divergence floor.
+                    sibling.lower_first_index(fec);
+                }
                 sibling.received.insert(index);
                 sibling.payloads.push(payload.clone());
                 sibling.bytes += payload.len() as u64;
@@ -1747,17 +2260,16 @@ impl WindowInner {
                 if flags.contains(ShredFlags::LAST_SHRED_IN_SLOT) && sibling.last_index.is_none() {
                     sibling.last_index = Some(index);
                 }
-                if index == sibling.consumed {
-                    sibling.consumed += 1;
-                    while sibling.received.contains(&sibling.consumed) {
-                        sibling.consumed += 1;
-                    }
-                }
+                sibling.note_tail_index(index);
             }
-            if sibling.is_complete() && !sibling.completed {
-                sibling.completed = true;
-                completed_now = true;
-                resolve_all_sibling_batches(sibling);
+            if sibling.tail_complete() && !sibling.completed {
+                let primary_consumed = meta.consumed;
+                let primary_set_roots = &meta.set_roots;
+                if sibling.assembles_over(primary_consumed, primary_set_roots) {
+                    sibling.completed = true;
+                    completed_now = true;
+                    resolve_all_sibling_batches(sibling);
+                }
             }
         }
         if added > 0 {
@@ -2410,6 +2922,285 @@ mod tests {
         (data, coding, entries)
     }
 
+    /// Build a block version of `slot` from an explicit entry list, shredding
+    /// with `is_last_in_slot` on the final shred. One shared keypair +
+    /// `chained` per test keeps byte-identical entry prefixes producing
+    /// byte-identical shreds.
+    fn build_from_entries(
+        keypair: &Keypair,
+        slot: Slot,
+        parent: Slot,
+        entries: &[Entry],
+        chained: Hash,
+    ) -> Vec<Shred> {
+        let shredder = Shredder::new(slot, parent, 0, 0).unwrap();
+        let (data, _) = shredder.entries_to_merkle_shreds_for_tests(
+            keypair,
+            entries,
+            true,
+            chained,
+            0,
+            0,
+            &ReedSolomonCache::default(),
+            &mut ProcessShredsStats::default(),
+        );
+        data
+    }
+
+    /// Build N entry lists sharing one head: `head` entries byte-identical in
+    /// every version, then per-version tails of EQUAL length. Equal total
+    /// counts keep the wincode length prefix (part of the serialized byte
+    /// stream) identical, so every shred below the first divergent tail byte
+    /// is byte-identical across versions — the head-sharing shape.
+    fn entries_with_shared_head(head: &[Entry], tail_seed: u64, tail_len: usize) -> Vec<Entry> {
+        let mut entries = head.to_vec();
+        for i in 0..tail_len {
+            entries.push(Entry::new(
+                &Hash::default(),
+                tail_seed + i as u64,
+                Vec::new(),
+            ));
+        }
+        entries
+    }
+
+    /// The shred index of the first payload byte that differs between two
+    /// versions, rounded down to its FEC-set base — the divergence floor a
+    /// head-sharing sibling records as `first_index`.
+    fn first_divergent_set(a: &[Shred], b: &[Shred]) -> u32 {
+        assert_eq!(
+            a.len(),
+            b.len(),
+            "head-sharing pair builds equal-length versions"
+        );
+        let index = a
+            .iter()
+            .zip(b)
+            .position(|(x, y)| x.payload() != y.payload())
+            .expect("versions must diverge");
+        layout::get_fec_set_index(a[index].payload())
+            .expect("divergent shred carries a fec set index")
+    }
+
+    #[test]
+    fn head_sharing_sibling_completes_signals_and_takes_per_version() {
+        // Phase 2 head-sharing: a version divergent at a later FEC set (its
+        // head bytes identical to the primary's) completes over the primary's
+        // contiguous head once the chained merkle root verifies, publishes
+        // its own completion signal alongside the complete primary, and
+        // `take_slot_version` assembles head + tail into the full version
+        // while the primary stays intact for its own take.
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let keypair = Keypair::new();
+        let chained = Hash::default();
+
+        // A large shared head (several FEC sets) plus equal-length divergent
+        // tails: every shred below the divergence set is byte-identical.
+        let head: Vec<Entry> = (0..1_400)
+            .map(|i| Entry::new(&Hash::default(), 1 + i as u64, Vec::new()))
+            .collect();
+        let a_entries = entries_with_shared_head(&head, 2_000, 600);
+        let b_entries = entries_with_shared_head(&head, 3_000, 600);
+        let a_data = build_from_entries(&keypair, 20, 19, &a_entries, chained);
+        let b_data = build_from_entries(&keypair, 20, 19, &b_entries, chained);
+        let first_index = first_divergent_set(&a_data, &b_data);
+        assert!(
+            first_index > 0,
+            "the shared head must span at least one full FEC set"
+        );
+
+        let a_root = layout::get_merkle_root(a_data[0].payload()).unwrap();
+        let mut primary_completion = None;
+        for shred in &a_data {
+            if let InsertResult::Completed(c) = window.insert_payload(shred.payload()).unwrap() {
+                primary_completion = Some(c);
+            }
+        }
+        let primary_completion = primary_completion.expect("primary version completes");
+        assert_eq!(primary_completion.merkle_root, a_root);
+
+        // The conflicting version arrives in full: every shred below the
+        // divergence set dedupes into the primary (byte-identical), the
+        // divergent tail routes to one sibling (later sets chain onto the
+        // version's earlier sets), and it completes over the shared head.
+        assert_eq!(
+            window
+                .insert_payload(b_data[first_index as usize - 1].payload())
+                .unwrap(),
+            InsertResult::Duplicate,
+            "below the divergence floor the shared head dedupes"
+        );
+        let b_tag = layout::get_merkle_root(b_data[first_index as usize].payload()).unwrap();
+        let mut sibling_completion = None;
+        for shred in &b_data {
+            if let InsertResult::Completed(c) = window.insert_payload(shred.payload()).unwrap() {
+                sibling_completion = Some(c);
+            }
+        }
+        let sibling_completion =
+            sibling_completion.expect("head-sharing sibling completes over the primary's head");
+        assert_eq!(sibling_completion.slot, 20);
+        assert_eq!(sibling_completion.parent_slot, 19);
+        assert_eq!(sibling_completion.merkle_root, b_tag);
+        let stats = window.sibling_stats();
+        assert_eq!(stats.completions, 1);
+        assert_eq!(stats.promotions, 0, "complete primary is never displaced");
+
+        // Both versions are enumerated and independently take-able; the
+        // assembled long version decodes to exactly B's entries.
+        let mut versions = window.completed_versions(20);
+        versions.sort();
+        let mut expected = vec![a_root, b_tag];
+        expected.sort();
+        assert_eq!(versions, expected);
+        let (parent, decoded) = window.take_slot_version(20, b_tag).unwrap().unwrap();
+        assert_eq!(parent, 19);
+        assert_eq!(decoded, b_entries);
+        // Taking the sibling left the primary untouched.
+        assert_eq!(window.completed_versions(20), vec![a_root]);
+        let (_, primary_decoded) = window.take_slot_version(20, a_root).unwrap().unwrap();
+        assert_eq!(primary_decoded, a_entries);
+        // Both consumed: the slot is gone and unknown roots report absent.
+        assert!(window.take_slot_version(20, a_root).unwrap().is_none());
+        assert!(
+            window
+                .take_slot_version(20, Hash::new_unique())
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn head_sharing_sibling_with_foreign_head_never_completes() {
+        // Identity floor: a divergent tail whose chained merkle root does NOT
+        // match the primary's previous set belongs to a different block's
+        // head — it can never assemble over the primary's head and stays
+        // retained as evidence, uncompletable.
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let keypair = Keypair::new();
+        let chained = Hash::default();
+
+        let head: Vec<Entry> = (0..1_400)
+            .map(|i| Entry::new(&Hash::default(), 1 + i as u64, Vec::new()))
+            .collect();
+        let a_entries = entries_with_shared_head(&head, 2_000, 600);
+        // A completely foreign version: different bytes from entry 0, same
+        // total entry count.
+        let c_entries: Vec<Entry> = (0..2_000)
+            .map(|i| Entry::new(&Hash::default(), 4_000 + i as u64, Vec::new()))
+            .collect();
+        let a_data = build_from_entries(&keypair, 20, 19, &a_entries, chained);
+        let c_data = build_from_entries(&keypair, 20, 19, &c_entries, chained);
+        let first_index = first_divergent_set(&a_data, &c_data);
+        assert_eq!(first_index, 0, "a foreign head diverges at set 0");
+        for shred in &a_data {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        let a_root = layout::get_merkle_root(a_data[0].payload()).unwrap();
+
+        // Feed only the foreign version's sets at/above the depth where a
+        // head-sharing sibling WOULD sit (the set-1 boundary): the chained
+        // root of that set chains onto the foreign head, not the primary's.
+        let depth = DATA_SHREDS_PER_FEC_BLOCK as u32;
+        let mut completion = None;
+        for shred in &c_data {
+            let fec = layout::get_fec_set_index(shred.payload()).unwrap();
+            if fec >= depth
+                && let InsertResult::Completed(c) = window.insert_payload(shred.payload()).unwrap()
+            {
+                completion = Some(c);
+            }
+        }
+        assert!(
+            completion.is_none(),
+            "a foreign-head tail must never complete over the primary's head"
+        );
+        assert_eq!(window.completed_versions(20), vec![a_root]);
+        let stats = window.sibling_stats();
+        assert!(stats.shreds > 0, "the foreign tail is retained as evidence");
+        assert_eq!(stats.completions, 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn head_sharing_sibling_promotes_over_stalled_primary() {
+        // P0-7 head-sharing rescue: the primary stalls in its own divergent
+        // tail while the shared head is complete; the conflicting later-set
+        // version completes over that head and is PROMOTED, so the
+        // single-fork `take_slot` serves the assembled full version.
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let keypair = Keypair::new();
+        let chained = Hash::default();
+
+        let head: Vec<Entry> = (0..1_400)
+            .map(|i| Entry::new(&Hash::default(), 1 + i as u64, Vec::new()))
+            .collect();
+        let a_entries = entries_with_shared_head(&head, 2_000, 600);
+        let b_entries = entries_with_shared_head(&head, 3_000, 600);
+        let a_data = build_from_entries(&keypair, 20, 19, &a_entries, chained);
+        let b_data = build_from_entries(&keypair, 20, 19, &b_entries, chained);
+        let first_index = first_divergent_set(&a_data, &b_data) as usize;
+        assert!(first_index > 0);
+
+        // Poisoned primary: two interior holes inside its own divergent
+        // tail (LAST still establishes the boundary, so it can never
+        // complete on its own; the shared head stays contiguous).
+        assert!(
+            a_data.len() >= first_index + 16,
+            "the divergent tail must be deep enough for the holes"
+        );
+        let drop1 = first_index + 5;
+        let drop2 = first_index + 9;
+        for (i, shred) in a_data.iter().enumerate() {
+            if i != drop1 && i != drop2 {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+        }
+        assert!(
+            !window
+                .inner
+                .lock()
+                .unwrap()
+                .slots
+                .get(&20)
+                .unwrap()
+                .is_complete()
+        );
+
+        // The conflicting version arrives in full: shared-head shreds dedupe
+        // into the primary (both holes sit in the divergent tail, so they
+        // stay holes), the tail routes to the sibling, completes over the
+        // shared head, and — the primary being stalled — is promoted.
+        let mut completion = None;
+        for shred in &b_data {
+            if let InsertResult::Completed(c) = window.insert_payload(shred.payload()).unwrap() {
+                completion = Some(c);
+            }
+        }
+        let completion = completion.expect("head-sharing sibling completes and is promoted");
+        // The promoted completion identifies the assembled version by its
+        // first FEC set — the SHARED head root (identical in both versions;
+        // the divergence tag was consumed by the promotion).
+        let head_root = layout::get_merkle_root(a_data[0].payload()).unwrap();
+        assert_eq!(completion.merkle_root, head_root);
+        assert_eq!(window.completed_versions(20), vec![head_root]);
+        let stats = window.sibling_stats();
+        assert_eq!(stats.completions, 1);
+        assert_eq!(stats.promotions, 1);
+
+        let (parent, decoded) = window.take_slot(20).unwrap().unwrap();
+        assert_eq!(parent, 19);
+        assert_eq!(
+            decoded, b_entries,
+            "promotion serves the assembled full version"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn conflicting_version_completes_promotes_over_stalled_primary_and_takes() {
         // P0-7/P0-10 core: a short/poisoned primary version (LAST establishes
@@ -2478,8 +3269,9 @@ mod tests {
     #[test]
     fn conflicting_version_retained_after_primary_complete() {
         // No first-wins drop: with the primary already complete, the
-        // conflicting version's shreds are retained as bounded evidence and
-        // the primary stays exactly as it was.
+        // conflicting version's shreds are retained as bounded evidence, its
+        // completion publishes its own signal (per-version evidence for the
+        // feed), and the primary is never displaced.
         let dir = temp_dir();
         let window = ShredWindow::open(&dir, ram_only(8192), 29).unwrap();
         let (a_data, _, a_entries) = build_version(30, 29, 100, Hash::new_unique());
@@ -2493,15 +3285,19 @@ mod tests {
 
         // B's data shreds: retained (sibling), never mixed into the primary.
         let a_root = layout::get_merkle_root(a_data[0].payload()).unwrap();
+        let b_root = layout::get_merkle_root(b_data[0].payload()).unwrap();
         let mut completion = None;
         for shred in &b_data {
             if let InsertResult::Completed(c) = window.insert_payload(shred.payload()).unwrap() {
                 completion = Some(c);
             }
         }
-        // The primary is complete, so the sibling is NOT promoted and no
-        // second completion fires for the feed.
-        assert!(completion.is_none());
+        // The primary is complete, so the sibling is NOT promoted — but the
+        // sibling's own completion now signals (Phase 2 per-version
+        // evidence).
+        let completion = completion.expect("sibling completion under a complete primary signals");
+        assert_eq!(completion.merkle_root, b_root);
+        assert_eq!(completion.parent_slot, 29);
         // B's coding is retained as evidence too (same divergent set root).
         for shred in &b_coding {
             window.insert_payload(shred.payload()).unwrap();
@@ -2509,15 +3305,21 @@ mod tests {
         let stats = window.sibling_stats();
         assert_eq!(stats.slots, 1);
         assert_eq!(stats.shreds, (b_data.len() + b_coding.len()) as u64);
-        // The sibling assembled completely (counted), but the complete
-        // primary is never displaced: no promotion, no replay effect.
         assert_eq!(stats.completions, 1);
         assert_eq!(stats.promotions, 0);
         assert!(stats.bytes > 0);
         assert_eq!(stats.drops, 0);
 
-        // The primary is untouched: same version root, same decoded entries.
+        // The complete primary is never displaced: same version root, same
+        // decoded entries — and each version is independently take-able.
         assert_eq!(window.complete_slots_above_root(), 1);
+        let mut versions = window.completed_versions(30);
+        versions.sort();
+        let mut expected = vec![a_root, b_root];
+        expected.sort();
+        assert_eq!(versions, expected);
+        let (_, sibling_decoded) = window.take_slot_version(30, b_root).unwrap().unwrap();
+        assert_eq!(sibling_decoded.len(), 2, "the taken sibling decodes");
         let completion_root = {
             let inner = window.inner.lock().unwrap();
             let meta = inner.slots.get(&30).unwrap();
