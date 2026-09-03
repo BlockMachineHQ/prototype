@@ -1,5 +1,37 @@
 # bm — changelog
 
+## 2026-09-03 (session 7)
+
+Full night report: [Phase 2 speculative execution landed]
+(docs/reports/2026-09-03-phase2-speculative-execution.md).
+- **Landed the Phase 2 speculative-execution core** — canonical replay now
+  executes every slot over a private CoW `SpeculativeScratch`, promoted to
+  the overlay only after oracle reconciliation (`16f1c2f`); the feed's
+  Wait state executes sibling observer banks speculatively with exact
+  snapshot/restore and a frozen-hash evidence trail (`ce6960c`); actual
+  executed costs feed a second tracker with the drop-vs-halt split
+  (speculative dies over-budget, canonical evidence-mode) and the 8 GiB
+  delta-union + branch-depth retention instrumentation landed
+  (`e2743f4`). Gate green at every commit; the deterministic
+  boundary replay-restart test passes byte-identically on the scratch
+  path.
+- **Landed the program-cache reroot at commit** (`870a459`, the session-6
+  follow-up): committed deployments answer `extract` via the
+  `≤ latest_root_slot` fast path — structural defense beyond the
+  seeded-edge fix; orphan-fork deployments prune.
+- **Landed scratch net-delta deletes + observer retention metrics**
+  (`b121f9e`): the promote path can no longer drop deletes;
+  `bm_replay_observer_*` and `bm_replay_speculative_*` catalogs live.
+- **A1 rotated onto the full stack** (`e2743f4`, checkpoint-resume after
+  its clean 8.5 h `2ae1b4d` stop): at tip, 99k+ matched, zero
+  mismatch/drop, zero ERROR lines — the overnight Phase 2 soak. **P1
+  canaried the scratch core** (`16f1c2f`, fresh snapshot): 93.5k+ matched
+  zero-mismatch through full fresh catch-up; rotates to the stack head
+  after tip (rotation-order deviation recorded in the report: the
+  speculation path only activates at tip).
+- Recorded next: per-era `CostTrackerLimits` feed (P0-3),
+  `epoch_boundary_preparation` reroot at the epoch swap, P1 rotation.
+
 ## 2026-09-03 (session 6)
 
 Full night report: [Phase 2 slices and the ancestry wedge]
