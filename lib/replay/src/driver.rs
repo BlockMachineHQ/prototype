@@ -5579,6 +5579,8 @@ mod tests {
         std::path::PathBuf,
     ) {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(|| crate::sweep_stale_test_dirs("bm-replay-driver-stakes-test-"));
 
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

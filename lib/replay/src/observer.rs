@@ -722,6 +722,8 @@ mod tests {
 
     fn test_overlay() -> Arc<OverlayStore> {
         use bm_store::AccountsStore;
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(|| crate::sweep_stale_test_dirs("bm-observer-test-"));
         let dir = std::env::temp_dir().join(format!(
             "bm-observer-test-{}-{}",
             std::process::id(),
