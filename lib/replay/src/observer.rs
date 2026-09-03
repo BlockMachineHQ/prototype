@@ -724,8 +724,12 @@ mod tests {
         use bm_store::AccountsStore;
         static SWEPT: std::sync::Once = std::sync::Once::new();
         SWEPT.call_once(|| crate::sweep_stale_test_dirs("bm-observer-test-"));
+        // Unique per call: parallel tests can observe the same nanosecond
+        // clock, so a monotonic counter avoids two tests flocking one dir.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "bm-observer-test-{}-{}",
+            "bm-observer-test-{}-{}-{seq}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
