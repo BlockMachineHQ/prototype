@@ -31,6 +31,16 @@ Full night report: [Phase 2 speculative execution landed]
   speculation path only activates at tip).
 - Recorded next: per-era `CostTrackerLimits` feed (P0-3),
   `epoch_boundary_preparation` reroot at the epoch swap, P1 rotation.
+- **Addendum — Phase 3 groundwork landed and A1 rotated to the line head
+  (`540a7f1`)**: the shadow HSF selector runs the vendored pinned-Agave
+  fork choice alongside the latch, fed only successfully replayed votes,
+  with per-slot differential metrics (`b8ac28c`; nothing consumes it; the
+  Tower votable filter is the recorded next slice before any `processed`
+  publication, and latch removal stays an explicit operator gate); both
+  cost trackers now apply the archived per-era limits (`540a7f1`).
+  Live at tip: shadow tracks the frontier degenerate-agree (expected
+  pre-sibling-insertion), zero actual-cost rejections (mainnet fits the
+  real budget; the estimate rejections are an overcount artifact).
 
 ## 2026-09-03 (session 6)
 

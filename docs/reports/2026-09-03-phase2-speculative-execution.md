@@ -130,3 +130,38 @@ named runs demonstrate.
   (the remaining `prune_program_cache` deviation).
 - P1 rotation to `e2743f4` (or successor) once its catch-up completes;
   then the standard P1→A1 order resumes.
+
+## Addendum (~12:30Z): Phase 3 groundwork landed + A1 rotated to the line head
+
+With the Phase 2 core soaking, the session continued into the authorized
+Phase 3 stretch:
+
+- **`b8ac28c` — shadow HSF selector**: the vendored pinned-Agave
+  `HeaviestSubtreeForkChoice` runs alongside the 52% latch, seeded at the
+  chain head, fed exactly the design's HSF input (successfully replayed
+  votes only), rerooted at each commit, with the latch-vs-shadow
+  differential recorded per slot
+  (`bm_replay_shadow_hsf_{best_slot,transitions,agree,diverge}`). Nothing
+  consumes its output; bm-replay now depends on bm-parity (the first
+  consumption of the vendored consensus modules outside the parity tier).
+  The zero-weight tie-break (highest slot) makes best-overall a tip
+  tracker, not a confirmed chain — the recorded reason the Tower
+  "votable" filter is the required next slice before anything may publish
+  `processed` from this signal. The 52%-latch removal (P3b) remains an
+  explicit operator gate.
+- **`540a7f1` — per-era `CostTrackerLimits`** (P0-3): both trackers apply
+  `params_at_slot(slot).cost_limits(raise_block_limits_to_100m)` at
+  prepare_slot (agave `apply_cost_tracker_limits_for_active_features`).
+- **A1 rotated to `540a7f1`** (second clean checkpoint-resume of the
+  night, ~12:20Z): back at tip within minutes, 102.5k+ matched,
+  `bankhash_mismatched=0`. Live signals: the shadow HSF tracks the
+  frontier one-transition-per-commit with agree=1250/diverge=0 —
+  degenerate-agree as expected while only canonical banks join the tree
+  (sibling/speculative banks are not HSF inputs yet; that is the Phase 3
+  wiring); and **zero actual-cost rejections** — mainnet blocks fit the
+  real per-era budget, confirming the estimated-cost rejections are an
+  estimate-overcount artifact, not a cluster violation.
+- P1 continues its fresh catch-up on `16f1c2f` (98.5k+ matched, zero
+  mismatch, closing slowly in its documented 32-GB regime; zero drops,
+  zero stalls). It keeps canarying the scratch core overnight and rotates
+  to the line head once at tip (morning operator decision).
