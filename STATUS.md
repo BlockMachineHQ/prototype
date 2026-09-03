@@ -15,7 +15,7 @@ behavior is defined by Rust code and tests.
 | Branch | Role | State |
 |---|---|---|
 | `main` | Current Agave 4.2.1 baseline | Promoted from the accepted `v0.1-cleanup @ c2b3a38` base under an explicit early-promotion override. Runtime candidate `69fca45` clean-resumed the D1 checkpoint, added 238 exact matches, and clean-stopped through the corrected operator path. The local gate is green (300 tests), but the 48-hour and remaining correctness gates are not satisfied. |
-| `v0.1-spec-replay` | Active development line | Extends the fanout implementation at `28e1532`. Phase 0 tooling and the Phase 1 block-identity core landed 2026-09-01 (`4900277`…`c97debd`); the blocker-4 feed-completion fix landed and was accepted on the P1 canary 2026-09-02 (`db3ae38`, [report](docs/reports/2026-09-02-blocker4-fix-p1-canary-acceptance.md)) — tip reached and held with zero mismatch/fatal/drop while two burst excursions self-healed. Cluster commitment parity landed and was node-tier validated 2026-09-02 ([report](docs/reports/2026-09-02-cluster-commitments-landed.md)): `confirmed` from exact-hash >2/3 tallies and `finalized` from supermajority-root aggregation (`df8a7c4`..`4b7e536`); over a 40-minute matched window at tip bm's processed/confirmed tracked the public mainnet reference within 1-4 slots (median +1) and finalized trailed conservatively by 3-7, never ahead. The local gate is green (35 suites, 395+ tests). Both overnight runs clean-halted at the epoch-1027 boundary (SIMD-0392 activation, slot `443664000`) with reusable checkpoints at `443663999` ([halt report](docs/reports/2026-09-02-epoch-1027-simd-0392-clean-halt.md)); the SIMD-0392 reward port landed at `21f4570` and P1 crossed the boundary LIVE from its checkpoint — 1,151,634 reward items, 375 partitions, zero mismatch/drop through the full distribution. A1's checkpoint resume then exposed an oracle-checkpoint layout break from `df8a7c4` — the clean `443663999` checkpoint was published by a pre-`df8a7c4` binary and undecodable by the newer one, so the failed reopen wrote quarantine and marked that store spent; the layout is version-bumped to v3 at `6b4e5dd` and A1 relaunched fresh on `6b4e5dd` as the Phase 1 + commitments soak. The A1 `db3ae38` soak evidence (~4h at tip, 44,807 matched, zero mismatch/drop) is preserved in the report. Branch head `95ab900` (A1-ingress doc correction). Read-only snapshot late 2026-09-02: P1 (checkout `a15dc93`, docs-only past `21f4570`; the running process launched 12:04Z resuming `443663999` from the `21f4570` build — binaries embed no git revision, so running legs are identified by launch log and checkpoint) is catching up past the boundary at slot `443701777`, lag 15,062, 75,322 matched, zero mismatch/drop/fatal; the A1 soak (`6b4e5dd`) holds tip at slot `443716834`, lag 2, 13,719 matched, zero mismatch/drop/fatal, 10.43M decode-inserted vs 1.78M repair-inserted. |
+| `v0.1-spec-replay` | Active development line | Extends the fanout implementation at `28e1532`. Phase 0 tooling and the Phase 1 block-identity core landed 2026-09-01 (`4900277`…`c97debd`); the blocker-4 feed-completion fix landed and was accepted on the P1 canary 2026-09-02 (`db3ae38`); cluster commitment parity (`df8a7c4`..`4b7e536`) validated; SIMD-0392 (`21f4570`) crossed live on P1; the oracle layout is version-bumped to v3 at `6b4e5dd`. **Session 6 (2026-09-03, [report](docs/reports/2026-09-03-phase2-slices-and-ancestry-wedge.md)):** the **A1 `1fcef18` Phase-1 soak completed its acceptance window** — 3h24m continuously at tip, 140,864 matched, zero mismatch/drop, clean stop + checkpoint (22:04Z→01:28Z). Five Phase-2/3-prep commits landed gate-green: `9f61f8a` (window multi-take + head-sharing versions: chained-root-verified head assembly, per-version routing, `take_slot_version`), `a8f878c` (exact `ForkAncestry` replacing `SingleForkGraph`), `9e9dc32` (observer-bank groundwork: `SpeculativeScratch` CoW view + live `ObserverForks` registry), `1c7db41` (per-slot block-cost admission from the pinned cost-model crate, evidence mode), `6b8384e` (Tower processing-selection leaves vendored). `a8f878c` shipped a regression: the exact-ancestry edges missed the spool seed and the heal path, so programs deployed inside a resume spool wedged `assign_program` forever — **both the P1 canary and the A1 soak (on `6b8384e`) wedged mid-slot and their SIGINT stops timed out; the wedged processes (P1 pid 1789977, A1 pid 727305) await operator clearing and the stores are dirty at their frontiers (next legs must `--fresh-snapshot`)**; the fix landed at `2ae1b4d` and was then live-validated after the operator cleared both processes and relaunched fresh: each host ran the exact repro shape (fresh snapshot → large spool seed → catch-up through the former wedge region) with ZERO `assign_program` errors, at tip (A1 lag 3 / P1 lag 0), ~7.6-7.8k matched each, zero mismatch/drop. Both hosts now soak `2ae1b4d`. Branch head `2ae1b4d`. |
 
 The operator selected `v0.1-cleanup @ c2b3a38`, rather than `v0.1`, as the
 Agave 4.2.1 migration base. On 2026-08-23 the operator explicitly overrode the
@@ -346,17 +346,21 @@ revisions; they do not make D1 an active runtime host.
     `cost_tracker` resolved as direct pinned-crate consumption.
     Recorded remainder: HSF-coupled duplicate/dead-bank evidence and
     repair-selection identity (with the Phase 3 vendored-HSF runtime
-    state), head-sharing later-set versions (Phase 2), and the A1 soak.
-    Soak state: the fresh `6b4e5dd` soak (~9h at tip, zero mismatch/drop)
-    was clean-stopped 2026-09-03 and A1 rotated onto the branch head
-    `1fcef18` (Phase 1 remainder + `BranchLocalState` Phase 2 groundwork),
-    resuming from checkpoint `443806000`; the P1 `baabdd5` canary (24k+
-    slots, zero mismatch, heavy repair exercise) continues as the
-    diagnostic-side run. sahil leg-5: index-generation OOM recurs
-    deterministically at ~91-92% (4 attempts; the transient build, not the
-    capped resident index); now retrying with `--accounts-index-limit
-    minimal` — strict pinned-observer matched window remains blocked on a
-    surviving observer bootstrap.
+    state). Session 6 (2026-09-03) closed the rest of the recorded
+    remainder: head-sharing later-set versions landed (`9f61f8a`), and
+    the A1 soak acceptance window completed on `1fcef18` (3h24m at tip,
+    140,864 matched, zero mismatch/drop, clean stop + checkpoint;
+    [report](docs/reports/2026-09-03-phase2-slices-and-ancestry-wedge.md)).
+    The Phase-2 line then opened: `a8f878c` (exact ancestry),
+    `9e9dc32` (observer groundwork), `1c7db41` (cost admission),
+    `6b8384e` (Tower leaves) — and the ancestry regression wedged both
+    host runs mid-slot (fix `2ae1b4d` live-validated on both hosts after
+    operator-cleared fresh relaunches — zero `assign_program` errors, at
+    tip, zero mismatch through the former wedge region). sahil leg-5
+    (minimal index): operator-restarted
+    via `./run-agave.sh`; the validator survived past the prior OOM band
+    (2h30m+, ~39 GB RSS at last check) — strict pinned-observer matched
+    window still pending a surviving, RPC-up bootstrap.
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies

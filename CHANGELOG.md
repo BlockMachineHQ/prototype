@@ -1,5 +1,51 @@
 # bm — changelog
 
+## 2026-09-03 (session 6)
+
+Full night report: [Phase 2 slices and the ancestry wedge]
+(docs/reports/2026-09-03-phase2-slices-and-ancestry-wedge.md).
+- **A1 `1fcef18` Phase-1 soak acceptance window completed** — 3h24m
+  continuously at tip (22:04Z→01:28Z clean stop), 140,864 matched, zero
+  mismatch/drop, clean checkpoint; the recorded Phase-1 remainder
+  (head-sharing + the A1 soak) closed.
+- **Landed window multi-take + head-sharing versions (`9f61f8a`)** —
+  chained-merkle-root head-identity verification, per-set-root sibling
+  routing (multi-set conflicting versions stay one sibling), sibling
+  completion signals under a complete primary, head-aware P0-7
+  promotion, `take_slot_version`/`completed_versions`.
+- **Landed exact `ForkAncestry` (`a8f878c`) + the regression fix
+  (`2ae1b4d`)** — replacing `SingleForkGraph`'s pure slot ordering with
+  observed completion edges fork-wedged both host runs mid-slot: the
+  spool seed and the heal path bypassed the edge wiring, so programs
+  deployed inside a resume spool answered `Unknown` and spun
+  `assign_program` forever (P1 wedged at 443831063, A1 at 443850449;
+  both SIGINT stops timed out; no escalation per policy). The operator
+  cleared the processes; fresh `--fresh-snapshot` relaunches on
+  `2ae1b4d` re-ran the exact repro shape with ZERO errors and are now
+  soaking at tip (A1 soak / P1 canary).
+- **Landed observer-bank groundwork (`9e9dc32`)** — `SpeculativeScratch`
+  CoW account view over the shared overlay (no W2/durable pollution),
+  `ObserverBank` identity + branch-scalar snapshot + typed dead-class
+  ledger, and the bounded `ObserverForks` registry LIVE in the feed
+  (every completed conflicting version flows in; retention exercised on
+  real traffic). Execution integration is the next Phase-2 slice.
+- **Landed per-slot block-cost admission (`1c7db41`)** — pinned
+  `solana-cost-model` consumed directly (per DEPENDENCIES.md's
+  resolution): per-slot `CostTracker`, estimated `calculate_cost` per
+  sanitized tx, upstream `try_add` first-offender semantics; evidence
+  mode (warn + `bm_replay_cost_admission_rejected_total`) on the
+  single-fork runtime, fatal/dead-bank deferred to actual-cost parity.
+- **Vendored the Tower processing-selection leaves (`6b8384e`)** —
+  `is_recent`/`has_voted`/`is_locked_out`, `check_vote_stake_thresholds`
+  (+ helpers), the switch kernel, `is_valid_switching_proof_vote`, GCA/
+  descendant helpers; `VOTE_THRESHOLD_SIZE` re-declared without the
+  solana-runtime dependency. Bank-coupled Tower + switch-proof assembly
+  remain documented cut sites.
+- Recorded next: observer-bank execution integration (replay over a
+  scratch, per-bank bank-hash machinery, scheduler over `ObserverForks`),
+  program-cache `reroot` at commit (structural defense beyond the
+  seeded-edge fix), spool-seed ancestry regression test.
+
 ## 2026-09-03 (session 5)
 
 - **Landed the Phase 2 state-split groundwork (`1fcef18`)** — the nine

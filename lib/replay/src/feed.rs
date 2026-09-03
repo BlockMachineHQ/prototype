@@ -891,6 +891,27 @@ pub fn spawn_feed(
         .expect("spawn replay feed")
 }
 
+/// Seed the exact fork ancestry from the spool hand-off. These slots
+/// pre-date the completion channel, so their (slot -> parent) edges would
+/// otherwise be missing and the program cache's visibility walk would
+/// answer `Unknown` above the root for every spool-seeded slot — wedging
+/// the first transaction that touches a program deployed inside the
+/// seeded gap (observed live on both hosts, 2026-09-03: programs deployed
+/// at slots 443830867 / 443849254 inside their resume spools spun
+/// `assign_program` forever; fixed in `2ae1b4d` and live-validated by the
+/// fresh-snapshot relaunches).
+fn seed_fork_ancestry_from_spool(
+    initial: &BTreeMap<Slot, Slot>,
+    fork_graph: &solana_svm_type_overrides::sync::Arc<
+        solana_svm_type_overrides::sync::RwLock<crate::driver::ForkAncestry>,
+    >,
+) {
+    let mut ancestry = fork_graph.write().unwrap();
+    for (&slot, &parent) in initial {
+        ancestry.insert_edge(slot, parent);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     rx: Receiver<SlotComplete>,
@@ -943,17 +964,7 @@ fn run(
     // completed conflicting version above the root, bounded, superseded as
     // the root advances.
     let mut observer_forks = crate::observer::ObserverForks::new();
-    // Seed the exact fork ancestry from the spool hand-off: these slots
-    // pre-date the completion channel, so their (slot -> parent) edges
-    // would otherwise be missing and the program cache's visibility walk
-    // would answer Unknown above the root for every spool-seeded slot —
-    // wedging the first transaction that touches a program deployed inside
-    // the seeded gap (observed live on the P1 canary, 2026-09-03: a
-    // program deployed at slot 443830867 inside the resume spool spun
-    // `assign_program` forever).
-    for (&slot, &parent) in &initial {
-        driver.fork_graph.write().unwrap().insert_edge(slot, parent);
-    }
+    seed_fork_ancestry_from_spool(&initial, &driver.fork_graph);
     let (mut dag, async_profiles) = DagState::new();
     let mut stats = FeedStats::new(driver.current_slot(), async_profiles);
 
@@ -4101,6 +4112,50 @@ mod tests {
     /// still holding the slot complete. The harvest pass must pull the hole's
     /// parent back from window state and relink the fork-choice edge so
     /// descendant weights reach the frontier's child again.
+    #[test]
+    fn spool_seed_makes_gap_deployments_visible_to_the_program_cache() {
+        // Regression (2026-09-03 wedge): a resume spool seeds the
+        // completion map with every slot between the checkpoint and the
+        // live tip — including skip edges (cluster-skipped interiors) and
+        // programs deployed inside the gap. Without the seeded ancestry
+        // edges, the program cache's visibility walk answered Unknown for
+        // every gap slot and assign_program spun forever on both hosts.
+        use solana_program_runtime::loaded_programs::{BlockRelation, ForkGraph};
+
+        // Root 1000; the spool holds a skip edge (1005 -> 1000), a run up
+        // to 1012, then another skip to the tip 1020.
+        let initial = std::collections::BTreeMap::from([
+            (1005u64, 1000u64),
+            (1006, 1005),
+            (1007, 1006),
+            (1008, 1007),
+            (1009, 1008),
+            (1010, 1009),
+            (1011, 1010),
+            (1012, 1011),
+            (1020, 1012),
+        ]);
+        let fork_graph = solana_svm_type_overrides::sync::Arc::new(
+            solana_svm_type_overrides::sync::RwLock::new(crate::driver::ForkAncestry::new(1000)),
+        );
+        seed_fork_ancestry_from_spool(&initial, &fork_graph);
+
+        let graph = fork_graph.read().unwrap();
+        // A program deployed anywhere inside the gap is an ancestor of the
+        // executing tip — the exact predicate `extract` checks.
+        assert_eq!(graph.relationship(1020, 1020), BlockRelation::Equal);
+        for deployed in [1006, 1011, 1012] {
+            assert_eq!(
+                graph.relationship(deployed, 1020),
+                BlockRelation::Ancestor,
+                "gap deployment {deployed} must be visible to the tip"
+            );
+        }
+        // The skipped interior is unobserved and stays Unknown — it can
+        // host no deployment.
+        assert_eq!(graph.relationship(1002, 1020), BlockRelation::Unknown);
+    }
+
     #[test]
     fn harvest_pass_heals_completion_map_hole_from_window_state() {
         use solana_entry::entry::Entry;
