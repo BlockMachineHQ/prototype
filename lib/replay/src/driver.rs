@@ -79,27 +79,118 @@ use crate::slot_params::{SlotParamsArchive, archive_for_snapshot, check_matches_
 use crate::stakes::{ReplayStakesCache, ReplayVoteAccounts};
 use crate::sysvars::{MAX_RECENT_BLOCKHASHES, SlotSysvars, parse_recent_blockhashes};
 
-pub struct SingleForkGraph;
+/// Exact observed fork ancestry (Phase 2): the `(slot → parent)` edges the
+/// replay feed observes from block completions above the committed root,
+/// with everything at/below the root being the committed linear chain (bm
+/// commits only confirmed children, irreversibly, so ordering IS ancestry
+/// there). Answers the program cache's `ForkGraph` visibility surface
+/// exactly, replacing `SingleForkGraph`'s pure slot ordering: slots on
+/// unrelated fork branches never compare as ordering alone would claim, and
+/// never-observed slots answer `Unknown`.
+///
+/// The `SingleForkGraph` infinite-`extract` hazard (a program deployed
+/// above the root whose deployment slot answered `Unknown` spun
+/// `assign_program` forever) cannot recur here: every deployment lives in a
+/// block the feed observed complete, so its slot carries an edge (directly
+/// or through its ancestors) down to the root or the executing frontier.
+/// `Unknown` is reserved for slots no completion ever named — cluster-
+/// skipped slots, which can host no deployments at all.
+///
+/// Version identity: one edge per slot — the first-completed version's
+/// parent, exactly the version `take_slot` serves on this runtime. A second
+/// completed version reporting a different parent classifies as sibling
+/// evidence in the feed and does not rewrite the edge.
+pub struct ForkAncestry {
+    /// Highest committed slot; the chain `[0, root]` is linear and exact by
+    /// ordering. Advanced (and pruned below) at each durable commit.
+    root: Slot,
+    /// Observed `slot → parent` edges for slots strictly above `root`.
+    parents: HashMap<Slot, Slot>,
+}
 
-impl ForkGraph for SingleForkGraph {
-    /// Replay follows a single linear parent-contiguous chain (no forks), so any
-    /// earlier slot is an ancestor of any later slot. The program cache's
-    /// `extract` gates entry visibility on this: an entry whose `deployment_slot`
-    /// is not `Equal`/`Ancestor` of the current batch slot is treated as
-    /// out-of-branch and never resolved. Returning `Unknown` here was harmless
-    /// while the processor slot was frozen at the snapshot slot (post-snapshot
-    /// programs were never loaded), but once `prepare_slot` advances the slot via
-    /// `new_from`, a program deployed/closed after the snapshot has
-    /// `deployment_slot > latest_root_slot`, so `Unknown` makes `extract` loop
-    /// forever in `replenish_program_cache` (observed: a program closed at
-    /// 427307213 spun `assign_program` indefinitely). Reporting true linear
-    /// ancestry resolves it.
-    fn relationship(&self, a: Slot, b: Slot) -> BlockRelation {
-        match a.cmp(&b) {
-            std::cmp::Ordering::Equal => BlockRelation::Equal,
-            std::cmp::Ordering::Less => BlockRelation::Ancestor,
-            std::cmp::Ordering::Greater => BlockRelation::Descendant,
+/// Walk bound for `relationship` — the design's branch-depth retention cap
+/// (512). A branch deeper than this is pruned long before it matters to
+/// program visibility; the bound only stops pathological input.
+const MAX_ANCESTRY_HOPS: usize = 512;
+
+impl ForkAncestry {
+    pub fn new(root: Slot) -> Self {
+        Self {
+            root,
+            parents: HashMap::new(),
         }
+    }
+
+    /// Record a completion's `(slot → parent)` edge (first version wins; see
+    /// the struct doc). Edges at/below the root are ignored — the committed
+    /// chain answers by ordering.
+    pub fn insert_edge(&mut self, slot: Slot, parent: Slot) {
+        if slot > self.root {
+            self.parents.insert(slot, parent);
+        }
+    }
+
+    /// Advance the committed root and drop the edges it subsumes.
+    pub fn set_root(&mut self, root: Slot) {
+        self.root = self.root.max(root);
+        self.parents.retain(|&slot, _| slot > self.root);
+    }
+
+    fn relation(&self, a: Slot, b: Slot) -> BlockRelation {
+        if a == b {
+            return BlockRelation::Equal;
+        }
+        let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+        // Walk the higher slot's parent chain: it either passes `lo` (lo is
+        // an ancestor) or reaches the committed region at a join point `cur`
+        // (decide by where `lo` lives relative to that point).
+        let mut cur = hi;
+        for _ in 0..MAX_ANCESTRY_HOPS {
+            if cur == lo {
+                return if a == hi {
+                    BlockRelation::Descendant
+                } else {
+                    BlockRelation::Ancestor
+                };
+            }
+            if cur <= self.root {
+                if lo <= self.root {
+                    // Both resolve into the committed linear chain: `lo` is
+                    // an ancestor iff it sits at/below hi's join point —
+                    // above it, hi's branch forked off below `lo`.
+                    return if lo <= cur {
+                        if a == hi {
+                            BlockRelation::Descendant
+                        } else {
+                            BlockRelation::Ancestor
+                        }
+                    } else {
+                        BlockRelation::Unrelated
+                    };
+                }
+                // `lo` is on an unrooted branch. If its own edge is observed,
+                // the branches demonstrably diverged; if not, `lo`'s topology
+                // is unknown and no claim may be made.
+                return if self.parents.contains_key(&lo) {
+                    BlockRelation::Unrelated
+                } else {
+                    BlockRelation::Unknown
+                };
+            }
+            match self.parents.get(&cur) {
+                Some(&parent) => cur = parent,
+                None => return BlockRelation::Unknown,
+            }
+        }
+        BlockRelation::Unknown
+    }
+}
+
+impl ForkGraph for ForkAncestry {
+    /// See [`ForkAncestry`] — the exactness contract replacing the
+    /// single-fork pure-ordering answer.
+    fn relationship(&self, a: Slot, b: Slot) -> BlockRelation {
+        self.relation(a, b)
     }
 }
 
@@ -527,8 +618,8 @@ pub struct ReplayDriver {
     /// (slot, epoch) is private and only advanceable by replacing the whole
     /// processor (keeping the program cache via `Arc`). That swap runs before any
     /// of the slot's entries execute, so it never overlaps a group execute.
-    pub processor: RwLock<TransactionBatchProcessor<SingleForkGraph>>,
-    pub fork_graph: SvmArc<SvmRwLock<SingleForkGraph>>,
+    pub processor: RwLock<TransactionBatchProcessor<ForkAncestry>>,
+    pub fork_graph: SvmArc<SvmRwLock<ForkAncestry>>,
     /// Epoch-scoped state (features, bank/SVM stake contexts, rent, epoch number),
     /// swapped atomically at an epoch boundary. Readers go through `epoch_ctx()`;
     /// intra-epoch it never changes.
@@ -858,9 +949,9 @@ impl ReplayDriver {
         // Shared with the epoch-boundary swap so both stay byte-identical.
         let (program_runtime_environment, compute_budget) = build_runtime(&svm_feature_set);
 
-        let fork_graph = SvmArc::new(SvmRwLock::new(SingleForkGraph));
+        let fork_graph = SvmArc::new(SvmRwLock::new(ForkAncestry::new(slot)));
         let mut processor =
-            TransactionBatchProcessor::<SingleForkGraph>::new_uninitialized(slot, epoch);
+            TransactionBatchProcessor::<ForkAncestry>::new_uninitialized(slot, epoch);
         processor
             .global_program_cache
             .write()
@@ -4605,7 +4696,7 @@ fn build_runtime(svm_feature_set: &SVMFeatureSet) -> (ProgramRuntimeEnvironment,
 }
 
 fn register_builtins(
-    processor: &TransactionBatchProcessor<SingleForkGraph>,
+    processor: &TransactionBatchProcessor<ForkAncestry>,
     feature_set: &FeatureSet,
 ) {
     // agave additionally skips a builtin whose program account was core-BPF
@@ -4643,6 +4734,69 @@ mod tests {
         stake_flags::StakeFlags,
         state::{Delegation, Meta, Stake},
     };
+
+    #[test]
+    fn fork_ancestry_committed_chain_answers_by_ordering() {
+        let ancestry = ForkAncestry::new(100);
+        assert_eq!(ancestry.relation(90, 100), BlockRelation::Ancestor);
+        assert_eq!(ancestry.relation(100, 90), BlockRelation::Descendant);
+        assert_eq!(ancestry.relation(100, 100), BlockRelation::Equal);
+    }
+
+    #[test]
+    fn fork_ancestry_fork_branches_are_unrelated() {
+        // Root at 100; two buffered branches diverge: 101→100→{102, 103→101}
+        // and 110→100→{111→110}.
+        let mut ancestry = ForkAncestry::new(100);
+        ancestry.insert_edge(102, 100);
+        ancestry.insert_edge(101, 100);
+        ancestry.insert_edge(103, 101);
+        ancestry.insert_edge(110, 100);
+        ancestry.insert_edge(111, 110);
+        assert_eq!(ancestry.relation(101, 100), BlockRelation::Descendant);
+        assert_eq!(ancestry.relation(103, 101), BlockRelation::Descendant);
+        assert_eq!(ancestry.relation(103, 100), BlockRelation::Descendant);
+        // Cross-branch: ordering would claim 102 < 110 makes 102 an
+        // ancestor; the exact graph says unrelated.
+        assert_eq!(ancestry.relation(102, 110), BlockRelation::Unrelated);
+        assert_eq!(ancestry.relation(103, 111), BlockRelation::Unrelated);
+        assert_eq!(ancestry.relation(111, 103), BlockRelation::Unrelated);
+    }
+
+    #[test]
+    fn fork_ancestry_unobserved_slots_are_unknown_and_skips_are_exact() {
+        let mut ancestry = ForkAncestry::new(100);
+        // A confirmed child may skip cluster-skipped slots: 105→100.
+        ancestry.insert_edge(105, 100);
+        assert_eq!(ancestry.relation(105, 100), BlockRelation::Descendant);
+        // The skipped interior never completed: no edge, no ordering claim.
+        assert_eq!(ancestry.relation(102, 105), BlockRelation::Unknown);
+        // Below the root the same gap answers by the committed chain.
+        assert_eq!(ancestry.relation(99, 105), BlockRelation::Ancestor);
+    }
+
+    #[test]
+    fn fork_ancestry_root_advance_prunes_and_linearizes() {
+        let mut ancestry = ForkAncestry::new(100);
+        ancestry.insert_edge(101, 100);
+        ancestry.insert_edge(102, 101);
+        ancestry.insert_edge(110, 100);
+        ancestry.set_root(102);
+        // The rooted chain went 100→101→102; 110 forked off 100, so both 101
+        // and 102 sit on the committed chain ABOVE its join point — siblings
+        // of it, not ancestors.
+        assert_eq!(ancestry.relation(101, 110), BlockRelation::Unrelated);
+        assert_eq!(ancestry.relation(110, 102), BlockRelation::Unrelated);
+        // The committed interior answers by ordering.
+        assert_eq!(ancestry.relation(101, 102), BlockRelation::Ancestor);
+        assert_eq!(ancestry.relation(99, 101), BlockRelation::Ancestor);
+        // The subsumed interior edges dropped; the still-unrooted 110 branch
+        // keeps its edge (it remains a live fork off the rooted chain).
+        assert_eq!(ancestry.parents, HashMap::from([(110, 100)]));
+        // Edges at/below the root are inert.
+        ancestry.insert_edge(101, 99);
+        assert_eq!(ancestry.parents, HashMap::from([(110, 100)]));
+    }
 
     use crate::stakes::ReplayStakesSeed;
 

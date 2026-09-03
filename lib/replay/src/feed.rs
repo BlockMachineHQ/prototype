@@ -1147,6 +1147,13 @@ fn run(
                     }
                 } else {
                     slots.insert(slot, complete.parent_slot);
+                    // Observed fork-topology edge for the program cache's
+                    // exact ancestry (Phase 2 `ForkAncestry`).
+                    driver
+                        .fork_graph
+                        .write()
+                        .unwrap()
+                        .insert_edge(slot, complete.parent_slot);
                     slot_roots.insert(slot, complete.merkle_root);
                     newly_confirmed.extend(
                         fork_choice
@@ -1947,6 +1954,7 @@ fn replay_ready_slots(
             fc.set_root(slot);
             harvest.frontier_advanced(slot, &fc);
         }
+        driver.fork_graph.write().unwrap().set_root(slot);
         publish_commit(bridge, slot, parent, &outcome, driver, commitment);
         stats.profile.housekeeping_ns = stats
             .profile
