@@ -933,6 +933,10 @@ fn run(
     // sibling-completion policy compares against (spool-seeded slots learn
     // their reference root from the first live completion).
     let mut slot_roots: BTreeMap<Slot, Hash> = BTreeMap::new();
+    // Speculative observer-bank registry (Phase 2 groundwork): every
+    // completed conflicting version above the root, bounded, superseded as
+    // the root advances.
+    let mut observer_forks = crate::observer::ObserverForks::new();
     let (mut dag, async_profiles) = DagState::new();
     let mut stats = FeedStats::new(driver.current_slot(), async_profiles);
 
@@ -1027,6 +1031,7 @@ fn run(
         &commitment,
         &mut harvest,
         &mut dag,
+        &mut observer_forks,
         &bridge,
         &exit,
         &tip,
@@ -1169,6 +1174,16 @@ fn run(
                         sibling_root = %complete.merkle_root,
                         "sibling block version completed for an already-seen slot"
                     );
+                    // Phase 2 groundwork: retain the completed conflicting
+                    // version as a speculative replay candidate (identity,
+                    // parent scalars, bounded retention).
+                    observer_forks.note_sibling_completion(
+                        slot,
+                        complete.parent_slot,
+                        complete.merkle_root,
+                        driver.branch_scalars(),
+                        driver.store.clone(),
+                    );
                 }
                 publish_confirmed(&bridge, &newly_confirmed);
 
@@ -1192,6 +1207,7 @@ fn run(
                     &commitment,
                     &mut harvest,
                     &mut dag,
+                    &mut observer_forks,
                     &bridge,
                     &exit,
                     &tip,
@@ -1262,6 +1278,7 @@ fn run(
                     &commitment,
                     &mut harvest,
                     &mut dag,
+                    &mut observer_forks,
                     &bridge,
                     &exit,
                     &tip,
@@ -1315,6 +1332,7 @@ fn run(
                     &commitment,
                     &mut harvest,
                     &mut dag,
+                    &mut observer_forks,
                     &bridge,
                     &exit,
                     &tip,
@@ -1370,6 +1388,7 @@ fn run(
                     &commitment,
                     &mut harvest,
                     &mut dag,
+                    &mut observer_forks,
                     &bridge,
                     &exit,
                     &tip,
@@ -1837,6 +1856,7 @@ fn replay_ready_slots(
     commitment: &Mutex<CommitmentTracker>,
     harvest: &mut HarvestState,
     dag: &mut DagState,
+    observer_forks: &mut crate::observer::ObserverForks,
     bridge: &Bridge,
     exit: &AtomicBool,
     tip: &AtomicU64,
@@ -1955,6 +1975,7 @@ fn replay_ready_slots(
             harvest.frontier_advanced(slot, &fc);
         }
         driver.fork_graph.write().unwrap().set_root(slot);
+        observer_forks.set_root(slot);
         publish_commit(bridge, slot, parent, &outcome, driver, commitment);
         stats.profile.housekeeping_ns = stats
             .profile

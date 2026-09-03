@@ -2009,6 +2009,19 @@ impl ReplayDriver {
         self.branch.slot.store(slot, Ordering::Relaxed);
     }
 
+    /// Cheap exact snapshot of the branch-local scalars (Phase 2
+    /// observer-bank groundwork): the values a speculative observer bank
+    /// freezes at creation from its parent. See
+    /// [`crate::observer::BankScalars`].
+    pub fn branch_scalars(&self) -> crate::observer::BankScalars {
+        crate::observer::BankScalars {
+            capitalization: self.branch.capitalization.load(Ordering::Relaxed),
+            block_height: self.branch.block_height.load(Ordering::Relaxed),
+            slot: self.branch.slot.load(Ordering::Relaxed),
+            recent_blockhashes: self.branch.recent_blockhashes.lock().unwrap().clone(),
+        }
+    }
+
     /// The bank hash at the chain head (highest chained slot), so the feed seeds
     /// its oracle from the slot replay resumes at. On a pristine start the chain
     /// holds exactly the snapshot slot, so the head IS the snapshot slot + its

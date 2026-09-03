@@ -21,6 +21,7 @@ mod core_bpf_migration;
 mod features;
 mod fees;
 mod locks;
+pub mod observer;
 mod oracle;
 mod read_cache;
 mod rewards;
