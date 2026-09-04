@@ -34,4 +34,7 @@ pub mod tower_vote_state;
 pub mod tree_diff;
 #[rustfmt::skip]
 #[allow(clippy::all)]
+pub mod unfrozen_gossip_verified_vote_hashes;
+#[rustfmt::skip]
+#[allow(clippy::all)]
 pub mod vote_stake_tracker;

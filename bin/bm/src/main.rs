@@ -664,13 +664,18 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // sigverify, and the epoch-authorized-voter signer check before a vote may
     // weight fork choice. It starts only in phase 5 (fork choice does not exist
     // during bootstrap); the separate tip proxy starts earlier on the spool
-    // path and retains its own cursor/heuristic role.
+    // path and retains its own cursor/heuristic role. The full verified
+    // stream ALSO flows to the replay feed's shadow selector (switch-proof
+    // evidence; the vendored parking structure there decides what counts).
+    let (shadow_votes_tx, shadow_votes_rx) =
+        crossbeam_channel::unbounded::<bm_replay::shadow::GossipVoteBatch>();
     stage.attach_thread(vote_listener::spawn(
         Arc::clone(&*gossip_table),
         epoch_stake_catalog.clone(),
         fork_choice.clone(),
         commitment.clone(),
         bridge.clone(),
+        shadow_votes_tx,
         exit.clone(),
     ));
 
@@ -717,6 +722,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         fatal.clone(),
         replay_exec_threads,
         legacy_stake_weights,
+        shadow_votes_rx,
     );
     metrics::set_phase(metrics::Phase::Replay);
     // Close any still-open bootstrap lanes (covers the reuse/local path, which

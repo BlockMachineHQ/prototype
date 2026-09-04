@@ -53,6 +53,7 @@ pub const SHADOW_VETO_VOTED: &str = "bm_replay_shadow_veto_voted_total";
 pub const SHADOW_VETO_LOCKOUT: &str = "bm_replay_shadow_veto_lockout_total";
 pub const SHADOW_VETO_THRESHOLD: &str = "bm_replay_shadow_veto_threshold_total";
 pub const SHADOW_SWITCH_REFUSED: &str = "bm_replay_shadow_switch_refused_total";
+pub const SHADOW_SWITCH_PROOFS: &str = "bm_replay_shadow_switch_proof_total";
 pub const REPLAY_COST_ADMISSION_REJECTED: &str = "bm_replay_cost_admission_rejected_total";
 pub const REPLAY_COST_ACTUAL_REJECTED: &str = "bm_replay_cost_actual_rejected_total";
 pub const REPLAY_BUFFERED_DROPPED: &str = "bm_replay_buffered_dropped_total";
@@ -319,11 +320,15 @@ pub fn describe() {
     );
     describe_counter!(
         SHADOW_VETO_THRESHOLD,
-        "Shadow Tower vote-threshold vetoes (FailedThreshold decisions)"
+        "Shadow Tower vote-threshold vetoes (depth-8 FailedThreshold decisions; the shallow 4/5-depth experiment checks are log-only upstream)"
     );
     describe_counter!(
         SHADOW_SWITCH_REFUSED,
-        "Shadow Tower branch switches refused without switch-proof evidence (documented parity cut; conservative)"
+        "Shadow Tower diverging switches the assembled switch proof could not justify (FailedSwitchThreshold / duplicate rollback)"
+    );
+    describe_counter!(
+        SHADOW_SWITCH_PROOFS,
+        "Shadow Tower diverging switches taken WITH an assembled switch proof (gossip + replayed latest frozen votes over the vendored predicate)"
     );
     describe_counter!(
         REPLAY_COST_ADMISSION_REJECTED,

@@ -56,8 +56,10 @@ use std::time::Duration;
 use ::metrics::counter;
 use bm_bridge::Bridge;
 use bm_replay::commitment::CommitmentTracker;
+use bm_replay::shadow::GossipVoteBatch;
 use bm_shred::fork_choice::HARVEST_WINDOW;
 use bm_shred::{EpochStakeCatalog, ForkChoice};
+use crossbeam_channel::Sender;
 use solana_clock::Slot;
 use solana_gossip::cluster_info::ClusterInfo;
 use solana_gossip::crds::Cursor;
@@ -83,6 +85,7 @@ pub fn spawn(
     fork_choice: Arc<Mutex<ForkChoice>>,
     commitment: Arc<Mutex<CommitmentTracker>>,
     bridge: Arc<Bridge>,
+    shadow_votes: Sender<GossipVoteBatch>,
     exit: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     Builder::new()
@@ -94,18 +97,21 @@ pub fn spawn(
                 fork_choice,
                 commitment,
                 bridge,
+                shadow_votes,
                 exit,
             )
         })
         .expect("spawn gossip vote listener")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     cluster_info: Arc<ClusterInfo>,
     epoch_stake_catalog: EpochStakeCatalog,
     fork_choice: Arc<Mutex<ForkChoice>>,
     commitment: Arc<Mutex<CommitmentTracker>>,
     bridge: Arc<Bridge>,
+    shadow_votes: Sender<GossipVoteBatch>,
     exit: Arc<AtomicBool>,
 ) {
     let mut cursor = Cursor::default();
@@ -149,6 +155,17 @@ fn run(
                 })
                 .collect();
             apply_votes(&fork_choice, &commitment, &bridge, &verified, &mut stats);
+            // The FULL verified stream also feeds the shadow selector's
+            // switch-proof input (the design's gossip rule: latest-votes
+            // evidence only, never subtree weights — the window gate above
+            // stays a latch-input concern). The parking structure on the
+            // feed side decides what becomes frozen-bank evidence; a
+            // closed channel only means the feed stopped first.
+            let batch: GossipVoteBatch = verified
+                .iter()
+                .map(|&(voter, slot, hash, _root)| (voter, slot, hash))
+                .collect();
+            let _ = shadow_votes.send(batch);
             stats.flush();
         }
         sleep_interruptible(POLL_INTERVAL, &exit);

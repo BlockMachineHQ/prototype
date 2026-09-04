@@ -15,6 +15,8 @@ final vendored source cut). Reference: BlockMachineHQ/agave
 | `heaviest_subtree_fork_choice` | `core/src/consensus/heaviest_subtree_fork_choice.rs` | production core only; 4 documented cut sites + import rewrite (header of the vendored file lists every deviation) | no — upstream `mod test` requires `core/src/vote_simulator.rs` and `Bank`/`BankForks` fixtures |
 | `tower_vote_state` | `core/src/consensus/tower_vote_state.rs` | yes, fully | yes (7 tests, pass unmodified; moved `solana-vote-program` from dev to regular dep — already in the lockfile) |
 | `tower_selection` | `core/src/consensus.rs` (Tower methods :804-855, :928-952, :1316-1409, switch kernel :1212) | bodies verbatim; re-homed as free functions over `TowerVoteState` with explicit threshold/stray params (header lists every deviation) | no upstream test module (Bank-coupled); 5 bm tests mirror the upstream semantics (recency/lockout, stake thresholds, switch kernel, switching-proof topology, GCA/descendant helpers) |
+| `unfrozen_gossip_verified_vote_hashes` | `core/src/unfrozen_gossip_verified_vote_hashes.rs` | yes, fully (one import rewrite to the vendored latest-votes module) | yes (1 test, passes unmodified) |
+| switch assembly (2026-09-04) | `core/src/consensus.rs:959-1276` (`Tower::make_check_switch_threshold_decision` + `SwitchForkDecision`) | re-homed into `tower_selection` as free functions over the vendored HSF + latest-votes maps; the bank-coupled progress-map lockout-interval loop is approximated by the replayed latest-frozen-vote map with the gossip-loop's validity predicate (every deviation in the function header) | no upstream test module (VoteSimulator/Bank-coupled); bm mirror tests in `lib/replay/src/shadow.rs` (proof assembled, insufficient proof refused, duplicate-slot collision refusal, gossip parking) |
 
 ## External dependency surface of the vendored code
 
@@ -87,15 +89,24 @@ revision.
   `switch_threshold_exceeded`, `is_valid_switching_proof_vote`,
   `is_descendant_slot`, `greatest_common_ancestor`; `VOTE_THRESHOLD_SIZE`
   re-declared from `solana-runtime/src/commitment.rs:9` without taking the
-  solana-runtime dependency). Still NOT vendored (bank/storage-coupled
-  Tower): `new_from_bankforks`, `record_bank_vote(&Bank)`,
-  `last_voted_slot_in_bank`, `refresh_last_vote_timestamp`, Tower
-  save/restore (`TowerStorage`), `reconcile_blockstore_roots_with_
-  external_source`, and the switch-proof ASSEMBLY
-  (`make_check_switch_threshold_decision`/`switch_fork_decision`, which
-  consumes `Bank`/`ProgressMap`/`LatestValidatorVotesForFrozenBanks` — it
-  composes over the vendored leaves when Phase 3 wires selection). The
-  propagation precondition is omitted per the Phase 0 profile finding.
+  solana-runtime dependency). The switch-proof ASSEMBLY was re-homed
+  2026-09-04 into `tower_selection.rs`
+  (`make_switch_threshold_decision`/`SwitchForkDecision` over the vendored
+  HSF and the vendored `LatestValidatorVotesForFrozenBanks`, with the
+  lockout-interval loop approximated — see the vendored table).
+  `core/src/unfrozen_gossip_verified_vote_hashes.rs` vendored verbatim the
+  same day (gossip-vote parking feeding latest-votes at freeze). Still NOT
+  vendored (bank/storage-coupled Tower): `new_from_bankforks`,
+  `record_bank_vote(&Bank)`, `last_voted_slot_in_bank`,
+  `refresh_last_vote_timestamp`, Tower save/restore (`TowerStorage`),
+  `reconcile_blockstore_roots_with_external_source`, upstream's
+  `check_switch_threshold` wrapper (trace-log volume gating only), and
+  `HeaviestSubtreeForkChoice::heaviest_slot_on_same_voted_fork` — its only
+  selection consumer is the failed-switch super-refresh, which the
+  zero-stake observer profile degenerates away (`last_vote_able_to_land`
+  is unconditionally true: the observer never lands votes), so it stays
+  cut until a consumer exists. The propagation precondition is omitted
+  per the Phase 0 profile finding.
 - `core/src/consensus/progress_map.rs` (confirmation-relevant progress state;
   Bank-coupled),
 - `core/src/consensus/fork_choice.rs` (the `ForkChoice` trait itself),

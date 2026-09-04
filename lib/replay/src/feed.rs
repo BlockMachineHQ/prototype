@@ -61,9 +61,9 @@ use crate::metrics::{
     REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
     REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, SHADOW_HSF_AGREE,
     SHADOW_HSF_BEST_SLOT, SHADOW_HSF_DIVERGE, SHADOW_HSF_TRANSITIONS, SHADOW_PROCESSED_SELECTED,
-    SHADOW_PROCESSED_SLOT, SHADOW_SWITCH_REFUSED, SHADOW_VETO_LOCKOUT, SHADOW_VETO_RECENT,
-    SHADOW_VETO_THRESHOLD, SHADOW_VETO_VOTED, SPECULATIVE_HASH_AGREE, SPECULATIVE_HASH_DISAGREE,
-    STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
+    SHADOW_PROCESSED_SLOT, SHADOW_SWITCH_PROOFS, SHADOW_SWITCH_REFUSED, SHADOW_VETO_LOCKOUT,
+    SHADOW_VETO_RECENT, SHADOW_VETO_THRESHOLD, SHADOW_VETO_VOTED, SPECULATIVE_HASH_AGREE,
+    SPECULATIVE_HASH_DISAGREE, STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -846,6 +846,7 @@ pub fn spawn_feed(
     fatal: Arc<AtomicBool>,
     exec_threads: usize,
     legacy_stake_weights: Option<(HashMap<Pubkey, u64>, u64)>,
+    shadow_votes: Receiver<crate::shadow::GossipVoteBatch>,
 ) -> JoinHandle<FeedExit> {
     Builder::new()
         .name("bmReplayFeed".into())
@@ -867,6 +868,7 @@ pub fn spawn_feed(
                     fatal,
                     exec_threads,
                     legacy_stake_weights,
+                    shadow_votes,
                 )
             }));
             let exit = match run_result {
@@ -932,6 +934,7 @@ fn run(
     fatal: Arc<AtomicBool>,
     exec_threads: usize,
     legacy_stake_weights: Option<(HashMap<Pubkey, u64>, u64)>,
+    shadow_votes: Receiver<crate::shadow::GossipVoteBatch>,
 ) -> FeedExit {
     let pool = ThreadPoolBuilder::new()
         .num_threads(REPLAY_VERIFY_THREADS)
@@ -1124,14 +1127,27 @@ fn run(
         enum FeedEvent {
             Complete(Result<SlotComplete, crossbeam_channel::RecvError>),
             Harvest(Result<HarvestResult, crossbeam_channel::RecvError>),
+            ShadowVotes(Result<crate::shadow::GossipVoteBatch, crossbeam_channel::RecvError>),
             Timeout,
         }
         let event = crossbeam_channel::select! {
             recv(rx) -> result => FeedEvent::Complete(result),
             recv(harvest_results) -> result => FeedEvent::Harvest(result),
+            recv(shadow_votes) -> result => FeedEvent::ShadowVotes(result),
             default(RECV_TIMEOUT) => FeedEvent::Timeout,
         };
         match event {
+            // Verified gossip votes for the shadow's switch-proof input:
+            // the vendored parking structure (not subtree weights) decides
+            // what becomes frozen-bank vote evidence — the design's
+            // gossip-never-weights-HSF rule.
+            FeedEvent::ShadowVotes(Ok(batch)) => {
+                shadow.add_gossip_votes(&batch);
+            }
+            FeedEvent::ShadowVotes(Err(_)) => {
+                // Vote listener stopped first (shutdown ordering): its
+                // silence only stops new switch-proof evidence.
+            }
             FeedEvent::Complete(Ok(complete)) => {
                 stats.completed_slots_seen += 1;
                 if complete.slot <= driver.current_slot() {
@@ -2049,7 +2065,11 @@ fn replay_ready_slots(
             &outcome.votes,
         );
         let shadow_total = shadow.total_stake_for(shadow.best().0);
-        shadow_tower.select(shadow.hsf(), shadow_total);
+        shadow_tower.select(
+            shadow.hsf(),
+            shadow.vote_views(shadow.best().0).as_ref(),
+            shadow_total,
+        );
 
         let reconcile_start = Instant::now();
         reconcile_oracle(slot, &outcome, oracle, driver, commitment, bridge)?;
@@ -2223,6 +2243,7 @@ fn emit_shadow_metrics(shadow: &crate::shadow::ShadowSelector, tower: &crate::sh
     counter!(SHADOW_VETO_LOCKOUT).absolute(tower.vetoed_lockout);
     counter!(SHADOW_VETO_THRESHOLD).absolute(tower.vetoed_threshold);
     counter!(SHADOW_SWITCH_REFUSED).absolute(tower.switch_refused);
+    counter!(SHADOW_SWITCH_PROOFS).absolute(tower.switch_proofs);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2328,7 +2349,11 @@ fn run_speculative_step(
                 );
                 shadow.record_differential(frontier);
                 let total = shadow.total_stake_for(shadow.best().0);
-                shadow_tower.select(shadow.hsf(), total);
+                shadow_tower.select(
+                    shadow.hsf(),
+                    shadow.vote_views(shadow.best().0).as_ref(),
+                    total,
+                );
                 emit_shadow_metrics(shadow, shadow_tower);
                 tracing::info!(
                     slot,
