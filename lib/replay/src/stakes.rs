@@ -2360,6 +2360,31 @@ mod tests {
     }
 
     #[test]
+    fn replaying_fresh_owner_members_is_idempotent() {
+        let (seed, accounts, _, _, _) = one_stake_fixture(42);
+        let cache = load_cache(seed, &accounts).unwrap();
+        let expected_votes = cache.frozen_vote_accounts();
+        let expected_stakes = cache.stake_accounts();
+        let expected_delegated = cache.delegated_stakes();
+
+        for (pubkey, account) in &accounts {
+            cache.check_and_store(pubkey, account, None, false);
+        }
+
+        let invalid_stake_pubkey = Pubkey::new_unique();
+        let invalid_stake = AccountSharedData::new(1, 0, &stake_program::id());
+        cache.check_and_store(&invalid_stake_pubkey, &invalid_stake, None, false);
+        let invalid_vote_pubkey = Pubkey::new_unique();
+        let invalid_vote = AccountSharedData::new(1, 0, &solana_vote_program::id());
+        cache.check_and_store(&invalid_vote_pubkey, &invalid_vote, None, false);
+        cache.refresh_delegated_stakes(None, false);
+
+        assert_eq!(cache.frozen_vote_accounts(), expected_votes);
+        assert_eq!(cache.stake_accounts(), expected_stakes);
+        assert_eq!(cache.delegated_stakes(), expected_delegated);
+    }
+
+    #[test]
     fn stakes_seed_validation_rejects_missing_and_mismatched_accounts() {
         let (seed, accounts, vote_pubkey, stake_pubkey, delegation) = one_stake_fixture(42);
 
