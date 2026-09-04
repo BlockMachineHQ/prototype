@@ -1,5 +1,36 @@
 # bm — changelog
 
+## 2026-09-04 (session 9 — the parity plan + S1)
+
+Plan report: [Agave processed/confirmed parity plan and the switch-proof
+assembly](docs/reports/2026-09-04-phase45-plan-and-switch-assembly.md).
+Operator decisions recorded: F1 confirmed as the post-09-05 ingress
+(blocker 7 closed); blocker 3 + oracle starvation are fixed after
+Phases 4-5 land and before the acceptance soak; the one-shot latch
+removal is the plan's final explicit-gate step; epoch boundaries in the
+unrooted confirmed chain keep the speculation refusal + loud evidence.
+- **Landed S1 — switch-proof assembly + threshold parity (`d529d7f`,
+  gate green)**: vendored `UnfrozenGossipVerifiedVoteHashes` verbatim
+  (with its upstream test) and re-homed agave's
+  `make_check_switch_threshold_decision` + `SwitchForkDecision` over the
+  vendored HSF and latest-votes maps (the bank-coupled
+  lockout-interval loop approximated by the replayed latest-frozen-vote
+  map — deviations recorded in the vendored header and DEPENDENCIES.md).
+  The shadow selector carries the vendored latest-votes pair — replayed
+  and verified gossip votes both enter it hash-exactly (gossip parks by
+  exact `(slot, hash)` until a matching freeze), never subtree weights —
+  fed by a new vote-listener → feed channel carrying the full verified
+  stream. `ShadowTower::select` now runs agave's
+  `select_vote_and_reset_fork` order (switch decision first; duplicate-slot
+  slot-keyed collisions refused conservatively; shallow 4/5-depth
+  threshold failures are log-only; no ancestry descent; `set_root` clears
+  a last vote at/below the fresh root). New metric
+  `bm_replay_shadow_switch_proof_total`. Evidence-only — nothing consumes
+  the selection; the 52% latch is untouched. Ten shadow tests including
+  proof-assembled / insufficient-proof / collision / gossip-parking
+  coverage; the upstream lockout expiry semantics verified empirically
+  (count-1 lockout spans exactly slots +1..+2, free at +3).
+
 ## 2026-09-04 (session 8, morning)
 
 Findings report: [Blocker-3 account-view-hole analysis, deferred]

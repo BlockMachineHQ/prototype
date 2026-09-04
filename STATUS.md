@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-03.
+**Last updated:** 2026-09-04 (session 9).
 
 ## Current state
 
@@ -173,9 +173,10 @@ bar before `main` can be called fully gated.
 6. [ ] **Close block/FEC identity for the observed invalid-entry fatal.** Carry
    canonical block/Merkle/FEC identity through receive, recovery, completion,
    repair, fork choice, and take, and reject conflicts deterministically.
-7. [ ] **Secure an ingress path for later runs.** Jito announced ShredStream
-   shutdown for 2026-09-05. A run after that date needs a known available shred
-   source; historical F1 availability is not sufficient.
+7. [x] **Secure an ingress path for later runs.** Operator decision
+    2026-09-05-eve (session 9): F1 is confirmed to remain available after
+    the Jito ShredStream shutdown; long soaks and fixture capture name F1
+    as their ingress source. Revisit only if F1 availability changes.
 
 ## Known problems
 
@@ -203,7 +204,7 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | SHRED-CAPS | Open | Shred intake retains legacy superset receive caps rather than enforcing historical reduced caps. |
 | MEMORY | Open | Target support is the 64-GB machine class — A1 and the sahil-class hosts running Agave (operator decision 2026-09-02). 32-GB P1 page-thrashes on long soaks and eventually lags ([sample](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md)); P1 remains the test/diagnostic host. Stall and shorter-slot acceptance on the 64-GB class remain open (blocker 5). |
 | D1-STATE | Historical | A clean 531 GiB extraction is closed at slot `441110966`; the separate 2026-08-21 store is terminal/dirty. Both are outside active standing access. |
-| INGRESS | Deadline | Jito ShredStream is scheduled to shut down on 2026-09-05, so later runtime validation needs another available source. Found 2026-09-01: F1 had been delivering A1's feed to the GOSSIP port (`bm_decode_inserted_total=0`; that soak ran entirely off repair). The misdirection was fixed the same day and verified live (`bm_decode_inserted_total` 0→climbing), re-confirmed on the current `6b4e5dd` soak (jito `0.0.0.0:8001` bound; 10.43M decode-inserted vs 1.78M repair-inserted late 2026-09-02 — A1 ingests directly with repair supplementary). |
+| INGRESS | Resolved (F1) | Jito ShredStream shutdown 2026-09-05: the operator confirmed F1 remains available after the deadline (session 9, 2026-09-04); F1 is the named ingress for post-09-05 runs. The 2026-09-01 misdirection fix stays live-verified (`bm_decode_inserted_total` climbing; jito `0.0.0.0:8001` bound). |
 
 The authoritative baseline definitions for P0-1 through P0-10 remain in the
 [implementation-gap audit](docs/reports/2026-07-13-full-implementation-audit.md).
@@ -387,6 +388,30 @@ revisions; they do not make D1 an active runtime host.
     explicit operator go with divergence evidence (design gate).
     Deferred with rationale: status-cache insertion ancestry, branch-
     local epoch artifacts, switch-proof assembly, threshold RESET parity.
+- [ ] **Land Agave `processed`/`confirmed` parity and the acceptance soak**
+    (operator plan 2026-09-04, session 9 — the recorded sequence for the
+    remaining observer-bank work): S1 switch-proof assembly + threshold
+    parity (landed `d529d7f`: vendored `UnfrozenGossipVerifiedVoteHashes`
+    + the re-homed `SwitchForkDecision` assembly; gossip votes feed the
+    shadow's latest-votes, never subtree weights; shallow 4/5-depth
+    threshold failures demoted to log-only; no ancestry descent) →
+    Phase 4 freeze-keyed confirmed visibility + the RAM confirmed chain +
+    pending-root evidence + violation fatal → Phase 5 root application
+    (durability, `finalized`, and the reroot family move commit→root
+    time) → the shutdown root-drain lifecycle → `processed` publication +
+    fanout commitment-aware serving → a divergence-evidence window on A1
+    **during which the blocker-3 account-view hole / oracle starvation is
+    fixed (operator decision: after Phases 4-5, before the soak)** → the
+    one-shot 52%-latch removal **only on explicit operator go with the
+    divergence report in hand** → the acceptance soak (48 h uninterrupted,
+    zero mismatch/fatal, processed/confirmed transition-exact vs the
+    reference, clean stop → checkpoint → reopen). Epoch boundaries crossed
+    by the unrooted confirmed chain keep the speculation refusal + loud
+    evidence (operator decision); branch-local epoch artifacts stay
+    deferred unless the soak shows real divergence. Ingress is F1
+    (operator-confirmed). Every slice lands gate-green with P1 canary →
+    A1 rotation; post-Phase-5 legs start `--fresh-snapshot` (older stores
+    refused under reuse-is-clean-only).
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies
