@@ -2035,7 +2035,11 @@ fn replay_ready_slots(
         // Shadow HSF (Phase 3 groundwork): the frozen canonical bank joins
         // the tree, and its successfully replayed votes — the design's ONLY
         // HSF input — weight the subtrees. Epoch stakes extend lazily from
-        // the driver's catalog for the voted epochs.
+        // the driver's catalog for the voted epochs. The tower selects at
+        // FREEZE time — the fresh bank is votable before the commit reroots
+        // the tree at it (the root itself is never votable, so a
+        // post-root select would never advance the shadow tower, as the
+        // first live leg showed: one recent-veto per slot, zero votes).
         shadow_observe(
             shadow,
             driver,
@@ -2044,6 +2048,8 @@ fn replay_ready_slots(
             outcome.computed_hash,
             &outcome.votes,
         );
+        let shadow_total = shadow.total_stake_for(shadow.best().0);
+        shadow_tower.select(shadow.hsf(), shadow_total);
 
         let reconcile_start = Instant::now();
         reconcile_oracle(slot, &outcome, oracle, driver, commitment, bridge)?;
@@ -2116,11 +2122,11 @@ fn replay_ready_slots(
         shadow.on_root(slot, outcome.computed_hash);
         // Keep the shadow tower re-rooted in lockstep with the HSF (the
         // vendored is_locked_out asserts the candidate's ancestry contains
-        // the tower root — upstream's BankForks/Tower lockstep).
+        // the tower root — upstream's BankForks/Tower lockstep). Selection
+        // itself runs at FREEZE time (the fresh bank is votable before it
+        // becomes the root; the root itself never is).
         shadow_tower.set_root(slot);
         shadow.record_differential(slot);
-        let total = shadow.total_stake_for(shadow.best().0);
-        shadow_tower.select(shadow.hsf(), total);
         emit_shadow_metrics(shadow, shadow_tower);
         // Topology-aware eviction inputs: the shadow processed tip and the
         // cluster confirmed tip protect their ObserverForks ancestries.
