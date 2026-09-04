@@ -20,6 +20,29 @@ Findings report: [Blocker-3 account-view-hole analysis, deferred]
   shadow HSF, Tower votable filter, topology-aware eviction; latch
   removal stays an explicit gate); all hosts authorized meanwhile.
 
+## 2026-09-04 (session 8, continuation — the selection stack)
+
+Full report: [Speculative-replay selection stack completed]
+(docs/reports/2026-09-04-spec-replay-selection-stack.md).
+- **Landed the Phase-3 shadow selection stack** (`8845ff4`): sibling-fed
+  shadow HSF (frozen ObserverBanks as duplicate-slot versions), the
+  ShadowTower votable filter over HSF best (vendored selection leaves,
+  hash-exact branch identity, conservative counted switch refusal), and
+  topology-aware ObserverForks eviction (protected tips spare their
+  ancestries). Two live-regression fixes followed from the first canary
+  legs: shadow-tower reroot lockstep (`a0bc17a` — the vendored
+  is_locked_out assert fired on a stale tower root) and freeze-time
+  selection (`a955412` — post-root selection could never vote).
+- **A1 soaks the completed stack** (`a955412`, checkpoint-resume): at
+  tip, zero mismatch, and the tower's first live window — 2,142
+  selections with zero vetoes, `shadow_processed_slot` holding a ~31-slot
+  lead over the latch frontier: the Phase-3 `processed` semantic running
+  as evidence. P1 is down pending faster snapshot peers (its store
+  cleaned for the next fresh start).
+- Remaining before any latch decision: the design's Phases 4-5 over
+  observer banks (confirmed chain + root application); publication and
+  the one-shot latch removal ride on that contract.
+
 ## 2026-09-03 (session 7)
 
 Full night report: [Phase 2 speculative execution landed]
