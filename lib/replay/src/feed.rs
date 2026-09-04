@@ -2397,6 +2397,27 @@ fn replay_ready_slots(
         // them (apply_cluster_roots → seal in root order). The seal-side
         // invariant assert guards the store's write ceiling.
 
+        // Phase 4 catch-up flush + chain sync BEFORE the housekeeping
+        // reroot: crossings that latched between this slot's freeze and
+        // its commit publish here, and the chain must record them while
+        // the shadow HSF still holds the slot's ancestry (the reroot at
+        // this commit purges it — the 2026-09-04 A1 false-positive at
+        // slot 444302802). publish_commit's own note_committed below is
+        // then a no-op (the frontier already advanced).
+        let newly_visible = commitment.lock().unwrap().note_committed(slot);
+        publish_cluster_confirmed(bridge, &newly_visible, commitment);
+        if let Some(violation) = note_frozen_and_sync(
+            slot,
+            commitment,
+            bridge,
+            confirmed_chain,
+            shadow,
+            driver,
+            observer_forks,
+        ) {
+            return Err(fatal_confirmed_violation(violation));
+        }
+
         let housekeeping_start = Instant::now();
         driver.set_slot(slot);
         // Frontier advanced: stamp the single-source advance tracker (drives both

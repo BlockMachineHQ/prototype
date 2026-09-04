@@ -113,7 +113,20 @@ impl ConfirmedChain {
                 continue;
             };
             if let Some((previous_slot, previous_served)) = self.tip_evidence() {
-                let consistent = if slot > previous_slot {
+                let canonical = |served: SlotHashKey, computed: Option<Hash>| {
+                    computed.is_some_and(|hash| hash == served.1)
+                };
+                let consistent = if slot == previous_slot.saturating_add(1)
+                    && canonical(served, canonical_of(slot))
+                    && self.tip_is_canonical()
+                {
+                    // Consecutive canonical-chain entries descend by
+                    // construction (bm's canonical chain is linear; the
+                    // hashes came from the same chain). Needed because the
+                    // HSF reroot purges ancestry at commit time — the walk
+                    // below cannot see across a reroot.
+                    true
+                } else if slot > previous_slot {
                     // The new entry extends the chain: it descends from
                     // the previous tip.
                     ancestry_contains(served, previous_served)
@@ -151,6 +164,15 @@ impl ConfirmedChain {
             .iter()
             .next_back()
             .map(|(&slot, entry)| (slot, entry.served))
+    }
+
+    /// Whether the current tip's served bank is bm's canonical bank at its
+    /// slot (the canonical-contiguous fast path's other half).
+    fn tip_is_canonical(&self) -> bool {
+        self.entries
+            .values()
+            .next_back()
+            .is_some_and(|entry| entry.canonical_computed == Some(entry.served.1))
     }
 
     fn enforce_retention(&mut self) {
@@ -413,6 +435,62 @@ mod tests {
         assert_eq!(chain.len(), CHAIN_RETENTION);
         assert_eq!(chain.stats().evicted, 8);
         assert_eq!(chain.tip(), Some(CHAIN_RETENTION as Slot + 7));
+    }
+
+    #[test]
+    fn contiguous_canonical_entries_survive_a_purged_ancestry() {
+        // Regression (2026-09-04, A1 slot 444302802): the crossing latched
+        // between the slot's freeze and its commit, so the entry recorded
+        // at the commit-site sync AFTER the housekeeping reroot purged the
+        // HSF ancestry. Consecutive CANONICAL-chain entries descend by
+        // construction and must not depend on the ancestry walk; a
+        // divergent entry still violates.
+        let mut fork = Fork::default();
+        fork.freeze(101, 0);
+        fork.freeze(102, 0);
+        fn canonical_of(slot: Slot) -> Option<Hash> {
+            // Slots 101 and 102 froze canonically in this fixture.
+            (slot == 101 || slot == 102).then_some(Fork::key(slot, 0).1)
+        }
+        // The "purged" ancestry: nothing resolves.
+        let purged = |_: SlotHashKey, _: SlotHashKey| false;
+        let mut chain = ConfirmedChain::new();
+        chain
+            .sync(
+                [(101, Hash::new_unique())].into_iter(),
+                |slot, attested| fork.resolve(slot, attested),
+                purged,
+                canonical_of,
+                epoch_of,
+                0,
+            )
+            .unwrap();
+        chain
+            .sync(
+                [(102, Hash::new_unique())].into_iter(),
+                |slot, attested| fork.resolve(slot, attested),
+                purged,
+                canonical_of,
+                epoch_of,
+                0,
+            )
+            .unwrap();
+        assert_eq!(chain.tip(), Some(102));
+
+        // A divergent sibling at 103 (no canonical freeze): the fast path
+        // does not apply and the purged ancestry cannot justify it.
+        fork.freeze(103, 1);
+        let violation = chain
+            .sync(
+                [(103, Hash::new_unique())].into_iter(),
+                |slot, attested| fork.resolve(slot, attested),
+                purged,
+                canonical_of,
+                epoch_of,
+                0,
+            )
+            .unwrap_err();
+        assert_eq!(violation.slot, 103);
     }
 
     #[test]
