@@ -1130,6 +1130,8 @@ fn run(
                 &bridge,
                 &commitment,
                 &mut confirmed_chain,
+                &mut shadow,
+                &mut shadow_tower,
                 &draining,
             );
             flush_metrics(
@@ -1331,6 +1333,8 @@ fn run(
                 &bridge,
                 &commitment,
                 &mut confirmed_chain,
+                &mut shadow,
+                &mut shadow_tower,
                 &draining,
             );
                         flush_metrics(
@@ -1414,6 +1418,8 @@ fn run(
                 &bridge,
                 &commitment,
                 &mut confirmed_chain,
+                &mut shadow,
+                &mut shadow_tower,
                 &draining,
             );
                         flush_metrics(
@@ -1480,6 +1486,8 @@ fn run(
                 &bridge,
                 &commitment,
                 &mut confirmed_chain,
+                &mut shadow,
+                &mut shadow_tower,
                 &draining,
             );
                         flush_metrics(
@@ -1548,6 +1556,8 @@ fn run(
                 &bridge,
                 &commitment,
                 &mut confirmed_chain,
+                &mut shadow,
+                &mut shadow_tower,
                 &draining,
             );
                         flush_metrics(
@@ -1681,6 +1691,8 @@ fn run(
         &bridge,
         &commitment,
         &mut confirmed_chain,
+        &mut shadow,
+        &mut shadow_tower,
         &draining,
     );
 
@@ -1825,6 +1837,8 @@ fn drain_roots(
     bridge: &Bridge,
     commitment: &Mutex<CommitmentTracker>,
     confirmed_chain: &mut crate::confirmed::ConfirmedChain,
+    shadow: &mut crate::shadow::ShadowSelector,
+    shadow_tower: &mut crate::shadow::ShadowTower,
     draining: &AtomicBool,
     fatal: &AtomicBool,
 ) {
@@ -1846,7 +1860,14 @@ fn drain_roots(
     );
     let started = Instant::now();
     loop {
-        if let Err(error) = apply_cluster_roots(driver, bridge, commitment, confirmed_chain) {
+        if let Err(error) = apply_cluster_roots(
+            driver,
+            bridge,
+            commitment,
+            confirmed_chain,
+            shadow,
+            shadow_tower,
+        ) {
             tracing::error!(%error, "root violation during the shutdown drain");
             break;
         }
@@ -1869,6 +1890,7 @@ fn drain_roots(
     draining.store(false, Ordering::Relaxed);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_clean_feed(
     driver: &ReplayDriver,
     oracle: &Oracle,
@@ -1877,11 +1899,22 @@ fn finish_clean_feed(
     bridge: &Bridge,
     commitment: &Mutex<CommitmentTracker>,
     confirmed_chain: &mut crate::confirmed::ConfirmedChain,
+    shadow: &mut crate::shadow::ShadowSelector,
+    shadow_tower: &mut crate::shadow::ShadowTower,
     draining: &AtomicBool,
 ) -> FeedExit {
     // The drain runs before any checkpoint authorization; a violation or
     // timeout marks the run fatal (no checkpoint, dirty store).
-    drain_roots(driver, bridge, commitment, confirmed_chain, draining, fatal);
+    drain_roots(
+        driver,
+        bridge,
+        commitment,
+        confirmed_chain,
+        shadow,
+        shadow_tower,
+        draining,
+        fatal,
+    );
     if let Err(error) = driver.store.check_flush_error() {
         tracing::error!(%error, "cannot queue shutdown checkpoint after flush failure");
         fatal_halt(exit, fatal, "overlay");
@@ -1897,6 +1930,7 @@ fn finish_clean_feed(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_feed(
     driver: &ReplayDriver,
     oracle: &Oracle,
@@ -1905,12 +1939,17 @@ fn finish_feed(
     bridge: &Bridge,
     commitment: &Mutex<CommitmentTracker>,
     confirmed_chain: &mut crate::confirmed::ConfirmedChain,
+    shadow: &mut crate::shadow::ShadowSelector,
+    shadow_tower: &mut crate::shadow::ShadowTower,
     draining: &AtomicBool,
 ) -> FeedExit {
     if fatal.load(Ordering::Relaxed) {
         FeedExit::Fatal
     } else {
-        finish_clean_feed(driver, oracle, exit, fatal, bridge, commitment, confirmed_chain, draining)
+        finish_clean_feed(
+            driver, oracle, exit, fatal, bridge, commitment, confirmed_chain, shadow, shadow_tower,
+            draining,
+        )
     }
 }
 
@@ -2011,6 +2050,8 @@ fn apply_cluster_roots(
     bridge: &Bridge,
     commitment: &Mutex<CommitmentTracker>,
     confirmed_chain: &mut crate::confirmed::ConfirmedChain,
+    shadow: &mut crate::shadow::ShadowSelector,
+    shadow_tower: &mut crate::shadow::ShadowTower,
 ) -> Result<(), ReplayFeedError> {
     let mut target = {
         let tracker = commitment.lock().unwrap();
@@ -2056,6 +2097,14 @@ fn apply_cluster_roots(
         for slot in (from + 1)..=target {
             driver.seal_slot(slot)?;
             publish_rooted(bridge, slot, driver);
+            // Upstream lockstep: BankForks and the Tower re-root at the
+            // cluster root — the shadow HSF drops below-root subtrees and
+            // the tower drops at/below-root lockouts here, at root
+            // cadence (not per commit).
+            if let Some(hash) = driver.bank_hash_at(slot) {
+                shadow.on_root(slot, hash);
+            }
+            shadow_tower.set_root(slot);
         }
         confirmed_chain.retire_below(target);
         // Roots may have advanced while we applied; re-check once.
@@ -2252,7 +2301,14 @@ fn replay_ready_slots(
                 // Roots can advance while the frontier waits (a stall or a
                 // long confirmation gap): keep applying them at Wait
                 // cadence so durability tracks root evidence, not commits.
-                apply_cluster_roots(driver, bridge, commitment, confirmed_chain)?;
+                apply_cluster_roots(
+                    driver,
+                    bridge,
+                    commitment,
+                    confirmed_chain,
+                    shadow,
+                    shadow_tower,
+                )?;
                 return Ok(FeedControl::Continue);
             }
         };
@@ -2447,15 +2503,14 @@ fn replay_ready_slots(
         // deployments answer extract via the ≤ latest_root_slot fast path.
         driver.reroot_program_cache(slot);
         observer_forks.set_root(slot);
-        // Shadow HSF: reroot at the committed slot and record the
-        // differential against the latch frontier (evidence only).
-        shadow.on_root(slot, outcome.computed_hash);
-        // Keep the shadow tower re-rooted in lockstep with the HSF (the
-        // vendored is_locked_out asserts the candidate's ancestry contains
-        // the tower root — upstream's BankForks/Tower lockstep). Selection
-        // itself runs at FREEZE time (the fresh bank is votable before it
-        // becomes the root; the root itself never is).
-        shadow_tower.set_root(slot);
+        // Shadow reroots moved to APPLIED-ROOT cadence (Phase 5): upstream
+        // BankForks and the Tower re-root at the cluster root, not at each
+        // commit — the tree must retain everything above the durable root
+        // so confirmed-chain lineage (sparse — every 4-8 slots) and
+        // switch-proof ancestry stay walkable at tip-hold.
+        // apply_cluster_roots reroots shadow + shadow_tower per applied
+        // slot. The differential still samples against the latch frontier
+        // at commit cadence.
         shadow.record_differential(slot);
         emit_shadow_metrics(shadow, shadow_tower);
         // Topology-aware eviction inputs: the shadow processed tip and the
@@ -2484,8 +2539,15 @@ fn replay_ready_slots(
             return Err(fatal_confirmed_violation(violation));
         }
         // Phase 5: apply verified cluster roots (durability, Rooted
-        // publication, account cadence) at commit cadence.
-        apply_cluster_roots(driver, bridge, commitment, confirmed_chain)?;
+        // publication, account cadence, shadow reroots) at commit cadence.
+        apply_cluster_roots(
+            driver,
+            bridge,
+            commitment,
+            confirmed_chain,
+            shadow,
+            shadow_tower,
+        )?;
         stats.profile.housekeeping_ns = stats
             .profile
             .housekeeping_ns
@@ -4768,6 +4830,13 @@ mod tests {
         let catalog = driver.epoch_stake_catalog();
         let commitment = Mutex::new(CommitmentTracker::new(driver.current_slot(), catalog));
         let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
+        let (head_slot, head_hash) = driver.chain_head();
+        let mut shadow = crate::shadow::ShadowSelector::new(
+            head_slot,
+            head_hash,
+            driver.epoch_schedule(),
+        );
+        let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
         let draining = Arc::new(AtomicBool::new(false));
         assert_eq!(
             finish_feed(
@@ -4778,6 +4847,8 @@ mod tests {
                 &bridge,
                 &commitment,
                 &mut confirmed_chain,
+                &mut shadow,
+                &mut shadow_tower,
                 &draining,
             ),
             FeedExit::Fatal
@@ -4809,6 +4880,13 @@ mod tests {
         let catalog = driver.epoch_stake_catalog();
         let commitment = Mutex::new(CommitmentTracker::new(driver.current_slot(), catalog));
         let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
+        let (head_slot, head_hash) = driver.chain_head();
+        let mut shadow = crate::shadow::ShadowSelector::new(
+            head_slot,
+            head_hash,
+            driver.epoch_schedule(),
+        );
+        let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
         let draining = Arc::new(AtomicBool::new(false));
         assert_eq!(
             finish_feed(
@@ -4819,6 +4897,8 @@ mod tests {
                 &bridge,
                 &commitment,
                 &mut confirmed_chain,
+                &mut shadow,
+                &mut shadow_tower,
                 &draining,
             ),
             FeedExit::CleanCheckpointQueued
@@ -5092,6 +5172,13 @@ mod tests {
             driver.epoch_stake_catalog(),
         ));
         let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
+        let (head_slot, head_hash) = driver.chain_head();
+        let mut shadow = crate::shadow::ShadowSelector::new(
+            head_slot,
+            head_hash,
+            driver.epoch_schedule(),
+        );
+        let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
 
         // Commit slots 2 and 3 (execute → promote; NO seal at commit).
         let owner = Pubkey::new_from_array([9; 32]);
@@ -5124,7 +5211,15 @@ mod tests {
             .lock()
             .unwrap()
             .observe_root(voter, Some(2), 3);
-        apply_cluster_roots(&driver, &bridge, &commitment, &mut confirmed_chain).unwrap();
+        apply_cluster_roots(
+            &driver,
+            &bridge,
+            &commitment,
+            &mut confirmed_chain,
+            &mut shadow,
+            &mut shadow_tower,
+        )
+        .unwrap();
         assert_eq!(driver.applied_root(), 2);
         let batch = accounts_sub
             .recv_timeout(Duration::from_millis(100))
@@ -5140,7 +5235,15 @@ mod tests {
             .lock()
             .unwrap()
             .observe_root(voter, Some(3), 3);
-        apply_cluster_roots(&driver, &bridge, &commitment, &mut confirmed_chain).unwrap();
+        apply_cluster_roots(
+            &driver,
+            &bridge,
+            &commitment,
+            &mut confirmed_chain,
+            &mut shadow,
+            &mut shadow_tower,
+        )
+        .unwrap();
         assert_eq!(driver.applied_root(), 3);
         assert_eq!(
             sub.recv_timeout(Duration::from_millis(100)).unwrap(),
@@ -5167,6 +5270,13 @@ mod tests {
             driver.epoch_stake_catalog(),
         ));
         let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
+        let (head_slot, head_hash) = driver.chain_head();
+        let mut shadow = crate::shadow::ShadowSelector::new(
+            head_slot,
+            head_hash,
+            driver.epoch_schedule(),
+        );
+        let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
 
         let owner = Pubkey::new_from_array([9; 32]);
         let account = solana_account::AccountSharedData::new(7, 5, &owner);
@@ -5194,8 +5304,15 @@ mod tests {
             .unwrap();
 
         commitment.lock().unwrap().observe_root(voter, Some(2), 2);
-        let error = apply_cluster_roots(&driver, &bridge, &commitment, &mut confirmed_chain)
-            .unwrap_err();
+        let error = apply_cluster_roots(
+            &driver,
+            &bridge,
+            &commitment,
+            &mut confirmed_chain,
+            &mut shadow,
+            &mut shadow_tower,
+        )
+        .unwrap_err();
         assert!(matches!(error, ReplayFeedError::RootViolation { slot: 2, .. }));
         assert_eq!(driver.applied_root(), 1, "durability held");
         assert_eq!(driver.store.flush_backlog(), 0, "nothing sealed");

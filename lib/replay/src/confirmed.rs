@@ -116,19 +116,22 @@ impl ConfirmedChain {
                 let canonical = |served: SlotHashKey, computed: Option<Hash>| {
                     computed.is_some_and(|hash| hash == served.1)
                 };
-                let consistent = if slot == previous_slot.saturating_add(1)
+                let consistent = if slot > previous_slot
                     && canonical(served, canonical_of(slot))
                     && self.tip_is_canonical()
                 {
-                    // Consecutive canonical-chain entries descend by
-                    // construction (bm's canonical chain is linear; the
-                    // hashes came from the same chain). Needed because the
-                    // HSF reroot purges ancestry at commit time — the walk
-                    // below cannot see across a reroot.
+                    // Both entries serve bm's CANONICAL banks: the canonical
+                    // chain is linear (parent = frontier), so any higher
+                    // canonical slot descends from any lower one — by
+                    // construction, no ancestry walk needed. This is also
+                    // what survives a reroot-pruned HSF (confirmed slots
+                    // are sparse — typically every 4-8 slots, only
+                    // direct-attestation slots cross — so entries are
+                    // rarely contiguous).
                     true
                 } else if slot > previous_slot {
-                    // The new entry extends the chain: it descends from
-                    // the previous tip.
+                    // A sibling-served entry extends the chain: it must
+                    // descend from the previous tip exactly.
                     ancestry_contains(served, previous_served)
                 } else {
                     // A late lower slot: its bank froze after the tip
