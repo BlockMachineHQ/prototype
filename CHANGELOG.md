@@ -10,6 +10,24 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-09-04 (Phoenix GPA index and cold-build fix)
+
+- **Ordered cold owner-index probes by `(av_index, offset)`** — `02a3329` makes
+  `build_owner_entries` scan each shard's entries in append-vec order instead of
+  pubkey order. D1 validation: the unfixed cold build read >4.4 TiB against the
+  529 GiB store without completing (mmap thrash, ~12.5k major faults/s); the fix
+  bounds and completes it (~2 h 18 m, Phoenix 65,583 entries, then 13,989
+  replayed slots with zero mismatch). A single-pass sequential-walk redesign
+  remains open; fresh extraction with `--gpa-index` avoids the cold path
+  entirely.
+- **Validated Phoenix GPA end-to-end on D1** — a pinned-peer fresh re-extract at
+  `02a3329` with `--gpa-index Etrn…` built all three owner indexes at merge time
+  (Phoenix `Kept`, 65,645 entries, 1 ms validation) and the live RPC served a
+  10/10 `getProgramAccounts` suite: 65,651 accounts owner-uniform, `dataSize` /
+  `memcmp` filters, `-32012` result budget, `-32602` filter validation,
+  `-32016` `minContextSlot` →
+  [report](docs/reports/2026-09-04-d1-phoenix-gpa-index-and-rpc-validation.md).
+
 ## 2026-09-04 (promoted `v0.1-gpa` fresh soak)
 
 - **Validated the promoted line fresh on D1** — the operator's default
