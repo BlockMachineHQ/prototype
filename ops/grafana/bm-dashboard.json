@@ -9217,6 +9217,155 @@
           "legendFormat": "committed frontier"
         }
       ]
+    },
+    {
+      "id": 1092,
+      "title": "Processed / confirmed / root \u2014 commitment separation (Phase 4/5)",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 225
+      },
+      "targets": [
+        {
+          "expr": "max(bm_replay_shadow_processed_slot{instance=\"$instance\"})",
+          "legendFormat": "processed (Tower-votable)",
+          "refId": "A"
+        },
+        {
+          "expr": "max(bm_replay_cluster_confirmed_tip{instance=\"$instance\"})",
+          "legendFormat": "confirmed (exact-hash >2/3)",
+          "refId": "B"
+        },
+        {
+          "expr": "max(bm_bank_slot{instance=\"$instance\"})",
+          "legendFormat": "committed (52% latch)",
+          "refId": "C"
+        },
+        {
+          "expr": "max(bm_replay_executed_frontier{instance=\"$instance\"})",
+          "legendFormat": "executed frontier",
+          "refId": "D"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 1093,
+      "title": "Applied root & pending-root window (Phase 5)",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 225
+      },
+      "targets": [
+        {
+          "expr": "max(bm_replay_confirmed_chain_tip{instance=\"$instance\"})",
+          "legendFormat": "confirmed-chain tip",
+          "refId": "A"
+        },
+        {
+          "expr": "max(bm_replay_confirmed_pending_root{instance=\"$instance\"})",
+          "legendFormat": "confirmed above frontier (pending-root)",
+          "refId": "B"
+        },
+        {
+          "expr": "max(bm_replay_overlay_unsealed_slots{instance=\"$instance\"})",
+          "legendFormat": "unsealed RAM slots",
+          "refId": "C"
+        },
+        {
+          "expr": "max(bm_replay_confirmed_chain_len{instance=\"$instance\"})",
+          "legendFormat": "chain length",
+          "refId": "D"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 1094,
+      "title": "Tower switch & veto evidence (Phase 3)",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 225
+      },
+      "targets": [
+        {
+          "expr": "max(bm_replay_shadow_switch_proof_total{instance=\"$instance\"})",
+          "legendFormat": "switches WITH proof",
+          "refId": "A"
+        },
+        {
+          "expr": "max(bm_replay_shadow_switch_refused_total{instance=\"$instance\"})",
+          "legendFormat": "switches refused",
+          "refId": "B"
+        },
+        {
+          "expr": "max(bm_replay_shadow_veto_threshold_total{instance=\"$instance\"})",
+          "legendFormat": "threshold vetoes (depth>=8)",
+          "refId": "C"
+        },
+        {
+          "expr": "max(bm_replay_shadow_veto_lockout_total{instance=\"$instance\"})",
+          "legendFormat": "lockout vetoes",
+          "refId": "D"
+        },
+        {
+          "expr": "max(bm_replay_confirmed_cross_epoch_total{instance=\"$instance\"})",
+          "legendFormat": "unrooted cross-epoch entries",
+          "refId": "E"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
     }
   ]
 }
