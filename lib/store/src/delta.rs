@@ -743,6 +743,12 @@ impl Delta {
         self.extra_len.fetch_add(delta, Ordering::Relaxed);
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.index
+            .iter()
+            .all(|shard| shard.read().unwrap().is_empty())
+    }
+
     /// Snapshot every delta index key with whether it is live (`true`) or a
     /// tombstone (`false`). Test-only inspector for asserting index state
     /// directly; production reads go through the owner-scoped paths.
