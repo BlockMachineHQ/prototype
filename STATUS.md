@@ -423,10 +423,26 @@ revisions; they do not make D1 an active runtime host.
     artifacts stay deferred unless the soak shows real divergence.
     Ingress is F1 (operator-confirmed). Post-Phase-5 legs start
     `--fresh-snapshot` (older stores refused under reuse-is-clean-only —
-    enforced by the missing-`applied_root_v1` refusal). A1 rotated onto
-    `97f6254` fresh 2026-09-04 (the S1 leg `a955412`→`e75af1a` hit the
-    6th deterministic blocker-3 ALT fatal at `444290923` at tip entry —
-    quarantine preserved; expected until the S6 fix).
+    enforced by the missing-`applied_root_v1` refusal). S5 landed
+    (`e04f52b`/`81fb09f`): the Tower-votable bank publishes as
+    `processed` (fanout RPC/stream resolve Processed → the tower tip,
+    Finalized → the applied root; account reads route through the replay
+    overlay — sender-free reader), plus dashboard panels for the
+    commitment separation, the applied-root window, and tower switch
+    evidence. Three live-regression fixes from the A1 rotations:
+    sparse-confirmed lineage (canonical entries descend by construction —
+    confirmed slots are typically every 4-8 slots, so the chain is not
+    contiguous) + shadow reroots at applied-root cadence (`825bb86`);
+    the bridge reader's flush-sender deadlock that hung every fatal exit
+    in teardown (`81fb09f`, reproduced then fixed live). **A1 incident
+    (2026-09-04 ~19:38Z, awaiting operator): a rotation race left the
+    19:15Z leg's pipeline orphaned when its tmux session was killed
+    (make/cargo died; bash/bm/tee survived SIGHUP), and its fatal exit
+    deadlocked in the pre-fix join — pid 3508635 (binary replaced on
+    disk; `make stop` cannot match it) survives SIGINT and holds ports
+    8001/8002/9100; it awaits operator clearing before the next A1 leg.
+    The ledger store it wrote is terminal/dirty (fatal + concurrent
+    session-kill); the next leg starts `--fresh-snapshot` as usual.**
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies

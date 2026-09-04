@@ -1,5 +1,40 @@
 # bm — changelog
 
+## 2026-09-04 (session 9, evening — S5 + three live-regression fixes)
+
+- **Landed S5 — processed publication + commitment-aware fanout serving
+  (`e04f52b` + `81fb09f`, gate green)**: the Tower-votable frozen bank
+  publishes as `processed` (both freeze-time selections;
+  `view.advance_processed_slot`); fanout RPC + stream resolve
+  Processed → the tower tip (committed frontier until its first
+  selection) and Finalized → the applied root; account reads route
+  through the replay overlay (hot tier → W2 → durable) instead of the
+  durable base, fixing the documented flush-lagged mixed-view defect.
+  New dashboard panels: commitment separation, the applied-root window,
+  tower switch/veto evidence.
+- **Two live lineage false-positives found on A1 and fixed**: sparse
+  confirmed slots (entries are typically 4-8 slots apart — only
+  direct-attestation slots cross >2/3 — so the chain is not contiguous)
+  defeated both the contiguity fast path and the per-commit-rerooted
+  HSF walk. Fixes: canonical entries descend by construction (the
+  canonical chain is linear; no walk, no contiguity), and the shadow
+  HSF/tower reroot at APPLIED-ROOT cadence (upstream BankForks/Tower
+  lifetime — the tree keeps real depth above the durable root).
+  Fail-stop containment held in both cases: fatal before any seal, store
+  left dirty, nothing above the applied root.
+- **Fixed a fatal-shutdown join deadlock (`81fb09f`)**: the S5 bridge
+  reader held `Arc<OverlayStore>`, keeping the flush worker's channel
+  open past main's join — every fatal exit hung in teardown (reproduced
+  live: A1's 19:32Z fatal never printed its final exit line). The reader
+  now holds a sender-free `OverlayReader` handle.
+- **A1 incident awaiting the operator**: a rotation race orphaned the
+  19:15Z leg's pipeline across a tmux kill-session (bash/bm/tee survived
+  SIGHUP), and its pre-fix deadlocked fatal exit (pid 3508635, binary
+  since replaced) survives SIGINT holding ports 8001/8002/9100. It
+  awaits operator clearing; the next leg starts `--fresh-snapshot`
+  (the store is terminal/dirty). Rotation procedure corrected: verify no
+  bm process survives a session kill before relaunching.
+
 ## 2026-09-04 (session 9, continuation — Phases 4 and 5 landed)
 
 - **Landed S2 — Phase 4 (`cc882fe`, gate green)**: confirmed publication
