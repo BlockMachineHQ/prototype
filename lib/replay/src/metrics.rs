@@ -135,6 +135,7 @@ pub const CONFIRMED_CHAIN_LEN: &str = "bm_replay_confirmed_chain_len";
 pub const CONFIRMED_PENDING_ROOT: &str = "bm_replay_confirmed_pending_root";
 pub const CONFIRMED_CROSS_EPOCH: &str = "bm_replay_confirmed_cross_epoch_total";
 pub const CONFIRMED_VIOLATION: &str = "bm_replay_confirmed_violation_total";
+pub const OVERLAY_UNSEALED_SLOTS: &str = "bm_replay_overlay_unsealed_slots";
 
 // ---- epoch boundary (feature transitions) ----
 /// Core-BPF migration/upgrade failures at an epoch boundary. agave
@@ -505,6 +506,10 @@ pub fn describe() {
     describe_counter!(
         CONFIRMED_VIOLATION,
         "Confirmed-chain lineage breaks (fatal, extraction poisoned): a confirmed bank outside the chain's exact lineage"
+    );
+    describe_gauge!(
+        OVERLAY_UNSEALED_SLOTS,
+        "Slots committed above the applied root, buffered in the overlay's unsealed RAM layer (the root-lag window; grows only when commits advance while cluster roots stall)"
     );
     describe_gauge!(
         FORKCHOICE_TRACKED_SLOTS,

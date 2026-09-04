@@ -181,6 +181,22 @@ impl ConfirmedChain {
         self.entries.get(&slot)
     }
 
+    /// Entries in `(from, to]` — root application's verification range.
+    pub fn entries_between(
+        &self,
+        from: Slot,
+        to: Slot,
+    ) -> impl Iterator<Item = (&Slot, &ConfirmedEntry)> {
+        self.entries.range((from + 1)..=to)
+    }
+
+    /// Retire entries at/below `root` (the applied root retired their
+    /// pending-root evidence; Phase 5's application path).
+    pub fn retire_below(&mut self, root: Slot) {
+        let split = self.entries.split_off(&(root + 1));
+        self.entries = split;
+    }
+
     pub fn stats(&self) -> &ConfirmedChainStats {
         &self.stats
     }

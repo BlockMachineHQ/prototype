@@ -669,6 +669,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // evidence; the vendored parking structure there decides what counts).
     let (shadow_votes_tx, shadow_votes_rx) =
         crossbeam_channel::unbounded::<bm_replay::shadow::GossipVoteBatch>();
+    // Phase 5 shutdown root-drain keep-alive: while the feed drains cluster
+    // roots after `exit` is set, the gossip vote listener must keep running
+    // (root aggregation advances from verified gossip roots); the listener
+    // exits only when exit && !draining.
+    let draining = Arc::new(AtomicBool::new(false));
     stage.attach_thread(vote_listener::spawn(
         Arc::clone(&*gossip_table),
         epoch_stake_catalog.clone(),
@@ -676,6 +681,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         commitment.clone(),
         bridge.clone(),
         shadow_votes_tx,
+        draining.clone(),
         exit.clone(),
     ));
 
@@ -723,6 +729,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         replay_exec_threads,
         legacy_stake_weights,
         shadow_votes_rx,
+        draining,
     );
     metrics::set_phase(metrics::Phase::Replay);
     // Close any still-open bootstrap lanes (covers the reuse/local path, which
@@ -1345,6 +1352,27 @@ fn init_replay(
             return Err(format!(
                 "persisted checkpoint slot {resume_slot} does not match opened store slot \
                  {bank_slot}"
+            )
+            .into());
+        }
+        // Phase 5 root-semantics marker: a checkpoint without its applied
+        // root predates root application (commit-equals-root durability)
+        // and is refused under the reuse-is-clean-only rule.
+        let applied_root = store
+            .checkpoint_section(bm_replay::APPLIED_ROOT_CHECKPOINT_SECTION)
+            .and_then(|blob| <[u8; 8]>::try_from(blob.as_slice()).ok())
+            .map(u64::from_le_bytes)
+            .ok_or_else(|| {
+                format!(
+                    "checkpoint at slot {resume_slot} predates root application \
+                     (no {} section); reopen refused — start from a fresh snapshot",
+                    bm_replay::APPLIED_ROOT_CHECKPOINT_SECTION
+                )
+            })?;
+        if applied_root != resume_slot {
+            return Err(format!(
+                "checkpoint at slot {resume_slot} carries applied root {applied_root} \
+                 (a non-drained checkpoint must never publish); reopen refused"
             )
             .into());
         }

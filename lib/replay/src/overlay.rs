@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{Builder, JoinHandle};
@@ -79,14 +79,17 @@ pub struct OverlayFlushWorker {
 struct OverlayInner {
     base: Arc<AccountsStore>,
     writes: RwLock<HotState>,
-    /// The current (un-sealed) slot's net write-set, accumulated across every
-    /// `stage_commit` (prepare-sysvars + per-entry commits + finalize fees) and
-    /// drained into a single `FlushRequest` by `seal_slot`. Slot-granular
-    /// flushing is what keeps `bank_slot` on a full-slot boundary and collapses
-    /// the ~hundreds of per-entry
-    /// commits to one `commit_slot` per slot. Only the single feed thread
-    /// touches it.
-    pending: Mutex<PendingSlot>,
+    /// Per-slot net write-sets, accumulated across every `stage_commit`
+    /// (prepare-sysvars + per-entry commits + finalize fees) and drained
+    /// one-per-slot by `seal_slot` at root application. Slot-granular
+    /// flushing is what keeps `bank_slot` on a full-slot boundary and
+    /// collapses the ~hundreds of per-entry commits to one `commit_slot`
+    /// per slot. The unsealed entries above the sealed floor are the
+    /// unrooted RAM layer. Only the single feed thread touches it.
+    pending: Mutex<BTreeMap<Slot, PendingSlot>>,
+    /// The highest sealed slot (monotone). Staging at/below it is a
+    /// halt-on-bug (a re-staged sealed slot would double-commit).
+    sealed_floor: AtomicU64,
     /// Fast-path flag for `check_flush_error` (checked per entry commit): the
     /// worker stores the message under `flush_error` FIRST, then sets this.
     flush_failed: AtomicBool,
@@ -124,12 +127,16 @@ pub struct ReadStatsSnapshot {
     pub base_cache_seed: u64,
 }
 
-/// Net write-set buffered for the current slot until `seal_slot`. Keyed by
-/// pubkey so repeated writes to the same account within a slot telescope to the
-/// final value (last-write-wins), matching the single per-slot `commit_slot`.
+/// Net write-set buffered per slot until `seal_slot`. Keyed by pubkey so
+/// repeated writes to the same account within a slot telescope to the
+/// final value (last-write-wins), matching the single per-slot
+/// `commit_slot`. Phase 5: MULTIPLE slots may buffer between promote
+/// (RAM, read-visible through the hot tier) and root application (seal →
+/// flush → the durable delta) — the unsealed map is the unrooted RAM
+/// layer, and nothing above the highest applied root ever reaches the
+/// store.
 #[derive(Default)]
 struct PendingSlot {
-    slot: Option<Slot>,
     actions: HashMap<Pubkey, PendingAction>,
 }
 
@@ -175,7 +182,8 @@ impl OverlayStore {
         let inner = Arc::new(OverlayInner {
             base,
             writes: RwLock::new(HotState::default()),
-            pending: Mutex::new(PendingSlot::default()),
+            pending: Mutex::new(BTreeMap::new()),
+            sealed_floor: AtomicU64::new(0),
             flush_failed: AtomicBool::new(false),
             flush_error: Mutex::new(None),
             read_cache,
@@ -322,18 +330,18 @@ impl OverlayStore {
     pub fn stage_commit(&self, slot: Slot, writes: Vec<(Pubkey, AccountSharedData)>) -> Result<()> {
         self.check_flush_error()?;
 
-        let mut pending = self.inner.pending.lock().unwrap();
-        match pending.slot {
-            None => pending.slot = Some(slot),
-            // The feed replays one slot at a time and seals it before preparing
-            // the next, so every stage between two seals is for the same slot.
-            // Slot-granular durability is the resume-safety boundary — a
-            // violation here is a bm bug that must halt, not proceed silently.
-            Some(current) => assert_eq!(
-                current, slot,
-                "stage_commit for slot {slot} while slot {current} is unsealed"
-            ),
+        // Slot-granular durability is the resume-safety boundary — staging a
+        // slot at/below an already-sealed slot is a bm bug that must halt,
+        // not proceed silently (a re-staged sealed slot would double-commit).
+        {
+            let sealed_floor = self.inner.sealed_floor.load(Ordering::Acquire);
+            assert!(
+                slot > sealed_floor,
+                "stage_commit for slot {slot} at/below the sealed floor {sealed_floor}"
+            );
         }
+        let mut pending = self.inner.pending.lock().unwrap();
+        let pending_slot = pending.entry(slot).or_default();
 
         let mut hot = self.inner.writes.write().unwrap();
         for (pubkey, account) in writes {
@@ -348,14 +356,14 @@ impl OverlayStore {
                 cache.remove(&pubkey);
             }
             let new_entry = if account.lamports() == 0 {
-                pending.actions.insert(pubkey, PendingAction::Delete);
+                pending_slot.actions.insert(pubkey, PendingAction::Delete);
                 HotEntry::Deleted { slot }
             } else {
                 let entry = HotEntry::Account(OverlayAccount {
                     account: account.clone(),
                     slot,
                 });
-                pending
+                pending_slot
                     .actions
                     .insert(pubkey, PendingAction::Write(account));
                 entry
@@ -368,26 +376,29 @@ impl OverlayStore {
     /// Drain the slot's accumulated writes into one `FlushRequest` and hand it
     /// to the canonical writer. Always sends, even with no account changes, so
     /// `bank_slot` advances at a full-slot boundary. The worker removes matching
-    /// hot entries after the batch commits.
+    /// hot entries after the batch commits. Root application seals slots in
+    /// ascending order (the pending map above the sealed floor is the unrooted
+    /// RAM layer); the caller guarantees the slot's root evidence.
     pub fn seal_slot(&self, slot: Slot) -> Result<()> {
         self.check_flush_error()?;
 
         let mut pending = self.inner.pending.lock().unwrap();
-        assert!(
-            pending.slot.is_none() || pending.slot == Some(slot),
-            "seal_slot({slot}) but pending slot is {:?}",
-            pending.slot
-        );
-        let mut writes = Vec::with_capacity(pending.actions.len());
-        let mut deletes = Vec::new();
-        for (pubkey, action) in pending.actions.drain() {
-            match action {
-                PendingAction::Write(account) => writes.push((pubkey, account)),
-                PendingAction::Delete => deletes.push(pubkey),
+        let actions = pending.remove(&slot).map(|mut slot_pending| {
+            let mut writes = Vec::with_capacity(slot_pending.actions.len());
+            let mut deletes = Vec::new();
+            for (pubkey, action) in slot_pending.actions.drain() {
+                match action {
+                    PendingAction::Write(account) => writes.push((pubkey, account)),
+                    PendingAction::Delete => deletes.push(pubkey),
+                }
             }
-        }
-        pending.slot = None;
+            (writes, deletes)
+        });
         drop(pending);
+        self.inner
+            .sealed_floor
+            .fetch_max(slot, Ordering::AcqRel);
+        let (writes, deletes) = actions.unwrap_or_default();
 
         self.flush_tx
             .send(FlushRequest {
@@ -483,6 +494,13 @@ impl OverlayStore {
     /// stages writes faster than the delta `commit_slot` drains them.
     pub fn flush_backlog(&self) -> usize {
         self.flush_tx.len()
+    }
+
+    /// Slots buffered in the unsealed RAM layer (committed above the
+    /// applied root; Phase 5's root-lag window — the design's
+    /// liveness-affecting retention surface under a sustained root stall).
+    pub fn unsealed_slots(&self) -> usize {
+        self.inner.pending.lock().unwrap().len()
     }
 
     /// Bounded-delta storage stats for the metrics cadence.
@@ -775,7 +793,8 @@ mod tests {
         let inner = Arc::new(OverlayInner {
             base: base.clone(),
             writes: RwLock::new(HotState::default()),
-            pending: Mutex::new(PendingSlot::default()),
+            pending: Mutex::new(BTreeMap::new()),
+            sealed_floor: AtomicU64::new(0),
             flush_failed: AtomicBool::new(false),
             flush_error: Mutex::new(None),
             read_cache: Some(ReadCache::new(1 << 20)),
@@ -863,7 +882,8 @@ mod tests {
         let inner = Arc::new(OverlayInner {
             base,
             writes: RwLock::new(HotState::default()),
-            pending: Mutex::new(PendingSlot::default()),
+            pending: Mutex::new(BTreeMap::new()),
+            sealed_floor: AtomicU64::new(0),
             flush_failed: AtomicBool::new(false),
             flush_error: Mutex::new(None),
             read_cache: None,
@@ -887,5 +907,41 @@ mod tests {
             "bm-replay-overlay-test-{}-{nanos}-{seq}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn multiple_slots_buffer_unsealed_then_seal_in_root_order() {
+        // Phase 5: commits above the applied root buffer in the overlay's
+        // unsealed RAM layer (read-visible through the hot tier); root
+        // application seals them in ascending order, each as its own
+        // atomic commit_slot.
+        let dir = temp_store_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let (overlay, worker) = OverlayStore::spawn(base.clone(), 0);
+        let owner = Pubkey::new_unique();
+        let a = Pubkey::new_unique();
+        let b = Pubkey::new_unique();
+
+        // Two slots staged WITHOUT sealing between them.
+        overlay
+            .stage_commit(2, vec![(a, AccountSharedData::new(11, 0, &owner))])
+            .unwrap();
+        overlay
+            .stage_commit(3, vec![(b, AccountSharedData::new(22, 0, &owner))])
+            .unwrap();
+
+        // Both read through the hot tier while unsealed.
+        assert_eq!(overlay.get(&a).unwrap().unwrap().account.lamports(), 11);
+        assert_eq!(overlay.get(&b).unwrap().unwrap().account.lamports(), 22);
+
+        // Root application seals ascending; both flush durably (the worker
+        // may already be draining, so the durability check runs after it
+        // joins).
+        overlay.seal_slot(2).unwrap();
+        overlay.seal_slot(3).unwrap();
+        drop(overlay);
+        assert!(worker.join().is_ok());
+        assert_eq!(base.bank_slot(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

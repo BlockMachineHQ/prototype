@@ -86,6 +86,7 @@ pub fn spawn(
     commitment: Arc<Mutex<CommitmentTracker>>,
     bridge: Arc<Bridge>,
     shadow_votes: Sender<GossipVoteBatch>,
+    draining: Arc<AtomicBool>,
     exit: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     Builder::new()
@@ -98,12 +99,14 @@ pub fn spawn(
                 commitment,
                 bridge,
                 shadow_votes,
+                draining,
                 exit,
             )
         })
         .expect("spawn gossip vote listener")
 }
 
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn run(
     cluster_info: Arc<ClusterInfo>,
@@ -112,6 +115,7 @@ fn run(
     commitment: Arc<Mutex<CommitmentTracker>>,
     bridge: Arc<Bridge>,
     shadow_votes: Sender<GossipVoteBatch>,
+    draining: Arc<AtomicBool>,
     exit: Arc<AtomicBool>,
 ) {
     let mut cursor = Cursor::default();
@@ -129,7 +133,10 @@ fn run(
         "gossip vote listener started (verified votes → fork choice)",
     );
 
-    while !exit.load(Ordering::Relaxed) {
+    // Phase 5: stay alive through the feed's shutdown root drain (root
+    // aggregation advances from these votes); exit only once the drain is
+    // done (or was never entered).
+    while !exit.load(Ordering::Relaxed) || draining.load(Ordering::Relaxed) {
         counter!(VOTELISTENER_HEARTBEAT).increment(1);
         let votes = cluster_info.get_votes(&mut cursor);
         if !votes.is_empty() {

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
@@ -222,6 +222,10 @@ impl crate::core_bpf_migration::AccountReader for MigrationStoreReader<'_> {
 /// the manifest value, because every binary that wrote such checkpoints
 /// refused inflation-transition boundaries outright.
 pub const INFLATION_CHECKPOINT_SECTION: &str = "replay_inflation_v1";
+/// Phase 5 root-application marker: the checkpoint's applied root. A
+/// checkpointed store without it predates root application and is refused
+/// on resume.
+pub const APPLIED_ROOT_CHECKPOINT_SECTION: &str = "applied_root_v1";
 /// How many recent slots of the parent-hash chain to retain. Cluster-skipped
 /// slots have no bank, so an actual parent is always a few slots back at most;
 /// 512 matches the SlotHashes ring and comfortably bounds the map.
@@ -655,6 +659,12 @@ pub struct ReplayDriver {
     /// cache skips its writes (a losing branch must not move delegated
     /// stakes) and the end-of-run restore unwinds everything else.
     speculative: AtomicBool,
+    /// The highest slot whose writes reached the durable store (Phase 5
+    /// root application): advances only on verified cluster supermajority
+    /// root evidence, one slot at a time, in order. Commits above it stay
+    /// in the overlay's unsealed RAM layer. Initialized at the
+    /// bootstrap/checkpoint slot.
+    applied_root: AtomicU64,
     epoch: RwLock<Arc<EpochContext>>,
     /// Shared frozen stake catalog. Construction and every dormant boundary
     /// advance require both the bank epoch and leader-schedule epoch contexts.
@@ -743,11 +753,12 @@ struct BranchLocalState {
     recent_blockhashes: Mutex<VecDeque<Hash>>,
     /// Bridge account-batch source: this slot's net CHANGED write-set, stashed
     /// at freeze (`mix_slot_delta` computes it for the lattice anyway — the
-    /// stash is a move, not a copy) and taken by the feed's commit publish.
-    /// `None` between the take and the next freeze. Mutex only for interior
-    /// mutability under `&self`; the feed thread is the sole accessor (freeze
-    /// → commit are serial per slot).
-    slot_write_delta: Mutex<Option<Vec<(Pubkey, AccountSharedData)>>>,
+    /// stash is a move, not a copy) and taken by the feed's ROOT-APPLICATION
+    /// publish (Phase 5: account updates ride root cadence). Per-slot map so
+    /// the unrooted window's deltas buffer between freeze and their root.
+    /// Mutex only for interior mutability under `&self`; the feed thread is
+    /// the sole accessor (freeze → apply are serial per slot).
+    slot_write_delta: Mutex<BTreeMap<Slot, Vec<(Pubkey, AccountSharedData)>>>,
     /// Per-slot block-cost admission (agave `Bank::cost_tracker`, reset each
     /// bank): consumes the pinned `solana-cost-model` crate directly — exact
     /// upstream `CostTracker::try_add` semantics with the estimated
@@ -1178,6 +1189,7 @@ impl ReplayDriver {
             fork_graph,
             active_scratch: Mutex::new(None),
             speculative: AtomicBool::new(false),
+            applied_root: AtomicU64::new(slot),
             epoch: RwLock::new(Arc::new(epoch_ctx)),
             epoch_stake_catalog,
             stakes_cache,
@@ -1195,7 +1207,7 @@ impl ReplayDriver {
                 bankhash: Mutex::new(bankhash),
                 vote_timestamp_ns: AtomicU64::new(0),
                 recent_blockhashes: Mutex::new(recent_blockhashes),
-                slot_write_delta: Mutex::new(None),
+                slot_write_delta: Mutex::new(BTreeMap::new()),
                 cost_tracker: Mutex::new(CostTracker::default()),
                 actual_cost_tracker: Mutex::new(CostTracker::default()),
                 actual_cost_exceeded: AtomicBool::new(false),
@@ -4434,7 +4446,11 @@ impl ReplayDriver {
                 .retain(|chained, _| *chained + CHAIN_RETAIN >= slot);
             changed
         };
-        *self.branch.slot_write_delta.lock().unwrap() = Some(changed);
+        self.branch
+            .slot_write_delta
+            .lock()
+            .unwrap()
+            .insert(slot, changed);
         // The hash was chained above; re-read it for the return without
         // re-deriving (the insert is authoritative).
         let bank_hash = lock_recover(&self.branch.bankhash)
@@ -4493,6 +4509,15 @@ impl ReplayDriver {
             INFLATION_CHECKPOINT_SECTION.to_string(),
             bincode::serialize(&self.epoch_ctx().inflation).expect("serialize running inflation"),
         ));
+        // Phase 5 root-semantics marker: this checkpoint's durability
+        // frontier (the applied root). Resumes REQUIRE it — a checkpoint
+        // from the older commit-equals-root semantics is refused under the
+        // reuse-is-clean-only rule (its driver state and store frontier
+        // predate root application).
+        sections.push((
+            APPLIED_ROOT_CHECKPOINT_SECTION.to_string(),
+            self.applied_root().to_le_bytes().to_vec(),
+        ));
 
         bm_store::Checkpoint {
             lt_hash,
@@ -4504,7 +4529,28 @@ impl ReplayDriver {
     }
 
     pub fn seal_slot(&self, slot: Slot) -> Result<(), OverlayError> {
+        // Design acceptance test 15 (the durable store never receives a
+        // write above the highest applied root): root application advances
+        // `applied_root` to the verified target BEFORE sealing, so this
+        // invariant assert is the halt-on-bug guard for every seal.
+        // Real assert (not debug_assert): the gate's release tests must
+        // exercise it too — this is design acceptance test 15's guard.
+        assert!(
+            slot <= self.applied_root.load(Ordering::Acquire),
+            "seal_slot({slot}) above the applied root — the durable store must never \
+             receive a write above the highest applied root"
+        );
         self.store.seal_slot(slot)
+    }
+
+    /// The highest applied root (durability frontier).
+    pub fn applied_root(&self) -> Slot {
+        self.applied_root.load(Ordering::Acquire)
+    }
+
+    /// Advance the applied root (root application only; monotone max).
+    pub(crate) fn set_applied_root(&self, slot: Slot) {
+        self.applied_root.fetch_max(slot, Ordering::AcqRel);
     }
 
     /// True while a speculative observer bank executes (the stakes cache
@@ -4904,8 +4950,11 @@ impl ReplayDriver {
     /// `None` means no freeze stashed a delta since the last take — a commit
     /// always follows its slot's freeze, so a `None` at publish time is a
     /// sequencing bug the caller fails loud on.
-    pub fn take_slot_write_delta(&self) -> Option<Vec<(Pubkey, AccountSharedData)>> {
-        self.branch.slot_write_delta.lock().unwrap().take()
+    pub fn take_slot_write_delta(
+        &self,
+        slot: Slot,
+    ) -> Option<Vec<(Pubkey, AccountSharedData)>> {
+        self.branch.slot_write_delta.lock().unwrap().remove(&slot)
     }
 }
 
@@ -5460,6 +5509,9 @@ mod tests {
         );
         // Promote + seal: the value is now the committed view (hot tier).
         driver.promote_scratch(2).unwrap();
+        // Root application advances the applied root before sealing (the
+        // store write ceiling invariant).
+        driver.set_applied_root(2);
         driver.seal_slot(2).unwrap();
         let promoted = driver
             .store
@@ -5749,9 +5801,12 @@ mod tests {
             .finalize_slot(2, 1, Hash::new_unique(), &pool)
             .unwrap();
         driver.promote_scratch(2).unwrap();
+        // Root application advances the applied root before sealing (the
+        // store write ceiling invariant).
+        driver.set_applied_root(2);
         driver.seal_slot(2).unwrap();
         driver.set_slot(2);
-        let _ = driver.take_slot_write_delta();
+        let _ = driver.take_slot_write_delta(2);
 
         // Snapshot the canonical state through the same surface the
         // snapshot/restore uses (plus the write-delta stash pointer).
@@ -5838,7 +5893,7 @@ mod tests {
         driver
             .finalize_slot(2, 1, Hash::new_unique(), &pool)
             .unwrap();
-        let delta = driver.take_slot_write_delta().expect("freeze stashed");
+        let delta = driver.take_slot_write_delta(2).expect("freeze stashed");
         // Sorted by pubkey: [2;32] and [3;32] sort before the sysvar ids; the
         // finalize path additionally wrote SlotHashes/SlotHistory (sysvar
         // writes are real committed account updates — included by design).
@@ -5854,6 +5909,9 @@ mod tests {
         );
 
         // Seal between slots, exactly as the feed's commit sequence does.
+        // Root application advances the applied root before sealing (the
+        // store write ceiling invariant).
+        driver.set_applied_root(2);
         driver.seal_slot(2).unwrap();
 
         // Slot 3: rewrite `a` byte-identical (unchanged -> EXCLUDED, the same
@@ -5865,7 +5923,7 @@ mod tests {
         driver
             .finalize_slot(3, 2, Hash::new_unique(), &pool)
             .unwrap();
-        let delta = driver.take_slot_write_delta().expect("freeze stashed");
+        let delta = driver.take_slot_write_delta(3).expect("freeze stashed");
         let keys: Vec<Pubkey> = delta.iter().map(|(pubkey, _)| *pubkey).collect();
         assert!(
             !keys.contains(&a),
@@ -5878,7 +5936,7 @@ mod tests {
         assert_eq!(b_entry.1.lamports(), 5);
 
         // The stash is a take: a second read without a new freeze is None.
-        assert!(driver.take_slot_write_delta().is_none());
+        assert!(driver.take_slot_write_delta(3).is_none());
     }
 
     #[test]

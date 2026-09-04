@@ -300,6 +300,14 @@ impl CommitmentTracker {
         self.roots.supermajority_root.min(self.committed_frontier)
     }
 
+    /// The highest observed supermajority root, UNCLAMPED — the feed's
+    /// root-application input (clamped to bm's committed frontier there,
+    /// verified against the confirmed chain, then applied to the durable
+    /// delta).
+    pub fn supermajority_root(&self) -> Slot {
+        self.roots.supermajority_root
+    }
+
     /// The highest VISIBLE confirmed slot — the monotone publication tip
     /// (freeze-keyed, so it may lead bm's committed frontier when a
     /// confirmed slot's bank froze ahead of the latch or only exists as a

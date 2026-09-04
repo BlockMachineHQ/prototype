@@ -60,7 +60,8 @@ use crate::metrics::{
     REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES,
     REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
     CONFIRMED_CHAIN_LEN, CONFIRMED_CHAIN_TIP, CONFIRMED_CROSS_EPOCH,
-    CONFIRMED_PENDING_ROOT, CONFIRMED_VIOLATION, REPLAY_TRANSACTIONS,
+    CONFIRMED_PENDING_ROOT, CONFIRMED_VIOLATION, OVERLAY_UNSEALED_SLOTS,
+    REPLAY_TRANSACTIONS,
     REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, SHADOW_HSF_AGREE,
     SHADOW_HSF_BEST_SLOT, SHADOW_HSF_DIVERGE, SHADOW_HSF_TRANSITIONS, SHADOW_PROCESSED_SELECTED,
     SHADOW_PROCESSED_SLOT, SHADOW_SWITCH_PROOFS, SHADOW_SWITCH_REFUSED, SHADOW_VETO_LOCKOUT,
@@ -123,6 +124,10 @@ const MIN_FORWARD_SLOTS: Slot = 1024;
 /// non-canonical fork that dead-ended, or shreds aged out of repair) holds it.
 /// Generous so a merely slow-to-repair real slot isn't misjudged.
 const STALL_WEDGE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Default shutdown root-drain budget (Phase 5): fits inside the
+/// `make stop` wrapper's 900 s wait (never escalated there) with margin
+/// for the final flush; `BM_ROOT_DRAIN_TIMEOUT_SECS` overrides.
+const ROOT_DRAIN_TIMEOUT_SECS: u64 = 840;
 /// Rate-limit for the "stalled on an unobtainable slot" warning (the non-fork
 /// case, where repair might still recover the slot, so we warn but don't halt).
 const WEDGE_WARN_INTERVAL: Duration = Duration::from_secs(30);
@@ -606,6 +611,19 @@ enum ReplayFeedError {
         previous_slot: Slot,
         previous_served: bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey,
     },
+    /// A supermajority root landed off bm's canonical chain, or a
+    /// confirmed slot being rooted carries a different hash than the
+    /// canonical bank bm is about to make durable (observer-bank Phase 5:
+    /// the design's same-slot-different-hash / root-outside-ancestry
+    /// violation). Fatal, extraction poisoned, durable delta untouched
+    /// above the last applied root.
+    #[error("root violation at slot {slot}: root {root}, cluster-attested {attested:?}, canonical {canonical:?}")]
+    RootViolation {
+        root: Slot,
+        slot: Slot,
+        attested: Option<Hash>,
+        canonical: Option<Hash>,
+    },
     #[error(transparent)]
     Transaction(#[from] solana_transaction_error::TransactionError),
     /// An entry's transactions conflict among themselves (a dead block). Fatal,
@@ -861,6 +879,7 @@ pub fn spawn_feed(
     exec_threads: usize,
     legacy_stake_weights: Option<(HashMap<Pubkey, u64>, u64)>,
     shadow_votes: Receiver<crate::shadow::GossipVoteBatch>,
+    draining: Arc<AtomicBool>,
 ) -> JoinHandle<FeedExit> {
     Builder::new()
         .name("bmReplayFeed".into())
@@ -883,6 +902,7 @@ pub fn spawn_feed(
                     exec_threads,
                     legacy_stake_weights,
                     shadow_votes,
+                    draining,
                 )
             }));
             let exit = match run_result {
@@ -949,6 +969,7 @@ fn run(
     exec_threads: usize,
     legacy_stake_weights: Option<(HashMap<Pubkey, u64>, u64)>,
     shadow_votes: Receiver<crate::shadow::GossipVoteBatch>,
+    draining: Arc<AtomicBool>,
 ) -> FeedExit {
     let pool = ThreadPoolBuilder::new()
         .num_threads(REPLAY_VERIFY_THREADS)
@@ -1101,7 +1122,16 @@ fn run(
         Ok(FeedControl::Continue) => {}
         Ok(FeedControl::EpochBoundary { slot, epoch }) => {
             halt_at_epoch_boundary(driver, slot, epoch, &exit);
-            let feed_exit = finish_clean_feed(driver, &oracle, &exit, &fatal);
+            let feed_exit = finish_clean_feed(
+                driver,
+                &oracle,
+                &exit,
+                &fatal,
+                &bridge,
+                &commitment,
+                &mut confirmed_chain,
+                &draining,
+            );
             flush_metrics(
                 &mut stats,
                 &slots,
@@ -1293,7 +1323,16 @@ fn run(
                     Ok(FeedControl::Continue) => {}
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
                         halt_at_epoch_boundary(driver, slot, epoch, &exit);
-                        let feed_exit = finish_clean_feed(driver, &oracle, &exit, &fatal);
+                        let feed_exit = finish_clean_feed(
+                driver,
+                &oracle,
+                &exit,
+                &fatal,
+                &bridge,
+                &commitment,
+                &mut confirmed_chain,
+                &draining,
+            );
                         flush_metrics(
                             &mut stats,
                             &slots,
@@ -1367,7 +1406,16 @@ fn run(
                     Ok(FeedControl::Continue) => {}
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
                         halt_at_epoch_boundary(driver, slot, epoch, &exit);
-                        let feed_exit = finish_clean_feed(driver, &oracle, &exit, &fatal);
+                        let feed_exit = finish_clean_feed(
+                driver,
+                &oracle,
+                &exit,
+                &fatal,
+                &bridge,
+                &commitment,
+                &mut confirmed_chain,
+                &draining,
+            );
                         flush_metrics(
                             &mut stats,
                             &slots,
@@ -1424,7 +1472,16 @@ fn run(
                     Ok(FeedControl::Continue) => {}
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
                         halt_at_epoch_boundary(driver, slot, epoch, &exit);
-                        let feed_exit = finish_clean_feed(driver, &oracle, &exit, &fatal);
+                        let feed_exit = finish_clean_feed(
+                driver,
+                &oracle,
+                &exit,
+                &fatal,
+                &bridge,
+                &commitment,
+                &mut confirmed_chain,
+                &draining,
+            );
                         flush_metrics(
                             &mut stats,
                             &slots,
@@ -1483,7 +1540,16 @@ fn run(
                     Ok(FeedControl::Continue) => {}
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
                         halt_at_epoch_boundary(driver, slot, epoch, &exit);
-                        let feed_exit = finish_clean_feed(driver, &oracle, &exit, &fatal);
+                        let feed_exit = finish_clean_feed(
+                driver,
+                &oracle,
+                &exit,
+                &fatal,
+                &bridge,
+                &commitment,
+                &mut confirmed_chain,
+                &draining,
+            );
                         flush_metrics(
                             &mut stats,
                             &slots,
@@ -1523,7 +1589,7 @@ fn run(
 
         maybe_log(&mut stats, &slots, driver, &oracle, &fork_choice, &tip);
         observer_forks.emit_metrics();
-        emit_confirmed_chain_metrics(&confirmed_chain, driver.current_slot());
+        emit_confirmed_chain_metrics(&confirmed_chain, driver);
 
         // Wedge check. Reset the warn rate-limiter whenever the frontier advances;
         // otherwise, once it has been still past the timeout with a non-empty
@@ -1607,7 +1673,16 @@ fn run(
         }
     }
 
-    let feed_exit = finish_feed(driver, &oracle, &exit, &fatal);
+    let feed_exit = finish_feed(
+        driver,
+        &oracle,
+        &exit,
+        &fatal,
+        &bridge,
+        &commitment,
+        &mut confirmed_chain,
+        &draining,
+    );
 
     // Terminal flush for the remaining exit paths (external `exit` via Ctrl+C
     // and an orderly completion-channel teardown): final counter deltas must not
@@ -1661,6 +1736,7 @@ fn fatal_reason(error: &ReplayFeedError) -> &'static str {
         ReplayFeedError::MissingCompletedSlot { .. } => "missing_completed_slot",
         ReplayFeedError::BlockVerify { .. } => "block_verify",
         ReplayFeedError::ConfirmedViolation { .. } => "confirmed_violation",
+        ReplayFeedError::RootViolation { .. } => "root_violation",
         ReplayFeedError::Transaction(_) => "transaction",
         ReplayFeedError::Locks(_) => "entry_locks",
         ReplayFeedError::Overlay(_) => "overlay",
@@ -1735,12 +1811,77 @@ fn queue_shutdown_checkpoint(driver: &ReplayDriver, oracle: &Oracle) -> Result<(
     driver.checkpoint_on_shutdown(slot, checkpoint)
 }
 
+/// Phase 5 shutdown root drain (design "Clean shutdown and restart"):
+/// replay has stopped; a reusable checkpoint exists only when the RAM
+/// confirmed chain has fully rooted and every applied write is queued.
+/// Keep the process draining — `draining` holds the gossip vote listener
+/// open so root aggregation keeps advancing from verified roots — until
+/// the applied root reaches the committed frontier, the timeout expires,
+/// or a root violation surfaces. A timeout or violation publishes no
+/// checkpoint: the store stays dirty and the next start needs a fresh
+/// snapshot (the fail-stop price of the no-optimistic-commit contract).
+fn drain_roots(
+    driver: &ReplayDriver,
+    bridge: &Bridge,
+    commitment: &Mutex<CommitmentTracker>,
+    confirmed_chain: &mut crate::confirmed::ConfirmedChain,
+    draining: &AtomicBool,
+    fatal: &AtomicBool,
+) {
+    if driver.applied_root() >= driver.current_slot() {
+        return;
+    }
+    let timeout = Duration::from_secs(
+        std::env::var("BM_ROOT_DRAIN_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(ROOT_DRAIN_TIMEOUT_SECS),
+    );
+    draining.store(true, Ordering::Relaxed);
+    tracing::info!(
+        frontier = driver.current_slot(),
+        applied_root = driver.applied_root(),
+        timeout_secs = timeout.as_secs(),
+        "shutdown root drain: waiting for cluster supermajority roots"
+    );
+    let started = Instant::now();
+    loop {
+        if let Err(error) = apply_cluster_roots(driver, bridge, commitment, confirmed_chain) {
+            tracing::error!(%error, "root violation during the shutdown drain");
+            break;
+        }
+        if driver.applied_root() >= driver.current_slot() {
+            break;
+        }
+        if started.elapsed() >= timeout {
+            tracing::error!(
+                frontier = driver.current_slot(),
+                applied_root = driver.applied_root(),
+                timeout_secs = timeout.as_secs(),
+                "root drain timed out — no checkpoint authorization; the store stays dirty"
+            );
+            gauge!(BM_FATAL, "reason" => "root_drain_timeout").set(1.0);
+            fatal.store(true, Ordering::Relaxed);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    draining.store(false, Ordering::Relaxed);
+}
+
 fn finish_clean_feed(
     driver: &ReplayDriver,
     oracle: &Oracle,
     exit: &Arc<AtomicBool>,
     fatal: &Arc<AtomicBool>,
+    bridge: &Bridge,
+    commitment: &Mutex<CommitmentTracker>,
+    confirmed_chain: &mut crate::confirmed::ConfirmedChain,
+    draining: &AtomicBool,
 ) -> FeedExit {
+    // The drain runs before any checkpoint authorization; a violation or
+    // timeout marks the run fatal (no checkpoint, dirty store).
+    drain_roots(driver, bridge, commitment, confirmed_chain, draining, fatal);
     if let Err(error) = driver.store.check_flush_error() {
         tracing::error!(%error, "cannot queue shutdown checkpoint after flush failure");
         fatal_halt(exit, fatal, "overlay");
@@ -1761,11 +1902,15 @@ fn finish_feed(
     oracle: &Oracle,
     exit: &Arc<AtomicBool>,
     fatal: &Arc<AtomicBool>,
+    bridge: &Bridge,
+    commitment: &Mutex<CommitmentTracker>,
+    confirmed_chain: &mut crate::confirmed::ConfirmedChain,
+    draining: &AtomicBool,
 ) -> FeedExit {
     if fatal.load(Ordering::Relaxed) {
         FeedExit::Fatal
     } else {
-        finish_clean_feed(driver, oracle, exit, fatal)
+        finish_clean_feed(driver, oracle, exit, fatal, bridge, commitment, confirmed_chain, draining)
     }
 }
 
@@ -1795,15 +1940,17 @@ pub fn publish_confirmed(bridge: &Bridge, newly_confirmed: &[Slot]) {
 }
 
 /// Publish a commit: view writes first (so a client that just saw the event
-/// reads a view that already includes the slot), then the slot's net account
-/// updates, then the slot-lifecycle events. bm commits ONLY a confirmed child
-/// and can never roll a commit back, so one commit is simultaneously the
-/// processed-frontier advance and the root advance — the `Committed` and
-/// `Rooted` phases fire together by construction.
+/// reads a view that already includes the slot), then the slot-lifecycle
+/// event, then the tracker's catch-up confirmed publications. bm commits
+/// ONLY a confirmed child and can never roll a commit back. Phase 5 split:
+/// the commit advances the processed frontier (`Committed`); the ROOT
+/// advance (`Rooted`, `view.root_slot`, account updates) rides cluster
+/// supermajority-root evidence in [`apply_cluster_roots`] — durability and
+/// the root publication no longer fire at commit time.
 ///
-/// The commit is also bm's frozen-bank analog for the cluster-confirmation
-/// tracker: any pending exact-hash >2/3 crossings at/below this slot become
-/// VISIBLE now (agave `notify_or_defer` publishes on freeze).
+/// The commit is also a freeze notification for the cluster-confirmation
+/// tracker's catch-up flush: pending exact-hash >2/3 crossings at/below
+/// this slot become VISIBLE now.
 fn publish_commit(
     bridge: &Bridge,
     slot: Slot,
@@ -1816,7 +1963,6 @@ fn publish_commit(
     let mut hash = [0u8; 32];
     hash.copy_from_slice(outcome.blockhash.as_ref());
     bridge.view.set_committed_slot(slot);
-    bridge.view.set_root_slot(slot);
     bridge.view.set_block_height(height);
     bridge.view.set_capitalization(driver.capitalization());
     // agave `last_valid_block_height = blockheight + MAX_PROCESSING_AGE`
@@ -1827,7 +1973,6 @@ fn publish_commit(
         slot,
         last_valid_block_height: height.saturating_add(MAX_PROCESSING_AGE as u64),
     });
-    publish_account_updates(bridge, slot, driver);
     bridge.hub.publish(BridgeEvent::Slot(SlotEvent::with_parent(
         slot,
         parent,
@@ -1835,11 +1980,92 @@ fn publish_commit(
     )));
     let newly_visible = commitment.lock().unwrap().note_committed(slot);
     publish_cluster_confirmed(bridge, &newly_visible, commitment);
+}
+
+/// Publish one root application (Phase 5): the view's root tip, the
+/// slot's net account updates (root cadence — the durable application
+/// path, preserving the no-reorg subscriber contract), and the `Rooted`
+/// lifecycle event. Root evidence-time, not commit-time.
+fn publish_rooted(bridge: &Bridge, slot: Slot, driver: &ReplayDriver) {
+    bridge.view.set_root_slot(slot);
+    publish_account_updates(bridge, slot, driver);
     bridge.hub.publish(BridgeEvent::Slot(SlotEvent::with_parent(
         slot,
-        parent,
+        slot.saturating_sub(1),
         SlotPhase::Rooted,
     )));
+}
+
+/// Apply verified cluster supermajority roots (observer-bank Phase 5):
+/// advance durability — seal → flush → `bank_slot`, the `Rooted`
+/// publication, and the account-update cadence — from the applied root up
+/// to `min(supermajority root, committed frontier)`, one slot at a time in
+/// order. Every confirmed-chain entry inside the applied range is verified
+/// against the canonical chain first: a confirmed slot rooting with a
+/// different hash than bm's canonical bank, or a root off the canonical
+/// chain, is the design's root violation (fatal, extraction poisoned, the
+/// durable delta untouched above the last applied root). Commits above the
+/// applied root stay in the overlay's unsealed RAM layer.
+fn apply_cluster_roots(
+    driver: &ReplayDriver,
+    bridge: &Bridge,
+    commitment: &Mutex<CommitmentTracker>,
+    confirmed_chain: &mut crate::confirmed::ConfirmedChain,
+) -> Result<(), ReplayFeedError> {
+    let mut target = {
+        let tracker = commitment.lock().unwrap();
+        tracker.supermajority_root()
+    }
+    .min(driver.current_slot());
+    while target > driver.applied_root() {
+        let from = driver.applied_root();
+        // Root-on-chain check: bm can only apply its canonical chain; a
+        // root beyond the executed frontier was clamped, but a missing
+        // canonical bank at the target is a bookkeeping break.
+        let canonical_root = driver.bank_hash_at(target);
+        // Confirmed-evidence check inside the applied range: a rooted
+        // confirmed slot must be bm's canonical version.
+        let violations: Vec<(Slot, Option<Hash>, Option<Hash>)> = confirmed_chain
+            .entries_between(from, target)
+            .filter_map(|(&slot, entry)| {
+                let canonical = driver.bank_hash_at(slot);
+                (canonical != Some(entry.attested)).then_some((slot, Some(entry.attested), canonical))
+            })
+            .collect();
+        if canonical_root.is_none() || !violations.is_empty() {
+            let (slot, attested, canonical) =
+                violations.first().copied().unwrap_or((target, None, canonical_root));
+            counter!(CONFIRMED_VIOLATION).increment(1);
+            tracing::error!(
+                root = target,
+                slot,
+                ?attested,
+                ?canonical,
+                "root violation — fatal, extraction poisoned; durable delta held at the last applied root"
+            );
+            return Err(ReplayFeedError::RootViolation {
+                root: target,
+                slot,
+                attested,
+                canonical,
+            });
+        }
+        // Advance the applied root BEFORE sealing (seal's invariant assert
+        // allows exactly the verified target), then apply in order.
+        driver.set_applied_root(target);
+        for slot in (from + 1)..=target {
+            driver.seal_slot(slot)?;
+            publish_rooted(bridge, slot, driver);
+        }
+        confirmed_chain.retire_below(target);
+        // Roots may have advanced while we applied; re-check once.
+        target = {
+            let tracker = commitment.lock().unwrap();
+            tracker.supermajority_root()
+        }
+        .min(driver.current_slot());
+    }
+    Ok(())
 }
 
 /// Publish a cluster supermajority-root advance (agave `finalized`
@@ -1902,9 +2128,12 @@ fn publish_account_updates(bridge: &Bridge, slot: Slot, driver: &ReplayDriver) {
     if bridge.accounts_hub.subscriber_count() == 0 {
         return;
     }
-    let stashed = driver
-        .take_slot_write_delta()
-        .expect("commit must follow its slot's freeze: no net write-set stashed");
+    // Root application consumes the stash at root cadence; an
+    // un-subscribed run skips nothing durable (the stash entry stays and
+    // is simply dropped with the RAM layer at retirement).
+    let Some(stashed) = driver.take_slot_write_delta(slot) else {
+        return;
+    };
     let mut updates = bridge_account_updates(stashed);
     bridge.publish_account_updates(slot, &mut updates);
 }
@@ -2020,6 +2249,10 @@ fn replay_ready_slots(
                 ) {
                     return Err(fatal_confirmed_violation(violation));
                 }
+                // Roots can advance while the frontier waits (a stall or a
+                // long confirmation gap): keep applying them at Wait
+                // cadence so durability tracks root evidence, not commits.
+                apply_cluster_roots(driver, bridge, commitment, confirmed_chain)?;
                 return Ok(FeedControl::Continue);
             }
         };
@@ -2159,7 +2392,10 @@ fn replay_ready_slots(
             .promote_scratch_ns
             .saturating_add(elapsed_ns(promote_start));
 
-        driver.seal_slot(slot)?;
+        // Phase 5: NO seal at commit — the slot's writes stay in the
+        // overlay's unsealed RAM layer until verified cluster roots apply
+        // them (apply_cluster_roots → seal in root order). The seal-side
+        // invariant assert guards the store's write ceiling.
 
         let housekeeping_start = Instant::now();
         driver.set_slot(slot);
@@ -2221,6 +2457,9 @@ fn replay_ready_slots(
         ) {
             return Err(fatal_confirmed_violation(violation));
         }
+        // Phase 5: apply verified cluster roots (durability, Rooted
+        // publication, account cadence) at commit cadence.
+        apply_cluster_roots(driver, bridge, commitment, confirmed_chain)?;
         stats.profile.housekeeping_ns = stats
             .profile
             .housekeeping_ns
@@ -2237,7 +2476,7 @@ fn replay_ready_slots(
         counter!(REPLAY_HEARTBEAT).increment(1);
         maybe_log(stats, slots, driver, oracle, fork_choice, tip);
         observer_forks.emit_metrics();
-        emit_confirmed_chain_metrics(&confirmed_chain, driver.current_slot());
+        emit_confirmed_chain_metrics(&confirmed_chain, driver);
     }
 }
 
@@ -2365,18 +2604,20 @@ fn fatal_confirmed_violation(
     }
 }
 
-/// Emit the RAM confirmed-chain metrics; `base` is bm's committed frontier
-/// (the pending-root base until Phase 5 re-keys it to the applied root).
+/// Emit the RAM confirmed-chain metrics; the pending-root base is bm's
+/// committed frontier (re-keyed to the applied root when Phase 5's
+/// application retires entries), plus the unsealed RAM-layer window.
 fn emit_confirmed_chain_metrics(
     chain: &crate::confirmed::ConfirmedChain,
-    base: Slot,
+    driver: &ReplayDriver,
 ) {
     if let Some(tip) = chain.tip() {
         gauge!(CONFIRMED_CHAIN_TIP).set(tip as f64);
     }
     gauge!(CONFIRMED_CHAIN_LEN).set(chain.len() as f64);
-    gauge!(CONFIRMED_PENDING_ROOT).set(chain.len_above(base) as f64);
+    gauge!(CONFIRMED_PENDING_ROOT).set(chain.len_above(driver.current_slot()) as f64);
     counter!(CONFIRMED_CROSS_EPOCH).absolute(chain.stats().cross_epoch);
+    gauge!(OVERLAY_UNSEALED_SLOTS).set(driver.store.unsealed_slots() as f64);
 }
 
 /// Publish the shadow selector's differential metrics (HSF best + Tower
@@ -4492,8 +4733,22 @@ mod tests {
 
         let (driver, worker, dir, _) = replay_test_driver();
         let oracle = Oracle::new_with_catalog(driver.current_slot(), driver.epoch_stake_catalog());
+        let bridge = Bridge::new();
+        let catalog = driver.epoch_stake_catalog();
+        let commitment = Mutex::new(CommitmentTracker::new(driver.current_slot(), catalog));
+        let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
+        let draining = Arc::new(AtomicBool::new(false));
         assert_eq!(
-            finish_feed(&driver, &oracle, &exit, &fatal),
+            finish_feed(
+                &driver,
+                &oracle,
+                &exit,
+                &fatal,
+                &bridge,
+                &commitment,
+                &mut confirmed_chain,
+                &draining,
+            ),
             FeedExit::Fatal
         );
         assert_eq!(
@@ -4519,8 +4774,22 @@ mod tests {
 
         let (driver, worker, dir, _) = replay_test_driver();
         let oracle = Oracle::new_with_catalog(driver.current_slot(), driver.epoch_stake_catalog());
+        let bridge = Bridge::new();
+        let catalog = driver.epoch_stake_catalog();
+        let commitment = Mutex::new(CommitmentTracker::new(driver.current_slot(), catalog));
+        let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
+        let draining = Arc::new(AtomicBool::new(false));
         assert_eq!(
-            finish_feed(&driver, &oracle, &exit, &fatal),
+            finish_feed(
+                &driver,
+                &oracle,
+                &exit,
+                &fatal,
+                &bridge,
+                &commitment,
+                &mut confirmed_chain,
+                &draining,
+            ),
             FeedExit::CleanCheckpointQueued
         );
         assert_eq!(driver.store.flush_backlog(), 1);
@@ -4773,8 +5042,139 @@ mod tests {
     }
 
     #[test]
-    fn publish_commit_updates_view_then_emits_committed_and_rooted() {
-        let (driver, _worker, _dir, _last) = replay_test_driver();
+    fn root_application_advances_durability_and_publication() {
+        // Phase 5: commits stage into the unsealed RAM layer; verified
+        // cluster roots then seal in order (durability), publish `Rooted`
+        // at root-evidence-time, and advance the view root + account
+        // cadence. The test catalog has one voter holding all stake, so a
+        // single observed root crosses the supermajority.
+        let (driver, worker, dir, _) = replay_test_driver();
+        let bridge = bridge_for_tests();
+        let sub = bridge.hub.subscribe_default();
+        let accounts_sub = bridge
+            .accounts_hub
+            .subscribe(bm_bridge::ACCOUNTS_HUB_CAPACITY);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let voter = Pubkey::new_from_array([7; 32]);
+        let commitment = Mutex::new(CommitmentTracker::new(
+            driver.current_slot(),
+            driver.epoch_stake_catalog(),
+        ));
+        let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
+
+        // Commit slots 2 and 3 (execute → promote; NO seal at commit).
+        let owner = Pubkey::new_from_array([9; 32]);
+        let account = || solana_account::AccountSharedData::new(7, 5, &owner);
+        driver
+            .apply_writes(2, vec![(Pubkey::new_from_array([2; 32]), account())], None)
+            .unwrap();
+        driver
+            .finalize_slot(2, 1, Hash::new_unique(), &pool)
+            .unwrap();
+        driver.promote_scratch(2).unwrap();
+        driver.set_slot(2);
+        driver
+            .apply_writes(3, vec![(Pubkey::new_from_array([3; 32]), account())], None)
+            .unwrap();
+        driver
+            .finalize_slot(3, 2, Hash::new_unique(), &pool)
+            .unwrap();
+        driver.promote_scratch(3).unwrap();
+        driver.set_slot(3);
+
+        // Nothing durable yet: the applied root sits at the seed and no
+        // Rooted events fired (only commits did, which publish nothing to
+        // the hubs for roots).
+        assert_eq!(driver.applied_root(), 1);
+
+        // A supermajority root at 2: applied in order, Rooted + account
+        // batch published, the chain retires the entry-less range.
+        commitment
+            .lock()
+            .unwrap()
+            .observe_root(voter, Some(2), 3);
+        apply_cluster_roots(&driver, &bridge, &commitment, &mut confirmed_chain).unwrap();
+        assert_eq!(driver.applied_root(), 2);
+        let batch = accounts_sub
+            .recv_timeout(Duration::from_millis(100))
+            .expect("root-cadence account batch");
+        assert_eq!(batch.slot, 2);
+        assert_eq!(
+            sub.recv_timeout(Duration::from_millis(100)).unwrap(),
+            BridgeEvent::Slot(SlotEvent::with_parent(2, 1, SlotPhase::Rooted))
+        );
+
+        // The root advances to 3: the remaining unsealed slot applies.
+        commitment
+            .lock()
+            .unwrap()
+            .observe_root(voter, Some(3), 3);
+        apply_cluster_roots(&driver, &bridge, &commitment, &mut confirmed_chain).unwrap();
+        assert_eq!(driver.applied_root(), 3);
+        assert_eq!(
+            sub.recv_timeout(Duration::from_millis(100)).unwrap(),
+            BridgeEvent::Slot(SlotEvent::with_parent(3, 2, SlotPhase::Rooted))
+        );
+        assert!(sub.recv_timeout(Duration::from_millis(50)).is_err());
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn root_violation_when_a_confirmed_slot_roots_a_different_hash() {
+        // The design's same-slot-different-hash violation: the cluster
+        // confirmed (2, H) but bm's canonical chain holds H' — rooting 2
+        // must refuse (fatal) with durability held at the last applied
+        // root.
+        let (driver, worker, dir, _) = replay_test_driver();
+        let bridge = bridge_for_tests();
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let voter = Pubkey::new_from_array([7; 32]);
+        let commitment = Mutex::new(CommitmentTracker::new(
+            driver.current_slot(),
+            driver.epoch_stake_catalog(),
+        ));
+        let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
+
+        let owner = Pubkey::new_from_array([9; 32]);
+        let account = solana_account::AccountSharedData::new(7, 5, &owner);
+        driver
+            .apply_writes(2, vec![(Pubkey::new_from_array([2; 32]), account)], None)
+            .unwrap();
+        let canonical = driver
+            .finalize_slot(2, 1, Hash::new_unique(), &pool)
+            .unwrap();
+        driver.promote_scratch(2).unwrap();
+        driver.set_slot(2);
+
+        // The tally crossed on a DIFFERENT hash and the chain recorded it
+        // (served = bm's canonical bank; attested = the cluster's hash).
+        let attested = Hash::new_unique();
+        confirmed_chain
+            .sync(
+                std::iter::once((2, attested)),
+                |slot, _| Some((slot, canonical)),
+                |_, _| true,
+                |slot| (slot == 2).then_some(canonical),
+                |_| 0,
+                0,
+            )
+            .unwrap();
+
+        commitment.lock().unwrap().observe_root(voter, Some(2), 2);
+        let error = apply_cluster_roots(&driver, &bridge, &commitment, &mut confirmed_chain)
+            .unwrap_err();
+        assert!(matches!(error, ReplayFeedError::RootViolation { slot: 2, .. }));
+        assert_eq!(driver.applied_root(), 1, "durability held");
+        assert_eq!(driver.store.flush_backlog(), 0, "nothing sealed");
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn publish_commit_updates_view_then_emits_committed_and_rooted() {        let (driver, _worker, _dir, _last) = replay_test_driver();
         let bridge = bridge_for_tests();
         let outcome = SlotOutcome {
             entry_count: 1,
@@ -4790,11 +5190,16 @@ mod tests {
             driver.current_slot(),
             driver.epoch_stake_catalog(),
         ));
+        // Model main's startup seeding: the view root starts at the
+        // applied root (the bootstrap slot for a fresh run).
+        bridge.view.set_root_slot(driver.applied_root());
         publish_commit(&bridge, 42, 41, &outcome, &driver, &tracker);
 
         let height = driver.block_height();
         assert_eq!(bridge.view.committed_slot(), 42);
-        assert_eq!(bridge.view.root_slot(), 42);
+        // Phase 5 split: the root advance rides cluster root evidence
+        // (apply_cluster_roots → publish_rooted), not the commit.
+        assert_eq!(bridge.view.root_slot(), driver.applied_root());
         assert_eq!(bridge.view.block_height(), height);
         assert_eq!(bridge.view.capitalization(), driver.capitalization());
         let entry = bridge.view.latest_blockhash().expect("pushed");
@@ -4807,10 +5212,6 @@ mod tests {
         assert_eq!(
             sub.recv_timeout(Duration::from_millis(100)).unwrap(),
             BridgeEvent::Slot(SlotEvent::with_parent(42, 41, SlotPhase::Committed))
-        );
-        assert_eq!(
-            sub.recv_timeout(Duration::from_millis(100)).unwrap(),
-            BridgeEvent::Slot(SlotEvent::with_parent(42, 41, SlotPhase::Rooted))
         );
         assert!(sub.recv_timeout(Duration::from_millis(50)).is_err());
     }
@@ -4843,19 +5244,32 @@ mod tests {
             .finalize_slot(2, 1, Hash::new_unique(), &pool)
             .unwrap();
 
-        let tracker = Mutex::new(crate::commitment::CommitmentTracker::new(
-            driver.current_slot(),
-            driver.epoch_stake_catalog(),
-        ));
-        publish_commit(&bridge, 42, 41, &outcome, &driver, &tracker);
+        publish_commit(
+            &bridge,
+            2,
+            1,
+            &outcome,
+            &driver,
+            &Mutex::new(crate::commitment::CommitmentTracker::new(
+                driver.current_slot(),
+                driver.epoch_stake_catalog(),
+            )),
+        );
+        // Phase 5: account updates ride ROOT application (the durable
+        // path), not the commit — a commit alone must publish nothing to
+        // the accounts hub.
+        assert!(accounts_sub
+            .recv_timeout(Duration::from_millis(50))
+            .is_err());
+        publish_rooted(&bridge, 2, &driver);
 
         // The account batch is observable alongside the slot events; the
-        // batch carries the committed slot's number and a stamped write
+        // batch carries the rooted slot's number and a stamped write
         // version.
         let batch = accounts_sub
             .recv_timeout(Duration::from_millis(100))
             .expect("account batch published");
-        assert_eq!(batch.slot, 42);
+        assert_eq!(batch.slot, 2);
         assert_eq!(batch.updates[0].pubkey, [2; 32]);
         assert_eq!(batch.updates[0].lamports, 7);
         assert_eq!(batch.updates[0].owner, [9; 32]);
