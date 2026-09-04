@@ -138,6 +138,9 @@ impl SpeculativeScratch {
     /// Stage a private write (last-write-wins per pubkey, mirroring the
     /// overlay's per-slot net write-set semantics).
     pub fn stage_write(&self, pubkey: Pubkey, account: AccountSharedData) {
+        if crate::overlay::account_traced(&pubkey) {
+            tracing::warn!(%pubkey, lamports = account.lamports(), "TRACE scratch stage_write");
+        }
         let new_bytes = u64::try_from(account.data().len()).unwrap_or(0);
         let mut writes = self.writes.lock().unwrap();
         let updated = self
@@ -152,6 +155,9 @@ impl SpeculativeScratch {
 
     /// Stage a private delete.
     pub fn stage_delete(&self, pubkey: Pubkey) {
+        if crate::overlay::account_traced(&pubkey) {
+            tracing::warn!(%pubkey, "TRACE scratch stage_delete");
+        }
         let mut writes = self.writes.lock().unwrap();
         let updated = self
             .bytes

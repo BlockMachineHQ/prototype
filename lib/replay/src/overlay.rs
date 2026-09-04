@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::str::FromStr as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{Builder, JoinHandle};
 
 use ::metrics::counter;
@@ -234,6 +235,28 @@ impl OverlayReader {
     }
 }
 
+/// Global account-trace set (`BM_TRACE_ACCOUNTS=<base58,...>`): every
+/// load/stage/flush touch of the named accounts logs at WARN (blocker-3
+/// instrumentation, 2026-09-04). Empty unless the env names accounts.
+fn account_trace_set() -> &'static HashSet<Pubkey> {
+    static SET: OnceLock<HashSet<Pubkey>> = OnceLock::new();
+    SET.get_or_init(|| {
+        std::env::var("BM_TRACE_ACCOUNTS")
+            .map(|value| {
+                value
+                    .split(',')
+                    .filter_map(|entry| Pubkey::from_str(entry).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Whether `pubkey` is in the `BM_TRACE_ACCOUNTS` diagnostic set.
+pub fn account_traced(pubkey: &Pubkey) -> bool {
+    account_trace_set().contains(pubkey)
+}
+
 impl OverlayStore {
     /// `read_cache_bytes` is the W2 base read-cache byte budget; `0` disables it.
     pub fn spawn(base: Arc<AccountsStore>, read_cache_bytes: usize) -> (Self, OverlayFlushWorker) {
@@ -280,6 +303,56 @@ impl OverlayStore {
         OverlayReader {
             inner: Arc::clone(&self.inner),
         }
+    }
+
+    /// One account's full view state through every tier (blocker-3
+    /// evidence): the hot entry (a tombstone names the slot that staged
+    /// the delete), any unsealed pending action, the W2 cache, and the
+    /// base resolution (delta live at its modification slot / delta
+    /// tombstone / slab / absent).
+    pub fn probe(&self, pubkey: &Pubkey) -> String {
+        let hot = match self.inner.writes.read().unwrap().entries.get(pubkey) {
+            Some(HotEntry::Account(account)) => format!("hot=account(slot={})", account.slot),
+            Some(HotEntry::Deleted { slot }) => format!("hot=TOMBSTONE(slot={slot})"),
+            None => "hot=none".to_string(),
+        };
+        let pending = {
+            let pending = self.inner.pending.lock().unwrap();
+            let mut hits = Vec::new();
+            for (slot, slot_pending) in pending.iter() {
+                match slot_pending.actions.get(pubkey) {
+                    Some(PendingAction::Write(account)) => hits.push(format!(
+                        "pending=write(slot={slot},lamports={})",
+                        account.lamports()
+                    )),
+                    Some(PendingAction::Delete) => {
+                        hits.push(format!("pending=delete(slot={slot})"))
+                    }
+                    None => {}
+                }
+            }
+            if hits.is_empty() {
+                "pending=none".to_string()
+            } else {
+                hits.join(",")
+            }
+        };
+        let cache = self
+            .inner
+            .read_cache
+            .as_ref()
+            .and_then(|cache| cache.load(pubkey))
+            .map(|(_, slot)| format!("cache=hit(slot={slot})"))
+            .unwrap_or_else(|| "cache=miss".to_string());
+        let base = match self.inner.base.get_with_location(pubkey) {
+            Ok((Some(view), location)) => format!(
+                "base={location:?}(mod_slot={},lamports={})",
+                view.modification_slot, view.lamports
+            ),
+            Ok((None, location)) => format!("base={location:?}(absent)"),
+            Err(error) => format!("base=read_error({error})"),
+        };
+        format!("{hot} {pending} {cache} {base}")
     }
 
     /// Source-aware read used by fatal-path diagnostics. Normal callers should
@@ -380,10 +453,13 @@ impl OverlayStore {
             if let Some(cache) = &self.inner.read_cache {
                 cache.remove(&pubkey);
             }
+            let traced_delete = account_traced(&pubkey) && account.lamports() == 0;
             let new_entry = if account.lamports() == 0 {
                 pending_slot.actions.insert(pubkey, PendingAction::Delete);
                 HotEntry::Deleted { slot }
             } else {
+                let traced_write = account_traced(&pubkey);
+                let lamports = account.lamports();
                 let entry = HotEntry::Account(OverlayAccount {
                     account: account.clone(),
                     slot,
@@ -391,9 +467,15 @@ impl OverlayStore {
                 pending_slot
                     .actions
                     .insert(pubkey, PendingAction::Write(account));
+                if traced_write {
+                    tracing::warn!(slot, %pubkey, action = "WRITE", lamports, "TRACE stage_commit");
+                }
                 entry
             };
             hot.entries.insert(pubkey, new_entry);
+            if traced_delete {
+                tracing::warn!(slot, %pubkey, action = "DELETE", "TRACE stage_commit");
+            }
         }
         Ok(())
     }
@@ -670,11 +752,17 @@ fn complete_flush(
             cache.store(*pubkey, flushed.account, flushed.slot);
             seeded += 1;
         }
+        if account_traced(pubkey) {
+            tracing::warn!(slot, pubkey = %pubkey, "TRACE flush write durable");
+        }
     }
     for pubkey in deletes {
         if matches!(hot.entries.get(pubkey), Some(HotEntry::Deleted { slot: entry_slot, .. }) if *entry_slot == slot)
         {
             hot.entries.remove(pubkey);
+        }
+        if account_traced(pubkey) {
+            tracing::warn!(slot, pubkey = %pubkey, "TRACE flush delete durable");
         }
     }
 

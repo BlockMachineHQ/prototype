@@ -1317,6 +1317,29 @@ impl ReplayDriver {
                 writeln!(out, "fatal_error={}", capture.error).map_err(|e| e.to_string())?;
                 writeln!(out, "fatal_tx_wincode_hex={}", hex(&capture.tx_bytes))
                     .map_err(|e| e.to_string())?;
+                // Blocker-3 probe (2026-09-04): every static key of the
+                // failing tx through every tier — the payer's disappearance
+                // anatomy (hot tombstone with its deleting slot / delta /
+                // slab / absent) at the fatal moment.
+                if let Ok(tx) = bincode::deserialize::<
+                    solana_transaction::versioned::VersionedTransaction,
+                >(&capture.tx_bytes)
+                {
+                    let keys: Vec<Pubkey> = tx
+                        .message
+                        .static_account_keys()
+                        .iter()
+                        .map(|key| Pubkey::new_from_array(key.to_bytes()))
+                        .collect();
+                    for key in keys {
+                        writeln!(
+                            out,
+                            "fatal_static_key_probe={key} {}",
+                            self.store.probe(&key)
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
                 for table in &capture.referenced_tables {
                     writeln!(out, "fatal_referenced_table={table}").map_err(|e| e.to_string())?;
                     match self.store.get_with_location(table) {
@@ -3994,6 +4017,27 @@ impl ReplayDriver {
                     .filter(|&index| tx.is_writable(index))
                     .filter_map(|index| tx.static_account_keys().get(index).copied())
                     .collect();
+                // Blocker-3 probe (2026-09-04): a load-error outcome on an
+                // ALT-program tx is the missing-view signature — probe every
+                // writable static key (the fee payer first) through every
+                // tier at this exact moment. A hot tombstone names the slot
+                // that staged the delete; base=absent with no pending write
+                // names a lost create/fund write.
+                if matches!(
+                    outcome,
+                    crate::alt::AltTxAuditOutcome::FeesOnly(_)
+                        | crate::alt::AltTxAuditOutcome::NotProcessed(_)
+                ) {
+                    for key in &writable_static_keys {
+                        tracing::warn!(
+                            slot,
+                            tx_index,
+                            key = %key,
+                            view = %self.store.probe(key),
+                            "missing-view probe on failed ALT-program tx"
+                        );
+                    }
+                }
                 crate::alt::record_alt_program_outcome(
                     slot,
                     tx_index,

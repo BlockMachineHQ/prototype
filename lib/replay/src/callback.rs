@@ -148,7 +148,18 @@ impl TransactionProcessingCallback for StoreCallback {
         // would feed replay a phantom-absent account and silently diverge.
         // Panic; the feed's catch_unwind converts it to a fatal halt.
         let entry =
-            loaded.unwrap_or_else(|e| panic!("fatal store error loading account {pubkey}: {e}"))?;
+            loaded.unwrap_or_else(|e| panic!("fatal store error loading account {pubkey}: {e}"));
+        if crate::overlay::account_traced(pubkey) {
+            match &entry {
+                Some(entry) => tracing::warn!(%pubkey, slot = entry.slot, "TRACE svm load hit"),
+                None => tracing::warn!(
+                    %pubkey,
+                    "TRACE svm load MISS — view: {}",
+                    self.store.probe(pubkey)
+                ),
+            }
+        }
+        let entry = entry?;
         Some((entry.account, entry.slot))
     }
 
