@@ -1,5 +1,25 @@
 # bm — changelog
 
+## 2026-09-04 (session 8, morning)
+
+Findings report: [Blocker-3 account-view-hole analysis, deferred]
+(docs/reports/2026-09-04-alt-view-hole-findings.md). No code changed.
+- **Overnight outcome**: both hosts halted at the SAME slot `444008486`
+  (A1 `ce6960c` after 3h03m at tip; P1 `ebf4c41` mid-catch-up) — the
+  3rd/4th deterministic blocker-3 reproductions; twin ~230 MB artifacts
+  preserved on both hosts; both stores terminal.
+- **Blocker-3 root-cause shape established** (then deferred by operator
+  decision): the missing-ALT fatal is the tail of an `AccountNotFound`
+  cascade on a fee payer that EXISTS on mainnet (RPC-verified) — bm's
+  account view loses live on-chain accounts. Pre-scratch 2026-08-31
+  evidence exonerates the Phase-2 line; tombstone baselines are normal.
+- **Oracle starvation signature corrected**: the fresh A1 leg starved
+  too (~3h onset, pending 6,903 identical on both hosts) — not
+  resume-only; working hypothesis ties it to the same view hole.
+- **Operator direction**: finish speculative replay first (sibling-fed
+  shadow HSF, Tower votable filter, topology-aware eviction; latch
+  removal stays an explicit gate); all hosts authorized meanwhile.
+
 ## 2026-09-03 (session 7)
 
 Full night report: [Phase 2 speculative execution landed]
