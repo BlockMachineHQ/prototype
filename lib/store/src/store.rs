@@ -684,6 +684,12 @@ impl AccountsStore {
         self.delta.tombstones()
     }
 
+    /// True when replay has not written or deleted any account above the
+    /// immutable snapshot base.
+    pub fn delta_is_empty(&self) -> bool {
+        self.delta.is_empty()
+    }
+
     /// Record a reconciled bank-hash mismatch before the feed declares its fatal
     /// halt. Persistence is refused; the retained dirty marker forces a fresh
     /// snapshot on the next start.
@@ -1946,6 +1952,7 @@ mod tests {
     fn commit_slot_writes_and_deletes() {
         let dir = tempdir().unwrap();
         let store = AccountsStore::open(dir.path(), &[]).unwrap();
+        assert!(store.delta_is_empty());
         let owner_a = Pubkey::new_unique();
         let owner_b = Pubkey::new_unique();
         let pk_a = Pubkey::new_unique();
@@ -1977,6 +1984,7 @@ mod tests {
             )
             .unwrap();
 
+        assert!(!store.delta_is_empty());
         assert_eq!(store.bank_slot(), 10);
         assert_eq!(store.len(), 2);
         let view_b = store.get(&pk_b).unwrap().expect("second write");

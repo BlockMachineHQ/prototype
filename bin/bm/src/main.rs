@@ -1568,15 +1568,25 @@ fn init_replay(
         .into());
     }
     let durable_stake_delta = if stakes_cache.is_some() {
-        let owners = [solana_sdk_ids::stake::id(), solana_sdk_ids::vote::id()];
-        let mut live = Vec::new();
-        for owner in owners {
-            live.extend(store.indexed_accounts_by_owner(&owner).map_err(|error| {
-                format!("scan indexed durable stake-cache owner {owner}: {error}")
-            })?);
+        if store.checkpoint_slot().is_none() {
+            if !store.delta_is_empty() {
+                return Err("fresh manifest seed has a non-empty durable account delta".into());
+            }
+            tracing::info!(
+                "fresh store has no durable stake delta; skipping indexed stake/vote account scan"
+            );
+            Some((Vec::new(), Vec::new()))
+        } else {
+            let owners = [solana_sdk_ids::stake::id(), solana_sdk_ids::vote::id()];
+            let mut live = Vec::new();
+            for owner in owners {
+                live.extend(store.indexed_accounts_by_owner(&owner).map_err(|error| {
+                    format!("scan indexed durable stake-cache owner {owner}: {error}")
+                })?);
+            }
+            let tombstones = store.delta_tombstones();
+            Some((live, tombstones))
         }
-        let tombstones = store.delta_tombstones();
-        Some((live, tombstones))
     } else {
         None
     };
