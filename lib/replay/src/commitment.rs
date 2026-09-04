@@ -24,16 +24,19 @@
 //! ## Publication is slot-keyed, after the bank exists
 //!
 //! agave's notification carries only the slot, and `notify_or_defer` publishes
-//! on bank freeze without re-checking the hash. bm's single-fork "frozen bank"
-//! analog is a COMMITTED slot: a crossing becomes externally visible only when
-//! bm has committed that slot (or commits it later, flushing the pending set
-//! in ascending order). bm never publishes `confirmed` for a slot it did not
-//! execute — the commitment is served from bm's own committed chain, exactly
-//! as the reference serves it from its frozen banks.
+//! on bank freeze without re-checking the hash (Phase 4 re-key, 2026-09-04):
+//! a crossing becomes externally visible when bm has FROZEN a bank at that
+//! slot — the canonical executed bank or a speculative sibling version
+//! ([`Self::note_frozen`]). If `(slot, H)` crossed the tally while bm holds a
+//! frozen `(slot, H')`, bm publishes the slot anyway and serves H' — exactly
+//! as the slot-keyed reference would; the exact-hash discipline lives in the
+//! tally, not the freeze gate. Crossings on slots bm never freezes stay
+//! pending (fail-closed). Committing a slot remains a catch-up publication
+//! path ([`Self::note_committed`]) for crossings that latch after the freeze.
 //!
-//! The tracker is session-local RAM state (the design's RAM confirmed chain):
-//! it is not checkpointed. A restart re-seeds visibility at the checkpoint
-//! slot and re-crosses from live votes.
+//! The tracker is session-local RAM state (the design's RAM confirmed chain
+//! input): it is not checkpointed. A restart re-seeds visibility at the
+//! checkpoint slot and re-crosses from live votes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -105,11 +108,18 @@ pub struct CommitmentTracker {
     /// Latched `(slot → crossing hash)`, ascending. The `confirmed`
     /// commitment is the last key.
     confirmed: BTreeMap<Slot, Hash>,
-    /// Crossed but not yet committed; published (removed) when bm commits the
-    /// slot. Kept separately from `confirmed` so `confirmed_slot()` reports
-    /// only VISIBLE confirmations, matching agave's freeze-gated visibility.
+    /// Crossed but not yet frozen-at-slot; published (removed) when bm
+    /// freezes a bank at the slot ([`Self::note_frozen`]) or commits it
+    /// ([`Self::note_committed`], the catch-up flush). Kept separately from
+    /// `confirmed` so `confirmed_slot()` reports only VISIBLE confirmations,
+    /// matching agave's freeze-gated visibility.
     pending: BTreeSet<Slot>,
-    /// bm's committed frontier — the frozen-bank visibility watermark.
+    /// The highest VISIBLE confirmed slot — the monotone max of every
+    /// publication path (freeze-keyed, commit catch-up, and the
+    /// already-committed crossing return). This, not the frontier-clamped
+    /// map range, is the `confirmed` commitment tip.
+    visible_tip: Option<Slot>,
+    /// bm's committed frontier — the catch-up publication watermark.
     committed_frontier: Slot,
     /// Vote-account root aggregation backing the finalized commitment.
     roots: RootAggregation,
@@ -123,6 +133,7 @@ impl CommitmentTracker {
             tallies: HashMap::new(),
             confirmed: BTreeMap::new(),
             pending: BTreeSet::new(),
+            visible_tip: None,
             committed_frontier,
             roots: RootAggregation::default(),
             stake_catalog,
@@ -175,6 +186,7 @@ impl CommitmentTracker {
         if slot <= self.committed_frontier {
             // bm already committed the slot (catch-up: the attesting blocks
             // replayed after it) — the crossing is visible immediately.
+            self.visible_tip = self.visible_tip.max(Some(slot));
             return Some(slot);
         }
         self.pending.insert(slot);
@@ -182,10 +194,27 @@ impl CommitmentTracker {
         None
     }
 
-    /// Record that bm committed `slot` (its frozen-bank analog now exists) and
-    /// return every newly VISIBLE confirmation in ascending order: pending
-    /// crossings at/below the new frontier, plus the slot itself if it had
-    /// crossed. This is `notify_or_defer`'s publication side.
+    /// Record that bm FROZE a bank at `slot` — the canonical executed bank
+    /// or a speculative sibling version — and publish the slot's pending
+    /// crossing if one latched (agave `notify_or_defer`'s freeze-gated
+    /// publication, Phase 4 re-key: slot-keyed, no hash re-check — bm serves
+    /// whatever bank it froze at the slot). Exact-slot: crossings on other
+    /// still-unfrozen slots stay pending even below this one.
+    pub fn note_frozen(&mut self, slot: Slot) -> Vec<Slot> {
+        if self.pending.remove(&slot) {
+            self.visible_tip = self.visible_tip.max(Some(slot));
+            vec![slot]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Record that bm committed `slot` and return every newly VISIBLE
+    /// confirmation in ascending order: the catch-up flush of pending
+    /// crossings at/below the new frontier (a canonical slot normally
+    /// published at its freeze in [`Self::note_frozen`]; this path covers
+    /// crossings that latched after it), plus the slot itself if it had
+    /// crossed.
     pub fn note_committed(&mut self, slot: Slot) -> Vec<Slot> {
         if slot <= self.committed_frontier {
             return Vec::new();
@@ -198,6 +227,9 @@ impl CommitmentTracker {
             }
             self.pending.remove(&first);
             visible.push(first);
+        }
+        for &published in &visible {
+            self.visible_tip = self.visible_tip.max(Some(published));
         }
         self.prune_confirmed();
         visible
@@ -268,12 +300,19 @@ impl CommitmentTracker {
         self.roots.supermajority_root.min(self.committed_frontier)
     }
 
-    /// The highest VISIBLE confirmed slot (crossed AND committed), if any.
+    /// The highest VISIBLE confirmed slot — the monotone publication tip
+    /// (freeze-keyed, so it may lead bm's committed frontier when a
+    /// confirmed slot's bank froze ahead of the latch or only exists as a
+    /// speculative sibling), if any.
     pub fn confirmed_slot(&self) -> Option<Slot> {
-        self.confirmed
-            .range(..=self.committed_frontier)
-            .next_back()
-            .map(|(&slot, _)| slot)
+        self.visible_tip
+    }
+
+    /// Iterate the latched crossings ascending — the confirmed-chain sync's
+    /// pull source (every crossing ever latched, visible or still pending;
+    /// the chain records an entry only once its slot's bank froze).
+    pub fn confirmed_entries(&self) -> impl Iterator<Item = (Slot, Hash)> + '_ {
+        self.confirmed.iter().map(|(&slot, &hash)| (slot, hash))
     }
 
     /// The crossing hash latched for `slot`, if it crossed.
@@ -350,6 +389,65 @@ mod tests {
         assert_eq!(tracker.confirmed_hash(101), Some(h(7)));
         assert_eq!(tracker.note_committed(101), vec![101]);
         assert_eq!(tracker.confirmed_slot(), Some(101));
+    }
+
+    #[test]
+    fn crossing_before_freeze_pends_until_freeze() {
+        // Design acceptance test 5: the >2/3 crossing arrives while no bank
+        // is frozen at the slot; the notification stays pending and becomes
+        // externally visible only when a frozen bank exists there — even a
+        // speculative SIBLING version publishes it (slot-keyed).
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        for i in 0..7u8 {
+            tracker.observe_vote(pk(i), 103, h(3));
+        }
+        assert_eq!(tracker.confirmed_slot(), None);
+        assert_eq!(tracker.pending_len(), 1);
+        // A DIFFERENT version froze at the slot (slot-keyed visibility, no
+        // hash re-check).
+        assert_eq!(tracker.note_frozen(103), vec![103]);
+        assert_eq!(tracker.confirmed_slot(), Some(103));
+        assert_eq!(tracker.pending_len(), 0);
+        // Idempotent: a second freeze notification publishes nothing.
+        assert!(tracker.note_frozen(103).is_empty());
+    }
+
+    #[test]
+    fn freeze_publication_leads_the_committed_frontier() {
+        // Phase 4: the visible confirmed tip may run ahead of bm's
+        // committed frontier when a confirmed slot's bank froze first (or
+        // only exists as a sibling).
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        for i in 0..7u8 {
+            tracker.observe_vote(pk(i), 104, h(4));
+        }
+        assert_eq!(tracker.note_frozen(104), vec![104]);
+        assert_eq!(tracker.confirmed_slot(), Some(104));
+        // The commit catch-up path coexists: committing an earlier pending
+        // slot does not move the tip backwards.
+        for i in 0..7u8 {
+            tracker.observe_vote(pk(i), 102, h(2));
+        }
+        assert_eq!(tracker.note_committed(102), vec![102]);
+        assert_eq!(tracker.confirmed_slot(), Some(104));
+    }
+
+    #[test]
+    fn unfrozen_lower_slot_stays_pending_across_a_higher_freeze() {
+        // Exact-slot publication: freezing slot 104 does not publish a
+        // still-unfrozen crossing at 103 (fail-closed; the reference
+        // defers each slot's notification to that slot's freeze).
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        for i in 0..7u8 {
+            tracker.observe_vote(pk(i), 103, h(3));
+            tracker.observe_vote(pk(i), 104, h(4));
+        }
+        assert_eq!(tracker.pending_len(), 2);
+        assert_eq!(tracker.note_frozen(104), vec![104]);
+        assert_eq!(tracker.pending_len(), 1, "slot 103 stays pending");
+        assert_eq!(tracker.confirmed_slot(), Some(104));
+        // Its own freeze publishes it.
+        assert_eq!(tracker.note_frozen(103), vec![103]);
     }
 
     #[test]

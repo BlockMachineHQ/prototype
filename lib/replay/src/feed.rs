@@ -59,7 +59,9 @@ use crate::metrics::{
     REPLAY_PREPARE_SLOT_NS, REPLAY_PROMOTE_SCRATCH_NS, REPLAY_SANITIZE_VERIFY_NS,
     REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES,
     REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
-    REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, SHADOW_HSF_AGREE,
+    CONFIRMED_CHAIN_LEN, CONFIRMED_CHAIN_TIP, CONFIRMED_CROSS_EPOCH,
+    CONFIRMED_PENDING_ROOT, CONFIRMED_VIOLATION, REPLAY_TRANSACTIONS,
+    REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, SHADOW_HSF_AGREE,
     SHADOW_HSF_BEST_SLOT, SHADOW_HSF_DIVERGE, SHADOW_HSF_TRANSITIONS, SHADOW_PROCESSED_SELECTED,
     SHADOW_PROCESSED_SLOT, SHADOW_SWITCH_PROOFS, SHADOW_SWITCH_REFUSED, SHADOW_VETO_LOCKOUT,
     SHADOW_VETO_RECENT, SHADOW_VETO_THRESHOLD, SHADOW_VETO_VOTED, SPECULATIVE_HASH_AGREE,
@@ -592,6 +594,18 @@ enum ReplayFeedError {
     /// (`BlockError::InvalidEntryHash` / tick errors / sigverify failure).
     #[error("block verification failed for slot {slot}: {reason}")]
     BlockVerify { slot: Slot, reason: &'static str },
+    /// A confirmed-chain lineage break (observer-bank Phase 4): a
+    /// confirmed slot's served bank is outside the exact lineage of its
+    /// neighbors' served banks — >1/3 equivocation or bm holding a wrong
+    /// version at a confirmed slot. Fatal and extraction-poisoned BEFORE
+    /// any store mutation (design acceptance test 9).
+    #[error("confirmed-chain lineage break at slot {slot}: served {served:?} outside previous {previous_slot}'s {previous_served:?}")]
+    ConfirmedViolation {
+        slot: Slot,
+        served: bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey,
+        previous_slot: Slot,
+        previous_served: bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey,
+    },
     #[error(transparent)]
     Transaction(#[from] solana_transaction_error::TransactionError),
     /// An entry's transactions conflict among themselves (a dead block). Fatal,
@@ -978,6 +992,9 @@ fn run(
     let mut shadow =
         crate::shadow::ShadowSelector::new(head_slot, head_hash, driver.epoch_schedule());
     let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
+    // RAM confirmed chain (Phase 4): the tracker's crossings recorded as
+    // bm's frozen banks with pending-root evidence; violation-detected.
+    let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
     seed_fork_ancestry_from_spool(&initial, &driver.fork_graph);
     let (mut dag, async_profiles) = DagState::new();
     let mut stats = FeedStats::new(driver.current_slot(), async_profiles);
@@ -1076,6 +1093,7 @@ fn run(
         &mut observer_forks,
         &mut shadow,
         &mut shadow_tower,
+        &mut confirmed_chain,
         &bridge,
         &exit,
         &tip,
@@ -1267,6 +1285,7 @@ fn run(
                     &mut observer_forks,
                     &mut shadow,
                     &mut shadow_tower,
+                    &mut confirmed_chain,
                     &bridge,
                     &exit,
                     &tip,
@@ -1340,6 +1359,7 @@ fn run(
                     &mut observer_forks,
                     &mut shadow,
                     &mut shadow_tower,
+                    &mut confirmed_chain,
                     &bridge,
                     &exit,
                     &tip,
@@ -1396,6 +1416,7 @@ fn run(
                     &mut observer_forks,
                     &mut shadow,
                     &mut shadow_tower,
+                    &mut confirmed_chain,
                     &bridge,
                     &exit,
                     &tip,
@@ -1454,6 +1475,7 @@ fn run(
                     &mut observer_forks,
                     &mut shadow,
                     &mut shadow_tower,
+                    &mut confirmed_chain,
                     &bridge,
                     &exit,
                     &tip,
@@ -1501,6 +1523,7 @@ fn run(
 
         maybe_log(&mut stats, &slots, driver, &oracle, &fork_choice, &tip);
         observer_forks.emit_metrics();
+        emit_confirmed_chain_metrics(&confirmed_chain, driver.current_slot());
 
         // Wedge check. Reset the warn rate-limiter whenever the frontier advances;
         // otherwise, once it has been still past the timeout with a non-empty
@@ -1637,6 +1660,7 @@ fn fatal_reason(error: &ReplayFeedError) -> &'static str {
         ReplayFeedError::EpochAdvancePanicked { .. } => "epoch_advance_panic",
         ReplayFeedError::MissingCompletedSlot { .. } => "missing_completed_slot",
         ReplayFeedError::BlockVerify { .. } => "block_verify",
+        ReplayFeedError::ConfirmedViolation { .. } => "confirmed_violation",
         ReplayFeedError::Transaction(_) => "transaction",
         ReplayFeedError::Locks(_) => "entry_locks",
         ReplayFeedError::Overlay(_) => "overlay",
@@ -1925,6 +1949,7 @@ fn replay_ready_slots(
     observer_forks: &mut crate::observer::ObserverForks,
     shadow: &mut crate::shadow::ShadowSelector,
     shadow_tower: &mut crate::shadow::ShadowTower,
+    confirmed_chain: &mut crate::confirmed::ConfirmedChain,
     bridge: &Bridge,
     exit: &AtomicBool,
     tip: &AtomicU64,
@@ -1974,10 +1999,13 @@ fn replay_ready_slots(
             NextAction::Wait => {
                 // Dead feed time: the 52% gate is holding the canonical
                 // chain. Execute ONE speculative sibling observer bank
-                // (Phase 2): never promoted, never fatal, fully restored —
-                // evidence for the Phase 3 selector and the false-death
-                // ledger. Bounded (one per Wait visit) and kill-switchable.
-                run_speculative_step(
+                // (Phase 2): never promoted, never fatal for the SIBLING's
+                // own execution, fully restored — evidence for the Phase 3
+                // selector and the false-death ledger. The one fatal case
+                // is the Phase 4 confirmed-chain lineage break the freeze
+                // notification surfaces. Bounded (one per Wait visit) and
+                // kill-switchable.
+                if let Some(violation) = run_speculative_step(
                     window,
                     driver,
                     pool,
@@ -1986,7 +2014,12 @@ fn replay_ready_slots(
                     observer_forks,
                     shadow,
                     shadow_tower,
-                );
+                    commitment,
+                    bridge,
+                    confirmed_chain,
+                ) {
+                    return Err(fatal_confirmed_violation(violation));
+                }
                 return Ok(FeedControl::Continue);
             }
         };
@@ -2070,6 +2103,21 @@ fn replay_ready_slots(
             shadow.vote_views(shadow.best().0).as_ref(),
             shadow_total,
         );
+        // Phase 4: the canonical freeze publishes the slot's pending
+        // crossing and pull-syncs the RAM confirmed chain — BEFORE oracle
+        // reconciliation and the scratch promote, so a lineage break halts
+        // before any store mutation (design acceptance test 9).
+        if let Some(violation) = note_frozen_and_sync(
+            slot,
+            commitment,
+            bridge,
+            confirmed_chain,
+            shadow,
+            driver,
+            observer_forks,
+        ) {
+            return Err(fatal_confirmed_violation(violation));
+        }
 
         let reconcile_start = Instant::now();
         reconcile_oracle(slot, &outcome, oracle, driver, commitment, bridge)?;
@@ -2160,6 +2208,19 @@ fn replay_ready_slots(
         }
         observer_forks.set_protected_tips(tips);
         publish_commit(bridge, slot, parent, &outcome, driver, commitment);
+        // The commit path's catch-up flush (crossings that latched after
+        // the freeze) feeds the chain too.
+        if let Some(violation) = note_frozen_and_sync(
+            slot,
+            commitment,
+            bridge,
+            confirmed_chain,
+            shadow,
+            driver,
+            observer_forks,
+        ) {
+            return Err(fatal_confirmed_violation(violation));
+        }
         stats.profile.housekeeping_ns = stats
             .profile
             .housekeeping_ns
@@ -2176,6 +2237,7 @@ fn replay_ready_slots(
         counter!(REPLAY_HEARTBEAT).increment(1);
         maybe_log(stats, slots, driver, oracle, fork_choice, tip);
         observer_forks.emit_metrics();
+        emit_confirmed_chain_metrics(&confirmed_chain, driver.current_slot());
     }
 }
 
@@ -2227,6 +2289,96 @@ fn shadow_observe(
     shadow.add_replayed_votes(votes)
 }
 
+/// Phase 4 freeze notification + chain sync: publish the slot's pending
+/// crossing (agave `notify_or_defer`'s freeze-gated publication — slot-keyed,
+/// bm serves whatever bank it froze at the slot), then pull-sync the RAM
+/// confirmed chain from the tracker's crossings. Returns the lineage break,
+/// if the sync detected one (fatal before any store mutation).
+#[allow(clippy::too_many_arguments)]
+fn note_frozen_and_sync(
+    slot: Slot,
+    commitment: &Mutex<CommitmentTracker>,
+    bridge: &Bridge,
+    confirmed_chain: &mut crate::confirmed::ConfirmedChain,
+    shadow: &crate::shadow::ShadowSelector,
+    driver: &ReplayDriver,
+    observer_forks: &crate::observer::ObserverForks,
+) -> Option<crate::confirmed::ConfirmedViolation> {
+    let newly_visible = commitment.lock().unwrap().note_frozen(slot);
+    if !newly_visible.is_empty() {
+        publish_cluster_confirmed(bridge, &newly_visible, commitment);
+    }
+    let crossings: Vec<(Slot, Hash)> = {
+        let tracker = commitment.lock().unwrap();
+        tracker.confirmed_entries().collect()
+    };
+    let epoch_schedule = driver.epoch_schedule();
+    let base_epoch = epoch_schedule.get_epoch(driver.current_slot());
+    // Served-bank resolution (slot-keyed visibility): the attested-exact
+    // frozen bank, else bm's canonical chain bank, else the first frozen
+    // sibling version. Unresolved slots stay pending (fail-closed).
+    let resolve = |slot: Slot, attested: Hash| -> Option<bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey> {
+        if shadow.contains((slot, attested)) {
+            return Some((slot, attested));
+        }
+        driver
+            .bank_hash_at(slot)
+            .map(|hash| (slot, hash))
+            .or_else(|| {
+                observer_forks
+                    .frozen_hashes_at(slot)
+                    .first()
+                    .map(|(_root, hash)| (slot, *hash))
+            })
+    };
+    confirmed_chain
+        .sync(
+            crossings.into_iter(),
+            resolve,
+            |candidate, ancestor| shadow.hsf().ancestors(candidate).contains(&ancestor),
+            |slot| driver.bank_hash_at(slot),
+            |slot| epoch_schedule.get_epoch(slot),
+            base_epoch,
+        )
+        .err()
+}
+
+/// Count, log, and shape a confirmed-chain lineage break as the fatal
+/// error (the run loop converts it to `fatal_halt` + checkpoint refusal —
+/// the extraction-poisoning path).
+fn fatal_confirmed_violation(
+    violation: crate::confirmed::ConfirmedViolation,
+) -> ReplayFeedError {
+    counter!(CONFIRMED_VIOLATION).increment(1);
+    tracing::error!(
+        slot = violation.slot,
+        served = ?violation.served,
+        previous_slot = violation.previous_slot,
+        previous_served = ?violation.previous_served,
+        "confirmed-chain lineage break — fatal, extraction poisoned"
+    );
+    ReplayFeedError::ConfirmedViolation {
+        slot: violation.slot,
+        served: violation.served,
+        previous_slot: violation.previous_slot,
+        previous_served: violation.previous_served,
+    }
+}
+
+/// Emit the RAM confirmed-chain metrics; `base` is bm's committed frontier
+/// (the pending-root base until Phase 5 re-keys it to the applied root).
+fn emit_confirmed_chain_metrics(
+    chain: &crate::confirmed::ConfirmedChain,
+    base: Slot,
+) {
+    if let Some(tip) = chain.tip() {
+        gauge!(CONFIRMED_CHAIN_TIP).set(tip as f64);
+    }
+    gauge!(CONFIRMED_CHAIN_LEN).set(chain.len() as f64);
+    gauge!(CONFIRMED_PENDING_ROOT).set(chain.len_above(base) as f64);
+    counter!(CONFIRMED_CROSS_EPOCH).absolute(chain.stats().cross_epoch);
+}
+
 /// Publish the shadow selector's differential metrics (HSF best + Tower
 /// votable-filter state).
 fn emit_shadow_metrics(shadow: &crate::shadow::ShadowSelector, tower: &crate::shadow::ShadowTower) {
@@ -2247,6 +2399,7 @@ fn emit_shadow_metrics(shadow: &crate::shadow::ShadowSelector, tower: &crate::sh
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn run_speculative_step(
     window: &ShredWindow,
     driver: &ReplayDriver,
@@ -2256,10 +2409,13 @@ fn run_speculative_step(
     observer_forks: &mut crate::observer::ObserverForks,
     shadow: &mut crate::shadow::ShadowSelector,
     shadow_tower: &mut crate::shadow::ShadowTower,
-) {
+    commitment: &Mutex<CommitmentTracker>,
+    bridge: &Bridge,
+    confirmed_chain: &mut crate::confirmed::ConfirmedChain,
+) -> Option<crate::confirmed::ConfirmedViolation> {
     use crate::metrics::{SPECULATIVE_EXECUTED, SPECULATIVE_FAILED, SPECULATIVE_SKIPPED};
     if std::env::var_os("BM_SPECULATIVE_EXEC").is_some_and(|v| v == "0") {
-        return;
+        return None;
     }
     let frontier = driver.current_slot();
     let Some((slot, root)) = observer_forks
@@ -2276,16 +2432,16 @@ fn run_speculative_step(
                 .is_none_or(|primary| primary != root)
         })
     else {
-        return;
+        return None;
     };
     // Boundary slots refuse speculation: `advance_epoch` is chain-global.
     if driver.epoch_beyond_support(slot).is_some() {
         counter!(SPECULATIVE_SKIPPED).increment(1);
-        return;
+        return None;
     }
     let Some(snapshot) = driver.begin_speculative() else {
         counter!(SPECULATIVE_SKIPPED).increment(1); // active reward window
-        return;
+        return None;
     };
     // Take the sibling by identity — a sibling take leaves the primary
     // (and head-sharing siblings' head source) intact for the canonical
@@ -2295,13 +2451,13 @@ fn run_speculative_step(
         Ok(_) => {
             driver.end_speculative(snapshot);
             counter!(SPECULATIVE_SKIPPED).increment(1);
-            return;
+            return None;
         }
         Err(error) => {
             driver.end_speculative(snapshot);
             tracing::debug!(slot, %root, %error, "speculative take failed");
             counter!(SPECULATIVE_SKIPPED).increment(1);
-            return;
+            return None;
         }
     };
     let started = Instant::now();
@@ -2355,6 +2511,21 @@ fn run_speculative_step(
                     total,
                 );
                 emit_shadow_metrics(shadow, shadow_tower);
+                // Phase 4: the sibling's freeze is a freeze notification
+                // too — slot-keyed visibility publishes a crossing on bm's
+                // sibling bank even before the canonical chain reaches the
+                // slot. A lineage break from the sync is the one fatal
+                // sibling outcome (confirmed-state evidence, not the
+                // sibling's execution).
+                let violation = note_frozen_and_sync(
+                    slot,
+                    commitment,
+                    bridge,
+                    confirmed_chain,
+                    shadow,
+                    driver,
+                    observer_forks,
+                );
                 tracing::info!(
                     slot,
                     %root,
@@ -2364,6 +2535,7 @@ fn run_speculative_step(
                     entries = outcome.entry_count,
                     "speculative sibling bank frozen"
                 );
+                return violation;
             }
         }
         Ok(Err(error)) => {
@@ -2377,6 +2549,7 @@ fn run_speculative_step(
             tracing::warn!(slot, %root, "speculative sibling bank died: panic");
         }
     }
+    None
 }
 
 /// Choose the next slot to commit from the frontier `parent`: the duplicate-

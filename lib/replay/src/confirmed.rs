@@ -1,0 +1,422 @@
+//! RAM confirmed chain + pending-root evidence (observer-bank design
+//! Phase 4, `docs/design/agave-observer-bank-parity.md`).
+//!
+//! The [`CommitmentTracker`](crate::commitment::CommitmentTracker) latches
+//! every >2/3 exact-hash crossing; this structure turns those crossings
+//! into the ancestry-linked chain of banks bm actually holds — the chain
+//! Phase 5's root application will retire against the durable delta. No
+//! durable effect: the chain is session-local RAM bookkeeping over frozen
+//! observer banks.
+//!
+//! Per the operator-accepted slot-keyed visibility: a crossing on
+//! `(slot, H)` records bm's SERVED bank at that slot (`H'` when bm froze a
+//! different version) alongside the tally's attested hash — the evidence
+//! pairing that distinguishes "the cluster confirmed a version bm never
+//! froze" from a genuine confirmed-to-confirmed fork flip.
+//!
+//! Violation contract (design acceptance test 9): every recorded entry's
+//! served bank must be in the exact lineage of its neighbors' served
+//! banks — a new higher slot descends from the previous tip; a late
+//! lower slot (its bank froze after a higher entry recorded) must be an
+//! ancestor of the current tip. A break means either >1/3 equivocation
+//! (protocol safety violation) or bm holding a wrong version at a
+//! confirmed slot — both are terminal under the fail-stop contract; the
+//! caller halts fatally and the extraction is poisoned (no checkpoint)
+//! before any store mutation.
+
+use std::collections::BTreeMap;
+
+use bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey;
+use solana_clock::{Epoch, Slot};
+use solana_hash::Hash;
+
+/// Recorded chain entries retained (matches the tracker's
+/// `CONFIRMED_RETENTION`; exceeding it is liveness evidence, never
+/// safety — the applied root retires entries in Phase 5).
+const CHAIN_RETENTION: usize = 8192;
+
+/// One confirmed slot's pending-root evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfirmedEntry {
+    pub slot: Slot,
+    /// bm's frozen bank served as confirmed at this slot (may differ from
+    /// `attested` under slot-keyed visibility).
+    pub served: SlotHashKey,
+    /// The tally's exact-hash crossing hash.
+    pub attested: Hash,
+    /// bm's canonical computed hash for the slot, if the canonical chain
+    /// reached it (`None` while only a speculative sibling froze there).
+    pub canonical_computed: Option<Hash>,
+}
+
+/// A detected confirmed-chain lineage break (fatal evidence).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfirmedViolation {
+    pub slot: Slot,
+    pub served: SlotHashKey,
+    pub previous_slot: Slot,
+    pub previous_served: SlotHashKey,
+}
+
+/// Synchronous counters surfaced as metrics by the feed.
+#[derive(Default, Clone, Copy)]
+pub struct ConfirmedChainStats {
+    /// Entries evicted by the retention bound (liveness evidence).
+    pub evicted: u64,
+    /// Entries recorded in an epoch ahead of the session base — the
+    /// unrooted confirmed chain crossing an epoch boundary (operator
+    /// decision 2026-09-04: speculation refuses boundary slots, so this
+    /// surfaces as a bounded processed/confirmed stall, attributed loudly).
+    pub cross_epoch: u64,
+}
+
+#[derive(Default)]
+pub struct ConfirmedChain {
+    entries: BTreeMap<Slot, ConfirmedEntry>,
+    stats: ConfirmedChainStats,
+}
+
+impl ConfirmedChain {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pull-sync from the tracker's latched crossings (ascending): record
+    /// every newly resolvable slot, skipping (not failing) crossings whose
+    /// slot has no frozen bank yet — they record at a later sync when the
+    /// freeze lands (a late lower slot then checks as an ANCESTOR of the
+    /// current tip, not a descendant). `ancestry_contains(candidate,
+    /// ancestor)` answers exact lineage; `canonical_of(slot)` supplies the
+    /// canonical-hash evidence field.
+    pub fn sync<R, A, C, E>(
+        &mut self,
+        crossings: impl Iterator<Item = (Slot, Hash)>,
+        resolve_served: R,
+        ancestry_contains: A,
+        canonical_of: C,
+        epoch_of: E,
+        base_epoch: Epoch,
+    ) -> Result<(), ConfirmedViolation>
+    where
+        R: Fn(Slot, Hash) -> Option<SlotHashKey>,
+        A: Fn(SlotHashKey, SlotHashKey) -> bool,
+        C: Fn(Slot) -> Option<Hash>,
+        E: Fn(Slot) -> Epoch,
+    {
+        for (slot, attested) in crossings {
+            if self.entries.contains_key(&slot) {
+                continue;
+            }
+            let Some(served) = resolve_served(slot, attested) else {
+                // No frozen bank at this slot yet — the crossing stays
+                // pending; a later sync retries.
+                continue;
+            };
+            if let Some((previous_slot, previous_served)) = self.tip_evidence() {
+                let consistent = if slot > previous_slot {
+                    // The new entry extends the chain: it descends from
+                    // the previous tip.
+                    ancestry_contains(served, previous_served)
+                } else {
+                    // A late lower slot: its bank froze after the tip
+                    // recorded, so the tip must descend from IT.
+                    slot < previous_slot && ancestry_contains(previous_served, served)
+                };
+                if !consistent {
+                    return Err(ConfirmedViolation {
+                        slot,
+                        served,
+                        previous_slot,
+                        previous_served,
+                    });
+                }
+            }
+            let entry = ConfirmedEntry {
+                slot,
+                served,
+                attested,
+                canonical_computed: canonical_of(slot),
+            };
+            if epoch_of(slot) != base_epoch {
+                self.stats.cross_epoch += 1;
+            }
+            self.entries.insert(slot, entry);
+            self.enforce_retention();
+        }
+        Ok(())
+    }
+
+    fn tip_evidence(&self) -> Option<(Slot, SlotHashKey)> {
+        self.entries
+            .iter()
+            .next_back()
+            .map(|(&slot, entry)| (slot, entry.served))
+    }
+
+    fn enforce_retention(&mut self) {
+        while self.entries.len() > CHAIN_RETENTION {
+            let oldest = *self.entries.keys().next().expect("chain exceeds retention");
+            self.entries.remove(&oldest);
+            self.stats.evicted += 1;
+        }
+    }
+
+    /// The highest recorded slot (the chain tip; crossings above it may
+    /// still be pending their freeze).
+    pub fn tip(&self) -> Option<Slot> {
+        self.entries.keys().next_back().copied()
+    }
+
+    /// Entries recorded above `base` (bm's committed frontier until Phase 5
+    /// re-keys it to the applied root) — the pending-root evidence count.
+    pub fn len_above(&self, base: Slot) -> usize {
+        self.entries.range((base + 1)..).count()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn get(&self, slot: Slot) -> Option<&ConfirmedEntry> {
+        self.entries.get(&slot)
+    }
+
+    pub fn stats(&self) -> &ConfirmedChainStats {
+        &self.stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A fake fork: keys are `(slot, version)` with version 0 the
+    /// canonical line; a version's banks share its hash so lineage is
+    /// "same version, higher slot descends".
+    #[derive(Default)]
+    struct Fork {
+        frozen: HashMap<Slot, Vec<Hash>>,
+    }
+
+    impl Fork {
+        fn freeze(&mut self, slot: Slot, version: u8) {
+            self.frozen
+                .entry(slot)
+                .or_default()
+                .push(Fork::key(slot, version).1);
+        }
+
+        fn key(slot: Slot, version: u8) -> SlotHashKey {
+            (slot, Hash::new_from_array([version; 32]))
+        }
+
+        /// The feed's resolution order: attested-exact, then the canonical
+        /// (version-0) freeze, then the first frozen version.
+        fn resolve(&self, slot: Slot, attested: Hash) -> Option<SlotHashKey> {
+            if self.frozen.get(&slot)?.contains(&attested) {
+                return Some((slot, attested));
+            }
+            if self.frozen.get(&slot)?.contains(&Fork::key(slot, 0).1) {
+                return Some(Fork::key(slot, 0));
+            }
+            self.frozen.get(&slot).map(|hashes| (slot, hashes[0]))
+        }
+
+        /// Exact lineage: `(s, v)` descends from `(s', v')` iff same
+        /// version and s >= s'.
+        fn ancestry(candidate: SlotHashKey, ancestor: SlotHashKey) -> bool {
+            candidate.0 >= ancestor.0 && candidate.1 == ancestor.1
+        }
+    }
+
+    fn epoch_of(_slot: Slot) -> Epoch {
+        0
+    }
+
+    #[test]
+    fn records_ascending_and_reports_tip() {
+        let mut fork = Fork::default();
+        fork.freeze(3, 0);
+        fork.freeze(5, 0);
+        let mut chain = ConfirmedChain::new();
+        chain
+            .sync(
+                [(3, Hash::new_unique()), (5, Hash::new_unique())].into_iter(),
+                |slot, attested| fork.resolve(slot, attested),
+                Fork::ancestry,
+                |slot| (slot == 3 || slot == 5).then_some(Fork::key(slot, 0).1),
+                epoch_of,
+                0,
+            )
+            .unwrap();
+        assert_eq!(chain.tip(), Some(5));
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain.get(3).map(|e| e.served), Some(Fork::key(3, 0)));
+        assert_eq!(
+            chain.get(5).map(|e| e.canonical_computed),
+            Some(Some(Fork::key(5, 0).1))
+        );
+    }
+
+    #[test]
+    fn attested_differs_from_served_under_slot_keyed_visibility() {
+        // Design acceptance test 6: `(slot, H)` crossed while bm holds
+        // `(slot, H')` — the entry records both; slot-keyed, no rejection.
+        let mut fork = Fork::default();
+        fork.freeze(4, 0);
+        let attested = Hash::new_unique();
+        let mut chain = ConfirmedChain::new();
+        chain
+            .sync(
+                [(4, attested)].into_iter(),
+                |slot, attested| fork.resolve(slot, attested),
+                Fork::ancestry,
+                |_| None,
+                epoch_of,
+                0,
+            )
+            .unwrap();
+        let entry = chain.get(4).unwrap();
+        assert_eq!(entry.served, Fork::key(4, 0));
+        assert_eq!(entry.attested, attested);
+        assert_eq!(entry.canonical_computed, None);
+    }
+
+    #[test]
+    fn second_confirmed_outside_the_chain_lineage_is_fatal() {
+        // Design acceptance test 9: slot 6's served bank (a divergent
+        // version line) does not descend from the previous tip's version.
+        let mut fork = Fork::default();
+        fork.freeze(3, 0);
+        fork.freeze(6, 1);
+        let mut chain = ConfirmedChain::new();
+        chain
+            .sync(
+                [(3, Hash::new_unique())].into_iter(),
+                |slot, attested| fork.resolve(slot, attested),
+                Fork::ancestry,
+                |_| None,
+                epoch_of,
+                0,
+            )
+            .unwrap();
+        let violation = chain
+            .sync(
+                [(6, Hash::new_unique())].into_iter(),
+                |slot, attested| fork.resolve(slot, attested),
+                Fork::ancestry,
+                |_| None,
+                epoch_of,
+                0,
+            )
+            .unwrap_err();
+        assert_eq!(violation.slot, 6);
+        assert_eq!(violation.previous_slot, 3);
+        assert_eq!(chain.len(), 1, "the violating entry is not recorded");
+    }
+
+    #[test]
+    fn unresolved_crossings_wait_for_their_freeze() {
+        let mut fork = Fork::default();
+        fork.freeze(4, 0); // slot 3 has not frozen yet
+        let mut chain = ConfirmedChain::new();
+        chain
+            .sync(
+                [(3, Hash::new_unique()), (4, Hash::new_unique())].into_iter(),
+                |slot, attested| fork.resolve(slot, attested),
+                Fork::ancestry,
+                |_| None,
+                epoch_of,
+                0,
+            )
+            .unwrap();
+        assert_eq!(chain.tip(), Some(4));
+        assert_eq!(chain.len(), 1, "slot 3's crossing stays pending");
+        // Slot 3's bank freezes late (a sibling version on the same
+        // version-0 line is impossible this way, so freeze it as version
+        // 0): the late lower entry must be an ANCESTOR of the tip.
+        fork.freeze(3, 0);
+        chain
+            .sync(
+                [(3, Hash::new_unique())].into_iter(),
+                |slot, attested| fork.resolve(slot, attested),
+                Fork::ancestry,
+                |_| None,
+                epoch_of,
+                0,
+            )
+            .unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain.tip(), Some(4), "the tip is unchanged by the late lower entry");
+    }
+
+    #[test]
+    fn late_lower_entry_on_a_divergent_version_is_fatal() {
+        // The late freeze at slot 3 is a DIFFERENT version than the tip's
+        // line: the tip does not descend from it — the same test-9
+        // contract in the out-of-order direction.
+        let mut fork = Fork::default();
+        fork.freeze(4, 0);
+        let mut chain = ConfirmedChain::new();
+        chain
+            .sync([(4, Hash::new_unique())].into_iter(), |slot, attested| {
+                fork.resolve(slot, attested)
+            }, Fork::ancestry, |_| None, epoch_of, 0)
+            .unwrap();
+        fork.freeze(3, 1);
+        let violation = chain
+            .sync([(3, Hash::new_unique())].into_iter(), |slot, attested| {
+                fork.resolve(slot, attested)
+            }, Fork::ancestry, |_| None, epoch_of, 0)
+            .unwrap_err();
+        assert_eq!(violation.slot, 3);
+        assert_eq!(violation.previous_slot, 4);
+    }
+
+    #[test]
+    fn retention_bound_evicts_oldest_with_evidence() {
+        let mut fork = Fork::default();
+        for slot in 0..CHAIN_RETENTION as Slot + 8 {
+            fork.freeze(slot, 0);
+        }
+        let mut chain = ConfirmedChain::new();
+        let crossings: Vec<(Slot, Hash)> = (0..CHAIN_RETENTION as Slot + 8)
+            .map(|s| (s, Hash::new_unique()))
+            .collect();
+        chain
+            .sync(
+                crossings.into_iter(),
+                |slot, attested| fork.resolve(slot, attested),
+                Fork::ancestry,
+                |_| None,
+                epoch_of,
+                0,
+            )
+            .unwrap();
+        assert_eq!(chain.len(), CHAIN_RETENTION);
+        assert_eq!(chain.stats().evicted, 8);
+        assert_eq!(chain.tip(), Some(CHAIN_RETENTION as Slot + 7));
+    }
+
+    #[test]
+    fn cross_epoch_entries_count_loudly() {
+        let mut fork = Fork::default();
+        fork.freeze(90, 0);
+        fork.freeze(105, 0);
+        let mut chain = ConfirmedChain::new();
+        let epochs = |slot: Slot| if slot >= 100 { 1u64 } else { 0u64 };
+        chain
+            .sync(
+                [(90, Hash::new_unique()), (105, Hash::new_unique())].into_iter(),
+                |slot, attested| fork.resolve(slot, attested),
+                Fork::ancestry,
+                |_| None,
+                epochs,
+                0,
+            )
+            .unwrap();
+        assert_eq!(chain.stats().cross_epoch, 1);
+        assert_eq!(chain.len_above(100), 1, "the unrooted entry above the base");
+    }
+}

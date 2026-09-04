@@ -129,6 +129,13 @@ pub const CLUSTER_CONFIRMED_LAG_SLOTS: &str = "bm_replay_cluster_confirmed_lag_s
 pub const CLUSTER_FINALIZED_TIP: &str = "bm_replay_cluster_finalized_tip";
 pub const CLUSTER_FINALIZED_LAG_SLOTS: &str = "bm_replay_cluster_finalized_lag_slots";
 
+// ---- RAM confirmed chain (observer-bank Phase 4) ----
+pub const CONFIRMED_CHAIN_TIP: &str = "bm_replay_confirmed_chain_tip";
+pub const CONFIRMED_CHAIN_LEN: &str = "bm_replay_confirmed_chain_len";
+pub const CONFIRMED_PENDING_ROOT: &str = "bm_replay_confirmed_pending_root";
+pub const CONFIRMED_CROSS_EPOCH: &str = "bm_replay_confirmed_cross_epoch_total";
+pub const CONFIRMED_VIOLATION: &str = "bm_replay_confirmed_violation_total";
+
 // ---- epoch boundary (feature transitions) ----
 /// Core-BPF migration/upgrade failures at an epoch boundary. agave
 /// warns-and-continues on these (bank.rs:5726-5730, 5748-5752, 5677-5681,
@@ -465,7 +472,7 @@ pub fn describe() {
     );
     describe_gauge!(
         CLUSTER_CONFIRMED_PENDING,
-        "Exact-hash >2/3 crossings awaiting their slot's commit"
+        "Exact-hash >2/3 crossings awaiting their slot's freeze (Phase 4 re-key; published when a bank freezes at the slot)"
     );
     describe_gauge!(
         CLUSTER_CONFIRMED_LAG_SLOTS,
@@ -478,6 +485,26 @@ pub fn describe() {
     describe_gauge!(
         CLUSTER_FINALIZED_LAG_SLOTS,
         "Committed frontier minus cluster-finalized tip"
+    );
+    describe_gauge!(
+        CONFIRMED_CHAIN_TIP,
+        "RAM confirmed chain: highest recorded confirmed slot with a frozen bm bank (pending-root evidence tip)"
+    );
+    describe_gauge!(
+        CONFIRMED_CHAIN_LEN,
+        "RAM confirmed chain: recorded entries (bounded at 8192; the applied root retires them in Phase 5)"
+    );
+    describe_gauge!(
+        CONFIRMED_PENDING_ROOT,
+        "RAM confirmed chain: entries above the committed frontier — confirmed banks awaiting root application"
+    );
+    describe_counter!(
+        CONFIRMED_CROSS_EPOCH,
+        "Confirmed entries in an epoch ahead of the session base — the unrooted confirmed chain crossing an epoch boundary (speculation refuses boundary slots: expect a bounded processed/confirmed stall at each crossing)"
+    );
+    describe_counter!(
+        CONFIRMED_VIOLATION,
+        "Confirmed-chain lineage breaks (fatal, extraction poisoned): a confirmed bank outside the chain's exact lineage"
     );
     describe_gauge!(
         FORKCHOICE_TRACKED_SLOTS,
