@@ -2197,15 +2197,16 @@ pub fn publish_cluster_confirmed(
 /// the default no-plugin configuration pays nothing per slot; a subscriber
 /// that arrives mid-slot simply sees its first batch one commit later.
 fn publish_account_updates(bridge: &Bridge, slot: Slot, driver: &ReplayDriver) {
-    if bridge.accounts_hub.subscriber_count() == 0 {
-        return;
-    }
-    // Root application consumes the stash at root cadence; an
-    // un-subscribed run skips nothing durable (the stash entry stays and
-    // is simply dropped with the RAM layer at retirement).
+    // ALWAYS take the stash entry (the 2026-09-05 A1 OOMs: the early
+    // subscriber gate left per-slot write-sets accumulating forever —
+    // ~1-16 MB × thousands of catch-up slots of anonymous memory; the
+    // take is the drain, subscribers only gate the publish).
     let Some(stashed) = driver.take_slot_write_delta(slot) else {
         return;
     };
+    if bridge.accounts_hub.subscriber_count() == 0 {
+        return;
+    }
     let mut updates = bridge_account_updates(stashed);
     bridge.publish_account_updates(slot, &mut updates);
 }
