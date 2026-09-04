@@ -451,7 +451,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     assert!(
         bridge
             .install_accounts(Arc::new(OverlayAccountReader {
-                store: Arc::clone(&overlay_store),
+                store: overlay_store.read_handle(),
             }))
             .is_ok(),
         "the bridge account reader is installed exactly once, at startup"
@@ -893,7 +893,10 @@ fn may_persist_shutdown(
 /// Reads take only the overlay's shard/hot locks (never
 /// driver/fork-choice), same as SVM loads.
 struct OverlayAccountReader {
-    store: Arc<bm_replay::OverlayStore>,
+    /// Sender-free read handle: holding the store itself would keep the
+    /// flush worker's channel open past its join (the 2026-09-04 A1
+    /// shutdown hang).
+    store: bm_replay::OverlayReader,
 }
 
 impl bm_bridge::AccountReader for OverlayAccountReader {

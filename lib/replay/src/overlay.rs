@@ -174,6 +174,66 @@ struct HotState {
     entries: HashMap<Pubkey, HotEntry>,
 }
 
+/// Sender-free overlay reader (see [`OverlayStore::read_handle`]).
+pub struct OverlayReader {
+    inner: Arc<OverlayInner>,
+}
+
+impl OverlayInner {
+    fn get_with_location_impl(
+        &self,
+        pubkey: &Pubkey,
+    ) -> StoreResult<(Option<OverlayAccount>, OverlayAccountLocation)> {
+        if let Some(entry) = self
+            .writes
+            .read()
+            .unwrap()
+            .entries
+            .get(pubkey)
+            .cloned()
+        {
+            self.read_stats.get_hot.fetch_add(1, Ordering::Relaxed);
+            return Ok(match entry {
+                HotEntry::Account(account) => (Some(account), OverlayAccountLocation::Hot),
+                HotEntry::Deleted { .. } => (None, OverlayAccountLocation::HotTombstone),
+            });
+        }
+        self.read_stats.get_base.fetch_add(1, Ordering::Relaxed);
+        if let Some(cache) = &self.read_cache {
+            if let Some((account, slot)) = cache.load(pubkey) {
+                return Ok((
+                    Some(OverlayAccount { account, slot }),
+                    OverlayAccountLocation::ReadCache,
+                ));
+            }
+            return self
+                .base
+                .get_with_location(pubkey)
+                .map(|(view, location)| {
+                    let overlay = view.map(|view| {
+                        let overlay = account_from_view(view);
+                        cache.store(*pubkey, overlay.account.clone(), overlay.slot);
+                        overlay
+                    });
+                    (overlay, overlay_location(location))
+                });
+        }
+        self.base
+            .get_with_location(pubkey)
+            .map(|(view, location)| {
+                let overlay =
+                    view.map(|view| account_from_view(view));
+                (overlay, overlay_location(location))
+            })
+    }
+}
+
+impl OverlayReader {
+    pub fn get(&self, pubkey: &Pubkey) -> StoreResult<Option<OverlayAccount>> {
+        self.inner.get_with_location_impl(pubkey).map(|(account, _)| account)
+    }
+}
+
 impl OverlayStore {
     /// `read_cache_bytes` is the W2 base read-cache byte budget; `0` disables it.
     pub fn spawn(base: Arc<AccountsStore>, read_cache_bytes: usize) -> (Self, OverlayFlushWorker) {
@@ -209,61 +269,26 @@ impl OverlayStore {
         self.get_with_location(pubkey).map(|(account, _)| account)
     }
 
+    /// A sender-free read handle over the same shared state (hot tier →
+    /// read cache → durable base) for long-lived consumers whose lifetime
+    /// outlives the flush worker's join — the worker exits when every
+    /// `flush_tx` clone drops, so such consumers must NOT hold the store
+    /// itself (the 2026-09-04 A1 shutdown hang: the bridge's account
+    /// reader held `Arc<OverlayStore>`, keeping the sender alive and
+    /// deadlocking the join).
+    pub fn read_handle(&self) -> OverlayReader {
+        OverlayReader {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
     /// Source-aware read used by fatal-path diagnostics. Normal callers should
     /// use `get` and avoid coupling replay behavior to storage layout.
     pub fn get_with_location(
         &self,
         pubkey: &Pubkey,
     ) -> StoreResult<(Option<OverlayAccount>, OverlayAccountLocation)> {
-        if let Some(entry) = self
-            .inner
-            .writes
-            .read()
-            .unwrap()
-            .entries
-            .get(pubkey)
-            .cloned()
-        {
-            self.inner
-                .read_stats
-                .get_hot
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(match entry {
-                HotEntry::Account(account) => (Some(account), OverlayAccountLocation::Hot),
-                HotEntry::Deleted { .. } => (None, OverlayAccountLocation::HotTombstone),
-            });
-        }
-        self.inner
-            .read_stats
-            .get_base
-            .fetch_add(1, Ordering::Relaxed);
-        // W2: serve a hot account read by many txs from the cache (Arc-clone, no
-        // mmap base read + re-parse). The cache retains the account's actual
-        // modification slot alongside its bytes.
-        if let Some(cache) = &self.inner.read_cache {
-            if let Some((account, slot)) = cache.load(pubkey) {
-                return Ok((
-                    Some(OverlayAccount { account, slot }),
-                    OverlayAccountLocation::ReadCache,
-                ));
-            }
-            return self
-                .inner
-                .base
-                .get_with_location(pubkey)
-                .map(|(view, location)| {
-                    let overlay = view.map(|view| {
-                        let overlay = account_from_view(view);
-                        cache.store(*pubkey, overlay.account.clone(), overlay.slot);
-                        overlay
-                    });
-                    (overlay, overlay_location(location))
-                });
-        }
-        self.inner
-            .base
-            .get_with_location(pubkey)
-            .map(|(view, location)| (view.map(account_from_view), overlay_location(location)))
+        self.inner.get_with_location_impl(pubkey)
     }
 
     /// Every account currently resolvable through the overlay whose owner is one

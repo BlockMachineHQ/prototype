@@ -71,7 +71,7 @@ pub use feed::{
     FeedExit, ReplayHarness, forward_prefilter_max, publish_cluster_confirmed,
     publish_cluster_finalized, publish_confirmed, spawn_feed, spawn_spool_collector,
 };
-pub use overlay::{OverlayAccount, OverlayError, OverlayFlushWorker, OverlayStore};
+pub use overlay::{OverlayAccount, OverlayError, OverlayFlushWorker, OverlayReader, OverlayStore};
 pub use stakes::{
     CHECKPOINT_SECTION as STAKES_CHECKPOINT_SECTION, ReplayStakesCache, ReplayStakesError,
     ReplayStakesSeed,
