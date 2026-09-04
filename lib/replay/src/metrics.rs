@@ -46,6 +46,13 @@ pub const SHADOW_HSF_BEST_SLOT: &str = "bm_replay_shadow_hsf_best_slot";
 pub const SHADOW_HSF_TRANSITIONS: &str = "bm_replay_shadow_hsf_transitions_total";
 pub const SHADOW_HSF_AGREE: &str = "bm_replay_shadow_hsf_agree_total";
 pub const SHADOW_HSF_DIVERGE: &str = "bm_replay_shadow_hsf_diverge_total";
+pub const SHADOW_PROCESSED_SLOT: &str = "bm_replay_shadow_processed_slot";
+pub const SHADOW_PROCESSED_SELECTED: &str = "bm_replay_shadow_processed_selected_total";
+pub const SHADOW_VETO_RECENT: &str = "bm_replay_shadow_veto_recent_total";
+pub const SHADOW_VETO_VOTED: &str = "bm_replay_shadow_veto_voted_total";
+pub const SHADOW_VETO_LOCKOUT: &str = "bm_replay_shadow_veto_lockout_total";
+pub const SHADOW_VETO_THRESHOLD: &str = "bm_replay_shadow_veto_threshold_total";
+pub const SHADOW_SWITCH_REFUSED: &str = "bm_replay_shadow_switch_refused_total";
 pub const REPLAY_COST_ADMISSION_REJECTED: &str = "bm_replay_cost_admission_rejected_total";
 pub const REPLAY_COST_ACTUAL_REJECTED: &str = "bm_replay_cost_actual_rejected_total";
 pub const REPLAY_BUFFERED_DROPPED: &str = "bm_replay_buffered_dropped_total";
@@ -289,6 +296,34 @@ pub fn describe() {
     describe_counter!(
         SHADOW_HSF_DIVERGE,
         "Differential samples where the shadow HSF best differs from the latch frontier (the Tower filter's input, not a defect)"
+    );
+    describe_gauge!(
+        SHADOW_PROCESSED_SLOT,
+        "The shadow Tower's last-voted (votable) slot — the would-be processed bank; never consumed"
+    );
+    describe_counter!(
+        SHADOW_PROCESSED_SELECTED,
+        "Shadow Tower selections passed (votable candidates voted by the session-local tower)"
+    );
+    describe_counter!(
+        SHADOW_VETO_RECENT,
+        "Shadow Tower recent-check vetoes (candidate not newer than the last vote/root)"
+    );
+    describe_counter!(
+        SHADOW_VETO_VOTED,
+        "Shadow Tower has-voted vetoes (candidate already in the tower)"
+    );
+    describe_counter!(
+        SHADOW_VETO_LOCKOUT,
+        "Shadow Tower lockout vetoes (an ancestor is in the tower's lockout window)"
+    );
+    describe_counter!(
+        SHADOW_VETO_THRESHOLD,
+        "Shadow Tower vote-threshold vetoes (FailedThreshold decisions)"
+    );
+    describe_counter!(
+        SHADOW_SWITCH_REFUSED,
+        "Shadow Tower branch switches refused without switch-proof evidence (documented parity cut; conservative)"
     );
     describe_counter!(
         REPLAY_COST_ADMISSION_REJECTED,

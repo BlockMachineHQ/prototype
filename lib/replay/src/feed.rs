@@ -60,8 +60,10 @@ use crate::metrics::{
     REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES,
     REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
     REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, SHADOW_HSF_AGREE,
-    SHADOW_HSF_BEST_SLOT, SHADOW_HSF_DIVERGE, SHADOW_HSF_TRANSITIONS, SPECULATIVE_HASH_AGREE,
-    SPECULATIVE_HASH_DISAGREE, STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
+    SHADOW_HSF_BEST_SLOT, SHADOW_HSF_DIVERGE, SHADOW_HSF_TRANSITIONS, SHADOW_PROCESSED_SELECTED,
+    SHADOW_PROCESSED_SLOT, SHADOW_SWITCH_REFUSED, SHADOW_VETO_LOCKOUT, SHADOW_VETO_RECENT,
+    SHADOW_VETO_THRESHOLD, SHADOW_VETO_VOTED, SPECULATIVE_HASH_AGREE, SPECULATIVE_HASH_DISAGREE,
+    STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -972,6 +974,7 @@ fn run(
     let (head_slot, head_hash) = driver.chain_head();
     let mut shadow =
         crate::shadow::ShadowSelector::new(head_slot, head_hash, driver.epoch_schedule());
+    let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
     seed_fork_ancestry_from_spool(&initial, &driver.fork_graph);
     let (mut dag, async_profiles) = DagState::new();
     let mut stats = FeedStats::new(driver.current_slot(), async_profiles);
@@ -1069,6 +1072,7 @@ fn run(
         &mut dag,
         &mut observer_forks,
         &mut shadow,
+        &mut shadow_tower,
         &bridge,
         &exit,
         &tip,
@@ -1246,6 +1250,7 @@ fn run(
                     &mut dag,
                     &mut observer_forks,
                     &mut shadow,
+                    &mut shadow_tower,
                     &bridge,
                     &exit,
                     &tip,
@@ -1318,6 +1323,7 @@ fn run(
                     &mut dag,
                     &mut observer_forks,
                     &mut shadow,
+                    &mut shadow_tower,
                     &bridge,
                     &exit,
                     &tip,
@@ -1373,6 +1379,7 @@ fn run(
                     &mut dag,
                     &mut observer_forks,
                     &mut shadow,
+                    &mut shadow_tower,
                     &bridge,
                     &exit,
                     &tip,
@@ -1430,6 +1437,7 @@ fn run(
                     &mut dag,
                     &mut observer_forks,
                     &mut shadow,
+                    &mut shadow_tower,
                     &bridge,
                     &exit,
                     &tip,
@@ -1900,6 +1908,7 @@ fn replay_ready_slots(
     dag: &mut DagState,
     observer_forks: &mut crate::observer::ObserverForks,
     shadow: &mut crate::shadow::ShadowSelector,
+    shadow_tower: &mut crate::shadow::ShadowTower,
     bridge: &Bridge,
     exit: &AtomicBool,
     tip: &AtomicU64,
@@ -1959,6 +1968,8 @@ fn replay_ready_slots(
                     exec_pool,
                     exec_threads,
                     observer_forks,
+                    shadow,
+                    shadow_tower,
                 );
                 return Ok(FeedControl::Continue);
             }
@@ -2025,30 +2036,14 @@ fn replay_ready_slots(
         // the tree, and its successfully replayed votes — the design's ONLY
         // HSF input — weight the subtrees. Epoch stakes extend lazily from
         // the driver's catalog for the voted epochs.
-        if let Some(parent_hash) = driver.bank_hash_at(parent) {
-            shadow.on_frozen_bank(slot, outcome.computed_hash, (parent, parent_hash));
-        } else {
-            tracing::warn!(
-                slot,
-                parent,
-                "shadow selector: parent hash absent from the chain; bank not inserted"
-            );
-        }
-        {
-            let catalog = driver.epoch_stake_catalog();
-            let mut seen_epochs = std::collections::HashSet::new();
-            for &(_, voted_slot, _) in &outcome.votes {
-                let epoch = driver.epoch_schedule().get_epoch(voted_slot);
-                if seen_epochs.insert(epoch) {
-                    shadow.ensure_epoch(epoch, |e| {
-                        catalog
-                            .get(e)
-                            .map(|ctx| (ctx.stakes().as_ref().clone(), ctx.total_stake().get()))
-                    });
-                }
-            }
-        }
-        let shadow_best = shadow.add_replayed_votes(&outcome.votes);
+        shadow_observe(
+            shadow,
+            driver,
+            slot,
+            parent,
+            outcome.computed_hash,
+            &outcome.votes,
+        );
 
         let reconcile_start = Instant::now();
         reconcile_oracle(slot, &outcome, oracle, driver, commitment, bridge)?;
@@ -2119,12 +2114,21 @@ fn replay_ready_slots(
         // Shadow HSF: reroot at the committed slot and record the
         // differential against the latch frontier (evidence only).
         shadow.on_root(slot, outcome.computed_hash);
-        let best = shadow.record_differential(slot);
-        gauge!(SHADOW_HSF_BEST_SLOT).set(best.0 as f64);
-        counter!(SHADOW_HSF_TRANSITIONS).absolute(shadow.transitions);
-        counter!(SHADOW_HSF_AGREE).absolute(shadow.agrees);
-        counter!(SHADOW_HSF_DIVERGE).absolute(shadow.diverges);
-        let _ = shadow_best;
+        shadow.record_differential(slot);
+        let total = shadow.total_stake_for(shadow.best().0);
+        shadow_tower.select(shadow.hsf(), total);
+        emit_shadow_metrics(shadow, shadow_tower);
+        // Topology-aware eviction inputs: the shadow processed tip and the
+        // cluster confirmed tip protect their ObserverForks ancestries.
+        let confirmed = commitment.lock().unwrap().confirmed_slot();
+        let mut tips = Vec::with_capacity(2);
+        if let Some(processed) = shadow_tower.last_voted() {
+            tips.push(processed);
+        }
+        if let Some(confirmed) = confirmed {
+            tips.push(confirmed);
+        }
+        observer_forks.set_protected_tips(tips);
         publish_commit(bridge, slot, parent, &outcome, driver, commitment);
         stats.profile.housekeeping_ns = stats
             .profile
@@ -2156,6 +2160,61 @@ fn replay_ready_slots(
 /// taxonomy's speculative arm), never an input to selection (the 52% latch
 /// is untouched). Width one per Wait visit; `BM_SPECULATIVE_EXEC=0` kills
 /// it entirely.
+/// Feed one frozen bank (canonical OR speculative sibling) and its
+/// successfully replayed votes into the shadow HSF — the design's ONLY
+/// subtree-weight input. Epoch stakes extend lazily from the driver's
+/// catalog for the voted epochs. Returns the new best-overall key.
+fn shadow_observe(
+    shadow: &mut crate::shadow::ShadowSelector,
+    driver: &ReplayDriver,
+    slot: Slot,
+    parent: Slot,
+    computed: Hash,
+    votes: &[(Pubkey, Slot, Hash)],
+) -> bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey {
+    if let Some(parent_hash) = driver.bank_hash_at(parent) {
+        shadow.on_frozen_bank(slot, computed, (parent, parent_hash));
+    } else {
+        tracing::warn!(
+            slot,
+            parent,
+            "shadow selector: parent hash absent from the chain; bank not inserted"
+        );
+    }
+    let catalog = driver.epoch_stake_catalog();
+    let schedule = driver.epoch_schedule();
+    let mut seen_epochs = std::collections::HashSet::new();
+    for &(_, voted_slot, _) in votes {
+        let epoch = schedule.get_epoch(voted_slot);
+        if seen_epochs.insert(epoch) {
+            shadow.ensure_epoch(epoch, |e| {
+                catalog
+                    .get(e)
+                    .map(|ctx| (ctx.stakes().as_ref().clone(), ctx.total_stake().get()))
+            });
+        }
+    }
+    shadow.add_replayed_votes(votes)
+}
+
+/// Publish the shadow selector's differential metrics (HSF best + Tower
+/// votable-filter state).
+fn emit_shadow_metrics(shadow: &crate::shadow::ShadowSelector, tower: &crate::shadow::ShadowTower) {
+    gauge!(SHADOW_HSF_BEST_SLOT).set(shadow.best().0 as f64);
+    counter!(SHADOW_HSF_TRANSITIONS).absolute(shadow.transitions);
+    counter!(SHADOW_HSF_AGREE).absolute(shadow.agrees);
+    counter!(SHADOW_HSF_DIVERGE).absolute(shadow.diverges);
+    if let Some(processed) = tower.last_voted() {
+        gauge!(SHADOW_PROCESSED_SLOT).set(processed as f64);
+    }
+    counter!(SHADOW_PROCESSED_SELECTED).absolute(tower.selected_total);
+    counter!(SHADOW_VETO_RECENT).absolute(tower.vetoed_recent);
+    counter!(SHADOW_VETO_VOTED).absolute(tower.vetoed_voted);
+    counter!(SHADOW_VETO_LOCKOUT).absolute(tower.vetoed_lockout);
+    counter!(SHADOW_VETO_THRESHOLD).absolute(tower.vetoed_threshold);
+    counter!(SHADOW_SWITCH_REFUSED).absolute(tower.switch_refused);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_speculative_step(
     window: &ShredWindow,
@@ -2164,6 +2223,8 @@ fn run_speculative_step(
     exec_pool: &ThreadPool,
     exec_threads: usize,
     observer_forks: &mut crate::observer::ObserverForks,
+    shadow: &mut crate::shadow::ShadowSelector,
+    shadow_tower: &mut crate::shadow::ShadowTower,
 ) {
     use crate::metrics::{SPECULATIVE_EXECUTED, SPECULATIVE_FAILED, SPECULATIVE_SKIPPED};
     if std::env::var_os("BM_SPECULATIVE_EXEC").is_some_and(|v| v == "0") {
@@ -2242,10 +2303,28 @@ fn run_speculative_step(
             } else {
                 observer_forks.mark_frozen(slot, root, outcome.computed_hash);
                 counter!(SPECULATIVE_EXECUTED).increment(1);
+                // The frozen sibling joins the shadow HSF as a duplicate-slot
+                // version of the frontier child, and ITS successfully
+                // replayed votes weight the subtrees — the real Phase 3
+                // differential input (the canonical-only feed was
+                // degenerate-agree).
+                shadow_observe(
+                    shadow,
+                    driver,
+                    slot,
+                    frontier,
+                    outcome.computed_hash,
+                    &outcome.votes,
+                );
+                shadow.record_differential(frontier);
+                let total = shadow.total_stake_for(shadow.best().0);
+                shadow_tower.select(shadow.hsf(), total);
+                emit_shadow_metrics(shadow, shadow_tower);
                 tracing::info!(
                     slot,
                     %root,
                     hash = %outcome.computed_hash,
+                    shadow_best = ?shadow.best(),
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     entries = outcome.entry_count,
                     "speculative sibling bank frozen"

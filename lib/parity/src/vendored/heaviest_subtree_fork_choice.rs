@@ -32,6 +32,9 @@
 //      fixtures). The `#[cfg(test)]` helpers inside the production region
 //      (PartialEq/PartialOrd/Eq/Ord impls, `new_from_tree`, `ancestors`,
 //      `set_stake_voted_at`, `is_leaf`) are kept verbatim.
+//   6. [bm-parity deviation, 2026-09-04]: `ancestors` is UN-GATED from
+//      `#[cfg(test)]` — the replay layer's shadow Tower selector walks
+//      candidate ancestry with it in production. Body unchanged.
 // Every cut site is marked inline with `[bm-parity cut]`.
 
 use {
@@ -641,7 +644,6 @@ impl HeaviestSubtreeForkChoice {
         }
     }
 
-    #[cfg(test)]
     pub fn ancestors(&self, start_slot_hash_key: SlotHashKey) -> Vec<SlotHashKey> {
         AncestorIterator::new(start_slot_hash_key, &self.fork_infos).collect()
     }

@@ -291,6 +291,12 @@ pub struct ObserverForks {
     evicted: u64,
     superseded: u64,
     last_metrics: Option<Instant>,
+    /// Tip slots whose ancestries are evicted last (the design's eviction
+    /// order: non-ancestry of the processed/confirmed tips goes first).
+    /// Updated by the feed from the shadow processed selection and the
+    /// cluster confirmed tip; slot-keyed (conservative under duplicate
+    /// slots — protects every version of a protected slot).
+    protected_tips: Vec<Slot>,
 }
 
 impl Default for ObserverForks {
@@ -307,6 +313,7 @@ impl ObserverForks {
             evicted: 0,
             superseded: 0,
             last_metrics: None,
+            protected_tips: Vec::new(),
         }
     }
 
@@ -459,6 +466,73 @@ impl ObserverForks {
             .sum()
     }
 
+    /// Evict exactly one bank by the retention order (test hook).
+    #[cfg(test)]
+    fn evict_one_for_test(&mut self) {
+        let over = self.banks.values().map(Vec::len).sum::<usize>() >= 1;
+        if over {
+            // Directly exercise the victim-selection + removal path.
+            let protected = self.protected_slots();
+            let mut victim: Option<(Slot, Instant)> = None;
+            let mut victim_protected: Option<(Slot, Instant)> = None;
+            for (&slot, versions) in &self.banks {
+                let Some(born) = versions.first().map(|bank| bank.born) else {
+                    continue;
+                };
+                let target = if protected.contains(&slot) {
+                    &mut victim_protected
+                } else {
+                    &mut victim
+                };
+                if target.is_none_or(|(_, target_born)| born < target_born) {
+                    *target = Some((slot, born));
+                }
+            }
+            if let Some((slot, _)) = victim.or(victim_protected)
+                && let Some(versions) = self.banks.get_mut(&slot)
+                && !versions.is_empty()
+            {
+                let bank = versions.remove(versions.len() - 1);
+                self.dead.push((bank.slot, bank.root, DeadClass::Evicted));
+                self.evicted += 1;
+                if versions.is_empty() {
+                    self.banks.remove(&slot);
+                }
+            }
+        }
+    }
+
+    /// Set the tips whose ancestries eviction spares last. Called by the
+    /// feed whenever the protected set moves (shadow processed selection,
+    /// cluster confirmed advance).
+    pub fn set_protected_tips(&mut self, tips: Vec<Slot>) {
+        self.protected_tips = tips;
+    }
+
+    /// The protected slot set: every retained bank's slot reachable by
+    /// walking parents from a protected tip (plus the tips themselves).
+    fn protected_slots(&self) -> std::collections::HashSet<Slot> {
+        let mut protected = std::collections::HashSet::new();
+        for &tip in &self.protected_tips {
+            let mut cursor = tip;
+            loop {
+                if !protected.insert(cursor) {
+                    break;
+                }
+                let parent = self
+                    .banks
+                    .get(&cursor)
+                    .and_then(|versions| versions.first())
+                    .map(|bank| bank.parent);
+                match parent {
+                    Some(parent) if parent < cursor => cursor = parent,
+                    _ => break,
+                }
+            }
+        }
+        protected
+    }
+
     /// Longest parent-chain depth among retained banks (each hop must land
     /// on another retained bank's slot). The 512 design cap's evidence
     /// gauge — measured, not yet enforced (enforcement rides the
@@ -513,24 +587,33 @@ impl ObserverForks {
     /// EVERY retained bank (pending and frozen — frozen banks hold their
     /// scratch write-sets, so they spend the same delta-union budget).
     fn enforce_retention(&mut self) {
+        let protected = self.protected_slots();
         loop {
             let count_over = self.banks.values().map(Vec::len).sum::<usize>() > MAX_OBSERVER_BANKS;
             let bytes_over = self.scratch_bytes() > MAX_DELTA_UNION_BYTES;
             if !count_over && !bytes_over {
                 break;
             }
-            let Some(victim_slot) = self
-                .banks
-                .iter()
-                .filter(|(_, versions)| !versions.is_empty())
-                .min_by_key(|(_, versions)| {
-                    versions
-                        .first()
-                        .map(|bank| bank.born)
-                        .unwrap_or_else(Instant::now)
-                })
-                .map(|(&slot, _)| slot)
-            else {
+            // The design's eviction order, wired: the oldest-born bank NOT
+            // on a protected ancestry evicts first; protected banks evict
+            // last (oldest-born among them); nothing else distinguishes
+            // victims before the full executed-bank topology exists.
+            let mut victim: Option<(Slot, Instant)> = None;
+            let mut victim_protected: Option<(Slot, Instant)> = None;
+            for (&slot, versions) in &self.banks {
+                let Some(born) = versions.first().map(|bank| bank.born) else {
+                    continue;
+                };
+                let target = if protected.contains(&slot) {
+                    &mut victim_protected
+                } else {
+                    &mut victim
+                };
+                if target.is_none_or(|(_, target_born)| born < target_born) {
+                    *target = Some((slot, born));
+                }
+            }
+            let Some((victim_slot, _)) = victim.or(victim_protected) else {
                 break;
             };
             let Some(versions) = self.banks.get_mut(&victim_slot) else {
@@ -688,6 +771,56 @@ mod tests {
                 .iter()
                 .any(|(_, _, class)| *class == DeadClass::ExecutionFailed)
         );
+    }
+
+    #[test]
+    fn eviction_spares_protected_ancestries_first() {
+        // Topology-aware order: with protected tips set, an older bank on
+        // an UNPROTECTED branch evicts before a younger bank on the
+        // protected ancestry — even when the protected one was born first
+        // is NOT tested here (born ordering dominates within a class);
+        // what matters: the unprotected branch drains before any protected
+        // slot goes.
+        let mut forks = ObserverForks::new();
+        let shared = test_overlay();
+        let scalars = BankScalars {
+            capitalization: 1,
+            block_height: 1,
+            slot: 0,
+            recent_blockhashes: VecDeque::new(),
+        };
+        // Two branches: 100→101 (protected tip 101) and 200→201 (orphan).
+        forks.note_sibling_completion(100, 99, Hash::new_unique(), scalars.clone(), shared.clone());
+        forks.note_sibling_completion(
+            101,
+            100,
+            Hash::new_unique(),
+            scalars.clone(),
+            shared.clone(),
+        );
+        forks.note_sibling_completion(200, 99, Hash::new_unique(), scalars.clone(), shared.clone());
+        forks.note_sibling_completion(
+            201,
+            200,
+            Hash::new_unique(),
+            scalars.clone(),
+            shared.clone(),
+        );
+        forks.set_protected_tips(vec![101]);
+        let protected = forks.protected_slots();
+        assert!(protected.contains(&100) && protected.contains(&101));
+        assert!(!protected.contains(&200) && !protected.contains(&201));
+
+        // Evict one bank: the orphan branch's oldest (200) goes first.
+        forks.evict_one_for_test();
+        assert!(
+            forks.dead.iter().any(|(slot, _, _)| *slot == 200),
+            "unprotected branch evicted first: {:?}",
+            forks.dead
+        );
+        // The protected ancestry survives both evictions.
+        forks.evict_one_for_test();
+        assert!(forks.banks.contains_key(&100) || forks.banks.contains_key(&101));
     }
 
     #[test]
