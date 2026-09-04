@@ -212,6 +212,16 @@ impl ShadowTower {
         }
     }
 
+    /// The shadow root advanced (the HSF rerooted at a canonical commit):
+    /// adopt it as the tower root, dropping at/below-root lockouts —
+    /// upstream re-roots the Tower alongside BankForks, and the vendored
+    /// `is_locked_out` asserts exactly this lockstep (the candidate's
+    /// ancestry must contain the tower root).
+    pub fn set_root(&mut self, root: Slot) {
+        self.vote_state.root_slot = Some(root);
+        self.vote_state.votes.retain(|vote| vote.slot() > root);
+    }
+
     /// Run one selection over the shadow HSF. Returns the voted candidate
     /// (the shadow `processed` bank) when one passes. `total_stake` is the
     /// current epoch's total (zero skips the threshold check — no stake
@@ -437,6 +447,43 @@ mod tests {
         // walk descends into older, equally not-recent ancestors → None.
         assert_eq!(tower.select(shadow.hsf(), total), None);
         assert!(tower.vetoed_recent >= 1);
+    }
+
+    #[test]
+    fn shadow_tower_reroots_in_lockstep_with_the_hsf() {
+        // Regression for the live panic (2026-09-04, P1 slot 444171990):
+        // the HSF rerooted at each commit while the tower root stayed at
+        // the feed-start seed — the candidate directly above the fresh
+        // root had an empty ancestry and the vendored `is_locked_out`
+        // asserted the missing tower root. set_root keeps the lockstep.
+        let schedule = EpochSchedule::default();
+        let (voters, total) = stakes(3);
+        let voter = *voters.keys().next().unwrap();
+        let mut shadow = ShadowSelector::new(1, Hash::new_unique(), schedule);
+        shadow.ensure_epoch(0, |_| Some((voters.clone(), total)));
+        let mut tower = ShadowTower::new(1);
+
+        // Chain 1 → 2 → 3; vote and select at 3.
+        let root = shadow.hsf.tree_root();
+        let h2 = Hash::new_unique();
+        let h3 = Hash::new_unique();
+        shadow.on_frozen_bank(2, h2, root);
+        shadow.on_frozen_bank(3, h3, (2, h2));
+        shadow.add_replayed_votes(&[(voter, 3, h3)]);
+        assert_eq!(tower.select(shadow.hsf(), total), Some((3, h3)));
+
+        // The canonical commit reroots the HSF at 3; the tower must follow
+        // before the next selection, or the empty-ancestry assert fires.
+        shadow.on_root(3, h3);
+        tower.set_root(3);
+        // A new chain above the fresh root: candidate directly above it,
+        // ancestry = [the root] — selection proceeds without panicking.
+        let h4 = Hash::new_unique();
+        shadow.on_frozen_bank(4, h4, (3, h3));
+        shadow.add_replayed_votes(&[(voter, 4, h4)]);
+        let selected = tower.select(shadow.hsf(), total);
+        assert_eq!(selected.map(|key| key.0), Some(4));
+        assert_eq!(tower.last_voted(), Some(4));
     }
 
     #[test]
