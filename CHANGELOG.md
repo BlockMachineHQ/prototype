@@ -10,6 +10,18 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-09-04 (GPA fresh-seed experiment)
+
+- **Removed the redundant fresh-bootstrap stake/vote owner rescan** — `1805b98`
+  skips the full-data owner-unit scan only for a checkpointless store whose
+  durable delta is empty, while retaining cache readiness and feature-math
+  refresh and leaving resume unchanged. Local and D1 gates passed (435 tests).
+  A D1 fresh run held the manifest and ready cache counts equal, reduced the
+  measured post-manifest phase from 159.311 seconds to 0.558 seconds, obtained
+  6,660 exact matches with zero mismatch/drop/prefetch fault, and clean-stopped
+  at reusable checkpoint `444171257` →
+  [report](docs/reports/2026-09-04-d1-fresh-stakes-seed-skip.md).
+
 ## 2026-09-02 (GPA line)
 
 - **Retired the legacy full-walk seeding path (design decision 16)** — with the
