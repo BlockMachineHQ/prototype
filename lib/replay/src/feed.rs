@@ -128,6 +128,10 @@ const STALL_WEDGE_TIMEOUT: Duration = Duration::from_secs(180);
 /// `make stop` wrapper's 900 s wait (never escalated there) with margin
 /// for the final flush; `BM_ROOT_DRAIN_TIMEOUT_SECS` overrides.
 const ROOT_DRAIN_TIMEOUT_SECS: u64 = 840;
+/// The confirmed-tip lead over the frontier that marks catch-up (deep-past
+/// replay) for root application's fast path. Tip-hold root lag is the
+/// cluster's lockout depth (~tens of slots); catch-up leads by thousands.
+const CATCHUP_CONFIRMED_LEAD: Slot = 128;
 /// Rate-limit for the "stalled on an unobtainable slot" warning (the non-fork
 /// case, where repair might still recover the slot, so we warn but don't halt).
 const WEDGE_WARN_INTERVAL: Duration = Duration::from_secs(30);
@@ -2045,11 +2049,30 @@ fn apply_cluster_roots(
     shadow: &mut crate::shadow::ShadowSelector,
     shadow_tower: &mut crate::shadow::ShadowTower,
 ) -> Result<(), ReplayFeedError> {
+    // Root-application target: the verified gossip supermajority root,
+    // clamped to bm's executed frontier. CATCH-UP FAST PATH: while the
+    // cluster-confirmed tip leads the frontier by more than
+    // CATCHUP_CONFIRMED_LEAD, bm is replaying deep-past slots that are
+    // cluster-final long ago — the gossip-root aggregation alone cannot
+    // gate their durability (a fresh leg's aggregation warms in minutes
+    // while catch-up replays ~100 slots/s; the 2026-09-04 A1 OOM grew the
+    // unsealed RAM layer to the whole box during exactly that warmup).
+    // Deep-past slots seal to the frontier on the latch's canonical chain
+    // plus whatever exact-hash crossings exist in range (checked below);
+    // the violation detection for them rides the bank-hash oracle, which
+    // reconciles the same slots against cluster-attested hashes.
     let mut target = {
         let tracker = commitment.lock().unwrap();
-        tracker.supermajority_root()
-    }
-    .min(driver.current_slot());
+        let frontier = driver.current_slot();
+        if tracker
+            .confirmed_slot()
+            .is_some_and(|confirmed| confirmed > frontier.saturating_add(CATCHUP_CONFIRMED_LEAD))
+        {
+            frontier
+        } else {
+            tracker.supermajority_root().min(frontier)
+        }
+    };
     while target > driver.applied_root() {
         let from = driver.applied_root();
         // Root-on-chain check: bm can only apply its canonical chain; a
@@ -2099,12 +2122,20 @@ fn apply_cluster_roots(
             shadow_tower.set_root(slot);
         }
         confirmed_chain.retire_below(target);
-        // Roots may have advanced while we applied; re-check once.
+        // Roots may have advanced while we applied; re-check once (the
+        // catch-up branch included).
         target = {
             let tracker = commitment.lock().unwrap();
-            tracker.supermajority_root()
-        }
-        .min(driver.current_slot());
+            let frontier = driver.current_slot();
+            if tracker
+                .confirmed_slot()
+                .is_some_and(|confirmed| confirmed > frontier.saturating_add(CATCHUP_CONFIRMED_LEAD))
+            {
+                frontier
+            } else {
+                tracker.supermajority_root().min(frontier)
+            }
+        };
     }
     Ok(())
 }
@@ -5217,6 +5248,87 @@ mod tests {
             BridgeEvent::Slot(SlotEvent::with_parent(3, 2, SlotPhase::Rooted))
         );
         assert!(sub.recv_timeout(Duration::from_millis(50)).is_err());
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn catchup_fast_path_seals_to_the_frontier_without_gossip_roots() {
+        // The 2026-09-04 A1 OOM regression: during catch-up (confirmed tip
+        // far ahead of the frontier), deep-past slots are cluster-final —
+        // root application seals to the frontier without waiting for the
+        // gossip-root aggregation to warm.
+        let (driver, worker, dir, _) = replay_test_driver();
+        let bridge = bridge_for_tests();
+        // A single-epoch catalog (the driver fixture's default schedule has
+        // warmup epochs, so a far slot would land in an unpublished epoch).
+        let voter = Pubkey::new_from_array([7; 32]);
+        let catalog = bm_shred::EpochStakeCatalog::new(EpochSchedule::custom(
+            Slot::MAX,
+            Slot::MAX,
+            false,
+        ));
+        catalog
+            .publish(
+                bm_shred::EpochStakeContext::new(
+                    0,
+                    vec![bm_shred::EpochStakeRecord {
+                        vote_pubkey: voter,
+                        stake: 11,
+                        authorized_voter: Pubkey::new_from_array([8; 32]),
+                    }],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let commitment = Mutex::new(CommitmentTracker::new(driver.current_slot(), catalog));
+        let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
+        let (head_slot, head_hash) = driver.chain_head();
+        let mut shadow = crate::shadow::ShadowSelector::new(
+            head_slot,
+            head_hash,
+            driver.epoch_schedule(),
+        );
+        let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+
+        // Commit two slots; no gossip roots observed at all.
+        let owner = Pubkey::new_from_array([9; 32]);
+        let account = || solana_account::AccountSharedData::new(7, 5, &owner);
+        for slot in [2u64, 3u64] {
+            driver
+                .apply_writes(slot, vec![(Pubkey::new_from_array([slot as u8; 32]), account())], None)
+                .unwrap();
+            driver
+                .finalize_slot(slot, slot - 1, Hash::new_unique(), &pool)
+                .unwrap();
+            driver.promote_scratch(slot).unwrap();
+            driver.set_slot(slot);
+        }
+
+        // The cluster confirmed far-ahead slots (crossings from replayed
+        // votes): catch-up regime. Application seals to the frontier.
+        let far = 1000u64;
+        {
+            // The test catalog's single voter holds all stake: one
+            // attestation crosses >2/3.
+            let mut tracker = commitment.lock().unwrap();
+            tracker.observe_vote(voter, far, Hash::new_from_array([1; 32]));
+            tracker.note_frozen(far);
+        }
+        let confirmed_tip = commitment.lock().unwrap().confirmed_slot();
+        assert!(confirmed_tip.is_some_and(|tip| tip >= far));
+        apply_cluster_roots(
+            &driver,
+            &bridge,
+            &commitment,
+            &mut confirmed_chain,
+            &mut shadow,
+            &mut shadow_tower,
+        )
+        .unwrap();
+        assert_eq!(driver.applied_root(), 3, "catch-up seals to the frontier");
         drop(driver);
         worker.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();

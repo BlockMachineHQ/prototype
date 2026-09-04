@@ -135,7 +135,17 @@ impl CommitmentTracker {
             pending: BTreeSet::new(),
             visible_tip: None,
             committed_frontier,
-            roots: RootAggregation::default(),
+            roots: RootAggregation {
+                // The bootstrap/checkpoint slot is a cluster supermajority
+                // root by definition (a finalized snapshot root): seeding
+                // the aggregation baseline keeps root application from
+                // starving during a fresh leg's gossip warmup (the
+                // 2026-09-04 A1 OOM: nothing sealed while catch-up
+                // replayed ~100 slots/s and the unsealed RAM layer grew to
+                // the whole box before any gossip roots arrived).
+                supermajority_root: committed_frontier,
+                ..RootAggregation::default()
+            },
             stake_catalog,
             stats: CommitmentStats::default(),
         }
@@ -400,6 +410,16 @@ mod tests {
     }
 
     #[test]
+    fn fresh_tracker_seeds_the_bootstrap_root() {
+        // The 2026-09-04 A1 OOM: a fresh leg's root aggregation warmed for
+        // minutes while catch-up sealed nothing. The bootstrap slot is a
+        // cluster root by definition — seeded as the baseline.
+        let tracker = CommitmentTracker::new(444000000, catalog_10());
+        assert_eq!(tracker.supermajority_root(), 444000000);
+        assert_eq!(tracker.finalized_slot(), 444000000);
+    }
+
+    #[test]
     fn crossing_before_freeze_pends_until_freeze() {
         // Design acceptance test 5: the >2/3 crossing arrives while no bank
         // is frozen at the slot; the notification stays pending and becomes
@@ -621,14 +641,19 @@ mod tests {
     #[test]
     fn supermajority_root_crosses_at_two_thirds() {
         // 10 voters × 10 stake (total 100): the descending-root accumulation
-        // crosses 2/3 at the 7th account (70 > 66.67).
-        let mut tracker = CommitmentTracker::new(200, catalog_10());
-        // 6 accounts rooted at 150: 60 stake, below 2/3.
+        // crosses 2/3 at the 7th account (70 > 66.67). The tracker seeds its
+        // baseline at the bootstrap root, so the frontier first advances to
+        // 200 (commit) before the observed roots (120-150) can move it.
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        tracker.note_committed(200);
+        assert_eq!(tracker.supermajority_root(), 100);
+        // 6 accounts rooted at 150: 60 stake, below 2/3 — the baseline
+        // (the seeded bootstrap root) holds.
         for i in 0..6u8 {
             let advanced = tracker.observe_root(pk(i), Some(150), 190);
             assert_eq!(advanced, None);
         }
-        assert_eq!(tracker.finalized_slot(), 0);
+        assert_eq!(tracker.finalized_slot(), 100);
         // The 7th account roots at 120: sorted descending, 150×6 + 120×1 = 70
         // stake — the crossing root is 120 (the one that tipped the sum).
         assert_eq!(tracker.observe_root(pk(6), Some(120), 190), Some(120));
@@ -642,7 +667,8 @@ mod tests {
 
     #[test]
     fn root_moving_backwards_is_ignored() {
-        let mut tracker = CommitmentTracker::new(200, catalog_10());
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        tracker.note_committed(200);
         for i in 0..7u8 {
             tracker.observe_root(pk(i), Some(150), 190);
         }
@@ -656,7 +682,10 @@ mod tests {
     fn finalized_is_clamped_to_the_committed_frontier() {
         // Gossip roots for slots bm has not committed yet (catch-up or a
         // replay stall) may not surface as finalized beyond bm's frontier.
-        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        // (Seeded baseline 0 would clamp to the frontier anyway; keep the
+        // seed at 0-equivalent by constructing at 0.)
+        let mut tracker = CommitmentTracker::new(0, catalog_10());
+        tracker.note_committed(100);
         for i in 0..7u8 {
             // The unclamped root crossing is not published while it sits
             // above bm's frontier, regardless of which vote tipped it.
