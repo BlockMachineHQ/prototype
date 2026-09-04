@@ -128,22 +128,27 @@ impl ShadowSelector {
         if votes.is_empty() {
             return self.hsf.best_overall_slot();
         }
-        for &(_, voted_slot, _) in votes {
-            let epoch = self.epoch_schedule.get_epoch(voted_slot);
-            if !self.epoch_stakes.contains_key(&epoch) {
-                // Missing stakes for a voted epoch credit zero stake
-                // (agave drops such votes entirely); the feed extends the
-                // table before calling for epochs it can serve.
-                continue;
+        // Upstream feeds `add_votes` at most ONE vote per pubkey per batch
+        // (its `generate_update_operations` asserts the invariant; a slot
+        // may legally carry several vote txs from one validator — observed
+        // live on the 2026-09-04 resume at slot 444345916). Dedup keeping
+        // each voter's LATEST vote, the upstream semantic.
+        let mut latest: HashMap<Pubkey, SlotHashKey> = HashMap::new();
+        for &(voter, voted_slot, hash) in votes {
+            let key = (voted_slot, hash);
+            match latest.get(&voter) {
+                Some(&(existing_slot, _)) if existing_slot >= voted_slot => {}
+                _ => {
+                    latest.insert(voter, key);
+                }
             }
         }
-        let votes: Vec<(Pubkey, SlotHashKey)> = votes
-            .iter()
-            .filter(|&&(_, voted_slot, _)| {
+        let votes: Vec<(Pubkey, SlotHashKey)> = latest
+            .into_iter()
+            .filter(|&(_, (voted_slot, _))| {
                 self.epoch_stakes
                     .contains_key(&self.epoch_schedule.get_epoch(voted_slot))
             })
-            .map(|&(voter, voted_slot, hash)| (voter, (voted_slot, hash)))
             .collect();
         self.hsf
             .add_votes(votes.iter(), &self.epoch_stakes, &self.epoch_schedule)
@@ -887,5 +892,30 @@ mod tests {
             ThresholdDecision::FailedThreshold(VOTE_THRESHOLD_DEPTH as u64, 0),
         ]));
         assert!(!threshold_vetoes(&[ThresholdDecision::PassedThreshold]));
+    }
+
+    #[test]
+    fn duplicate_votes_from_one_voter_in_a_batch_keep_the_latest() {
+        // Live regression (2026-09-04 resume, slot 444345916): a slot
+        // carried two vote txs from one validator and the vendored HSF
+        // asserted its one-vote-per-pubkey-per-batch invariant. The dedup
+        // keeps the voter's LATEST vote (upstream semantic).
+        let schedule = EpochSchedule::default();
+        let (voters, total) = stakes(3);
+        let voter = *voters.keys().next().unwrap();
+        let mut shadow = ShadowSelector::new(1, Hash::new_unique(), schedule);
+        shadow.ensure_epoch(0, |_| Some((voters.clone(), total)));
+        let root = shadow.hsf().tree_root();
+        let h2 = Hash::new_unique();
+        shadow.on_frozen_bank(2, h2, root);
+        let _ = shadow.add_replayed_votes(&[]);
+        // Two votes in ONE batch: an older 2-vote then a 3-vote on a chain
+        // that does not exist — the latest (3) wins without asserting.
+        shadow.on_frozen_bank(3, Hash::new_unique(), (2, h2));
+        let best = shadow.add_replayed_votes(&[
+            (voter, 2, h2),
+            (voter, 3, Hash::new_unique()),
+        ]);
+        assert_eq!(best.0, 3);
     }
 }
