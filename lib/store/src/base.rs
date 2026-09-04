@@ -432,7 +432,9 @@ impl Base {
                     Some(mmap) => bytemuck::cast_slice(&mmap[..]),
                     None => return Ok(matches),
                 };
-                for entry in entries {
+                let mut probes: Vec<&IndexEntry> = entries.iter().collect();
+                probes.sort_unstable_by_key(|entry| (entry.av_index, entry.offset));
+                for entry in probes {
                     let append_vec =
                         self.append_vecs
                             .get(entry.av_index as usize)
