@@ -414,6 +414,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let slot = driver.current_slot();
         let height = driver.block_height();
         bridge.view.set_committed_slot(slot);
+        // The tower re-selects from the checkpoint head; processed starts
+        // at the committed frontier until its first vote.
+        bridge.view.advance_processed_slot(slot);
         bridge.view.set_confirmed_slot(slot);
         bridge.view.advance_cluster_confirmed_slot(slot);
         bridge.view.advance_cluster_finalized_slot(slot);
@@ -447,8 +450,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // burst; monitored by `bm_overlay_flush_backlog`).
     assert!(
         bridge
-            .install_accounts(Arc::new(StoreAccountReader {
-                store: Arc::clone(overlay_store.base()),
+            .install_accounts(Arc::new(OverlayAccountReader {
+                store: Arc::clone(&overlay_store),
             }))
             .is_ok(),
         "the bridge account reader is installed exactly once, at startup"
@@ -880,32 +883,33 @@ fn may_persist_shutdown(
         && matches!(feed_exit, Some(bm_replay::FeedExit::CleanCheckpointQueued))
 }
 
-/// Bridge-side committed-account reader over the mmap store. Plugin threads
-/// call [`bm_bridge::AccountReader::get`] at request cadence: the store is
-/// single-writer/many-reader, so these reads take only the store-internal
-/// shard locks SVM loads already take (never driver/overlay/fork-choice
-/// locks) and reflect the last flushed slot — the overlay's seal→flush
-/// backlog behind the committed frontier, normally about a slot but multiple
-/// slots under burst (monitored by `bm_overlay_flush_backlog`). A store read
-/// error is logged and surfaced to the query as an error (distinct from
-/// account absence).
-struct StoreAccountReader {
-    store: Arc<AccountsStore>,
+/// Overlay account reader (Phase 5/6 serving): resolves bridge account
+/// queries through the replay overlay — hot tier (committed-but-unapplied
+/// writes, the unrooted RAM layer) → W2 read cache → the durable store.
+/// Before Phase 5 this read the durable base only, so every commitment
+/// level shared one flush-lagged view (the documented mixed-view defect);
+/// processed/confirmed queries now observe the committed frontier, with
+/// root-lag remaining only below the applied root (where it is correct).
+/// Reads take only the overlay's shard/hot locks (never
+/// driver/fork-choice), same as SVM loads.
+struct OverlayAccountReader {
+    store: Arc<bm_replay::OverlayStore>,
 }
 
-impl bm_bridge::AccountReader for StoreAccountReader {
+impl bm_bridge::AccountReader for OverlayAccountReader {
     fn get(
         &self,
         pubkey: &[u8; 32],
     ) -> Result<Option<bm_bridge::BridgeAccount>, bm_bridge::AccountReadError> {
+        use solana_account::ReadableAccount;
         let key = Pubkey::new_from_array(*pubkey);
         match self.store.get(&key) {
-            Ok(Some(view)) => Ok(Some(bm_bridge::BridgeAccount {
-                lamports: view.lamports,
-                rent_epoch: view.rent_epoch,
-                owner: view.owner.to_bytes(),
-                executable: view.executable,
-                data: view.data,
+            Ok(Some(account)) => Ok(Some(bm_bridge::BridgeAccount {
+                lamports: account.account.lamports(),
+                rent_epoch: account.account.rent_epoch(),
+                owner: account.account.owner().to_bytes(),
+                executable: account.account.executable(),
+                data: account.account.data().to_vec(),
             })),
             Ok(None) => Ok(None),
             Err(error) => {

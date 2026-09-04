@@ -71,11 +71,14 @@ impl Response {
 }
 
 /// Commitment level resolved from a request's `commitment` field. Unspecified
-/// means `processed`. `confirmed` resolves to the cluster optimistically
-/// confirmed tip (exact-`(slot, hash)` >2/3 votes — not bm's local 52% gate);
-/// `finalized` resolves to the cluster supermajority-root tip; `processed`
-/// still names bm's committed frontier (single irreversible commit) until
-/// observer-bank Tower selection lands.
+/// means `processed`. `processed` resolves to the Tower-votable frozen bank
+/// (agave `handle_votable_bank` semantics — the session tower's last vote,
+/// leading the latch commit frontier by the unconfirmed window; falls back to
+/// the committed frontier until its first selection); `confirmed` resolves to
+/// the cluster optimistically confirmed tip (exact-`(slot, hash)` >2/3 votes,
+/// published when a bm bank freezes at the slot — not bm's local 52% gate);
+/// `finalized` resolves to bm's applied root (the verified supermajority root
+/// whose writes reached the durable store).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Level {
     Processed,
@@ -97,13 +100,30 @@ impl Level {
 
     fn slot(self, bridge: &Bridge) -> u64 {
         match self {
-            Level::Processed => bridge.view.committed_slot(),
+            // agave `processed` semantics: the Tower-votable bank (0 until
+            // the tower's first selection — the committed frontier).
+            Level::Processed => {
+                let processed = bridge.view.processed_slot();
+                if processed > 0 {
+                    processed
+                } else {
+                    bridge.view.committed_slot()
+                }
+            }
             // agave `confirmed` semantics: the cluster optimistically
             // confirmed tip (exact-(slot, hash) >2/3 votes), not bm's local
             // 52% gate.
             Level::Confirmed => bridge.view.cluster_confirmed_slot(),
-            // agave `finalized` semantics: the supermajority-root tip.
-            Level::Finalized => bridge.view.cluster_finalized_slot(),
+            // agave `finalized` semantics: the applied supermajority root
+            // (durable).
+            Level::Finalized => {
+                let root = bridge.view.root_slot();
+                if root > 0 {
+                    root
+                } else {
+                    bridge.view.cluster_finalized_slot()
+                }
+            }
         }
     }
 }

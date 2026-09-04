@@ -2331,11 +2331,16 @@ fn replay_ready_slots(
             &outcome.votes,
         );
         let shadow_total = shadow.total_stake_for(shadow.best().0);
-        shadow_tower.select(
-            shadow.hsf(),
-            shadow.vote_views(shadow.best().0).as_ref(),
-            shadow_total,
-        );
+        if let Some(processed) =
+            shadow_tower.select(shadow.hsf(), shadow.vote_views(shadow.best().0).as_ref(), shadow_total)
+        {
+            // Phase 5 publication: the Tower-votable bank IS `processed`
+            // (agave `handle_votable_bank` → the commitment cache). The
+            // tower votes canonical banks on the latch chain during
+            // catch-up and normally at tip; a switch-proof divergence
+            // publishes the sibling the tower voted instead.
+            bridge.view.advance_processed_slot(processed.0);
+        }
         // Phase 4: the canonical freeze publishes the slot's pending
         // crossing and pull-syncs the RAM confirmed chain — BEFORE oracle
         // reconciliation and the scratch promote, so a lineage break halts
@@ -2767,11 +2772,16 @@ fn run_speculative_step(
                 );
                 shadow.record_differential(frontier);
                 let total = shadow.total_stake_for(shadow.best().0);
-                shadow_tower.select(
+                if let Some(processed) = shadow_tower.select(
                     shadow.hsf(),
                     shadow.vote_views(shadow.best().0).as_ref(),
                     total,
-                );
+                ) {
+                    // Phase 5 publication (a sibling vote leads the latch
+                    // frontier — the processed tip advancing past commit is
+                    // expected observer behavior).
+                    bridge.view.advance_processed_slot(processed.0);
+                }
                 emit_shadow_metrics(shadow, shadow_tower);
                 // Phase 4: the sibling's freeze is a freeze notification
                 // too — slot-keyed visibility publishes a crossing on bm's

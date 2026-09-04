@@ -951,8 +951,11 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
             .replay(slot, parent, fixture.entries[&slot].clone(), &driver)
             .unwrap_or_else(|error| panic!("slot {slot} failed to replay: {error}"));
         // The feed's scratch-execution order: promote the private delta
-        // after replay, before the seal.
+        // after replay; Phase 5 root application then advances the applied
+        // root before the seal (this harness has no cluster-root feed, so
+        // it roots each slot as the cluster would).
         driver.promote_scratch(slot).unwrap();
+        driver.set_applied_root(slot);
         driver.seal_slot(slot).unwrap();
         driver.set_slot(slot);
         hashes.push((slot, hash));

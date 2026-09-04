@@ -4549,7 +4549,7 @@ impl ReplayDriver {
     }
 
     /// Advance the applied root (root application only; monotone max).
-    pub(crate) fn set_applied_root(&self, slot: Slot) {
+    pub fn set_applied_root(&self, slot: Slot) {
         self.applied_root.fetch_max(slot, Ordering::AcqRel);
     }
 

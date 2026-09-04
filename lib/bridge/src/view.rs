@@ -50,20 +50,28 @@ impl BlockhashRing {
 /// Query view shared with the plugins via `Arc<Bridge>`.
 #[derive(Debug, Default)]
 pub struct BridgeView {
-    /// bm's committed replay frontier (maps to Yellowstone `PROCESSED`).
+    /// bm's committed replay frontier (the 52%-latch commit cadence).
     committed_slot: AtomicU64,
+    /// The Tower-votable processed tip (observer-bank Phase 3/5
+    /// publication): the shadow tower's last-voted frozen bank — agave
+    /// `processed` semantics, leading the latch frontier by the
+    /// unconfirmed window. Falls back to the committed frontier until the
+    /// first selection.
+    processed_slot: AtomicU64,
     /// bm's 52% duplicate-confirmation gate tip (maps to `CONFIRMED`; not
     /// Solana `confirmed`).
     confirmed_slot: AtomicU64,
     /// The cluster-optimistically-confirmed tip: the highest slot whose exact
     /// `(slot, bank hash)` crossed >2/3 of epoch stake (agave `confirmed`
-    /// semantics) among slots bm holds committed.
+    /// semantics), published when a bm bank freezes at the slot.
     cluster_confirmed_slot: AtomicU64,
-    /// The cluster supermajority-root tip (agave `finalized` semantics):
+    /// The cluster supermajority-root tip (agave `finalized` evidence):
     /// the highest vote-account root slot supported by >2/3 of stake,
     /// clamped to bm's committed frontier.
     cluster_finalized_slot: AtomicU64,
-    /// bm's root (maps to `FINALIZED`).
+    /// bm's applied root — the verified supermajority root whose writes
+    /// reached the durable store (maps to `FINALIZED`; Phase 5 root
+    /// application).
     root_slot: AtomicU64,
     block_height: AtomicU64,
     capitalization: AtomicU64,
@@ -79,6 +87,12 @@ impl BridgeView {
 
     pub fn set_committed_slot(&self, slot: u64) {
         self.committed_slot.store(slot, Ordering::Relaxed);
+    }
+
+    /// Monotone processed-tip advance (the tower's selection publishes
+    /// from the feed thread; compare-and-swap for safety).
+    pub fn advance_processed_slot(&self, slot: u64) {
+        self.processed_slot.fetch_max(slot, Ordering::Relaxed);
     }
 
     pub fn set_confirmed_slot(&self, slot: u64) {
@@ -161,6 +175,13 @@ impl BridgeView {
     /// bm's committed replay frontier. `0` until a slot commits.
     pub fn committed_slot(&self) -> u64 {
         self.committed_slot.load(Ordering::Relaxed)
+    }
+
+    /// The Tower-votable processed tip (agave `processed` semantics);
+    /// `0` until the tower's first selection — callers fall back to
+    /// [`Self::committed_slot`].
+    pub fn processed_slot(&self) -> u64 {
+        self.processed_slot.load(Ordering::Relaxed)
     }
 
     /// bm's 52%-gate confirmation tip. `0` until the gate observes one.

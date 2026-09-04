@@ -87,7 +87,8 @@ impl GeyserService {
     }
 
     /// Resolve a `CommitmentLevel` to the view's slot for it. Unspecified
-    /// commitment means `PROCESSED` (the committed frontier).
+    /// commitment means `PROCESSED` (the Tower-votable bank; the committed
+    /// frontier until the tower's first selection).
     fn slot_for(&self, commitment: Option<i32>) -> Result<u64, Status> {
         let level = match commitment {
             None => CommitmentLevel::Processed,
@@ -95,13 +96,30 @@ impl GeyserService {
                 .map_err(|_| Status::invalid_argument(format!("unknown commitment level {raw}")))?,
         };
         Ok(match level {
-            CommitmentLevel::Processed => self.bridge.view.committed_slot(),
+            // agave `processed` semantics: the Tower-votable bank (0 until
+            // the tower's first selection — the committed frontier).
+            CommitmentLevel::Processed => {
+                let processed = self.bridge.view.processed_slot();
+                if processed > 0 {
+                    processed
+                } else {
+                    self.bridge.view.committed_slot()
+                }
+            }
             // agave `confirmed` semantics: the cluster optimistically
             // confirmed tip (exact-(slot, hash) >2/3 votes), not bm's local
             // 52% gate.
             CommitmentLevel::Confirmed => self.bridge.view.cluster_confirmed_slot(),
-            // agave `finalized` semantics: the supermajority-root tip.
-            CommitmentLevel::Finalized => self.bridge.view.cluster_finalized_slot(),
+            // agave `finalized` semantics: the applied supermajority root
+            // (durable).
+            CommitmentLevel::Finalized => {
+                let root = self.bridge.view.root_slot();
+                if root > 0 {
+                    root
+                } else {
+                    self.bridge.view.cluster_finalized_slot()
+                }
+            }
         })
     }
 }
