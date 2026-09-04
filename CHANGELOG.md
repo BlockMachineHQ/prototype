@@ -1,5 +1,33 @@
 # bm — changelog
 
+## 2026-09-05 (session 9, night — OOM fix + blocker-3 instrumentation)
+
+- **Fixed the catch-up OOM (`0b33be4`)**: a fresh leg's root aggregation
+  warms for minutes while catch-up replays ~100 slots/s — the S3 sealing
+  gate starved and the whole catch-up accumulated unsealed until the
+  kernel killed bm at 62.7 GB RSS (A1, ~3,800 slots in). The tracker now
+  seeds its aggregation baseline at the bootstrap root (a finalized
+  snapshot root by definition) and root application takes a catch-up
+  fast path (confirmed tip leading the frontier by >128 slots → seal to
+  frontier; tip-hold keeps the verified-gossip-root path).
+- **Confirmed-chain ambiguity relaxed to evidence (`cf1ef89`)**: third
+  live false-positive (late lower entry vs a higher tip — a slot-keyed
+  duplicate shape the latch and the exact-hash tally disagree on); the
+  sync records unprovable lineages as ambiguous evidence and ROOT
+  APPLICATION stays the fatal adjudicator (the design's containment
+  contract). Vote-batch dedup fix (`d43231e`) for a slot legally
+  carrying two vote txs from one validator.
+- **Blocker-3 root-cause narrowed + instrumented (`96c27cc`)**: both
+  failing payers are freshly-created wallets (on-chain history begins
+  444225414 / 444008416, in-range) funded by self-closing drain txs; bm
+  replayed the full funding blocks (1174/1174 txs, hashes matched) and
+  lost the birth-write post-freeze — absent from every tier at death.
+  New probes: OverlayStore::probe (all-tier state with tombstone slots),
+  the ALT-audit failure-site auto-probe, artifact static-key probes,
+  BM_TRACE_ACCOUNTS tracing. The live validation of the Phase 5 stop
+  path also landed (clean SIGINT → drain → checkpoint at 444345915,
+  exit 0 in 85 s).
+
 ## 2026-09-04 (session 9, evening — S5 + three live-regression fixes)
 
 - **Landed S5 — processed publication + commitment-aware fanout serving

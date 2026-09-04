@@ -443,6 +443,16 @@ revisions; they do not make D1 an active runtime host.
     8001/8002/9100; it awaits operator clearing before the next A1 leg.
     The ledger store it wrote is terminal/dirty (fatal + concurrent
     session-kill); the next leg starts `--fresh-snapshot` as usual.**
+    Resolved same evening: the operator cleared the orphan (host reboot
+    ~21:05Z), and the follow-on OOM (kernel kill at 62.7 GB RSS ~3,800
+    slots into fresh catch-up) root-caused to the S3 sealing gate
+    starving during gossip-root warmup — fixed at `0b33be4` (bootstrap
+    root seeding + the catch-up fast path; see CHANGELOG). Blocker-3
+    instrumentation landed (`96c27cc`): both failing payers confirmed
+    freshly-created in-range wallets whose funding bm executed
+    (full-block replays, hashes matched) and then lost post-freeze —
+    the ALT-audit missing-view probe + BM_TRACE_ACCOUNTS will name the
+    losing tier on the next reproduction.
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies
