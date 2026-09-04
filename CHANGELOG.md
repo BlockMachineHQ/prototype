@@ -1,5 +1,41 @@
 # bm — changelog
 
+## 2026-09-04 (session 9, continuation — Phases 4 and 5 landed)
+
+- **Landed S2 — Phase 4 (`cc882fe`, gate green)**: confirmed publication
+  re-keyed from commit to FREEZE (`note_frozen` — exact-slot publication
+  when ANY bm bank freezes at the slot, canonical or speculative sibling,
+  slot-keyed without a hash re-check; the visible confirmed tip is a
+  monotone publication watermark that may lead the committed frontier).
+  New `confirmed.rs`: the RAM confirmed chain over bm's frozen banks —
+  served/attested/canonical evidence per entry, bidirectional lineage
+  checks (a late lower freeze must be an ancestor of the tip), bounded at
+  8192, cross-epoch entries counted loudly. A lineage break is fatal and
+  extraction-poisoned BEFORE any store mutation (design test 9). Metrics:
+  `bm_replay_confirmed_{chain_tip,chain_len,pending_root,cross_epoch_
+  total,violation_total}`.
+- **Landed S3+S4 — Phase 5 (`97f6254`, gate green)**: durability advances
+  at verified cluster supermajority root — the overlay buffers multiple
+  unsealed per-slot write-sets (the unrooted RAM layer), commits promote
+  without sealing, and `apply_cluster_roots` seals/flushes in order,
+  publishes `Rooted` + account updates at root cadence, and verifies
+  every confirmed entry in the applied range against the canonical hash
+  (a mismatch or off-chain root is fatal with durability held; the
+  seal-side assert guards design test 15). The shutdown root drain keeps
+  the gossip listener alive until the applied root reaches the frontier
+  (840 s default, `BM_ROOT_DRAIN_TIMEOUT_SECS`), then authorizes the
+  checkpoint; timeouts publish nothing and leave the store dirty.
+  Checkpoints carry `applied_root_v1`; resumes refuse stores without it.
+  New metric `bm_replay_overlay_unsealed_slots`.
+- **Hosts**: A1's S1 leg (`e75af1a`) bootstrap-retried (first window
+  tripped the snapshot watchdog at 88 KB/s), reached tip, and hit the 6th
+  deterministic blocker-3 ALT fatal at `444290923` (quarantine
+  preserved; 206 cluster-confirmed publications on the leg; no sibling
+  freezes — died at tip entry). A1 pulled to `97f6254`, gate green,
+  fresh-snapshot rotation launched (`bm-20260904T172007Z.log`). P1
+  remains down pending faster snapshot peers; A1 carries the rotations
+  (deviation recorded).
+
 ## 2026-09-04 (session 9 — the parity plan + S1)
 
 Plan report: [Agave processed/confirmed parity plan and the switch-proof

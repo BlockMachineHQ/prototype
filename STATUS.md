@@ -394,24 +394,39 @@ revisions; they do not make D1 an active runtime host.
     parity (landed `d529d7f`: vendored `UnfrozenGossipVerifiedVoteHashes`
     + the re-homed `SwitchForkDecision` assembly; gossip votes feed the
     shadow's latest-votes, never subtree weights; shallow 4/5-depth
-    threshold failures demoted to log-only; no ancestry descent) →
+    threshold failures demoted to log-only; no ancestry descent) → S2
     Phase 4 freeze-keyed confirmed visibility + the RAM confirmed chain +
-    pending-root evidence + violation fatal → Phase 5 root application
-    (durability, `finalized`, and the reroot family move commit→root
-    time) → the shutdown root-drain lifecycle → `processed` publication +
-    fanout commitment-aware serving → a divergence-evidence window on A1
-    **during which the blocker-3 account-view hole / oracle starvation is
-    fixed (operator decision: after Phases 4-5, before the soak)** → the
-    one-shot 52%-latch removal **only on explicit operator go with the
-    divergence report in hand** → the acceptance soak (48 h uninterrupted,
-    zero mismatch/fatal, processed/confirmed transition-exact vs the
-    reference, clean stop → checkpoint → reopen). Epoch boundaries crossed
-    by the unrooted confirmed chain keep the speculation refusal + loud
-    evidence (operator decision); branch-local epoch artifacts stay
-    deferred unless the soak shows real divergence. Ingress is F1
-    (operator-confirmed). Every slice lands gate-green with P1 canary →
-    A1 rotation; post-Phase-5 legs start `--fresh-snapshot` (older stores
-    refused under reuse-is-clean-only).
+    pending-root evidence + violation fatal (landed `cc882fe`:
+    `note_frozen` publishes pending crossings when ANY bm bank freezes at
+    the slot, slot-keyed; the confirmed chain records served/attested/
+    canonical evidence with bidirectional lineage checks — a break is
+    fatal and extraction-poisoned before any store mutation) → S3+S4
+    Phase 5 root application + durability decoupling + the shutdown root
+    drain (landed `97f6254`: the overlay's unsealed per-slot buffer is
+    the unrooted RAM layer; `apply_cluster_roots` seals/flushes/publishes
+    `Rooted` + account updates at verified supermajority-root cadence with
+    per-entry confirmed-vs-canonical hash checks — a same-slot-different-
+    hash root or off-chain root is fatal with durability held; the
+    shutdown drain keeps the gossip listener alive until the applied root
+    reaches the frontier, 840 s default timeout, then no checkpoint;
+    checkpoints carry `applied_root_v1` and resumes refuse older stores)
+    → `processed` publication + fanout commitment-aware serving → a
+    divergence-evidence window on A1 **during which the blocker-3
+    account-view hole / oracle starvation is fixed (operator decision:
+    after Phases 4-5, before the soak)** → the one-shot 52%-latch removal
+    **only on explicit operator go with the divergence report in hand** →
+    the acceptance soak (48 h uninterrupted, zero mismatch/fatal,
+    processed/confirmed transition-exact vs the reference, clean stop →
+    checkpoint → reopen). Epoch boundaries crossed by the unrooted
+    confirmed chain keep the speculation refusal + loud evidence
+    (`bm_replay_confirmed_cross_epoch_total`); branch-local epoch
+    artifacts stay deferred unless the soak shows real divergence.
+    Ingress is F1 (operator-confirmed). Post-Phase-5 legs start
+    `--fresh-snapshot` (older stores refused under reuse-is-clean-only —
+    enforced by the missing-`applied_root_v1` refusal). A1 rotated onto
+    `97f6254` fresh 2026-09-04 (the S1 leg `a955412`→`e75af1a` hit the
+    6th deterministic blocker-3 ALT fatal at `444290923` at tip entry —
+    quarantine preserved; expected until the S6 fix).
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies
