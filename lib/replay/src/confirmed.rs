@@ -14,15 +14,17 @@
 //! pairing that distinguishes "the cluster confirmed a version bm never
 //! froze" from a genuine confirmed-to-confirmed fork flip.
 //!
-//! Violation contract (design acceptance test 9): every recorded entry's
-//! served bank must be in the exact lineage of its neighbors' served
-//! banks — a new higher slot descends from the previous tip; a late
-//! lower slot (its bank froze after a higher entry recorded) must be an
-//! ancestor of the current tip. A break means either >1/3 equivocation
-//! (protocol safety violation) or bm holding a wrong version at a
-//! confirmed slot — both are terminal under the fail-stop contract; the
-//! caller halts fatally and the extraction is poisoned (no checkpoint)
-//! before any store mutation.
+//! Violation adjudication (design acceptance test 9, root-time): the
+//! chain RECORDS every crossing it can serve, and lineage breaks are
+//! EVIDENCE, not immediate fatals — under slot-keyed visibility bm may
+//! legitimately hold a different version at a confirmed slot than the
+//! tally crossed (a duplicate-slot shape the latch and the tally can
+//! disagree on), which only the arriving ROOT can adjudicate. The fatal
+//! check is [`crate::feed`]'s root application: a confirmed slot rooting
+//! with a different hash than bm's canonical bank, or a root off the
+//! chain, halts fatally with the extraction poisoned before any store
+//! mutation. The chain's own ambiguity counter surfaces the noisy shapes
+//! (`bm_replay_confirmed_ambiguous_total`).
 
 use std::collections::BTreeMap;
 
@@ -47,15 +49,9 @@ pub struct ConfirmedEntry {
     /// bm's canonical computed hash for the slot, if the canonical chain
     /// reached it (`None` while only a speculative sibling froze there).
     pub canonical_computed: Option<Hash>,
-}
-
-/// A detected confirmed-chain lineage break (fatal evidence).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConfirmedViolation {
-    pub slot: Slot,
-    pub served: SlotHashKey,
-    pub previous_slot: Slot,
-    pub previous_served: SlotHashKey,
+    /// Lineage against the previous entry could not be proven (root
+    /// application adjudicates; see the module header).
+    pub ambiguous: bool,
 }
 
 /// Synchronous counters surfaced as metrics by the feed.
@@ -68,6 +64,12 @@ pub struct ConfirmedChainStats {
     /// decision 2026-09-04: speculation refuses boundary slots, so this
     /// surfaces as a bounded processed/confirmed stall, attributed loudly).
     pub cross_epoch: u64,
+    /// Entries whose lineage could not be proven against their neighbors
+    /// (a sibling-served entry, or a late lower entry against a higher
+    /// tip). Evidence only — root application adjudicates fatally when
+    /// the root arrives (2026-09-04 relaxation: the sync-time fatal was a
+    /// false-positive generator on slot-keyed duplicate shapes).
+    pub ambiguous: u64,
 }
 
 #[derive(Default)]
@@ -88,6 +90,7 @@ impl ConfirmedChain {
     /// current tip, not a descendant). `ancestry_contains(candidate,
     /// ancestor)` answers exact lineage; `canonical_of(slot)` supplies the
     /// canonical-hash evidence field.
+    #[allow(clippy::too_many_arguments)]
     pub fn sync<R, A, C, E>(
         &mut self,
         crossings: impl Iterator<Item = (Slot, Hash)>,
@@ -96,8 +99,7 @@ impl ConfirmedChain {
         canonical_of: C,
         epoch_of: E,
         base_epoch: Epoch,
-    ) -> Result<(), ConfirmedViolation>
-    where
+    ) where
         R: Fn(Slot, Hash) -> Option<SlotHashKey>,
         A: Fn(SlotHashKey, SlotHashKey) -> bool,
         C: Fn(Slot) -> Option<Hash>,
@@ -112,6 +114,7 @@ impl ConfirmedChain {
                 // pending; a later sync retries.
                 continue;
             };
+            let mut ambiguous = false;
             if let Some((previous_slot, previous_served)) = self.tip_evidence() {
                 let canonical = |served: SlotHashKey, computed: Option<Hash>| {
                     computed.is_some_and(|hash| hash == served.1)
@@ -139,12 +142,12 @@ impl ConfirmedChain {
                     slot < previous_slot && ancestry_contains(previous_served, served)
                 };
                 if !consistent {
-                    return Err(ConfirmedViolation {
-                        slot,
-                        served,
-                        previous_slot,
-                        previous_served,
-                    });
+                    // Ambiguous, not proven-fatal: under slot-keyed
+                    // visibility bm may hold the "other" version at a
+                    // confirmed slot. Root application adjudicates when
+                    // the root arrives; record with evidence.
+                    ambiguous = true;
+                    self.stats.ambiguous += 1;
                 }
             }
             let entry = ConfirmedEntry {
@@ -152,6 +155,7 @@ impl ConfirmedChain {
                 served,
                 attested,
                 canonical_computed: canonical_of(slot),
+                ambiguous,
             };
             if epoch_of(slot) != base_epoch {
                 self.stats.cross_epoch += 1;
@@ -159,7 +163,6 @@ impl ConfirmedChain {
             self.entries.insert(slot, entry);
             self.enforce_retention();
         }
-        Ok(())
     }
 
     fn tip_evidence(&self) -> Option<(Slot, SlotHashKey)> {
@@ -290,7 +293,7 @@ mod tests {
                 epoch_of,
                 0,
             )
-            .unwrap();
+            ;
         assert_eq!(chain.tip(), Some(5));
         assert_eq!(chain.len(), 2);
         assert_eq!(chain.get(3).map(|e| e.served), Some(Fork::key(3, 0)));
@@ -317,7 +320,7 @@ mod tests {
                 epoch_of,
                 0,
             )
-            .unwrap();
+            ;
         let entry = chain.get(4).unwrap();
         assert_eq!(entry.served, Fork::key(4, 0));
         assert_eq!(entry.attested, attested);
@@ -325,36 +328,34 @@ mod tests {
     }
 
     #[test]
-    fn second_confirmed_outside_the_chain_lineage_is_fatal() {
-        // Design acceptance test 9: slot 6's served bank (a divergent
-        // version line) does not descend from the previous tip's version.
+    fn sibling_entry_outside_the_chain_lineage_records_ambiguous() {
+        // Slot 6's served bank (a divergent version line) does not descend
+        // from the previous tip's version: recorded as AMBIGUOUS evidence
+        // (root application adjudicates fatally when the root arrives —
+        // the design's containment contract), never a sync-time fatal.
         let mut fork = Fork::default();
         fork.freeze(3, 0);
         fork.freeze(6, 1);
         let mut chain = ConfirmedChain::new();
-        chain
-            .sync(
-                [(3, Hash::new_unique())].into_iter(),
-                |slot, attested| fork.resolve(slot, attested),
-                Fork::ancestry,
-                |_| None,
-                epoch_of,
-                0,
-            )
-            .unwrap();
-        let violation = chain
-            .sync(
-                [(6, Hash::new_unique())].into_iter(),
-                |slot, attested| fork.resolve(slot, attested),
-                Fork::ancestry,
-                |_| None,
-                epoch_of,
-                0,
-            )
-            .unwrap_err();
-        assert_eq!(violation.slot, 6);
-        assert_eq!(violation.previous_slot, 3);
-        assert_eq!(chain.len(), 1, "the violating entry is not recorded");
+        chain.sync(
+            [(3, Hash::new_unique())].into_iter(),
+            |slot, attested| fork.resolve(slot, attested),
+            Fork::ancestry,
+            |_| None,
+            epoch_of,
+            0,
+        );
+        chain.sync(
+            [(6, Hash::new_unique())].into_iter(),
+            |slot, attested| fork.resolve(slot, attested),
+            Fork::ancestry,
+            |_| None,
+            epoch_of,
+            0,
+        );
+        assert_eq!(chain.stats().ambiguous, 1);
+        assert!(chain.get(6).unwrap().ambiguous);
+        assert_eq!(chain.len(), 2, "the ambiguous entry records as evidence");
     }
 
     #[test]
@@ -371,7 +372,7 @@ mod tests {
                 epoch_of,
                 0,
             )
-            .unwrap();
+            ;
         assert_eq!(chain.tip(), Some(4));
         assert_eq!(chain.len(), 1, "slot 3's crossing stays pending");
         // Slot 3's bank freezes late (a sibling version on the same
@@ -387,7 +388,7 @@ mod tests {
                 epoch_of,
                 0,
             )
-            .unwrap();
+            ;
         assert_eq!(chain.len(), 2);
         assert_eq!(chain.tip(), Some(4), "the tip is unchanged by the late lower entry");
     }
@@ -404,15 +405,13 @@ mod tests {
             .sync([(4, Hash::new_unique())].into_iter(), |slot, attested| {
                 fork.resolve(slot, attested)
             }, Fork::ancestry, |_| None, epoch_of, 0)
-            .unwrap();
+            ;
         fork.freeze(3, 1);
-        let violation = chain
-            .sync([(3, Hash::new_unique())].into_iter(), |slot, attested| {
-                fork.resolve(slot, attested)
-            }, Fork::ancestry, |_| None, epoch_of, 0)
-            .unwrap_err();
-        assert_eq!(violation.slot, 3);
-        assert_eq!(violation.previous_slot, 4);
+        chain.sync([(3, Hash::new_unique())].into_iter(), |slot, attested| {
+            fork.resolve(slot, attested)
+        }, Fork::ancestry, |_| None, epoch_of, 0);
+        assert_eq!(chain.stats().ambiguous, 1);
+        assert!(chain.get(3).unwrap().ambiguous, "late divergent lower entry flags evidence");
     }
 
     #[test]
@@ -434,7 +433,7 @@ mod tests {
                 epoch_of,
                 0,
             )
-            .unwrap();
+            ;
         assert_eq!(chain.len(), CHAIN_RETENTION);
         assert_eq!(chain.stats().evicted, 8);
         assert_eq!(chain.tip(), Some(CHAIN_RETENTION as Slot + 7));
@@ -467,7 +466,7 @@ mod tests {
                 epoch_of,
                 0,
             )
-            .unwrap();
+            ;
         chain
             .sync(
                 [(102, Hash::new_unique())].into_iter(),
@@ -477,23 +476,23 @@ mod tests {
                 epoch_of,
                 0,
             )
-            .unwrap();
+            ;
         assert_eq!(chain.tip(), Some(102));
 
         // A divergent sibling at 103 (no canonical freeze): the fast path
-        // does not apply and the purged ancestry cannot justify it.
+        // does not apply and the purged ancestry cannot justify it —
+        // recorded as ambiguous evidence, root adjudicates.
         fork.freeze(103, 1);
-        let violation = chain
-            .sync(
-                [(103, Hash::new_unique())].into_iter(),
-                |slot, attested| fork.resolve(slot, attested),
-                purged,
-                canonical_of,
-                epoch_of,
-                0,
-            )
-            .unwrap_err();
-        assert_eq!(violation.slot, 103);
+        chain.sync(
+            [(103, Hash::new_unique())].into_iter(),
+            |slot, attested| fork.resolve(slot, attested),
+            purged,
+            canonical_of,
+            epoch_of,
+            0,
+        );
+        assert_eq!(chain.stats().ambiguous, 1);
+        assert!(chain.get(103).unwrap().ambiguous);
     }
 
     #[test]
@@ -512,7 +511,7 @@ mod tests {
                 epochs,
                 0,
             )
-            .unwrap();
+            ;
         assert_eq!(chain.stats().cross_epoch, 1);
         assert_eq!(chain.len_above(100), 1, "the unrooted entry above the base");
     }

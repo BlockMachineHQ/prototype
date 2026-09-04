@@ -604,13 +604,6 @@ enum ReplayFeedError {
     /// neighbors' served banks — >1/3 equivocation or bm holding a wrong
     /// version at a confirmed slot. Fatal and extraction-poisoned BEFORE
     /// any store mutation (design acceptance test 9).
-    #[error("confirmed-chain lineage break at slot {slot}: served {served:?} outside previous {previous_slot}'s {previous_served:?}")]
-    ConfirmedViolation {
-        slot: Slot,
-        served: bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey,
-        previous_slot: Slot,
-        previous_served: bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey,
-    },
     /// A supermajority root landed off bm's canonical chain, or a
     /// confirmed slot being rooted carries a different hash than the
     /// canonical bank bm is about to make durable (observer-bank Phase 5:
@@ -1747,7 +1740,6 @@ fn fatal_reason(error: &ReplayFeedError) -> &'static str {
         ReplayFeedError::EpochAdvancePanicked { .. } => "epoch_advance_panic",
         ReplayFeedError::MissingCompletedSlot { .. } => "missing_completed_slot",
         ReplayFeedError::BlockVerify { .. } => "block_verify",
-        ReplayFeedError::ConfirmedViolation { .. } => "confirmed_violation",
         ReplayFeedError::RootViolation { .. } => "root_violation",
         ReplayFeedError::Transaction(_) => "transaction",
         ReplayFeedError::Locks(_) => "entry_locks",
@@ -2283,7 +2275,7 @@ fn replay_ready_slots(
                 // is the Phase 4 confirmed-chain lineage break the freeze
                 // notification surfaces. Bounded (one per Wait visit) and
                 // kill-switchable.
-                if let Some(violation) = run_speculative_step(
+                run_speculative_step(
                     window,
                     driver,
                     pool,
@@ -2295,9 +2287,7 @@ fn replay_ready_slots(
                     commitment,
                     bridge,
                     confirmed_chain,
-                ) {
-                    return Err(fatal_confirmed_violation(violation));
-                }
+                );
                 // Roots can advance while the frontier waits (a stall or a
                 // long confirmation gap): keep applying them at Wait
                 // cadence so durability tracks root evidence, not commits.
@@ -2401,7 +2391,7 @@ fn replay_ready_slots(
         // crossing and pull-syncs the RAM confirmed chain — BEFORE oracle
         // reconciliation and the scratch promote, so a lineage break halts
         // before any store mutation (design acceptance test 9).
-        if let Some(violation) = note_frozen_and_sync(
+        note_frozen_and_sync(
             slot,
             commitment,
             bridge,
@@ -2409,9 +2399,7 @@ fn replay_ready_slots(
             shadow,
             driver,
             observer_forks,
-        ) {
-            return Err(fatal_confirmed_violation(violation));
-        }
+        );
 
         let reconcile_start = Instant::now();
         reconcile_oracle(slot, &outcome, oracle, driver, commitment, bridge)?;
@@ -2467,7 +2455,7 @@ fn replay_ready_slots(
         // then a no-op (the frontier already advanced).
         let newly_visible = commitment.lock().unwrap().note_committed(slot);
         publish_cluster_confirmed(bridge, &newly_visible, commitment);
-        if let Some(violation) = note_frozen_and_sync(
+        note_frozen_and_sync(
             slot,
             commitment,
             bridge,
@@ -2475,9 +2463,7 @@ fn replay_ready_slots(
             shadow,
             driver,
             observer_forks,
-        ) {
-            return Err(fatal_confirmed_violation(violation));
-        }
+        );
 
         let housekeeping_start = Instant::now();
         driver.set_slot(slot);
@@ -2527,7 +2513,7 @@ fn replay_ready_slots(
         publish_commit(bridge, slot, parent, &outcome, driver, commitment);
         // The commit path's catch-up flush (crossings that latched after
         // the freeze) feeds the chain too.
-        if let Some(violation) = note_frozen_and_sync(
+        note_frozen_and_sync(
             slot,
             commitment,
             bridge,
@@ -2535,9 +2521,7 @@ fn replay_ready_slots(
             shadow,
             driver,
             observer_forks,
-        ) {
-            return Err(fatal_confirmed_violation(violation));
-        }
+        );
         // Phase 5: apply verified cluster roots (durability, Rooted
         // publication, account cadence, shadow reroots) at commit cadence.
         apply_cluster_roots(
@@ -2619,8 +2603,9 @@ fn shadow_observe(
 /// Phase 4 freeze notification + chain sync: publish the slot's pending
 /// crossing (agave `notify_or_defer`'s freeze-gated publication — slot-keyed,
 /// bm serves whatever bank it froze at the slot), then pull-sync the RAM
-/// confirmed chain from the tracker's crossings. Returns the lineage break,
-/// if the sync detected one (fatal before any store mutation).
+/// confirmed chain from the tracker's crossings. Ambiguous lineages record
+/// as evidence (`bm_replay_confirmed_ambiguous_total`); root application
+/// is the fatal adjudicator.
 #[allow(clippy::too_many_arguments)]
 fn note_frozen_and_sync(
     slot: Slot,
@@ -2630,7 +2615,7 @@ fn note_frozen_and_sync(
     shadow: &crate::shadow::ShadowSelector,
     driver: &ReplayDriver,
     observer_forks: &crate::observer::ObserverForks,
-) -> Option<crate::confirmed::ConfirmedViolation> {
+) {
     let newly_visible = commitment.lock().unwrap().note_frozen(slot);
     if !newly_visible.is_empty() {
         publish_cluster_confirmed(bridge, &newly_visible, commitment);
@@ -2658,37 +2643,22 @@ fn note_frozen_and_sync(
                     .map(|(_root, hash)| (slot, *hash))
             })
     };
-    confirmed_chain
-        .sync(
-            crossings.into_iter(),
-            resolve,
-            |candidate, ancestor| shadow.hsf().ancestors(candidate).contains(&ancestor),
-            |slot| driver.bank_hash_at(slot),
-            |slot| epoch_schedule.get_epoch(slot),
-            base_epoch,
-        )
-        .err()
-}
-
-/// Count, log, and shape a confirmed-chain lineage break as the fatal
-/// error (the run loop converts it to `fatal_halt` + checkpoint refusal —
-/// the extraction-poisoning path).
-fn fatal_confirmed_violation(
-    violation: crate::confirmed::ConfirmedViolation,
-) -> ReplayFeedError {
-    counter!(CONFIRMED_VIOLATION).increment(1);
-    tracing::error!(
-        slot = violation.slot,
-        served = ?violation.served,
-        previous_slot = violation.previous_slot,
-        previous_served = ?violation.previous_served,
-        "confirmed-chain lineage break — fatal, extraction poisoned"
+    let before = confirmed_chain.stats().ambiguous;
+    confirmed_chain.sync(
+        crossings.into_iter(),
+        resolve,
+        |candidate, ancestor| shadow.hsf().ancestors(candidate).contains(&ancestor),
+        |slot| driver.bank_hash_at(slot),
+        |slot| epoch_schedule.get_epoch(slot),
+        base_epoch,
     );
-    ReplayFeedError::ConfirmedViolation {
-        slot: violation.slot,
-        served: violation.served,
-        previous_slot: violation.previous_slot,
-        previous_served: violation.previous_served,
+    if confirmed_chain.stats().ambiguous > before {
+        tracing::warn!(
+            slot,
+            chain_tip = ?confirmed_chain.tip(),
+            "confirmed-chain ambiguous lineage recorded — root application will adjudicate"
+        );
+        counter!(CONFIRMED_VIOLATION).increment(1);
     }
 }
 
@@ -2741,10 +2711,10 @@ fn run_speculative_step(
     commitment: &Mutex<CommitmentTracker>,
     bridge: &Bridge,
     confirmed_chain: &mut crate::confirmed::ConfirmedChain,
-) -> Option<crate::confirmed::ConfirmedViolation> {
+) {
     use crate::metrics::{SPECULATIVE_EXECUTED, SPECULATIVE_FAILED, SPECULATIVE_SKIPPED};
     if std::env::var_os("BM_SPECULATIVE_EXEC").is_some_and(|v| v == "0") {
-        return None;
+        return;
     }
     let frontier = driver.current_slot();
     let Some((slot, root)) = observer_forks
@@ -2761,16 +2731,16 @@ fn run_speculative_step(
                 .is_none_or(|primary| primary != root)
         })
     else {
-        return None;
+        return;
     };
     // Boundary slots refuse speculation: `advance_epoch` is chain-global.
     if driver.epoch_beyond_support(slot).is_some() {
         counter!(SPECULATIVE_SKIPPED).increment(1);
-        return None;
+        return;
     }
     let Some(snapshot) = driver.begin_speculative() else {
         counter!(SPECULATIVE_SKIPPED).increment(1); // active reward window
-        return None;
+        return;
     };
     // Take the sibling by identity — a sibling take leaves the primary
     // (and head-sharing siblings' head source) intact for the canonical
@@ -2780,13 +2750,13 @@ fn run_speculative_step(
         Ok(_) => {
             driver.end_speculative(snapshot);
             counter!(SPECULATIVE_SKIPPED).increment(1);
-            return None;
+            return;
         }
         Err(error) => {
             driver.end_speculative(snapshot);
             tracing::debug!(slot, %root, %error, "speculative take failed");
             counter!(SPECULATIVE_SKIPPED).increment(1);
-            return None;
+            return;
         }
     };
     let started = Instant::now();
@@ -2848,10 +2818,9 @@ fn run_speculative_step(
                 // Phase 4: the sibling's freeze is a freeze notification
                 // too — slot-keyed visibility publishes a crossing on bm's
                 // sibling bank even before the canonical chain reaches the
-                // slot. A lineage break from the sync is the one fatal
-                // sibling outcome (confirmed-state evidence, not the
-                // sibling's execution).
-                let violation = note_frozen_and_sync(
+                // slot (ambiguous lineages record as evidence; root
+                // application adjudicates).
+                note_frozen_and_sync(
                     slot,
                     commitment,
                     bridge,
@@ -2869,7 +2838,6 @@ fn run_speculative_step(
                     entries = outcome.entry_count,
                     "speculative sibling bank frozen"
                 );
-                return violation;
             }
         }
         Ok(Err(error)) => {
@@ -2883,7 +2851,6 @@ fn run_speculative_step(
             tracing::warn!(slot, %root, "speculative sibling bank died: panic");
         }
     }
-    None
 }
 
 /// Choose the next slot to commit from the frontier `parent`: the duplicate-
@@ -5292,16 +5259,14 @@ mod tests {
         // The tally crossed on a DIFFERENT hash and the chain recorded it
         // (served = bm's canonical bank; attested = the cluster's hash).
         let attested = Hash::new_unique();
-        confirmed_chain
-            .sync(
-                std::iter::once((2, attested)),
-                |slot, _| Some((slot, canonical)),
-                |_, _| true,
-                |slot| (slot == 2).then_some(canonical),
-                |_| 0,
-                0,
-            )
-            .unwrap();
+        confirmed_chain.sync(
+            std::iter::once((2, attested)),
+            |slot, _| Some((slot, canonical)),
+            |_, _| true,
+            |slot| (slot == 2).then_some(canonical),
+            |_| 0,
+            0,
+        );
 
         commitment.lock().unwrap().observe_root(voter, Some(2), 2);
         let error = apply_cluster_roots(
