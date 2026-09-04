@@ -1132,6 +1132,18 @@ compact live-status page.
 Links into `bm-infra` use `main` temporarily until its initial infrastructure
 commit can be pinned.
 
+## 2026-09-04 (promoted `v0.1-gpa` fresh soak)
+
+- **Validated the promoted line fresh on D1** — the operator's default
+  `make run` at `910ca20` (code-identical to `1805b98`) discarded the
+  `444171257` checkpoint store by design (`--fresh-snapshot`) and replicated
+  the fresh-seed fast path (manifest→driver-ready 0.664 s, zero location
+  fallbacks, cache counts vote `6,851` / stake `1,412,373`). Replay held tip
+  for ~46 minutes: 9,302 exact matches with zero mismatch, cluster-only,
+  repair drop, and prefetch fault across all samples. Operator-directed
+  `make stop` exited 0 and published clean reusable checkpoint `444185665` →
+  [report](docs/reports/2026-09-04-d1-gpa-promoted-fresh-soak.md).
+
 ## 2026-09-04 (GPA fresh-seed experiment)
 
 - **Removed the redundant fresh-bootstrap stake/vote owner rescan** — `1805b98`
