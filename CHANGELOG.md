@@ -1,5 +1,26 @@
 # bm — changelog
 
+## 2026-09-05 (session 10 — the blocker-3 anatomy captured + fenced)
+
+- **The captured trail pinned the loss** (A1 leg `90e171e`, fresh
+  resume, 38,482 slots): the fourth repro's payer was born at
+  `444429792` by another self-closing drain; its FUNDING SOURCE died at
+  slot `444428522` — the source's write staged into the scratch on time
+  (04:32:02.272) but the promoted scratch missed it (59 keys committed
+  at .3398+; this key never). Across the leg **1,629 orphaned writes**
+  share the signature in bursts (whole scratch objects stranded). The
+  probe confirmed pure absence at the failure (no tombstone, no
+  pending, not in base).
+- **The cover identified**: the resume-oracle starvation froze
+  `oldest_unreconciled` at resume+3 for the ENTIRE leg — nothing
+  reconciled, so the divergent slots' hash mismatches stayed hidden.
+  The starvation and the view hole are one investigation now.
+- **Scratch birth-slot fencing landed (`85ca7de`)**: every scratch
+  carries its birth slot; `stage_active` and `promote_scratch` assert
+  the caller's slot matches — the silent stranding becomes a loud
+  supervised fatal naming both slots. `prepare_slot` replaces a foreign
+  empty leftover scratch instead of silently reusing it. Live on A1.
+
 ## 2026-09-05 (session 9, late night — probe readout + birth tracing)
 
 - **The third blocker-3 reproduction delivered the probe readout**
