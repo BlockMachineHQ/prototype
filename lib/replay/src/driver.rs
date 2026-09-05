@@ -2265,9 +2265,19 @@ impl ReplayDriver {
                     live.is_empty(),
                     "prepare_slot({slot}) with a non-empty unpromoted scratch"
                 );
+                // Reuse is legal only for the SAME slot's re-prepare; a
+                // foreign empty scratch (e.g. a dropped speculative window)
+                // is replaced with a correctly-tagged one.
+                if live.birth_slot() != slot {
+                    *scratch = Some(Arc::new(crate::observer::SpeculativeScratch::for_slot(
+                        self.store.clone(),
+                        slot,
+                    )));
+                }
             } else {
-                *scratch = Some(Arc::new(crate::observer::SpeculativeScratch::new(
+                *scratch = Some(Arc::new(crate::observer::SpeculativeScratch::for_slot(
                     self.store.clone(),
+                    slot,
                 )));
             }
         }
@@ -4726,6 +4736,17 @@ impl ReplayDriver {
         let scratch = self.active_scratch();
         match scratch {
             Some(scratch) => {
+                // Blocker-3 fence: a write staged into a scratch born for a
+                // DIFFERENT slot is the silent-loss anatomy — the write
+                // rides a scratch that a later promote for ITS birth slot
+                // will never take (or a speculative drop discards). Fail
+                // loud with both slots named.
+                assert_eq!(
+                    scratch.birth_slot(),
+                    slot,
+                    "foreign-scratch write: staging slot {slot} into a scratch born for {}",
+                    scratch.birth_slot(),
+                );
                 for (pubkey, account) in writes {
                     scratch.stage_write(pubkey, account);
                 }
@@ -4748,6 +4769,14 @@ impl ReplayDriver {
         let Some(scratch) = scratch else {
             return Ok(());
         };
+        // Blocker-3 fence: promoting anything but this slot's scratch
+        // strands every write the other scratch still holds.
+        assert_eq!(
+            scratch.birth_slot(),
+            slot,
+            "foreign-scratch promote: committing slot {slot} but the scratch was born for {}",
+            scratch.birth_slot(),
+        );
         let delta = scratch.take_writes();
         let writes = delta
             .into_iter()

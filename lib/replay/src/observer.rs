@@ -86,6 +86,13 @@ pub struct SpeculativeScratch {
     shared: Arc<OverlayStore>,
     writes: std::sync::Mutex<HashMap<Pubkey, ScratchEntry>>,
     bytes: std::sync::atomic::AtomicU64,
+    /// The slot this scratch was born for (`u64::MAX` marks the
+    /// speculative window's scratch). Staging sites assert the caller's
+    /// slot matches: a write staged into a FOREIGN scratch is the
+    /// blocker-3 silent-loss anatomy (2026-09-05: a 444428522 write
+    /// staged on time, promoted scratch missed it — 1,629 orphaned
+    /// writes over one leg), so the mismatch must fail LOUD.
+    birth_slot: Slot,
 }
 
 /// One entry of the scratch's net delta: a final write, or a delete of an
@@ -113,11 +120,23 @@ enum ScratchEntry {
 
 impl SpeculativeScratch {
     pub fn new(shared: Arc<OverlayStore>) -> Self {
+        Self::for_slot(shared, Slot::MAX)
+    }
+
+    /// The scratch for `slot` (canonical replay) — tagged so staging-site
+    /// asserts can catch a foreign-scratch write.
+    pub fn for_slot(shared: Arc<OverlayStore>, slot: Slot) -> Self {
         Self {
             shared,
             writes: std::sync::Mutex::new(HashMap::new()),
             bytes: std::sync::atomic::AtomicU64::new(0),
+            birth_slot: slot,
         }
+    }
+
+    /// The slot this scratch was born for (`u64::MAX` = speculative).
+    pub fn birth_slot(&self) -> Slot {
+        self.birth_slot
     }
 
     /// Read through the scratch: a private write shadows the shared overlay
