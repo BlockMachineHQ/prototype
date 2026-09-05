@@ -1,5 +1,20 @@
 # bm — changelog
 
+## 2026-09-05 (session 10, addendum — epoch-crossing lag attributed)
+
+- **The "exact match lagging" episode on the A1 `85ca7de` leg
+  root-attributed and self-healed**: the epoch-1029 boundary crossing
+  (444,528,000) slowed replay; the frontier fell >128 slots behind the
+  tip; the gossip window gate dropped the entire live vote stream
+  (~1,020/s out-of-window); confirmation degraded to the block-harvest
+  while the frontier closed at ~1.4 slots/s net and re-entered the
+  window in ~7 minutes — votes (+218/s in-window), the supermajority
+  root, and the applied root all resumed; zero mismatch, oracle
+  reconciling (fresh leg — the starvation cover is resume-specific).
+  `bm_bank_slot` appeared frozen mid-episode because the catch-up apply
+  batch's 20k-slot flush FIFO was still draining. Expected signature for
+  the acceptance soak at every boundary crossing, not a failure.
+
 ## 2026-09-05 (session 10 — the blocker-3 anatomy captured + fenced)
 
 - **The captured trail pinned the loss** (A1 leg `90e171e`, fresh

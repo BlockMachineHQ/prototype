@@ -180,6 +180,24 @@ bar before `main` can be called fully gated.
 
 ## Known problems
 
+### 2026-09-05 epoch-1029 crossing lag episode (attributed, self-healed)
+
+The A1 `85ca7de` leg's exact-match tip lagged the cluster by ~21k slots
+around the epoch boundary (444,528,000, 1028→1029): the boundary
+crossing slowed replay, the frontier fell >128 slots behind the tip, and
+the gossip vote window gate (`HARVEST_WINDOW`) dropped the ENTIRE live
+vote stream (~1,020 votes/s, all out-of-window) — latch confirmation
+degraded to the block-harvest only while the frontier closed at ~1.4
+slots/s net, re-entering the window in ~7 minutes; votes, the
+supermajority root, and the applied root then caught up (zero mismatch;
+`bm_bank_slot` mid-episode was the 20k-slot flush batch draining, not a
+freeze). Attribution: the epoch-boundary replay cost trips the +128
+window wedge — benign at lag <128, a confirmation-degradation trap above
+it (recovered both here and in the prior canary excursions). The
+acceptance soak WILL cross boundaries (~2.5-day cadence) and should
+expect this signature; the oracle kept reconciling on this FRESH leg
+(the starvation cover is the resume-path bug).
+
 These are all currently known correctness, durability, and operational gaps.
 Urgent target blockers are repeated above so their ordering remains visible.
 
