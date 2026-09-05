@@ -1,5 +1,24 @@
 # bm — changelog
 
+## 2026-09-05 (session 9, late night — probe readout + birth tracing)
+
+- **The third blocker-3 reproduction delivered the probe readout**
+  (fresh leg `1b0d797`, fatal at `444383707`): the payer was born at
+  `444383642` by a self-closing drain tx (the same shape as both prior
+  repros), bm replayed the full funding block (963/963 txs), and the
+  probe showed PURE ABSENCE — hot=none, pending=none, no tombstone,
+  base=Absent — pinning the loss BEFORE stage_commit (hot removal
+  implies the same request carried the write durable). The
+  birth-tracing ring (`cdca262`+`b90afb3`) now traces the 256 most
+  recent account births through every tier live on A1; the next
+  reproduction names the exact losing line.
+- **Two OOM root causes fixed**: the write-delta stash leak
+  (`1b0d797` — publish_account_updates' subscriber gate skipped the
+  take, accumulating ~1-16 MB/slot; the PRIMARY) and root-application
+  warmup starvation (`0b33be4` — bootstrap-root seeding + the catch-up
+  fast path). The Phase 5 stop path validated live twice more (clean
+  SIGINT → drain → checkpoint, exit 0).
+
 ## 2026-09-05 (session 9, night — OOM fix + blocker-3 instrumentation)
 
 - **Fixed the catch-up OOM (`0b33be4`)**: a fresh leg's root aggregation

@@ -448,11 +448,21 @@ revisions; they do not make D1 an active runtime host.
     slots into fresh catch-up) root-caused to the S3 sealing gate
     starving during gossip-root warmup — fixed at `0b33be4` (bootstrap
     root seeding + the catch-up fast path; see CHANGELOG). Blocker-3
-    instrumentation landed (`96c27cc`): both failing payers confirmed
-    freshly-created in-range wallets whose funding bm executed
-    (full-block replays, hashes matched) and then lost post-freeze —
-    the ALT-audit missing-view probe + BM_TRACE_ACCOUNTS will name the
-    losing tier on the next reproduction.
+    instrumentation landed (`96c27cc`..`b90afb3`): three reproductions
+    confirm the SAME shape — every failing payer is a freshly-created
+    wallet born by a SELF-CLOSING DRAIN TX (source empties to zero and
+    closes; the new wallet takes the full balance), bm replays the full
+    funding blocks (963/963, 1174/1174 txs; hashes matched), and the
+    birth-write then vanishes. The third repro's probe readout (live,
+    `444383670`): pure absence — hot=none, pending=none, no tombstone,
+    base=Absent — which pins the loss BEFORE stage_commit (a flush
+    removes hot entries only by carrying them durable in the same
+    request). The birth-tracing ring (`b90afb3`, live on A1) keeps the
+    256 most recent account births traced through SVM loads, scratch
+    staging, stage_commit, and durable flush — the next reproduction
+    captures the exact line where the trail stops. Two OOM root causes
+    also fixed on the way (`0b33be4` root-warmup starvation;
+    `1b0d797` the write-delta stash leak — the primary).
 - [ ] Close remaining non-urgent P0 problems required for a usable MVP.
 
 ## Dependencies
