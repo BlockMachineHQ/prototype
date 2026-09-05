@@ -4873,6 +4873,12 @@ impl ReplayDriver {
                 }
                 let mut bh = lock_recover(&self.branch.bankhash);
                 for (pubkey, prev) in prevs {
+                    if prev.is_none()
+                        && let Some(new) = writes.iter().find(|(key, _)| key == &pubkey)
+                        && new.1.lamports() > 0
+                    {
+                        crate::overlay::trace_birth(pubkey);
+                    }
                     bh.slot_initial.entry(pubkey).or_insert(prev);
                 }
             }

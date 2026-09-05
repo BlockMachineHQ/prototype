@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::str::FromStr as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -252,9 +252,33 @@ fn account_trace_set() -> &'static HashSet<Pubkey> {
     })
 }
 
-/// Whether `pubkey` is in the `BM_TRACE_ACCOUNTS` diagnostic set.
+/// Runtime trace additions — the recent-birth ring (blocker-3: every
+/// observed loss is a BIRTH-write vanishing between the fold and the
+/// view, so the most recent births stay traced until proven durable).
+/// Bounded; births are tens per slot at mainnet rates.
+fn runtime_trace_set() -> &'static RwLock<HashSet<Pubkey>> {
+    static SET: OnceLock<RwLock<HashSet<Pubkey>>> = OnceLock::new();
+    SET.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+/// Trace `pubkey` until the ring rolls it out (recent births).
+pub fn trace_birth(pubkey: Pubkey) {
+    const BIRTH_RING: usize = 256;
+    static RING: Mutex<VecDeque<Pubkey>> = Mutex::new(VecDeque::new());
+    let mut ring = RING.lock().unwrap();
+    if ring.len() == BIRTH_RING {
+        if let Some(evicted) = ring.pop_front() {
+            runtime_trace_set().write().unwrap().remove(&evicted);
+        }
+    }
+    ring.push_back(pubkey);
+    runtime_trace_set().write().unwrap().insert(pubkey);
+}
+
+/// Whether `pubkey` is traced (env set or recent-birth ring).
 pub fn account_traced(pubkey: &Pubkey) -> bool {
     account_trace_set().contains(pubkey)
+        || runtime_trace_set().read().unwrap().contains(pubkey)
 }
 
 impl OverlayStore {
