@@ -136,6 +136,7 @@ pub const CONFIRMED_PENDING_ROOT: &str = "bm_replay_confirmed_pending_root";
 pub const CONFIRMED_CROSS_EPOCH: &str = "bm_replay_confirmed_cross_epoch_total";
 pub const CONFIRMED_VIOLATION: &str = "bm_replay_confirmed_violation_total";
 pub const OVERLAY_UNSEALED_SLOTS: &str = "bm_replay_overlay_unsealed_slots";
+pub const ALT_TX_NOT_PROCESSED: &str = "bm_replay_alt_tx_notprocessed_total";
 
 // ---- epoch boundary (feature transitions) ----
 /// Core-BPF migration/upgrade failures at an epoch boundary. agave
@@ -506,6 +507,10 @@ pub fn describe() {
     describe_counter!(
         CONFIRMED_VIOLATION,
         "Confirmed-chain lineage breaks (fatal, extraction poisoned): a confirmed bank outside the chain's exact lineage"
+    );
+    describe_counter!(
+        ALT_TX_NOT_PROCESSED,
+        "Transactions dropped per-tx at sanitize for ALT-resolution failures (table absent / index outside the table — agave check-stage semantics; a cluster-executed drop still diverges the bank hash and the oracle mismatch stays fatal)"
     );
     describe_gauge!(
         OVERLAY_UNSEALED_SLOTS,

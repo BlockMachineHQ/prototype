@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-04 (session 9).
+**Last updated:** 2026-09-05 (session 11).
 
 ## Current state
 
@@ -106,6 +106,29 @@ schema-v10 checkpoint contract: one reusable checkpoint is published only
 after a clean shutdown; every crash, fatal exit, mismatch, interrupted final
 publication, dirty store, or old schema requires a fresh network snapshot.
 
+### Session-11 crash inventory — already fixed (excluded from next work)
+
+The `v0.1-spec-replay` branch crashed repeatedly while landing Phases
+3-5; these causes are FIXED and verified live (do not re-investigate):
+confirmed-chain lineage false-positives (`fc9c23f`, `825bb86`,
+`cf1ef89` — now evidence-only); the write-delta stash OOM (`1b0d797`,
+primary) and root-warmup starvation (`0b33be4`); same-pubkey vote
+batches tripping the HSF invariant (`d43231e`); the bridge reader's
+flush-sender join deadlock (`81fb09f`); the epoch-crossing vote-window
+wedge (attributed, self-heals — expected at every boundary). The five
+ALT crashes are `STRAND` (blocker 1). Hosts: A1 down (fatal, dirty
+store, artifact preserved); P1 down; branch head pushed.
+
+**Next agent:** read blockers 1-2 above (the urgent pair), the
+[session-10 evidence](docs/reports/), and
+[the view-hole findings](docs/reports/2026-09-04-alt-view-hole-findings.md)
+first. The birth-ring tracing + ALT-audit probes + scratch fencing are
+live in the code — relaunch A1 fresh and let the instruments name the
+stranding line. Phases 4-5 (publication semantics) are code-complete;
+the remaining parity steps (S6 divergence window → S7 one-shot latch
+removal → S8 acceptance soak) are blocked on STRAND/RESUME-STARVE for a
+48-hour clean soak.
+
 ## Targets to meet
 
 1. Replay current mainnet from a fresh snapshot on the Agave 4.2.1 line with
@@ -128,34 +151,59 @@ bar before `main` can be called fully gated.
 
 ## Blockers (urgent)
 
-1. [x] **Fix operator stop and checkpoint publication.** `make d1-stop` now
+1. [ ] **`STRAND` — the scratch-stranding family (blocker 3's root cause;
+    NEXT URGENT, ahead of all remaining parity steps).** Five live crashes,
+    three variants, one bug: a staged write never reaches `stage_commit`.
+    - Variant A, table CREATE lost ("loads an address table account that
+      doesn't exist"): 444008486, 444225584, 444290923, 444383707.
+    - Variant B, wallet birth-write lost (payer absent downstream):
+      the 444428522 chain → 444429861.
+    - Variant C, table EXTEND lost → stale-short copy → "lookup uses an
+      invalid index": 444595964 (bm's copy 20 addresses vs the chain's 27;
+      the failing tx SUCCEEDED on-chain; artifact preserved on A1 at
+      `extracted/fatal-evidence-slot-444595963.txt`).
+    - Captured facts (session 10): **1,629 orphaned writes per leg**
+      (staged into a scratch, never committed, never re-touched; bursts =
+      whole scratch objects); the 444428522 write staged ON TIME into the
+      correct scratch yet the promoted scratch missed it (59 sibling keys
+      committed); **the birth-slot fence (`85ca7de`) has not fired** — the
+      loss bypasses foreign-scratch staging. Remaining window:
+      `take_writes → promote → stage_commit → pending → seal`, or the
+      victim tx never executed (recursion: its own fee payer an earlier
+      orphan).
+    - Next-agent plan: (1) recover the 444595964 extend tx (table
+      `y9h6AfR9x6nNVUKCsnDNt9qyU7ua5NZeDs6GqgLis3N` history → the extend
+      in 444595924-964 → bm log: executed-and-stranded vs
+      never-executed); (2) audit the remaining write path for a per-key
+      loss the fence missed; (3) land count-consistency fencing (the
+      freeze fold's changed-count vs the scratch len vs promote's taken
+      count — a mismatch names the stranding moment loudly); (4) relaunch
+      A1 fresh with fences + the birth ring (archives consumed → fresh
+      fetch).
+2. [ ] **`RESUME-STARVE` — the resume-oracle starvation (the cover; NEXT
+    URGENT, investigate with STRAND).** `oldest_unreconciled` freezes at
+    resume+3 for entire resumed legs (deterministic per the session-7
+    regression; fresh legs reconcile ~100%). It hides STRAND's hash
+    divergences from the mismatch fatal — the two bugs are one
+    investigation. Start from the resume path's oracle restoration (the
+    restored-tally tail; `vote_scan_ms` collapses ~6x).
+3. [x] **Fix operator stop and checkpoint publication.** `make d1-stop` now
    identifies the exact run binary, signals bm directly, waits without forced
    escalation, verifies exit zero, and checks the reusable checkpoint. The
    2026-08-23 resumed D1 leg passed this supported path.
-2. [x] **Finish live validation of historical slot parameters.** The 2026-08-22
+4. [x] **Finish live validation of historical slot parameters.** The 2026-08-22
    fresh run exact-matched through the active current-mainnet regime, and the
    2026-08-23 same-store resume added 238 exact matches before a second clean
    stop. The 48-hour acceptance duration remains explicitly waived, not passed.
-3. [ ] **Classify and fix the bm-side account-view hole behind the
-   missing/inactive-ALT fatal.** Root-cause shape established 2026-09-04
-   ([findings](docs/reports/2026-09-04-alt-view-hole-findings.md)): the
-   fatal is the tail of a cascade where an ALT table's create/fund
-   transactions fail bm's SVM load with `AccountNotFound` on their FEE
-   PAYER — a wallet that EXISTS on mainnet (RPC-verified, 6,190,480
-   lamports) alongside the table it created; bm's account view loses live
-   on-chain accounts. Four deterministic reproductions at two slots
-   (443969459 and 444008486 — the latter killing BOTH overnight legs at
-   the same slot/entry/table); twin artifacts preserved on both hosts at
-   `extracted/fatal-evidence-slot-444008485.txt`, the pre-scratch
-   2026-08-31 evidence at
-   `/home/bm/fatal-evidence/20260831-alt-slot443139151/` (which shows the
-   identical cascade — pre-existing, NOT a Phase-2 regression; tombstone
-   baselines normal — surgical loss). Likely the same hole drives the
-   oracle starvation (see ORACLE-STARVATION). **Operator decision
-   2026-09-04: investigation DEFERRED — completing speculative replay
-   takes priority; probes and containment framing recorded in the
-   findings report.**
-4. [x] **Diagnose the zero-subtree-stake confirmation stall.** Root-caused,
+5. [ ] **Classify and fix the bm-side account-view hole behind the
+   missing/inactive-ALT fatal — MERGED INTO `STRAND` (blocker 1 above).**
+   The five reproductions are the scratch-stranding family; the anatomy,
+   captured facts, and the next-agent plan live in blocker 1. ALT
+   per-tx-failure containment landed 2026-09-05: the two ALT-resolution
+   errors no longer kill legs per-tx (agave check-stage semantics; the
+   bank-hash mismatch on cluster-executed drops stays the fatal
+   detector).
+6. [x] **Diagnose the zero-subtree-stake confirmation stall.** Root-caused,
     fixed (`db3ae38`), and accepted on the P1 canary 2026-09-02
     ([fix-acceptance report](docs/reports/2026-09-02-blocker4-fix-p1-canary-acceptance.md)):
     single-shot completions evicted at the old 8,192-slot feed-map cap lost
@@ -165,15 +213,15 @@ bar before `main` can be called fully gated.
     window state. The canary reproduced the burst conditions live — two
     transient post-tip lag excursions self-healed (14,350 heals, zero
     drops, zero mismatch, no wedge) through 4h44m+ at tip.
-5. [ ] **Prove the 64-GB-class memory envelope under stalls and shorter slots.**
+7. [ ] **Prove the 64-GB-class memory envelope under stalls and shorter slots.**
    Bound protected Zone-H and future observer-bank memory during an indefinite
    confirmation/root stall, preserve read-cache headroom, and prove recovery
    without OOM, prefetch faults, block starvation, or sustained reclaim-driven
    tip loss. This planning envelope is not a hard RSS ceiling.
-6. [ ] **Close block/FEC identity for the observed invalid-entry fatal.** Carry
+8. [ ] **Close block/FEC identity for the observed invalid-entry fatal.** Carry
    canonical block/Merkle/FEC identity through receive, recovery, completion,
    repair, fork choice, and take, and reject conflicts deterministically.
-7. [x] **Secure an ingress path for later runs.** Operator decision
+9. [x] **Secure an ingress path for later runs.** Operator decision
     2026-09-05-eve (session 9): F1 is confirmed to remain available after
     the Jito ShredStream shutdown; long soaks and fixture capture name F1
     as their ingress source. Revisit only if F1 availability changes.

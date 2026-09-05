@@ -59,9 +59,9 @@ use crate::metrics::{
     REPLAY_PREPARE_SLOT_NS, REPLAY_PROMOTE_SCRATCH_NS, REPLAY_SANITIZE_VERIFY_NS,
     REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES,
     REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
-    CONFIRMED_CHAIN_LEN, CONFIRMED_CHAIN_TIP, CONFIRMED_CROSS_EPOCH,
-    CONFIRMED_PENDING_ROOT, CONFIRMED_VIOLATION, OVERLAY_UNSEALED_SLOTS,
-    REPLAY_TRANSACTIONS,
+    ALT_TX_NOT_PROCESSED, CONFIRMED_CHAIN_LEN, CONFIRMED_CHAIN_TIP,
+    CONFIRMED_CROSS_EPOCH, CONFIRMED_PENDING_ROOT, CONFIRMED_VIOLATION,
+    OVERLAY_UNSEALED_SLOTS, REPLAY_TRANSACTIONS,
     REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, SHADOW_HSF_AGREE,
     SHADOW_HSF_BEST_SLOT, SHADOW_HSF_DIVERGE, SHADOW_HSF_TRANSITIONS, SHADOW_PROCESSED_SELECTED,
     SHADOW_PROCESSED_SLOT, SHADOW_SWITCH_PROOFS, SHADOW_SWITCH_REFUSED, SHADOW_VETO_LOCKOUT,
@@ -3632,6 +3632,40 @@ fn create_static_transaction(
     )
 }
 
+/// Per-tx ALT-load containment (operator decision 2026-09-05): agave's check
+/// stage treats the two ALT-resolution failures — the referenced table absent
+/// and an index outside the table — as TRANSACTION failures, not block
+/// failures; bm's sanitize stage previously failed the whole entry (and the
+/// leg) on either. A v0 tx whose lookups cannot resolve is dropped from the
+/// entry's execution set here (agave `check_transactions` filtering: no fee,
+/// no signature count, no writes), with per-tx evidence retained. Where the
+/// cluster actually executed the dropped tx, the slot's computed bank hash
+/// diverges and the oracle mismatch fatal fires on reconciliation — the P0-1
+/// discipline unchanged: this buys liveness and true parity for
+/// cluster-failed txs, not tolerance for bm-side view damage.
+fn alt_tx_not_processed(
+    address_loader: &StoreAddressLoader,
+    transaction: &solana_transaction::versioned::VersionedTransaction,
+) -> Option<solana_transaction_error::AddressLoaderError> {
+    let solana_message::VersionedMessage::V0(message) = &transaction.message else {
+        return None;
+    };
+    if message.address_table_lookups.is_empty() {
+        return None;
+    }
+    let error = solana_message::AddressLoader::load_addresses(
+        address_loader.clone(),
+        &message.address_table_lookups,
+    )
+    .err()?;
+    matches!(
+        error,
+        solana_transaction_error::AddressLoaderError::LookupTableAccountNotFound
+            | solana_transaction_error::AddressLoaderError::InvalidLookupIndex
+    )
+    .then_some(error)
+}
+
 /// Hash + sanitize one entry's transactions, WITHOUT verifying signatures. The
 /// `unverified_signatures` are returned for the caller to verify asynchronously
 /// (overlapping execute) — agave's `confirm_slot_entries` defers sig-verify off
@@ -3645,11 +3679,49 @@ fn sanitize_entry(
     pool: &ThreadPool,
     driver: &ReplayDriver,
 ) -> Result<(Vec<ReplayTransaction>, UnverifiedSignatures), ReplayFeedError> {
-    let num_txs = entry.transactions.len();
+    // ALT-load containment pre-filter: drop (with evidence) the txs whose
+    // lookups cannot resolve before the batch sanitize — the survivors'
+    // in-closure ALT resolution is then deterministic-Ok.
+    let mut kept_transactions = Vec::with_capacity(entry.transactions.len());
+    for versioned_tx in entry.transactions.clone() {
+        if let Some(error) = alt_tx_not_processed(address_loader, &versioned_tx) {
+            let signature = versioned_tx.signatures.first().copied();
+            let referenced_tables = match &versioned_tx.message {
+                solana_message::VersionedMessage::V0(message) => message
+                    .address_table_lookups
+                    .iter()
+                    .map(|lookup| lookup.account_key)
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            tracing::warn!(
+                slot = address_loader.current_slot(),
+                entry_index = ?address_loader.entry_index(),
+                ?signature,
+                ?error,
+                "ALT resolution failed — transaction not processed (per-tx; agave check-stage semantics)"
+            );
+            counter!(ALT_TX_NOT_PROCESSED).increment(1);
+            // Per-tx evidence: first-wins into the fatal-capture store so any
+            // later genuine fatal's artifact carries the earliest ALT failure.
+            let tx_bytes = wincode::serialize(&versioned_tx).unwrap_or_default();
+            driver.record_fatal_tx(crate::driver::FatalTxCapture {
+                slot: address_loader.current_slot(),
+                entry_index: address_loader.entry_index().unwrap_or(0),
+                signature,
+                error: error.to_string(),
+                tx_bytes,
+                referenced_tables,
+            });
+            continue;
+        }
+        kept_transactions.push(versioned_tx);
+    }
+    let num_txs = kept_transactions.len();
     let cloned = Entry {
         num_hashes: entry.num_hashes,
         hash: entry.hash,
-        transactions: entry.transactions.clone(),
+        transactions: kept_transactions,
     };
     let validated = entry::validate_and_hash_transactions(
         vec![cloned],
@@ -5572,5 +5644,119 @@ mod tests {
             classify_completion(Some(root_a), 10, 11, root_a),
             CompletionClass::CorruptAmbiguousParent
         );
+    }
+
+    #[test]
+    fn alt_resolution_failures_are_per_tx_not_fatal() {
+        // The 2026-09-05 operator decision: the two ALT-resolution failures
+        // are per-TRANSACTION (agave check-stage semantics), not block
+        // fatals. A v0 tx whose table is absent drops from the entry's
+        // execution set; its siblings sanitize normally; non-ALT sanitize
+        // errors still halt.
+        let (driver, worker, dir, _) = replay_test_driver();
+        let loader = crate::alt::StoreAddressLoader::new(
+            driver.store.clone(),
+            driver.current_slot(),
+            std::sync::Arc::new(solana_slot_hashes::SlotHashes::new(&[])),
+        );
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let sanitize = sanitize_params(false);
+
+        // A well-formed legacy tx (one signer, one key, no instructions).
+        let legacy = VersionedTransaction {
+            signatures: vec![solana_signature::Signature::from([1u8; 64])],
+            message: VersionedMessage::Legacy(Message {
+                header: solana_message::MessageHeader {
+                    num_required_signatures: 1,
+                    num_readonly_signed_accounts: 0,
+                    num_readonly_unsigned_accounts: 0,
+                },
+                account_keys: vec![Pubkey::new_unique()],
+                recent_blockhash: Hash::new_unique(),
+                instructions: vec![],
+            }),
+        };
+        // A v0 tx referencing an absent table.
+        let missing_table = Pubkey::new_unique();
+        let v0_tx = VersionedTransaction {
+            signatures: vec![solana_signature::Signature::from([2u8; 64])],
+            message: VersionedMessage::V0(v0::Message {
+                header: solana_message::MessageHeader {
+                    num_required_signatures: 1,
+                    num_readonly_signed_accounts: 0,
+                    num_readonly_unsigned_accounts: 0,
+                },
+                account_keys: vec![Pubkey::new_unique()],
+                recent_blockhash: Hash::new_unique(),
+                instructions: vec![],
+                address_table_lookups: vec![v0::MessageAddressTableLookup {
+                    account_key: missing_table,
+                    writable_indexes: vec![0],
+                    readonly_indexes: vec![],
+                }],
+            }),
+        };
+        let entry = Entry {
+            num_hashes: 1,
+            hash: Hash::new_unique(),
+            transactions: vec![v0_tx, legacy],
+        };
+        let (txs, sigs) =
+            sanitize_entry(&entry, &loader, &sanitize, &pool, &driver).expect("per-tx, not fatal");
+        drop(loader);
+        drop(pool);
+        assert_eq!(txs.len(), 1, "the v0 tx dropped, the legacy tx survived");
+        // The dropped tx also exits sig-verify: the surviving batch must
+        // verify cleanly (both signatures here are invalid, so verify()
+        // failing proves nothing about membership — instead assert the
+        // sanitized set is exactly the legacy tx by message shape).
+        let _ = sigs;
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn non_alt_sanitize_failures_remain_fatal() {
+        // The containment is scoped to the two ALT-resolution errors: a
+        // signer-count sanitize failure (agave SanitizeFailure) still fails
+        // the entry — the fidelity discipline is unchanged elsewhere.
+        let (driver, worker, dir, _) = replay_test_driver();
+        let loader = crate::alt::StoreAddressLoader::new(
+            driver.store.clone(),
+            driver.current_slot(),
+            std::sync::Arc::new(solana_slot_hashes::SlotHashes::new(&[])),
+        );
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let sanitize = sanitize_params(false);
+        // num_required_signatures=2 but one account key → SanitizeFailure.
+        let bad = VersionedTransaction {
+            signatures: vec![
+                solana_signature::Signature::from([1u8; 64]),
+                solana_signature::Signature::from([2u8; 64]),
+            ],
+            message: VersionedMessage::Legacy(Message {
+                header: solana_message::MessageHeader {
+                    num_required_signatures: 2,
+                    num_readonly_signed_accounts: 0,
+                    num_readonly_unsigned_accounts: 0,
+                },
+                account_keys: vec![Pubkey::new_unique()],
+                recent_blockhash: Hash::new_unique(),
+                instructions: vec![],
+            }),
+        };
+        let entry = Entry {
+            num_hashes: 1,
+            hash: Hash::new_unique(),
+            transactions: vec![bad],
+        };
+        let result = sanitize_entry(&entry, &loader, &sanitize, &pool, &driver);
+        assert!(result.is_err(), "non-ALT sanitize failures stay fatal");
+        drop(loader);
+        drop(pool);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

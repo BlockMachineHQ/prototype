@@ -1,5 +1,26 @@
 # bm — changelog
 
+## 2026-09-05 (session 11 — crash inventory recorded; ALT per-tx-failure)
+
+- **STATUS records the urgent pair**: `STRAND` (the scratch-stranding
+  family — five live crashes across three variants; the captured
+  anatomy, the 1,629-orphans/leg evidence, the fence status, and the
+  next-agent investigation plan) and `RESUME-STARVE` (the resume-oracle
+  starvation covering the divergences). The full session-11 crash
+  inventory (what's fixed vs what's STRAND) is in STATUS for the next
+  agent.
+- **ALT per-tx-failure containment landed**: the two ALT-resolution
+  errors (table absent, index outside the table) are per-TRANSACTION
+  failures at sanitize (agave check-stage semantics) instead of block
+  fatals — the failing tx drops from the entry's execution set (no fee,
+  no signature count, no writes; its signatures exit sig-verify) with
+  per-tx evidence retained in the fatal-capture store and the new
+  `bm_replay_alt_tx_notprocessed_total` counter. Where the cluster
+  actually executed the dropped tx, the bank-hash mismatch on oracle
+  reconciliation stays fatal (the P0-1 discipline). Non-ALT sanitize
+  errors remain fatal. Tests: the drop/survive shape and the
+  non-ALT-still-fatal shape.
+
 ## 2026-09-05 (session 10, addendum — epoch-crossing lag attributed)
 
 - **The "exact match lagging" episode on the A1 `85ca7de` leg
