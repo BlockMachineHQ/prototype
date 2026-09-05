@@ -4838,6 +4838,14 @@ impl ReplayDriver {
                         )
                     })
                     .clone();
+                // Blocker-3 birth tracing: every observed view loss is a
+                // birth-write vanishing between the fold and the view —
+                // recent births stay traced until proven durable. This is
+                // the EXEC path's commit (where real account creation
+                // flows); the absent capture (Dead) marks the birth.
+                if prev.is_none() && new.lamports() > 0 {
+                    crate::overlay::trace_birth(*pubkey);
+                }
                 bh.slot_initial.insert(*pubkey, prev);
             }
         } else {
