@@ -159,7 +159,7 @@ pub fn render_markdown(
     ));
 
     out.push_str(
-        "\n| level | subs live | evict | slot upd/s P/C/F | acct upd/s | MB/s | lag p50/p95/p99 ms | gap p99 | grpc p99 ms | rpc p99 ms | rpc err | verdict |\n",
+        "\n| level | subs live | evict | slot upd/s P/C/F (+dup/s) | acct upd/s | MB/s | lag p50/p95/p99 ms | gap p99 | grpc p99 ms | rpc p99 ms | rpc err | verdict |\n",
     );
     out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for result in results {
@@ -170,7 +170,7 @@ pub fn render_markdown(
         let f = status_updates(s, StatusKey::Finalized);
         let lag = |q: f64| ms(percentile(&s.slot_lag_sorted, q));
         out.push_str(&format!(
-            "| {} | {}/{} | {} | {:.0}/{:.0}/{:.0} | {:.0} | {:.1} | {}/{}/{} | {} | {} | {} | {}/{} | {} |\n",
+            "| {} | {}/{} | {} | {:.0}/{:.0}/{:.0} (+{:.0}) | {:.0} | {:.1} | {}/{}/{} | {} | {} | {} | {}/{} | {} |\n",
             result.level,
             s.live_subscribers,
             result.mix.subscriber_count(),
@@ -178,6 +178,7 @@ pub fn render_markdown(
             p as f64 / secs,
             c as f64 / secs,
             f as f64 / secs,
+            s.slot_duplicates as f64 / secs,
             s.account_updates as f64 / secs,
             s.account_bytes as f64 / secs / (1024.0 * 1024.0),
             lag(50.0),
@@ -266,7 +267,9 @@ pub fn render_json(results: &[LevelResult], header: &str) -> String {
                 "slot_updates_processed": status_updates(s, StatusKey::Processed),
                 "slot_updates_confirmed": status_updates(s, StatusKey::Confirmed),
                 "slot_updates_finalized": status_updates(s, StatusKey::Finalized),
+                "slot_duplicates": s.slot_duplicates,
                 "slot_lag_ms": {
+                    "samples": s.slot_lag_sorted.len(),
                     "p50": percentile(&s.slot_lag_sorted, 50.0),
                     "p95": percentile(&s.slot_lag_sorted, 95.0),
                     "p99": percentile(&s.slot_lag_sorted, 99.0),
@@ -321,11 +324,13 @@ mod tests {
                 latest: AtomicU64::new(100),
                 live: AtomicBool::new(index < live),
                 slot_based: true,
+                last_key: std::sync::Mutex::new((0, 0)),
             });
         }
         SamplesSnapshot {
             observed_secs: 60.0,
             slot_updates: Default::default(),
+            slot_duplicates: 0,
             slot_lag_sorted: vec![10.0; 90],
             slot_gaps_sorted: vec![1.0; live.max(1)],
             live_subscribers: live,

@@ -23,6 +23,9 @@ pub struct VuSlot {
     /// True only for slot-subscription VUs: only they carry a meaningful
     /// `latest` for the gap distribution.
     pub slot_based: bool,
+    /// Last `(slot, status)` this VU counted, for duplicate re-delivery
+    /// detection (bm's transition-era dual confirmed publication).
+    pub last_key: Mutex<(u64, u8)>,
 }
 
 /// Nearest-rank percentile over an already-sorted slice. `p` is in `[0,100]`.
@@ -55,6 +58,12 @@ pub struct Samples {
     pub slot_lag_ms: Mutex<Vec<f64>>,
     /// Slot updates received, indexed by [`StatusKey::idx`].
     pub slot_updates: [AtomicU64; 8],
+    /// Re-deliveries of a `(slot, status)` a VU already counted. bm's
+    /// transition-era design publishes two `SlotConfirmed` events per slot
+    /// (the 52% gate latch and the freeze-keyed >2/3 cluster confirmation
+    /// both map to `SlotConfirmed` on the wire); real Yellowstone peers
+    /// emit one. Counted, never treated as lag.
+    pub slot_duplicates: AtomicU64,
     /// Per-subscriber latest observed slot + liveness (subscriber VUs only).
     pub vu_slots: Vec<VuSlot>,
     // ---- account streams ----
@@ -95,12 +104,14 @@ impl Samples {
             first_arrivals: Mutex::new(HashMap::new()),
             slot_lag_ms: Mutex::new(Vec::new()),
             slot_updates: Default::default(),
+            slot_duplicates: AtomicU64::new(0),
             vu_slots: subscribers
                 .iter()
                 .map(|slot_based| VuSlot {
                     latest: AtomicU64::new(0),
                     live: AtomicBool::new(false),
                     slot_based: *slot_based,
+                    last_key: Mutex::new((0, 0)),
                 })
                 .collect(),
             account_updates: AtomicU64::new(0),
@@ -124,12 +135,25 @@ impl Samples {
 
     /// Record one delivered slot update: per-status counter, per-VU
     /// frontier, and relative lag against the fleet first arrival.
+    ///
+    /// Duplicate re-delivery of a `(slot, status)` this VU already counted
+    /// (bm's dual confirmed publication) is counted in
+    /// [`Samples::slot_duplicates`] and otherwise ignored — lag measures
+    /// cross-client fan-out skew of the FIRST delivery only.
     pub fn note_slot(&self, vu: usize, slot: u64, key: StatusKey, now: Instant) {
-        self.slot_updates[key.idx()].fetch_add(1, Ordering::Relaxed);
         if let Some(vu_slot) = self.vu_slots.get(vu) {
             vu_slot.latest.fetch_max(slot, Ordering::Relaxed);
             vu_slot.live.store(true, Ordering::Relaxed);
+            let mut last_key = vu_slot.last_key.lock().unwrap();
+            let this_key = (slot, key as u8);
+            if this_key <= *last_key {
+                drop(last_key);
+                self.slot_duplicates.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            *last_key = this_key;
         }
+        self.slot_updates[key.idx()].fetch_add(1, Ordering::Relaxed);
         let first = {
             let mut arrivals = self.first_arrivals.lock().unwrap();
             *arrivals.entry((slot, key as u8)).or_insert(now)
@@ -191,6 +215,7 @@ const LAT_SAMPLE_CAP: usize = 2_000_000;
 pub struct SamplesSnapshot {
     pub observed_secs: f64,
     pub slot_updates: [u64; 8],
+    pub slot_duplicates: u64,
     pub slot_lag_sorted: Vec<f64>,
     /// Per-live-VU gap (slots) behind the fleet's latest observed slot.
     pub slot_gaps_sorted: Vec<f64>,
@@ -255,6 +280,7 @@ impl Samples {
                 }
                 updates
             },
+            slot_duplicates: self.slot_duplicates.load(Ordering::Relaxed),
             slot_lag_sorted: slot_lag,
             slot_gaps_sorted: gaps,
             live_subscribers: live,
@@ -312,6 +338,43 @@ mod tests {
     }
 
     use std::time::Duration;
+
+    #[test]
+    fn duplicate_status_redeliveries_are_counted_not_lagged() {
+        let samples = Samples::new(&[true]);
+        let t0 = Instant::now();
+        // First (slot, confirmed) counts; the transition-era second
+        // confirmed publication for the SAME slot must not become a lag
+        // sample, and a rooted event for the same slot still counts.
+        samples.note_slot(0, 100, StatusKey::Confirmed, t0);
+        samples.note_slot(
+            0,
+            100,
+            StatusKey::Confirmed,
+            t0 + Duration::from_millis(900),
+        );
+        samples.note_slot(
+            0,
+            100,
+            StatusKey::Finalized,
+            t0 + Duration::from_millis(950),
+        );
+        // A later slot's confirmed counts again.
+        samples.note_slot(0, 101, StatusKey::Confirmed, t0 + Duration::from_secs(1));
+        let snap = samples.snapshot();
+        assert_eq!(
+            snap.slot_updates[StatusKey::Confirmed.idx()],
+            2,
+            "unique confirmed only"
+        );
+        assert_eq!(snap.slot_updates[StatusKey::Finalized.idx()], 1);
+        assert_eq!(snap.slot_duplicates, 1);
+        assert!(
+            snap.slot_lag_sorted.is_empty(),
+            "single client, no lag samples: {:?}",
+            snap.slot_lag_sorted
+        );
+    }
 
     #[test]
     fn snapshot_gap_distribution_covers_only_live_slot_vus() {

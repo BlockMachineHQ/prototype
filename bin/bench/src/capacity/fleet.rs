@@ -105,8 +105,10 @@ async fn subscriber_task(
     connect_timeout: Duration,
 ) {
     let retry_backoff = Duration::from_secs(2);
+    let level_start = samples.started_at;
     while Instant::now() < deadline {
         samples.connect_attempts.fetch_add(1, Ordering::Relaxed);
+        let connect_started = Instant::now();
         match connect_stream(
             &grpc_uri,
             x_token.as_deref(),
@@ -115,51 +117,63 @@ async fn subscriber_task(
         )
         .await
         {
-            Ok(mut inbound) => loop {
-                let message = tokio::select! {
-                    biased;
-                    _ = sleep_until(deadline) => return,
-                    message = inbound.message() => message,
-                };
-                match message {
-                    Ok(Some(update)) => {
-                        let now = Instant::now();
-                        match update.update_oneof {
-                            Some(UpdateOneof::Slot(slot)) => {
-                                if let Some(key) = StatusKey::from_wire(slot.status) {
-                                    samples.note_slot(vu, slot.slot, key, now);
+            Ok(mut inbound) => {
+                let connected = connect_started.elapsed();
+                let mut first_update: Option<Duration> = None;
+                loop {
+                    let message = tokio::select! {
+                        biased;
+                        _ = sleep_until(deadline) => return,
+                        message = inbound.message() => message,
+                    };
+                    match message {
+                        Ok(Some(update)) => {
+                            let now = Instant::now();
+                            if first_update.is_none() {
+                                first_update = Some(level_start.elapsed());
+                                eprintln!(
+                                    "[vu {vu}] connected in {ms:.0} ms, first update at {first:.0} ms",
+                                    ms = connected.as_secs_f64() * 1e3,
+                                    first = first_update.unwrap().as_secs_f64() * 1e3,
+                                );
+                            }
+                            match update.update_oneof {
+                                Some(UpdateOneof::Slot(slot)) => {
+                                    if let Some(key) = StatusKey::from_wire(slot.status) {
+                                        samples.note_slot(vu, slot.slot, key, now);
+                                    }
                                 }
+                                Some(UpdateOneof::Account(account)) => {
+                                    let bytes = account
+                                        .account
+                                        .as_ref()
+                                        .map(|info| info.data.len() as u64)
+                                        .unwrap_or(0)
+                                        + ACCOUNT_UPDATE_OVERHEAD_BYTES;
+                                    samples.note_account(vu, bytes);
+                                }
+                                _ => {}
                             }
-                            Some(UpdateOneof::Account(account)) => {
-                                let bytes = account
-                                    .account
-                                    .as_ref()
-                                    .map(|info| info.data.len() as u64)
-                                    .unwrap_or(0)
-                                    + ACCOUNT_UPDATE_OVERHEAD_BYTES;
-                                samples.note_account(vu, bytes);
-                            }
-                            _ => {}
+                        }
+                        Err(status) => {
+                            let end = if status.code() == Code::ResourceExhausted {
+                                samples.evictions.fetch_add(1, Ordering::Relaxed);
+                                StreamEnd::Evicted
+                            } else {
+                                samples.stream_ended_other.fetch_add(1, Ordering::Relaxed);
+                                StreamEnd::Ended(format!("stream error: {status}"))
+                            };
+                            samples.note_stream_error(format!("vu {vu}: {end:?}"));
+                            return;
+                        }
+                        Ok(None) => {
+                            samples.stream_ended_other.fetch_add(1, Ordering::Relaxed);
+                            samples.note_stream_error(format!("vu {vu}: stream closed"));
+                            return;
                         }
                     }
-                    Err(status) => {
-                        let end = if status.code() == Code::ResourceExhausted {
-                            samples.evictions.fetch_add(1, Ordering::Relaxed);
-                            StreamEnd::Evicted
-                        } else {
-                            samples.stream_ended_other.fetch_add(1, Ordering::Relaxed);
-                            StreamEnd::Ended(format!("stream error: {status}"))
-                        };
-                        samples.note_stream_error(format!("vu {vu}: {end:?}"));
-                        return;
-                    }
-                    Ok(None) => {
-                        samples.stream_ended_other.fetch_add(1, Ordering::Relaxed);
-                        samples.note_stream_error(format!("vu {vu}: stream closed"));
-                        return;
-                    }
                 }
-            },
+            }
             Err(error) => {
                 samples.connect_failures.fetch_add(1, Ordering::Relaxed);
                 samples.note_stream_error(format!("vu {vu}: connect: {error}"));
