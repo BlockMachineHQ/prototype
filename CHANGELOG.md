@@ -1,5 +1,25 @@
 # bm — changelog
 
+## 2026-09-06 (3) — D1 capacity headline numbers
+
+- Executed the full capacity staircase against D1 from the operator
+  workstation over ~2 h of continuous load (replay healthy throughout:
+  lag 0-1 typical, RSS ≈ 23 GiB). Sellable capacities per D1/P1-class host
+  on this stack: **400** slot subscribers (gate-only or interslot; the 800
+  level hits the plugin's tokio default `max_blocking_threads = 512` —
+  bridge registered 800, only 512 forwarders started), **50**
+  owner-filter account clients (evictions begin at 100 under 81k updates/s,
+  32.4 MB/s), **≥800** unary gRPC pollers at 2 req/s (p99 flat at the
+  ~210 ms WAN RTT floor), **700** JSON-RPC pollers at 2 req/s (0 errors;
+  800 shows a p99 tail), **200** mixed-blend clients. Also surfaced: bm's
+  transition-era dual `SLOT_CONFIRMED` publication (measured 2-3×
+  re-deliveries per unique slot event — product note for Yellowstone
+  consumers), and the loud slow-consumer eviction as the honest SLA story.
+  Full tables + reproduction →
+  [report](docs/reports/2026-09-06-capacity-bench-d1.md). Follow-ups
+  (separate decisions): fan-out forwarder design beyond 512; S7 latch
+  removal; region-matched endpoints.
+
 ## 2026-09-06 (2) — capacity bench branch + D1 reactivation
 
 - Stood up `v0.1-capacity-bench` (from `v0.1-spec-replay @ 87e46b5`) to answer

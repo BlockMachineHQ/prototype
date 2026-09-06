@@ -36,6 +36,12 @@ p99 ≤ 250 ms, poller errors ≤ 0.5%. The staircase stops at the first failing
 level (or continues with `--continue-on-fail`); the **largest passing level is
 the capacity answer** for that profile.
 
+**WAN calibration:** with a remote generator, the generator↔host RTT is a
+floor under every latency metric (measured ~210 ms workstation→EU). For WAN
+headline runs use `--slo-lag-p99-ms 1000 --slo-grpc-p99-ms 400
+--slo-rpc-p99-ms 400` and quote the measured floor alongside the capacity
+number; localhost runs can use the tight defaults.
+
 Evictions are visible from both sides: the client sees
 `resource_exhausted` stream ends, and the server's `:9100` exposes
 `bm_bridge_hub_evictions_total{hub,reason}`, `bm_bridge_hub_subscribers`,
